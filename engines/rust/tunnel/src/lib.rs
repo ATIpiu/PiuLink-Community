@@ -606,14 +606,15 @@ fn run_worker(
                             other => Some(other.to_string()),
                         }
                     }
-                    _ = active.from_ice => None,
-                    _ = active.to_ice => None,
+                    _ = active.from_ice => Some("underlying transport receive loop closed".into()),
+                    _ = active.to_ice => Some("underlying transport send loop closed".into()),
                 };
                 if let Some(msg) = terminal_err {
                     if let Ok(mut guard) = err_slot.lock() {
                         *guard = Some(msg);
                     }
                 }
+                ended.store(true, Ordering::Release);
                 active.connection.close(0u32.into(), b"closed");
                 // Give the current-thread runtime time to pump QUIC CONNECTION_CLOSE to the peer
                 // before tearing down the underlying transport socket.
@@ -887,18 +888,7 @@ async fn write_ice(
             let transient = matches!(
                 &err,
                 webrtc_util::Error::Io(io_err)
-                    if io_err.0.kind() == io::ErrorKind::WouldBlock
-                        || io_err.0.kind() == io::ErrorKind::Interrupted
-                        || {
-                            #[cfg(unix)]
-                            {
-                                io_err.0.raw_os_error() == Some(libc::ENOBUFS)
-                            }
-                            #[cfg(not(unix))]
-                            {
-                                false
-                            }
-                        }
+                    if crate::net_iface::is_transient_udp_send_error(&io_err.0)
             );
             if transient {
                 continue;

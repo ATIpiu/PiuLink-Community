@@ -279,7 +279,10 @@ public sealed partial class MainWindow
 
     private async Task ReadWebWakeMacAsync(HostProfile selected)
     {
-        var endpoint = HostEndpoint.Parse(selected.Address);
+        var wakeTarget = ActiveRoute(selected) is { } preferredRoute &&
+            HostInvite.Parse(preferredRoute.Address) is null
+            ? preferredRoute.Address : selected.Address;
+        var endpoint = HostEndpoint.Parse(wakeTarget);
         if (IsTunnelEndpoint(endpoint.Host))
             throw new InvalidOperationException("请在同一局域网用主机的直连地址读取，或手动填写网卡的 MAC 地址。");
         try

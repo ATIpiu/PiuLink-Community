@@ -220,10 +220,15 @@ pub struct HttpSignalTransport {
     poll_url: String,
     send_agent: ureq::Agent,
     poll_agent: ureq::Agent,
+    stopping: Arc<AtomicBool>,
 }
 
 impl HttpSignalTransport {
     pub fn new(base: &str) -> Self {
+        Self::with_stopping(base, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn with_stopping(base: &str, stopping: Arc<AtomicBool>) -> Self {
         let send_agent: ureq::Agent = ureq::Agent::config_builder()
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(4)))
@@ -239,6 +244,7 @@ impl HttpSignalTransport {
             poll_url: format!("{base}v3/poll"),
             send_agent,
             poll_agent,
+            stopping,
         }
     }
 }
@@ -291,6 +297,7 @@ impl SignalTransport for HttpSignalTransport {
     ) -> Result<SignalAck, SignalError> {
         let url = self.signal_url.clone();
         let agent = self.send_agent.clone();
+        let stopping = self.stopping.clone();
         let auth = format!("Bearer {ticket}");
         let body = serde_json::to_vec(&SignalPostReq {
             id,
@@ -301,6 +308,9 @@ impl SignalTransport for HttpSignalTransport {
         tokio::task::spawn_blocking(move || {
             let started = Instant::now();
             for attempt in 0..4 {
+                if stopping.load(Ordering::Acquire) {
+                    return Err(SignalError::Cancelled);
+                }
                 let res = agent
                     .post(&url)
                     .content_type("application/json")
@@ -309,18 +319,30 @@ impl SignalTransport for HttpSignalTransport {
                 match res {
                     Ok(resp) if resp.status() == 200 => {
                         let rtt_ms = started.elapsed().as_millis().min(5000) as u32;
-                        let parsed: SignalPostResp = resp
+                        match resp
                             .into_body()
                             .into_with_config()
                             .limit(MAX_SIGNAL_RESP)
-                            .read_json()
-                            .map_err(|e| SignalError::Fatal(format!("invalid v3 signal resp: {e}")))?;
-                        return Ok(SignalAck {
-                            ack_seq: parsed.ack_seq,
-                            peer_mode: PeerMode::parse(&parsed.peer_mode),
-                            extra_stun: parsed.extra_stun,
-                            rtt_ms,
-                        });
+                            .read_json::<SignalPostResp>()
+                        {
+                            Ok(parsed) => {
+                                return Ok(SignalAck {
+                                    ack_seq: parsed.ack_seq,
+                                    peer_mode: PeerMode::parse(&parsed.peer_mode),
+                                    extra_stun: parsed.extra_stun,
+                                    rtt_ms,
+                                });
+                            }
+                            Err(ureq::Error::Timeout(_) | ureq::Error::Io(_)) if attempt < 3 => {
+                                if stopping.load(Ordering::Acquire) {
+                                    return Err(SignalError::Cancelled);
+                                }
+                                std::thread::sleep(Duration::from_millis(120));
+                            }
+                            Err(e) => {
+                                return Err(SignalError::Fatal(format!("invalid v3 signal resp: {e}")))
+                            }
+                        }
                     }
                     Ok(resp) if resp.status() == 404 => return Err(SignalError::V3Unsupported),
                     Ok(resp) => {
@@ -332,6 +354,9 @@ impl SignalTransport for HttpSignalTransport {
                     | Err(ureq::Error::Io(_))
                         if attempt < 3 =>
                     {
+                        if stopping.load(Ordering::Acquire) {
+                            return Err(SignalError::Cancelled);
+                        }
                         std::thread::sleep(Duration::from_millis(120));
                     }
                     Err(e) => return Err(SignalError::Fatal(format!("v3 signal failed: {e}"))),
@@ -352,6 +377,7 @@ impl SignalTransport for HttpSignalTransport {
     ) -> Result<PollBatch, SignalError> {
         let url = self.poll_url.clone();
         let agent = self.poll_agent.clone();
+        let stopping = self.stopping.clone();
         let auth = format!("Bearer {ticket}");
         let body = serde_json::to_vec(&PollPostReq {
             id,
@@ -361,6 +387,9 @@ impl SignalTransport for HttpSignalTransport {
         .map_err(|e| SignalError::Fatal(e.to_string()))?;
 
         let batch = tokio::task::spawn_blocking(move || {
+            if stopping.load(Ordering::Acquire) {
+                return Err(SignalError::Cancelled);
+            }
             let res = agent
                 .post(&url)
                 .content_type("application/json")
@@ -368,20 +397,23 @@ impl SignalTransport for HttpSignalTransport {
                 .send(body.as_slice());
             match res {
                 Ok(resp) if resp.status() == 200 => {
-                    let parsed: PollPostResp = resp
+                    match resp
                         .into_body()
                         .into_with_config()
                         .limit(MAX_SIGNAL_RESP)
-                        .read_json()
-                        .map_err(|e| SignalError::Fatal(format!("invalid v3 poll resp: {e}")))?;
-                    Ok(Some(PollBatch {
-                        peer_mode: PeerMode::parse(&parsed.peer_mode),
-                        events: parsed
-                            .events
-                            .into_iter()
-                            .map(|ev| (ev.seq, ev.payload))
-                            .collect(),
-                    }))
+                        .read_json::<PollPostResp>()
+                    {
+                        Ok(parsed) => Ok(Some(PollBatch {
+                            peer_mode: PeerMode::parse(&parsed.peer_mode),
+                            events: parsed
+                                .events
+                                .into_iter()
+                                .map(|ev| (ev.seq, ev.payload))
+                                .collect(),
+                        })),
+                        Err(ureq::Error::Timeout(_) | ureq::Error::Io(_)) => Ok(None),
+                        Err(e) => Err(SignalError::Fatal(format!("invalid v3 poll resp: {e}"))),
+                    }
                 }
                 Ok(resp) if resp.status() == 404 => Err(SignalError::V3Unsupported),
                 Ok(resp) => Err(SignalError::Fatal(format!("v3 poll HTTP {}", resp.status()))),
@@ -396,6 +428,9 @@ impl SignalTransport for HttpSignalTransport {
         .map_err(|e| SignalError::Fatal(format!("v3 poll join: {e}")))??;
         if let Some(batch) = batch {
             return Ok(batch);
+        }
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(SignalError::Cancelled);
         }
         // A gateway can fail immediately, even for a long poll.
         tokio::time::sleep(Duration::from_millis(200)).await;

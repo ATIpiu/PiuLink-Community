@@ -240,17 +240,72 @@ public sealed partial class MainWindow
 
         async Task MaintainExternalInviteAsync(MacHostInvitation invitation, string owner, HostInvite link, bool copyWhenReady)
         {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-            var remaining = DateTimeOffset.FromUnixTimeSeconds(invitation.ExpiresAtUnixSeconds) - DateTimeOffset.UtcNow;
-            if (remaining <= TimeSpan.Zero) return;
-            deadline.CancelAfter(remaining);
+            using var tunnelLifetime = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            using var pollLifetime = CancellationTokenSource.CreateLinkedTokenSource(tunnelLifetime.Token);
             var copyUntil = DateTimeOffset.UtcNow.AddSeconds(6);
-            registration = (invitation.Id, deadline);
+            registration = (invitation.Id, tunnelLifetime);
+            long currentExpiry = invitation.ExpiresAtUnixSeconds;
+
+            async Task RenewLoopAsync()
+            {
+                try
+                {
+                    while (!pollLifetime.IsCancellationRequested)
+                    {
+                        var remaining = DateTimeOffset.FromUnixTimeSeconds(currentExpiry) - DateTimeOffset.UtcNow;
+                        var delay = remaining > TimeSpan.FromSeconds(60)
+                            ? remaining - TimeSpan.FromSeconds(45)
+                            : TimeSpan.FromSeconds(30);
+                        if (delay < TimeSpan.FromSeconds(5)) delay = TimeSpan.FromSeconds(5);
+                        await Task.Delay(delay, pollLifetime.Token).ConfigureAwait(false);
+                        if (pollLifetime.IsCancellationRequested || !host.IsRunning) break;
+                        try
+                        {
+                            var renewed = await host.RenewExternalInviteAsync(invitation.Id, pollLifetime.Token)
+                                .ConfigureAwait(false);
+                            if (renewed.Invitation is { IsExternal: true } nextInvite && nextInvite.Id == invitation.Id)
+                            {
+                                currentExpiry = nextInvite.ExpiresAtUnixSeconds;
+                                Dispatcher.UIThread.Post(() =>
+                                {
+                                    if (closed || registration?.Lifetime != tunnelLifetime) return;
+                                    if (snapshot?.Invitation?.Id == invitation.Id)
+                                    {
+                                        snapshot = snapshot with { Invitation = nextInvite with { Secret = null } };
+                                        Sync();
+                                    }
+                                });
+                            }
+                            else
+                            {
+                                pollLifetime.Cancel();
+                                break;
+                            }
+                        }
+                        catch (OperationCanceledException) when (pollLifetime.IsCancellationRequested)
+                        {
+                            break;
+                        }
+                        catch (Exception)
+                        {
+                            // Stop polling for new offers once the invitation has expired, while preserving live P2P tunnels.
+                            if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= currentExpiry)
+                            {
+                                pollLifetime.Cancel();
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (pollLifetime.IsCancellationRequested) { }
+            }
+
+            var renewTask = RenewLoopAsync();
             try
             {
                 await MacHostP2pInvite.RunAsync(host, invitation.Id, owner, link, ready => Dispatcher.UIThread.Post(() =>
                 {
-                    if (closed || deadline.IsCancellationRequested || registration?.Lifetime != deadline) return;
+                    if (closed || tunnelLifetime.IsCancellationRequested || registration?.Lifetime != tunnelLifetime) return;
                     externalReady = ready;
                     feedback.Text = ready ? "邀请已就绪。" : "正在准备 P2P 邀请…";
                     Sync();
@@ -258,23 +313,29 @@ public sealed partial class MainWindow
                         ActiveInvitation()?.Id != invitation.Id || !CanCopyInvite()) return;
                     copyWhenReady = false;
                     _ = CopyAsync();
-                }), deadline.Token);
+                }), tunnelLifetime.Token, pollLifetime.Token);
             }
-            catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+            catch (OperationCanceledException) when (tunnelLifetime.IsCancellationRequested || pollLifetime.IsCancellationRequested) { }
             catch (Exception error)
             {
                 await LocalLog.WriteAsync($"External P2P invite loop failed: {error}");
             }
             finally
             {
-                if (registration?.Lifetime == deadline)
+                pollLifetime.Cancel();
+                await renewTask;
+                if (registration?.Lifetime == tunnelLifetime)
                 {
                     registration = null;
                     externalReady = false;
                     copyable = null;
                     if (!closed)
                     {
-                        feedback.Text = deadline.IsCancellationRequested ? "外部邀请已到期。" : "外部 P2P 邀请服务已停止。可重新开启邀请。";
+                        feedback.Text = pollLifetime.IsCancellationRequested && !tunnelLifetime.IsCancellationRequested
+                            ? "外部邀请已到期。"
+                            : tunnelLifetime.IsCancellationRequested
+                                ? "外部邀请已关闭。"
+                                : "外部 P2P 邀请服务已停止。可重新开启邀请。";
                         Sync();
                     }
                 }

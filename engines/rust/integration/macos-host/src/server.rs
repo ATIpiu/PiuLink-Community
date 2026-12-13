@@ -465,7 +465,7 @@ pub(crate) fn run() -> Result<()> {
                 None
             }
         });
-    let discovery = advertise(options.bind, &host.name, host.port);
+    let mut discovery = advertise(options.bind, &host.name, host.port);
     let diagnostics = DiagnosticsReadiness {
         host_id: Uuid::parse_str(&host.identity.id)
             .ok()
@@ -485,6 +485,7 @@ pub(crate) fn run() -> Result<()> {
     let command_host = host.clone();
     thread::spawn(move || command_host.commands(diagnostics));
     let mut next_guardian_poll = Instant::now();
+    let mut next_bonjour_check = Instant::now() + Duration::from_secs(5);
     while !host.stopped.load(Ordering::Acquire) {
         for (listener, protocol) in [
             (&http, Protocol::Http),
@@ -516,6 +517,13 @@ pub(crate) fn run() -> Result<()> {
                 println!("Session guardian released {id}");
             }
             next_guardian_poll = now + GUARDIAN_POLL;
+        }
+        if options.bind.ip().is_unspecified() && now >= next_bonjour_check {
+            if !discovery.as_ref().is_some_and(Advertisement::poll_healthy) {
+                drop(discovery.take());
+                discovery = advertise(options.bind, &host.name, host.port);
+            }
+            next_bonjour_check = now + Duration::from_secs(5);
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -697,10 +705,40 @@ unsafe extern "C" {
         >,
         context: *mut c_void,
     ) -> i32;
+    fn DNSServiceRefSockFD(service: ServiceRef) -> i32;
+    fn DNSServiceProcessResult(service: ServiceRef) -> i32;
     fn DNSServiceRefDeallocate(service: ServiceRef);
 }
 
 struct Advertisement(ServiceRef);
+
+impl Advertisement {
+    fn poll_healthy(&self) -> bool {
+        let fd = unsafe { DNSServiceRefSockFD(self.0) };
+        if fd < 0 {
+            return false;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            return io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
+        }
+        if rc == 0 {
+            return true;
+        }
+        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return false;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            return unsafe { DNSServiceProcessResult(self.0) } == 0;
+        }
+        true
+    }
+}
 
 impl Drop for Advertisement {
     fn drop(&mut self) {
@@ -3573,7 +3611,7 @@ impl Host {
         let app = self.sessions.current_application().unwrap_or(0);
         let codecs = self.sessions.codecs();
         let mac = paired
-            .then(|| enrollment_transport::wake_mac(local.ip(), remote.ip()))
+            .then(|| enrollment_transport::wake_mac(local, remote))
             .flatten();
         let state = if app == 0 {
             "SUNSHINE_SERVER_FREE"

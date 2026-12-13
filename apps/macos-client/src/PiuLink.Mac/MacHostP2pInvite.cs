@@ -30,7 +30,7 @@ internal static class MacHostP2pInvite
     }
 
     internal static async Task RunAsync(MacHostRuntime host, Guid invitationId, string owner, HostInvite invite,
-        Action<bool> readiness, CancellationToken token)
+        Action<bool> readiness, CancellationToken token, CancellationToken? pollToken = null)
     {
         var profile = Path.Combine(DesktopPlatform.Config, "Host");
         using var identity = X509Certificate2.CreateFromPemFile(Path.Combine(profile, "host.pem"), Path.Combine(profile, "host-key.pem"));
@@ -40,12 +40,13 @@ internal static class MacHostP2pInvite
         };
         var sidecar = Path.Combine(AppContext.BaseDirectory, "piulink-direct");
         if (!File.Exists(sidecar)) throw new IOException("找不到 P2P 传输组件。");
-        await RegisterAsync(http, owner, invite, identity, sidecar, readiness, token, host, invitationId).ConfigureAwait(false);
+        await RegisterAsync(http, owner, invite, identity, sidecar, readiness, token, host, invitationId, pollToken)
+            .ConfigureAwait(false);
     }
 
     internal static async Task RegisterAsync(HttpClient http, string owner, HostInvite invite, X509Certificate2 identity,
         string sidecar, Action<bool> readiness, CancellationToken token, MacHostRuntime? runtime = null,
-        Guid invitationId = default)
+        Guid invitationId = default, CancellationToken? pollToken = null)
     {
         if (owner.Length != 64 || owner.Any(character => !char.IsAsciiHexDigitLower(character)) ||
             HostInvite.FromOwner(owner, invite.HostId, invite.ServiceBase).Room != invite.Room ||
@@ -59,6 +60,9 @@ internal static class MacHostP2pInvite
         }
 
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var polling = pollToken.HasValue
+            ? CancellationTokenSource.CreateLinkedTokenSource(token, pollToken.Value)
+            : CancellationTokenSource.CreateLinkedTokenSource(token);
         var running = new List<ActiveOffer>();
         var seen = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         var certificate = Convert.ToBase64String(identity.RawData);
@@ -73,7 +77,7 @@ internal static class MacHostP2pInvite
 
         try
         {
-            while (!token.IsCancellationRequested)
+            while (!polling.IsCancellationRequested)
             {
                 for (int i = running.Count - 1; i >= 0; i--)
                 {
@@ -89,7 +93,7 @@ internal static class MacHostP2pInvite
                     if (DateTimeOffset.UtcNow >= publishAfter)
                     {
                         using var publish = Request(invite, owner, "v1/publish", new { hostId = invite.HostId, addresses = Array.Empty<string>() });
-                        using var reply = await http.SendAsync(publish, token).ConfigureAwait(false);
+                        using var reply = await http.SendAsync(publish, polling.Token).ConfigureAwait(false);
                         reply.EnsureSuccessStatusCode();
                         publishAfter = DateTimeOffset.UtcNow.AddSeconds(30);
                     }
@@ -99,13 +103,13 @@ internal static class MacHostP2pInvite
                     if (roomAvailable) poll.Headers.TryAddWithoutValidation("Prefer", "wait=2");
                     else poll.Headers.TryAddWithoutValidation("X-PiuLink-Host-Busy", "1");
                     poll.Headers.TryAddWithoutValidation("X-PiuLink-Public-Direct", "enabled");
-                    using var response = await http.SendAsync(poll, token).ConfigureAwait(false);
+                    using var response = await http.SendAsync(poll, polling.Token).ConfigureAwait(false);
                     response.EnsureSuccessStatusCode();
                     waited = roomAvailable && response.Headers.TryGetValues("Preference-Applied", out var values) && values.Contains("wait=2");
                     SetReady(response.StatusCode is HttpStatusCode.OK or HttpStatusCode.NoContent);
                     if (roomAvailable && response.StatusCode == HttpStatusCode.OK)
                     {
-                        var job = await response.Content.ReadFromJsonAsync<DirectoryJob>(Json, token).ConfigureAwait(false);
+                        var job = await response.Content.ReadFromJsonAsync<DirectoryJob>(Json, polling.Token).ConfigureAwait(false);
                         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                         foreach (var expired in seen.Where(pair => pair.Value < now - 120).Select(pair => pair.Key).ToArray())
                             seen.Remove(expired);
@@ -131,20 +135,23 @@ internal static class MacHostP2pInvite
                         }
                     }
                 }
-                catch (Exception error) when (!token.IsCancellationRequested && error is HttpRequestException or OperationCanceledException or JsonException)
+                catch (Exception error) when (!polling.IsCancellationRequested && error is HttpRequestException or OperationCanceledException or JsonException)
                 {
                     SetReady(false);
-                    await Task.Delay(TimeSpan.FromSeconds(2), token).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromSeconds(2), polling.Token).ConfigureAwait(false);
                     continue;
                 }
-                if (!waited) await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
+                if (!waited) await Task.Delay(TimeSpan.FromSeconds(1), polling.Token).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (polling.IsCancellationRequested) { }
         finally
         {
-            lifetime.Cancel();
             SetReady(false);
+            if (token.IsCancellationRequested)
+            {
+                lifetime.Cancel();
+            }
             await Task.WhenAll(running.Select(slot => slot.Task)).ConfigureAwait(false);
             foreach (var slot in running) slot.Cancel.Dispose();
         }
@@ -259,14 +266,17 @@ internal static class MacHostP2pInvite
             }
             finally
             {
-                process.StandardInput.Close();
+                try { process.StandardInput.Close(); }
+                catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException) { }
                 using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                 try { await process.WaitForExitAsync(shutdown.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException)
                 {
                     try { process.Kill(); }
                     catch (InvalidOperationException) when (process.HasExited) { }
-                    await process.WaitForExitAsync().ConfigureAwait(false);
+                    using var killWait = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    try { await process.WaitForExitAsync(killWait.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { }
                 }
             }
         }

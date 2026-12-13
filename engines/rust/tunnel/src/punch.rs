@@ -358,7 +358,8 @@ pub async fn rendezvous_v3(
     let factory: Arc<dyn UdpSocketFactory> = Arc::new(OsSocketFactory::new(
         bound.map(|(iface, b)| (iface.to_owned(), b.clone())),
     ));
-    let signal_transport: Arc<dyn SignalTransport> = Arc::new(HttpSignalTransport::new(base));
+    let signal_transport: Arc<dyn SignalTransport> =
+        Arc::new(HttpSignalTransport::with_stopping(base, stopping.clone()));
     rendezvous_v3_with_deps(
         factory,
         signal_transport,
@@ -690,9 +691,20 @@ async fn run_punch_loop(
     let mut best_win: Option<WonCandidate> = None;
     let mut converge_at: Option<tokio::time::Instant> = None;
     let mut confirming: Option<(usize, SocketAddr, tokio::time::Instant, u8)> = None;
+    let mut confirmed_peers: std::collections::HashSet<(usize, SocketAddr)> =
+        std::collections::HashSet::new();
     let mut source_acked: Option<(usize, SocketAddr)> = None;
     let mut host_acked: Option<(usize, SocketAddr)> = None;
     let mut tx_seq: u64 = 1;
+    let v4_ttl_lock = Arc::new(AsyncMutex::new(()));
+    let lan_netmask = probe.v4_iface.as_ref().and_then(|iface| iface.netmask);
+    let mut sig_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let enqueue_stage_sync = |sig_tasks: &mut Vec<JoinHandle<()>>, sync: StageSyncPayload| {
+        let sig_c = sig.clone();
+        sig_tasks.push(tokio::spawn(async move {
+            let _ = sig_c.send_stage_sync(&sync).await;
+        }));
+    };
 
     let spawn_stage0_for_cand = |cand: &SignalCandidate,
                                  pool: &SocketPool,
@@ -708,23 +720,27 @@ async fn run_punch_loop(
         let sock = pool.entries[sidx].sock.clone();
         let is_wan_v4 = matches!(cand.kind, CandidateKind::SrflxV4 | CandidateKind::UpnpV4);
         let crypto = crypto.clone();
+        let ttl_lock = v4_ttl_lock.clone();
         let base_tx = *tx_seq;
         *tx_seq += 16;
 
         tasks.push(tokio::spawn(async move {
             if is_wan_v4 {
-                let _ = sock.set_ttl_v4(3);
-                let frame = PunchFrame {
-                    kind: FrameKind::Ping,
-                    stage: 0,
-                    flags: 1,
-                    tx_id: base_tx,
-                    cand_id,
-                    send_ts_ms: started.elapsed().as_millis() as u32,
-                };
-                let _ = sock.send_to(&frame.encode(&crypto), target).await;
+                {
+                    let _guard = ttl_lock.lock().await;
+                    let _ = sock.set_ttl_v4(3);
+                    let frame = PunchFrame {
+                        kind: FrameKind::Ping,
+                        stage: 0,
+                        flags: 1,
+                        tx_id: base_tx,
+                        cand_id,
+                        send_ts_ms: started.elapsed().as_millis() as u32,
+                    };
+                    let _ = sock.send_to(&frame.encode(&crypto), target).await;
+                    let _ = sock.set_ttl_v4(64);
+                }
                 tokio::time::sleep(Duration::from_millis(6)).await;
-                let _ = sock.set_ttl_v4(64);
             }
             let schedule_ms = if is_wan_v4 {
                 &[0u64, 100, 260, 520, 900, 1400, 2200, 3400, 4800][..]
@@ -744,7 +760,12 @@ async fn run_punch_loop(
                     cand_id,
                     send_ts_ms: started.elapsed().as_millis() as u32,
                 };
-                let _ = sock.send_to(&frame.encode(&crypto), target).await;
+                if is_wan_v4 {
+                    let _guard = ttl_lock.lock().await;
+                    let _ = sock.send_to(&frame.encode(&crypto), target).await;
+                } else {
+                    let _ = sock.send_to(&frame.encode(&crypto), target).await;
+                }
             }
         }));
     };
@@ -753,11 +774,13 @@ async fn run_punch_loop(
         if stopping.load(Ordering::Acquire) {
             abort_all(&mut stage0_tasks).await;
             abort_all(&mut spray_tasks).await;
+            abort_all(&mut sig_tasks).await;
             return Err("cancelled".into());
         }
         if tokio::time::Instant::now() >= deadline {
             abort_all(&mut stage0_tasks).await;
             abort_all(&mut spray_tasks).await;
+            abort_all(&mut sig_tasks).await;
             return Err(format!(
                 "direct punch v3 timed out (local={:?}, remote={:?})",
                 probe.profile.v4_kind,
@@ -769,6 +792,7 @@ async fn run_punch_loop(
         if role == Role::Source {
             if let (Some(win), Some(conv_t)) = (best_win.as_ref(), converge_at) {
                 if confirming.is_none() && tokio::time::Instant::now() >= conv_t {
+                    confirmed_peers.insert((win.sock_idx, win.peer));
                     confirming = Some((
                         win.sock_idx,
                         win.peer,
@@ -779,8 +803,8 @@ async fn run_punch_loop(
             }
             if let Some((sidx, peer, ref mut next_send, ref mut count)) = confirming {
                 if tokio::time::Instant::now() >= *next_send {
-                    if *count >= 12 {
-                        // Timed out confirming, clear and allow other path
+                    if *count >= 24 {
+                        // Timed out confirming, keep in confirmed_peers for late ConfirmAck and allow another path
                         confirming = None;
                         best_win = None;
                         converge_at = None;
@@ -797,7 +821,7 @@ async fn run_punch_loop(
                         let sock = pool.entries[sidx].sock.clone();
                         let _ = sock.send_to(&frame.encode(crypto), peer).await;
                         *count += 1;
-                        *next_send = tokio::time::Instant::now() + Duration::from_millis(40);
+                        *next_send = tokio::time::Instant::now() + Duration::from_millis(80);
                     }
                 }
             }
@@ -846,7 +870,8 @@ async fn run_punch_loop(
                                     probe_count: 192, // signals fast zero-RTT mode to Host
                                     port_pool: r_hello.nat.v4_port_hint,
                                 };
-                                let _ = sig.send_stage_sync(&sync).await;
+                                enqueue_stage_sync(&mut sig_tasks, sync);
+tokio::task::yield_now().await;
                                 if let Some(sidx) = v4_sock_idx {
                                     launch_cone_predict_sweep(
                                         pool.entries[sidx].sock.clone(),
@@ -884,7 +909,8 @@ async fn run_punch_loop(
                                     probe_count: 96,
                                     port_pool: probe.profile.v4_port_hint,
                                 };
-                                let _ = sig.send_stage_sync(&sync).await;
+                                enqueue_stage_sync(&mut sig_tasks, sync);
+tokio::task::yield_now().await;
 
                                 if local_kind.is_easy_sym() && !remote_kind.is_easy_sym() {
                                     if let Some(dst) = peer_srflx {
@@ -921,7 +947,8 @@ async fn run_punch_loop(
                                 probe_count: 256, // signals zero-RTT DualPredict to Host
                                 port_pool: probe.profile.v4_port_hint,
                             };
-                            let _ = sig.send_stage_sync(&sync).await;
+                            enqueue_stage_sync(&mut sig_tasks, sync);
+tokio::task::yield_now().await;
                             launch_dual_predict_side(
                                 v4_sock_idx.map(|i| pool.entries[i].sock.clone()),
                                 host_anchor,
@@ -948,7 +975,8 @@ async fn run_punch_loop(
                                 probe_count: 128,
                                 port_pool: probe.profile.v4_port_hint,
                             };
-                            let _ = sig.send_stage_sync(&sync).await;
+                            enqueue_stage_sync(&mut sig_tasks, sync);
+tokio::task::yield_now().await;
                         }
                         let stage1_wait_ms = if local_kind.is_easy_sym() && remote_kind.is_easy_sym() {
                             650
@@ -971,7 +999,8 @@ async fn run_punch_loop(
                             probe_count,
                             port_pool: probe.profile.v4_port_hint,
                         };
-                        let _ = sig.send_stage_sync(&sync).await;
+                        enqueue_stage_sync(&mut sig_tasks, sync);
+tokio::task::yield_now().await;
                         launch_birthday_side(
                             role,
                             factory.as_ref(),
@@ -1006,7 +1035,8 @@ async fn run_punch_loop(
                             probe_count: 128,
                             port_pool: probe.profile.v4_port_hint,
                         };
-                        let _ = sig.send_stage_sync(&sync).await;
+                        enqueue_stage_sync(&mut sig_tasks, sync);
+tokio::task::yield_now().await;
                     } else {
                         let start_after = 15u64;
                         let (spray_sockets, probe_count) = birthday_params(factory.as_ref());
@@ -1020,7 +1050,8 @@ async fn run_punch_loop(
                             probe_count,
                             port_pool: probe.profile.v4_port_hint,
                         };
-                        let _ = sig.send_stage_sync(&sync).await;
+                        enqueue_stage_sync(&mut sig_tasks, sync);
+tokio::task::yield_now().await;
                         launch_birthday_side(
                             role,
                             factory.as_ref(),
@@ -1091,12 +1122,14 @@ async fn run_punch_loop(
                     Some(PeerSignalEvent::PeerFallbackV2) | Some(PeerSignalEvent::V3Unsupported) => {
                         abort_all(&mut stage0_tasks).await;
                         abort_all(&mut spray_tasks).await;
+                        abort_all(&mut sig_tasks).await;
                         return Ok(WinResult::FallbackToV2);
                     }
                     Some(PeerSignalEvent::Closed(msg)) => {
                         if remote_hello.is_none() {
                             abort_all(&mut stage0_tasks).await;
                             abort_all(&mut spray_tasks).await;
+                            abort_all(&mut sig_tasks).await;
                             return Err(msg);
                         }
                     }
@@ -1106,7 +1139,7 @@ async fn run_punch_loop(
                             remote_cand_kinds.insert(c.addr, c.kind);
                             remote_cands.push(c.clone());
                             if c.kind != CandidateKind::LanV4
-                                || has_plausible_lan(&probe.lan_v4, std::slice::from_ref(c))
+                                || has_plausible_lan(&probe.lan_v4, lan_netmask, std::slice::from_ref(c))
                             {
                                 spawn_stage0_for_cand(
                                     c,
@@ -1119,7 +1152,7 @@ async fn run_punch_loop(
                             }
                         }
                         if first_hello {
-                            let plausible_lan = has_plausible_lan(&probe.lan_v4, &remote_cands);
+                            let plausible_lan = has_plausible_lan(&probe.lan_v4, lan_netmask, &remote_cands);
                             let both_v6 = probe.profile.v6_reachable && h.nat.v6_reachable;
                             let has_open_or_upnp = probe.profile.upnp_mapped
                                 || h.nat.upnp_mapped
@@ -1150,6 +1183,7 @@ async fn run_punch_loop(
                                 if let Some((win_idx, win_peer)) = source_acked {
                                     abort_all(&mut stage0_tasks).await;
                                     abort_all(&mut spray_tasks).await;
+                                    abort_all(&mut sig_tasks).await;
                                     return Ok(WinResult::Won {
                                         sock_idx: win_idx,
                                         peer: win_peer,
@@ -1165,7 +1199,7 @@ async fn run_punch_loop(
                             remote_cand_kinds.insert(c.addr, c.kind);
                             remote_cands.push(c.clone());
                             if c.kind != CandidateKind::LanV4
-                                || has_plausible_lan(&probe.lan_v4, std::slice::from_ref(&c))
+                                || has_plausible_lan(&probe.lan_v4, lan_netmask, std::slice::from_ref(&c))
                             {
                                 spawn_stage0_for_cand(
                                     &c,
@@ -1212,7 +1246,8 @@ async fn run_punch_loop(
                                                 probe_count: 96,
                                                 port_pool: probe.profile.v4_port_hint,
                                             };
-                                            let _ = sig.send_stage_sync(&reply).await;
+                                            enqueue_stage_sync(&mut sig_tasks, reply);
+tokio::task::yield_now().await;
                                             if let Some(dst) = best_v4_srflx(&remote_cands) {
                                                 launch_sym_easy_side(
                                                     factory.as_ref(),
@@ -1290,7 +1325,8 @@ async fn run_punch_loop(
                                             probe_count: 128,
                                             port_pool: probe.profile.v4_port_hint,
                                         };
-                                        let _ = sig.send_stage_sync(&reply).await;
+                                        enqueue_stage_sync(&mut sig_tasks, reply);
+tokio::task::yield_now().await;
                                         if let Some(peer_anchor) = sync.anchor_addr {
                                             let host_wait = 40u64;
                                             launch_dual_predict_side(
@@ -1407,7 +1443,7 @@ async fn run_punch_loop(
                                     0
                                 } else {
                                     let plausible_lan =
-                                        has_plausible_lan(&probe.lan_v4, &remote_cands);
+                                        has_plausible_lan(&probe.lan_v4, lan_netmask, &remote_cands);
                                     let both_v6 = probe.profile.v6_reachable
                                         && remote_hello
                                             .as_ref()
@@ -1447,26 +1483,30 @@ async fn run_punch_loop(
                     }
                     FrameKind::ConfirmAck => {
                         if role == Role::Source {
-                            if let Some((win_idx, win_peer, _, _)) = confirming {
-                                if sock_idx == win_idx && src == win_peer {
-                                    let Some(fp) = remote_hello
-                                        .as_ref()
-                                        .map(|h| h.fingerprint.as_str())
-                                        .filter(|fp| !fp.is_empty())
-                                        .map(str::to_owned)
-                                    else {
-                                        // Record ConfirmAck and wait for Host's signaling Hello so we never return an empty TLS fingerprint.
-                                        source_acked = Some((win_idx, win_peer));
-                                        continue;
-                                    };
-                                    abort_all(&mut stage0_tasks).await;
-                                    abort_all(&mut spray_tasks).await;
-                                    return Ok(WinResult::Won {
-                                        sock_idx: win_idx,
-                                        peer: win_peer,
-                                        fingerprint: fp,
-                                    });
-                                }
+                            let matched_confirm = confirming
+                                .is_some_and(|(win_idx, win_peer, _, _)| {
+                                    sock_idx == win_idx && src == win_peer
+                                })
+                                || confirmed_peers.contains(&(sock_idx, src));
+                            if matched_confirm {
+                                let Some(fp) = remote_hello
+                                    .as_ref()
+                                    .map(|h| h.fingerprint.as_str())
+                                    .filter(|fp| !fp.is_empty())
+                                    .map(str::to_owned)
+                                else {
+                                    // Record ConfirmAck and wait for Host's signaling Hello so we never return an empty TLS fingerprint.
+                                    source_acked = Some((sock_idx, src));
+                                    continue;
+                                };
+                                abort_all(&mut stage0_tasks).await;
+                                abort_all(&mut spray_tasks).await;
+                                abort_all(&mut sig_tasks).await;
+                                return Ok(WinResult::Won {
+                                    sock_idx,
+                                    peer: src,
+                                    fingerprint: fp,
+                                });
                             }
                         }
                     }
@@ -1476,6 +1516,7 @@ async fn run_punch_loop(
                     if let Some((win_idx, win_peer)) = host_acked {
                         abort_all(&mut stage0_tasks).await;
                         abort_all(&mut spray_tasks).await;
+                        abort_all(&mut sig_tasks).await;
                         return Ok(WinResult::Won {
                             sock_idx: win_idx,
                             peer: win_peer,
@@ -1497,15 +1538,19 @@ async fn abort_all(tasks: &mut Vec<JoinHandle<()>>) {
     }
 }
 
-fn has_plausible_lan(local_lans: &[SocketAddr], remote_cands: &[SignalCandidate]) -> bool {
+fn has_plausible_lan(
+    local_lans: &[SocketAddr],
+    netmask: Option<std::net::Ipv4Addr>,
+    remote_cands: &[SignalCandidate],
+) -> bool {
+    let mask = u32::from(netmask.unwrap_or(std::net::Ipv4Addr::new(255, 255, 255, 0)));
     for l in local_lans {
         if let IpAddr::V4(lip) = l.ip() {
-            let lo = lip.octets();
+            let lnet = u32::from(lip) & mask;
             for r in remote_cands {
                 if r.kind == CandidateKind::LanV4 {
                     if let IpAddr::V4(rip) = r.addr.ip() {
-                        let ro = rip.octets();
-                        if lo[0] == ro[0] && lo[1] == ro[1] && lo[2] == ro[2] {
+                        if (u32::from(rip) & mask) == lnet {
                             return true;
                         }
                     }
@@ -1550,13 +1595,17 @@ async fn refresh_for_kind(
 ) -> Option<SocketAddr> {
     let iface = probe.v4_iface.as_ref()?;
     let primary = probe.primary_stun_v4?;
-    let target = if probe.profile.v4_kind == NatKind::SymPortPreserve {
-        SocketAddr::new(primary.ip(), STUN_ALT_PORT)
-    } else {
-        primary
-    };
     let tmp_sock = factory.bind_v4(iface.ip, 0, iface.if_index).ok()?;
-    refresh_anchor_port(tmp_sock.as_ref(), target).await
+    if probe.profile.v4_kind == NatKind::SymPortPreserve {
+        let alt = SocketAddr::new(primary.ip(), STUN_ALT_PORT);
+        let batch = crate::stun::probe_stun_batch(tmp_sock.as_ref(), &[primary, alt], &[220, 350]).await;
+        return batch
+            .get(1)
+            .copied()
+            .flatten()
+            .or_else(|| batch.first().copied().flatten());
+    }
+    refresh_anchor_port(tmp_sock.as_ref(), primary).await
 }
 
 #[allow(clippy::too_many_arguments)]

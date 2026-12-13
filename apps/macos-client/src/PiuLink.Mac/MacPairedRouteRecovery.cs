@@ -80,7 +80,8 @@ internal static class MacPairedRouteRecovery
         HttpRequestException { HttpRequestError: HttpRequestError.NameResolutionError } or
         HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError,
             InnerException: SocketException { SocketErrorCode: SocketError.ConnectionRefused or SocketError.TimedOut or
-                SocketError.HostUnreachable or SocketError.NetworkUnreachable } };
+                SocketError.HostUnreachable or SocketError.NetworkUnreachable or
+                SocketError.HostDown or SocketError.NetworkDown } };
 
     internal static Task SaveVerifiedRouteAsync(JsonHostRepository repository, HostProfile original, HostEndpoint endpoint,
         Guid hostId, CancellationToken token) => repository.MutateAsync(previous =>

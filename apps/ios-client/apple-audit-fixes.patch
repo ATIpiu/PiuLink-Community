@@ -120,6 +120,19 @@ index ee1daa8..5553d60 100644
  #endif
  }
  
+diff --git a/Limelight/Database/TemporaryHost.m b/Limelight/Database/TemporaryHost.m
+index c71d7ab..888237b 100644
+--- a/Limelight/Database/TemporaryHost.m
++++ b/Limelight/Database/TemporaryHost.m
+@@ -35,7 +35,7 @@ - (id) initFromHost:(Host*)host {
+     self.serverCert = host.serverCert;
+     
+     // Older clients stored a non-URL-escaped IPv6 string. Try to detect that and fix it up.
+-    if (![self.ipv6Address containsString:@"["]) {
++    if (self.ipv6Address.length > 0 && ![self.ipv6Address containsString:@"["]) {
+         self.ipv6Address = [Utils addressAndPortToAddressPortString:self.ipv6Address port:47989];
+     }
+     
 diff --git a/Limelight/Input/ControllerSupport.m b/Limelight/Input/ControllerSupport.m
 index f70231b..6dc3ca3 100644
 --- a/Limelight/Input/ControllerSupport.m
@@ -557,7 +570,7 @@ index b69c04a..21caeaf 100644
  
  - (BOOL)canBecomeFirstResponder {
 diff --git a/Limelight/Network/DiscoveryManager.m b/Limelight/Network/DiscoveryManager.m
-index 7bd0bb6..f423fcf 100644
+index 7bd0bb6..0aa00f7 100644
 --- a/Limelight/Network/DiscoveryManager.m
 +++ b/Limelight/Network/DiscoveryManager.m
 @@ -15,6 +15,27 @@
@@ -894,31 +907,52 @@ index 7bd0bb6..f423fcf 100644
      ServerInfoResponse* serverInfoResponse = nil;
      if (expected) {
          NSString *error = nil;
-@@ -434,9 +580,13 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -434,18 +580,37 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
              hostAddress = [self findAddressMatchingHostID:expected addresses:resolved.array serverInfo:&serverInfoResponse];
          }
          if (!hostAddress) {
 +            error = nil;
              TemporaryHost* known = [self getHostInDiscovery:expected];
-             hostAddress = [PiuLinkInvite punch:invitation pin:known.serverCert attempt:attempt errorText:&error];
+-            hostAddress = [PiuLinkInvite punch:invitation pin:known.serverCert attempt:attempt errorText:&error];
 -            if (hostAddress) serverInfoResponse = [self getServerInfoResponseForAddress:hostAddress];
-+            if (hostAddress) {
-+                punchedTunnel = YES;
-+                serverInfoResponse = [self getServerInfoResponseForAddress:hostAddress];
-+            }
-             NSString *found = [[serverInfoResponse getStringTag:TAG_UNIQUE_ID] trim];
-             if (!hostAddress || ![serverInfoResponse isStatusOk] || !found.length ||
-                 [expected caseInsensitiveCompare:found] != NSOrderedSame) {
-@@ -445,7 +595,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+-            NSString *found = [[serverInfoResponse getStringTag:TAG_UNIQUE_ID] trim];
+-            if (!hostAddress || ![serverInfoResponse isStatusOk] || !found.length ||
+-                [expected caseInsensitiveCompare:found] != NSOrderedSame) {
++            NSUInteger createdGen = 0;
++            for (int pass = 0; pass < 2; pass++) {
++                hostAddress = [PiuLinkInvite punch:invitation pin:known.serverCert attempt:attempt createdGeneration:&createdGen errorText:&error];
+                 if (hostAddress) {
+-                    if (attempt) [PiuLinkInvite closeForAttempt:attempt];
++                    punchedTunnel = YES;
++                    serverInfoResponse = [self getServerInfoResponseForAddress:hostAddress];
++                }
++                NSString *found = [[serverInfoResponse getStringTag:TAG_UNIQUE_ID] trim];
++                if (hostAddress && [serverInfoResponse isStatusOk] && found.length &&
++                    [expected caseInsensitiveCompare:found] == NSOrderedSame) {
++                    break;
++                }
++                if (hostAddress) {
++                    if (attempt.cancelled) [PiuLinkInvite closeForAttempt:attempt];
                      else [PiuLinkInvite closeForHost:expected];
                  }
++                // Retry once if we borrowed a previously committed idle tunnel that was blackholed.
++                if (hostAddress && !attempt.cancelled && createdGen == 0 && pass == 0) {
++                    hostAddress = nil;
++                    serverInfoResponse = nil;
++                    error = nil;
++                    continue;
++                }
++                hostAddress = nil;
++                break;
++            }
++            if (!hostAddress) {
  #if !TARGET_OS_TV
 -                if (local.count) {
 +                if (local.count && !error.length) {
                      callback(nil, PLClientText(
                          @"The invited host did not respond at its local addresses, and the remote connection also failed. Connect to the same network as the host or ask for a fresh invite.",
                          @"邀请中的局域网地址没有返回匹配的主机，远程连接也未成功。请连接到与主机相同的网络，或请对方生成新邀请。"));
-@@ -489,7 +639,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -489,7 +654,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
  #endif
      BOOL standardLanIPv4 = standardPort && inet_pton(AF_INET, networkAddress.UTF8String, &numericAddress) == 1 &&
          [DiscoveryManager isAddressLAN:numericAddress.s_addr];
@@ -927,7 +961,7 @@ index 7bd0bb6..f423fcf 100644
      #if TARGET_OS_TV
                                     "tvOS"
      #else
-@@ -501,7 +651,10 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -501,7 +666,10 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
      TemporaryHost* host = nil;
      if ([serverInfoResponse isStatusOk] && [[serverInfoResponse getStringTag:TAG_UNIQUE_ID] trim].length) {
          host = [[TemporaryHost alloc] init];
@@ -939,7 +973,7 @@ index 7bd0bb6..f423fcf 100644
          host.state = StateOnline;
          [serverInfoResponse populateHost:host];
          if (hostID.length && (!host.uuid.length || [hostID caseInsensitiveCompare:host.uuid] != NSOrderedSame)) {
-@@ -529,9 +682,11 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -529,9 +697,11 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
              // Enforce LAN restriction for App Store Guideline 4.2.7a
              if (prohibitedAddress) {
                  // We have a prohibited address. This might be because the user specified their WAN address
@@ -954,7 +988,7 @@ index 7bd0bb6..f423fcf 100644
                  if ([lanInfo isStatusOk]) {
                      TemporaryHost* lanHost = [[TemporaryHost alloc] init];
                      [lanInfo populateHost:lanHost];
-@@ -551,11 +706,15 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -551,11 +721,15 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
                  }
              }
              else {
@@ -965,13 +999,13 @@ index 7bd0bb6..f423fcf 100644
              
              if (prohibitedAddress) {
 +                if (punchedTunnel) {
-+                    if (attempt) [PiuLinkInvite closeForAttempt:attempt];
++                    if (attempt.cancelled) [PiuLinkInvite closeForAttempt:attempt];
 +                    else [PiuLinkInvite closeForHost:host.uuid];
 +                }
                  callback(nil, prohibitedAddressMessage);
                  return;
              }
-@@ -616,7 +775,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -616,7 +790,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
  
  #if !TARGET_OS_TV
  - (BOOL)canRecoverLANRouteForHost:(TemporaryHost *)host {
@@ -980,7 +1014,7 @@ index 7bd0bb6..f423fcf 100644
      NSString *route = host.activeAddress ?: host.localAddress ?: host.address;
      NSString *address = [Utils addressPortStringToAddress:route];
      if (!address.length) return NO;
-@@ -653,10 +812,19 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
+@@ -653,10 +827,19 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
              if (address.length) [invitedAddresses addObject:address];
          }
      }
@@ -1002,7 +1036,7 @@ index 7bd0bb6..f423fcf 100644
          ServerInfoResponse *response = [DiscoveryWorker verifiedInfoAtAddress:current httpsPort:port
                                                                   certificate:certificate hostID:uuid];
          NSString *matched = response ? current : nil;
-@@ -667,8 +835,10 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
+@@ -667,8 +850,10 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
          while (!matched && !attempt.cancelled && remaining &&
                 NSProcessInfo.processInfo.systemUptime < expiry) {
              NSArray<NSString *> *advertised = host.bonjourAddresses;
@@ -1013,7 +1047,7 @@ index 7bd0bb6..f423fcf 100644
                  if ([currentAddress isEqualToString:[Utils addressPortStringToAddress:candidate]]) {
                      [candidates insertObject:candidate atIndex:0];
                  } else {
-@@ -691,6 +861,7 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
+@@ -691,6 +876,7 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
              if (!matched && remaining && !attempt.cancelled) [NSThread sleepForTimeInterval:0.15];
          }
          dispatch_async(dispatch_get_main_queue(), ^{
@@ -1021,7 +1055,7 @@ index 7bd0bb6..f423fcf 100644
              if (attempt.cancelled) return;
              NSString *now = host.activeAddress;
              if (!matched || ![host.serverCert isEqualToData:certificate] ||
-@@ -795,8 +966,9 @@ - (BOOL) addHostToDiscovery:(TemporaryHost *)host {
+@@ -795,8 +981,9 @@ - (BOOL) addHostToDiscovery:(TemporaryHost *)host {
          // not have accurate pair state. The fields explicitly copied below
          // are accurate though.
          
@@ -1033,7 +1067,7 @@ index 7bd0bb6..f423fcf 100644
              existingHost.address = host.address;
          }
          if (host.localAddress != nil) {
-@@ -835,11 +1007,14 @@ - (void) removeHostFromDiscovery:(TemporaryHost *)host {
+@@ -835,11 +1022,14 @@ - (void) removeHostFromDiscovery:(TemporaryHost *)host {
          }
          
          [_hostQueue removeObject:host];
@@ -1049,7 +1083,7 @@ index 7bd0bb6..f423fcf 100644
      @synchronized (_hostQueue) {
          // Stop any worker for the host
          for (DiscoveryWorker* worker in [_opQueue operations]) {
-@@ -854,13 +1029,23 @@ - (void) pauseDiscoveryForHost:(TemporaryHost *)host {
+@@ -854,13 +1044,23 @@ - (void) pauseDiscoveryForHost:(TemporaryHost *)host {
  }
  
  - (void) resumeDiscoveryForHost:(TemporaryHost *)host {
@@ -1078,7 +1112,7 @@ index 7bd0bb6..f423fcf 100644
      }
  }
 diff --git a/Limelight/Network/DiscoveryWorker.m b/Limelight/Network/DiscoveryWorker.m
-index 7cfc0a1..a250971 100644
+index 7cfc0a1..d0412a3 100644
 --- a/Limelight/Network/DiscoveryWorker.m
 +++ b/Limelight/Network/DiscoveryWorker.m
 @@ -13,6 +13,9 @@
@@ -1124,15 +1158,16 @@ index 7cfc0a1..a250971 100644
                  if ([_host.bonjourAddresses containsObject:address]) _host.localAddress = address;
  
                  // The discovery manager must check for an existing pinned identity before saving a new observation.
-@@ -201,24 +216,42 @@ - (void) discoverHost {
+@@ -201,24 +216,50 @@ - (void) discoverHost {
      }
  
      if (!receivedResponse && !self.cancelled && reconnectInvite) {
 -        NSString* address = [PiuLinkInvite punch:reconnectInvite pin:_host.serverCert errorText:NULL];
 -        if (address && !self.cancelled) {
-+        NSUInteger createdGen = 0;
-+        NSString* address = [PiuLinkInvite punch:reconnectInvite pin:_host.serverCert createdGeneration:&createdGen errorText:NULL];
-+        if (address) {
++        for (int pass = 0; pass < 2 && !self.cancelled; pass++) {
++            NSUInteger createdGen = 0;
++            NSString* address = [PiuLinkInvite punch:reconnectInvite pin:_host.serverCert createdGeneration:&createdGen errorText:NULL];
++            if (!address) break;
 +            if (self.cancelled) {
 +                [PiuLinkInvite closeUnownedGeneration:createdGen forHost:_host.uuid];
 +                return;
@@ -1157,9 +1192,16 @@ index 7cfc0a1..a250971 100644
 +                }
 +#endif
                  [[[DataManager alloc] init] updateHost:_host];
++                break;
+             }
++            if (createdGen == 0) {
++                // Borrowed idle tunnel was blackholed; close it and retry once.
++                [PiuLinkInvite closeForHost:_host.uuid];
++                if (pass == 0) continue;
 +            } else {
 +                [PiuLinkInvite closeUnownedGeneration:createdGen forHost:_host.uuid];
-             }
++            }
++            break;
          }
      }
      _host.state = receivedResponse ? StateOnline : StateOffline;
@@ -1190,13 +1232,56 @@ index 89a662a..bf3528c 100644
          // We must have a pinned cert for HTTPS. If we fail, it must be due to
          // a non-matching cert, not because we had no cert at all.
          assert(_serverCert != nil);
+diff --git a/Limelight/Network/MDNSManager.h b/Limelight/Network/MDNSManager.h
+index 5f92486..f3c993c 100644
+--- a/Limelight/Network/MDNSManager.h
++++ b/Limelight/Network/MDNSManager.h
+@@ -16,7 +16,7 @@
+ 
+ @interface MDNSManager : NSObject <NSNetServiceBrowserDelegate, NSNetServiceDelegate>
+ 
+-@property id<MDNSCallback> callback;
++@property (weak) id<MDNSCallback> callback;
+ 
+ - (id) initWithCallback:(id<MDNSCallback>) callback;
+ - (void) searchForHosts;
 diff --git a/Limelight/Network/MDNSManager.m b/Limelight/Network/MDNSManager.m
-index 271185c..88985f8 100644
+index 271185c..ab0da8f 100644
 --- a/Limelight/Network/MDNSManager.m
 +++ b/Limelight/Network/MDNSManager.m
-@@ -61,17 +61,35 @@ - (void) stopSearching {
+@@ -10,10 +10,13 @@
+ #import "TemporaryHost.h"
+ 
+ #include <arpa/inet.h>
++#include <net/if.h>
+ 
+ @implementation MDNSManager {
+     NSNetServiceBrowser* mDNSBrowser;
+     NSMutableArray* services;
++    NSTimer* searchTimer;
++    NSMutableArray<NSTimer*>* retryTimers;
+     BOOL scanActive;
+     BOOL timerPending;
+ }
+@@ -33,6 +36,7 @@ - (id) initWithCallback:(id<MDNSCallback>)callback {
+     [mDNSBrowser setDelegate:self];
+     
+     services = [[NSMutableArray alloc] init];
++    retryTimers = [[NSMutableArray alloc] init];
+     
+     return self;
+ }
+@@ -60,18 +64,40 @@ - (void) stopSearching {
+     
      Log(LOG_I, @"Stopping mDNS discovery");
      scanActive = FALSE;
++    timerPending = FALSE;
++    [searchTimer invalidate];
++    searchTimer = nil;
++    for (NSTimer *retryTimer in [retryTimers copy]) {
++        [retryTimer invalidate];
++    }
++    [retryTimers removeAllObjects];
      [mDNSBrowser stop];
 +    for (NSNetService *service in [services copy]) {
 +        [service stop];
@@ -1221,23 +1306,131 @@ index 271185c..88985f8 100644
 +        [self searchForHosts];
 +        return;
 +    }
++    [mDNSBrowser stop];
++    [mDNSBrowser searchForServicesOfType:NV_SERVICE_TYPE inDomain:@""];
 +    NSArray<NSNetService *> *current = [services copy];
-+    if (!current.count) {
-+        [mDNSBrowser stop];
-+        [mDNSBrowser searchForServicesOfType:NV_SERVICE_TYPE inDomain:@""];
-+        return;
-+    }
 +    for (NSNetService *service in current) {
          [service stop];
 +        [service setDelegate:self];
          [service resolveWithTimeout:3.0];
      }
  }
+@@ -103,8 +129,13 @@ - (void)refreshResolvedHosts {
+     if (bytes[0] == 0x20 && (bytes[1] == 0x02 ||
+         (bytes[1] == 0x01 && bytes[2] == 0 && bytes[3] == 0))) return nil; // 6to4 or Teredo
+     *local = IN6_IS_ADDR_LINKLOCAL(ip) || IN6_IS_ADDR_SITELOCAL(ip) || (bytes[0] & 0xfe) == 0xfc;
+-    if (v6->sin6_scope_id)
++    if (IN6_IS_ADDR_LINKLOCAL(ip) && v6->sin6_scope_id) {
++        char ifname[IF_NAMESIZE] = {0};
++        if (if_indextoname(v6->sin6_scope_id, ifname) != NULL && ifname[0] != '\0') {
++            return [NSString stringWithFormat:@"[%s%%%s]:%u", text, ifname, ntohs(v6->sin6_port)];
++        }
+         return [NSString stringWithFormat:@"[%s%%%u]:%u", text, v6->sin6_scope_id, ntohs(v6->sin6_port)];
++    }
+     return [NSString stringWithFormat:@"[%s]:%u", text, ntohs(v6->sin6_port)];
+ }
+ 
+@@ -154,29 +185,45 @@ - (void)netServiceDidResolveAddress:(NSNetService *)service {
+ 
+ - (void)netService:(NSNetService *)sender didNotResolve:(NSDictionary *)errorDict {
+     Log(LOG_W, @"Did not resolve address for: %@\n%@", sender, [errorDict description]);
++    if (!scanActive) {
++        return;
++    }
+     
+     // Schedule a retry in 2 seconds
+-    [NSTimer scheduledTimerWithTimeInterval:2.0
+-                                     target:self
+-                                   selector:@selector(retryResolveTimerCallback:)
+-                                   userInfo:sender
+-                                    repeats:NO];
++    NSTimer *retry = [NSTimer scheduledTimerWithTimeInterval:2.0
++                                                      target:self
++                                                    selector:@selector(retryResolveTimerCallback:)
++                                                    userInfo:sender
++                                                     repeats:NO];
++    [retryTimers addObject:retry];
+ }
+ 
+ - (void)netServiceBrowser:(NSNetServiceBrowser *)aNetServiceBrowser didFindService:(NSNetService *)aNetService moreComing:(BOOL)moreComing {
+     Log(LOG_D, @"Found service: %@", aNetService);
+     
+-    if (![services containsObject:aNetService]) {
++    NSUInteger existingIndex = [services indexOfObject:aNetService];
++    if (existingIndex != NSNotFound) {
++        NSNetService *existing = services[existingIndex];
++        [existing stop];
++        [existing setDelegate:nil];
++        [services replaceObjectAtIndex:existingIndex withObject:aNetService];
++    } else {
+         Log(LOG_I, @"Found new host: %@", aNetService.name);
+         [services addObject:aNetService];
+-        [aNetService setDelegate:self];
+-        [aNetService resolveWithTimeout:5];
+     }
++    [aNetService setDelegate:self];
++    [aNetService resolveWithTimeout:5];
+ }
+ 
+ - (void)netServiceBrowser:(NSNetServiceBrowser *)aNetServiceBrowser didRemoveService:(NSNetService *)aNetService moreComing:(BOOL)moreComing {
+     Log(LOG_I, @"Removing service: %@", aNetService);
+-    [services removeObject:aNetService];
++    NSUInteger existingIndex = [services indexOfObject:aNetService];
++    if (existingIndex != NSNotFound) {
++        NSNetService *existing = services[existingIndex];
++        [existing stop];
++        [existing setDelegate:nil];
++        [services removeObjectAtIndex:existingIndex];
++    }
+ }
+ 
+ - (void)netServiceBrowser:(NSNetServiceBrowser *)aNetServiceBrowser didNotSearch:(NSDictionary *)errorDict {
+@@ -186,6 +233,9 @@ - (void)netServiceBrowser:(NSNetServiceBrowser *)aNetServiceBrowser didNotSearch
+ }
+ 
+ - (void)startSearchTimerCallback:(NSTimer *)timer {
++    if (timer == searchTimer) {
++        searchTimer = nil;
++    }
+     // Check if we've been stopped since this was queued
+     if (!scanActive) {
+         timerPending = FALSE;
+@@ -200,14 +250,16 @@ - (void)startSearchTimerCallback:(NSTimer *)timer {
+     // we want more aggressive querying than Bonjour will normally
+     // do for when we're at the hosts screen. This also covers scenarios
+     // where discovery didn't work, like if WiFi was disabled.
+-    [NSTimer scheduledTimerWithTimeInterval:5.0
+-                                     target:self
+-                                   selector:@selector(startSearchTimerCallback:)
+-                                   userInfo:nil
+-                                    repeats:NO];
++    [searchTimer invalidate];
++    searchTimer = [NSTimer scheduledTimerWithTimeInterval:5.0
++                                                   target:self
++                                                 selector:@selector(startSearchTimerCallback:)
++                                                 userInfo:nil
++                                                  repeats:NO];
+ }
+ 
+ - (void)retryResolveTimerCallback:(NSTimer *)timer {
++    [retryTimers removeObject:timer];
+     // Check if we've been stopped since this was queued
+     if (!scanActive) {
+         return;
+@@ -216,7 +268,7 @@ - (void)retryResolveTimerCallback:(NSTimer *)timer {
+     NSNetService* service = timer.userInfo;
+     Log(LOG_I, @"Retrying mDNS resolution for %@", service);
+     
+-    if ([services indexOfObjectIdenticalTo:service] != NSNotFound && service.hostName == nil) {
++    if ([services indexOfObjectIdenticalTo:service] != NSNotFound) {
+         [service setDelegate:self];
+         [service resolveWithTimeout:5];
+     }
 diff --git a/Limelight/Network/PiuLinkInvite.h b/Limelight/Network/PiuLinkInvite.h
-index 337ff2b..ad07023 100644
+index 337ff2b..8d0119a 100644
 --- a/Limelight/Network/PiuLinkInvite.h
 +++ b/Limelight/Network/PiuLinkInvite.h
-@@ -3,14 +3,18 @@
+@@ -3,14 +3,19 @@
  @interface PiuLinkInvite : NSObject <NSURLSessionTaskDelegate>
  + (NSString*)hostID:(NSString*)link;
  + (NSString*)savedLink:(NSString*)uuid;
@@ -1246,6 +1439,7 @@ index 337ff2b..ad07023 100644
  + (NSString*)punch:(NSString*)link pin:(NSData*)pin errorText:(NSString**)message;
 ++ (NSString*)punch:(NSString*)link pin:(NSData*)pin createdGeneration:(NSUInteger*)createdGen errorText:(NSString**)message;
  + (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt errorText:(NSString**)message;
+++ (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt createdGeneration:(NSUInteger*)createdGen errorText:(NSString**)message;
  + (void)closeForHost:(NSString*)uuid;
 ++ (void)closeUnownedGeneration:(NSUInteger)generation forHost:(NSString*)uuid;
  + (void)closeForAttempt:(NSProgress*)attempt;
@@ -1256,11 +1450,100 @@ index 337ff2b..ad07023 100644
  + (uint16_t)fileTransferPortForHost:(NSString *)uuid;
  + (NSArray<NSString *> *)localAddresses:(NSString *)link;
  #endif
+diff --git a/Limelight/Network/ServerInfoResponse.m b/Limelight/Network/ServerInfoResponse.m
+index 794ee10..9d5a830 100644
+--- a/Limelight/Network/ServerInfoResponse.m
++++ b/Limelight/Network/ServerInfoResponse.m
+@@ -41,7 +41,7 @@ - (void) populateHost:(TemporaryHost*)host {
+     
+     // We might get an IPv4 loopback address if we're using GS IPv6 Forwarder
+     NSString *lanAddr = [[self getStringTag:TAG_LOCAL_IP] trim];
+-    if (![lanAddr hasPrefix:@"127."]) {
++    if (lanAddr.length > 0 && ![lanAddr hasPrefix:@"127."]) {
+         unsigned short localPort;
+         
+         // If we reached this host through this port, store our port there
+@@ -75,12 +75,15 @@ - (void) populateHost:(TemporaryHost*)host {
+     // Modern GFE versions don't actually give us a WAN address anymore
+     // so we leave the one that we populated from mDNS discovery via STUN.
+     NSString *wanAddr = [[self getStringTag:TAG_EXTERNAL_IP] trim];
+-    if (wanAddr) {
++    if (wanAddr.length > 0) {
+         host.externalAddress = [Utils addressAndPortToAddressPortString:wanAddr port:externalHttpPort];
+     }
+-    else if (host.externalAddress) {
++    else if (host.externalAddress.length > 0) {
+         // If we have an external address (via STUN) already, we still need to populate the port
+-        host.externalAddress = [Utils addressAndPortToAddressPortString:[Utils addressPortStringToAddress:host.externalAddress] port:externalHttpPort];
++        NSString *existingExternal = [Utils addressPortStringToAddress:host.externalAddress];
++        if (existingExternal.length > 0) {
++            host.externalAddress = [Utils addressAndPortToAddressPortString:existingExternal port:externalHttpPort];
++        }
+     }
+     
+     NSString *state = [[self getStringTag:TAG_STATE] trim];
+diff --git a/Limelight/Network/WakeOnLanManager.m b/Limelight/Network/WakeOnLanManager.m
+index cd679e0..90b2c65 100644
+--- a/Limelight/Network/WakeOnLanManager.m
++++ b/Limelight/Network/WakeOnLanManager.m
+@@ -39,6 +39,10 @@ + (void) populateAddress:(struct sockaddr_storage*)addr withPort:(unsigned short
+ 
+ + (void) wakeHost:(TemporaryHost*)host {
+     NSData* wolPayload = [WakeOnLanManager createPayload:host];
++    if (wolPayload.length != 102) {
++        Log(LOG_E, @"Skipping WOL due to invalid MAC payload length: %lu", (unsigned long)wolPayload.length);
++        return;
++    }
+     
+     for (int i = 0; i < 5; i++) {
+         NSString* address;
+@@ -62,10 +66,15 @@ + (void) wakeHost:(TemporaryHost*)host {
+         
+         // Get the raw address and base port from the address+port string
+         NSString* rawAddress = [Utils addressPortStringToAddress:address];
++        if (!rawAddress.length) {
++            continue;
++        }
+         unsigned short basePort = [Utils addressPortStringToPort:address];
+         
+         memset(&hints, 0, sizeof(hints));
+         hints.ai_family = AF_UNSPEC;
++        hints.ai_socktype = SOCK_DGRAM;
++        hints.ai_protocol = IPPROTO_UDP;
+         hints.ai_flags = AI_ADDRCONFIG;
+         if (getaddrinfo([rawAddress UTF8String], NULL, &hints, &res) != 0 || res == NULL) {
+             // Failed to resolve address
+@@ -86,8 +95,10 @@ + (void) wakeHost:(TemporaryHost*)host {
+                 continue;
+             }
+             
+-            val = 1;
+-            setsockopt(wolSocket, SOL_SOCKET, SO_BROADCAST, &val, sizeof(val));
++            if (curr->ai_family == AF_INET) {
++                val = 1;
++                setsockopt(wolSocket, SOL_SOCKET, SO_BROADCAST, &val, sizeof(val));
++            }
+             
+             struct sockaddr_storage addr;
+             memset(&addr, 0, sizeof(addr));
+@@ -106,7 +117,11 @@ + (void) wakeHost:(TemporaryHost*)host {
+             
+             for (int j = 0; j < numDynamicPorts; j++) {
+                 // Offset the WoL dynamic ports by the base port
+-                unsigned short port = ((int)dynamicPorts[j] - 47989) + basePort;
++                int candidatePort = ((int)dynamicPorts[j] - 47989) + (int)basePort;
++                if (candidatePort < 1 || candidatePort > 65535) {
++                    continue;
++                }
++                unsigned short port = (unsigned short)candidatePort;
+                 
+                 [WakeOnLanManager populateAddress:&addr withPort:port];
+                 long err = sendto(wolSocket,
 diff --git a/Limelight/Stream/Connection.m b/Limelight/Stream/Connection.m
-index 7cf6e8e..b58ee27 100644
+index 7cf6e8e..964cb88 100644
 --- a/Limelight/Stream/Connection.m
 +++ b/Limelight/Stream/Connection.m
-@@ -545,6 +545,14 @@ -(id) initWithConfig:(StreamConfiguration*)config renderer:(VideoDecoderRenderer
+@@ -545,13 +545,21 @@ -(id) initWithConfig:(StreamConfiguration*)config renderer:(VideoDecoderRenderer
      _streamConfig.bitrate = config.bitRate;
      _streamConfig.supportedVideoFormats = config.supportedVideoFormats;
      _streamConfig.audioConfiguration = config.audioConfiguration;
@@ -1275,8 +1558,16 @@ index 7cf6e8e..b58ee27 100644
      
      // Since we require iOS 12 or above, we're guaranteed to be running
      // on a 64-bit device with ARMv8 crypto instructions, so we don't
+     // need to check for that here.
+     _streamConfig.encryptionFlags = ENCFLG_ALL;
+     
+-    if ([Utils isActiveNetworkVPN]) {
++    if ([Utils isRouteThroughVPN:config.host]) {
+         // Force remote streaming mode when a VPN is connected
+         _streamConfig.streamingRemotely = STREAM_CFG_REMOTE;
+         _streamConfig.packetSize = 1024;
 diff --git a/Limelight/Stream/StreamManager.m b/Limelight/Stream/StreamManager.m
-index 286b73b..791d6c0 100644
+index 286b73b..676cc26 100644
 --- a/Limelight/Stream/StreamManager.m
 +++ b/Limelight/Stream/StreamManager.m
 @@ -42,6 +42,7 @@ @implementation StreamManager {
@@ -1390,6 +1681,15 @@ index 286b73b..791d6c0 100644
      });
  }
  
+@@ -287,7 +345,7 @@ - (NSString *)sharedRustFallbackReasonForServerInfo:(ServerInfoResponse *)info s
+     if (!PLSharedRustMediaEligible(_config.supportedVideoFormats, _config.audioConfiguration)) {
+         return @"unsupported video or audio settings";
+     }
+-    if ([Utils isActiveNetworkVPN]) return @"VPN active";
++    if ([Utils isRouteThroughVPN:_config.host]) return @"VPN active";
+     NSString *address = [Utils addressPortStringToAddress:_config.host];
+     NSUInteger httpPort = [Utils addressPortStringToPort:_config.host];
+     if (!PLSharedRustDirectRoute(address, httpPort, _config.httpsPort)) return @"unsupported LAN endpoint";
 @@ -310,12 +368,19 @@ - (NSString *)sharedRustFallbackReasonForServerInfo:(ServerInfoResponse *)info s
  
  - (void) stopStream
@@ -1446,8 +1746,154 @@ index 286b73b..791d6c0 100644
              stats.networkDroppedFrames / interval,
              latencyString,
              hostProcessingString];
+diff --git a/Limelight/Utility/Utils.h b/Limelight/Utility/Utils.h
+index 104599c..eae73bb 100644
+--- a/Limelight/Utility/Utils.h
++++ b/Limelight/Utility/Utils.h
+@@ -34,6 +34,7 @@ enum {
+ + (NSData*) hexToBytes:(NSString*) hex;
+ + (void) addHelpOptionToDialog:(UIAlertController*)dialog;
+ + (BOOL) isActiveNetworkVPN;
+++ (BOOL) isRouteThroughVPN:(NSString *)address;
+ + (BOOL) parseAddressPortString:(NSString*)addressPort address:(NSRange*)address port:(NSRange*)port;
+ + (NSString*) addressPortStringToAddress:(NSString*)addressPort;
+ + (unsigned short) addressPortStringToPort:(NSString*)addressPort;
+diff --git a/Limelight/Utility/Utils.m b/Limelight/Utility/Utils.m
+index ffa81d7..c572d44 100644
+--- a/Limelight/Utility/Utils.m
++++ b/Limelight/Utility/Utils.m
+@@ -9,8 +9,12 @@
+ #import "Utils.h"
+ 
+ #include <arpa/inet.h>
++#include <ifaddrs.h>
++#include <net/if.h>
+ #include <netinet/in.h>
+ #include <netdb.h>
++#include <sys/socket.h>
++#include <unistd.h>
+ 
+ @implementation Utils
+ NSString *const deviceName = @"roth";
+@@ -50,6 +54,106 @@ + (NSString*) bytesToHex:(NSData*)data {
+     return hex;
+ }
+ 
++static BOOL PLIsVpnInterfaceName(const char *name) {
++    if (!name) return NO;
++    return strncasecmp(name, "utun", 4) == 0 ||
++           strncasecmp(name, "tun", 3) == 0 ||
++           strncasecmp(name, "tap", 3) == 0 ||
++           strncasecmp(name, "ppp", 3) == 0 ||
++           strncasecmp(name, "ipsec", 5) == 0;
++}
++
+++ (BOOL)isRouteThroughVPN:(NSString *)address {
++    NSString *host = [self addressPortStringToAddress:address];
++    if (!host.length) {
++        return [self isActiveNetworkVPN];
++    }
++    if ([host isEqualToString:@"127.0.0.1"] ||
++        [host isEqualToString:@"::1"] ||
++        [host caseInsensitiveCompare:@"localhost"] == NSOrderedSame) {
++        return NO;
++    }
++
++    NSString *bareHost = host;
++    NSString *scopeName = nil;
++    NSRange pct = [host rangeOfString:@"%"];
++    if (pct.location != NSNotFound) {
++        bareHost = [host substringToIndex:pct.location];
++        scopeName = [host substringFromIndex:pct.location + 1];
++        if (scopeName.length && PLIsVpnInterfaceName(scopeName.UTF8String)) {
++            return YES;
++        }
++    }
++
++    struct addrinfo hints, *res = NULL;
++    memset(&hints, 0, sizeof(hints));
++    hints.ai_family = AF_UNSPEC;
++    hints.ai_socktype = SOCK_DGRAM;
++    hints.ai_protocol = IPPROTO_UDP;
++    hints.ai_flags = AI_ADDRCONFIG;
++    if (getaddrinfo(bareHost.UTF8String, "47989", &hints, &res) != 0 || res == NULL) {
++        return [self isActiveNetworkVPN];
++    }
++
++    BOOL resolvedEgress = NO;
++    BOOL routedViaVpn = NO;
++    for (struct addrinfo *curr = res; curr != NULL; curr = curr->ai_next) {
++        if (curr->ai_family != AF_INET && curr->ai_family != AF_INET6) continue;
++        int fd = socket(curr->ai_family, SOCK_DGRAM, IPPROTO_UDP);
++        if (fd < 0) continue;
++
++        struct sockaddr_storage dest;
++        memset(&dest, 0, sizeof(dest));
++        if (curr->ai_addrlen > sizeof(dest)) {
++            close(fd);
++            continue;
++        }
++        memcpy(&dest, curr->ai_addr, curr->ai_addrlen);
++        if (curr->ai_family == AF_INET6 && scopeName.length) {
++            struct sockaddr_in6 *d6 = (struct sockaddr_in6 *)&dest;
++            unsigned int idx = if_nametoindex(scopeName.UTF8String);
++            if (!idx) idx = (unsigned int)strtoul(scopeName.UTF8String, NULL, 10);
++            if (idx) d6->sin6_scope_id = idx;
++        }
++
++        if (connect(fd, (struct sockaddr *)&dest, curr->ai_addrlen) == 0) {
++            struct sockaddr_storage localAddr;
++            socklen_t localLen = sizeof(localAddr);
++            if (getsockname(fd, (struct sockaddr *)&localAddr, &localLen) == 0) {
++                struct ifaddrs *ifap = NULL;
++                if (getifaddrs(&ifap) == 0 && ifap != NULL) {
++                    for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
++                        if (!ifa->ifa_addr || !ifa->ifa_name) continue;
++                        if (ifa->ifa_addr->sa_family != localAddr.ss_family) continue;
++                        if (localAddr.ss_family == AF_INET) {
++                            const struct sockaddr_in *a = (const struct sockaddr_in *)ifa->ifa_addr;
++                            const struct sockaddr_in *b = (const struct sockaddr_in *)&localAddr;
++                            if (a->sin_addr.s_addr == b->sin_addr.s_addr) {
++                                resolvedEgress = YES;
++                                routedViaVpn = PLIsVpnInterfaceName(ifa->ifa_name);
++                                break;
++                            }
++                        } else if (localAddr.ss_family == AF_INET6) {
++                            const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)ifa->ifa_addr;
++                            const struct sockaddr_in6 *b = (const struct sockaddr_in6 *)&localAddr;
++                            if (memcmp(&a->sin6_addr, &b->sin6_addr, sizeof(struct in6_addr)) == 0) {
++                                resolvedEgress = YES;
++                                routedViaVpn = PLIsVpnInterfaceName(ifa->ifa_name);
++                                break;
++                            }
++                        }
++                    }
++                    freeifaddrs(ifap);
++                }
++            }
++        }
++        close(fd);
++        if (resolvedEgress) break;
++    }
++    freeaddrinfo(res);
++    return resolvedEgress ? routedViaVpn : [self isActiveNetworkVPN];
++}
++
+ + (BOOL)isActiveNetworkVPN {
+     NSDictionary *dict = CFBridgingRelease(CFNetworkCopySystemProxySettings());
+     NSArray *keys = [dict[@"__SCOPED__"] allKeys];
+@@ -175,6 +279,9 @@ + (unsigned short) addressPortStringToPort:(NSString*)addressPort {
+ #endif
+ 
+ + (NSString*) addressAndPortToAddressPortString:(NSString*)address port:(unsigned short)port {
++    if (!address.length) {
++        return nil;
++    }
+     if ([address containsString:@":"]) {
+         // IPv6 addresses require escaping
+         return [NSString stringWithFormat:@"[%@]:%u", address, port];
 diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/ViewControllers/MainFrameViewController.m
-index d6ebcfd..d351bee 100644
+index d6ebcfd..4dd8db7 100644
 --- a/Limelight/ViewControllers/MainFrameViewController.m
 +++ b/Limelight/ViewControllers/MainFrameViewController.m
 @@ -343,7 +343,25 @@ - (void)alreadyPaired {
@@ -1685,7 +2131,61 @@ index d6ebcfd..d351bee 100644
                  target = app;
                  break;
              }
-@@ -2470,7 +2555,8 @@ - (void)plConnectHost:(TemporaryHost *)host usingRoute:(NSString *)route p2pOnly
+@@ -2448,11 +2533,44 @@ - (void)plConnectHost:(TemporaryHost *)host usingRoute:(NSString *)route p2pOnly
+         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+             NSString *failure = nil;
+             NSArray<NSString *> *candidates = @[];
++            NSString *matched = nil;
++            ServerInfoResponse *verified = nil;
+             if (p2pOnly) {
+                 if (invite.length && ![PiuLinkInvite isLANOnly:invite] &&
+                     [host.uuid caseInsensitiveCompare:[PiuLinkInvite hostID:invite] ?: @""] == NSOrderedSame) {
+-                    NSString *tunnelRoute = [PiuLinkInvite punch:invite pin:host.serverCert attempt:routeAttempt errorText:&failure];
++                    NSUInteger createdGen = 0;
++                    NSString *tunnelRoute = [PiuLinkInvite punch:invite pin:host.serverCert attempt:routeAttempt createdGeneration:&createdGen errorText:&failure];
+                     if (tunnelRoute.length) candidates = @[tunnelRoute];
++                    for (int pass = 0; pass < 2 && candidates.count; pass++) {
++                        NSString *candidate = candidates.firstObject;
++                        if (routeAttempt.cancelled) break;
++                        HttpManager *manager = [[HttpManager alloc] initWithAddress:candidate httpsPort:0 serverCert:host.serverCert];
++                        NSURLRequest *request = [manager newServerInfoRequest:true];
++                        if (request) {
++                            ServerInfoResponse *response = [[ServerInfoResponse alloc] init];
++                            [manager executeRequestSynchronously:[HttpRequest requestForResponse:response
++                                withUrlRequest:request fallbackError:401 fallbackRequest:[manager newHttpServerInfoRequest:true]]];
++                            NSString *returnedID = [[response getStringTag:TAG_UNIQUE_ID] trim];
++                            if ([response isStatusOk] && returnedID.length && [host.uuid caseInsensitiveCompare:returnedID] == NSOrderedSame) {
++                                matched = candidate;
++                                verified = response;
++                                break;
++                            }
++                        }
++                        if (routeAttempt.cancelled) {
++                            [PiuLinkInvite closeForAttempt:routeAttempt];
++                            break;
++                        }
++                        [PiuLinkInvite closeForHost:host.uuid];
++                        if (createdGen == 0 && pass == 0) {
++                            failure = nil;
++                            NSString *freshRoute = [PiuLinkInvite punch:invite pin:host.serverCert attempt:routeAttempt createdGeneration:&createdGen errorText:&failure];
++                            candidates = freshRoute.length ? @[freshRoute] : @[];
++                            continue;
++                        }
++                        break;
++                    }
++                    candidates = @[];
+                 }
+             } else if ([self plIsDirectRoute:route]) {
+                 candidates = [Utils gameStreamRoutesForAddress:route preferLegacy:NO];
+@@ -2462,15 +2580,14 @@ - (void)plConnectHost:(TemporaryHost *)host usingRoute:(NSString *)route p2pOnly
+                         ^BOOL(NSString *candidate, __unused NSDictionary *bindings) { return [allowed containsObject:candidate]; }]];
+                 }
+             }
+-            NSString *matched = nil;
+-            ServerInfoResponse *verified = nil;
+             for (NSString *candidate in candidates) {
+                 if (routeAttempt.cancelled) break;
+                 HttpManager *manager = [[HttpManager alloc] initWithAddress:candidate httpsPort:0 serverCert:host.serverCert];
                  NSURLRequest *request = [manager newServerInfoRequest:true];
                  if (!request) continue;
                  ServerInfoResponse *response = [[ServerInfoResponse alloc] init];
@@ -1695,7 +2195,32 @@ index d6ebcfd..d351bee 100644
                  NSString *returnedID = [[response getStringTag:TAG_UNIQUE_ID] trim];
                  if ([response isStatusOk] && returnedID.length && [host.uuid caseInsensitiveCompare:returnedID] == NSOrderedSame) {
                      matched = candidate;
-@@ -2830,8 +2916,10 @@ - (void)plUpdateLibraryMenu {
+@@ -2478,10 +2595,6 @@ - (void)plConnectHost:(TemporaryHost *)host usingRoute:(NSString *)route p2pOnly
+                     break;
+                 }
+             }
+-            if ((!matched.length || routeAttempt.cancelled) && p2pOnly && candidates.count) {
+-                if (routeAttempt) [PiuLinkInvite closeForAttempt:routeAttempt];
+-                else [PiuLinkInvite closeForHost:host.uuid];
+-            }
+             dispatch_async(dispatch_get_main_queue(), ^{
+                 if (routeAttempt.cancelled || routeGeneration != self->_plWebRouteGeneration) return;
+                 [self hideLoadingFrame:^{
+@@ -2530,7 +2643,12 @@ - (void)plShowRoutesForHost:(TemporaryHost *)host {
+     UIButton *automatic = PLHomeButton(PLClientText(@"Automatic route", @"自动选择路线"), @"point.topleft.down.to.point.bottomright.curvepath", YES, NO);
+     automatic.accessibilityIdentifier = @"piulink.routes.automatic";
+     [routeButtons addObject:automatic];
+-    [routeActions addObject:^{ self->_plDesktopHostID = host.uuid; [self hostClicked:host view:self->_plHome]; }];
++    [routeActions addObject:^{
++        host.selectedConnectionRoute = nil;
++        self->_selectedHost.selectedConnectionRoute = nil;
++        self->_plDesktopHostID = host.uuid;
++        [self hostClicked:host view:self->_plHome];
++    }];
+     if (invite.length && !lanOnly) {
+         UIButton *p2p = PLHomeButton(PLClientText(@"Reconnect over P2P only", @"仅用 P2P 邀请重连"), @"antenna.radiowaves.left.and.right", NO, NO);
+         p2p.accessibilityIdentifier = @"piulink.routes.p2p";
+@@ -2830,8 +2948,10 @@ - (void)plUpdateLibraryMenu {
      }
      [items addObject:[UIAction actionWithTitle:PLClientText(@"Diagnostics", @"日志") image:[UIImage systemImageNamed:@"doc.text"]
          identifier:nil handler:^(UIAction *action) { [weakSelf uploadDiagnosticReport]; }]];
@@ -1706,7 +2231,7 @@ index d6ebcfd..d351bee 100644
      _plMore.menu = [UIMenu menuWithTitle:@"" children:items];
  }
  
-@@ -2982,7 +3070,30 @@ - (void)viewDidLoad
+@@ -2982,9 +3102,32 @@ - (void)viewDidLoad
      }
  #else
      [self updateHosts];
@@ -1722,22 +2247,24 @@ index d6ebcfd..d351bee 100644
 +                                           selector:@selector(plRefreshAccessibilitySettings:)
 +                                               name:UIAccessibilityReduceTransparencyStatusDidChangeNotification
 +                                             object:nil];
-+#endif
-+}
-+
+ #endif
+ }
+ 
 +#if !TARGET_OS_TV
 +- (void)plRefreshAccessibilitySettings:(NSNotification *)notification {
 +    [_plHomeBackdrop refreshAppearance];
 +    [_plMatteWeb updateSettings:[self plWebSettings]];
 +}
- #endif
++#endif
 +
 +- (void)dealloc {
 +    [NSNotificationCenter.defaultCenter removeObserver:self];
- }
- 
++}
++
  #if TARGET_OS_TV
-@@ -3017,10 +3128,24 @@ -(void)beginForegroundRefresh
+ -(void)handleCollectionViewLongPress:(UILongPressGestureRecognizer *)gestureRecognizer
+ {
+@@ -3017,10 +3160,25 @@ -(void)beginForegroundRefresh
          [_discMan resetDiscoveryState];
          [_discMan startDiscovery];
          
@@ -1746,6 +2273,7 @@ index d6ebcfd..d351bee 100644
 +        [_plHomeBackdrop refreshAppearance];
 +        [_plMatteWeb updateSettings:[self plWebSettings]];
 +        if (!_plHome.hidden && !_awaitingAccess && !_plWebConnectID.length && !_plRestartStream) {
++            _selectedHost.selectedConnectionRoute = nil;
 +            _selectedHost = nil;
 +        }
 +        // This will refresh the applist when a paired host is selected in the library view
@@ -1762,7 +2290,7 @@ index d6ebcfd..d351bee 100644
      }
  }
  
-@@ -3029,6 +3154,14 @@ -(void)handlePendingShortcutAction:(NSNotification *)notification
+@@ -3029,6 +3187,14 @@ -(void)handlePendingShortcutAction:(NSNotification *)notification
      // Check if we have a pending shortcut action
      AppDelegate* delegate = (AppDelegate*)[UIApplication sharedApplication].delegate;
      if (delegate.pcUuidToLoad != nil) {
@@ -1777,7 +2305,7 @@ index d6ebcfd..d351bee 100644
          // Find the host it corresponds to
          TemporaryHost* matchingHost = nil;
          for (TemporaryHost* host in hostList) {
-@@ -3080,6 +3213,7 @@ - (void)viewDidAppear:(BOOL)animated
+@@ -3080,10 +3246,11 @@ - (void)viewDidAppear:(BOOL)animated
      
  #if !TARGET_OS_TV
      [[self revealViewController] setPrimaryViewController:self];
@@ -1785,7 +2313,12 @@ index d6ebcfd..d351bee 100644
  #endif
      
  #if !TARGET_OS_TV
-@@ -3104,10 +3238,6 @@ - (void)viewDidAppear:(BOOL)animated
+-    if (!_plHome.hidden && !_awaitingAccess && !_plRestartStream) _selectedHost = nil; [self.navigationController setNavigationBarHidden:(!_plHome.hidden || _selectedHost == nil) animated:NO];
++    if (!_plHome.hidden && !_awaitingAccess && !_plRestartStream) { _selectedHost.selectedConnectionRoute = nil; _selectedHost = nil; } [self.navigationController setNavigationBarHidden:(!_plHome.hidden || _selectedHost == nil) animated:NO];
+     if (_selectedHost) {
+         [self.navigationController.view layoutIfNeeded];
+         UIEdgeInsets insets = self.collectionView.adjustedContentInset;
+@@ -3104,10 +3271,6 @@ - (void)viewDidAppear:(BOOL)animated
                                             selector:@selector(plHostDiscoveryChanged:)
                                                 name:@"PLHostDiscoveryChanged"
                                               object:nil];
@@ -1796,7 +2329,7 @@ index d6ebcfd..d351bee 100644
      if (_plRestartStream) {
          void (^restart)(void) = _plRestartStream;
          _plRestartStream = nil;
-@@ -3155,9 +3285,15 @@ - (void)viewDidDisappear:(BOOL)animated
+@@ -3155,9 +3318,15 @@ - (void)viewDidDisappear:(BOOL)animated
      // Purge the box art cache
      [_boxArtCache removeAllObjects];
      

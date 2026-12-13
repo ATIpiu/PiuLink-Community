@@ -770,6 +770,7 @@ impl UdpSocketFactory for SimEndpoint {
                 name: "sim-eth0".into(),
                 ip,
                 if_index: 1,
+                netmask: None,
             }],
             None => Vec::new(),
         }

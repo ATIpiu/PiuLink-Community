@@ -1401,7 +1401,7 @@ public sealed partial class MainWindow : Window
             return await HostEndpoint.ResolveAsync(preferred.Address, cached: null, token: token, useP2p: preferred.UseP2p, progress: progress,
                 tunnelCreated: tunnelCreated, customPort: customPort);
         var endpoint = await HostEndpoint.ResolveAsync(host.InviteLink ?? host.Address, host.Address, token,
-            useP2p: host.InviteLink != null && IsTunnelEndpoint(HostEndpoint.Parse(host.Address, defaultPort).Host), progress: progress,
+            useP2p: false, progress: progress,
             tunnelCreated: tunnelCreated, customPort: customPort);
         if (!allowBonjourRecovery || !OperatingSystem.IsMacOS() || host.InviteLink != null || host.PreferredRouteId != null)
             return endpoint;

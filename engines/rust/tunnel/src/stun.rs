@@ -151,8 +151,13 @@ pub async fn probe_stun_batch(
                     for (idx, txid) in txids.iter().enumerate() {
                         if results[idx].is_none() {
                             if let Some(mapped) = parse_binding_response(&buf[..n], txid) {
-                                results[idx] = Some(mapped);
-                                break;
+                                if mapped.is_ipv6() == targets[idx].is_ipv6()
+                                    && mapped.port() != 0
+                                    && usable(mapped.ip())
+                                {
+                                    results[idx] = Some(mapped);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -222,14 +227,16 @@ pub async fn resolve_ipv4_addr(host: &str, port: u16) -> Option<SocketAddr> {
 pub async fn resolve_ipv6_addr(host: &str, port: u16) -> Option<SocketAddr> {
     let bare = strip_ipv6_brackets(host);
     if let Ok(ip) = bare.parse::<Ipv6Addr>() {
-        return usable(IpAddr::V6(ip)).then_some(SocketAddr::new(IpAddr::V6(ip), port));
+        return crate::net_iface::is_global_ipv6(ip)
+            .then_some(SocketAddr::new(IpAddr::V6(ip), port));
     }
     if let Ok(mut list) = tokio::net::lookup_host((bare, port)).await {
-        if let Some(addr) = list.find(|a| a.is_ipv6() && usable(a.ip())) {
+        if let Some(addr) = list.find(|a| matches!(a.ip(), IpAddr::V6(ip) if crate::net_iface::is_global_ipv6(ip))) {
             return Some(addr);
         }
     }
-    None
+    let sock = bind_direct_dns_v4_socket()?;
+    crate::net_iface::resolve_ipv6_via_direct_dns(&sock, bare, port).await
 }
 
 pub(crate) async fn resolve_extra_stun_v4(extra_stun: &[String], primary_ip: IpAddr) -> Option<SocketAddr> {

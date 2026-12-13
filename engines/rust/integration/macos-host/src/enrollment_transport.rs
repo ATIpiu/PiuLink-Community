@@ -107,6 +107,9 @@ pub(crate) fn local_route(local: HostAddress, remote: HostAddress) -> bool {
                         .any(|(address, mask)| {
                             address == local && same_subnet(local, remote, mask)
                         }))
+                || (is_tailscale_ipv4(local)
+                    && is_tailscale_ipv4(remote)
+                    && tailscale_ipv4_interfaces().contains(&local))
         }
         (SocketAddr::V6(local), SocketAddr::V6(remote)) => {
             (local.ip().is_loopback() && remote.ip().is_loopback())
@@ -123,6 +126,9 @@ pub(crate) fn local_route(local: HostAddress, remote: HostAddress) -> bool {
                             })
                         })
                     }))
+                || (is_tailscale_ipv6(*local.ip())
+                    && is_tailscale_ipv6(*remote.ip())
+                    && tailscale_ipv6_interfaces().contains(local.ip()))
         }
         _ => false,
     }
@@ -132,11 +138,54 @@ pub(crate) fn invitation_addresses(bind: IpAddr) -> Vec<Ipv4Addr> {
     let mut addresses: Vec<_> = private_ipv4_interfaces()
         .into_iter()
         .map(|(address, _)| address)
+        .chain(tailscale_ipv4_interfaces())
         .filter(|&address| bind.is_unspecified() || bind == IpAddr::V4(address))
         .collect();
     addresses.sort_unstable();
     addresses.dedup();
     addresses
+}
+
+fn is_tailscale_ipv4(address: Ipv4Addr) -> bool {
+    let [a, b, ..] = address.octets();
+    a == 100 && (64..=127).contains(&b)
+}
+
+fn is_tailscale_ipv6(address: Ipv6Addr) -> bool {
+    let segments = address.segments();
+    segments[0] == 0xfd7a && segments[1] == 0x115c && segments[2] == 0xa1e0
+}
+
+fn tailscale_ipv4_interfaces() -> Vec<Ipv4Addr> {
+    let Some(list) = InterfaceList::open() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|interface| {
+            let flags = interface.ifa_flags;
+            if flags & libc::IFF_UP as u32 == 0 || flags & libc::IFF_LOOPBACK as u32 != 0 {
+                return None;
+            }
+            let address = unsafe { ipv4_address(interface.ifa_addr) }?;
+            is_tailscale_ipv4(address).then_some(address)
+        })
+        .collect()
+}
+
+fn tailscale_ipv6_interfaces() -> Vec<Ipv6Addr> {
+    let Some(list) = InterfaceList::open() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|interface| {
+            let flags = interface.ifa_flags;
+            if flags & libc::IFF_UP as u32 == 0 || flags & libc::IFF_LOOPBACK as u32 != 0 {
+                return None;
+            }
+            let address = Ipv6Addr::from(unsafe { ipv6_bytes(interface.ifa_addr, false) }?);
+            is_tailscale_ipv6(address).then_some(address)
+        })
+        .collect()
 }
 
 fn private_ipv4_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
@@ -186,22 +235,39 @@ fn ipv6_interface(interface: &libc::ifaddrs) -> Option<(Ipv6Addr, u128, u32)> {
 }
 
 /// Only advertise the address of the physical route used by the paired LAN peer.
-pub(crate) fn wake_mac(local: IpAddr, remote: IpAddr) -> Option<String> {
-    let (IpAddr::V4(local), IpAddr::V4(remote)) = (local, remote) else {
-        return None;
-    };
-    if !local.is_private() || !remote.is_private() {
-        return None;
-    }
+pub(crate) fn wake_mac(local: HostAddress, remote: HostAddress) -> Option<String> {
     let list = InterfaceList::open()?;
-    let inet = list.iter().find(|interface| {
-        private_ipv4_interface(interface)
-            .is_some_and(|(address, mask)| address == local && same_subnet(address, remote, mask))
-    })?;
-    if inet.ifa_name.is_null() {
+    let matched = match (local.with_port(0), remote.with_port(0)) {
+        (SocketAddr::V4(local), SocketAddr::V4(remote)) => {
+            let (local, remote) = (*local.ip(), *remote.ip());
+            if !local.is_private() || !remote.is_private() {
+                return None;
+            }
+            list.iter().find(|interface| {
+                private_ipv4_interface(interface).is_some_and(|(address, mask)| {
+                    address == local && same_subnet(address, remote, mask)
+                })
+            })
+        }
+        (SocketAddr::V6(local), SocketAddr::V6(remote)) => {
+            if !private_ipv6(*local.ip()) || !private_ipv6(*remote.ip()) {
+                return None;
+            }
+            list.iter().find(|interface| {
+                ipv6_interface(interface).is_some_and(|(address, mask, index)| {
+                    address == *local.ip()
+                        && (!address.is_unicast_link_local()
+                            || (local.scope_id() == index && remote.scope_id() == index))
+                        && same_ipv6_subnet(address, *remote.ip(), mask)
+                })
+            })
+        }
+        _ => return None,
+    }?;
+    if matched.ifa_name.is_null() {
         return None;
     }
-    let name = unsafe { CStr::from_ptr(inet.ifa_name) };
+    let name = unsafe { CStr::from_ptr(matched.ifa_name) };
     let address = list.iter().find_map(|link| {
         if link.ifa_name.is_null() || unsafe { CStr::from_ptr(link.ifa_name) } != name {
             return None;

@@ -12,6 +12,7 @@ pub struct V4IfaceAddr {
     pub name: String,
     pub ip: Ipv4Addr,
     pub if_index: u32,
+    pub netmask: Option<Ipv4Addr>,
 }
 
 #[derive(Clone, Debug)]
@@ -28,7 +29,9 @@ pub(crate) struct PhysicalInterfaces {
 }
 
 pub(crate) fn is_global_ipv6(ip: Ipv6Addr) -> bool {
-    ip.octets()[0] >> 5 == 1
+    let segs = ip.segments();
+    // 2000::/3 global unicast, excluding RFC 5180 benchmarking/Fake-IP 2001:2::/48.
+    (segs[0] >> 13) == 1 && !(segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
 }
 
 pub(crate) fn usable(ip: IpAddr) -> bool {
@@ -97,8 +100,58 @@ pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
     ) {
         return true;
     }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ENOBUFS
+                | libc::EMSGSIZE
+                | libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::ENETDOWN
+                | libc::EHOSTDOWN
+        )
+    ) {
+        return true;
+    }
     #[cfg(windows)]
     if matches!(err.raw_os_error(), Some(10054 | 10040 | 10051 | 10065)) {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn is_transient_udp_send_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ENOBUFS
+                | libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::ENETDOWN
+                | libc::EHOSTDOWN
+                | libc::EMSGSIZE
+                | libc::EADDRNOTAVAIL
+        )
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        err.raw_os_error(),
+        Some(10055 | 10054 | 10040 | 10051 | 10065 | 10049)
+    ) {
         return true;
     }
     false
@@ -356,6 +409,42 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn apple_ipv6_addr_flags(ioctl_fd: i32, ifname: &str, sin6: &libc::sockaddr_in6) -> Option<u32> {
+    if ioctl_fd < 0 || ifname.is_empty() || ifname.len() >= libc::IFNAMSIZ {
+        return None;
+    }
+    // Verified against Darwin <netinet6/in6_var.h>:
+    // SIOCGIFAFLAG_IN6 = _IOWR('i', 73, struct in6_ifreq) = 0xc1206949,
+    // sizeof(struct in6_ifreq) = 288, ifr_name @ 0..16, ifru_addr / ifru_flags6 @ 16.
+    const SIOCGIFAFLAG_IN6: libc::c_ulong = 0xc120_6949;
+    #[repr(C)]
+    union In6Ifru {
+        addr: libc::sockaddr_in6,
+        flags6: i32,
+        _pad: [u8; 272],
+    }
+    #[repr(C)]
+    struct In6Ifreq {
+        ifr_name: [u8; 16],
+        ifr_ifru: In6Ifru,
+    }
+    const { assert!(std::mem::size_of::<In6Ifreq>() == 288); }
+
+    let mut req = In6Ifreq {
+        ifr_name: [0u8; 16],
+        ifr_ifru: In6Ifru { _pad: [0u8; 272] },
+    };
+    req.ifr_name[..ifname.len()].copy_from_slice(ifname.as_bytes());
+    req.ifr_ifru.addr = *sin6;
+    let rc = unsafe { libc::ioctl(ioctl_fd, SIOCGIFAFLAG_IN6, &mut req) };
+    if rc == 0 {
+        Some(unsafe { req.ifr_ifru.flags6 } as u32)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
     #[cfg(windows)]
     {
@@ -364,7 +453,12 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
             ipv4: addrs
                 .ipv4
                 .into_iter()
-                .map(|(name, ip, if_index)| V4IfaceAddr { name, ip, if_index })
+                .map(|(name, ip, if_index)| V4IfaceAddr {
+                    name,
+                    ip,
+                    if_index,
+                    netmask: None,
+                })
                 .collect(),
             ipv6: addrs
                 .ipv6
@@ -373,7 +467,135 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
                 .collect(),
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        // Darwin <netinet6/in6_var.h> IN6_IFF_* bitmask values.
+        const IN6_IFF_ANYCAST: u32 = 0x0001;
+        const IN6_IFF_TENTATIVE: u32 = 0x0002;
+        const IN6_IFF_DUPLICATED: u32 = 0x0004;
+        const IN6_IFF_DETACHED: u32 = 0x0008;
+        const IN6_IFF_DEPRECATED: u32 = 0x0010;
+        const IN6_IFF_UNUSABLE: u32 =
+            IN6_IFF_ANYCAST | IN6_IFF_TENTATIVE | IN6_IFF_DUPLICATED | IN6_IFF_DETACHED;
+
+        let mut out = PhysicalInterfaces::default();
+        let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
+        if unsafe { libc::getifaddrs(&mut ifaddrs) } != 0 || ifaddrs.is_null() {
+            return out;
+        }
+        let ioctl_fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+
+        let mut seen_v4 = HashSet::new();
+        let mut seen_v6 = HashSet::new();
+        let mut v6_with_dep: Vec<(bool, V6IfaceAddr)> = Vec::new();
+        let up_running = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
+        let loopback = libc::IFF_LOOPBACK as u32;
+
+        let mut cur = ifaddrs;
+        while !cur.is_null() {
+            let ifa = unsafe { &*cur };
+            cur = ifa.ifa_next;
+            if ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() {
+                continue;
+            }
+            if (ifa.ifa_flags & up_running) != up_running || (ifa.ifa_flags & loopback) != 0 {
+                continue;
+            }
+            let Ok(name) = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_str() else {
+                continue;
+            };
+            if !physical(name) {
+                continue;
+            }
+            let if_index = apple_if_index(name);
+            if if_index == 0 {
+                continue;
+            }
+            let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
+            if family == libc::AF_INET {
+                let sin = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                let netmask = if !ifa.ifa_netmask.is_null()
+                    && unsafe { (*ifa.ifa_netmask).sa_family as i32 } == libc::AF_INET
+                {
+                    let mask_sin = unsafe { &*(ifa.ifa_netmask.cast::<libc::sockaddr_in>()) };
+                    let mask = Ipv4Addr::from(u32::from_be(mask_sin.sin_addr.s_addr));
+                    (!mask.is_unspecified()).then_some(mask)
+                } else {
+                    None
+                };
+                if usable(IpAddr::V4(ip)) && seen_v4.insert((name.to_owned(), ip)) {
+                    out.ipv4.push(V4IfaceAddr {
+                        name: name.to_owned(),
+                        ip,
+                        if_index,
+                        netmask,
+                    });
+                }
+            } else if family == libc::AF_INET6 {
+                let sin6 = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in6>()) };
+                let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                if !usable(IpAddr::V6(ip)) {
+                    continue;
+                }
+                let mut deprecated = false;
+                if let Some(flags6) = apple_ipv6_addr_flags(ioctl_fd, name, sin6) {
+                    if (flags6 & IN6_IFF_UNUSABLE) != 0 {
+                        continue;
+                    }
+                    deprecated = (flags6 & IN6_IFF_DEPRECATED) != 0;
+                }
+                if seen_v6.insert((name.to_owned(), ip)) {
+                    v6_with_dep.push((
+                        deprecated,
+                        V6IfaceAddr {
+                            name: name.to_owned(),
+                            ip,
+                            if_index,
+                        },
+                    ));
+                }
+            }
+        }
+
+        if ioctl_fd >= 0 {
+            unsafe { libc::close(ioctl_fd) };
+        }
+        unsafe { libc::freeifaddrs(ifaddrs) };
+
+        let iface_rank = |name: &str| -> u8 {
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("en") {
+                0
+            } else if lower.starts_with("pdp_ip") {
+                2
+            } else {
+                1
+            }
+        };
+        out.ipv4.sort_by(|a, b| {
+            (iface_rank(&a.name), &a.name, a.ip).cmp(&(iface_rank(&b.name), &b.name, b.ip))
+        });
+        v6_with_dep.sort_by(|(da, a), (db, b)| {
+            (
+                u8::from(!is_global_ipv6(a.ip)),
+                u8::from(*da),
+                iface_rank(&a.name),
+                &a.name,
+                a.ip,
+            )
+                .cmp(&(
+                    u8::from(!is_global_ipv6(b.ip)),
+                    u8::from(*db),
+                    iface_rank(&b.name),
+                    &b.name,
+                    b.ip,
+                ))
+        });
+        out.ipv6 = v6_with_dep.into_iter().map(|(_, item)| item).collect();
+        out
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
     {
         let mut out = PhysicalInterfaces::default();
         let Net::Ifs(ifs) = Net::new(None) else {
@@ -386,9 +608,6 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
             if !physical(&name) {
                 continue;
             }
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            let if_index = apple_if_index(&name);
-            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             let if_index = 0u32;
             for net_addr in entry.addrs() {
                 match net_addr.addr() {
@@ -397,6 +616,7 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
                             name: name.clone(),
                             ip,
                             if_index,
+                            netmask: None,
                         });
                     }
                     IpAddr::V6(ip) if usable(IpAddr::V6(ip)) && seen_v6.insert((name.clone(), ip)) => {
@@ -525,7 +745,143 @@ pub(crate) fn default_ipv4_gateway() -> Option<Ipv4Addr> {
         }
         None
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+    #[cfg(target_os = "macos")]
+    {
+        // Verified against Darwin <net/route.h> & <sys/sysctl.h>.
+        const NET_RT_FLAGS: libc::c_int = 2;
+        const RTF_UP: i32 = 0x1;
+        const RTF_GATEWAY: i32 = 0x2;
+        const RTAX_DST: usize = 0;
+        const RTAX_GATEWAY: usize = 1;
+        const RTAX_NETMASK: usize = 2;
+        const RTAX_MAX: usize = 8;
+        const RT_MSGHDR_LEN: usize = 92;
+
+        let mut mib: [libc::c_int; 6] = [
+            libc::CTL_NET,
+            libc::PF_ROUTE,
+            0,
+            libc::AF_INET,
+            NET_RT_FLAGS,
+            RTF_GATEWAY,
+        ];
+        let mut needed: libc::size_t = 0;
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                std::ptr::null_mut(),
+                &mut needed,
+                std::ptr::null_mut(),
+                0,
+            )
+        } != 0
+            || needed < RT_MSGHDR_LEN
+        {
+            return None;
+        }
+        let mut buf = vec![0u8; needed + 1024];
+        let mut len = buf.len();
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } != 0
+        {
+            return None;
+        }
+        buf.truncate(len);
+
+        let roundup = |sa_len: usize| -> usize {
+            if sa_len > 0 {
+                1 + ((sa_len - 1) | 3)
+            } else {
+                4
+            }
+        };
+
+        let mut fallback: Option<Ipv4Addr> = None;
+        let mut off = 0usize;
+        while off + RT_MSGHDR_LEN <= buf.len() {
+            let msglen = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
+            if msglen < RT_MSGHDR_LEN || off + msglen > buf.len() {
+                break;
+            }
+            let rtm_index = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+            let rtm_flags =
+                i32::from_ne_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]);
+            let rtm_addrs =
+                i32::from_ne_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]]);
+            let rec_end = off + msglen;
+            let mut sp = off + RT_MSGHDR_LEN;
+            let mut dst: Option<&[u8]> = None;
+            let mut gw: Option<&[u8]> = None;
+            let mut mask: Option<&[u8]> = None;
+            for idx in 0..RTAX_MAX {
+                if (rtm_addrs & (1 << idx)) == 0 {
+                    continue;
+                }
+                if sp + 2 > rec_end {
+                    break;
+                }
+                let sa_len = buf[sp] as usize;
+                let step = roundup(sa_len);
+                let end = (sp + sa_len.max(2)).min(rec_end);
+                let slice = &buf[sp..end];
+                match idx {
+                    RTAX_DST => dst = Some(slice),
+                    RTAX_GATEWAY => gw = Some(slice),
+                    RTAX_NETMASK => mask = Some(slice),
+                    _ => {}
+                }
+                sp = sp.saturating_add(step);
+            }
+            if (rtm_flags & (RTF_UP | RTF_GATEWAY)) == (RTF_UP | RTF_GATEWAY) {
+                if let (Some(d), Some(g)) = (dst, gw) {
+                    let dst_is_default = d.len() >= 8
+                        && d[1] as i32 == libc::AF_INET
+                        && d[4..8] == [0, 0, 0, 0];
+                    let mask_is_default = match mask {
+                        None => true,
+                        Some(m) if m[0] == 0 => true,
+                        Some(m) if m.len() >= 8 => m[4..8] == [0, 0, 0, 0],
+                        Some(m) => m[4..].iter().all(|&b| b == 0),
+                    };
+                    if dst_is_default && mask_is_default && g.len() >= 8 && g[1] as i32 == libc::AF_INET {
+                        let gw_ip = Ipv4Addr::new(g[4], g[5], g[6], g[7]);
+                        if !gw_ip.is_unspecified() && !gw_ip.is_loopback() {
+                            let mut name_buf = [0 as libc::c_char; libc::IF_NAMESIZE];
+                            let is_phys = if rtm_index != 0 {
+                                let p = unsafe {
+                                    libc::if_indextoname(rtm_index as u32, name_buf.as_mut_ptr())
+                                };
+                                !p.is_null()
+                                    && unsafe { std::ffi::CStr::from_ptr(p) }
+                                        .to_str()
+                                        .is_ok_and(physical)
+                            } else {
+                                false
+                            };
+                            if is_phys {
+                                return Some(gw_ip);
+                            }
+                            if fallback.is_none() {
+                                fallback = Some(gw_ip);
+                            }
+                        }
+                    }
+                }
+            }
+            off += msglen;
+        }
+        fallback
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]
     {
         None
     }
@@ -536,7 +892,7 @@ const DIRECT_DNS_WAVES: &[(&[Ipv4Addr], u64)] = &[
     (&[Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)], 900),
 ];
 
-pub(crate) fn encode_dns_a_query(host: &str, txid: u16) -> Option<Vec<u8>> {
+pub(crate) fn encode_dns_query(host: &str, txid: u16, qtype: u16) -> Option<Vec<u8>> {
     let trimmed = host.trim().trim_end_matches('.');
     if trimmed.is_empty() || trimmed.len() > 253 {
         return None;
@@ -556,9 +912,13 @@ pub(crate) fn encode_dns_a_query(host: &str, txid: u16) -> Option<Vec<u8>> {
         pkt.extend_from_slice(label.as_bytes());
     }
     pkt.push(0);
-    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(&qtype.to_be_bytes());
     pkt.extend_from_slice(&1u16.to_be_bytes());
     Some(pkt)
+}
+
+pub(crate) fn encode_dns_a_query(host: &str, txid: u16) -> Option<Vec<u8>> {
+    encode_dns_query(host, txid, 1)
 }
 
 fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
@@ -635,6 +995,96 @@ fn matches_dns_request(packet: &[u8], query: &[u8], peer: SocketAddr, servers: &
     peer.port() == 53 && servers.contains(peer.ip()) &&
         packet.get(4..6) == Some(&[0, 1]) &&
         packet.get(12..query.len()).is_some_and(|question| question.eq_ignore_ascii_case(&query[12..]))
+}
+
+pub(crate) fn parse_dns_aaaa_response(pkt: &[u8], txid: u16) -> Option<Ipv6Addr> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    if u16::from_be_bytes([pkt[0], pkt[1]]) != txid {
+        return None;
+    }
+    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+    if (flags & 0x8000) == 0 || (flags & 0x000f) != 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        pos = skip_dns_name(pkt, pos)?;
+        pos = pos.checked_add(4)?;
+        if pos > pkt.len() {
+            return None;
+        }
+    }
+    for _ in 0..ancount {
+        pos = skip_dns_name(pkt, pos)?;
+        if pos + 10 > pkt.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
+        let rclass = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]);
+        let rdlength = u16::from_be_bytes([pkt[pos + 8], pkt[pos + 9]]) as usize;
+        pos += 10;
+        let rdata_end = pos.checked_add(rdlength)?;
+        if rdata_end > pkt.len() {
+            return None;
+        }
+        if rtype == 28 && rclass == 1 && rdlength == 16 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&pkt[pos..pos + 16]);
+            let ip = Ipv6Addr::from(octets);
+            if is_global_ipv6(ip) {
+                return Some(ip);
+            }
+        }
+        pos = rdata_end;
+    }
+    None
+}
+
+pub(crate) async fn resolve_ipv6_via_direct_dns(
+    sock: &tokio::net::UdpSocket,
+    host: &str,
+    port: u16,
+) -> Option<SocketAddr> {
+    let mut txid_bytes = [0u8; 2];
+    rand::thread_rng().fill_bytes(&mut txid_bytes);
+    let txid = u16::from_be_bytes(txid_bytes);
+    let query = encode_dns_query(host, txid, 28)?;
+    let mut buf = [0u8; 512];
+    for &(servers, wait_ms) in DIRECT_DNS_WAVES {
+        let mut sent_any = false;
+        for &dns_ip in servers {
+            if sock.send_to(&query, SocketAddr::from((dns_ip, 53))).await.is_ok() {
+                sent_any = true;
+            }
+        }
+        if !sent_any {
+            continue;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await {
+                Ok(Ok((n, peer))) => {
+                    if !matches_dns_request(&buf[..n], &query, peer, servers) {
+                        continue;
+                    }
+                    if let Some(ip) = parse_dns_aaaa_response(&buf[..n], txid) {
+                        return Some(SocketAddr::new(IpAddr::V6(ip), port));
+                    }
+                }
+                Ok(Err(ref err)) if is_transient_udp_recv_error(err) => continue,
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    }
+    None
 }
 
 pub(crate) async fn resolve_ipv4_via_direct_dns(

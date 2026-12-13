@@ -38,7 +38,6 @@ const MAX_CANDIDATES: usize = 24;
 const MAX_SIGNAL_BODY: u64 = 8192;
 pub const DEFAULT_SERVICE: &str = "https://atipiu.org:8443/piulink/";
 const STUN_PROBE_DELAYS_MS: &[u64] = &[350, 500, 700, 900];
-const DUAL_STACK_V4_STAGGER: Duration = Duration::from_millis(800);
 
 fn ice_debug_enabled() -> bool {
     std::env::var_os("PIULINK_ICE_DEBUG").is_some_and(|v| v != "0" && !v.is_empty())
@@ -908,76 +907,105 @@ async fn exchange_and_connect(
     };
     let deadline = tokio::time::Instant::now() + check_timeout;
 
-    let mut set: tokio::task::JoinSet<(
-        usize,
-        Result<(Arc<dyn Conn + Send + Sync>, SocketAddr, SocketAddr), String>,
-    )> = tokio::task::JoinSet::new();
-
-    for (idx, slot) in active_slots.iter().enumerate() {
-        let agent = slot.agent.clone();
-        let r_user = remote.user.clone();
-        let r_pwd = remote.password.clone();
-        let expected_v6 = slot.expected_v6;
-        set.spawn(async move {
-            if stagger_v4 && expected_v6 == Some(false) {
-                tokio::time::sleep(DUAL_STACK_V4_STAGGER).await;
-            }
-            let (_stop, cancel) = mpsc::channel::<()>(1);
-            let conn_res = match role {
-                Role::Source => agent
-                    .dial(cancel, r_user, r_pwd)
-                    .await
-                    .map(|c| c as Arc<dyn Conn + Send + Sync>),
-                Role::Host => agent
-                    .accept(cancel, r_user, r_pwd)
-                    .await
-                    .map(|c| c as Arc<dyn Conn + Send + Sync>),
-            };
-            let mapped = conn_res
-                .map_err(|e| e.to_string())
-                .and_then(|conn| {
-                    let local = conn
-                        .local_addr()
-                        .map_err(|e| format!("missing local ICE addr: {e}"))?;
-                    let peer = conn
-                        .remote_addr()
-                        .ok_or_else(|| "missing selected UDP pair".to_string())?;
-                    Ok((conn, local, peer))
-                });
-            (idx, mapped)
-        });
-    }
-
-    let mut winner: Option<(usize, Arc<dyn Conn + Send + Sync>, SocketAddr, SocketAddr)> = None;
-    let mut last_err: Option<String> = None;
-    let mut timed_out = false;
-
-    while winner.is_none() && !set.is_empty() {
-        let next = tokio::time::timeout_at(deadline, set.join_next()).await;
-        match next {
-            Err(_) => {
-                timed_out = true;
-                break;
-            }
-            Ok(None) => break,
-            Ok(Some(Err(join_err))) => {
-                last_err = Some(join_err.to_string());
-            }
-            Ok(Some(Ok((idx, Ok((conn, local, peer)))))) => {
-                winner = Some((idx, conn, local, peer));
-                break;
-            }
-            Ok(Some(Ok((_idx, Err(err))))) => {
-                last_err = Some(err);
-            }
+    let run_wave = |wave_slots: &[AgentSlot],
+                    wave_deadline: tokio::time::Instant,
+                    r_user_base: &str,
+                    r_pwd_base: &str| {
+        let mut set: tokio::task::JoinSet<(
+            usize,
+            Result<(Arc<dyn Conn + Send + Sync>, SocketAddr, SocketAddr), String>,
+        )> = tokio::task::JoinSet::new();
+        for (idx, slot) in wave_slots.iter().enumerate() {
+            let agent = slot.agent.clone();
+            let r_user = r_user_base.to_owned();
+            let r_pwd = r_pwd_base.to_owned();
+            set.spawn(async move {
+                let (_stop, cancel) = mpsc::channel::<()>(1);
+                let conn_res = match role {
+                    Role::Source => agent
+                        .dial(cancel, r_user, r_pwd)
+                        .await
+                        .map(|c| c as Arc<dyn Conn + Send + Sync>),
+                    Role::Host => agent
+                        .accept(cancel, r_user, r_pwd)
+                        .await
+                        .map(|c| c as Arc<dyn Conn + Send + Sync>),
+                };
+                let mapped = conn_res
+                    .map_err(|e| e.to_string())
+                    .and_then(|conn| {
+                        let local = conn
+                            .local_addr()
+                            .map_err(|e| format!("missing local ICE addr: {e}"))?;
+                        let peer = conn
+                            .remote_addr()
+                            .ok_or_else(|| "missing selected UDP pair".to_string())?;
+                        Ok((conn, local, peer))
+                    });
+                (idx, mapped)
+            });
         }
-    }
+        async move {
+            let mut winner: Option<(usize, Arc<dyn Conn + Send + Sync>, SocketAddr, SocketAddr)> =
+                None;
+            let mut last_err: Option<String> = None;
+            let mut timed_out = false;
+            while winner.is_none() && !set.is_empty() {
+                match tokio::time::timeout_at(wave_deadline, set.join_next()).await {
+                    Err(_) => {
+                        timed_out = true;
+                        break;
+                    }
+                    Ok(None) => break,
+                    Ok(Some(Err(join_err))) => {
+                        last_err = Some(join_err.to_string());
+                    }
+                    Ok(Some(Ok((idx, Ok((conn, local, peer)))))) => {
+                        winner = Some((idx, conn, local, peer));
+                        break;
+                    }
+                    Ok(Some(Ok((_idx, Err(err))))) => {
+                        last_err = Some(err);
+                    }
+                }
+            }
+            set.abort_all();
+            (winner, last_err, timed_out)
+        }
+    };
 
-    set.abort_all();
+    let (mut active_slots, winner, last_err, timed_out) = if stagger_v4 {
+        // Prefer IPv6 first, then close IPv6 cleanly before dialing IPv4 so Host and Source
+        // never suffer dual-stack split-brain nomination across separate family agents.
+        let (v6_slots, other_slots): (Vec<_>, Vec<_>) = active_slots
+            .into_iter()
+            .partition(|s| s.expected_v6 == Some(true));
+        let v6_budget = Duration::from_secs(3).min(check_timeout / 2);
+        let v6_deadline = (tokio::time::Instant::now() + v6_budget).min(deadline);
+        let (v6_winner, v6_err, v6_timeout) =
+            run_wave(&v6_slots, v6_deadline, &remote.user, &remote.password).await;
+        if v6_winner.is_some() || other_slots.is_empty() {
+            for slot in other_slots {
+                slot.close().await;
+            }
+            (v6_slots, v6_winner, v6_err, v6_timeout)
+        } else {
+            for slot in v6_slots {
+                slot.close().await;
+            }
+            let (v4_winner, v4_err, v4_timeout) =
+                run_wave(&other_slots, deadline, &remote.user, &remote.password).await;
+            (other_slots, v4_winner, v4_err.or(v6_err), v4_timeout)
+        }
+    } else {
+        let (winner, last_err, timed_out) =
+            run_wave(&active_slots, deadline, &remote.user, &remote.password).await;
+        (active_slots, winner, last_err, timed_out)
+    };
 
     if let Some((win_idx, connection, local, peer)) = winner {
         let mut winning_slot = None;
-        for (idx, slot) in active_slots.into_iter().enumerate() {
+        for (idx, slot) in active_slots.drain(..).enumerate() {
             if idx == win_idx {
                 winning_slot = Some(slot);
             } else {
@@ -1042,12 +1070,16 @@ async fn exchange(
                 .send(payload.as_slice());
             match res {
                 Ok(res) if res.status() == 200 => {
-                    return res
+                    match res
                         .into_body()
                         .into_with_config()
                         .limit(MAX_SIGNAL_BODY)
                         .read_json()
-                        .map_err(|e| format!("invalid signaling response: {e}"));
+                    {
+                        Ok(desc) => return Ok(desc),
+                        Err(ureq::Error::Timeout(_) | ureq::Error::Io(_)) => {}
+                        Err(e) => return Err(format!("invalid signaling response: {e}")),
+                    }
                 }
                 Ok(res) if res.status() == 204 => {}
                 Err(ureq::Error::StatusCode(502 | 503 | 504)) => {}
@@ -1154,21 +1186,7 @@ fn physical(name: &str) -> bool {
 struct ResilientUdpSocket(tokio::net::UdpSocket);
 
 fn is_transient_udp_recv_error(err: &io::Error) -> bool {
-    if matches!(
-        err.kind(),
-        io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::Interrupted
-            | io::ErrorKind::WouldBlock
-    ) {
-        return true;
-    }
-    #[cfg(windows)]
-    if matches!(err.raw_os_error(), Some(10054 | 10040 | 10051 | 10065)) {
-        return true;
-    }
-    false
+    crate::net_iface::is_transient_udp_recv_error(err)
 }
 
 #[async_trait::async_trait]
@@ -1198,11 +1216,19 @@ impl Conn for ResilientUdpSocket {
     }
 
     async fn send(&self, buf: &[u8]) -> webrtc_util::Result<usize> {
-        Ok(self.0.send(buf).await?)
+        match self.0.send(buf).await {
+            Ok(n) => Ok(n),
+            Err(ref err) if crate::net_iface::is_transient_udp_send_error(err) => Ok(0),
+            Err(err) => Err(err.into()),
+        }
     }
 
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> webrtc_util::Result<usize> {
-        Ok(self.0.send_to(buf, target).await?)
+        match self.0.send_to(buf, target).await {
+            Ok(n) => Ok(n),
+            Err(ref err) if crate::net_iface::is_transient_udp_send_error(err) => Ok(0),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn local_addr(&self) -> webrtc_util::Result<SocketAddr> {
@@ -1530,7 +1556,7 @@ fn probe_default_local_ipv4(target: SocketAddr) -> Option<Ipv4Addr> {
 }
 
 fn is_global_ipv6(ip: Ipv6Addr) -> bool {
-    ip.octets()[0] >> 5 == 1
+    crate::net_iface::is_global_ipv6(ip)
 }
 
 fn usable(ip: IpAddr) -> bool {
@@ -1623,14 +1649,6 @@ fn set_apple_bound_if_v6(fd: i32, if_index: u32) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn apple_if_index(name: &str) -> u32 {
-    let Ok(cstr) = std::ffi::CString::new(name) else {
-        return 0;
-    };
-    unsafe { libc::if_nametoindex(cstr.as_ptr()) }
-}
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 async fn resolve_stun_ipv4_apple_iface(
     host: &str,
     port: u16,
@@ -1648,33 +1666,19 @@ async fn resolve_stun_ipv4_apple_iface(
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 async fn setup_apple_physical_mux(stun_host: Option<&str>) -> Result<AppleMuxSetup, String> {
     use std::os::fd::AsRawFd;
-    let Net::Ifs(ifs) = Net::new(None) else {
-        return Err("unable to enumerate Apple interfaces".into());
-    };
-    let mut v4_candidates: Vec<(String, Ipv4Addr, u32)> = Vec::new();
-    let mut v6_candidates: Vec<(String, Ipv6Addr, u32)> = Vec::new();
-    for entry in ifs {
-        let name = entry.name().to_owned();
-        if !physical(&name) {
-            continue;
-        }
-        let if_index = apple_if_index(&name);
-        if if_index == 0 {
-            continue;
-        }
-        for net_addr in entry.addrs() {
-            match net_addr.addr() {
-                IpAddr::V4(ip) if usable(IpAddr::V4(ip)) => {
-                    v4_candidates.push((name.clone(), ip, if_index));
-                }
-                IpAddr::V6(ip) if usable(IpAddr::V6(ip)) => {
-                    v6_candidates.push((name.clone(), ip, if_index));
-                }
-                _ => {}
-            }
-        }
-    }
-    v6_candidates.sort_by_key(|(_, ip, _)| u8::from(!is_global_ipv6(*ip)));
+    let phys = crate::net_iface::enumerate_physical_interfaces();
+    let v4_candidates: Vec<(String, Ipv4Addr, u32)> = phys
+        .ipv4
+        .into_iter()
+        .filter(|i| i.if_index != 0)
+        .map(|i| (i.name, i.ip, i.if_index))
+        .collect();
+    let v6_candidates: Vec<(String, Ipv6Addr, u32)> = phys
+        .ipv6
+        .into_iter()
+        .filter(|i| i.if_index != 0)
+        .map(|i| (i.name, i.ip, i.if_index))
+        .collect();
 
     let stun_server = if let Some(host) = stun_host {
         resolve_stun_ipv4(host, 3478).await

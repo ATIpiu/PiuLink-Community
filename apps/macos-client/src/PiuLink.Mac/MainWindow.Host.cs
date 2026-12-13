@@ -1420,7 +1420,11 @@ public sealed partial class MainWindow
         {
             var (preferred, additional) = MacHostRuntime.GetConnectionAddresses();
             var allIps = preferred.Concat(additional).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            var tailscaleIps = allIps.Where(ip => ip.StartsWith("100.", StringComparison.Ordinal)).ToArray();
+            var tailscaleIps = allIps.Where(ip =>
+            {
+                try { return new PiuLink.Client.Core.Networking.HostEndpoint(ip, MacHostPortConfig.DefaultHttpPort).IsTailscaleAddress; }
+                catch (ArgumentException) { return false; }
+            }).ToArray();
             privateNetStatus.Text = tailscaleIps.Length > 0
                 ? $"检测到私有组网（Tailscale / CGNAT）地址：{string.Join(" · ", tailscaleIps)}"
                 : allIps.Length > 0
@@ -1525,7 +1529,11 @@ public sealed partial class MainWindow
         {
             var (preferred, additional) = MacHostRuntime.GetConnectionAddresses();
             var allIps = preferred.Concat(additional).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            var tailscaleIps = allIps.Where(ip => ip.StartsWith("100.", StringComparison.Ordinal)).ToArray();
+            var tailscaleIps = allIps.Where(ip =>
+            {
+                try { return new PiuLink.Client.Core.Networking.HostEndpoint(ip, MacHostPortConfig.DefaultHttpPort).IsTailscaleAddress; }
+                catch (ArgumentException) { return false; }
+            }).ToArray();
             string inboxPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "PiuLink");
             string currentLang = File.Exists(langPath) ? File.ReadAllText(langPath).Trim() : "system";
             if (currentLang is not ("system" or "zh-CN" or "zh-TW" or "en-US")) currentLang = "system";

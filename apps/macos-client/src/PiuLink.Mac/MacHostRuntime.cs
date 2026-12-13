@@ -1040,6 +1040,16 @@ internal sealed class MacHostRuntime : IDisposable
         return state;
     }
 
+    internal async Task<MacHostInviteState> RenewExternalInviteAsync(Guid invitation, CancellationToken cancellationToken)
+    {
+        if (invitation == Guid.Empty) throw new ArgumentException("无效的邀请标识。", nameof(invitation));
+        var state = await UpdateInvitesAsync(request => $"invite-renew {request:D} {invitation:D}", false, cancellationToken)
+            .ConfigureAwait(false);
+        if (state.Invitation is not { IsExternal: true } renewed || renewed.Id != invitation)
+            throw new IOException("主机未确认续期外部 P2P 邀请。");
+        return state;
+    }
+
     internal async Task<MacHostInviteState> RevokeInviteAsync(Guid invitation, CancellationToken cancellationToken)
     {
         if (invitation == Guid.Empty) throw new ArgumentException("无效的邀请标识。", nameof(invitation));

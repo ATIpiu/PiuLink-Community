@@ -275,11 +275,69 @@ fn parse_literal_socket_addr(host: &str, port: u16) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, port))
 }
 
+#[cfg(target_vendor = "apple")]
+fn apple_resolve_ipv4_nat64(ip: std::net::Ipv4Addr, port: u16) -> Vec<SocketAddr> {
+    let Ok(c_host) = std::ffi::CString::new(ip.to_string()) else {
+        return Vec::new();
+    };
+    let Ok(c_port) = std::ffi::CString::new(port.to_string()) else {
+        return Vec::new();
+    };
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    hints.ai_family = libc::AF_UNSPEC;
+    hints.ai_socktype = libc::SOCK_STREAM;
+    hints.ai_flags = libc::AI_ADDRCONFIG;
+    let mut res: *mut libc::addrinfo = std::ptr::null_mut();
+    let rc = unsafe { libc::getaddrinfo(c_host.as_ptr(), c_port.as_ptr(), &hints, &mut res) };
+    if rc != 0 || res.is_null() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur = res;
+    while !cur.is_null() {
+        let info = unsafe { &*cur };
+        cur = info.ai_next;
+        if info.ai_addr.is_null() {
+            continue;
+        }
+        if info.ai_family == libc::AF_INET6
+            && (info.ai_addrlen as usize) >= std::mem::size_of::<libc::sockaddr_in6>()
+        {
+            let sin6 = unsafe { &*(info.ai_addr.cast::<libc::sockaddr_in6>()) };
+            let v6 = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            let sa = SocketAddr::V6(SocketAddrV6::new(v6, port, sin6.sin6_flowinfo, sin6.sin6_scope_id));
+            if !out.contains(&sa) {
+                out.push(sa);
+            }
+        } else if info.ai_family == libc::AF_INET
+            && (info.ai_addrlen as usize) >= std::mem::size_of::<libc::sockaddr_in>()
+        {
+            let sin = unsafe { &*(info.ai_addr.cast::<libc::sockaddr_in>()) };
+            let v4 = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            let sa = SocketAddr::new(IpAddr::V4(v4), port);
+            if !out.contains(&sa) {
+                out.push(sa);
+            }
+        }
+    }
+    unsafe { libc::freeaddrinfo(res) };
+    out
+}
+
 fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
     if port == 0 {
         return Err("invalid Host port".into());
     }
     if let Some(addr) = parse_literal_socket_addr(host, port) {
+        #[cfg(target_vendor = "apple")]
+        if let SocketAddr::V4(v4) = addr {
+            if !v4.ip().is_loopback() {
+                let synthesized = apple_resolve_ipv4_nat64(*v4.ip(), port);
+                if !synthesized.is_empty() {
+                    return connect_resolved(&synthesized, timeout);
+                }
+            }
+        }
         return connect_resolved(&[addr], timeout);
     }
     if host.is_empty()
