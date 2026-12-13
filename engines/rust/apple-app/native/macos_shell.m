@@ -31,6 +31,7 @@
 @property(nonatomic, assign) BOOL tornDown;
 @property(nonatomic, assign) NSUInteger recoveryCount;
 @property(nonatomic, strong) NSTimer *pollTimer;
+@property(nonatomic, strong) NSStatusItem *statusItem;
 - (void)handleScriptMessage:(WKScriptMessage *)message;
 - (void)teardown;
 @end
@@ -232,6 +233,16 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     self.allowsInitialBlank = YES;
     self.currentNavigation = [self.webView loadHTMLString:self.markup baseURL:nil];
 
+    [self installStatusItem];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self
+                                                     selector:@selector(workspaceDidWake:)
+                                                         name:NSWorkspaceScreensDidWakeNotification
+                                                       object:nil];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self
+                                                     selector:@selector(workspaceDidWake:)
+                                                         name:NSWorkspaceSessionDidBecomeActiveNotification
+                                                       object:nil];
+
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 
@@ -244,6 +255,59 @@ static PLRustMacShell *gActiveRustMacShell = nil;
             [strong pushRustState];
         }
     }];
+}
+
+- (void)installStatusItem {
+    if (self.statusItem) return;
+    self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    if (self.statusItem.button) {
+        self.statusItem.button.title = @"PiuLink";
+        if (@available(macOS 11.0, *)) {
+            NSImage *img = [NSImage imageWithSystemSymbolName:@"display.2" accessibilityDescription:@"PiuLink"];
+            if (img) {
+                img.template = YES;
+                self.statusItem.button.image = img;
+                self.statusItem.button.title = @"";
+            }
+        }
+    }
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"PiuLink"];
+    [menu addItemWithTitle:@"打开 PiuLink 主界面" action:@selector(showMainWindowFromTray:) keyEquivalent:@""];
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItemWithTitle:@"退出 PiuLink" action:@selector(terminate:) keyEquivalent:@"q"];
+    for (NSMenuItem *item in menu.itemArray) {
+        if (item.action == @selector(showMainWindowFromTray:)) item.target = self;
+    }
+    self.statusItem.menu = menu;
+}
+
+- (void)showMainWindowFromTray:(id)sender {
+    (void)sender;
+    if (self.tornDown || !self.window) return;
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)workspaceDidWake:(NSNotification *)notification {
+    (void)notification;
+    if (self.tornDown || !self.app) return;
+    char *r = pl_apple_app_dispatch_mac_json(self.app, "{\"action\":\"host-refresh\"}");
+    if (r) pl_apple_app_free_string(r);
+    [self pushRustState];
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    [sender orderOut:nil];
+    return NO;
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    (void)sender;
+    if (!flag && self.window) {
+        [self.window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+    return YES;
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
@@ -323,19 +387,45 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     NSData *inData = [json dataUsingEncoding:NSUTF8StringEncoding];
     NSDictionary *inDict = inData ? [NSJSONSerialization JSONObjectWithData:inData options:0 error:nil] : nil;
     if ([inDict isKindOfClass:NSDictionary.class] &&
-        [inDict[@"action"] isKindOfClass:NSString.class] &&
-        [inDict[@"action"] isEqualToString:@"paste"]) {
-        NSString *clip = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
-        if (clip.length > 0 && clip.length <= 4096) {
-            NSMutableDictionary *mut = [inDict mutableCopy];
-            mut[@"text"] = clip;
-            NSData *patched = [NSJSONSerialization dataWithJSONObject:mut options:0 error:nil];
-            if (patched) {
-                NSString *patchedStr = [[NSString alloc] initWithData:patched encoding:NSUTF8StringEncoding];
-                if (patchedStr.UTF8String) {
-                    json = patchedStr;
-                    utf8 = json.UTF8String;
+        [inDict[@"action"] isKindOfClass:NSString.class]) {
+        NSString *inAct = inDict[@"action"];
+        if ([inAct isEqualToString:@"paste"]) {
+            NSString *clip = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+            if (clip.length > 0 && clip.length <= 4096) {
+                NSMutableDictionary *mut = [inDict mutableCopy];
+                mut[@"text"] = clip;
+                NSData *patched = [NSJSONSerialization dataWithJSONObject:mut options:0 error:nil];
+                if (patched) {
+                    NSString *patchedStr = [[NSString alloc] initWithData:patched encoding:NSUTF8StringEncoding];
+                    if (patchedStr.UTF8String) {
+                        json = patchedStr;
+                        utf8 = json.UTF8String;
+                    }
                 }
+            }
+        } else if (([inAct isEqualToString:@"transfer"] ||
+                    [inAct isEqualToString:@"transfer-folder"] ||
+                    [inAct isEqualToString:@"host-send-files"]) &&
+                   (![inDict[@"path"] isKindOfClass:NSString.class] || ((NSString *)inDict[@"path"]).length == 0)) {
+            NSOpenPanel *panel = [NSOpenPanel openPanel];
+            BOOL isDir = [inAct isEqualToString:@"transfer-folder"];
+            panel.canChooseFiles = !isDir;
+            panel.canChooseDirectories = isDir;
+            panel.allowsMultipleSelection = NO;
+            if ([panel runModal] == NSModalResponseOK && panel.URL.path.length > 0) {
+                NSMutableDictionary *mut = [inDict mutableCopy];
+                mut[@"path"] = panel.URL.path;
+                mut[@"directory"] = @(isDir);
+                NSData *patched = [NSJSONSerialization dataWithJSONObject:mut options:0 error:nil];
+                if (patched) {
+                    NSString *patchedStr = [[NSString alloc] initWithData:patched encoding:NSUTF8StringEncoding];
+                    if (patchedStr.UTF8String) {
+                        json = patchedStr;
+                        utf8 = json.UTF8String;
+                    }
+                }
+            } else {
+                return;
             }
         }
     }

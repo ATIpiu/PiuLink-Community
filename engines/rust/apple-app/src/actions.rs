@@ -1270,18 +1270,56 @@ impl AppleAppController {
             }
             "transfer" | "transfer-folder" | "host-send-files" => {
                 self.state.menu = None;
+                let path = payload.get("path").and_then(Value::as_str).unwrap_or("");
+                let is_dir = action == "transfer-folder"
+                    || payload.get("directory").and_then(Value::as_bool) == Some(true);
+                #[cfg(target_os = "macos")]
+                if let Some(rt) = self.mac_rt.as_mut() {
+                    if !path.is_empty() {
+                        match rt.send_host_files(path, is_dir) {
+                            Ok(msg) => {
+                                self.state.status = msg.clone();
+                                return DispatchResult::ok(action, msg);
+                            }
+                            Err(err) => {
+                                self.state.form_error = Some(err.clone());
+                                return DispatchResult::err(action, err);
+                            }
+                        }
+                    }
+                }
                 self.state.status = "已发起文件传输。".into();
                 DispatchResult::ok(action, "已发起文件传输。")
+            }
+            "host-refresh" => {
+                #[cfg(target_os = "macos")]
+                if let Some(rt) = self.mac_rt.as_mut() {
+                    rt.refresh_on_wake(&mut self.state);
+                }
+                DispatchResult::ok(action, "已刷新主机与显示状态。")
             }
 
             // --- Logs / Updates / Community ---
             "refresh-logs" | "copy-logs" | "open-log-dir" | "export-skill" | "open-updates"
-            | "choose-update-base" | "open-website" => {
+            | "check-updates" | "choose-update-base" | "open-website" => {
                 let mut res = DispatchResult::ok(action, format!("已执行 {action}。"));
-                if action == "open-updates" && !self.state.app_store {
+                if (action == "open-updates" || action == "check-updates") && !self.state.app_store {
                     self.state.modal = Some("settings".into());
                     self.state.settings_scope = "client".into();
                     self.state.settings_tab = "updates".into();
+                    #[cfg(target_os = "macos")]
+                    if let Some(rt) = self.mac_rt.as_ref() {
+                        match rt.check_updates("0.1.33") {
+                            Ok(msg) => {
+                                self.state.status = msg.clone();
+                                res.message = msg;
+                            }
+                            Err(err) => {
+                                self.state.status = err.clone();
+                                res.message = err;
+                            }
+                        }
+                    }
                 } else if action == "open-website" {
                     let url = "https://blog.atipiu.org/piulink/";
                     self.state.last_external_url = Some(url.into());

@@ -1,5 +1,6 @@
 #![cfg(target_os = "macos")]
 
+use crate::p2p_rendezvous::P2pRendezvousRunner;
 use crate::qr::encode_qr_svg_path;
 use crate::state::{
     AppleAppState, AuthorizedDevice, DeviceEntry, DiscoveredHost, PendingApproval, RouteEntry,
@@ -31,6 +32,8 @@ pub struct HelperPaths {
     pub virtual_display_bin: PathBuf,
     pub microphone_bin: PathBuf,
     pub stream_bin: PathBuf,
+    pub directory_transfer_bin: PathBuf,
+    pub direct_bin: Option<PathBuf>,
 }
 
 impl HelperPaths {
@@ -73,11 +76,22 @@ impl HelperPaths {
             }
         };
 
+        let direct_bin = [
+            helpers_root.join("../MacOS/piulink-direct"),
+            helpers_root.join("piulink-direct"),
+            helpers_root.join("../Resources/managed/piulink-direct"),
+            PathBuf::from("/Applications/PiuLink.app/Contents/Resources/managed/piulink-direct"),
+        ]
+        .into_iter()
+        .find(|p| p.exists());
+
         Self {
             host_bin: host_dir.join("PiuLinkHost"),
             capture_bin: host_dir.join("PiuLinkCapture"),
             virtual_display_bin: host_dir.join("PiuLinkVirtualDisplay"),
             microphone_bin: host_dir.join("PiuLinkMicrophone"),
+            directory_transfer_bin: host_dir.join("PiuLinkDirectoryTransfer"),
+            direct_bin,
             host_dir,
             stream_bin,
         }
@@ -265,6 +279,30 @@ fn random_hex_32() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
+fn sha256_hex(input: &[u8]) -> Option<String> {
+    let mut child = Command::new("/usr/bin/openssl")
+        .args(["dgst", "-sha256", "-hex"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input);
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let hex = text.rsplit('=').next()?.trim().to_ascii_lowercase();
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex)
+    } else {
+        None
+    }
+}
+
 // --- PiuLinkHost IPC Types ---
 
 #[derive(Debug, Deserialize)]
@@ -404,6 +442,7 @@ pub struct MacRuntime {
     shared: Arc<Mutex<HostShared>>,
     active_invitation_id: Option<String>,
     active_invite_secret: Option<String>,
+    p2p_runner: Option<P2pRendezvousRunner>,
     pub stream_child: Option<Child>,
 }
 
@@ -414,6 +453,7 @@ impl MacRuntime {
             shared: Arc::new(Mutex::new(HostShared::default())),
             active_invitation_id: None,
             active_invite_secret: None,
+            p2p_runner: None,
             stream_child: None,
         }
     }
@@ -623,6 +663,9 @@ impl MacRuntime {
     }
 
     pub fn stop_host(&mut self) {
+        if let Some(mut p2p) = self.p2p_runner.take() {
+            p2p.stop();
+        }
         let (stdin_opt, child_opt) = {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let s = g.stdin.take();
@@ -822,10 +865,11 @@ impl MacRuntime {
 
     pub fn create_invite(&mut self, state: &mut AppleAppState) -> Result<(), String> {
         let local_ips = local_rfc1918_ipv4s();
-        let target = local_ips
-            .first()
-            .map(|ip| ip.to_string())
-            .unwrap_or_else(|| "p2p".to_owned());
+        let target = if state.host_settings.allow_public_direct || local_ips.is_empty() {
+            "p2p".to_owned()
+        } else {
+            local_ips[0].to_string()
+        };
         let json_str = self.send_ipc("Invite reply ", |id| format!("invite-create {id} {target}"))?;
         self.apply_invite_reply(&json_str, state)
     }
@@ -838,6 +882,9 @@ impl MacRuntime {
     }
 
     pub fn revoke_invite(&mut self, state: &mut AppleAppState) -> Result<(), String> {
+        if let Some(mut p2p) = self.p2p_runner.take() {
+            p2p.stop();
+        }
         if let Some(inv_id) = self.active_invitation_id.clone() {
             let json_str = self.send_ipc("Invite reply ", |id| format!("invite-revoke {id} {inv_id}"))?;
             self.apply_invite_reply(&json_str, state)?;
@@ -906,11 +953,29 @@ impl MacRuntime {
             .collect::<Vec<_>>()
             .join("~");
 
-        let room = random_hex_32();
+        let is_p2p = inv.mode.as_deref() == Some("p2p") || state.host_settings.allow_public_direct;
+        let owner_for_p2p = if is_p2p { Some(random_hex_32()) } else { None };
+        let room = if let Some(ref owner) = owner_for_p2p {
+            sha256_hex(format!("{owner}\n{}", inv.host_id).as_bytes()).unwrap_or_else(random_hex_32)
+        } else {
+            random_hex_32()
+        };
         let link = format!(
             "https://atipiu.org:8443/piulink/join#{room}.{}.{}.{}.{}",
             inv.host_id, inv.host_fingerprint, secret, local_hints
         );
+        if let Some(owner) = owner_for_p2p {
+            if let Some(mut old) = self.p2p_runner.take() {
+                old.stop();
+            }
+            self.p2p_runner = Some(P2pRendezvousRunner::start(
+                "https://atipiu.org:8443/piulink/".into(),
+                inv.host_id.clone(),
+                owner,
+                host_profile_dir(),
+                self.paths.direct_bin.clone(),
+            ));
+        }
         state.host_settings.invite_enabled = true;
         state.host_settings.invite_link = Some(link.clone());
         state.host_summary.invite_status = None;
@@ -919,6 +984,98 @@ impl MacRuntime {
             state.host_summary.invite_qr_path = Some(qr_path);
         }
         Ok(())
+    }
+
+    pub fn refresh_on_wake(&mut self, state: &mut AppleAppState) {
+        self.probe_helpers(state);
+        self.sync_from_shared(state);
+        if state.host_settings.running {
+            let _ = self.refresh_device_access(state);
+            let _ = self.refresh_invite_state(state);
+        }
+    }
+
+    pub fn send_host_files(&mut self, path_str: &str, is_dir: bool) -> Result<String, String> {
+        let src = Path::new(path_str);
+        if !src.exists() {
+            return Err(format!("路径不存在：{}", src.display()));
+        }
+        let peers_json = self.send_ipc("File peers reply ", |id| format!("file-peers {id}"))?;
+        let peers_val: Value = serde_json::from_str(&peers_json)
+            .map_err(|e| format!("解析收件设备列表失败：{e}"))?;
+        let peer_id = peers_val
+            .get("peers")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|p| p.get("transferReady").and_then(Value::as_bool) == Some(true))
+                    .and_then(|p| p.get("id").and_then(Value::as_str))
+            })
+            .ok_or_else(|| "当前没有已就绪的收件设备（请先在手机/另一端连接本机）。".to_owned())?
+            .to_owned();
+
+        let send_path = if is_dir {
+            if !self.paths.directory_transfer_bin.exists() {
+                return Err("未找到 PiuLinkDirectoryTransfer 打包组件。".into());
+            }
+            let tmp_tar = std::env::temp_dir().join(format!("piulink-dir-{}.tar", Uuid::new_v4().simple()));
+            let out = Command::new(&self.paths.directory_transfer_bin)
+                .arg("pack")
+                .arg(src)
+                .arg(&tmp_tar)
+                .output()
+                .map_err(|e| format!("打包目录失败：{e}"))?;
+            if !out.status.success() {
+                return Err("目录打包失败，请检查权限或路径。".into());
+            }
+            tmp_tar.display().to_string()
+        } else {
+            src.display().to_string()
+        };
+
+        let body = json!({ "peerId": peer_id, "path": send_path }).to_string();
+        let _ = self.send_ipc("File send reply ", |id| format!("file-send {id} {body}"));
+        Ok(format!("已发起发送：{}", src.file_name().and_then(|n| n.to_str()).unwrap_or(path_str)))
+    }
+
+    pub fn probe_companion_fingerprint(&self, host: &str, companion_port: u16) -> Result<String, String> {
+        let addr = format!("{host}:{companion_port}")
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or_else(|| format!("无法解析伴随端口地址 {host}:{companion_port}"))?;
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+            .map_err(|e| format!("连接伴随端口 {companion_port} 失败：{e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        stream
+            .write_all(&[0x02])
+            .map_err(|e| format!("写入伴随握手字节失败：{e}"))?;
+        let mut buf = [0u8; 64];
+        stream
+            .read_exact(&mut buf)
+            .map_err(|e| format!("读取伴随主机指纹失败：{e}"))?;
+        Ok(String::from_utf8_lossy(&buf).to_string())
+    }
+
+    pub fn check_updates(&self, installed: &str) -> Result<String, String> {
+        let Some(ref bin) = self.paths.direct_bin else {
+            return Err("未找到更新组件 piulink-direct。".into());
+        };
+        let out = Command::new(bin)
+            .args(["update", "check", "mac-arm64", installed])
+            .output()
+            .map_err(|e| format!("执行更新检查失败：{e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() {
+            return Err(format!("检查更新返回退出码 {}", out.status));
+        }
+        let val: Value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
+        if let Some(ver) = val.get("version").and_then(Value::as_str) {
+            if ver != installed {
+                return Ok(format!("发现新版本 {ver}（当前 {installed}）。"));
+            }
+        }
+        Ok(format!("当前已是最新版本（{installed}）。"))
     }
 
     pub fn launch_stream(
