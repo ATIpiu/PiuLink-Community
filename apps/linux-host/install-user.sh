@@ -6,9 +6,11 @@ if [[ $(id -u) == 0 ]]; then echo 'Install as the desktop user.' >&2; exit 1; fi
 source=$(cd -- "$(dirname -- "$0")" && pwd)
 base=${XDG_DATA_HOME:-$HOME/.local/share}/piulink-linux
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-if systemctl --user is-active --quiet piulink-host.service; then
-    echo 'Stop piulink-host.service before replacing its binaries.' >&2
-    exit 1
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    if systemctl --user is-active --quiet piulink-host.service; then
+        echo 'Stop piulink-host.service before replacing its binaries.' >&2
+        exit 1
+    fi
 fi
 install -d -m 0700 "$base" "$base/app"
 mkdir -p "$HOME/.local/bin" "$units"
@@ -21,5 +23,7 @@ if [[ -r "$source/native/libpiulink-x11-input.so" ]]; then
 fi
 install -m 0700 "$source/piulink-host" "$HOME/.local/bin/piulink-host"
 install -m 0644 "$source/piulink-host.service" "$units/piulink-host.service"
-systemctl --user daemon-reload
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    systemctl --user daemon-reload
+fi
 echo 'PiuLink Host installed. Run piulink-host setup desktop|niri|headless, then start piulink-host.service.'

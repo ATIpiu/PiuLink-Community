@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -29,7 +30,19 @@ internal sealed class Companion(HostState state)
         {
             while (!shutdown.IsCancellationRequested)
             {
-                var client = await listener.AcceptTcpClientAsync(shutdown);
+                TcpClient client;
+                try
+                {
+                    client = await listener.AcceptTcpClientAsync(shutdown);
+                }
+                catch (SocketException error) when (!shutdown.IsCancellationRequested)
+                {
+                    if (error.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted)
+                        continue;
+                    try { await Task.Delay(250, shutdown); }
+                    catch (OperationCanceledException) { return; }
+                    continue;
+                }
                 if (client.Client.RemoteEndPoint is not IPEndPoint endpoint)
                 {
                     client.Dispose();
@@ -113,7 +126,8 @@ internal sealed class Companion(HostState state)
             }
             var bodyLength = 0;
             if (headers.ContainsKey("Transfer-Encoding") ||
-                (headers.TryGetValue("Content-Length", out var text) && (!int.TryParse(text, out bodyLength) || bodyLength is < 0 or > 8192)))
+                (headers.TryGetValue("Content-Length", out var text) &&
+                 (!int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out bodyLength) || bodyLength is < 0 or > 8192)))
                 throw new InvalidDataException();
 
             if (parts[0] == "GET" && parts[1] == "/v1/ssh" && (owner is not null || IsLocal(address)))
@@ -221,7 +235,8 @@ internal sealed class Companion(HostState state)
                 case "POST /piulink/auto-unlock":
                 {
                     const int maxUnlockBody = 1024;
-                    if (headers.TryGetValue("Content-Length", out var lenText) && int.TryParse(lenText, out var cl) && cl > maxUnlockBody)
+                    if (headers.TryGetValue("Content-Length", out var lenText) &&
+                        int.TryParse(lenText, NumberStyles.None, CultureInfo.InvariantCulture, out var cl) && cl > maxUnlockBody)
                     {
                         await ReplyAsync(stream, 400, new { status = "invalid" }, token);
                         break;
@@ -301,7 +316,9 @@ internal sealed class Companion(HostState state)
 
     private static async Task<byte[]> ReadRawBodyAsync(Stream stream, Dictionary<string, string> headers, int maxLength, CancellationToken token)
     {
-        if (!headers.TryGetValue("Content-Length", out var text) || !int.TryParse(text, out var length) || length < 2 || length > maxLength)
+        if (!headers.TryGetValue("Content-Length", out var text) ||
+            !int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var length) ||
+            length < 2 || length > maxLength)
             throw new InvalidDataException();
         var bytes = new byte[length];
         await stream.ReadExactlyAsync(bytes, token);

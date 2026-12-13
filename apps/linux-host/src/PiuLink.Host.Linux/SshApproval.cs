@@ -61,14 +61,19 @@ internal sealed class SshApproval(HostState state)
         if (request is null || request.Id != id || request.Fingerprint != fingerprint ||
             await FingerprintAsync(request.Key, token) != fingerprint)
             throw new IOException("The pending SSH request or fingerprint does not match.");
-        var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh");
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrWhiteSpace(home))
+            throw new IOException("Could not determine the current user's home directory.");
+        var directory = Path.Combine(home, ".ssh");
+        if (Directory.Exists(directory) && (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("Add this key manually because ~/.ssh is a symbolic link.");
         Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var path = Path.Combine(directory, "authorized_keys");
+        if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("Add this key manually because authorized_keys is a symbolic link.");
         var previous = File.Exists(path) ? File.ReadAllText(path) : "";
         if (!previous.Split('\n').Any(line => line.Trim() == request.Key))
         {
-            if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("Add this key manually because authorized_keys is a symbolic link.");
             using var file = new FileStream(path, new FileStreamOptions
             {
                 Access = FileAccess.Write, Mode = FileMode.Append, Share = FileShare.Read,

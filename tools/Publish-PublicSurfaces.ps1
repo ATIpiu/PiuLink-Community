@@ -24,7 +24,7 @@ function Write-Phase([string]$Message) {
 function Resolve-PythonExecutable {
     $candidates = @(
         $env:PYTHON,
-        'C:\Users\15227\.hub\runtimes\python\python.exe',
+        (Join-Path $env:USERPROFILE '.hub\runtimes\python\python.exe'),
         (Join-Path $env:USERPROFILE 'miniforge3\python.exe'),
         (Join-Path $env:USERPROFILE 'miniconda3\python.exe')
     )

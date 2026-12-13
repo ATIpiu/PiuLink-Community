@@ -70,11 +70,11 @@ impl VideoSink for AndroidVideoSink {
         };
         if data.len() > self.cap {
             let next_cap = data.len().next_power_of_two().max(512 * 1024);
-            let Ok(nb) = env.new_byte_array(next_cap as i32) else {
-                let _ = env.exception_clear();
-                return -1;
-            };
-            let Ok(gref) = env.new_global_ref(nb) else {
+            let gref = env.with_local_frame(4, |env| {
+                let nb = env.new_byte_array(next_cap as i32)?;
+                env.new_global_ref(nb)
+            });
+            let Ok(gref) = gref else {
                 let _ = env.exception_clear();
                 return -1;
             };
@@ -109,11 +109,11 @@ impl AudioSink for AndroidAudioSink {
             return;
         };
         if pcm.len() != self.len {
-            let Ok(nb) = env.new_short_array(pcm.len() as i32) else {
-                let _ = env.exception_clear();
-                return;
-            };
-            let Ok(gref) = env.new_global_ref(nb) else {
+            let gref = env.with_local_frame(4, |env| {
+                let nb = env.new_short_array(pcm.len() as i32)?;
+                env.new_global_ref(nb)
+            });
+            let Ok(gref) = gref else {
                 let _ = env.exception_clear();
                 return;
             };
@@ -173,10 +173,18 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
     }
     fn open_video_sink(&self) -> Option<Box<dyn VideoSink>> {
         let c = cache()?;
-        let env = c.jvm.attach_current_thread_as_daemon().ok()?;
+        let mut env = c.jvm.attach_current_thread_as_daemon().ok()?;
         let cap = 512 * 1024usize;
-        let nb = env.new_byte_array(cap as i32).ok()?;
-        let jbuf = env.new_global_ref(nb).ok()?;
+        let jbuf = match env.with_local_frame(4, |env| {
+            let nb = env.new_byte_array(cap as i32)?;
+            env.new_global_ref(nb)
+        }) {
+            Ok(g) => g,
+            Err(_) => {
+                let _ = env.exception_clear();
+                return None;
+            }
+        };
         Some(Box::new(AndroidVideoSink { cache: c, jbuf, cap }))
     }
     fn ar_init(&self, audio_config: i32, sample_rate: i32, samples_per_frame: i32) -> i32 {
@@ -193,10 +201,18 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
     }
     fn open_audio_sink(&self, default_pcm_len: usize) -> Option<Box<dyn AudioSink>> {
         let c = cache()?;
-        let env = c.jvm.attach_current_thread_as_daemon().ok()?;
+        let mut env = c.jvm.attach_current_thread_as_daemon().ok()?;
         let len = default_pcm_len.max(480);
-        let nb = env.new_short_array(len as i32).ok()?;
-        let jbuf = env.new_global_ref(nb).ok()?;
+        let jbuf = match env.with_local_frame(4, |env| {
+            let nb = env.new_short_array(len as i32)?;
+            env.new_global_ref(nb)
+        }) {
+            Ok(g) => g,
+            Err(_) => {
+                let _ = env.exception_clear();
+                return None;
+            }
+        };
         Some(Box::new(AndroidAudioSink { cache: c, jbuf, len }))
     }
 }
@@ -354,7 +370,10 @@ where
     let Ok(mut guard) = c.jvm.attach_current_thread_as_daemon() else {
         return default;
     };
-    let out = f(&mut guard, c);
+    let out = match guard.with_local_frame(16, |env| Ok::<R, jni::errors::Error>(f(env, c))) {
+        Ok(v) => v,
+        Err(_) => default,
+    };
     if guard.exception_check().unwrap_or(false) {
         let _ = guard.exception_clear();
     }

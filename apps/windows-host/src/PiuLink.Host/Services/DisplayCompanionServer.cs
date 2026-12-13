@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.IO;
@@ -287,19 +288,49 @@ public sealed class DisplayCompanionServer : IDisposable
             Stream stream = tls is null ? network : tls;
             var requestLine = await ReadHttpLineAsync(stream, preambleTimeout.Token);
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var sawHeaderEnd = false;
+            var malformedHttp = false;
             for (var lineCount = 0; lineCount < 32; lineCount++)
             {
                 var line = await ReadHttpLineAsync(stream, preambleTimeout.Token);
-                if (string.IsNullOrEmpty(line)) break;
+                if (string.IsNullOrEmpty(line))
+                {
+                    sawHeaderEnd = true;
+                    break;
+                }
                 var separator = line.IndexOf(':');
-                if (separator > 0) headers[line[..separator].Trim()] = line[(separator + 1)..].Trim();
+                if (separator <= 0)
+                {
+                    malformedHttp = true;
+                    continue;
+                }
+                var headerName = line[..separator].Trim();
+                var headerValue = line[(separator + 1)..].Trim();
+                if (headerName.Length == 0 ||
+                    string.Equals(headerName, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+                {
+                    malformedHttp = true;
+                    continue;
+                }
+                if (string.Equals(headerName, "Content-Length", StringComparison.OrdinalIgnoreCase) &&
+                    headers.ContainsKey("Content-Length"))
+                {
+                    malformedHttp = true;
+                    continue;
+                }
+                headers[headerName] = headerValue;
+            }
+            if (malformedHttp || !sawHeaderEnd)
+            {
+                await WriteResponseAsync(stream, 400, new { error = "invalid_request" }, readTimeout.Token);
+                return;
             }
 
             if (requestLine?.Contains(" /v1/displays", StringComparison.Ordinal) == true &&
                 (tls?.RemoteCertificate is null || !AuthenticatePeer(tls.RemoteCertificate)))
             {
                 // Drain a small bounded body so TCP can deliver the rejection without a reset.
-                if (headers.TryGetValue("Content-Length", out var lengthText) && int.TryParse(lengthText, out var length) && length is > 0 and <= 8192)
+                if (TryReadContentLength(headers, 1, 8192, out var length))
                     await stream.ReadExactlyAsync(new byte[length], readTimeout.Token);
                 await WriteResponseAsync(stream, 403, new { error = "paired_tls_required" }, cancellationToken);
                 return;
@@ -467,8 +498,7 @@ public sealed class DisplayCompanionServer : IDisposable
             if (string.Equals(requestLine, "POST /v1/displays/select HTTP/1.1", StringComparison.Ordinal) ||
                 string.Equals(requestLine, "POST /v1/displays/select HTTP/1.0", StringComparison.Ordinal))
             {
-                if (!headers.TryGetValue("Content-Length", out var lengthText) ||
-                    !int.TryParse(lengthText, out var length) || length is < 2 or > 4096)
+                if (!TryReadContentLength(headers, 2, 4096, out var length))
                 {
                     await WriteResponseAsync(stream, 400, new { error = "invalid_request" }, cancellationToken);
                     return;
@@ -901,7 +931,8 @@ public sealed class DisplayCompanionServer : IDisposable
     private static bool TryReadContentLength(Dictionary<string, string> headers, int minimum, int maximum, out int length)
     {
         length = 0;
-        return headers.TryGetValue("Content-Length", out var text) && int.TryParse(text, out length) &&
+        return headers.TryGetValue("Content-Length", out var text) &&
+               int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out length) &&
                length >= minimum && length <= maximum;
     }
 

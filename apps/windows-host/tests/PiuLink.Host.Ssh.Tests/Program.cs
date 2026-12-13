@@ -179,3 +179,4 @@ if (!DisplayCompanionServer.IsTrustedPairingPeer(IPAddress.Parse("192.168.1.13")
     DisplayCompanionServer.IsTrustedPairingPeer(IPAddress.Parse("8.8.8.8"), true, true))
     throw new Exception("Trusted pairing network policy does not match LAN/Tailscale scopes.");
 Console.WriteLine("PASS: LAN and Tailscale address scope classification.");
+await CompanionContractTests.RunMalformedHttpHeadersAsync();

@@ -370,6 +370,46 @@ internal static class CompanionContractTests
         Console.WriteLine("PASS directory transport is an optional paired receiver capability; legacy companion contract is unchanged");
     }
 
+    internal static async Task RunMalformedHttpHeadersAsync()
+    {
+        using var server = new DisplayCompanionServer(_ => Task.FromResult<SunshineDisplayState?>(null),
+            (_, _, _, _, _) => Task.FromResult(true));
+        foreach (var raw in new[]
+        {
+            "GET /v1/ssh HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST /v1/displays/select HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n",
+            "GET /v1/ssh HTTP/1.1\r\nMalformedHeaderWithoutColon\r\n\r\n",
+        })
+        {
+            var response = await RawRequest(server, raw);
+            if (!response.StartsWith("HTTP/1.1 400 Bad Request\r\n", StringComparison.Ordinal))
+                throw new Exception($"Malformed HTTP request was not rejected with 400: {response}");
+        }
+        Console.WriteLine("PASS malformed HTTP headers (Transfer-Encoding, duplicate Content-Length, bad header line) return 400");
+    }
+
+    private static async Task<string> RawRequest(DisplayCompanionServer server, string rawRequest)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            using var client = new TcpClient();
+            var connectTask = client.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port, timeout.Token).AsTask();
+            var accepted = await listener.AcceptTcpClientAsync(timeout.Token);
+            await connectTask;
+            var handling = (Task)typeof(DisplayCompanionServer).GetMethod("HandleAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(server, [accepted, timeout.Token])!;
+            await using var stream = client.GetStream();
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(rawRequest), timeout.Token);
+            using var reader = new StreamReader(stream, Encoding.ASCII);
+            var response = await reader.ReadToEndAsync(timeout.Token);
+            await handling;
+            return response;
+        }
+        finally { listener.Stop(); }
+    }
+
     private static async Task<(int Code, JsonObject Body)> Request(DisplayCompanionServer server, string method, string path, string? body, bool secure = true)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();

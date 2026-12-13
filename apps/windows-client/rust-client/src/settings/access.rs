@@ -6,6 +6,7 @@ use std::{
     io::{Read, Write},
     os::windows::{
         ffi::OsStringExt,
+        fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
@@ -17,6 +18,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{GetLastError, ERROR_ACCESS_DENIED, HANDLE},
     Security::{EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER},
+    Storage::FileSystem::{SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT},
     System::{
         Pipes::{GetNamedPipeServerProcessId, PeekNamedPipe, WaitNamedPipeW},
         RemoteDesktop::ProcessIdToSessionId,
@@ -130,7 +132,12 @@ impl Target {
         if !self.0.is_file() {
             return ConnectFailure::NotRunning;
         }
-        match OpenOptions::new().read(true).write(true).open(PIPE) {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
+            .open(PIPE)
+        {
             Ok(_) => ConnectFailure::Other,
             Err(error) if error.raw_os_error() == Some(231) => ConnectFailure::BusyOrTimeout,
             Err(error) if error.raw_os_error() == Some(2) => ConnectFailure::NotRunning,
@@ -558,7 +565,12 @@ fn connect(deadline: Instant, stop: &AtomicBool) -> Result<File, String> {
     let name = wide(PIPE);
     loop {
         ensure_active(deadline, stop)?;
-        match OpenOptions::new().read(true).write(true).open(PIPE) {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
+            .open(PIPE)
+        {
             Ok(file) => return Ok(file),
             Err(error) if matches!(error.raw_os_error(), Some(2 | 231)) => {
                 unsafe { WaitNamedPipeW(name.as_ptr(), 100) };

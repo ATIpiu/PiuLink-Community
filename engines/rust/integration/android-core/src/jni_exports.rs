@@ -18,7 +18,15 @@ fn jstr_opt(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Option<String> {
     if s.is_null() {
         return None;
     }
-    env.get_string(s).ok().map(Into::into)
+    match env.get_string(s) {
+        Ok(val) => Some(val.into()),
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            None
+        }
+    }
 }
 
 #[no_mangle]

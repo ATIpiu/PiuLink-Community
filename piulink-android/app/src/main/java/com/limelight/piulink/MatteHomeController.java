@@ -53,6 +53,9 @@ public final class MatteHomeController {
     public static final String ASSET_URL = "file:///android_asset/matte_ui/index.html";
     private static final String PREF_TRANSPARENT = "matte_transparent";
     private static final String PREF_REDUCED_MOTION = "matte_reduced_motion";
+    private static final String PREF_DISPLAY_THEME = "display_theme";
+    private static final int BG_COLOR_LIGHT = 0xFFB8C8CA;
+    private static final int BG_COLOR_DARK = 0xFF101B20;
 
     public interface Callbacks {
         ComputerDetails findComputer(String uuid);
@@ -98,7 +101,9 @@ public final class MatteHomeController {
         this.webView.setLayoutParams(new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
-        this.webView.setBackgroundColor(0xFFB8C8CA);
+        boolean initialDark = com.limelight.utils.UiHelper.isDarkThemeResolved(activity);
+        this.webView.setBackgroundColor(initialDark ? BG_COLOR_DARK : BG_COLOR_LIGHT);
+        applySystemBars(initialDark);
         this.webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         this.webView.setVerticalScrollBarEnabled(false);
         this.webView.setHorizontalScrollBarEnabled(false);
@@ -290,6 +295,17 @@ public final class MatteHomeController {
         webView.removeJavascriptInterface("PiuLinkNative");
         webView.stopLoading();
         webView.destroy();
+    }
+
+    private void applySystemBars(boolean isDark) {
+        android.view.Window window = activity.getWindow();
+        if (window == null) return;
+        androidx.core.view.WindowInsetsControllerCompat controller =
+                androidx.core.view.WindowCompat.getInsetsController(window, window.getDecorView());
+        if (controller != null) {
+            controller.setAppearanceLightStatusBars(!isDark);
+            controller.setAppearanceLightNavigationBars(!isDark);
+        }
     }
 
     private void pushInsets(float topDp, float bottomDp) {
@@ -586,6 +602,7 @@ public final class MatteHomeController {
                 obj.put("videoFormat", prefs.getString("video_format", "auto"));
                 obj.put("hdr", prefs.getBoolean("checkbox_enable_hdr", false));
                 obj.put("perfOverlay", prefs.getBoolean("checkbox_enable_perf_overlay", false));
+                obj.put("theme", prefs.getString(PREF_DISPLAY_THEME, "light"));
                 obj.put("transparent", prefs.getBoolean(PREF_TRANSPARENT, true));
                 obj.put("reducedMotion", prefs.getBoolean(PREF_REDUCED_MOTION, false));
                 obj.put("customPort", NvHTTP.getConfiguredCustomHttpPort(activity));
@@ -602,6 +619,17 @@ public final class MatteHomeController {
             SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
             SharedPreferences.Editor editor = prefs.edit();
             switch (key) {
+                case PREF_DISPLAY_THEME:
+                    if ("light".equals(val) || "dark".equals(val) || "system".equals(val)) {
+                        editor.putString(key, val);
+                        editor.apply();
+                        runOnUi(() -> {
+                            boolean isDark = com.limelight.utils.UiHelper.isDarkThemeResolved(activity);
+                            webView.setBackgroundColor(isDark ? BG_COLOR_DARK : BG_COLOR_LIGHT);
+                            applySystemBars(isDark);
+                        });
+                    }
+                    return;
                 case "list_resolution":
                 case "list_fps":
                 case "video_format":
@@ -678,6 +706,14 @@ public final class MatteHomeController {
         @JavascriptInterface
         public void requestOwnerApproval() {
             runOnUi(callbacks::requestOwnerApproval);
+        }
+
+        @JavascriptInterface
+        public void syncSystemBars(boolean isDark) {
+            runOnUi(() -> {
+                webView.setBackgroundColor(isDark ? BG_COLOR_DARK : BG_COLOR_LIGHT);
+                applySystemBars(isDark);
+            });
         }
     }
 }

@@ -68,7 +68,8 @@ internal sealed class LocalAccessServer : IDisposable
             try
             {
                 using var pipe = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1,
-                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly | PipeOptions.FirstPipeInstance);
                 await pipe.WaitForConnectionAsync(stop).ConfigureAwait(false);
                 if (!IsController(pipe.SafePipeHandle))
                     continue;
@@ -189,7 +190,7 @@ internal sealed class LocalAccessServer : IDisposable
                 if (request.Command == "setLanguage")
                 {
                     var selected = localization.SupportedLanguages.FirstOrDefault(option =>
-                        string.Equals(option.Code, request.LanguageCode, StringComparison.Ordinal));
+                        string.Equals(option.Code, request.LanguageCode, StringComparison.OrdinalIgnoreCase));
                     if (selected == null) return new(1, null, "请选择本机服务支持的语言。");
                     HostPreferences.Language = selected.Code;
                     if (!string.Equals(HostPreferences.Language, selected.Code, StringComparison.Ordinal))
