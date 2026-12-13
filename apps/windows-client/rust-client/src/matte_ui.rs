@@ -65,10 +65,116 @@ enum AppFilter {
     Favorites,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsScope {
     Client,
     Host,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Locale {
+    ZhCn,
+    EnUs,
+}
+
+fn current_ui_locale(s: &MatteUiState) -> Locale {
+    let selected = s.host_languages.selected.trim();
+    if !selected.is_empty() && !selected.eq_ignore_ascii_case("system") {
+        let resolved = piulink_matte_ui::i18n::resolve_language(selected);
+        if resolved.code.starts_with("en") {
+            return Locale::EnUs;
+        }
+        return Locale::ZhCn;
+    }
+    Locale::ZhCn
+}
+
+fn localize_host_error(msg: &str, locale: Locale) -> String {
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match locale {
+        Locale::ZhCn => {
+            if lower.contains("host password is required for this operation") {
+                "请先设置或输入本机访问密码后再执行此操作。".to_string()
+            } else if lower.contains("current password is required") {
+                "请输入当前本机访问密码。".to_string()
+            } else if lower.contains("password must be 8 to 128 characters") {
+                "访问密码长度须为 8 到 128 个字符，且不能包含控制字符。".to_string()
+            } else if lower.contains("too many failed password attempts") {
+                "密码错误次数过多，请等待 60 秒后再试。".to_string()
+            } else if lower.contains("invalid password")
+                || lower.contains("host password is incorrect")
+            {
+                "本机访问密码不正确，请重新输入。".to_string()
+            } else if lower.contains("no host password is configured") {
+                "尚未设置本机访问密码，请先设置访问密码。".to_string()
+            } else if lower.contains("host password is not available in plaintext") {
+                "当前密码无法明文查看，如需更换请直接设置新密码。".to_string()
+            } else if lower.contains("unknown preference") {
+                "当前被控端版本暂不支持该偏好项。".to_string()
+            } else if lower.contains("unsupported localaccess protocol version") {
+                "本机服务通信协议版本不兼容，请更新 PiuLink。".to_string()
+            } else if lower.contains("no matching pending approval") {
+                "未找到对应的待批准连接请求，可能已过期。".to_string()
+            } else if lower.contains("host state lock poisoned") {
+                "本机服务状态异常，请重启被控端服务后重试。".to_string()
+            } else if lower.contains("timed out connecting to localaccess pipe")
+                || lower.contains("failed to open localaccess pipe")
+            {
+                "连接本机被控服务超时，请确认被控端服务正在运行。".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        Locale::EnUs => {
+            if lower.contains("host password is required for this operation") {
+                "Host password is required for this operation.".to_string()
+            } else if lower.contains("current password is required") {
+                "Current password is required.".to_string()
+            } else if lower.contains("password must be 8 to 128 characters") {
+                "Password must be 8 to 128 characters without control characters.".to_string()
+            } else if lower.contains("too many failed password attempts") {
+                "Too many failed password attempts. Please wait 60 seconds and try again."
+                    .to_string()
+            } else if lower.contains("invalid password")
+                || lower.contains("host password is incorrect")
+            {
+                "Host password is incorrect.".to_string()
+            } else if lower.contains("no host password is configured") {
+                "No host password is configured.".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+    }
+}
+
+fn prompt_set_host_password_first(mut state: Signal<MatteUiState>, for_device_trust: bool) {
+    let prompt = {
+        let mut st = state.write();
+        let locale = current_ui_locale(&st);
+        let msg = match locale {
+            Locale::ZhCn => {
+                "请先设置本机访问密码，再开启远程邀请、P2P 直连或添加信任设备。".to_string()
+            }
+            Locale::EnUs => {
+                "Please set a host password before enabling remote invites, P2P access, or trusted devices."
+                    .to_string()
+            }
+        };
+        st.local_host_error = msg.clone();
+        if for_device_trust {
+            st.auth_devices_error = msg.clone();
+        }
+        st.host_pwd_error.clear();
+        st.public_toggle_rev = st.public_toggle_rev.saturating_add(1);
+        st.navigate_to_modal(ModalKind::HostPassword);
+        msg
+    };
+    announce(state, prompt);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1568,7 +1674,7 @@ fn open_diagnostics_upload(mut state: Signal<MatteUiState>, prefill_error: Strin
         if st.diag_desc.trim().is_empty() && !prefill_error.trim().is_empty() {
             st.diag_desc = prefill_error.chars().take(180).collect();
         }
-        st.navigate_to_modal(ModalKind::ClientPrefs);
+        st.navigate_to_modal(ModalKind::Settings);
         if st.diag_busy {
             return;
         }
@@ -2477,9 +2583,11 @@ fn App() -> Element {
                                 Err(err) => {
                                     let detail = err.clone();
                                     std::thread::spawn(move || settings::record_event_detail("app.error", detail));
-                                    s.local_host_error = err.clone();
+                                    let localized = localize_host_error(&err, current_ui_locale(&s));
+                                    s.local_host_error = localized.clone();
+                                    s.public_toggle_rev = s.public_toggle_rev.saturating_add(1);
                                     drop(s);
-                                    announce(state, err);
+                                    announce(state, localized);
                                 }
                             }
                         }
@@ -2518,21 +2626,24 @@ fn App() -> Element {
                                 Err(err) => {
                                     let detail = err.clone();
                                     std::thread::spawn(move || settings::record_event_detail("app.error", detail));
+                                    let localized = localize_host_error(&err, current_ui_locale(&s));
                                     match kind {
-                                        HostUpdateKind::Password => s.host_pwd_error = err.clone(),
+                                        HostUpdateKind::Password => {
+                                            s.host_pwd_error = localized.clone();
+                                        }
                                         HostUpdateKind::Public => {
                                             s.public_toggle_rev =
                                                 s.public_toggle_rev.saturating_add(1);
                                         }
                                         HostUpdateKind::Port => {
-                                            s.host_port_error = err.clone();
+                                            s.host_port_error = localized.clone();
                                             s.revert_host_port_controls();
                                         }
                                         HostUpdateKind::General => {}
                                     }
-                                    s.local_host_error = err.clone();
+                                    s.local_host_error = localized.clone();
                                     drop(s);
-                                    announce(state, err);
+                                    announce(state, localized);
                                 }
                             }
                         }
@@ -2551,7 +2662,8 @@ fn App() -> Element {
                                     }
                                 }
                                 Err(err) => {
-                                    s.auth_devices_error = err;
+                                    let localized = localize_host_error(&err, current_ui_locale(&s));
+                                    s.auth_devices_error = localized;
                                 }
                             }
                         }
@@ -2563,8 +2675,13 @@ fn App() -> Element {
                                 }
                             }
                             Err(err) => {
-                                state.write().local_host_error = err.clone();
-                                announce(state, err);
+                                let localized = {
+                                    let mut st = state.write();
+                                    let loc = localize_host_error(&err, current_ui_locale(&st));
+                                    st.local_host_error = loc.clone();
+                                    loc
+                                };
+                                announce(state, localized);
                             }
                         },
                         UiEvent::FileStatus(request, msg) => {
@@ -2944,15 +3061,29 @@ fn App() -> Element {
                                         "aria-label": "设置",
                                         onclick: move |_| {
                                             if in_settings_cockpit {
+                                                let switch_to_client =
+                                                    state.read().settings_scope == SettingsScope::Host;
                                                 {
                                                     let mut st = state.write();
                                                     st.menu_open = false;
                                                     st.sync_draft_from_selected();
-                                                    st.set_settings_scope(SettingsScope::Client);
-                                                    st.set_settings_tab(SettingsTab::Stream);
-                                                    st.navigate_to_modal(ModalKind::ClientPrefs);
+                                                    if switch_to_client {
+                                                        st.set_settings_scope(SettingsScope::Client);
+                                                        st.set_settings_tab(SettingsTab::Stream);
+                                                    } else {
+                                                        st.set_settings_scope(SettingsScope::Host);
+                                                        st.auth_devices_error.clear();
+                                                        st.host_pwd_error.clear();
+                                                        st.host_port_error.clear();
+                                                    }
+                                                    st.navigate_to_modal(ModalKind::Settings);
                                                 }
-                                                spawn_probe_host_codecs(state);
+                                                if switch_to_client {
+                                                    spawn_probe_host_codecs(state);
+                                                } else {
+                                                    spawn_load_authorized_devices(state);
+                                                    spawn_load_host_languages(state);
+                                                }
                                             } else {
                                                 {
                                                     let mut st = state.write();
@@ -2986,7 +3117,7 @@ fn App() -> Element {
                                                     st.sync_draft_from_selected();
                                                     st.set_settings_scope(SettingsScope::Client);
                                                     st.set_settings_tab(SettingsTab::Stream);
-                                                    st.navigate_to_modal(ModalKind::ClientPrefs);
+                                                    st.navigate_to_modal(ModalKind::Settings);
                                                 }
                                                 spawn_probe_host_codecs(state);
                                             },
@@ -3163,6 +3294,7 @@ fn super_screen_topology_svg(vdd_enabled: bool) -> String {
 #[component]
 fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
+    let scope = s.settings_scope;
     let view_gen = s.view_transition_gen;
     let exe_path = s.exe_path.clone();
     let host = s.local_host.clone();
@@ -3178,6 +3310,7 @@ fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
     let audio_cfg = s.draft_settings.audio_configuration.clone();
     let upd_busy = s.update_busy;
     let upd_status = s.update_status.clone();
+    let public_rev = s.public_toggle_rev;
     let tx = s.tx.clone();
     drop(s);
 
@@ -3230,6 +3363,60 @@ fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
                 key: "cockpit-{view_gen}",
                 class: "p-cockpit-shell pl-page-forward",
 
+                // Unified in-window scope switcher: 本机被控中心 | 客户端偏好
+                div {
+                    class: "p-cockpit-scope-bar",
+                    style: "display: flex; align-items: center; justify-content: flex-start; margin-bottom: 10px;",
+                    div {
+                        class: "p-bento-seg",
+                        role: "tablist",
+                        "aria-label": "设置模块切换",
+                        button {
+                            r#type: "button",
+                            role: "tab",
+                            "aria-selected": if scope == SettingsScope::Host { "true" } else { "false" },
+                            class: if scope == SettingsScope::Host { "p-bento-seg-btn is-active" } else { "p-bento-seg-btn" },
+                            "data-act": "cockpit-scope-host",
+                            onclick: move |_| {
+                                {
+                                    let mut st = state.write();
+                                    st.set_settings_scope(SettingsScope::Host);
+                                    st.auth_devices_error.clear();
+                                    st.host_pwd_error.clear();
+                                    st.host_port_error.clear();
+                                }
+                                spawn_load_authorized_devices(state);
+                                spawn_load_host_languages(state);
+                            },
+                            "本机被控中心"
+                        }
+                        button {
+                            r#type: "button",
+                            role: "tab",
+                            "aria-selected": if scope == SettingsScope::Client { "true" } else { "false" },
+                            class: if scope == SettingsScope::Client { "p-bento-seg-btn is-active" } else { "p-bento-seg-btn" },
+                            "data-act": "cockpit-scope-client",
+                            onclick: move |_| {
+                                {
+                                    let mut st = state.write();
+                                    st.sync_draft_from_selected();
+                                    st.set_settings_scope(SettingsScope::Client);
+                                }
+                                spawn_probe_host_codecs(state);
+                            },
+                            "客户端偏好"
+                        }
+                    }
+                }
+
+                if scope == SettingsScope::Client {
+                    section {
+                        class: "p-bento-card p-cockpit-client-card",
+                        "aria-label": "客户端偏好",
+                        style: "padding: 16px 20px; display: flex; flex-direction: column; gap: 10px;",
+                        { render_settings_modal(state) }
+                    }
+                } else {
                 // Region 1: Top Status Glass Bar
                 section { class: "p-host-status-bar", "aria-label": "本机被控状态",
                     div { class: "p-host-status-left",
@@ -3263,6 +3450,10 @@ fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
                                         announce(state, "已复制本机邀请链接");
                                     }
                                 } else {
+                                    if !host.has_password {
+                                        prompt_set_host_password_first(state, false);
+                                        return;
+                                    }
                                     state.write().local_host_busy = true;
                                     let exe = exe_copy.clone();
                                     let tx = state.read().tx.clone();
@@ -3297,33 +3488,45 @@ fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
                             span { "二维码" }
                         }
                         label { class: "p-host-service-toggle",
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                "data-act": "bento-service-toggle",
-                                "aria-label": "服务开启",
-                                disabled: busy || !host.installed,
-                                checked: service_on,
-                                onchange: move |e| {
-                                    let turn_on = e.checked();
-                                    {
-                                        let mut st = state.write();
-                                        st.local_host.enabled = turn_on;
-                                        st.local_host_busy = true;
-                                        st.invite_copied = false;
+                            for _k in [format!("bento-svc-{}-{}", public_rev, service_on)] {
+                                {
+                                    let exe_toggle = exe_toggle.clone();
+                                    rsx! {
+                                        input {
+                                            key: "{_k}",
+                                            class: "p-switch",
+                                            r#type: "checkbox",
+                                            "data-act": "bento-service-toggle",
+                                            "aria-label": "服务开启",
+                                            disabled: busy || !host.installed,
+                                            checked: service_on,
+                                            onchange: move |e| {
+                                                let turn_on = e.checked();
+                                                if turn_on && !host.has_password {
+                                                    prompt_set_host_password_first(state, false);
+                                                    return;
+                                                }
+                                                {
+                                                    let mut st = state.write();
+                                                    st.local_host.enabled = turn_on;
+                                                    st.local_host_busy = true;
+                                                    st.invite_copied = false;
+                                                }
+                                                let exe = exe_toggle.clone();
+                                                let tx = state.read().tx.clone();
+                                                std::thread::spawn(move || {
+                                                    let stop = AtomicBool::new(false);
+                                                    let (result, notice) = if turn_on {
+                                                        (settings::enable_local_invite(&exe, &stop), "已开启被控服务与邀请")
+                                                    } else {
+                                                        (settings::disable_local_invite(&exe, &stop), "已暂停本机邀请服务")
+                                                    };
+                                                    let _ = tx.send(UiEvent::LocalInviteUpdated { result, notice });
+                                                });
+                                            },
+                                        }
                                     }
-                                    let exe = exe_toggle.clone();
-                                    let tx = state.read().tx.clone();
-                                    std::thread::spawn(move || {
-                                        let stop = AtomicBool::new(false);
-                                        let (result, notice) = if turn_on {
-                                            (settings::enable_local_invite(&exe, &stop), "已开启被控服务与邀请")
-                                        } else {
-                                            (settings::disable_local_invite(&exe, &stop), "已暂停本机邀请服务")
-                                        };
-                                        let _ = tx.send(UiEvent::LocalInviteUpdated { result, notice });
-                                    });
-                                },
+                                }
                             }
                             span { "服务开启" }
                         }
@@ -3454,7 +3657,6 @@ fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
                                                 "离线"
                                             };
                                             let btn_label = if is_online { "断开" } else { "移除" };
-                                            let has_pwd = host.has_password;
                                             rsx! {
                                                 div { class: "p-bento-device-row",
                                                     div { class: "p-bento-device-info",
@@ -3473,11 +3675,6 @@ fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
                                                                 spawn_host_action(state, "disconnectStream", "已断开当前远端连接");
                                                             } else {
                                                                 let pwd = effective_host_action_password(&state.read());
-                                                                if has_pwd && pwd.is_empty() {
-                                                                    state.write().navigate_to_modal(ModalKind::HostPassword);
-                                                                    announce(state, "请先在密码框确认或更新本机访问密码");
-                                                                    return;
-                                                                }
                                                                 spawn_change_authorized_device(
                                                                     state,
                                                                     fp_act.clone(),
@@ -3570,34 +3767,47 @@ fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
                             div { class: "p-bento-engine-footer",
                                 label { class: "p-bento-inline-switch",
                                     span { "P2P 直连穿透" }
-                                    input {
-                                        class: "p-switch",
-                                        r#type: "checkbox",
-                                        "data-act": "bento-p2p",
-                                        "aria-label": "P2P 直连穿透",
-                                        checked: host.public_enabled,
-                                        onchange: move |e| {
-                                            let desired = e.checked();
-                                            let pwd = effective_host_action_password(&state.read());
-                                            state.write().local_host.public_enabled = desired;
-                                            let exe = exe_p2p.clone();
-                                            let tx = tx_p2p.clone();
-                                            std::thread::spawn(move || {
-                                                let stop = AtomicBool::new(false);
-                                                let result = settings::set_local_public(
-                                                    &exe,
-                                                    desired,
-                                                    if pwd.is_empty() { None } else { Some(&pwd) },
-                                                    &stop,
-                                                );
-                                                let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                                    kind: HostUpdateKind::Public,
-                                                    result,
-                                                    notice: if desired { "已开启 P2P 直连穿透" } else { "已关闭 P2P 直连穿透" },
-                                                    clear_passwords: false,
-                                                });
-                                            });
-                                        },
+                                    for _k in [format!("bento-p2p-{}-{}", public_rev, host.public_enabled)] {
+                                        {
+                                            let exe_p2p = exe_p2p.clone();
+                                            let tx_p2p = tx_p2p.clone();
+                                            rsx! {
+                                                input {
+                                                    key: "{_k}",
+                                                    class: "p-switch",
+                                                    r#type: "checkbox",
+                                                    "data-act": "bento-p2p",
+                                                    "aria-label": "P2P 直连穿透",
+                                                    checked: host.public_enabled,
+                                                    onchange: move |e| {
+                                                        let desired = e.checked();
+                                                        if desired && !host.has_password {
+                                                            prompt_set_host_password_first(state, false);
+                                                            return;
+                                                        }
+                                                        let pwd = effective_host_action_password(&state.read());
+                                                        state.write().local_host.public_enabled = desired;
+                                                        let exe = exe_p2p.clone();
+                                                        let tx = tx_p2p.clone();
+                                                        std::thread::spawn(move || {
+                                                            let stop = AtomicBool::new(false);
+                                                            let result = settings::set_local_public(
+                                                                &exe,
+                                                                desired,
+                                                                if pwd.is_empty() { None } else { Some(&pwd) },
+                                                                &stop,
+                                                            );
+                                                            let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                                                kind: HostUpdateKind::Public,
+                                                                result,
+                                                                notice: if desired { "已开启 P2P 直连穿透" } else { "已关闭 P2P 直连穿透" },
+                                                                clear_passwords: false,
+                                                            });
+                                                        });
+                                                    },
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 label { class: "p-bento-inline-switch",
@@ -3649,7 +3859,7 @@ fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
                                                 st.sync_draft_from_selected();
                                                 st.set_settings_scope(SettingsScope::Client);
                                                 st.set_settings_tab(SettingsTab::Appearance);
-                                                st.navigate_to_modal(ModalKind::ClientPrefs);
+                                                st.navigate_to_modal(ModalKind::Settings);
                                             }
                                             spawn_probe_host_codecs(state);
                                         },
@@ -3662,6 +3872,7 @@ fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -3917,6 +4128,7 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
     let busy = s.local_host_busy;
     let err = s.local_host_error.clone();
     let copied = s.invite_copied;
+    let public_rev = s.public_toggle_rev;
     drop(s);
 
     let exe_toggle = exe_path.clone();
@@ -3976,7 +4188,7 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
 
                 div { class: "p-host-toggle-row",
                     strong { "开启邀请" }
-                    for _k in [format!("home-inv-{}-{}", host.enabled, busy)] {
+                    for _k in [format!("home-inv-{}-{}-{}", host.enabled, busy, public_rev)] {
                         {
                             let exe_t = exe_toggle.clone();
                             rsx! {
@@ -3990,6 +4202,10 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                                     checked: host.enabled,
                                     onchange: move |e| {
                                         let turn_on = e.checked();
+                                        if turn_on && !host.has_password {
+                                            prompt_set_host_password_first(state, false);
+                                            return;
+                                        }
                                         if turn_on && !host.ready {
                                             if let Some(host_exe) = host_executable(&exe_t).filter(|p| p.is_file()) {
                                                 let mut cmd = std::process::Command::new(&host_exe);
@@ -4052,6 +4268,10 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                                     "aria-label": "刷新二维码",
                                     disabled: busy || !host.ready,
                                     onclick: move |_| {
+                                        if !host.has_password {
+                                            prompt_set_host_password_first(state, false);
+                                            return;
+                                        }
                                         state.write().local_host_busy = true;
                                         state.write().invite_copied = false;
                                         let exe = exe_rotate.clone();
@@ -4090,15 +4310,16 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                 button {
                     r#type: "button",
                     class: "p-host-row-btn",
+                    "data-act": "home-host-cockpit",
                     onclick: move |_| {
                         {
                             let mut st = state.write();
-                            st.settings_scope = SettingsScope::Host;
+                            st.set_settings_scope(SettingsScope::Host);
                             st.host_tab = HostSettingsTab::Security;
                             st.auth_devices_error.clear();
                             st.host_pwd_error.clear();
                             st.host_port_error.clear();
-                            st.navigate_to_modal(ModalKind::ClientPrefs);
+                            st.navigate_to_modal(ModalKind::Settings);
                         }
                         spawn_load_authorized_devices(state);
                         spawn_load_host_languages(state);
@@ -4176,7 +4397,7 @@ fn HomeFooterBar(mut state: Signal<MatteUiState>) -> Element {
                             st.diag_confirm_open = false;
                             st.diag_result.clear();
                             st.logs_loading = true;
-                            st.navigate_to_modal(ModalKind::ClientPrefs);
+                            st.navigate_to_modal(ModalKind::Settings);
                             st.tx.clone()
                         };
                         std::thread::spawn(move || {
@@ -4664,6 +4885,10 @@ fn render_host_invite_qr_modal(mut state: Signal<MatteUiState>) -> Element {
                                 disabled: busy || !host.ready,
                                 title: String::from(if !host.ready { "本机 Host 服务未就绪" } else if busy { "当前有其他操作正在进行" } else { "生成新的邀请二维码与链接" }),
                                 onclick: move |_| {
+                                    if !host.has_password {
+                                        prompt_set_host_password_first(state, false);
+                                        return;
+                                    }
                                     state.write().local_host_busy = true;
                                     state.write().invite_copied = false;
                                     let exe = exe_rotate.clone();
@@ -5935,7 +6160,7 @@ fn render_displays_modal(mut state: Signal<MatteUiState>) -> Element {
                             if st.privacy_target.as_deref() == Some(dev_target_auto.as_str()) {
                                 st.privacy_target = None;
                             }
-                            st.navigate_to_modal(ModalKind::ClientPrefs);
+                            st.navigate_to_modal(ModalKind::Settings);
                         }
                         apply_active_stream_reconfigure(state);
                     } else {
@@ -5995,7 +6220,7 @@ fn render_displays_modal(mut state: Signal<MatteUiState>) -> Element {
                                         if st.privacy_target.as_deref() == Some(target_for_disp.as_str()) {
                                             st.privacy_target = None;
                                         }
-                                        st.navigate_to_modal(ModalKind::ClientPrefs);
+                                        st.navigate_to_modal(ModalKind::Settings);
                                     }
                                     apply_active_stream_reconfigure(state);
                                 } else {
@@ -6681,7 +6906,7 @@ fn render_about_modal(mut state: Signal<MatteUiState>) -> Element {
                     let mut st = state.write();
                     st.set_settings_scope(SettingsScope::Client);
                     st.set_settings_tab(SettingsTab::Updates);
-                    st.navigate_to_modal(ModalKind::ClientPrefs);
+                    st.navigate_to_modal(ModalKind::Settings);
                 },
                 "检查版本更新"
             }
@@ -7933,7 +8158,10 @@ fn LocalPasswordField(mut state: Signal<MatteUiState>) -> Element {
                     announce(state, message);
                 }
                 Ok(Ok(password)) => shown.set(Some(password)),
-                Ok(Err(error)) => announce(state, error),
+                Ok(Err(error)) => {
+                    let localized = localize_host_error(&error, current_ui_locale(&state.read()));
+                    announce(state, localized);
+                }
                 Err(_) => announce(state, "无法向本机接收组件请求连接密码"),
             }
         });
@@ -8253,11 +8481,11 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                                 class: if trusted { "p-btn p-secondary" } else { "p-btn p-ghost" },
                                                 disabled: loading,
                                                 onclick: move |_| {
-                                                    let pwd = effective_host_action_password(&state.read());
-                                                    if has_pwd && pwd.is_empty() {
-                                                        state.write().auth_devices_error = "请先在上方输入本机连接密码。".to_string();
+                                                    if !trusted && !has_pwd {
+                                                        prompt_set_host_password_first(state, true);
                                                         return;
                                                     }
+                                                    let pwd = effective_host_action_password(&state.read());
                                                     let (cmd, msg) = if trusted {
                                                         ("revokeDeviceTrust", "已取消自动信任")
                                                     } else {
@@ -8560,16 +8788,11 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                         checked: host.public_enabled,
                                         onchange: move |e| {
                                             let desired = e.checked();
-                                            let pwd = effective_host_action_password(&state.read());
-                                            if host.has_password && pwd.is_empty() {
-                                                let mut st = state.write();
-                                                st.host_port_error = "请先在上方输入本机连接密码。".to_string();
-                                                st.local_host_error = st.host_port_error.clone();
-                                                st.public_toggle_rev = st.public_toggle_rev.saturating_add(1);
-                                                drop(st);
-                                                announce(state, "请先输入本机连接密码");
+                                            if desired && !host.has_password {
+                                                prompt_set_host_password_first(state, false);
                                                 return;
                                             }
+                                            let pwd = effective_host_action_password(&state.read());
                                             state.write().local_host_busy = true;
                                             let exe = exe_pub.clone();
                                             let tx = tx_pub.clone();
@@ -10280,6 +10503,7 @@ mod tests {
 
         let (mut s, _rx) = populated_state();
         s.navigate_to_modal(ModalKind::Settings);
+        s.set_settings_scope(SettingsScope::Host);
         let probe: Arc<Mutex<Option<Signal<MatteUiState>>>> = Arc::new(Mutex::new(None));
         let props = ClickHarnessProps {
             init: Arc::new(Mutex::new(Some(s))),
@@ -10353,7 +10577,7 @@ mod tests {
             assert_eq!(sig.read().modal, ModalKind::HostPassword);
         });
 
-        // Dispatch real click event on `bento-client-prefs` -> opens ClientPrefs modal
+        // Dispatch real click event on `bento-client-prefs` -> stays in unified in-window Settings with Client scope
         let prefs_id = *collector
             .act_element_ids
             .get("bento-client-prefs")
@@ -10363,8 +10587,187 @@ mod tests {
 
         dom.runtime().on_scope(dioxus::dioxus_core::ScopeId::ROOT, || {
             let sig = probe.lock().unwrap().expect("signal captured");
-            assert_eq!(sig.read().modal, ModalKind::ClientPrefs);
+            assert_eq!(sig.read().modal, ModalKind::Settings);
+            assert_eq!(sig.read().settings_scope, SettingsScope::Client);
         });
+
+        // Switch back to Host scope via the in-window segmented pill (`cockpit-scope-host`)
+        let scope_host_id = *collector
+            .act_element_ids
+            .get("cockpit-scope-host")
+            .expect("cockpit-scope-host element id");
+        dom.runtime().handle_event("click", make_click(), scope_host_id);
+        let _ = dom.render_immediate_to_vec();
+
+        dom.runtime().on_scope(dioxus::dioxus_core::ScopeId::ROOT, || {
+            let sig = probe.lock().unwrap().expect("signal captured");
+            assert_eq!(sig.read().modal, ModalKind::Settings);
+            assert_eq!(sig.read().settings_scope, SettingsScope::Host);
+        });
+    }
+
+    #[test]
+    fn home_host_card_cockpit_button_routes_to_in_window_settings() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _enter = rt.enter();
+        dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+
+        #[derive(Clone)]
+        struct HomeCardProps {
+            init: Arc<Mutex<Option<MatteUiState>>>,
+            probe: Arc<Mutex<Option<Signal<MatteUiState>>>>,
+        }
+        impl PartialEq for HomeCardProps {
+            fn eq(&self, _other: &Self) -> bool {
+                false
+            }
+        }
+
+        #[component]
+        fn HomeCardHarness(props: HomeCardProps) -> Element {
+            let state = use_signal(move || {
+                props
+                    .init
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("home card state initialized once")
+            });
+            *props.probe.lock().unwrap() = Some(state);
+            rsx! {
+                div {
+                    HomeHostCard { state }
+                }
+            }
+        }
+
+        let (s, _rx) = populated_state();
+        let probe: Arc<Mutex<Option<Signal<MatteUiState>>>> = Arc::new(Mutex::new(None));
+        let mut dom = VirtualDom::new_with_props(
+            HomeCardHarness,
+            HomeCardProps {
+                init: Arc::new(Mutex::new(Some(s))),
+                probe: probe.clone(),
+            },
+        );
+        let mut collector = MutationAttrCollector::default();
+        dom.rebuild(&mut collector);
+
+        let btn_id = *collector
+            .act_element_ids
+            .get("home-host-cockpit")
+            .expect("home-host-cockpit button id");
+        let click = dioxus::dioxus_core::Event::new(
+            std::rc::Rc::new(dioxus::html::PlatformEventData::new(Box::new(
+                dioxus::html::SerializedMouseData::default(),
+            ))) as std::rc::Rc<dyn std::any::Any>,
+            true,
+        );
+        dom.runtime().handle_event("click", click, btn_id);
+        let _ = dom.render_immediate_to_vec();
+
+        dom.runtime().on_scope(dioxus::dioxus_core::ScopeId::ROOT, || {
+            let sig = probe.lock().unwrap().expect("signal captured");
+            assert_eq!(sig.read().modal, ModalKind::Settings);
+            assert_eq!(sig.read().settings_scope, SettingsScope::Host);
+        });
+    }
+
+    #[test]
+    fn proactive_password_prompt_opens_modal_when_no_password() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _enter = rt.enter();
+        dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+
+        #[derive(Clone)]
+        struct NoPwdProps {
+            init: Arc<Mutex<Option<MatteUiState>>>,
+            probe: Arc<Mutex<Option<Signal<MatteUiState>>>>,
+        }
+        impl PartialEq for NoPwdProps {
+            fn eq(&self, _other: &Self) -> bool {
+                false
+            }
+        }
+
+        #[component]
+        fn NoPwdHarness(props: NoPwdProps) -> Element {
+            let state = use_signal(move || {
+                props
+                    .init
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("no-pwd state initialized once")
+            });
+            *props.probe.lock().unwrap() = Some(state);
+            rsx! {
+                div {
+                    InWindowSettingsCockpit { state }
+                }
+            }
+        }
+
+        let (mut s, _rx) = populated_state();
+        s.local_host.has_password = false;
+        s.local_host.enabled = false;
+        s.local_host.link = None;
+        s.navigate_to_modal(ModalKind::Settings);
+        s.set_settings_scope(SettingsScope::Host);
+
+        let probe: Arc<Mutex<Option<Signal<MatteUiState>>>> = Arc::new(Mutex::new(None));
+        let mut dom = VirtualDom::new_with_props(
+            NoPwdHarness,
+            NoPwdProps {
+                init: Arc::new(Mutex::new(Some(s))),
+                probe: probe.clone(),
+            },
+        );
+        let mut collector = MutationAttrCollector::default();
+        dom.rebuild(&mut collector);
+
+        let copy_id = *collector
+            .act_element_ids
+            .get("bento-copy-invite")
+            .expect("bento-copy-invite element id");
+        let click = dioxus::dioxus_core::Event::new(
+            std::rc::Rc::new(dioxus::html::PlatformEventData::new(Box::new(
+                dioxus::html::SerializedMouseData::default(),
+            ))) as std::rc::Rc<dyn std::any::Any>,
+            true,
+        );
+        dom.runtime().handle_event("click", click, copy_id);
+        let _ = dom.render_immediate_to_vec();
+
+        dom.runtime().on_scope(dioxus::dioxus_core::ScopeId::ROOT, || {
+            let sig = probe.lock().unwrap().expect("signal captured");
+            let st = sig.read();
+            assert_eq!(st.modal, ModalKind::HostPassword);
+            assert!(st.local_host_error.contains("请先设置本机访问密码"));
+        });
+    }
+
+    #[test]
+    fn localize_host_error_translates_all_backend_errors() {
+        let cases = [
+            "Host password is required for this operation.",
+            "Current password is required.",
+            "Password must be 8 to 128 characters without control characters.",
+            "Too many failed password attempts. Please wait 60 seconds and try again.",
+            "Invalid password",
+            "Host password is incorrect.",
+            "No host password is configured.",
+        ];
+        for raw in cases {
+            let zh = localize_host_error(raw, Locale::ZhCn);
+            assert!(
+                !zh.is_ascii(),
+                "Chinese locale must localize backend error '{raw}', got '{zh}'"
+            );
+            let en = localize_host_error(raw, Locale::EnUs);
+            assert!(!en.is_empty());
+            assert!(en.is_ascii());
+        }
     }
 }
 

@@ -244,20 +244,25 @@ mod tests {
         assert!(!st.enabled);
         assert_eq!(st.host_port, config::DEFAULT_HTTP_PORT);
 
-        // 2. enableInvite
-        let reply = local_access::LocalAccessClient::send(
+        // 2. Without password: local settings succeed, while enabling invite/public/trusted-device requires a host password
+        let mut pref_req = local_access::WireRequest::simple("setHostPref");
+        pref_req.pref_name = Some("autoStart".into());
+        pref_req.pref_value = Some(false);
+        assert!(local_access::LocalAccessClient::send(&pipe_name, &pref_req, 5000)
+            .unwrap()
+            .error
+            .is_none());
+
+        let rep_no_pwd = local_access::LocalAccessClient::send(
             &pipe_name,
             &local_access::WireRequest::simple("enableInvite"),
             5000,
         )
         .unwrap();
-        let st = reply.state.unwrap();
-        assert!(st.enabled);
-        assert!(st
-            .link
-            .as_deref()
-            .unwrap()
-            .starts_with("https://blog.atipiu.org/piulink/join#"));
+        assert_eq!(
+            rep_no_pwd.error.as_deref(),
+            Some("Host password is required for this operation.")
+        );
 
         // 3. setLanguage canonicalizes case
         let mut lang_req = local_access::WireRequest::simple("setLanguage");
@@ -312,11 +317,31 @@ mod tests {
         let pwd_rep = local_access::LocalAccessClient::send(&pipe_name, &set_pwd, 5000).unwrap();
         assert!(pwd_rep.state.unwrap().has_password);
 
-        // All privileged commands without password must fail
+        // Once a host password is set, enableInvite & local setHostPref/hostAction work seamlessly
+        let inv_rep = local_access::LocalAccessClient::send(
+            &pipe_name,
+            &local_access::WireRequest::simple("enableInvite"),
+            5000,
+        )
+        .unwrap();
+        let st = inv_rep.state.unwrap();
+        assert!(st.enabled);
+        assert!(st
+            .link
+            .as_deref()
+            .unwrap()
+            .starts_with("https://blog.atipiu.org/piulink/join#"));
+
+        let mut pref_ok = local_access::WireRequest::simple("setHostPref");
+        pref_ok.pref_name = Some("autoStart".into());
+        pref_ok.pref_value = Some(false);
+        assert!(local_access::LocalAccessClient::send(&pipe_name, &pref_ok, 5000)
+            .unwrap()
+            .error
+            .is_none());
+
+        // Sensitive non-local-pref commands still require password when host password is set
         for cmd in [
-            "setHostPref",
-            "enableInvite",
-            "rotateInvite",
             "addSshKey",
             "removeSshKey",
             "setFileInbox",
@@ -325,11 +350,7 @@ mod tests {
             "revealPassword",
             "exit",
         ] {
-            let mut req = local_access::WireRequest::simple(cmd);
-            if cmd == "setHostPref" {
-                req.pref_name = Some("autoStart".into());
-                req.pref_value = Some(false);
-            }
+            let req = local_access::WireRequest::simple(cmd);
             let rep = local_access::LocalAccessClient::send(&pipe_name, &req, 5000).unwrap();
             assert!(
                 rep.error.is_some(),
@@ -337,11 +358,12 @@ mod tests {
             );
         }
 
-        // registerDevice with trusted=true without password must fail
+        // registerDevice with trusted=true and wrong password must fail
         let mut reg_trusted = local_access::WireRequest::simple("registerDevice");
         reg_trusted.device_fingerprint = Some("AB".repeat(32));
         reg_trusted.name = Some("Sneaky".into());
         reg_trusted.device_trusted = Some(true);
+        reg_trusted.password = Some("WrongPassword99".into());
         assert!(
             local_access::LocalAccessClient::send(&pipe_name, &reg_trusted, 5000)
                 .unwrap()
@@ -349,14 +371,15 @@ mod tests {
                 .is_some()
         );
 
-        // Privileged hostAction without password must fail
-        for action in ["enableSsh", "disableSsh", "createVdd", "disableVdd", "repairDesktop", "endStream"] {
+        // Local hostAction without password succeeds, while explicit wrong password fails
+        for action in ["createVdd", "disableVdd", "repairDesktop", "endStream"] {
             let mut req = local_access::WireRequest::simple("hostAction");
             req.action_name = Some(action.into());
             let rep = local_access::LocalAccessClient::send(&pipe_name, &req, 5000).unwrap();
             assert!(
-                rep.error.is_some(),
-                "hostAction '{action}' must require password when host password is set"
+                rep.error.is_none(),
+                "local hostAction '{action}' must not fail without password: {:?}",
+                rep.error
             );
         }
 

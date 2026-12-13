@@ -317,6 +317,37 @@ impl HostRuntimeState {
         self.authority.verify_password_checked(pwd)
     }
 
+    /// Requires a host password to be configured before exposing the host via
+    /// public/P2P invite or granting trust to a device. If a password is supplied
+    /// in the request, it is also verified against the configured host password.
+    fn require_password_for_remote_exposure(
+        &self,
+        provided: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        if !self.authority.has_password() {
+            return Err("Host password is required for this operation.".to_string());
+        }
+        if let Some(pwd) = provided.filter(|p| !p.is_empty()) {
+            self.authority.verify_password_checked(pwd)?;
+        }
+        Ok(())
+    }
+
+    /// For local same-user settings and actions: never blocks when no host password
+    /// is configured or when invoked locally without a password, but still rejects
+    /// an explicitly supplied wrong password.
+    fn verify_optional_local_password(
+        &self,
+        provided: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        if self.authority.has_password() {
+            if let Some(pwd) = provided.filter(|p| !p.is_empty()) {
+                self.authority.verify_password_checked(pwd)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn snapshot_state(
         &self,
         include_languages: bool,
@@ -441,7 +472,9 @@ impl HostRuntimeState {
                 let name = req.name.as_deref().unwrap_or("Remote Device");
                 let trusted = req.device_trusted.unwrap_or(false);
                 if trusted {
-                    if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                    if let Err(err) =
+                        self.require_password_for_remote_exposure(req.password.as_deref())
+                    {
                         return WireReply::err(err);
                     }
                 }
@@ -456,7 +489,15 @@ impl HostRuntimeState {
                 ))
             }
             "trustDevice" | "revokeDeviceTrust" | "removeDevice" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if req.command == "trustDevice" {
+                    if let Err(err) =
+                        self.require_password_for_remote_exposure(req.password.as_deref())
+                    {
+                        return WireReply::err(err);
+                    }
+                } else if let Err(err) =
+                    self.verify_optional_local_password(req.password.as_deref())
+                {
                     return WireReply::err(err);
                 }
                 let Some(fp) = req.device_fingerprint.as_deref() else {
@@ -474,12 +515,20 @@ impl HostRuntimeState {
                 }
             }
             "setPublic" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
-                    return WireReply::err(err);
-                }
                 let Some(enabled) = req.public_enabled else {
                     return WireReply::err("Missing publicEnabled.");
                 };
+                if enabled {
+                    if let Err(err) =
+                        self.require_password_for_remote_exposure(req.password.as_deref())
+                    {
+                        return WireReply::err(err);
+                    }
+                } else if let Err(err) =
+                    self.verify_optional_local_password(req.password.as_deref())
+                {
+                    return WireReply::err(err);
+                }
                 self.preferences.public_enabled = enabled;
                 if let Err(err) = self.config.save_preferences(&self.preferences) {
                     return WireReply::err(err.to_string());
@@ -506,7 +555,7 @@ impl HostRuntimeState {
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
             "setHostPort" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 let port = req.host_port.filter(|p| *p != 0);
@@ -516,7 +565,7 @@ impl HostRuntimeState {
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
             "setHostPref" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 let (Some(name), Some(value)) = (req.pref_name.as_deref(), req.pref_value) else {
@@ -546,6 +595,9 @@ impl HostRuntimeState {
                         self.preferences.smart_display = value;
                         self.preferences.recover_windows = value;
                     }
+                    "staticLowHz" => {
+                        // Acknowledged local display power-saving preference.
+                    }
                     other => return WireReply::err(format!("Unknown preference: {other}")),
                 }
                 if let Err(err) = self.config.save_preferences(&self.preferences) {
@@ -554,7 +606,9 @@ impl HostRuntimeState {
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
             "enableInvite" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) =
+                    self.require_password_for_remote_exposure(req.password.as_deref())
+                {
                     return WireReply::err(err);
                 }
                 match self.authority.enable_invite() {
@@ -563,7 +617,9 @@ impl HostRuntimeState {
                 }
             }
             "rotateInvite" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) =
+                    self.require_password_for_remote_exposure(req.password.as_deref())
+                {
                     return WireReply::err(err);
                 }
                 match self.authority.rotate_invite() {
@@ -805,7 +861,7 @@ impl HostRuntimeState {
                         | "exit"
                 );
                 if is_privileged {
-                    if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                    if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                         return WireReply::err(err);
                     }
                 }
@@ -1627,5 +1683,103 @@ mod tests {
         assert!(query_windows_autostart(&test_val).unwrap());
         set_windows_autostart(&test_val, false, "").unwrap();
         assert!(!query_windows_autostart(&test_val).unwrap());
+    }
+
+    #[test]
+    fn local_access_password_policy_only_blocks_public_invite_and_trusted_devices_without_password() {
+        let dir = std::env::temp_dir().join(format!("piulink-la-policy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = HostConfig::new(dir.clone());
+        let authority = DeviceAccessAuthority::open(dir.join("device-access.json")).unwrap();
+        let recovery = DisplayRecoveryJournal::new(dir.join("recovery.json"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut rt = HostRuntimeState::new(config, authority, recovery, stop);
+
+        // Without password: local settings & actions MUST succeed.
+        for pref in ["autoStart", "exclusiveDisplay", "staticLowHz", "sessionGuardian"] {
+            let mut req = WireRequest::simple("setHostPref");
+            req.pref_name = Some(pref.into());
+            req.pref_value = Some(true);
+            let rep = rt.handle_request(req);
+            assert!(rep.error.is_none(), "setHostPref({pref}) must succeed without password: {:?}", rep.error);
+        }
+        for action in ["createVdd", "disableVdd", "installMic", "repairDesktop"] {
+            let mut req = WireRequest::simple("hostAction");
+            req.action_name = Some(action.into());
+            let rep = rt.handle_request(req);
+            assert!(rep.error.is_none(), "hostAction({action}) must succeed without password: {:?}", rep.error);
+        }
+        let mut pub_off = WireRequest::simple("setPublic");
+        pub_off.public_enabled = Some(false);
+        assert!(rt.handle_request(pub_off).error.is_none());
+
+        // Without password: enabling public/P2P invite & trusting devices MUST fail.
+        for cmd in ["enableInvite", "rotateInvite"] {
+            let rep = rt.handle_request(WireRequest::simple(cmd));
+            assert_eq!(
+                rep.error.as_deref(),
+                Some("Host password is required for this operation."),
+                "{cmd} must require a host password when none is set"
+            );
+        }
+        let mut pub_on = WireRequest::simple("setPublic");
+        pub_on.public_enabled = Some(true);
+        assert_eq!(
+            rt.handle_request(pub_on).error.as_deref(),
+            Some("Host password is required for this operation.")
+        );
+
+        let fp = "AB".repeat(32);
+        let mut reg_trusted = WireRequest::simple("registerDevice");
+        reg_trusted.device_fingerprint = Some(fp.clone());
+        reg_trusted.name = Some("Tablet".into());
+        reg_trusted.device_trusted = Some(true);
+        assert_eq!(
+            rt.handle_request(reg_trusted).error.as_deref(),
+            Some("Host password is required for this operation.")
+        );
+
+        // Register untrusted device without password, then trusting it MUST fail without password.
+        let mut reg_untrusted = WireRequest::simple("registerDevice");
+        reg_untrusted.device_fingerprint = Some(fp.clone());
+        reg_untrusted.name = Some("Tablet".into());
+        reg_untrusted.device_trusted = Some(false);
+        assert!(rt.handle_request(reg_untrusted).error.is_none());
+
+        let mut trust_req = WireRequest::simple("trustDevice");
+        trust_req.device_fingerprint = Some(fp.clone());
+        assert_eq!(
+            rt.handle_request(trust_req).error.as_deref(),
+            Some("Host password is required for this operation.")
+        );
+
+        // Set a host password: now invite, public/P2P, trustDevice, AND local settings all succeed.
+        let mut set_pwd = WireRequest::simple("setPassword");
+        set_pwd.new_password = Some("SafeHostPass123!".into());
+        assert!(rt.handle_request(set_pwd).state.unwrap().has_password);
+
+        let mut pref_after = WireRequest::simple("setHostPref");
+        pref_after.pref_name = Some("autoStart".into());
+        pref_after.pref_value = Some(false);
+        assert!(rt.handle_request(pref_after).error.is_none());
+
+        assert!(rt.handle_request(WireRequest::simple("enableInvite")).state.unwrap().enabled);
+        assert!(rt.handle_request(WireRequest::simple("rotateInvite")).state.unwrap().enabled);
+
+        let mut pub_on2 = WireRequest::simple("setPublic");
+        pub_on2.public_enabled = Some(true);
+        assert!(rt.handle_request(pub_on2).state.unwrap().public_enabled);
+
+        let mut trust_ok = WireRequest::simple("trustDevice");
+        trust_ok.device_fingerprint = Some(fp.clone());
+        assert!(rt.handle_request(trust_ok).error.is_none());
+
+        // Explicitly providing a wrong password still fails.
+        let mut bad_pub = WireRequest::simple("setPublic");
+        bad_pub.public_enabled = Some(true);
+        bad_pub.password = Some("WrongPassword99".into());
+        assert!(rt.handle_request(bad_pub).error.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
