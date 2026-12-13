@@ -1004,6 +1004,56 @@ pub fn active_session_output_keys() -> Vec<(String, String)> {
     }
 }
 
+/// Filters `active_items` to exclude the display matching `target_windows_name`,
+/// refusing if the target is not found or is the last remaining active display.
+pub fn plan_disable_display<T, F>(
+    active_items: Vec<T>,
+    target_windows_name: &str,
+    mut windows_name_of: F,
+) -> Result<Vec<T>>
+where
+    F: FnMut(&T) -> String,
+{
+    let target = target_windows_name.trim();
+    if target.is_empty() {
+        bail!("output_unavailable: display name is empty");
+    }
+    let mut matched = false;
+    let mut remaining = Vec::with_capacity(active_items.len());
+    for item in active_items {
+        if windows_name_of(&item).eq_ignore_ascii_case(target) {
+            matched = true;
+        } else {
+            remaining.push(item);
+        }
+    }
+    if !matched {
+        bail!("output_unavailable: display '{target}' is not active");
+    }
+    if remaining.is_empty() {
+        bail!("output_protected: cannot disable the last remaining active display");
+    }
+    Ok(remaining)
+}
+
+/// Disables *only* the specified display (`windows_name`) via `SetDisplayConfig`,
+/// keeping all other active displays enabled and refusing to disable the last
+/// remaining active display.
+pub fn disable_display(windows_name: &str) -> Result<bool> {
+    if windows_name.trim().is_empty() {
+        bail!("output_unavailable: display name is empty");
+    }
+    #[cfg(windows)]
+    {
+        win32_dc::disable_display_impl(windows_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = windows_name;
+        Ok(false)
+    }
+}
+
 /// Activates *only* the specified display (`windows_name`) via `SetDisplayConfig`,
 /// detaching all other monitors from the desktop.
 pub fn activate_exclusive_display(windows_name: &str, virtual_only: bool) -> Result<bool> {
@@ -1648,6 +1698,47 @@ mod win32_dc {
             .collect()
     }
 
+    pub fn disable_display_impl(windows_name: &str) -> Result<bool> {
+        let Some((active_paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+            bail!("output_unavailable: failed to query active display topology");
+        };
+        let mut remaining =
+            plan_disable_display(active_paths, windows_name, |p| get_source_name(p))?;
+        for path in &mut remaining {
+            path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+            path.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            path.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        }
+        let val = unsafe {
+            SetDisplayConfig(
+                remaining.len() as u32,
+                remaining.as_ptr(),
+                0,
+                std::ptr::null(),
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE | SDC_ALLOW_CHANGES,
+            )
+        };
+        if val != 0 {
+            bail!("SetDisplayConfig validate failed with error {val}");
+        }
+        let app = unsafe {
+            SetDisplayConfig(
+                remaining.len() as u32,
+                remaining.as_ptr(),
+                0,
+                std::ptr::null(),
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                    | SDC_APPLY
+                    | SDC_ALLOW_CHANGES
+                    | SDC_FORCE_MODE_ENUMERATION,
+            )
+        };
+        if app != 0 {
+            bail!("SetDisplayConfig apply failed with error {app}");
+        }
+        Ok(true)
+    }
+
     pub fn activate_exclusive_display_impl(
         windows_name: &str,
         virtual_only: bool,
@@ -1988,6 +2079,44 @@ mod tests {
         assert_eq!(k1.len(), 64);
         assert_eq!(k1, k2);
         assert!(k1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+    }
+
+    #[test]
+    fn plan_disable_display_removes_only_target_and_protects_last_active_display() {
+        let dual = vec![
+            r"\\.\DISPLAY1".to_string(),
+            r"\\.\DISPLAY2".to_string(),
+        ];
+        let remaining = plan_disable_display(dual, r"\\.\display2", |s| s.clone()).unwrap();
+        assert_eq!(remaining, vec![r"\\.\DISPLAY1".to_string()]);
+
+        let triple = vec![
+            r"\\.\DISPLAY1".to_string(),
+            r"\\.\DISPLAY2".to_string(),
+            r"\\.\DISPLAY3".to_string(),
+        ];
+        let remaining = plan_disable_display(triple, r"\\.\DISPLAY2", |s| s.clone()).unwrap();
+        assert_eq!(
+            remaining,
+            vec![r"\\.\DISPLAY1".to_string(), r"\\.\DISPLAY3".to_string()]
+        );
+
+        // Must refuse to disable the last remaining active display.
+        let single = vec![r"\\.\DISPLAY1".to_string()];
+        let err = plan_disable_display(single, r"\\.\DISPLAY1", |s| s.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("output_protected"), "unexpected error: {err}");
+
+        // Must refuse when the target display is not active.
+        let dual2 = vec![
+            r"\\.\DISPLAY1".to_string(),
+            r"\\.\DISPLAY2".to_string(),
+        ];
+        let err = plan_disable_display(dual2, r"\\.\DISPLAY9", |s| s.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("output_unavailable"), "unexpected error: {err}");
     }
 
     #[cfg(windows)]

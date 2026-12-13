@@ -2754,12 +2754,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
 
         boolean isTablet = getResources().getConfiguration().smallestScreenWidthDp >= 600;
+        boolean compactPhoneLandscape = !isTablet && windowHeight < dpToPixels(480);
         int drawerMargin = dpToPixels(isTablet ? 16 : 12);
-        float drawerRatio = isTablet ? 0.42f : 0.46f;
+        int drawerVerticalMargin = compactPhoneLandscape ? dpToPixels(8) : drawerMargin;
+        float drawerRatio = isTablet ? 0.42f : (compactPhoneLandscape ? 0.44f : 0.46f);
+        int drawerMinWidth = dpToPixels(isTablet ? 360 : (compactPhoneLandscape ? 310 : 296));
+        int drawerMaxWidth = dpToPixels(isTablet ? 520 : (compactPhoneLandscape ? 400 : 440));
         int drawerWidth = Math.min(Math.max(1, windowWidth - drawerMargin * 2),
-                clampPixels(Math.round(windowWidth * drawerRatio),
-                        dpToPixels(isTablet ? 360 : 296),
-                        dpToPixels(isTablet ? 520 : 440)));
+                clampPixels(Math.round(windowWidth * drawerRatio), drawerMinWidth, drawerMaxWidth));
         int rightWidth = clampPixels(Math.round(windowWidth * 0.18f),
                 dpToPixels(150), dpToPixels(210));
         int verticalMargin = clampPixels(Math.round(windowHeight * 0.02f),
@@ -2769,8 +2771,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 streamMenuPanel.getLayoutParams();
         drawerParams.gravity = android.view.Gravity.LEFT | android.view.Gravity.CENTER_VERTICAL;
         drawerParams.width = drawerWidth;
-        drawerParams.topMargin = drawerMargin;
-        drawerParams.bottomMargin = drawerMargin;
+        drawerParams.topMargin = drawerVerticalMargin;
+        drawerParams.bottomMargin = drawerVerticalMargin;
         drawerParams.leftMargin = drawerMargin;
         drawerParams.rightMargin = 0;
         drawerParams.setMarginStart(drawerMargin);
@@ -2784,9 +2786,41 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         rightParams.bottomMargin = verticalMargin;
         shortcutRail.setLayoutParams(rightParams);
 
-        int drawerInset = clampPixels(Math.round(drawerWidth * 0.045f),
-                dpToPixels(14), dpToPixels(20));
-        streamMenuPanel.setPadding(drawerInset, dpToPixels(16), drawerInset, dpToPixels(14));
+        if (compactPhoneLandscape) {
+            streamMenuPanel.setPadding(dpToPixels(12), dpToPixels(10), dpToPixels(12), dpToPixels(10));
+        } else {
+            int drawerInset = clampPixels(Math.round(drawerWidth * 0.045f),
+                    dpToPixels(14), dpToPixels(20));
+            streamMenuPanel.setPadding(drawerInset, dpToPixels(16), drawerInset, dpToPixels(14));
+        }
+        int quickTileHeight = dpToPixels(compactPhoneLandscape ? 44 : 56);
+        int quickTilePadTop = dpToPixels(compactPhoneLandscape ? 4 : 7);
+        int quickTilePadBottom = dpToPixels(compactPhoneLandscape ? 4 : 6);
+        LinearLayout quickGrid = findViewById(R.id.streamMenuQuickGrid);
+        if (quickGrid != null && quickGrid.getChildCount() > 0 && quickGrid.getChildAt(0) instanceof LinearLayout) {
+            LinearLayout dockRow = (LinearLayout) quickGrid.getChildAt(0);
+            for (int i = 0; i < dockRow.getChildCount(); i++) {
+                View tile = dockRow.getChildAt(i);
+                if (tile instanceof TextView) {
+                    ((TextView) tile).setMinHeight(quickTileHeight);
+                    tile.setPaddingRelative(dpToPixels(4), quickTilePadTop, dpToPixels(4), quickTilePadBottom);
+                }
+                ViewGroup.LayoutParams tlp = tile.getLayoutParams();
+                if (tlp != null && tlp.height != quickTileHeight) {
+                    tlp.height = quickTileHeight;
+                    tile.setLayoutParams(tlp);
+                }
+            }
+        }
+        if (streamMenuExit != null) {
+            int exitHeight = dpToPixels(compactPhoneLandscape ? 38 : 44);
+            streamMenuExit.setMinimumHeight(exitHeight);
+            ViewGroup.LayoutParams elp = streamMenuExit.getLayoutParams();
+            if (elp != null && elp.height != exitHeight) {
+                elp.height = exitHeight;
+                streamMenuExit.setLayoutParams(elp);
+            }
+        }
         int rightInset = clampPixels(Math.round(rightWidth * 0.05f),
                 dpToPixels(6), dpToPixels(12));
         shortcutRail.setPadding(rightInset, dpToPixels(10), rightInset, dpToPixels(8));

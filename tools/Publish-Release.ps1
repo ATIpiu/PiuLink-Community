@@ -563,11 +563,20 @@ if (-not $SkipPush) {
     Write-Phase 'Pushing Release Updates & Verifying Live Sites'
     Push-Location $RepoRoot
     try {
-        & git add updates/channels.json updates/maps/ sites/downloads/src/catalog.js sites/downloads/src/device.js sites/downloads/src/Experience.jsx sites/downloads/src/release-integrity.json README.md
+        $stagedPaths = @(
+            'updates/channels.json',
+            'updates/maps/',
+            'sites/downloads/src/catalog.js',
+            'sites/downloads/src/device.js',
+            'sites/downloads/src/Experience.jsx',
+            'sites/downloads/src/release-integrity.json',
+            'README.md'
+        )
+        & git add -- @stagedPaths
         if ($LASTEXITCODE -ne 0) { throw 'git add failed.' }
-        $pending = & git diff --cached --name-only
+        $pending = & git diff --cached --name-only -- @stagedPaths
         if ($pending) {
-            & git commit -m "chore(release): publish $($selectedTags -join ' & ') catalog and website"
+            & git commit -m "chore(release): publish $($selectedTags -join ' & ') catalog and website" -- @stagedPaths
             if ($LASTEXITCODE -ne 0) { throw 'git commit failed.' }
         }
         $pushRemote = 'origin'

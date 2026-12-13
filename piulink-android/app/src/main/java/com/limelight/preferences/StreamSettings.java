@@ -82,6 +82,8 @@ public class StreamSettings extends ThemedActivity {
     private View backButton;
     private ListView settingsList;
     private com.limelight.piulink.MobileSettingsOverview mobileOverview;
+    private int horizontalInsetLeft;
+    private int horizontalInsetRight;
 
     // HACK for Android 9
     static DisplayCutout displayCutoutP;
@@ -141,7 +143,129 @@ public class StreamSettings extends ThemedActivity {
             return false;
         });
         populateSections();
+        applyResponsiveChromeAndWidth();
+        installHorizontalWindowInsets();
         updateSelectedSection();
+    }
+
+    private void installHorizontalWindowInsets() {
+        ViewGroup contentFrame = findViewById(android.R.id.content);
+        View root = contentFrame != null && contentFrame.getChildCount() > 0 ? contentFrame.getChildAt(0) : null;
+        if (root == null) return;
+        root.setOnApplyWindowInsetsListener((view, windowInsets) -> {
+            int safeLeft = 0;
+            int safeRight = 0;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                android.graphics.Insets sysAndCutout = windowInsets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                safeLeft = sysAndCutout.left;
+                safeRight = sysAndCutout.right;
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                safeLeft = windowInsets.getSystemWindowInsetLeft();
+                safeRight = windowInsets.getSystemWindowInsetRight();
+                DisplayCutout cutout = windowInsets.getDisplayCutout();
+                if (cutout != null) {
+                    safeLeft = Math.max(safeLeft, cutout.getSafeInsetLeft());
+                    safeRight = Math.max(safeRight, cutout.getSafeInsetRight());
+                }
+            } else {
+                safeLeft = windowInsets.getSystemWindowInsetLeft();
+                safeRight = windowInsets.getSystemWindowInsetRight();
+            }
+            int contentPadLeft = contentFrame.getPaddingLeft();
+            int contentPadRight = contentFrame.getPaddingRight();
+            int extraLeft = Math.max(0, safeLeft - contentPadLeft);
+            int extraRight = Math.max(0, safeRight - contentPadRight);
+            if (view.getPaddingLeft() != extraLeft || view.getPaddingRight() != extraRight) {
+                view.setPadding(extraLeft, view.getPaddingTop(), extraRight, view.getPaddingBottom());
+            }
+            if (horizontalInsetLeft != safeLeft || horizontalInsetRight != safeRight) {
+                horizontalInsetLeft = safeLeft;
+                horizontalInsetRight = safeRight;
+                applyResponsiveChromeAndWidth();
+            }
+            return windowInsets;
+        });
+        root.requestApplyInsets();
+    }
+
+    private void applyResponsiveChromeAndWidth() {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        float density = dm.density > 0f ? dm.density : 1f;
+        float widthDp = dm.widthPixels / density;
+        float heightDp = dm.heightPixels / density;
+        boolean shortLandscape = heightDp < 500f && widthDp > heightDp;
+
+        View toolbar = findViewById(R.id.settings_toolbar);
+        if (toolbar != null && toolbar.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams tlp = (LinearLayout.LayoutParams) toolbar.getLayoutParams();
+            tlp.height = shortLandscape
+                    ? dp(46)
+                    : getResources().getDimensionPixelSize(R.dimen.piulink_toolbar_height);
+            toolbar.setLayoutParams(tlp);
+        }
+        if (backButton != null) {
+            ViewGroup.LayoutParams blp = backButton.getLayoutParams();
+            if (blp != null) {
+                int size = dp(shortLandscape ? 36 : 44);
+                blp.width = size;
+                blp.height = size;
+                backButton.setLayoutParams(blp);
+            }
+            int backPad = dp(shortLandscape ? 9 : 12);
+            backButton.setPadding(backPad, backPad, backPad, backPad);
+        }
+        if (sectionTitle != null) {
+            sectionTitle.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, shortLandscape ? 18f : 22f);
+        }
+        if (sectionContainer != null) {
+            sectionContainer.setPadding(
+                    sectionContainer.getPaddingLeft(),
+                    sectionContainer.getPaddingTop(),
+                    sectionContainer.getPaddingRight(),
+                    dp(shortLandscape ? 16 : 24));
+        }
+
+        if (mobileOverview != null) {
+            int pageMargin = getResources().getDimensionPixelSize(R.dimen.piulink_page_margin);
+            int availPx = Math.max(1, dm.widthPixels - horizontalInsetLeft - horizontalInsetRight - pageMargin * 2);
+            int smallestSw = getResources().getConfiguration().smallestScreenWidthDp;
+            int width = computeContentWidthPx(widthDp, heightDp, smallestSw, availPx);
+
+            if (mobileOverview.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+                LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) mobileOverview.getLayoutParams();
+                lp.width = width;
+                lp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+                mobileOverview.setLayoutParams(lp);
+            }
+            if (toolbar != null && toolbar.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+                LinearLayout.LayoutParams tlp = (LinearLayout.LayoutParams) toolbar.getLayoutParams();
+                tlp.width = width;
+                tlp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+                toolbar.setLayoutParams(tlp);
+                if (width == LinearLayout.LayoutParams.MATCH_PARENT) {
+                    toolbar.setPaddingRelative(pageMargin, 0, pageMargin, 0);
+                } else {
+                    toolbar.setPaddingRelative(0, 0, 0, 0);
+                }
+            }
+        }
+    }
+
+    private int computeContentWidthPx(float widthDp, float heightDp, int smallestScreenWidthDp, int availPx) {
+        if (smallestScreenWidthDp >= 600) {
+            return Math.min(availPx, dp(1000));
+        }
+        if (widthDp < 600f) {
+            return LinearLayout.LayoutParams.MATCH_PARENT;
+        }
+        if (widthDp < 740f) {
+            return Math.min(availPx, dp(640));
+        }
+        if (heightDp < 500f) {
+            return Math.min(availPx, dp(880));
+        }
+        return Math.min(availPx, dp(880));
     }
 
     private void populateSections() {
@@ -151,20 +275,10 @@ public class StreamSettings extends ThemedActivity {
             View[] overviewSections = new View[com.limelight.piulink.MobileSettingsSection.values().length];
             mobileOverview = new com.limelight.piulink.MobileSettingsOverview(
                     this, this::openMobileOverviewSection, overviewSections);
-            int maxWidthPx = dp(980);
-            int screenWidthPx = getResources().getDisplayMetrics().widthPixels - dp(32);
-            int width = screenWidthPx > maxWidthPx ? maxWidthPx : LinearLayout.LayoutParams.MATCH_PARENT;
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(width, LinearLayout.LayoutParams.WRAP_CONTENT);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             lp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
             sectionContainer.addView(mobileOverview, lp);
-            View toolbar = findViewById(R.id.settings_toolbar);
-            if (toolbar != null && toolbar.getLayoutParams() instanceof LinearLayout.LayoutParams) {
-                LinearLayout.LayoutParams tlp = (LinearLayout.LayoutParams) toolbar.getLayoutParams();
-                tlp.width = width;
-                tlp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
-                toolbar.setLayoutParams(tlp);
-                toolbar.setPaddingRelative(0, 0, 0, 0);
-            }
             mobileOverview.refresh();
             return;
         }
@@ -334,6 +448,8 @@ public class StreamSettings extends ThemedActivity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        horizontalInsetLeft = 0;
+        horizontalInsetRight = 0;
         bindSettingsLayout();
         UiHelper.notifyNewRootView(this);
         reloadSettings();

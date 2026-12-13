@@ -81,8 +81,17 @@ public final class MobileSettingsOverview extends LinearLayout {
     private final TextView bitrateSliderValue;
     private final Button[] quickResChips = new Button[QUICK_RES_VALUES.length];
     private final Button[] quickFpsChips = new Button[QUICK_FPS_VALUES.length];
+    private final LinearLayout resWrap;
+    private final TextView resLabel;
+    private final HorizontalScrollView resScroll;
+    private final LinearLayout fpsWrap;
+    private final TextView fpsLabel;
+    private final LinearLayout fpsTrack;
     private final TextView bitrate, resChip, fpsChip;
     private boolean updatingSlider;
+    private boolean resStacked;
+    private boolean fpsStacked;
+    private int currentColumnGap;
 
     // Input inline controls
     private final Button touchTrackpadBtn, touchDirectBtn;
@@ -113,17 +122,21 @@ public final class MobileSettingsOverview extends LinearLayout {
         setPadding(0, 0, 0, dp(24));
 
         // Top Filter Pills (全部 / 画面 / 输入 / 声音) for phone portrait single-column browsing
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        float density = dm.density > 0f ? dm.density : 1f;
+        boolean shortLandscape = (dm.heightPixels / density) < 500f && dm.widthPixels > dm.heightPixels;
         filterBarScroll = new HorizontalScrollView(activity);
         filterBarScroll.setHorizontalScrollBarEnabled(false);
         filterBarScroll.setClipToPadding(false);
-        filterBarScroll.setPadding(0, dp(2), 0, dp(14));
+        filterBarScroll.setPadding(0, dp(2), 0, dp(shortLandscape ? 8 : 14));
         LinearLayout filterRow = new LinearLayout(activity);
         filterRow.setOrientation(HORIZONTAL);
         filterRow.setGravity(Gravity.CENTER_VERTICAL);
         FilterTab[] tabs = FilterTab.values();
+        int pillHeightDp = shortLandscape ? 32 : 36;
         for (int i = 0; i < tabs.length; i++) {
             final FilterTab tab = tabs[i];
-            Button pill = createPillButton(activity.getString(tab.labelRes), 13.5f, 36, 16);
+            Button pill = createPillButton(activity.getString(tab.labelRes), 13.5f, pillHeightDp, 16);
             pill.setOnClickListener(v -> {
                 if (activeFilter != tab) {
                     activeFilter = tab;
@@ -176,15 +189,15 @@ public final class MobileSettingsOverview extends LinearLayout {
         smartDisplayRow = smartRowOut[0];
 
         // Inline Resolution row (自适应 / 1080p / 2K / 4K)
-        LinearLayout resWrap = new LinearLayout(activity);
+        resWrap = new LinearLayout(activity);
         resWrap.setOrientation(HORIZONTAL);
         resWrap.setGravity(Gravity.CENTER_VERTICAL);
         resWrap.setPaddingRelative(dp(16), dp(10), dp(16), dp(10));
-        TextView resLabel = label(14.5f, R.color.piulink_text_primary);
+        resLabel = label(14.5f, R.color.piulink_text_primary);
         resLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         resLabel.setText(R.string.settings_quick_resolution);
         resWrap.addView(resLabel, new LayoutParams(0, -2, 1));
-        HorizontalScrollView resScroll = new HorizontalScrollView(activity);
+        resScroll = new HorizontalScrollView(activity);
         resScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout resTrack = createSegmentTrack();
         for (int i = 0; i < QUICK_RES_VALUES.length; i++) {
@@ -213,15 +226,15 @@ public final class MobileSettingsOverview extends LinearLayout {
         addDivider(studioCard);
 
         // Inline Frame Rate row (60 / 90 / 120)
-        LinearLayout fpsWrap = new LinearLayout(activity);
+        fpsWrap = new LinearLayout(activity);
         fpsWrap.setOrientation(HORIZONTAL);
         fpsWrap.setGravity(Gravity.CENTER_VERTICAL);
         fpsWrap.setPaddingRelative(dp(16), dp(10), dp(16), dp(10));
-        TextView fpsLabel = label(14.5f, R.color.piulink_text_primary);
+        fpsLabel = label(14.5f, R.color.piulink_text_primary);
         fpsLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         fpsLabel.setText(R.string.settings_quick_fps);
         fpsWrap.addView(fpsLabel, new LayoutParams(0, -2, 1));
-        LinearLayout fpsTrack = createSegmentTrack();
+        fpsTrack = createSegmentTrack();
         for (int i = 0; i < QUICK_FPS_VALUES.length; i++) {
             final String fpsVal = QUICK_FPS_VALUES[i];
             Button chip = createSegmentButton(fpsVal);
@@ -592,13 +605,27 @@ public final class MobileSettingsOverview extends LinearLayout {
         audioGroup.setVisibility(all || activeFilter == FilterTab.AUDIO ? VISIBLE : GONE);
         toolsGroup.setVisibility(all ? VISIBLE : GONE);
 
-        boolean leftAny = displayGroup.getVisibility() == VISIBLE
-                || inputGroup.getVisibility() == VISIBLE
-                || appearanceGroup.getVisibility() == VISIBLE;
-        boolean rightAny = audioGroup.getVisibility() == VISIBLE
-                || toolsGroup.getVisibility() == VISIBLE;
+        boolean leftAny = hasVisibleChild(leftColumn);
+        boolean rightAny = hasVisibleChild(rightColumn);
         leftColumn.setVisibility(leftAny ? VISIBLE : GONE);
         rightColumn.setVisibility(rightAny ? VISIBLE : GONE);
+        if (columns == 2 && rightColumn.getLayoutParams() instanceof LayoutParams) {
+            LayoutParams rightLp = (LayoutParams) rightColumn.getLayoutParams();
+            int desiredStart = leftAny ? currentColumnGap : 0;
+            if (rightLp.getMarginStart() != desiredStart) {
+                rightLp.setMarginStart(desiredStart);
+                rightColumn.setLayoutParams(rightLp);
+            }
+        }
+    }
+
+    private static boolean hasVisibleChild(LinearLayout col) {
+        for (int i = 0; i < col.getChildCount(); i++) {
+            if (col.getChildAt(i).getVisibility() == VISIBLE) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Button createPillButton(String text, float textSizeSp, int minHeightDp, int padHorizontalDp) {
@@ -834,22 +861,77 @@ public final class MobileSettingsOverview extends LinearLayout {
 
     @Override protected void onMeasure(int width, int height) {
         int measuredWidth = MeasureSpec.getSize(width);
-        boolean wide = measuredWidth >= dp(660);
+        boolean wide = measuredWidth >= dp(720);
         int count = wide ? 2 : 1;
-        if (count != columns) {
+        int columnGap = measuredWidth >= dp(840) ? dp(20) : dp(16);
+        if (count != columns || (wide && columnGap != currentColumnGap)) {
             columns = count;
+            currentColumnGap = columnGap;
             columnsContainer.setOrientation(wide ? HORIZONTAL : VERTICAL);
-            int columnGap = measuredWidth >= dp(840) ? dp(20) : dp(16);
+            if (wide) {
+                // Balanced 2-col Bento: left=[display, appearance], right=[input, audio, tools]
+                reparentGroup(inputGroup, rightColumn, 0);
+                setGroupHeadingTopMargin(inputGroup, dp(2));
+                setGroupHeadingTopMargin(audioGroup, dp(16));
+            } else {
+                // Natural 1-col order: display -> input -> appearance -> audio -> tools
+                reparentGroup(inputGroup, leftColumn, 1);
+                setGroupHeadingTopMargin(inputGroup, dp(16));
+                setGroupHeadingTopMargin(audioGroup, dp(2));
+            }
             leftColumn.setLayoutParams(new LayoutParams(wide ? 0 : -1, -2, wide ? 1 : 0));
             LayoutParams right = new LayoutParams(wide ? 0 : -1, -2, wide ? 1 : 0);
-            right.setMarginStart(wide ? columnGap : 0);
+            right.setMarginStart(wide && hasVisibleChild(leftColumn) ? columnGap : 0);
             right.topMargin = wide ? 0 : dp(16);
             rightColumn.setLayoutParams(right);
 
             // Keep filter pills available on both phone portrait and tablet Bento (matches master_4 & master_5)
             filterBarScroll.setVisibility(VISIBLE);
+            applyFilterVisibility();
+        }
+        if (measuredWidth > 0) {
+            int colWidth = wide ? Math.max(0, (measuredWidth - columnGap) / 2) : measuredWidth;
+            boolean wantResStacked = colWidth < dp(390);
+            if (wantResStacked != resStacked) {
+                resStacked = wantResStacked;
+                applyInlineRowOrientation(resWrap, resLabel, resScroll, resStacked);
+            }
+            boolean wantFpsStacked = colWidth < dp(350);
+            if (wantFpsStacked != fpsStacked) {
+                fpsStacked = wantFpsStacked;
+                applyInlineRowOrientation(fpsWrap, fpsLabel, fpsTrack, fpsStacked);
+            }
         }
         super.onMeasure(width, height);
+    }
+
+    private void reparentGroup(LinearLayout group, LinearLayout target, int index) {
+        if (group.getParent() == target && target.indexOfChild(group) == index) {
+            return;
+        }
+        if (group.getParent() instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) group.getParent()).removeView(group);
+        }
+        target.addView(group, Math.min(index, target.getChildCount()), new LayoutParams(-1, -2));
+    }
+
+    private static void setGroupHeadingTopMargin(LinearLayout group, int topMarginPx) {
+        if (group.getChildCount() > 0 && group.getChildAt(0).getLayoutParams() instanceof LayoutParams) {
+            LayoutParams lp = (LayoutParams) group.getChildAt(0).getLayoutParams();
+            if (lp.topMargin != topMarginPx) {
+                lp.topMargin = topMarginPx;
+                group.getChildAt(0).setLayoutParams(lp);
+            }
+        }
+    }
+
+    private void applyInlineRowOrientation(LinearLayout wrap, TextView labelView, View trackView, boolean stacked) {
+        wrap.setOrientation(stacked ? VERTICAL : HORIZONTAL);
+        wrap.setGravity(stacked ? Gravity.START : Gravity.CENTER_VERTICAL);
+        labelView.setLayoutParams(stacked ? new LayoutParams(-1, -2) : new LayoutParams(0, -2, 1f));
+        LayoutParams trackLp = new LayoutParams(-2, -2);
+        trackLp.topMargin = stacked ? dp(6) : 0;
+        trackView.setLayoutParams(trackLp);
     }
 
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }

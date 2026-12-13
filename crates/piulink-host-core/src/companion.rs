@@ -9,9 +9,10 @@ use crate::access_authority::DeviceAccessAuthority;
 use crate::clipboard::{get_clipboard_text, set_clipboard_text};
 use crate::display_topology::{
     activate_exclusive_display, active_session_output_keys, apply_display_selection,
-    capture_desktop_mode, enter_super_screen, exit_super_screen, get_display_scale,
-    has_available_mttvdd_target, has_available_virtual_target, resize_display_mode,
-    validate_selection_request, DisplaySelectionRequest, MANAGED_VIRTUAL_DISPLAY_ID,
+    capture_desktop_mode, disable_display, enter_super_screen, exit_super_screen,
+    get_display_scale, has_available_mttvdd_target, has_available_virtual_target,
+    resize_display_mode, validate_selection_request, DisplaySelectionRequest,
+    MANAGED_VIRTUAL_DISPLAY_ID,
 };
 use crate::file_transfer::{FileTransferManager, FileTransferPairResponse};
 use crate::microphone::{MicrophoneSlotGuard, RemoteMicrophoneOutput, FRAME_BYTES};
@@ -257,6 +258,58 @@ fn default_microphone_backends() -> Vec<String> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardReadOutcome {
+    Text(Option<String>),
+    PrivacyBlocked,
+}
+
+#[cfg(windows)]
+const CLIPBOARD_PRIVACY_FORMATS: &[&str] = &[
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "CanIncludeInClipboardHistory",
+    "Clipboard Viewer Ignore",
+];
+
+#[cfg(windows)]
+fn is_windows_clipboard_privacy_blocked() -> bool {
+    use windows_sys::Win32::System::DataExchange::{
+        IsClipboardFormatAvailable, RegisterClipboardFormatW,
+    };
+
+    for name in CLIPBOARD_PRIVACY_FORMATS {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let fmt = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+        if fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt) } != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn is_windows_clipboard_privacy_blocked() -> bool {
+    false
+}
+
+fn read_os_clipboard_with_checker<P, R>(
+    is_privacy_blocked: P,
+    read_text: R,
+) -> anyhow::Result<ClipboardReadOutcome>
+where
+    P: FnOnce() -> bool,
+    R: FnOnce() -> anyhow::Result<Option<String>>,
+{
+    if is_privacy_blocked() {
+        return Ok(ClipboardReadOutcome::PrivacyBlocked);
+    }
+    read_text().map(ClipboardReadOutcome::Text)
+}
+
+fn read_os_clipboard_with_privacy_check() -> anyhow::Result<ClipboardReadOutcome> {
+    read_os_clipboard_with_checker(is_windows_clipboard_privacy_blocked, get_clipboard_text)
+}
+
 fn is_valid_clipboard_text(text: &str) -> bool {
     !text.contains('\0')
         && text
@@ -276,8 +329,12 @@ pub struct CompanionContext {
     pub ssh: Option<SshManager>,
     pub tls_config: Option<Arc<ServerConfig>>,
     pub allow_os_clipboard: bool,
+    clipboard_reader:
+        Option<Arc<dyn Fn() -> anyhow::Result<ClipboardReadOutcome> + Send + Sync>>,
     clipboard_writer: Option<Arc<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>>,
     clipboard_state: Arc<Mutex<ClipboardSnapshotState>>,
+    display_enumerator: Option<Arc<dyn Fn() -> Vec<CompanionDisplay> + Send + Sync>>,
+    display_disabler: Option<Arc<dyn Fn(&str) -> anyhow::Result<bool> + Send + Sync>>,
     pub approval_callback: Option<Arc<dyn Fn(&str, &str) -> bool + Send + Sync>>,
     pub approval_wait_timeout: Duration,
     pub last_input_status: Arc<Mutex<Option<serde_json::Value>>>,
@@ -306,8 +363,11 @@ impl CompanionContext {
             ssh: None,
             tls_config,
             allow_os_clipboard: false,
+            clipboard_reader: None,
             clipboard_writer: None,
             clipboard_state: Arc::new(Mutex::new(ClipboardSnapshotState::default())),
+            display_enumerator: None,
+            display_disabler: None,
             approval_callback: None,
             approval_wait_timeout: Duration::ZERO,
             last_input_status: Arc::new(Mutex::new(None)),
@@ -328,12 +388,44 @@ impl CompanionContext {
         self
     }
 
+    pub fn with_clipboard_reader<F>(mut self, reader: F) -> Self
+    where
+        F: Fn() -> anyhow::Result<ClipboardReadOutcome> + Send + Sync + 'static,
+    {
+        self.clipboard_reader = Some(Arc::new(reader));
+        self
+    }
+
     pub fn with_clipboard_writer<F>(mut self, writer: F) -> Self
     where
         F: Fn(&str) -> anyhow::Result<()> + Send + Sync + 'static,
     {
         self.clipboard_writer = Some(Arc::new(writer));
         self
+    }
+
+    pub fn with_display_enumerator<F>(mut self, enumerator: F) -> Self
+    where
+        F: Fn() -> Vec<CompanionDisplay> + Send + Sync + 'static,
+    {
+        self.display_enumerator = Some(Arc::new(enumerator));
+        self
+    }
+
+    pub fn with_display_disabler<F>(mut self, disabler: F) -> Self
+    where
+        F: Fn(&str) -> anyhow::Result<bool> + Send + Sync + 'static,
+    {
+        self.display_disabler = Some(Arc::new(disabler));
+        self
+    }
+
+    fn current_displays(&self) -> Vec<CompanionDisplay> {
+        if let Some(enumerator) = &self.display_enumerator {
+            enumerator()
+        } else {
+            enumerate_displays()
+        }
     }
 
     pub fn with_microphone_backends(mut self, backends: Vec<String>) -> Self {
@@ -1600,7 +1692,7 @@ fn handle_http_request<S: Read + Write>(
                     .unwrap_or_else(|e| e.into_inner()) = Some(val);
             }
 
-            let displays_now = enumerate_displays();
+            let displays_now = ctx.current_displays();
             let selected_now = ctx
                 .selected_display_id
                 .lock()
@@ -1611,16 +1703,15 @@ fn handle_http_request<S: Read + Write>(
                     .clone()
                     .unwrap_or_else(|| capture_key_hex(&d.windows_name))
             };
-            let active_display = displays_now
-                .iter()
-                .find(|d| {
-                    cmd.key.as_deref().is_some_and(|k| {
-                        d.device_id.eq_ignore_ascii_case(k)
-                            || d.windows_name.eq_ignore_ascii_case(k)
-                            || display_key_for(d).eq_ignore_ascii_case(k)
-                            || capture_key_hex(&d.windows_name).eq_ignore_ascii_case(k)
-                    })
+            let target_by_key = cmd.key.as_deref().and_then(|k| {
+                displays_now.iter().find(|d| {
+                    d.device_id.eq_ignore_ascii_case(k)
+                        || d.windows_name.eq_ignore_ascii_case(k)
+                        || display_key_for(d).eq_ignore_ascii_case(k)
+                        || capture_key_hex(&d.windows_name).eq_ignore_ascii_case(k)
                 })
+            });
+            let active_display = target_by_key
                 .or_else(|| {
                     selected_now.as_deref().and_then(|sel| {
                         displays_now.iter().find(|d| {
@@ -2016,25 +2107,57 @@ fn handle_http_request<S: Read + Write>(
                     }
                 }
                 "disable" => {
-                    let Some(target) = active_display.as_ref() else {
+                    let Some(target) = target_by_key else {
                         return write_json_response(
                             reader.into_inner(),
                             409,
                             &serde_json::json!({"error": "output_unavailable"}),
                         );
                     };
-                    if target.is_virtual && inspect_vdd(None).installed {
-                        let _ = set_vdd_enabled(false);
-                    } else if let Err(err) = activate_exclusive_display(&target.windows_name, false)
-                    {
+                    if displays_now.len() <= 1 {
                         return write_json_response(
                             reader.into_inner(),
                             409,
                             &serde_json::json!({
-                                "error": "output_unavailable",
-                                "detail": err.to_string(),
+                                "error": "output_protected",
+                                "detail": "cannot disable the last remaining active display",
                             }),
                         );
+                    }
+                    if target.is_virtual && inspect_vdd(None).installed {
+                        let _ = set_vdd_enabled(false);
+                    } else {
+                        let disable_res = if let Some(disabler) = &ctx.display_disabler {
+                            disabler(&target.windows_name)
+                        } else {
+                            disable_display(&target.windows_name)
+                        };
+                        if let Err(err) = disable_res {
+                            let err_msg = err.to_string();
+                            let err_code = if err_msg.contains("output_protected") {
+                                "output_protected"
+                            } else {
+                                "output_unavailable"
+                            };
+                            return write_json_response(
+                                reader.into_inner(),
+                                409,
+                                &serde_json::json!({
+                                    "error": err_code,
+                                    "detail": err_msg,
+                                }),
+                            );
+                        }
+                    }
+                    let mut sel_guard = ctx
+                        .selected_display_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if sel_guard.as_deref().is_some_and(|sel| {
+                        sel.eq_ignore_ascii_case(&target.device_id)
+                            || sel.eq_ignore_ascii_case(&target.windows_name)
+                    }) {
+                        *sel_guard = None;
                     }
                 }
                 "create" => {
@@ -2069,7 +2192,7 @@ fn handle_http_request<S: Read + Write>(
                 }
             }
 
-            let updated_displays = enumerate_displays();
+            let updated_displays = ctx.current_displays();
             let inv = build_inventory_with_context(ctx, None);
             let capture_disp = active_display
                 .as_ref()
@@ -2312,10 +2435,22 @@ fn handle_http_request<S: Read + Write>(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mut available = true;
+            let mut privacy_blocked = false;
 
-            if ctx.allow_os_clipboard {
-                match get_clipboard_text() {
-                    Ok(os_text) => {
+            let read_outcome = if let Some(reader) = &ctx.clipboard_reader {
+                Some(reader())
+            } else if ctx.allow_os_clipboard {
+                Some(read_os_clipboard_with_privacy_check())
+            } else {
+                None
+            };
+
+            if let Some(read_res) = read_outcome {
+                match read_res {
+                    Ok(ClipboardReadOutcome::PrivacyBlocked) => {
+                        privacy_blocked = true;
+                    }
+                    Ok(ClipboardReadOutcome::Text(os_text)) => {
                         let filtered = os_text.filter(|t| is_valid_clipboard_text(t));
                         if filtered != state.text {
                             state.text = filtered;
@@ -2366,6 +2501,7 @@ fn handle_http_request<S: Read + Write>(
                             "accepted": true,
                             "available": true,
                             "applied": true,
+                            "privacyBlocked": false,
                             "sequence": state.sequence,
                             "text": serde_json::Value::Null,
                             "updatedAt": state.updated_at,
@@ -2374,6 +2510,11 @@ fn handle_http_request<S: Read + Write>(
                 }
             }
 
+            let response_text = if privacy_blocked {
+                None
+            } else {
+                state.text.as_deref()
+            };
             write_json_response(
                 reader.into_inner(),
                 200,
@@ -2382,8 +2523,9 @@ fn handle_http_request<S: Read + Write>(
                     "accepted": true,
                     "available": available,
                     "applied": false,
+                    "privacyBlocked": privacy_blocked,
                     "sequence": state.sequence,
-                    "text": state.text,
+                    "text": response_text,
                     "updatedAt": state.updated_at,
                 }),
             )
@@ -2626,32 +2768,46 @@ fn handle_http_request<S: Read + Write>(
             match ft.load_or_create() {
                 Ok(cfg) => {
                     let peer_ip_str = canonical_peer_ip(peer_ip).to_string();
-                    let peer_port = req
-                        .receiver_port
-                        .unwrap_or(crate::config::FILE_TRANSFER_PORT as i32)
-                        as u16;
-                    if let Some(fp) = peer_fp {
-                        let _ = ft.upsert_peer(crate::file_transfer::FileTransferPeer {
-                            device_id: req.device_id.trim().to_string(),
-                            device_name: name.to_string(),
-                            address: peer_ip_str,
-                            port: peer_port,
-                            certificate_fingerprint: fp.to_string(),
-                            token: cfg.token.clone(),
-                        });
-                    }
+                    let requested_port = req.receiver_port.map(|p| p as u16);
+                    let (final_cfg, effective_port) = if let Some(fp) = peer_fp {
+                        match ft.register_paired_peer(
+                            req.device_id.trim().to_string(),
+                            name.to_string(),
+                            peer_ip_str,
+                            requested_port,
+                            fp.to_string(),
+                            cfg.token.clone(),
+                        ) {
+                            Ok(res) => res,
+                            Err(err) => {
+                                return write_json_response(
+                                    reader.into_inner(),
+                                    503,
+                                    &serde_json::json!({
+                                        "error": "pairing_failed",
+                                        "detail": err.to_string(),
+                                    }),
+                                );
+                            }
+                        }
+                    } else {
+                        (cfg, requested_port)
+                    };
                     let response = FileTransferPairResponse::ready(
-                        &cfg,
+                        &final_cfg,
                         ctx.host_fingerprint.clone(),
-                        req.receiver_port.map(|p| p as u16),
+                        effective_port,
                     );
                     let response_json = serde_json::to_value(&response).unwrap_or_default();
                     write_json_response(reader.into_inner(), 200, &response_json)
                 }
-                Err(_) => write_json_response(
+                Err(err) => write_json_response(
                     reader.into_inner(),
                     503,
-                    &serde_json::json!({"error": "pairing_failed"}),
+                    &serde_json::json!({
+                        "error": "pairing_failed",
+                        "detail": err.to_string(),
+                    }),
                 ),
             }
         }
@@ -3976,7 +4132,7 @@ mod tests {
         assert_eq!(resp["tls"], true);
         assert_eq!(resp["port"], crate::config::FILE_TRANSFER_PORT);
         assert_eq!(resp["receiverPort"], 48013);
-        assert_eq!(resp["directoryV1"], true);
+        assert_eq!(resp["directoryV1"], false);
         assert_eq!(resp["paired"], true);
         assert_eq!(
             resp["hostFingerprint"],
@@ -3984,6 +4140,289 @@ mod tests {
         );
         let token = resp["token"].as_str().expect("token string");
         assert!((32..=128).contains(&token.len()));
+
+        // Send-only pair omitting receiverPort must preserve previously registered 48013.
+        let (st2, resp2) = send_mtls_http(
+            server.local_addr(),
+            &client_id,
+            "POST",
+            "/v1/transfer/pair",
+            Some(&serde_json::json!({
+                "deviceId": "windows-0123456789abcdef",
+                "deviceName": "Test Desktop",
+                "transport": "tls-v2"
+            })),
+        );
+        assert_eq!(st2, 200);
+        assert_eq!(resp2["status"], "ready");
+        assert_eq!(resp2["directoryV1"], false);
+        assert_eq!(resp2["receiverPort"], 48013);
+        let peers = FileTransferManager::new(dir.join("file-transfer.json"), dir.join("staging"))
+            .list_peers()
+            .unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].port, 48013);
+
+        server.stop();
+
+        // Persistence failure during peer registration must return 503 pairing_failed, never "ready".
+        let bad_cfg_dir = dir.join("unwritable-config-dir");
+        std::fs::create_dir_all(&bad_cfg_dir).unwrap();
+        let ft_bad = FileTransferManager::new(bad_cfg_dir, dir.join("staging-bad"));
+        let auth_bad = Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(dir.join("da-ft-bad.json")).unwrap(),
+        ));
+        auth_bad
+            .lock()
+            .unwrap()
+            .register_device(&client_id.fingerprint_sha256_upper, "TransferClient", true)
+            .unwrap();
+        let ctx_bad = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth_bad)
+            .with_tls_identity(&host_id)
+            .with_file_transfer(ft_bad);
+        let mut srv_bad =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_bad)
+                .unwrap();
+        let (st_err, err_resp) = send_mtls_http(
+            srv_bad.local_addr(),
+            &client_id,
+            "POST",
+            "/v1/transfer/pair",
+            Some(&serde_json::json!({
+                "deviceId": "windows-0123456789abcdef",
+                "deviceName": "Test Desktop",
+                "transport": "tls-v2",
+                "receiverPort": 48013
+            })),
+        );
+        assert_eq!(st_err, 503);
+        assert_eq!(err_resp["error"], "pairing_failed");
+        assert_ne!(err_resp["status"], "ready");
+        srv_bad.stop();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_privacy_blocked_reads_do_not_leak_sensitive_text() {
+        // 1. Unit check: lock-free privacy checker short-circuits before OS clipboard read.
+        let reader_called = Arc::new(AtomicBool::new(false));
+        let called_clone = reader_called.clone();
+        let outcome = read_os_clipboard_with_checker(
+            || true,
+            move || {
+                called_clone.store(true, Ordering::SeqCst);
+                Ok(Some("super-secret-password".to_string()))
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, ClipboardReadOutcome::PrivacyBlocked);
+        assert!(!reader_called.load(Ordering::SeqCst));
+
+        // 2. Endpoint check: GET/POST /v1/displays/clipboard returns text=null, privacyBlocked=true
+        //    and never leaks sensitive text into ClipboardSnapshotState.
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-comp-clip-priv-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_id = HostTlsIdentity::generate().unwrap();
+        let client_id = HostTlsIdentity::generate().unwrap();
+        let auth = Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(dir.join("da-clip-priv.json")).unwrap(),
+        ));
+        auth.lock()
+            .unwrap()
+            .register_device(&client_id.fingerprint_sha256_upper, "ClipPrivClient", true)
+            .unwrap();
+
+        let blocked = Arc::new(AtomicBool::new(true));
+        let blocked_for_reader = blocked.clone();
+        let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth)
+            .with_tls_identity(&host_id)
+            .with_clipboard_reader(move || {
+                if blocked_for_reader.load(Ordering::SeqCst) {
+                    Ok(ClipboardReadOutcome::PrivacyBlocked)
+                } else {
+                    Ok(ClipboardReadOutcome::Text(Some("public-note".to_string())))
+                }
+            });
+        let clip_state_ref = ctx.clipboard_state.clone();
+        let mut server =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx)
+                .unwrap();
+        let addr = server.local_addr();
+
+        let (st, resp) = send_mtls_http(addr, &client_id, "GET", "/v1/displays/clipboard", None);
+        assert_eq!(st, 200);
+        assert!(resp["text"].is_null());
+        assert_eq!(resp["privacyBlocked"], true);
+        assert_eq!(resp["available"], true);
+        assert!(clip_state_ref.lock().unwrap().text.is_none());
+
+        // Once privacy marker clears, normal text sync resumes.
+        blocked.store(false, Ordering::SeqCst);
+        let (st2, resp2) = send_mtls_http(addr, &client_id, "GET", "/v1/displays/clipboard", None);
+        assert_eq!(st2, 200);
+        assert_eq!(resp2["text"], "public-note");
+        assert_eq!(resp2["privacyBlocked"], false);
+        assert_eq!(resp2["sequence"], 2);
+
+        // If privacy marker returns later, cached text is still withheld with text=null, privacyBlocked=true.
+        blocked.store(true, Ordering::SeqCst);
+        let (st3, resp3) = send_mtls_http(addr, &client_id, "GET", "/v1/displays/clipboard", None);
+        assert_eq!(st3, 200);
+        assert!(resp3["text"].is_null());
+        assert_eq!(resp3["privacyBlocked"], true);
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_disable_physical_secondary_monitor_disables_only_target_and_refuses_last() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-comp-disable-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_id = HostTlsIdentity::generate().unwrap();
+        let client_id = HostTlsIdentity::generate().unwrap();
+        let auth = Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(dir.join("da-disp-dis.json")).unwrap(),
+        ));
+        auth.lock()
+            .unwrap()
+            .register_device(&client_id.fingerprint_sha256_upper, "AndroidClient", true)
+            .unwrap();
+
+        let key1 = capture_key_hex(r"\\.\DISPLAY1");
+        let key2 = capture_key_hex(r"\\.\DISPLAY2");
+        let displays_state = Arc::new(Mutex::new(vec![
+            CompanionDisplay {
+                capture_index: 0,
+                device_id: "phys-1".to_string(),
+                name: "Primary Monitor".to_string(),
+                windows_name: r"\\.\DISPLAY1".to_string(),
+                session_output_key: Some(key1.clone()),
+                bounds: Some(CompanionBounds {
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                }),
+                width: 2560,
+                height: 1440,
+                refresh_rate: 144,
+                is_primary: true,
+                is_virtual: false,
+                is_selected: true,
+                scale_percent: Some(100),
+                scale_options: vec![100, 125, 150],
+                modes: Vec::new(),
+            },
+            CompanionDisplay {
+                capture_index: 1,
+                device_id: "phys-2".to_string(),
+                name: "Secondary Monitor".to_string(),
+                windows_name: r"\\.\DISPLAY2".to_string(),
+                session_output_key: Some(key2.clone()),
+                bounds: Some(CompanionBounds {
+                    x: 2560,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                }),
+                width: 1920,
+                height: 1080,
+                refresh_rate: 60,
+                is_primary: false,
+                is_virtual: false,
+                is_selected: false,
+                scale_percent: Some(100),
+                scale_options: vec![100, 125, 150],
+                modes: Vec::new(),
+            },
+        ]));
+        let disabled_targets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let enum_state = displays_state.clone();
+        let dis_state = displays_state.clone();
+        let dis_log = disabled_targets.clone();
+
+        let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth)
+            .with_tls_identity(&host_id)
+            .with_display_enumerator(move || enum_state.lock().unwrap().clone())
+            .with_display_disabler(move |win_name| {
+                dis_log.lock().unwrap().push(win_name.to_string());
+                let mut guard = dis_state.lock().unwrap();
+                let remaining = crate::display_topology::plan_disable_display(
+                    guard.clone(),
+                    win_name,
+                    |d| d.windows_name.clone(),
+                )?;
+                *guard = remaining;
+                Ok(true)
+            });
+        let mut server =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx)
+                .unwrap();
+        let addr = server.local_addr();
+        let sid = "77777777-7777-4777-8777-777777777777";
+
+        // 1. Disabling unknown key returns 409 output_unavailable without touching any monitor.
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/session",
+            Some(&serde_json::json!({
+                "sessionId": sid,
+                "action": "disable",
+                "key": "f".repeat(64)
+            })),
+        );
+        assert_eq!(st, 409);
+        assert_eq!(j["error"], "output_unavailable");
+        assert!(disabled_targets.lock().unwrap().is_empty());
+
+        // 2. Disabling secondary physical monitor disables ONLY \\.\DISPLAY2 and keeps \\.\DISPLAY1 active.
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/session",
+            Some(&serde_json::json!({
+                "sessionId": sid,
+                "action": "disable",
+                "key": key2
+            })),
+        );
+        assert_eq!(st, 200, "{j}");
+        assert_eq!(*disabled_targets.lock().unwrap(), vec![r"\\.\DISPLAY2".to_string()]);
+        let outputs = j["outputs"].as_array().expect("outputs array");
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0]["key"], key1);
+        assert_eq!(outputs[0]["name"], "Primary Monitor");
+
+        // 3. Attempting to disable the last remaining active monitor must be refused with 409 output_protected.
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/session",
+            Some(&serde_json::json!({
+                "sessionId": sid,
+                "action": "disable",
+                "key": key1
+            })),
+        );
+        assert_eq!(st, 409);
+        assert_eq!(j["error"], "output_protected");
+        assert_eq!(disabled_targets.lock().unwrap().len(), 1);
 
         server.stop();
         let _ = std::fs::remove_dir_all(&dir);

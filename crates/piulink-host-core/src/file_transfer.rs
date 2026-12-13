@@ -54,7 +54,7 @@ impl FileTransferPairResponse {
             protocol: FILE_TRANSFER_TRANSPORT_PROTOCOL.to_string(),
             token: cfg.token.clone(),
             host_fingerprint: host_fingerprint.into(),
-            directory_v1: true,
+            directory_v1: false,
             receiver_port,
             paired: true,
         }
@@ -190,6 +190,47 @@ impl FileTransferManager {
         cfg.peers.push(peer);
         self.save(&cfg)?;
         Ok(cfg)
+    }
+
+    /// Registers or updates a paired peer. When `receiver_port` is `None` (send-only pair),
+    /// any previously registered non-zero `port` for that peer is preserved instead of
+    /// overwritten; new send-only peers are stored with `port = 0` so outbound delivery skips them.
+    pub fn register_paired_peer(
+        &self,
+        device_id: String,
+        device_name: String,
+        address: String,
+        receiver_port: Option<u16>,
+        certificate_fingerprint: String,
+        token: String,
+    ) -> Result<(FileTransferConfig, Option<u16>)> {
+        let mut cfg = self.load_or_create()?;
+        let existing_port = cfg
+            .peers
+            .iter()
+            .find(|p| {
+                p.certificate_fingerprint
+                    .eq_ignore_ascii_case(&certificate_fingerprint)
+                    || p.device_id == device_id
+            })
+            .map(|p| p.port)
+            .filter(|&p| p != 0);
+        let effective_port = receiver_port.or(existing_port);
+        cfg.peers.retain(|p| {
+            !p.certificate_fingerprint
+                .eq_ignore_ascii_case(&certificate_fingerprint)
+                && p.device_id != device_id
+        });
+        cfg.peers.push(FileTransferPeer {
+            device_id,
+            device_name,
+            address,
+            port: effective_port.unwrap_or(0),
+            certificate_fingerprint,
+            token,
+        });
+        self.save(&cfg)?;
+        Ok((cfg, effective_port))
     }
 
     pub fn list_peers(&self) -> Result<Vec<FileTransferPeer>> {
@@ -1028,6 +1069,65 @@ mod tests {
         let src2 = dir.join("too-big.txt");
         fs::write(&src2, b"1").unwrap();
         assert!(mgr.stage_file(&src2).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_paired_peer_preserves_existing_receiver_port_and_reports_directory_v1_false() {
+        let dir = temp_dir("pair-port");
+        let mgr = FileTransferManager::new(dir.join("ft.json"), dir.join("staging"));
+        let cfg0 = mgr.load_or_create().unwrap();
+
+        let resp = FileTransferPairResponse::ready(&cfg0, "HOSTFP", Some(48013));
+        assert!(!resp.directory_v1);
+        assert_eq!(resp.receiver_port, Some(48013));
+
+        // First pair registers receiver port 48013.
+        let (_, port1) = mgr
+            .register_paired_peer(
+                "dev-12345678".into(),
+                "Desktop".into(),
+                "192.168.1.50".into(),
+                Some(48013),
+                "FP-AAA".into(),
+                cfg0.token.clone(),
+            )
+            .unwrap();
+        assert_eq!(port1, Some(48013));
+
+        // Subsequent send-only pair (receiver_port = None) must NOT overwrite 48013.
+        let (cfg2, port2) = mgr
+            .register_paired_peer(
+                "dev-12345678".into(),
+                "Desktop Renamed".into(),
+                "192.168.1.51".into(),
+                None,
+                "fp-aaa".into(),
+                cfg0.token.clone(),
+            )
+            .unwrap();
+        assert_eq!(port2, Some(48013));
+        assert_eq!(cfg2.peers.len(), 1);
+        assert_eq!(cfg2.peers[0].port, 48013);
+        assert_eq!(cfg2.peers[0].device_name, "Desktop Renamed");
+        assert_eq!(cfg2.peers[0].address, "192.168.1.51");
+
+        // New send-only peer without prior port stores port = 0 and returns None.
+        let (cfg3, port3) = mgr
+            .register_paired_peer(
+                "dev-87654321".into(),
+                "Phone".into(),
+                "192.168.1.60".into(),
+                None,
+                "FP-BBB".into(),
+                cfg0.token.clone(),
+            )
+            .unwrap();
+        assert_eq!(port3, None);
+        assert_eq!(cfg3.peers.len(), 2);
+        let phone = cfg3.peers.iter().find(|p| p.device_id == "dev-87654321").unwrap();
+        assert_eq!(phone.port, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
