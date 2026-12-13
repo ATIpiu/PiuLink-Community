@@ -2962,7 +2962,7 @@ fn App() -> Element {
                                                     st.auth_devices_error.clear();
                                                     st.host_pwd_error.clear();
                                                     st.host_port_error.clear();
-                                                    st.navigate_to_modal(ModalKind::ClientPrefs);
+                                                    st.navigate_to_modal(ModalKind::Settings);
                                                 }
                                                 spawn_load_authorized_devices(state);
                                                 spawn_load_host_languages(state);
@@ -3007,7 +3007,7 @@ fn App() -> Element {
                                                     st.auth_devices_error.clear();
                                                     st.host_pwd_error.clear();
                                                     st.host_port_error.clear();
-                                                    st.navigate_to_modal(ModalKind::ClientPrefs);
+                                                    st.navigate_to_modal(ModalKind::Settings);
                                                 }
                                                 spawn_load_authorized_devices(state);
                                                 spawn_load_host_languages(state);
