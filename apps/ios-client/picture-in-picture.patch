@@ -61,13 +61,23 @@
 @@ -164 +201 @@
 -        if (framePacing) {
 +        if (framePacing && sender) {
-@@ -189,0 +227,5 @@
+@@ -189 +226,14 @@
+-    [_displayLink invalidate];
 +#if !TARGET_OS_TV
-+    dispatch_async(dispatch_get_main_queue(), ^{
-+        [self setPictureInPictureActive:NO];
-+    });
++    void (^teardown)(void) = ^{
++        [_displayLink invalidate];
++        _displayLink = nil;
++        [_pictureInPictureTimer invalidate];
++        _pictureInPictureTimer = nil;
++        _pictureInPicturePaused = NO;
++        PLSetPictureInPictureAudioPaused(NO);
++    };
++    if ([NSThread isMainThread]) teardown();
++    else dispatch_sync(dispatch_get_main_queue(), teardown);
++#else
++    [_displayLink invalidate];
 +#endif
-@@ -575 +617,9 @@
+@@ -575 +625,9 @@
 -        [self reinitializeDisplayLayer];
 +#if !TARGET_OS_TV
 +        if (_pictureInPictureTimer) {
@@ -78,7 +88,7 @@
 +        {
 +            [self reinitializeDisplayLayer];
 +        }
-@@ -648 +698,9 @@
+@@ -648 +706,9 @@
 -    // Enqueue the next frame
 +#if !TARGET_OS_TV
 +    if (_pictureInPictureTimer) {
@@ -89,7 +99,7 @@
 +        }
 +    }
 +#endif
-@@ -649,0 +708,7 @@
+@@ -649,0 +716,7 @@
 +#if !TARGET_OS_TV
 +    if (_pictureInPictureTimer && !_loggedPictureInPictureBackgroundFrame &&
 +        UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) {

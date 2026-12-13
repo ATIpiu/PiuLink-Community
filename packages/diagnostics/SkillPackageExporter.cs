@@ -49,6 +49,17 @@ Auto-upload always runs `--dry-run --json` first so the user can review the exac
         return reader.ReadToEnd();
     }
 
+    public static void ExportZip(Stream destination)
+    {
+        if (destination is null)
+            throw new ArgumentNullException(nameof(destination));
+
+        var skillMd = LoadSkillMarkdown();
+        using var archive = new ZipArchive(destination, ZipArchiveMode.Create, leaveOpen: true, entryNameEncoding: Encoding.UTF8);
+        WriteEntry(archive, "piulink-diagnose/SKILL.md", skillMd);
+        WriteEntry(archive, "piulink-diagnose/README.txt", ReadmeText.Replace("\r\n", "\n"));
+    }
+
     public static void ExportZip(string destinationPath)
     {
         if (string.IsNullOrWhiteSpace(destinationPath))

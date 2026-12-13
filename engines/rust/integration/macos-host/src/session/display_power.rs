@@ -61,6 +61,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn CGDisplayIsActive(display: u32) -> u32;
     fn CGDisplayIsAsleep(display: u32) -> u32;
+    fn CGDisplayIsOnline(display: u32) -> u32;
     fn CGSessionCopyCurrentDictionary() -> CfRef;
 }
 
@@ -138,14 +139,37 @@ pub(crate) fn screen_locked() -> bool {
     unsafe { session.get(c"CGSSessionScreenIsLocked") == Some(kCFBooleanTrue) }
 }
 
+pub(crate) fn console_screen_locked() -> bool {
+    let Some(session) = OwnedCf::new(unsafe { CGSessionCopyCurrentDictionary() }) else {
+        return false;
+    };
+    let Some(user) = session.get(c"kCGSSessionUserIDKey") else {
+        return false;
+    };
+    if user.is_null() {
+        return false;
+    }
+    let mut uid = 0i64;
+    const SINT64: isize = 4;
+    unsafe {
+        session.get(c"kCGSSessionOnConsoleKey") == Some(kCFBooleanTrue)
+            && session.get(c"kCGSessionLoginDoneKey") == Some(kCFBooleanTrue)
+            && session.get(c"CGSSessionScreenIsLocked") == Some(kCFBooleanTrue)
+            && CFGetTypeID(user) == CFNumberGetTypeID()
+            && CFNumberGetValue(user, SINT64, &mut uid) != 0
+            && uid == i64::from(libc::geteuid())
+    }
+}
+
+static WAKE_ASSERTION: Mutex<Option<u32>> = Mutex::new(None);
+
 pub(crate) fn wake_display() -> bool {
     let now = Instant::now();
     {
-        let mut last = LAST_WAKE.lock().unwrap_or_else(|e| e.into_inner());
+        let last = LAST_WAKE.lock().unwrap_or_else(|e| e.into_inner());
         if last.is_some_and(|prev| now.duration_since(prev) < WAKE_COOLDOWN) {
             return true;
         }
-        *last = Some(now);
     }
     let Some(name) = OwnedCf::string(c"PiuLink remote display wake") else {
         return false;
@@ -155,14 +179,41 @@ pub(crate) fn wake_display() -> bool {
     let status =
         unsafe { IOPMAssertionDeclareUserActivity(name.0, IOPM_USER_ACTIVE_LOCAL, &mut id) };
     if status == 0 {
+        *LAST_WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        // Keep the user-activity assertion alive until the next wake call (or process exit)
+        // instead of releasing it immediately before WindowServer wakes the display.
         if id != 0 {
-            let _ = unsafe { IOPMAssertionRelease(id) };
+            let mut slot = WAKE_ASSERTION.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = slot.replace(id) {
+                let _ = unsafe { IOPMAssertionRelease(prev) };
+            }
         }
         true
     } else {
         eprintln!("Could not wake the capture display ({status:#x})");
         false
     }
+}
+
+pub(crate) fn wake_and_wait_active(display: u32, timeout: Duration) -> bool {
+    if display == 0 {
+        return wake_display();
+    }
+    let is_awake = |id: u32| unsafe { CGDisplayIsActive(id) == 1 && CGDisplayIsAsleep(id) == 0 };
+    if is_awake(display) {
+        return true;
+    }
+    if unsafe { CGDisplayIsOnline(display) == 1 && CGDisplayIsAsleep(display) == 1 } {
+        let _ = wake_display();
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if is_awake(display) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    is_awake(display)
 }
 
 pub(super) struct PowerAssertion(u32);

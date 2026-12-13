@@ -61,8 +61,11 @@ pub async fn start_forwarders(
                     loop {
                         let candidate = TcpListener::bind((listen_ip, 0)).await?;
                         let allocated = candidate.local_addr()?.port();
-                        if allocated != FILE_TRANSFER_PORT
+                        if allocated >= 1024
+                            && allocated != FILE_TRANSFER_PORT
+                            && allocated != DESKTOP_FILE_RECEIVE_PORT
                             && allocated != cfg.reverse_file_target_port
+                            && !crate::DEFAULT_TCP_PORTS.contains(&allocated)
                         {
                             file_port = allocated;
                             break candidate;
@@ -211,6 +214,23 @@ pub async fn start_forwarders(
     }
 }
 
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+        return true;
+    }
+    false
+}
+
 async fn accept_local_tcp(
     listener: TcpListener,
     port: u16,
@@ -218,7 +238,18 @@ async fn accept_local_tcp(
     limit: Arc<Semaphore>,
     tcp_streams: Arc<AtomicU64>,
 ) {
-    while let Ok((tcp, client)) = listener.accept().await {
+    loop {
+        let (tcp, client) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) if is_transient_accept_error(&err) => {
+                #[cfg(unix)]
+                if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                continue;
+            }
+            Err(_) => break,
+        };
         if !client.ip().is_loopback() {
             continue;
         }
@@ -296,21 +327,43 @@ async fn accept_remote_tcp(
 
 async fn proxy_tcp(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream) -> io::Result<()> {
     let (mut local_read, mut local_write) = tcp.into_split();
-    let result = tokio::try_join!(
-        async {
-            tokio::io::copy(&mut local_read, &mut send).await?;
-            send.finish().map_err(io::Error::other)
-        },
-        async {
-            tokio::io::copy(&mut recv, &mut local_write).await?;
-            local_write.shutdown().await
+    let up = async {
+        match tokio::io::copy(&mut local_read, &mut send).await {
+            Ok(_) => {
+                send.finish().map_err(io::Error::other)?;
+                Ok::<(), io::Error>(())
+            }
+            Err(err) => {
+                let _ = send.reset(STREAM_ERROR);
+                Err(err)
+            }
         }
-    );
-    if result.is_err() {
-        let _ = send.reset(STREAM_ERROR);
-        let _ = recv.stop(STREAM_ERROR);
-    }
-    result.map(|_| ())
+    };
+    let down = async {
+        match tokio::io::copy(&mut recv, &mut local_write).await {
+            Ok(_) => {
+                if let Err(err) = local_write.shutdown().await {
+                    if !matches!(
+                        err.kind(),
+                        io::ErrorKind::NotConnected
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                    ) {
+                        return Err(err);
+                    }
+                }
+                Ok::<(), io::Error>(())
+            }
+            Err(err) => {
+                let _ = recv.stop(STREAM_ERROR);
+                Err(err)
+            }
+        }
+    };
+    // Drive both directions independently so an early server HTTP error or file rejection
+    // finishes draining to the local peer even if the local upload half fails or resets.
+    let (up_res, down_res) = tokio::join!(up, down);
+    up_res.and(down_res)
 }
 
 async fn read_source_udp(
@@ -364,14 +417,7 @@ async fn read_host_udp(
     loop {
         let len = match sock.recv(&mut packet).await {
             Ok(len) => len,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                ) =>
-            {
-                continue
-            }
+            Err(ref error) if crate::net_iface::is_transient_udp_recv_error(error) => continue,
             Err(_) => break,
         };
         sender.enqueue(&raw_out, port, &packet[..len]);

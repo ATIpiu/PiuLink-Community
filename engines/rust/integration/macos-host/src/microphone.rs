@@ -21,7 +21,7 @@ const HELPER_STARTUP: Duration = Duration::from_secs(5);
 const HELPER_POLL: Duration = Duration::from_millis(5);
 const PARTIAL_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(150);
-const ROUTED_SHUTDOWN_GRACE: Duration = Duration::from_millis(700);
+const ROUTED_SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
 const READY: &[u8] = b"READY\n";
 const DEVICE_LIST_LIMIT: usize = 8192;
 
@@ -120,6 +120,7 @@ pub(crate) struct Output {
     input: Option<ChildStdin>,
     child: Helper,
     routed: bool,
+    pending: Vec<u8>,
 }
 
 impl Output {
@@ -168,6 +169,7 @@ impl Output {
             input: Some(input),
             child,
             routed: route.is_some(),
+            pending: Vec::new(),
         })
     }
 

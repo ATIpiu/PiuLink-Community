@@ -214,6 +214,7 @@ pub async fn probe_nat_profile(
         }
 
         if chosen_v4.is_none() && !bound_ifaces.is_empty() {
+            let total_v4 = bound_ifaces.len();
             let mut set = tokio::task::JoinSet::new();
             for (idx, (s1, iface, local)) in bound_ifaces.into_iter().enumerate() {
                 let s2 = factory.bind_v4(iface.ip, 0, iface.if_index).ok();
@@ -234,30 +235,39 @@ pub async fn probe_nat_profile(
                     (idx, s1, iface, local, batch_res, s2_res)
                 });
             }
-            let mut fallback: Option<(
+            type V4ProbeCandidate = (
                 usize,
                 Arc<dyn UdpSocketLike>,
                 V4IfaceAddr,
                 SocketAddr,
                 Vec<Option<SocketAddr>>,
                 Option<SocketAddr>,
-            )> = None;
+            );
+            let mut best_ok: Option<V4ProbeCandidate> = None;
+            let mut fallback: Option<V4ProbeCandidate> = None;
+            let mut done = vec![false; total_v4];
             while let Some(res) = set.join_next().await {
                 if let Ok((idx, s1, iface, local, batch_res, s2_res)) = res {
-                    if batch_res.iter().any(Option::is_some) {
-                        chosen_v4 = Some((s1, iface, local, batch_res, s2_res));
-                        set.abort_all();
-                        break;
+                    if idx < done.len() {
+                        done[idx] = true;
                     }
-                    if fallback.as_ref().is_none_or(|(best_idx, ..)| idx < *best_idx) {
+                    if batch_res.iter().any(Option::is_some) {
+                        if best_ok.as_ref().is_none_or(|(best_idx, ..)| idx < *best_idx) {
+                            best_ok = Some((idx, s1, iface, local, batch_res, s2_res));
+                        }
+                        if let Some((best_idx, ..)) = best_ok.as_ref() {
+                            if done[..*best_idx].iter().all(|&d| d) {
+                                set.abort_all();
+                                break;
+                            }
+                        }
+                    } else if fallback.as_ref().is_none_or(|(best_idx, ..)| idx < *best_idx) {
                         fallback = Some((idx, s1, iface, local, batch_res, s2_res));
                     }
                 }
             }
-            if chosen_v4.is_none() {
-                if let Some((_, s1, iface, local, batch_res, s2_res)) = fallback {
-                    chosen_v4 = Some((s1, iface, local, batch_res, s2_res));
-                }
+            if let Some((_, s1, iface, local, batch_res, s2_res)) = best_ok.or(fallback) {
+                chosen_v4 = Some((s1, iface, local, batch_res, s2_res));
             }
         }
         chosen_v4
@@ -273,9 +283,12 @@ pub async fn probe_nat_profile(
         )> = None;
         if let Some(stun6) = stun_v6_target {
             let mut set = tokio::task::JoinSet::new();
-            for (idx, v6_iface) in v6_ifaces.iter().enumerate() {
+            let mut spawned_v6 = 0usize;
+            for v6_iface in &v6_ifaces {
                 if let Ok(sock) = factory.bind_v6(v6_iface.ip, 0, v6_iface.if_index) {
                     if let Ok(local) = sock.local_addr() {
+                        let idx = spawned_v6;
+                        spawned_v6 += 1;
                         let iface_c = v6_iface.clone();
                         set.spawn(async move {
                             let mapped = probe_binding(sock.as_ref(), stun6, &[200, 350]).await;
@@ -284,19 +297,48 @@ pub async fn probe_nat_profile(
                     }
                 }
             }
-            let mut best_index = usize::MAX;
+            let mut best_ok: Option<(
+                usize,
+                Arc<dyn UdpSocketLike>,
+                V6IfaceAddr,
+                SocketAddr,
+                Option<SocketAddr>,
+            )> = None;
+            let mut fallback_v6: Option<(
+                usize,
+                Arc<dyn UdpSocketLike>,
+                V6IfaceAddr,
+                SocketAddr,
+            )> = None;
+            let mut done = vec![false; spawned_v6];
             while let Some(res) = set.join_next().await {
                 if let Ok((idx, sock, iface, local, mapped)) = res {
-                    if mapped.is_some() {
-                        chosen_v6 = Some((sock, iface, local, mapped));
-                        set.abort_all();
-                        break;
+                    if idx < done.len() {
+                        done[idx] = true;
                     }
-                    if idx < best_index && matches!(local.ip(), IpAddr::V6(ip) if crate::net_iface::is_global_ipv6(ip)) {
-                        best_index = idx;
-                        chosen_v6 = Some((sock, iface, local, None));
+                    if mapped.is_some() {
+                        if best_ok.as_ref().is_none_or(|(best_idx, ..)| idx < *best_idx) {
+                            best_ok = Some((idx, sock, iface, local, mapped));
+                        }
+                        if let Some((best_idx, ..)) = best_ok.as_ref() {
+                            if done[..*best_idx].iter().all(|&d| d) {
+                                set.abort_all();
+                                break;
+                            }
+                        }
+                    } else if fallback_v6
+                        .as_ref()
+                        .is_none_or(|(best_idx, ..)| idx < *best_idx)
+                        && matches!(local.ip(), IpAddr::V6(ip) if crate::net_iface::is_global_ipv6(ip))
+                    {
+                        fallback_v6 = Some((idx, sock, iface, local));
                     }
                 }
+            }
+            if let Some((_, sock, iface, local, mapped)) = best_ok {
+                chosen_v6 = Some((sock, iface, local, mapped));
+            } else if let Some((_, sock, iface, local)) = fallback_v6 {
+                chosen_v6 = Some((sock, iface, local, None));
             }
         } else {
             for v6_iface in &v6_ifaces {
@@ -343,7 +385,7 @@ pub async fn probe_nat_profile(
             let observed: Vec<SocketAddr> = batch.into_iter().flatten().collect();
             let (kind, delta, hint) =
                 classify_v4_nat(local, &observed, s2_mapped, v4_upnp.as_ref());
-            let anchor = compute_v4_anchor(kind, &observed, s2_mapped, v4_upnp.as_ref());
+            let anchor = compute_v4_anchor(kind, delta, &observed, s2_mapped, v4_upnp.as_ref());
             let mut unique_srflx = Vec::new();
             let mut seen = HashSet::new();
             if let Some(ref u) = v4_upnp {
@@ -413,6 +455,7 @@ pub async fn probe_nat_profile(
 
 fn compute_v4_anchor(
     kind: NatKind,
+    delta: i16,
     observed: &[SocketAddr],
     s2_mapped: Option<SocketAddr>,
     upnp: Option<&UpnpLease>,
@@ -421,13 +464,15 @@ fn compute_v4_anchor(
         return Some(u.external);
     }
     match kind {
-        NatKind::SymPortPreserve => observed
-            .iter()
-            .skip(1)
-            .copied()
-            .chain(s2_mapped)
-            .max_by_key(|a| a.port())
-            .or_else(|| observed.first().copied()),
+        NatKind::SymPortPreserve => {
+            let shifted = observed.iter().skip(1).copied();
+            if delta < 0 {
+                shifted.min_by_key(|a| a.port())
+            } else {
+                shifted.max_by_key(|a| a.port())
+            }
+            .or_else(|| observed.first().copied())
+        }
         NatKind::SymEasyInc => observed
             .iter()
             .copied()
@@ -489,11 +534,17 @@ pub fn classify_v4_nat(
 
     // Port-preserving symmetric NAT: first destination preserves local port, subsequent vary.
     if p1.port() == local.port() && p2.port() != p1.port() {
-        let step = p3
-            .map(|x| signed_port_diff(p2.port(), x.port()))
-            .filter(|&d| (1..=16).contains(&d))
-            .unwrap_or(1);
-        return (NatKind::SymPortPreserve, step as i16, hint);
+        match p3.map(|x| signed_port_diff(p2.port(), x.port())) {
+            Some(d) if (1..=16).contains(&d) || (-16..=-1).contains(&d) => {
+                return (NatKind::SymPortPreserve, d as i16, hint);
+            }
+            Some(_) => {
+                return (NatKind::SymHard, 0, hint);
+            }
+            None => {
+                return (NatKind::SymPortPreserve, 1, hint);
+            }
+        }
     }
 
     let d12 = signed_port_diff(p1.port(), p2.port());

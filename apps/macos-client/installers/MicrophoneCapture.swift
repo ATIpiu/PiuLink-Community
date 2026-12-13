@@ -7,10 +7,27 @@ import Foundation
 // complete 20 ms PCM frames to its inherited non-blocking pipe.
 final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     private var pending = Data()
+    private var partialTail = Data()
     private let frameBytes = 640
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
         writeSample(sample)
+    }
+
+    private func drainPartialTail() -> Bool {
+        while !partialTail.isEmpty {
+            let count = partialTail.withUnsafeBytes {
+                Darwin.write(STDOUT_FILENO, $0.baseAddress!, partialTail.count)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { return false }
+                exit(6)
+            }
+            if count == 0 { exit(6) }
+            partialTail.removeFirst(count)
+        }
+        return true
     }
 
     func writeSample(_ sample: CMSampleBuffer) {

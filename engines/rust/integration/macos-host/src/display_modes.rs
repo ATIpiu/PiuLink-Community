@@ -91,10 +91,11 @@ impl Inventory {
                 return None;
             }
         };
+        let mut value = value;
+        value.modes.retain(|mode| mode.valid());
         let result = (value.display_id == id
             && value.current.valid()
             && value.modes.len() <= 512
-            && value.modes.iter().all(|mode| mode.valid())
             && value.modes.iter().any(|mode| *mode == value.current))
         .then_some(value);
         // The query helper is one-shot; require a successful exit after its reply.
@@ -158,10 +159,10 @@ impl Inventory {
                 }
                 (None, None) => true,
                 _ => false,
-            }) && (320..=8192).contains(&mode.width)
-                && mode.width % 2 == 0
-                && (240..=8192).contains(&mode.height)
+            }) && mode.width % 2 == 0
                 && mode.height % 2 == 0
+                && (((320..=3840).contains(&mode.width) && (240..=2160).contains(&mode.height))
+                    || ((240..=2160).contains(&mode.width) && (320..=3840).contains(&mode.height)))
         })
     }
 }
@@ -333,25 +334,28 @@ impl Helper {
         let stdin = child.stdin.take();
         let mut stdout = BufReader::new(child.stdout.take().expect("piped display mode stdout"));
         let (sender, replies) = mpsc::sync_channel(1);
-        thread::spawn(move || loop {
-            let mut line = Vec::new();
-            let result = stdout
-                .by_ref()
-                .take(RESPONSE_LIMIT as u64 + 1)
-                .read_until(b'\n', &mut line);
-            if result.is_err()
-                || !line.ends_with(b"\n")
-                || line.len() > RESPONSE_LIMIT
-                || sender.send(line).is_err()
-            {
-                break;
-            }
-        });
-        Ok(Self {
+        let helper = Self {
             child,
             stdin,
             replies,
-        })
+        };
+        thread::Builder::new()
+            .name("piulink-display-modes".into())
+            .spawn(move || loop {
+                let mut line = Vec::new();
+                let result = stdout
+                    .by_ref()
+                    .take(RESPONSE_LIMIT as u64 + 1)
+                    .read_until(b'\n', &mut line);
+                if result.is_err()
+                    || !line.ends_with(b"\n")
+                    || line.len() > RESPONSE_LIMIT
+                    || sender.send(line).is_err()
+                {
+                    break;
+                }
+            })?;
+        Ok(helper)
     }
 
     fn response<T: serde::de::DeserializeOwned>(

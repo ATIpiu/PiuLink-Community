@@ -8,7 +8,7 @@ use std::{
     process,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::Duration,
@@ -79,7 +79,9 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<String> = env::args_os()
+        .map(|a| a.into_string().map_err(|_| "invalid UTF-8 CLI argument".to_string()))
+        .collect::<Result<_, _>>()?;
     if args.get(1).map(String::as_str) == Some("update") {
         let sub = &args[2..];
         match sub.first().map(String::as_str) {
@@ -138,6 +140,7 @@ fn run() -> Result<(), String> {
     }
 
     let cancelled = Arc::new(AtomicBool::new(false));
+    let active_session: Arc<Mutex<Option<Arc<TunnelSession>>>> = Arc::new(Mutex::new(None));
     let stdin_cancelled = cancelled.clone();
     thread::spawn(move || {
         let mut sink = [0u8; 512];
@@ -145,11 +148,63 @@ fn run() -> Result<(), String> {
         stdin_cancelled.store(true, Ordering::Release);
     });
 
+    // Install SIGINT and (on Unix/macOS) SIGTERM handlers BEFORE TunnelSession::start so signals
+    // arriving during startup or shutdown cleanly cancel and flush QUIC CONNECTION_CLOSE.
+    let (sig_ready_tx, sig_ready_rx) = mpsc::sync_channel::<()>(1);
+    let sig_flag = cancelled.clone();
+    let sig_session = active_session.clone();
+    thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+        else {
+            let _ = sig_ready_tx.send(());
+            return;
+        };
+        rt.block_on(async move {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                let _ = sig_ready_tx.send(());
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async {
+                        if let Some(ref mut term) = sigterm {
+                            let _ = term.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = sig_ready_tx.send(());
+                let _ = tokio::signal::ctrl_c().await;
+            }
+            sig_flag.store(true, Ordering::Release);
+            if let Ok(guard) = sig_session.lock() {
+                if let Some(ref sess) = *guard {
+                    sess.stop();
+                }
+            }
+        });
+    });
+    let _ = sig_ready_rx.recv();
+
     let session = match TunnelSession::start(cfg, Some(&cancelled)) {
         Ok(s) => Arc::new(s),
         Err(_) if cancelled.load(Ordering::Acquire) => return Ok(()),
         Err(e) => return Err(e),
     };
+    if let Ok(mut guard) = active_session.lock() {
+        *guard = Some(session.clone());
+    }
+    if cancelled.load(Ordering::Acquire) {
+        session.stop();
+        return Ok(());
+    }
 
     write_event(&Event {
         kind: "ready",
@@ -159,19 +214,6 @@ fn run() -> Result<(), String> {
         file_transfer_port: session.file_transfer_local_port(),
         reverse_file_transfer: session.supports_reverse_file_transfer(),
         stats: None,
-    });
-
-    let ctrlc_session = session.clone();
-    let ctrlc_flag = cancelled.clone();
-    thread::spawn(move || {
-        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .build()
-        {
-            let _ = rt.block_on(tokio::signal::ctrl_c());
-            ctrlc_flag.store(true, Ordering::Release);
-            ctrlc_session.stop();
-        }
     });
 
     let mut elapsed_ms = 0u64;
@@ -197,6 +239,7 @@ fn run() -> Result<(), String> {
     }
 
     if cancelled.load(Ordering::Acquire) {
+        session.stop();
         Ok(())
     } else {
         session.wait()
@@ -208,14 +251,28 @@ fn read_one_json_object<R: Read>(reader: &mut R, limit: usize, out: &mut Vec<u8>
     let mut started = false;
     let mut in_string = false;
     let mut escaped = false;
+    let mut total_read = 0usize;
     let mut byte = [0u8; 1];
 
-    while out.len() < limit {
-        match reader.read(&mut byte)? {
-            0 => break,
-            _ => {
+    while total_read < limit {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                total_read += 1;
                 let b = byte[0];
-                if !started && b.is_ascii_whitespace() {
+                if !started {
+                    if b.is_ascii_whitespace() {
+                        continue;
+                    }
+                    if b != b'{' {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "expected JSON object",
+                        ));
+                    }
+                    started = true;
+                    depth = 1;
+                    out.push(b);
                     continue;
                 }
                 out.push(b);
@@ -230,11 +287,8 @@ fn read_one_json_object<R: Read>(reader: &mut R, limit: usize, out: &mut Vec<u8>
                 } else {
                     match b {
                         b'"' => in_string = true,
-                        b'{' => {
-                            started = true;
-                            depth += 1;
-                        }
-                        b'}' if started => {
+                        b'{' => depth += 1,
+                        b'}' => {
                             depth -= 1;
                             if depth == 0 {
                                 return Ok(());
@@ -244,11 +298,13 @@ fn read_one_json_object<R: Read>(reader: &mut R, limit: usize, out: &mut Vec<u8>
                     }
                 }
             }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
         }
     }
     if started && depth == 0 {
         Ok(())
-    } else if out.len() >= limit {
+    } else if total_read >= limit {
         Err(io::Error::new(io::ErrorKind::InvalidData, "JSON input exceeds limit"))
     } else {
         Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete JSON input"))

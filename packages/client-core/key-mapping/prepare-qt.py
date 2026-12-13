@@ -46,7 +46,7 @@ RESOURCES += key-mapping/editor.qrc""")
     input_flags = "0" if legacy else "flags"
     mapped_key = "short(mapped.key)" if legacy else "short(0x8000 | mapped.key)"
     mapped_flags = "" if legacy else "    flags = char(mapped.flags);\n"
-    mapped_modifiers = "char(mapped.modifiers & 0x0F)" if legacy else "char(mapped.modifiers)"
+    mapped_modifiers = "char(mapped.modifiers)"
     keypad_state = "" if not windows_keypad else """    if (pl_keypad_character(uint8_t(keyCode)) &&
             (event->state == SDL_PRESSED
                 ? (event->keysym.mod & KMOD_NUM) && !(event->keysym.mod & KMOD_SHIFT)

@@ -149,7 +149,9 @@ public sealed partial class MainWindow
                     await LocalLog.WriteAsync($"Client file transfer timed out ({phase}); {confirmed}/{paths.Length} saved.");
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or HttpRequestException or
-                System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException or TimeoutException)
+                System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException or
+                System.Security.Cryptography.CryptographicException or System.Xml.XmlException or
+                InvalidOperationException or TimeoutException)
             {
                 reportProgress = false;
                 bool routeError = route == null && OperatingSystem.IsMacOS() && IsNetworkRouteError(error);

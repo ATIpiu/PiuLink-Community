@@ -1,29 +1,13 @@
-#[cfg(windows)]
 use crate::windows_bridge_policy::display_menu_payload;
-#[cfg(not(windows))]
-fn display_menu_payload(line: &[u8]) -> Option<&[u8]> {
-    let text = std::str::from_utf8(line).ok()?.trim();
-    if !text.starts_with('{') || !text.ends_with('}') {
-        return None;
-    }
-    if !text.contains("\"command\":\"displayMenuSnapshot\"")
-        || !text.contains("\"protocolVersion\":1")
-    {
-        return None;
-    }
-    let marker = "\"data\":\"";
-    let start = text.find(marker)? + marker.len();
-    let rest = &text.as_bytes()[start..];
-    let end = rest.iter().position(|&b| b == b'"')?;
-    let data = &rest[..end];
-    (data.len() <= 55_000).then_some(data)
-}
 #[cfg(target_os = "windows")]
 use std::{cell::Cell, ptr::null_mut};
 use std::{
     ffi::{c_char, c_void, CStr},
     slice,
-    sync::atomic::{AtomicI32, Ordering::Relaxed},
+    sync::atomic::{
+        AtomicI32,
+        Ordering::{AcqRel, Acquire, Relaxed, Release},
+    },
     sync::Mutex,
 };
 
@@ -67,6 +51,7 @@ const MAX_DISPLAY_ITEMS: usize = 128;
 const MAX_DISPLAY_TITLE_BYTES: usize = 160;
 static DISPLAY_REQUEST: AtomicI32 = AtomicI32::new(0);
 static DISPLAY_STATUS: AtomicI32 = AtomicI32::new(0);
+static DISPLAY_LOCK: Mutex<()> = Mutex::new(());
 static DISPLAY_ITEMS: Mutex<Vec<DisplayItem>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -306,8 +291,11 @@ fn menu_action(id: usize) -> MenuAction {
 
 #[no_mangle]
 pub extern "C" fn pl_client_stream_display_reset() {
-    DISPLAY_REQUEST.store(0, Relaxed);
-    DISPLAY_STATUS.store(0, Relaxed);
+    let _guard = DISPLAY_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    DISPLAY_REQUEST.store(0, Release);
+    DISPLAY_STATUS.store(0, Release);
     DISPLAY_ITEMS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -334,23 +322,35 @@ pub unsafe extern "C" fn pl_client_stream_display_menu_update(data: *const u8, l
 
 #[no_mangle]
 pub extern "C" fn pl_client_stream_display_queue(value: i32) {
-    if (SIZE_EDGES.iter().any(|&edge| value == -edge)
+    if SIZE_EDGES.iter().any(|&edge| value == -edge)
         || FRAME_RATES.contains(&value)
         || value == REFRESH_DISPLAY_MENU
-        || value >= FIRST_DISPLAY_TOKEN)
-        && DISPLAY_STATUS.swap(DISPLAY_PENDING, Relaxed) != DISPLAY_PENDING
+        || value >= FIRST_DISPLAY_TOKEN
     {
-        DISPLAY_REQUEST.store(value, Relaxed);
+        let _guard = DISPLAY_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if DISPLAY_STATUS.load(Acquire) != DISPLAY_PENDING {
+            // Write the payload before publishing DISPLAY_PENDING to prevent ARM64 reordering.
+            DISPLAY_REQUEST.store(value, Release);
+            DISPLAY_STATUS.store(DISPLAY_PENDING, Release);
+        }
     }
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_stream_display_take() -> i32 {
-    DISPLAY_REQUEST.swap(0, Relaxed)
+    let _guard = DISPLAY_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    DISPLAY_REQUEST.swap(0, AcqRel)
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_stream_display_finish(applied: bool) -> bool {
+    let _guard = DISPLAY_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     DISPLAY_STATUS
         .compare_exchange(
             DISPLAY_PENDING,
@@ -359,8 +359,8 @@ pub extern "C" fn pl_client_stream_display_finish(applied: bool) -> bool {
             } else {
                 DISPLAY_FAILED
             },
-            Relaxed,
-            Relaxed,
+            AcqRel,
+            Acquire,
         )
         .is_ok()
 }
@@ -941,7 +941,10 @@ pub unsafe extern "C" fn pl_client_stream_display_item_get(
     }
     if !title_buf.is_null() && title_buf_len > 0 {
         let bytes = item.title.as_bytes();
-        let copy_len = bytes.len().min(title_buf_len - 1);
+        let mut copy_len = bytes.len().min(title_buf_len - 1);
+        while copy_len > 0 && !item.title.is_char_boundary(copy_len) {
+            copy_len -= 1;
+        }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), title_buf.cast::<u8>(), copy_len);
         *title_buf.add(copy_len) = 0;
     }
@@ -1114,7 +1117,10 @@ pub unsafe extern "C" fn pl_client_stream_controls_get_mic_detail(
     let detail = MIC_DETAIL.lock().unwrap_or_else(|error| error.into_inner());
     let bytes = detail.as_bytes();
     if !buf.is_null() && buf_len > 0 {
-        let copy_len = bytes.len().min(buf_len - 1);
+        let mut copy_len = bytes.len().min(buf_len - 1);
+        while copy_len > 0 && !detail.is_char_boundary(copy_len) {
+            copy_len -= 1;
+        }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), copy_len);
         *buf.add(copy_len) = 0;
     }

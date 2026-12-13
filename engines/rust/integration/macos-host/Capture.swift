@@ -87,8 +87,6 @@ private enum Codec: String {
     func configureProfile(_ encoder: VTCompressionSession) throws {
         if self != .av1 {
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_ProfileLevel, profile)
-        }
-        if hdr || fullChroma {
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_ColorPrimaries, primaries)
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_TransferFunction, transfer)
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_YCbCrMatrix, matrix)
@@ -332,9 +330,12 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             allocator: nil, width: Int32(width), height: Int32(height), codecType: codec.type,
             encoderSpecification: codec.encoderSpecification, imageBufferAttributes: codec.imageBufferAttributes,
             compressedDataAllocator: nil,
-            outputCallback: { refcon, _, status, _, sample in
+            outputCallback: { refcon, frameRefcon, status, infoFlags, sample in
                 guard let refcon else { return }
                 let output = Unmanaged<CaptureOutput>.fromOpaque(refcon).takeUnretainedValue()
+                if infoFlags.contains(.frameDropped) && frameRefcon != nil {
+                    output.requestKeyframe()
+                }
                 output.writeEncodedFrame(status: status, sample: sample)
             }, refcon: Unmanaged.passUnretained(self).toOpaque(), compressionSessionOut: &encoder
         )
@@ -364,10 +365,34 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         session = encoder
     }
 
-    func requestKeyframe() {
+    private func hasPendingKeyframeRequest() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return needsKeyframe
+    }
+
+    private func strictlyAdvancingPts(_ candidate: CMTime) -> CMTime {
+        guard lastPresentation.isNumeric else { return candidate }
+        if CMTimeCompare(candidate, lastPresentation) > 0 {
+            return candidate
+        }
+        return CMTimeAdd(lastPresentation, CMTime(value: 1, timescale: 1_000_000))
+    }
+
+    func requestKeyframe(on queue: DispatchQueue? = nil) {
         lock.lock()
         needsKeyframe = true
         lock.unlock()
+        if let queue {
+            queue.async { [weak self] in
+                guard let self, self.hasPendingKeyframeRequest(),
+                      let image = self.lastImage, self.lastSourceTime.isNumeric else { return }
+                let now = DispatchTime.now().uptimeNanoseconds
+                let elapsed = CMTime(value: Int64(now > self.sourceArrival ? now - self.sourceArrival : 1), timescale: 1_000_000_000)
+                let nextPts = self.strictlyAdvancingPts(CMTimeAdd(self.lastSourceTime, elapsed))
+                self.encode(image, pts: nextPts, duration: .invalid)
+            }
+        }
     }
 
     private func consumeKeyframeRequest() -> Bool {
@@ -415,8 +440,9 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             guard let self, let image = self.lastImage, self.lastSourceTime.isNumeric else { return }
             let now = DispatchTime.now().uptimeNanoseconds
             guard now - self.lastSubmission >= 2_000_000_000 else { return }
-            let elapsed = CMTime(value: Int64(now - self.sourceArrival), timescale: 1_000_000_000)
-            self.encode(image, pts: CMTimeAdd(self.lastSourceTime, elapsed), duration: .invalid)
+            let elapsed = CMTime(value: Int64(now > self.sourceArrival ? now - self.sourceArrival : 1), timescale: 1_000_000_000)
+            let nextPts = self.strictlyAdvancingPts(CMTimeAdd(self.lastSourceTime, elapsed))
+            self.encode(image, pts: nextPts, duration: .invalid)
         }
         idleTimer = timer
         timer.resume()
@@ -450,9 +476,14 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             fail(error.localizedDescription)
             return
         }
+        let forced = consumeKeyframeRequest()
+        let frameProps: CFDictionary? = forced
+            ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary
+            : nil
         let statusCode = VTCompressionSessionEncodeFrame(
             encoder, imageBuffer: encoderInput, presentationTimeStamp: pts,
-            duration: duration, frameProperties: nextFrameProperties(), sourceFrameRefcon: nil,
+            duration: duration, frameProperties: frameProps,
+            sourceFrameRefcon: forced ? UnsafeMutableRawPointer(bitPattern: 1) : nil,
             infoFlagsOut: nil
         )
         guard statusCode == noErr else {
@@ -713,8 +744,9 @@ private enum DisplayModes {
 
     private static func modes(_ display: CGDirectDisplayID) throws -> (CGDisplayMode, [CGDisplayMode]) {
         try eligible(display)
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
         guard let current = CGDisplayCopyDisplayMode(display),
-              let choices = CGDisplayCopyAllDisplayModes(display, nil) as? [CGDisplayMode],
+              let choices = CGDisplayCopyAllDisplayModes(display, options) as? [CGDisplayMode],
               current.isUsableForDesktopGUI() else { throw Failure.unavailable }
         // IDs are used for compare-and-set and must name one unambiguous mode.
         let grouped = Dictionary(grouping: [current] + choices.filter { $0.isUsableForDesktopGUI() },
@@ -725,7 +757,7 @@ private enum DisplayModes {
             }
             return first
         }.sorted { $0.ioDisplayModeID < $1.ioDisplayModeID }
-        guard available.count <= 128, available.contains(where: { $0.ioDisplayModeID == current.ioDisplayModeID }) else {
+        guard available.count <= 512, available.contains(where: { $0.ioDisplayModeID == current.ioDisplayModeID }) else {
             throw Failure.unavailable
         }
         return (current, available)
@@ -836,6 +868,8 @@ private enum DisplayModes {
 @main
 private struct Capture {
     static func main() async {
+        // Shield against SIGUSR1 keyframe requests arriving before SCStream setup finishes.
+        _ = signal(SIGUSR1, SIG_IGN)
         let arguments = Array(CommandLine.arguments.dropFirst())
         do {
             if arguments == ["--help"] {
@@ -852,9 +886,7 @@ private struct Capture {
                 if supportsEncoder(.hevc444) { supported.append(.hevc444) }
                 if Codec.supportsHDRCapture && supportsEncoder(.hevc444Main10) { supported.append(.hevc444Main10) }
                 #if PIULINK_AV1
-                if supportsEncoder(.av1) || Av1Encoder.supportsCapture() { supported.append(.av1) }
-                #else
-                if supportsEncoder(.av1) { supported.append(.av1) }
+                if Av1Encoder.supportsCapture() { supported.append(.av1) }
                 #endif
                 print(supported.map(\.rawValue).joined(separator: " "))
                 return
@@ -1057,7 +1089,10 @@ private struct Capture {
             if !options.codec.fullChroma { configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020 }
         } else {
             configuration = SCStreamConfiguration()
-            if options.codec.fullChroma { configuration.colorSpaceName = CGColorSpace.itur_709 }
+            configuration.colorSpaceName = CGColorSpace.itur_709
+            if !options.codec.fullChroma {
+                configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+            }
         }
         configuration.width = width
         configuration.height = height
@@ -1094,7 +1129,7 @@ private struct Capture {
         }
         _ = signal(SIGUSR1, SIG_IGN)
         let keyframeSignal = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .global())
-        keyframeSignal.setEventHandler { output.requestKeyframe() }
+        keyframeSignal.setEventHandler { output.requestKeyframe(on: captureQueue) }
         keyframeSignal.resume()
         defer {
             keyframeSignal.cancel()
@@ -1103,16 +1138,24 @@ private struct Capture {
 
         try await stream.startCapture()
         captureQueue.sync { output.startIdleRefresh(on: captureQueue) }
-        DispatchQueue(label: "org.piulink.macos-capture.stdin").async {
-            while let line = readLine(strippingNewline: true) {
-                let command = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if command == "cursor 0" {
-                    configuration.showsCursor = false
-                    stream.updateConfiguration(configuration) { _ in }
-                } else if command == "cursor 1" {
-                    configuration.showsCursor = true
-                    stream.updateConfiguration(configuration) { _ in }
+        var stdinStatus = stat()
+        if fstat(STDIN_FILENO, &stdinStatus) == 0,
+           (stdinStatus.st_mode & mode_t(S_IFMT)) == mode_t(S_IFIFO) {
+            DispatchQueue(label: "org.piulink.macos-capture.stdin").async {
+                while let line = readLine(strippingNewline: true) {
+                    let command = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if command == "cursor 0" || command == "cursor 1" {
+                        let show = (command == "cursor 1")
+                        captureQueue.async {
+                            configuration.showsCursor = show
+                            stream.updateConfiguration(configuration) { _ in }
+                        }
+                    } else if command == "keyframe" {
+                        output.requestKeyframe(on: captureQueue)
+                    }
                 }
+                // Host closed stdin pipe: exit cleanly instead of leaking an orphaned SCStream.
+                completion.yield(())
             }
         }
         var iterator = events.makeAsyncIterator()

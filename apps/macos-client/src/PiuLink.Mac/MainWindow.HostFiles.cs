@@ -154,7 +154,7 @@ public sealed partial class MainWindow
                 token.ThrowIfCancellationRequested();
                 int index = current.Confirmed;
                 var path = current.Paths[index];
-                var title = $"{index + 1}/{current.Paths.Length} · {Path.GetFileName(path)}";
+                var title = $"{index + 1}/{current.Paths.Length} · {Path.GetFileName(Path.TrimEndingDirectorySeparator(path))}";
                 status.Text = directory ? $"{title} · 正在准备文件夹…" : $"{title} · 正在连接「{recipient.Label}」…";
                 status.IsVisible = true;
                 progressBar.IsIndeterminate = true;

@@ -387,7 +387,21 @@ impl Socket for PeerSocket {
     }
 
     fn send(&mut self, peer: SocketAddr, packet: &[u8]) -> io::Result<usize> {
-        Socket::send(&mut self.0, peer, packet)
+        match self.0.send_to(packet, peer) {
+            Ok(size) => Ok(size),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock
+                        | ErrorKind::Interrupted
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionRefused
+                ) || error.raw_os_error() == Some(libc::ENOBUFS) =>
+            {
+                Ok(0)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn receive(
@@ -518,7 +532,13 @@ fn serve(
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut selected = None;
     let mut received = Sequences::default();
-    let mut server_sequence = 0u32;
+    let mut next_server_sequence: Option<u32> = Some(0);
+    let mut take_server_seq = || -> io::Result<u32> {
+        let seq = next_server_sequence
+            .ok_or_else(|| io::Error::new(ErrorKind::BrokenPipe, "control sequence exhausted"))?;
+        next_server_sequence = seq.checked_add(1);
+        Ok(seq)
+    };
     while !signals.stopped.load(Ordering::Acquire) {
         let connected = signals.connected.load(Ordering::Acquire);
         if !connected {
@@ -560,8 +580,7 @@ fn serve(
                 if let Some((sequence, kind, body)) = authenticate(key, &mut record, &mut received)
                 {
                     if !connected && signals.hdr.load(Ordering::Relaxed) {
-                        let seq = server_sequence;
-                        server_sequence = server_sequence.wrapping_add(1);
+                        let seq = take_server_seq()?;
                         host.peer_mut(peer)
                             .send(
                                 0,
@@ -586,8 +605,7 @@ fn serve(
                             eprintln!("PiuLink control ext: op={op} val={val}");
                             match (op, val) {
                                 (0, _) => {
-                                    let seq = server_sequence;
-                                    server_sequence = server_sequence.wrapping_add(1);
+                                    let seq = take_server_seq()?;
                                     let ack = piulink_ack_record(key, seq, 0, 4)?;
                                     host.peer_mut(peer)
                                         .send(0, &Packet::reliable(ack.as_slice()))
@@ -598,8 +616,7 @@ fn serve(
                                     let hide = val == 1;
                                     signals.cursor_hidden.store(hide, Ordering::Release);
                                     signals.cursor_dirty.store(true, Ordering::Release);
-                                    let seq = server_sequence;
-                                    server_sequence = server_sequence.wrapping_add(1);
+                                    let seq = take_server_seq()?;
                                     let ack = piulink_ack_record(
                                         key,
                                         seq,

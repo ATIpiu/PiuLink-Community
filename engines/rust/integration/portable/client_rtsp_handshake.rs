@@ -107,25 +107,34 @@ pub extern "C" fn pl_client_rtsp_video_format(
     av1_in_sdp: bool,
     hevc_in_sdp: bool,
 ) -> u32 {
-    let (profiles, default): (&[(u32, u32)], u32) = if av1_in_sdp && client & 0xf000 != 0 {
-        (
-            &[(0x400000, 0x8000), (0x020000, 0x2000), (0x200000, 0x4000)],
-            0x1000,
-        )
-    } else if hevc_in_sdp && client & 0x0f00 != 0 {
-        (
-            &[(0x100000, 0x0800), (0x000200, 0x0200), (0x080000, 0x0400)],
-            0x0100,
-        )
+    let av1 = av1_in_sdp && client & 0xf000 != 0;
+    let hevc = hevc_in_sdp && client & 0x0f00 != 0;
+    // Negotiate across codecs by profile tier so HDR / 4:4:4 requests pick a
+    // matching HEVC profile rather than downgrading to 8-bit 4:2:0 AV1.
+    let tiers: &[(bool, u32, u32)] = &[
+        // 10-bit 4:4:4
+        (av1, 0x400000, 0x8000),
+        (hevc, 0x100000, 0x0800),
+        // 10-bit 4:2:0
+        (av1, 0x020000, 0x2000),
+        (hevc, 0x000200, 0x0200),
+        // 8-bit 4:4:4
+        (av1, 0x200000, 0x4000),
+        (hevc, 0x080000, 0x0400),
+        (true, 0x040000, 0x0004),
+    ];
+    if let Some(format) = tiers.iter().find_map(|&(enabled, capability, format)| {
+        (enabled && server & capability != 0 && client & format != 0).then_some(format)
+    }) {
+        return format;
+    }
+    if av1 {
+        0x1000
+    } else if hevc {
+        0x0100
     } else {
-        (&[(0x040000, 0x0004)], 0x0001)
-    };
-    profiles
-        .iter()
-        .find_map(|&(capability, format)| {
-            (server & capability != 0 && client & format != 0).then_some(format)
-        })
-        .unwrap_or(default)
+        0x0001
+    }
 }
 
 fn after<'a>(bytes: &'a [u8], marker: &[u8]) -> Option<&'a [u8]> {
@@ -198,7 +207,7 @@ pub unsafe extern "C" fn pl_client_rtsp_description(
     server_formats: u32,
     out: *mut Description,
 ) -> bool {
-    if payload.is_null() || length <= 0 {
+    if payload.is_null() || length <= 0 || out.is_null() {
         return false;
     }
     let bytes = slice::from_raw_parts(payload, length as usize);
@@ -266,6 +275,9 @@ pub unsafe extern "C" fn pl_client_rtsp_setup_metadata(
     session: *const c_char,
     out: *mut SetupMetadata,
 ) {
+    if out.is_null() {
+        return;
+    }
     let port = transport_port(optional_string(transport));
     let extension = optional_string(extension);
     let session = (step == AUDIO)

@@ -47,10 +47,10 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
         // IPv4 hints contain dots. Split only the four fixed separators.
         var parts = fragment.Split('.', 5);
         if (new Uri(authority).AbsolutePath == "/" && parts.Length is 2 or 5 &&
-            Regex.IsMatch(parts[0], "^[0-9a-f]{64}$") && Guid.TryParseExact(parts[1], "D", out var id))
+            Regex.IsMatch(parts[0], @"\A[0-9a-f]{64}\z") && Guid.TryParseExact(parts[1], "D", out var id))
         {
             if (parts.Length == 2) return new(parts[0], id, service);
-            if (Regex.IsMatch(parts[2], "^[0-9A-F]{64}$") && Regex.IsMatch(parts[3], "^[0-9A-F]{64}$") &&
+            if (Regex.IsMatch(parts[2], @"\A[0-9A-F]{64}\z") && Regex.IsMatch(parts[3], @"\A[0-9A-F]{64}\z") &&
                 parts[4].Length <= 192 && parts[4].Split('~').Length <= 4 &&
                 (parts[4].Length == 0 || parts[4].Split('~').All(hint => ParseHint(hint) is not null)))
                 return new(parts[0], id, service, parts[2], parts[3], parts[4]);
@@ -159,8 +159,11 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
         }
     }
 
-    private static IEnumerable<int> ProbePorts(int? preferredPort) =>
-        new[] { preferredPort ?? 48989, 48989, 47989 }.Distinct();
+    private static IEnumerable<int> ProbePorts(int? preferredPort)
+    {
+        int first = preferredPort is >= 1 and <= 65535 ? preferredPort.Value : 48989;
+        return new[] { first, 48989, 47989 }.Distinct();
+    }
 
     internal async Task<IPEndPoint?> ProbeAsync(HttpClient client, IPAddress ip, int? preferredPort, CancellationToken token)
     {

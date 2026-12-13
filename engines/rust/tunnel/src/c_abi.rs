@@ -33,6 +33,22 @@ pub unsafe extern "C" fn pl_tunnel_free_string(ptr: *mut c_char) {
     }
 }
 
+const MAX_FFI_CRYPTO_BYTES: usize = 64 * 1024;
+
+unsafe fn checked_bytes<'a>(
+    bytes: *const u8,
+    length: usize,
+    max_len: usize,
+) -> Result<&'a [u8], String> {
+    if length == 0 {
+        return Ok(&[]);
+    }
+    if bytes.is_null() || length > max_len {
+        return Err("invalid byte buffer".to_string());
+    }
+    Ok(slice::from_raw_parts(bytes, length))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pl_tunnel_start_json(
     config_json: *const c_char,
@@ -42,7 +58,7 @@ pub unsafe extern "C" fn pl_tunnel_start_json(
         let raw = cstr_to_str(config_json)?;
         let input: InputConfig =
             serde_json::from_str(raw).map_err(|_| "invalid PiuLink tunnel configuration".to_string())?;
-        let ephemeral = input.role == Role::Source;
+        let ephemeral = input.role == Role::Source && input.tcp_ports.is_empty();
         let cfg = Config::from_input(input, ephemeral, 0);
         TunnelSession::start(cfg, None)
     })();
@@ -68,21 +84,9 @@ pub unsafe extern "C" fn pl_tunnel_start_invite(
 ) -> *mut TunnelSession {
     let res = (|| -> Result<TunnelSession, String> {
         let link_str = cstr_to_str(link)?;
-        let cert = if cert_pem.is_null() || cert_len == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(cert_pem, cert_len)
-        };
-        let key = if key_pem.is_null() || key_len == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(key_pem, key_len)
-        };
-        let pinned = if pinned_der.is_null() || pinned_len == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(pinned_der, pinned_len)
-        };
+        let cert = checked_bytes(cert_pem, cert_len, MAX_FFI_CRYPTO_BYTES)?;
+        let key = checked_bytes(key_pem, key_len, MAX_FFI_CRYPTO_BYTES)?;
+        let pinned = checked_bytes(pinned_der, pinned_len, MAX_FFI_CRYPTO_BYTES)?;
         mobile_compat::start_invite(link_str, cert, key, pinned)
     })();
     match res {
@@ -162,12 +166,11 @@ pub unsafe extern "C" fn pl_mobile_certificate_pin(
     der_len: usize,
     error_out: *mut *mut c_char,
 ) -> *mut c_char {
-    let bytes = if der.is_null() || der_len == 0 {
-        &[][..]
-    } else {
-        slice::from_raw_parts(der, der_len)
-    };
-    match mobile_compat::certificate_pin(bytes) {
+    let res = (|| {
+        let bytes = checked_bytes(der, der_len, MAX_FFI_CRYPTO_BYTES)?;
+        mobile_compat::certificate_pin(bytes)
+    })();
+    match res {
         Ok(pin) => CString::new(pin).map(CString::into_raw).unwrap_or(ptr::null_mut()),
         Err(e) => {
             write_out_cstr(error_out, &e);
@@ -273,21 +276,9 @@ pub unsafe extern "C" fn pl_mobile_authorize_device_at(
         let name_s = cstr_to_str(name)?;
         let pass_s = cstr_to_str(password)?;
         let sec_s = cstr_to_str(secret)?;
-        let cert = if cert_pem.is_null() || cert_len == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(cert_pem, cert_len)
-        };
-        let key = if key_pem.is_null() || key_len == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(key_pem, key_len)
-        };
-        let pk = if pub_key.is_null() || pub_len == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(pub_key, pub_len)
-        };
+        let cert = checked_bytes(cert_pem, cert_len, MAX_FFI_CRYPTO_BYTES)?;
+        let key = checked_bytes(key_pem, key_len, MAX_FFI_CRYPTO_BYTES)?;
+        let pk = checked_bytes(pub_key, pub_len, MAX_FFI_CRYPTO_BYTES)?;
         let cb = sign_cb.ok_or_else(|| "missing device signer".to_string())?;
         mobile_compat::authorize_device_at(
             host_s,
@@ -343,16 +334,8 @@ pub unsafe extern "C" fn pl_mobile_prepare_desktop(
     error_out: *mut *mut c_char,
 ) -> c_int {
     let res = (|| -> Result<(), String> {
-        let cert = if cert_pem.is_null() || cert_len == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(cert_pem, cert_len)
-        };
-        let key = if key_pem.is_null() || key_len == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(key_pem, key_len)
-        };
+        let cert = checked_bytes(cert_pem, cert_len, MAX_FFI_CRYPTO_BYTES)?;
+        let key = checked_bytes(key_pem, key_len, MAX_FFI_CRYPTO_BYTES)?;
         mobile_compat::prepare_desktop(
             cstr_to_str(host)?,
             cstr_to_str(pin)?,
@@ -484,8 +467,8 @@ pub unsafe extern "C" fn pl_mobile_read_display_inventory_at(
             cstr_to_str(host)?,
             companion_port,
             cstr_to_str(pin)?,
-            mobile_bytes(cert, cert_len),
-            mobile_bytes(key, key_len),
+            mobile_bytes(cert, cert_len)?,
+            mobile_bytes(key, key_len)?,
         )?;
         serde_json::to_string(&inventory).map_err(|err| err.to_string())
     })();
@@ -519,8 +502,8 @@ pub unsafe extern "C" fn pl_mobile_mac_session_displays(
             cstr_to_str(host)?,
             companion_port,
             cstr_to_str(pin)?,
-            mobile_bytes(cert, cert_len),
-            mobile_bytes(key, key_len),
+            mobile_bytes(cert, cert_len)?,
+            mobile_bytes(key, key_len)?,
             cstr_to_str(session)?,
             cstr_to_str(expected)?,
             cstr_to_str(target)?,
@@ -574,8 +557,8 @@ pub unsafe extern "C" fn pl_mobile_windows_session_display(
             cstr_to_str(host)?,
             companion_port,
             cstr_to_str(pin)?,
-            mobile_bytes(cert, cert_len),
-            mobile_bytes(key, key_len),
+            mobile_bytes(cert, cert_len)?,
+            mobile_bytes(key, key_len)?,
             cstr_to_str(session)?,
             mode,
         )?;
@@ -607,8 +590,8 @@ pub unsafe extern "C" fn pl_mobile_query_text_focus(
             cstr_to_str(host)?,
             companion_port,
             cstr_to_str(pin)?,
-            mobile_bytes(cert, cert_len),
-            mobile_bytes(key, key_len),
+            mobile_bytes(cert, cert_len)?,
+            mobile_bytes(key, key_len)?,
             cstr_to_str(session)?,
         )
     })();
@@ -672,8 +655,8 @@ pub unsafe extern "C" fn pl_mobile_prepare_desktop_on_display_at(
             cstr_to_str(host)?,
             companion_port,
             cstr_to_str(pin)?,
-            mobile_bytes(cert, cert_len),
-            mobile_bytes(key, key_len),
+            mobile_bytes(cert, cert_len)?,
+            mobile_bytes(key, key_len)?,
             cstr_to_str(permit)?,
             cstr_to_str(request_id)?,
             cstr_to_str(display_id)?,
@@ -724,8 +707,8 @@ pub unsafe extern "C" fn pl_mobile_abort_desktop_at(
             cstr_to_str(host)?,
             companion_port,
             cstr_to_str(pin)?,
-            mobile_bytes(cert, cert_len),
-            mobile_bytes(key, key_len),
+            mobile_bytes(cert, cert_len)?,
+            mobile_bytes(key, key_len)?,
             cstr_to_str(request_id)?,
         )
     })();
@@ -744,18 +727,17 @@ pub unsafe extern "C" fn pl_mobile_read_pinned_server_info(
     error_out: *mut *mut c_char,
 ) -> *mut c_char {
     let result = (|| {
-        mobile_compat::read_pinned_server_info(
+        let xml = mobile_compat::read_pinned_server_info(
             cstr_to_str(host)?,
             https_port,
             cstr_to_str(pin)?,
-            mobile_bytes(cert, cert_len),
-            mobile_bytes(key, key_len),
-        )
+            mobile_bytes(cert, cert_len)?,
+            mobile_bytes(key, key_len)?,
+        )?;
+        CString::new(xml).map_err(|_| "invalid Host server information".to_string())
     })();
     match result {
-        Ok(xml) => CString::new(xml)
-            .map(CString::into_raw)
-            .unwrap_or(ptr::null_mut()),
+        Ok(cs) => cs.into_raw(),
         Err(err) => {
             write_out_cstr(error_out, &err);
             ptr::null_mut()
@@ -763,12 +745,8 @@ pub unsafe extern "C" fn pl_mobile_read_pinned_server_info(
     }
 }
 
-unsafe fn mobile_bytes<'a>(bytes: *const u8, length: usize) -> &'a [u8] {
-    if bytes.is_null() || length == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(bytes, length)
-    }
+unsafe fn mobile_bytes<'a>(bytes: *const u8, length: usize) -> Result<&'a [u8], String> {
+    checked_bytes(bytes, length, MAX_FFI_CRYPTO_BYTES)
 }
 
 fn mobile_result(result: Result<(), String>, error_out: *mut *mut c_char) -> c_int {

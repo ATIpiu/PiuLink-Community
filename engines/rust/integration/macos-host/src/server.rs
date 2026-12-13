@@ -333,6 +333,74 @@ fn ensure_private_fixture_profile(profile: &Path) -> Result<()> {
     Ok(())
 }
 
+static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    SIGNAL_STOP.store(true, Ordering::Release);
+}
+
+fn install_termination_signals() {
+    SIGNAL_STOP.store(false, Ordering::Release);
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
+
+struct ShutdownGuard<'a>(&'a Arc<Host>);
+
+impl Drop for ShutdownGuard<'_> {
+    fn drop(&mut self) {
+        self.0.stopped.store(true, Ordering::Release);
+        if let Some(files) = self.0.files.as_ref() {
+            if let Ok(jobs) = files.jobs.lock() {
+                for job in jobs.values() {
+                    job.store(true, Ordering::Release);
+                }
+            }
+        }
+        self.0.sessions.shutdown();
+        let file_tunnels = {
+            let mut access = self.0.access.lock().unwrap_or_else(|e| e.into_inner());
+            access.stop_file_tunnels();
+            std::mem::take(&mut access.file_tunnels)
+        };
+        drop(file_tunnels);
+        self.0
+            .virtual_displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        // Wait briefly for in-flight HTTP/microphone/folder-send threads to unwind their Drop guards
+        // (restoring routed default microphone input and removing $TMPDIR folder archives).
+        let drain_deadline = Instant::now() + Duration::from_millis(1800);
+        while Instant::now() < drain_deadline {
+            let conns = self.0.connections.load(Ordering::Acquire);
+            let mic_busy = self
+                .0
+                .microphone
+                .as_ref()
+                .is_some_and(|mic| mic.claimed.load(Ordering::Acquire));
+            let jobs_busy = self
+                .0
+                .files
+                .as_ref()
+                .and_then(|files| files.jobs.lock().ok().map(|jobs| !jobs.is_empty()))
+                .unwrap_or(false);
+            if conns == 0 && !mic_busy && !jobs_busy {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 pub(crate) fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args == ["--help"] {
@@ -472,7 +540,7 @@ pub(crate) fn run() -> Result<()> {
                 None
             }
         });
-    let discovery = advertise(options.bind, &host.name, host.port);
+    let mut discovery = advertise(options.bind, &host.name, host.port);
     let diagnostics = DiagnosticsReadiness {
         host_id: Uuid::parse_str(&host.identity.id)
             .ok()
@@ -489,10 +557,13 @@ pub(crate) fn run() -> Result<()> {
         println!("Host identity {id}");
     }
     println!("Host ready: {}", options.bind.with_port(options.port));
+    install_termination_signals();
+    let _shutdown_guard = ShutdownGuard(&host);
     let command_host = host.clone();
     thread::spawn(move || command_host.commands(diagnostics));
     let mut next_guardian_poll = Instant::now();
-    while !host.stopped.load(Ordering::Acquire) {
+    let mut next_bonjour_check = Instant::now() + Duration::from_secs(5);
+    while !host.stopped.load(Ordering::Acquire) && !SIGNAL_STOP.load(Ordering::Acquire) {
         for (listener, protocol) in [
             (&http, Protocol::Http),
             (&https, Protocol::GameStreamTls),
@@ -500,7 +571,18 @@ pub(crate) fn run() -> Result<()> {
         ] {
             match listener.accept() {
                 Ok((stream, _)) => host.accept(stream, protocol),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::TimedOut
+                    ) || matches!(
+                        error.raw_os_error(),
+                        Some(libc::EMFILE) | Some(libc::ENFILE)
+                    ) => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -513,16 +595,15 @@ pub(crate) fn run() -> Result<()> {
             }
             next_guardian_poll = now + GUARDIAN_POLL;
         }
+        if options.bind.ip().is_unspecified() && now >= next_bonjour_check {
+            if !discovery.as_ref().is_some_and(Advertisement::poll_healthy) {
+                drop(discovery.take());
+                discovery = advertise(options.bind, &host.name, host.port);
+            }
+            next_bonjour_check = now + Duration::from_secs(5);
+        }
         thread::sleep(Duration::from_millis(10));
     }
-    host.sessions.shutdown();
-    let file_tunnels = {
-        let mut access = host.access.lock().unwrap();
-        access.stop_file_tunnels();
-        std::mem::take(&mut access.file_tunnels)
-    };
-    drop(file_tunnels);
-    host.virtual_displays.lock().unwrap().clear();
     Ok(())
 }
 
@@ -693,10 +774,40 @@ unsafe extern "C" {
         >,
         context: *mut c_void,
     ) -> i32;
+    fn DNSServiceRefSockFD(service: ServiceRef) -> i32;
+    fn DNSServiceProcessResult(service: ServiceRef) -> i32;
     fn DNSServiceRefDeallocate(service: ServiceRef);
 }
 
 struct Advertisement(ServiceRef);
+
+impl Advertisement {
+    fn poll_healthy(&self) -> bool {
+        let fd = unsafe { DNSServiceRefSockFD(self.0) };
+        if fd < 0 {
+            return false;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            return io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
+        }
+        if rc == 0 {
+            return true;
+        }
+        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return false;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            return unsafe { DNSServiceProcessResult(self.0) } == 0;
+        }
+        true
+    }
+}
 
 impl Drop for Advertisement {
     fn drop(&mut self) {
@@ -855,6 +966,7 @@ struct FileTransfers {
 
 impl FileTransfers {
     fn open(profile: &Path, port: u16, inbox: PathBuf) -> Result<Self> {
+        transfer::sweep_stale_temps(&inbox);
         Ok(Self {
             identity: TransferIdentity::load(profile)?,
             peers: TransferPeers::open(profile)?,
@@ -1398,13 +1510,11 @@ impl Host {
         let result = match (command, args, extra) {
             ("virtual-list", [None, None, None], None) => Ok(()),
             ("virtual-create", args, None) => match args.map(number) {
-                [Some(width), Some(height), Some(fps)] => {
-                    let _access = self.access.lock().unwrap();
-                    self.virtual_displays
-                        .lock()
-                        .unwrap()
-                        .create(width, height, fps)
-                }
+                [Some(width), Some(height), Some(fps)] => self
+                    .virtual_displays
+                    .lock()
+                    .unwrap()
+                    .create(width, height, fps),
                 _ => Err("invalid_request"),
             },
             ("virtual-remove", [Some(id), None, None], None) => {
@@ -1430,17 +1540,21 @@ impl Host {
     }
 
     fn remove_virtual_display(&self, id: u32) -> std::result::Result<(), &'static str> {
-        let mut access = self.access.lock().unwrap();
-        access.expire();
-        if self.sessions.display_in_use(id)
-            || access
+        let detached = {
+            let mut access = self.access.lock().unwrap();
+            access.expire();
+            if access
                 .pending_display
                 .as_ref()
                 .is_some_and(|lease| lease.display == id)
-        {
-            return Err("display_in_use");
-        }
-        self.virtual_displays.lock().unwrap().remove(id)
+            {
+                return Err("display_in_use");
+            }
+            self.sessions
+                .remove_virtual_if_unused(&self.virtual_displays, id, None)?
+        };
+        drop(detached);
+        Ok(())
     }
 
     fn start_file_receiver(self: &Arc<Self>, files: &FileTransfers) -> Result<Receiver> {
@@ -1461,11 +1575,28 @@ impl Host {
         )
     }
 
+    fn reap_stopped_file_tunnels(&self) {
+        let stopped: Vec<_> = {
+            let mut access = self.access.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<_> = access
+                .file_tunnels
+                .iter()
+                .filter(|(_, route)| route.receiver.stopping())
+                .map(|(&id, _)| id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| access.file_tunnels.remove(&id))
+                .collect()
+        };
+        drop(stopped);
+    }
+
     fn file_tunnel_command(
         self: &Arc<Self>,
         command: &str,
         payload: &str,
     ) -> std::result::Result<Option<u16>, &'static str> {
+        self.reap_stopped_file_tunnels();
         if payload.len() > 512 {
             return Err("invalid_request");
         }
@@ -1804,11 +1935,31 @@ impl Host {
     }
 
     fn device_access_command(&self, command: &str, payload: &str) -> Result<Value> {
+        if command == "device-access-verify-password" {
+            ensure!(payload.len() <= 1024, "Invalid password request");
+            #[derive(Deserialize)]
+            struct PasswordCheck {
+                password: String,
+            }
+            let check: PasswordCheck = serde_json::from_str(payload)
+                .map_err(|_| anyhow::anyhow!("请输入本机连接密码"))?;
+            let candidate = Zeroizing::new(check.password);
+            self.authority
+                .verify_local_password(&candidate)
+                .map_err(|message| anyhow::anyhow!(message))?;
+            return Ok(json!({
+                "enabled": true,
+                "hasPassword": self.authority.has_password(),
+                "hostFingerprint": self.authority.host_pin(),
+                "trustedDevices": self.authority.trusted_devices(),
+            }));
+        }
         let mut access = self.access.lock().unwrap();
         match command {
             "device-access" if payload.is_empty() => (),
             "device-access-reveal-password" if payload.is_empty() => {
-                return Ok(json!({"currentPassword": self.authority.current_password()}));
+                let current = self.authority.current_password();
+                return Ok(json!({"currentPassword": current.as_deref()}));
             }
             "device-access-set" => {
                 ensure!(payload.len() <= 4096, "Invalid device access settings");
@@ -1827,19 +1978,6 @@ impl Host {
                         approval.sender.take();
                     }
                 }
-            }
-            "device-access-verify-password" => {
-                ensure!(payload.len() <= 1024, "Invalid password request");
-                #[derive(Deserialize)]
-                struct PasswordCheck {
-                    password: String,
-                }
-                let check: PasswordCheck = serde_json::from_str(payload)
-                    .map_err(|_| anyhow::anyhow!("请输入本机连接密码"))?;
-                let candidate = Zeroizing::new(check.password);
-                self.authority
-                    .verify_local_password(&candidate)
-                    .map_err(|message| anyhow::anyhow!(message))?;
             }
             "device-access-revoke-trust" => {
                 let owner = self.authority.revoke_trust(payload)?;
@@ -2173,6 +2311,7 @@ impl Host {
     }
 
     fn revoke_all_clients(&self) -> Result<Vec<Value>> {
+        let mut _stopping: Option<crate::session::StoppingSession> = None;
         let mut access = self.access.lock().unwrap();
         ensure!(self.authorization_open(), BULK_UNPAIR_PENDING);
         let profile = self.identity.profile();
@@ -2197,7 +2336,7 @@ impl Host {
         access.approval = None;
         access.invitation = None;
         access.close_tunnel();
-        self.sessions.stop_clients(|_| true);
+        _stopping = self.sessions.detach_stop_clients(|_| true);
         if let Some(files) = &self.files {
             for job in files.jobs.lock().unwrap().values() {
                 job.store(true, Ordering::Release);
@@ -2220,12 +2359,17 @@ impl Host {
             bail!(BULK_UNPAIR_PENDING);
         }
         self.revocation_pending.store(false, Ordering::Release);
+        drop(access);
+        if let Some(stopping) = _stopping.take() {
+            stopping.join();
+        }
         Ok(Vec::new())
     }
 
     fn change_client(&self, change: paired_clients::Change<'_>) -> Result<Vec<Value>> {
-        // Hold the admission lock through the durable update and session stop.
-        // An in-flight HTTPS request must check the current identity again.
+        // Hold the admission lock through the durable update and session detachment,
+        // then drop it before joining the session worker thread.
+        let mut _stopping: Option<crate::session::StoppingSession> = None;
         let mut access = self.access.lock().unwrap();
         let result = self.identity.change_clients_with(change, |revoked| {
             for certificate in revoked {
@@ -2260,9 +2404,15 @@ impl Host {
                 .iter()
                 .any(|cert| certificate_owner(cert.as_ref()) == lease.owner)
         });
-        self.sessions
-            .stop_clients(|owner| result.revoked.iter().any(|cert| cert.as_ref() == owner));
-        self.paired_devices()
+        _stopping = self
+            .sessions
+            .detach_stop_clients(|owner| result.revoked.iter().any(|cert| cert.as_ref() == owner));
+        let devices = self.paired_devices()?;
+        drop(access);
+        if let Some(stopping) = _stopping.take() {
+            stopping.join();
+        }
+        Ok(devices)
     }
 
     fn accept_tunnel(self: &Arc<Self>) -> Result<()> {
@@ -2281,7 +2431,21 @@ impl Host {
             }
             match listener.accept() {
                 Ok((socket, _)) => socket,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::TimedOut
+                    ) || matches!(
+                        error.raw_os_error(),
+                        Some(libc::EMFILE) | Some(libc::ENFILE)
+                    ) =>
+                {
+                    return Ok(());
+                }
                 Err(error) => return Err(error.into()),
             }
         };
@@ -2627,10 +2791,10 @@ impl Host {
     ) -> Result<(u16, Value)> {
         let mut access = self.access.lock().unwrap();
         let protected = self.authority.enabled();
-        if !self.identity.authorized_for_mode(certificate, protected)? {
+        if !self.admitted(certificate)? {
             return Ok((403, json!({"error": "device_not_paired"})));
         }
-        if channel.route == ChannelRoute::Tunnel && !self.authority.route_enabled(channel) {
+        if !self.authority.route_enabled(channel) {
             return Ok((403, json!({"error": "device_authorization_required"})));
         }
         let fallback = self.sessions.configured_display();
@@ -2651,31 +2815,47 @@ impl Host {
                 let Some(command) = clipboard::Request::parse(&request.body) else {
                     return Ok((400, json!({"error": "invalid_clipboard"})));
                 };
-                match self.sessions.with_prepared_session(
-                    certificate,
-                    channel,
-                    command.id,
-                    |_, stop| clipboard::exchange(helper, &command, stop),
-                ) {
-                    None => (403, json!({"error": "session_required"})),
-                    Some(Ok(Some(snapshot))) => (200, serde_json::to_value(snapshot)?),
-                    Some(Ok(None)) => (409, json!({"error": "clipboard_busy"})),
-                    Some(Err(error)) => {
+                let Some(token) = self
+                    .sessions
+                    .prepared_session_token(certificate, channel, command.id)
+                else {
+                    return Ok((403, json!({"error": "session_required"})));
+                };
+                drop(access);
+                let exchange = clipboard::exchange(helper, &command, &token);
+                if !self
+                    .microphone_token(certificate, channel, command.id)
+                    .is_some_and(|current| Arc::ptr_eq(&token, &current))
+                {
+                    return Ok((403, json!({"error": "session_required"})));
+                }
+                match exchange {
+                    Ok(Some(snapshot)) => (200, serde_json::to_value(snapshot)?),
+                    Ok(None) => (409, json!({"error": "clipboard_busy"})),
+                    Err(error) => {
                         eprintln!("Clipboard exchange failed: {error:#}");
                         (503, json!({"error": "clipboard_unavailable"}))
                     }
                 }
             }
-            ("GET", "/v1/displays") => match self.capture_inventory() {
-                Ok(inventory) => (200, inventory.response(&self.identity.id, fallback)),
-                Err(error) => {
-                    eprintln!("Display inventory unavailable: {error}");
-                    (503, json!({"error": "display_inventory_unavailable"}))
+            ("GET", "/v1/displays") => {
+                drop(access);
+                match self.capture_inventory() {
+                    Ok(inventory) => {
+                        let selected = self.sessions.active_display().or(fallback);
+                        (200, inventory.response(&self.identity.id, selected))
+                    }
+                    Err(error) => {
+                        eprintln!("Display inventory unavailable: {error}");
+                        (503, json!({"error": "display_inventory_unavailable"}))
+                    }
                 }
-            },
+            }
             ("POST", "/v1/displays/select") => {
+                drop(access);
+                self.sessions.drain_stopping();
                 if !self.sessions.can_prepare_for(certificate) {
-                    return Ok((409, json!({"error": "stream_active"})));
+                    return Ok((409, json!({"error": "stream_active", "retrySamePermit": protected})));
                 }
                 let inventory = match self.capture_inventory() {
                     Ok(inventory) => inventory,
@@ -2688,24 +2868,38 @@ impl Host {
                     Ok(prepared) => prepared,
                     Err(error) => return Ok((error.status, json!({"error": error.code}))),
                 };
+                let mut access = self.access.lock().unwrap();
+                if !self.admitted(certificate)? {
+                    return Ok((403, json!({"error": "device_authorization_required"})));
+                }
+                if !self.sessions.can_prepare_for(certificate) {
+                    return Ok((409, json!({"error": "stream_active", "retrySamePermit": protected})));
+                }
                 if !access.can_prepare(prepared.request, channel, prepared.display) {
                     return Ok((
                         409,
                         json!({"error": "display_preparing", "retrySamePermit": protected}),
                     ));
                 }
-                let authorized = match prepared.permit.as_ref() {
-                    Some(permit) if protected => {
-                        self.authority.reserve(permit, channel, prepared.request)
-                            && self.authority.consume(permit, channel, prepared.request)
+                let already_prepared = access.pending_display.as_ref().is_some_and(|lease| {
+                    lease.request == prepared.request
+                        && lease.display == prepared.display
+                        && lease.matches_channel(channel)
+                });
+                if !already_prepared {
+                    let authorized = match prepared.permit.as_ref() {
+                        Some(permit) if protected => {
+                            self.authority.reserve(permit, channel, prepared.request)
+                                && self.authority.consume(permit, channel, prepared.request)
+                        }
+                        None => !protected,
+                        _ => false,
+                    };
+                    if !authorized {
+                        return Ok((403, json!({"error": "device_authorization_required"})));
                     }
-                    None => !protected,
-                    _ => false,
-                };
-                if !authorized {
-                    return Ok((403, json!({"error": "device_authorization_required"})));
+                    access.prepare(prepared.request, channel, prepared.display);
                 }
-                access.prepare(prepared.request, channel, prepared.display);
                 (
                     200,
                     json!({"status": "ready", "requestId": prepared.request.to_string()}),
@@ -2760,13 +2954,23 @@ impl Host {
                 (403, json!({"error": "session_required"}))
             };
         }
-        match self
+        let Some((display, token)) = self
             .sessions
-            .with_prepared_session(certificate, channel, id, |display, _| action.probe(display))
+            .prepared_session_display(certificate, channel, id)
+        else {
+            return (403, json!({"error": "session_required"}));
+        };
+        drop(access);
+        let status = action.probe(display);
+        if !self
+            .microphone_token(certificate, channel, id)
+            .is_some_and(|current| Arc::ptr_eq(&token, &current))
         {
-            Some(Some(status)) => (200, status),
-            Some(None) => (503, json!({"error": "input_unavailable"})),
-            None => (403, json!({"error": "session_required"})),
+            return (403, json!({"error": "session_required"}));
+        }
+        match status {
+            Some(status) => (200, status),
+            None => (503, json!({"error": "input_unavailable"})),
         }
     }
 
@@ -2775,7 +2979,7 @@ impl Host {
         body: &[u8],
         channel: Channel,
         certificate: &[u8],
-        mut access: MutexGuard<'_, AccessState>,
+        access: MutexGuard<'_, AccessState>,
     ) -> Result<(u16, Value)> {
         let error = |status, code| (status, json!({"error": code}));
         let (id, action) = match displays::session_request(body) {
@@ -2788,6 +2992,9 @@ impl Host {
         else {
             return Ok(error(403, "session_required"));
         };
+        // Release global Host::access before running display probes, virtual display subprocesses,
+        // or capture transitions so live remote microphone streams are never starved.
+        drop(access);
         let current = match self
             .sessions
             .display_session(certificate, channel, id, None)
@@ -2867,6 +3074,15 @@ impl Host {
                 self.add_virtual_session_fields(&mut response, inventory, state, &session);
                 (200, response)
             };
+        let verify_session = || -> Result<bool> {
+            let _access = self.access.lock().unwrap();
+            Ok(self.admitted(certificate)?
+                && (channel.route != ChannelRoute::Tunnel || self.authority.route_enabled(channel))
+                && self
+                    .sessions
+                    .prepared_session_token(certificate, channel, id)
+                    .is_some_and(|current| Arc::ptr_eq(&session, &current)))
+        };
         let resizing_desktop = match action {
             SessionAction::PhysicalMode { .. } => Some(DisplayKind::Physical),
             SessionAction::VirtualMode { .. } => Some(DisplayKind::Virtual),
@@ -2874,14 +3090,24 @@ impl Host {
         };
         let (target, changing_mode, update) = match action {
             SessionAction::List => {
-                return Ok(render(&inventory, current, describe(&inventory, current)));
+                let desktop = describe(&inventory, current);
+                if !verify_session()? {
+                    return Ok(error(403, "session_required"));
+                }
+                return Ok(render(&inventory, current, desktop));
             }
             SessionAction::Create { .. } | SessionAction::Disable(_) => {
-                access.expire();
                 let result = self
-                    .change_virtual_session_display(action, &inventory, current, &session, &access);
+                    .change_virtual_session_display(action, &inventory, current, &session);
                 return Ok(match result {
-                    Ok(after) => render(&after, current, describe(&after, current)),
+                    Ok(after) => {
+                        let desktop = describe(&after, current);
+                        if !verify_session()? {
+                            error(403, "session_required")
+                        } else {
+                            render(&after, current, desktop)
+                        }
+                    }
                     Err((status, code)) => error(status, code),
                 });
             }
@@ -2960,16 +3186,8 @@ impl Host {
             Some(Err(failure)) => return Ok(conflict(failure)),
             None => return Ok(error(403, "session_required")),
         };
-        drop(access);
         let result = update.wait();
-        let _access = self.access.lock().unwrap();
-        if !self.admitted(certificate)?
-            || (channel.route == ChannelRoute::Tunnel && !self.authority.route_enabled(channel))
-            || !self
-                .sessions
-                .prepared_session_token(certificate, channel, id)
-                .is_some_and(|current| Arc::ptr_eq(&session, &current))
-        {
+        if !verify_session()? {
             return Ok(error(403, "session_required"));
         }
         let confirmed = match self
@@ -2986,6 +3204,9 @@ impl Host {
                 if current.display == target.display && (!changing_mode || current == target) =>
             {
                 let desktop = describe(&inventory, current);
+                if !verify_session()? {
+                    return Ok(error(403, "session_required"));
+                }
                 if resizing_desktop.is_some()
                     && !desktop.as_ref().is_some_and(|(kind, desktop)| {
                         Some(*kind) == resizing_desktop
@@ -3043,7 +3264,6 @@ impl Host {
         before: &Inventory,
         current: SessionDisplay,
         session: &Arc<AtomicBool>,
-        access: &AccessState,
     ) -> std::result::Result<Inventory, (u16, &'static str)> {
         const STALE: (u16, &str) = (409, "outputs_changed");
         const PROTECTED: (u16, &str) = (409, "output_protected");
@@ -3080,19 +3300,21 @@ impl Host {
                 let id = before
                     .capture_target(&self.identity.id, displays::CaptureTarget::Output(key))
                     .ok_or(STALE)?;
-                if self.sessions.display_in_use(id)
-                    || access
+                let detached = {
+                    let mut access = self.access.lock().unwrap();
+                    access.expire();
+                    if access
                         .pending_display
                         .as_ref()
                         .is_some_and(|lease| lease.display == id)
-                {
-                    return Err(PROTECTED);
-                }
-                let mut virtuals = self.virtual_displays.lock().unwrap();
-                if !virtuals.session_ids(session).contains(&id) {
-                    return Err(PROTECTED);
-                }
-                virtuals.remove(id).map_err(|_| STALE)?;
+                    {
+                        return Err(PROTECTED);
+                    }
+                    self.sessions
+                        .remove_virtual_if_unused(&self.virtual_displays, id, Some(session))
+                        .map_err(|code| if code == "output_protected" { PROTECTED } else { STALE })?
+                };
+                drop(detached);
                 (None, Some(id))
             }
             _ => unreachable!("validated virtual display action"),
@@ -3186,14 +3408,14 @@ impl Host {
         owner: Option<&[u8]>,
         deadline: Instant,
     ) -> Result<()> {
-        let mut header = Vec::with_capacity(1024);
-        let mut buffer = [0; 2048];
+        let mut header = Zeroizing::new(Vec::with_capacity(1024));
+        let mut buffer = Zeroizing::new([0u8; 2048]);
         while !header.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
             ensure!(
                 Instant::now() < deadline && header.len() < REQUEST_LIMIT,
                 "HTTP request limit"
             );
-            let size = stream.read(&mut buffer)?;
+            let size = stream.read(&mut *buffer)?;
             ensure!(size != 0, "HTTP peer closed");
             header.extend_from_slice(&buffer[..size]);
         }
@@ -3205,10 +3427,11 @@ impl Host {
         let (method_is_post, path_owned, content_length) = {
             let mut fields = [httparse::EMPTY_HEADER; 48];
             let mut request = httparse::Request::new(&mut fields);
-            ensure!(
-                request.parse(&header)?.is_complete(),
-                "expected complete HTTP request"
-            );
+            let parsed = match request.parse(&header)? {
+                httparse::Status::Complete(n) => n,
+                httparse::Status::Partial => bail!("expected complete HTTP request"),
+            };
+            ensure!(parsed == body_offset, "malformed HTTP header terminator");
             let target = request.path.context("missing path")?;
             let (p, _) = target.split_once('?').unwrap_or((target, ""));
             ensure!(
@@ -3216,12 +3439,28 @@ impl Host {
                     || (request.method == Some("POST") && p == "/piulink/auto-unlock"),
                 "expected GET request"
             );
-            let content_length = request
-                .headers
-                .iter()
-                .find(|h| h.name.eq_ignore_ascii_case("content-length"))
-                .and_then(|h| std::str::from_utf8(h.value).ok())
-                .and_then(|s| s.trim().parse::<usize>().ok());
+            let mut content_length = None;
+            for h in request.headers.iter() {
+                ensure!(
+                    !h.name.eq_ignore_ascii_case("transfer-encoding"),
+                    "Transfer-Encoding not supported"
+                );
+                if h.name.eq_ignore_ascii_case("content-length") {
+                    ensure!(content_length.is_none(), "duplicate Content-Length header");
+                    let value = std::str::from_utf8(h.value)
+                        .context("invalid Content-Length header")?
+                        .trim();
+                    ensure!(
+                        !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+                        "invalid Content-Length header"
+                    );
+                    content_length = Some(
+                        value
+                            .parse::<usize>()
+                            .context("invalid Content-Length header")?,
+                    );
+                }
+            }
             (
                 request.method == Some("POST"),
                 target.to_owned(),
@@ -3241,41 +3480,55 @@ impl Host {
         let mut status_message: Option<String> = None;
         let (code, body) = match (path, paired) {
             ("/piulink/auto-unlock", Some(cert)) if method_is_post => {
-                let admitted = {
+                let authorized = {
                     let _access = self.access.lock().unwrap();
-                    self.admitted(cert)?
+                    let route_ok = enrollment_transport::local_route(local, remote)
+                        || (local.ip().is_loopback()
+                            && remote.ip().is_loopback()
+                            && self.authority.tunnel_active());
+                    route_ok
+                        && self.admitted(cert)?
+                        && (self
+                            .authority
+                            .has_active_grant(certificate_owner(cert), local, remote)
+                            || self.sessions.resume_application(cert).is_some())
                 };
-                if !admitted {
-                    header.fill(0);
-                    buffer.fill(0);
+                if !authorized {
                     (403, String::new())
                 } else {
                     const MAX_UNLOCK_BODY: usize = 1024;
                     let total_len = content_length.unwrap_or(0);
                     if total_len == 0 || total_len > MAX_UNLOCK_BODY {
-                        header.fill(0);
-                        buffer.fill(0);
                         (400, "<auto_unlock>invalid</auto_unlock>".into())
                     } else {
                         let mut raw_body = Zeroizing::new(Vec::with_capacity(total_len));
                         let already = &header[body_offset..];
                         let take_now = already.len().min(total_len);
                         raw_body.extend_from_slice(&already[..take_now]);
-                        if raw_body.len() < total_len {
-                            let start = raw_body.len();
-                            raw_body.resize(total_len, 0);
-                            stream.read_exact(&mut raw_body[start..])?;
+                        while raw_body.len() < total_len {
+                            ensure!(Instant::now() < deadline, "HTTP auto-unlock body timeout");
+                            let remaining = total_len - raw_body.len();
+                            let chunk = remaining.min(buffer.len());
+                            let n = stream.read(&mut buffer[..chunk])?;
+                            ensure!(n != 0, "HTTP peer closed");
+                            raw_body.extend_from_slice(&buffer[..n]);
                         }
-                        header.fill(0);
-                        buffer.fill(0);
                         #[derive(Deserialize)]
                         struct AutoUnlockBody {
                             credential: String,
                         }
+                        impl Drop for AutoUnlockBody {
+                            fn drop(&mut self) {
+                                use zeroize::Zeroize;
+                                self.credential.zeroize();
+                            }
+                        }
                         match serde_json::from_slice::<AutoUnlockBody>(&raw_body) {
-                            Ok(payload) if crate::auto_unlock::valid_credential(&payload.credential) => {
-                                let outcome =
-                                    crate::auto_unlock::trigger(Zeroizing::new(payload.credential));
+                            Ok(mut payload)
+                                if crate::auto_unlock::valid_credential(&payload.credential) =>
+                            {
+                                let cred = Zeroizing::new(std::mem::take(&mut payload.credential));
+                                let outcome = crate::auto_unlock::trigger(cred);
                                 (200, format!("<auto_unlock>{}</auto_unlock>", outcome.as_str()))
                             }
                             _ => (400, "<auto_unlock>invalid</auto_unlock>".into()),
@@ -3283,11 +3536,7 @@ impl Host {
                     }
                 }
             }
-            ("/piulink/auto-unlock", None) if method_is_post => {
-                header.fill(0);
-                buffer.fill(0);
-                (403, String::new())
-            }
+            ("/piulink/auto-unlock", None) if method_is_post => (403, String::new()),
             ("/serverinfo", paired) => {
                 let _access = self.access.lock().unwrap();
                 let paired = args.contains_key("uniqueid")
@@ -3321,8 +3570,11 @@ impl Host {
                                 .ok()
                                 .flatten()
                         });
-                    let _access = self.access.lock().unwrap();
-                    if !self.admitted(cert)? {
+                    let still_admitted = {
+                        let _access = self.access.lock().unwrap();
+                        self.admitted(cert)?
+                    };
+                    if !still_admitted {
                         (403, String::new())
                     } else if id == Some(crate::applications::DESKTOP) {
                         return reply(stream, "image/png", DESKTOP_ART);
@@ -3342,8 +3594,20 @@ impl Host {
                 (launch_code, launch_body)
             }
             ("/cancel", Some(cert)) => {
-                let _access = self.access.lock().unwrap();
-                let cancelled = self.admitted(cert)? && self.sessions.cancel(cert);
+                let (cancelled, stopping) = {
+                    let _access = self.access.lock().unwrap();
+                    if self.admitted(cert)? {
+                        match self.sessions.detach_cancel(cert) {
+                            Some(stopping) => (true, stopping),
+                            None => (false, None),
+                        }
+                    } else {
+                        (false, None)
+                    }
+                };
+                if let Some(stopping) = stopping {
+                    stopping.join();
+                }
                 (
                     if cancelled { 200 } else { 403 },
                     format!("<cancel>{}</cancel>", u8::from(cancelled)),
@@ -3489,7 +3753,7 @@ impl Host {
         let app = self.sessions.current_application().unwrap_or(0);
         let codecs = self.sessions.codecs();
         let mac = paired
-            .then(|| enrollment_transport::wake_mac(local.ip(), remote.ip()))
+            .then(|| enrollment_transport::wake_mac(local, remote))
             .flatten();
         let state = if app == 0 {
             "SUNSHINE_SERVER_FREE"
@@ -3664,12 +3928,9 @@ fn read_companion_request(
 
     let mut fields = [httparse::EMPTY_HEADER; 48];
     let mut request = httparse::Request::new(&mut fields);
-    if !request
-        .parse(&wire[..head_end])
-        .map_err(|_| bad_request())?
-        .is_complete()
-    {
-        return Err(bad_request());
+    match request.parse(&wire[..head_end]).map_err(|_| bad_request())? {
+        httparse::Status::Complete(parsed) if parsed == head_end => {}
+        _ => return Err(bad_request()),
     }
     let method = request.method.ok_or_else(bad_request)?.to_owned();
     let path = request.path.ok_or_else(bad_request)?.to_owned();
@@ -3806,23 +4067,28 @@ fn read_companion_bytes(
         status: 408,
         code: "request_timeout",
     };
-    if Instant::now() >= deadline {
-        return Err(timed_out());
-    }
-    match stream.read(buffer) {
-        Ok(count) if count != 0 => Ok(count),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) =>
-        {
-            Err(timed_out())
+    loop {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
         }
-        _ => Err(RequestRejection {
-            status: 400,
-            code: "invalid_request",
-        }),
+        match stream.read(buffer) {
+            Ok(count) if count != 0 => return Ok(count),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(timed_out());
+            }
+            _ => {
+                return Err(RequestRejection {
+                    status: 400,
+                    code: "invalid_request",
+                });
+            }
+        }
     }
 }
 

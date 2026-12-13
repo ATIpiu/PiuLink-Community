@@ -20,6 +20,58 @@ struct DeviceSigner {
         return support.appendingPathComponent("PiuLink/device-proof-key.bin", isDirectory: false)
     }
 
+    private static func writeKeyExclusive(_ data: Data, to url: URL) throws -> SigningKey? {
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        chmod(dir.path, 0o700)
+
+        let tmpName = ".device-access-x963.\(getpid()).\(UUID().uuidString).tmp"
+        let tmpURL = dir.appendingPathComponent(tmpName, isDirectory: false)
+        let fd = open(tmpURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var closed = false
+        defer {
+            if !closed { close(fd) }
+            unlink(tmpURL.path)
+        }
+
+        try data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            while written < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                written += n
+            }
+        }
+        if fsync(fd) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        if close(fd) != 0 {
+            closed = true
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        closed = true
+
+        if link(tmpURL.path, url.path) != 0 {
+            if errno == EEXIST {
+                let existing = try Data(contentsOf: url)
+                return try SigningKey(x963Representation: existing)
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return nil
+    }
+
     private static func readKey() throws -> SigningKey? {
         let url = keyFileURL
         if FileManager.default.fileExists(atPath: url.path) {
@@ -31,8 +83,9 @@ struct DeviceSigner {
             let raw = try Data(contentsOf: legacy)
             let migrated = try SigningKey(rawRepresentation: raw)
             do {
-                try migrated.x963Representation.write(to: url, options: .atomic)
-                chmod(url.path, 0o600)
+                if let existing = try writeKeyExclusive(migrated.x963Representation, to: url) {
+                    return existing
+                }
             } catch {
                 fputs("DeviceSigner: failed to persist migrated x963 key: \(error.localizedDescription)\n", stderr)
             }
@@ -42,21 +95,17 @@ struct DeviceSigner {
     }
 
     private static func signingKey() throws -> SigningKey {
-        do {
-            if let key = try readKey() { return key }
-        } catch {
-            fputs("DeviceSigner: failed to read existing signing key, generating a new key: \(error.localizedDescription)\n", stderr)
-        }
+        // Fail closed on read/parse errors for an existing key file instead of rotating and invalidating pairings.
+        if let key = try readKey() { return key }
         let key = SigningKey()
-        let url = keyFileURL
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try key.x963Representation.write(to: url, options: .atomic)
-        chmod(url.path, 0o600)
+        if let existing = try writeKeyExclusive(key.x963Representation, to: keyFileURL) {
+            return existing
+        }
         return key
     }
 
     private static func readQr(_ path: String) throws -> String? {
-        let url = URL(fileURLWithPath: path)
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
         let size = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
         guard size.isRegularFile == true, let bytes = size.fileSize, (1...24_000_000).contains(bytes),
               let source = CGImageSourceCreateWithURL(url as CFURL, nil),

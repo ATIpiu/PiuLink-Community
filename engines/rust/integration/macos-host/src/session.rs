@@ -216,6 +216,24 @@ impl SwitchRequest {
     }
 }
 
+pub(crate) struct StoppingSession(Option<Active>);
+
+impl StoppingSession {
+    pub(crate) fn join(mut self) {
+        if let Some(active) = self.0.take() {
+            active.stop();
+        }
+    }
+}
+
+impl Drop for StoppingSession {
+    fn drop(&mut self) {
+        if let Some(active) = self.0.take() {
+            active.stop();
+        }
+    }
+}
+
 impl Active {
     fn stop(self) {
         self.stop.store(true, Ordering::Release);
@@ -355,7 +373,8 @@ impl Sessions {
 
     pub(crate) fn wake_display_if_interactive(&self) {
         if !self.headless {
-            let _ = display_power::wake_display();
+            let target = self.display.unwrap_or_else(Input::main_display);
+            let _ = display_power::wake_and_wait_active(target, Duration::from_millis(1500));
         }
     }
 
@@ -410,6 +429,15 @@ impl Sessions {
         self.display
     }
 
+    pub(crate) fn active_display(&self) -> Option<u32> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        registry
+            .active
+            .as_ref()
+            .map(|active| active.capture_state.lock().unwrap().output.display)
+    }
+
     /// The caller serializes display mutations with session admission.
     pub(crate) fn display_in_use(&self, id: u32) -> bool {
         let mut registry = self.registry.lock().unwrap();
@@ -418,6 +446,34 @@ impl Sessions {
             active.switching.load(Ordering::Acquire)
                 || active.capture_state.lock().unwrap().output.display == id
         })
+    }
+
+    /// Atomically checks display usage and detaches a virtual display under
+    /// `Sessions.registry -> CaptureState -> VirtualDisplays` lock ordering.
+    pub(crate) fn remove_virtual_if_unused(
+        &self,
+        virtuals: &Mutex<VirtualDisplays>,
+        id: u32,
+        session_owner: Option<&Arc<AtomicBool>>,
+    ) -> std::result::Result<crate::virtual_displays::DetachedDisplay, &'static str> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        let in_use = registry.active.as_ref().is_some_and(|active| {
+            active.switching.load(Ordering::Acquire)
+                || active.capture_state.lock().unwrap().output.display == id
+        });
+        if in_use {
+            return Err(if session_owner.is_some() {
+                "output_protected"
+            } else {
+                "display_in_use"
+            });
+        }
+        let mut virtuals = virtuals.lock().unwrap();
+        match session_owner {
+            Some(owner) => virtuals.take_session(id, owner),
+            None => virtuals.take(id),
+        }
     }
 
     pub(crate) fn display_change_in_progress(&self) -> bool {
@@ -430,6 +486,24 @@ impl Sessions {
 
     pub(crate) fn codecs(&self) -> CodecSupport {
         self.codecs
+    }
+
+    pub(crate) fn drain_stopping(&self) {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        if registry
+            .active
+            .as_ref()
+            .is_some_and(|active| active.stop.load(Ordering::Acquire))
+        {
+            let stopping_active = registry.active.take();
+            drop(registry);
+            if let Some(active) = stopping_active {
+                active.stop();
+            }
+            let mut registry = self.registry.lock().unwrap();
+            registry.reap();
+        }
     }
 
     #[cfg(test)]
@@ -527,6 +601,28 @@ impl Sessions {
         (!active.stop.load(Ordering::Acquire)).then_some(result)
     }
 
+    pub(crate) fn prepared_session_display(
+        &self,
+        owner: &[u8],
+        channel: Channel,
+        request: Uuid,
+    ) -> Option<(u32, Arc<AtomicBool>)> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        let active = registry
+            .active
+            .as_ref()
+            .filter(|active| active.owner == owner)?;
+        active
+            .preparation
+            .filter(|prepared| prepared.request == request && prepared.channel == channel)?;
+        let capture = active.capture_state.lock().unwrap();
+        if !capture.streaming || active.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        Some((capture.output.display, Arc::clone(&active.stop)))
+    }
+
     pub(crate) fn prepared_session_token(
         &self,
         owner: &[u8],
@@ -617,21 +713,28 @@ impl Sessions {
             })
     }
 
+    pub(crate) fn detach_disconnect(&self, id: Uuid) -> Option<StoppingSession> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        if !registry
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == id)
+        {
+            return None;
+        }
+        registry.last_launch = None;
+        registry
+            .active
+            .take()
+            .map(|active| StoppingSession(Some(active)))
+    }
+
     pub(crate) fn disconnect(&self, id: Uuid) -> bool {
-        let active = {
-            let mut registry = self.registry.lock().unwrap();
-            registry.reap();
-            if !registry
-                .active
-                .as_ref()
-                .is_some_and(|active| active.id == id)
-            {
-                return false;
-            }
-            registry.last_launch = None;
-            registry.active.take().unwrap()
+        let Some(stopping) = self.detach_disconnect(id) else {
+            return false;
         };
-        active.stop();
+        stopping.join();
         true
     }
 
@@ -648,6 +751,9 @@ impl Sessions {
             .map(|lease| lease.display)
             .or(self.display)
             .unwrap_or_else(Input::main_display);
+        if !self.headless {
+            let _ = display_power::wake_and_wait_active(display, Duration::from_millis(1500));
+        }
         ensure!(
             self.display_available(display),
             "Selected display is unavailable"
@@ -657,6 +763,7 @@ impl Sessions {
             None => None,
             Some("0") => Some(false),
             Some("1") if self.codecs.hevc >= 3 => Some(true),
+            Some("1") => Some(false),
             Some(_) => bail!("unsupported requested dynamic range"),
         };
         let key = Zeroizing::new(parse_key(&query)?);
@@ -678,6 +785,8 @@ impl Sessions {
             "encrypted RTSP required"
         );
         let fingerprint: [u8; 32] = Sha256::digest(&key[..]).into();
+        let audio_channels = audio::supported_channels(&self.capture, self.headless);
+        self.drain_stopping();
         let mut registry = self.registry.lock().unwrap();
         registry.reap();
         if let LaunchApplication::Resume(id) = &application {
@@ -806,7 +915,7 @@ impl Sessions {
             resumable: resumable.clone(),
             codecs: self.codecs,
             hdr,
-            audio_channels: audio::supported_channels(&self.capture, self.headless),
+            audio_channels,
             capture_state: capture_state.clone(),
             switch_requests,
             key,
@@ -852,60 +961,73 @@ impl Sessions {
         Ok(rtsp_port)
     }
 
+    pub(crate) fn detach_cancel(&self, owner: &[u8]) -> Option<Option<StoppingSession>> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        if registry.stopping {
+            return None;
+        }
+        if let Some(active) = &registry.active {
+            if active.owner != owner {
+                return None;
+            }
+            registry.last_launch = None;
+            Some(
+                registry
+                    .active
+                    .take()
+                    .map(|active| StoppingSession(Some(active))),
+            )
+        } else {
+            if registry.last_launch.as_ref().is_some_and(|previous| {
+                previous.resumable.load(Ordering::Acquire) && previous.owner != owner
+            }) {
+                return None;
+            }
+            registry.last_launch = None;
+            Some(None)
+        }
+    }
+
     pub(crate) fn cancel(&self, owner: &[u8]) -> bool {
-        let active = {
-            let mut registry = self.registry.lock().unwrap();
-            registry.reap();
-            if registry.stopping {
-                return false;
-            }
-            if let Some(active) = &registry.active {
-                if active.owner != owner {
-                    return false;
-                }
-                registry.last_launch = None;
-                registry.canceling = true;
-                registry.active.take()
-            } else if registry
-                .last_launch
-                .as_ref()
-                .is_some_and(|previous| previous.owner != owner)
-            {
-                return false;
-            } else {
-                registry.last_launch = None;
-                None
-            }
+        let Some(stopping) = self.detach_cancel(owner) else {
+            return false;
         };
-        if let Some(active) = active {
-            active.stop();
-            self.registry.lock().unwrap().canceling = false;
+        if let Some(stopping) = stopping {
+            stopping.join();
         }
         true
     }
 
-    pub(crate) fn stop_clients(&self, revoked: impl Fn(&[u8]) -> bool) {
-        let active = {
-            let mut registry = self.registry.lock().unwrap();
-            if registry
-                .last_launch
-                .as_ref()
-                .is_some_and(|launch| revoked(&launch.owner))
-            {
-                registry.last_launch = None;
-            }
-            if registry
+    pub(crate) fn detach_stop_clients(
+        &self,
+        revoked: impl Fn(&[u8]) -> bool,
+    ) -> Option<StoppingSession> {
+        let mut registry = self.registry.lock().unwrap();
+        if registry
+            .last_launch
+            .as_ref()
+            .is_some_and(|launch| revoked(&launch.owner))
+        {
+            registry.last_launch = None;
+        }
+        if registry
+            .active
+            .as_ref()
+            .is_some_and(|session| revoked(&session.owner))
+        {
+            registry
                 .active
-                .as_ref()
-                .is_some_and(|session| revoked(&session.owner))
-            {
-                registry.active.take()
-            } else {
-                None
-            }
-        };
-        if let Some(active) = active {
-            active.stop();
+                .take()
+                .map(|active| StoppingSession(Some(active)))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn stop_clients(&self, revoked: impl Fn(&[u8]) -> bool) {
+        if let Some(stopping) = self.detach_stop_clients(revoked) {
+            stopping.join();
         }
     }
 
@@ -1001,11 +1123,9 @@ impl Mode {
     }
 
     fn supported(self) -> bool {
-        (64..=3840).contains(&self.width)
-            && self.width % 2 == 0
-            && (64..=2160).contains(&self.height)
-            && self.height % 2 == 0
-            && (1..=240).contains(&self.fps)
+        let within_4k = ((64..=3840).contains(&self.width) && (64..=2160).contains(&self.height))
+            || ((64..=2160).contains(&self.width) && (64..=3840).contains(&self.height));
+        within_4k && self.width % 2 == 0 && self.height % 2 == 0 && (1..=240).contains(&self.fps)
     }
 
     fn negotiate(self, body: &str, codecs: CodecSupport) -> Result<Offer, u16> {
@@ -1106,7 +1226,12 @@ impl Session {
             |id| display_available(id, headless, virtual_displays),
             |id| {
                 !headless
-                    && !virtual_displays.is_some_and(|manager| manager.lock().unwrap().contains(id))
+                    && !virtual_displays.is_some_and(|manager| {
+                        manager
+                            .try_lock()
+                            .map(|mut guard| guard.contains(id))
+                            .unwrap_or(false)
+                    })
                     && display_power::display_can_stay_awake(id)
             },
             display_power::PowerAssertion::acquire,
@@ -1165,7 +1290,15 @@ impl Session {
         while Instant::now() < deadline && !self.stop.load(Ordering::Acquire) {
             let (mut socket, peer) = match self.rtsp.accept() {
                 Ok(result) => result,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 }
@@ -1174,8 +1307,11 @@ impl Session {
             if HostAddress::from(peer) != self.remote {
                 continue;
             }
-            socket.set_nonblocking(false)?;
-            socket.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+            if socket.set_nonblocking(false).is_err()
+                || socket.set_write_timeout(Some(REQUEST_TIMEOUT)).is_err()
+            {
+                continue;
+            }
             let until = (Instant::now() + REQUEST_TIMEOUT).min(deadline);
             let (sequence, message) = match read_request(&mut socket, &self.key, until, &self.stop)
             {
@@ -1189,12 +1325,12 @@ impl Session {
             let request = match Request::parse(&message, &self.id) {
                 Ok(request) => request,
                 Err(_) => {
-                    send_record(
+                    let _ = send_record(
                         &mut socket,
                         &self.key,
                         &mut outgoing,
                         "RTSP/1.0 400 BAD REQUEST\r\n\r\n",
-                    )?;
+                    );
                     continue;
                 }
             };
@@ -1206,7 +1342,11 @@ impl Session {
                 "DESCRIBE" => {
                     described = true;
                     payload.push_str("a=x-ss-general.featureFlags:0\na=x-ss-general.encryptionSupported:7\na=x-ss-general.encryptionRequested:7\n");
-                    self.codecs.describe(&mut payload);
+                    let mut described_codecs = self.codecs;
+                    if self.hdr == Some(true) || mode.fps > 120 {
+                        described_codecs.av1 = described_codecs.av1.min(1);
+                    }
+                    described_codecs.describe(&mut payload);
                     AudioLayout::describe(self.audio_channels, &mut payload);
                     200
                 }
@@ -1356,15 +1496,20 @@ impl Session {
         let mut candidate = None;
         let mut desktop_modes = display_modes::Leases::default();
         let mut incumbent_lost = false;
+        let mut desktop_recovery_until: Option<Instant> = None;
         while !self.stop.load(Ordering::Acquire) {
             if candidate.is_none() {
                 if let Ok(request) = self.switch_requests.try_recv() {
+                    let had_desktop = request.desktop.is_some();
                     candidate = self.stage_capture(
                         request,
                         offer,
                         display_active,
                         &mut desktop_modes,
                     );
+                    if candidate.is_none() && had_desktop {
+                        desktop_recovery_until = Some(Instant::now() + Duration::from_secs(2));
+                    }
                 }
             }
             if let Some(result) = candidate
@@ -1384,16 +1529,20 @@ impl Session {
                 });
                 if result.is_ok() {
                     current_display = staged.request.target.display;
+                    desktop_recovery_until = None;
                 } else {
                     if let Some(change) = staged.request.desktop {
+                        desktop_recovery_until = Some(Instant::now() + Duration::from_secs(2));
                         if let Err(failure) = Self::restore_desktop_mode(&mut desktop_modes, change)
                         {
                             result = Err(failure);
                         }
                     }
+                    let incumbent_exited =
+                        incumbent_lost || matches!(capture.child.try_wait(), Ok(Some(_)));
                     // The incumbent stays live. Request a new keyframe if the
                     // candidate used packet counters before losing its socket write.
-                    if incumbent_lost && !self.stop.load(Ordering::Acquire) {
+                    if incumbent_exited && !self.stop.load(Ordering::Acquire) {
                         let current = self.capture_state.lock().unwrap().output;
                         capture = CaptureWorker::start_with_cursor(
                             &self.capture,
@@ -1404,7 +1553,8 @@ impl Session {
                             false,
                             !self.control.cursor_hidden(),
                         )?;
-                    } else if !incumbent_lost {
+                        desktop_recovery_until = None;
+                    } else if !incumbent_exited {
                         capture.request_keyframe();
                     }
                 }
@@ -1467,6 +1617,23 @@ impl Session {
                     // Reconfiguring a display can end its old ScreenCaptureKit source.
                     incumbent_lost = true;
                     thread::sleep(Duration::from_millis(20));
+                }
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected)
+                    if desktop_recovery_until.is_some_and(|until| Instant::now() < until)
+                        && !self.stop.load(Ordering::Acquire) =>
+                {
+                    // Single-shot recovery if incumbent SCStream exited shortly after desktop mode rollback.
+                    desktop_recovery_until = None;
+                    let current = self.capture_state.lock().unwrap().output;
+                    capture = CaptureWorker::start_with_cursor(
+                        &self.capture,
+                        Mode::from(current),
+                        offer.codec,
+                        offer.bitrate_kbps,
+                        current.display,
+                        false,
+                        !self.control.cursor_hidden(),
+                    )?;
                 }
                 Ok(Err(error)) => return Err(error.into()),
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("screen capture stopped"),
@@ -1586,15 +1753,24 @@ fn send_video(
     require_complete: bool,
     mut send: impl FnMut(&[u8]) -> io::Result<usize>,
 ) -> io::Result<bool> {
-    const BATCH_SIZE: usize = 24;
+    const BATCH_SIZE: usize = 16;
     const WOULD_BLOCK_RETRIES: usize = 32;
+    const MAX_FRAME_RETRY_BUDGET: Duration = Duration::from_millis(12);
+    const MAX_PACING_WINDOW_US: u64 = 4_000;
+    let total_batches = packets.len().div_ceil(BATCH_SIZE);
+    let pace_us = if total_batches > 1 {
+        (MAX_PACING_WINDOW_US / (total_batches as u64 - 1)).clamp(80, 400)
+    } else {
+        0
+    };
+    let retry_deadline = Instant::now() + MAX_FRAME_RETRY_BUDGET;
     let mut sent = false;
     for (batch_idx, batch) in packets.chunks(BATCH_SIZE).enumerate() {
         if stop.load(Ordering::Acquire) {
             return Ok(false);
         }
-        if batch_idx > 0 {
-            thread::sleep(Duration::from_micros(100));
+        if batch_idx > 0 && pace_us > 0 {
+            thread::sleep(Duration::from_micros(pace_us));
         }
         for packet in batch {
             let mut attempts = 0;
@@ -1610,12 +1786,24 @@ fn send_video(
                             "partial video datagram",
                         ))
                     }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        if stop.load(Ordering::Acquire) {
+                            return Ok(false);
+                        }
+                        continue;
+                    }
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            || error.raw_os_error() == Some(libc::ENOBUFS) =>
+                    {
                         if require_complete {
                             return Ok(false);
                         }
                         attempts += 1;
-                        if attempts >= WOULD_BLOCK_RETRIES || stop.load(Ordering::Acquire) {
+                        if attempts >= WOULD_BLOCK_RETRIES
+                            || Instant::now() >= retry_deadline
+                            || stop.load(Ordering::Acquire)
+                        {
                             break;
                         }
                         thread::sleep(Duration::from_micros(150));
@@ -1660,6 +1848,7 @@ impl<'a> Request<'a> {
             "invalid SDP length"
         );
         if let Some(id) = field("Session") {
+            let id = id.split(';').next().unwrap_or(id).trim();
             ensure!(id == session, "wrong RTSP session");
         }
         Ok(Self {

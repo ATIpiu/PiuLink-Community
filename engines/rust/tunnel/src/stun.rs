@@ -1,5 +1,5 @@
 use crate::{
-    net_iface::{first_physical_ipv4, resolve_ipv4_via_direct_dns, usable},
+    net_iface::{enumerate_physical_interfaces, resolve_ipv4_via_direct_dns, usable},
     transport::UdpSocketLike,
 };
 use rand::RngCore;
@@ -151,8 +151,13 @@ pub async fn probe_stun_batch(
                     for (idx, txid) in txids.iter().enumerate() {
                         if results[idx].is_none() {
                             if let Some(mapped) = parse_binding_response(&buf[..n], txid) {
-                                results[idx] = Some(mapped);
-                                break;
+                                if mapped.is_ipv6() == targets[idx].is_ipv6()
+                                    && mapped.port() != 0
+                                    && usable(mapped.ip())
+                                {
+                                    results[idx] = Some(mapped);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -171,33 +176,68 @@ pub async fn probe_stun_batch(
     results
 }
 
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn bind_direct_dns_v4_socket() -> Option<tokio::net::UdpSocket> {
+    let phys = enumerate_physical_interfaces();
+    if let Some(iface) = phys.ipv4.first() {
+        if let Ok(std_sock) = std::net::UdpSocket::bind(SocketAddr::from((iface.ip, 0))) {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                use std::os::fd::AsRawFd;
+                crate::net_iface::set_apple_bound_if_v4(std_sock.as_raw_fd(), iface.if_index);
+            }
+            #[cfg(windows)]
+            {
+                crate::net_iface::set_windows_unicast_if_v4(&std_sock, iface.if_index);
+                crate::net_iface::disable_udp_connreset(&std_sock);
+            }
+            if std_sock.set_nonblocking(true).is_ok() {
+                if let Ok(tokio_sock) = tokio::net::UdpSocket::from_std(std_sock) {
+                    return Some(tokio_sock);
+                }
+            }
+        }
+    }
+    let std_sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    std_sock.set_nonblocking(true).ok()?;
+    tokio::net::UdpSocket::from_std(std_sock).ok()
+}
+
 pub async fn resolve_ipv4_addr(host: &str, port: u16) -> Option<SocketAddr> {
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+    let bare = strip_ipv6_brackets(host);
+    if bare.parse::<Ipv6Addr>().is_ok() {
+        return None;
+    }
+    if let Ok(ip) = bare.parse::<Ipv4Addr>() {
         return usable(IpAddr::V4(ip)).then_some(SocketAddr::new(IpAddr::V4(ip), port));
     }
-    if let Ok(mut list) = tokio::net::lookup_host((host, port)).await {
+    if let Ok(mut list) = tokio::net::lookup_host((bare, port)).await {
         if let Some(addr) = list.find(|a| a.is_ipv4() && usable(a.ip())) {
             return Some(addr);
         }
     }
-    let bind_ip = first_physical_ipv4().unwrap_or(Ipv4Addr::UNSPECIFIED);
-    let sock = match tokio::net::UdpSocket::bind(SocketAddr::from((bind_ip, 0))).await {
-        Ok(s) => s,
-        Err(_) => tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?,
-    };
-    resolve_ipv4_via_direct_dns(&sock, host, port).await
+    let sock = bind_direct_dns_v4_socket()?;
+    resolve_ipv4_via_direct_dns(&sock, bare, port).await
 }
 
 pub async fn resolve_ipv6_addr(host: &str, port: u16) -> Option<SocketAddr> {
-    if let Ok(ip) = host.parse::<Ipv6Addr>() {
-        return usable(IpAddr::V6(ip)).then_some(SocketAddr::new(IpAddr::V6(ip), port));
+    let bare = strip_ipv6_brackets(host);
+    if let Ok(ip) = bare.parse::<Ipv6Addr>() {
+        return crate::net_iface::is_global_ipv6(ip)
+            .then_some(SocketAddr::new(IpAddr::V6(ip), port));
     }
-    if let Ok(mut list) = tokio::net::lookup_host((host, port)).await {
-        if let Some(addr) = list.find(|a| a.is_ipv6() && usable(a.ip())) {
+    if let Ok(mut list) = tokio::net::lookup_host((bare, port)).await {
+        if let Some(addr) = list.find(|a| matches!(a.ip(), IpAddr::V6(ip) if crate::net_iface::is_global_ipv6(ip))) {
             return Some(addr);
         }
     }
-    None
+    let sock = bind_direct_dns_v4_socket()?;
+    crate::net_iface::resolve_ipv6_via_direct_dns(&sock, bare, port).await
 }
 
 pub(crate) async fn resolve_extra_stun_v4(extra_stun: &[String], primary_ip: IpAddr) -> Option<SocketAddr> {

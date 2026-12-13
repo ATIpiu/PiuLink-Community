@@ -18,7 +18,9 @@ struct PiuAv1Encoder {
 
 PiuAv1Encoder *piu_av1_open(int width, int height, int fps, int bitrate)
 {
-    if (width < 64 || width > 3840 || height < 64 || height > 2160 ||
+    bool landscape_ok = (width >= 64 && width <= 3840 && height >= 64 && height <= 2160);
+    bool portrait_ok = (width >= 64 && width <= 2160 && height >= 64 && height <= 3840);
+    if ((!landscape_ok && !portrait_ok) ||
         width % 2 || height % 2 || fps < 1 || fps > 120 || bitrate <= 0) {
         return NULL;
     }

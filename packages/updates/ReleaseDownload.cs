@@ -106,14 +106,21 @@ internal static class ReleaseDownload
         return null;
     }
 
-    internal static async Task<UpdateInfo?> CheckAsync(UpdateChannel channel) =>
-        JsonSerializer.Deserialize<UpdateInfo>(await RunAsync("check", channel.Id, channel.Installed));
+    internal static async Task<UpdateInfo?> CheckAsync(UpdateChannel channel, CancellationToken cancellationToken = default) =>
+        JsonSerializer.Deserialize<UpdateInfo>(await RunAsync(cancellationToken, "check", channel.Id, channel.Installed));
 
-    internal static async Task<DownloadResult> PrepareAsync(UpdateChannel channel, UpdateInfo update, string? previous = null)
+    internal static async Task<DownloadResult> PrepareAsync(UpdateChannel channel, UpdateInfo update, string? previous = null, CancellationToken cancellationToken = default)
     {
         string cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiuLink", "Updates");
+        if (string.IsNullOrWhiteSpace(update.Version) || string.IsNullOrWhiteSpace(update.Name))
+            throw new IOException("更新元数据无效。");
         string oldName = update.Name.Replace(update.Version, channel.Installed, StringComparison.Ordinal);
-        string downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", oldName);
+        bool safeOldName = !string.IsNullOrWhiteSpace(oldName) &&
+            string.Equals(Path.GetFileName(oldName), oldName, StringComparison.Ordinal) &&
+            oldName is not ("." or "..");
+        string downloads = safeOldName
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", oldName)
+            : "";
         string seed = previous ?? "";
         if (previous == null)
         {
@@ -125,15 +132,15 @@ internal static class ReleaseDownload
                 original.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
                 new DriveInfo(original[..3]).DriveType == DriveType.Fixed && File.Exists(original))
                 seed = original;
-            else if (File.Exists(downloads))
+            else if (safeOldName && File.Exists(downloads))
                 seed = downloads;
-            else if (OperatingSystem.IsLinux() && oldName.EndsWith(".deb", StringComparison.Ordinal))
+            else if (safeOldName && OperatingSystem.IsLinux() && oldName.EndsWith(".deb", StringComparison.Ordinal))
             {
                 string aptArchive = Path.Combine("/var/cache/apt/archives", oldName);
                 if (File.Exists(aptArchive)) seed = aptArchive;
             }
         }
-        return JsonSerializer.Deserialize<DownloadResult>(await RunAsync("prepare-confirmed", channel.Id, channel.Installed, cache, seed, update.Version, update.Sha256))
+        return JsonSerializer.Deserialize<DownloadResult>(await RunAsync(cancellationToken, "prepare-confirmed", channel.Id, channel.Installed, cache, seed, update.Version, update.Sha256))
             ?? throw new IOException("更新包未就绪。");
     }
 
@@ -163,7 +170,7 @@ internal static class ReleaseDownload
         return $"更新组件执行失败（退出码 {exitCode}）。";
     }
 
-    private static async Task<string> RunAsync(params string[] args)
+    private static async Task<string> RunAsync(CancellationToken cancellationToken, params string[] args)
     {
         string binary = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "piulink-direct.exe" : "piulink-direct");
         var start = new ProcessStartInfo(binary)
@@ -177,23 +184,34 @@ internal static class ReleaseDownload
         foreach (string arg in args) start.ArgumentList.Add(arg);
         using var p = Process.Start(start) ?? throw new IOException("无法启动更新组件。");
         TimeSpan timeout = args is ["check", ..] ? TimeSpan.FromSeconds(45) : TimeSpan.FromMinutes(5);
-        using var cts = new CancellationTokenSource(timeout);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(timeout);
         var stdoutTask = p.StandardOutput.ReadToEndAsync(cts.Token);
         var stderrTask = p.StandardError.ReadToEndAsync(cts.Token);
         try
         {
-            await p.WaitForExitAsync(cts.Token);
+            try
+            {
+                await p.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException("更新组件响应超时，请稍后重试。");
+            }
+            string result = await stdoutTask.ConfigureAwait(false);
+            string errorOutput = await stderrTask.ConfigureAwait(false);
+            if (p.ExitCode != 0)
+                throw new IOException(ParseFailureMessage(result, errorOutput, p.ExitCode));
+            return result;
         }
-        catch (OperationCanceledException)
+        finally
         {
-            try { if (!p.HasExited) p.Kill(entireProcessTree: true); }
+            try
+            {
+                if (!p.HasExited) p.Kill(entireProcessTree: true);
+            }
             catch (InvalidOperationException) { }
-            throw new TimeoutException("更新组件响应超时，请稍后重试。");
+            catch (System.ComponentModel.Win32Exception) { }
         }
-        string result = await stdoutTask;
-        string errorOutput = await stderrTask;
-        if (p.ExitCode != 0)
-            throw new IOException(ParseFailureMessage(result, errorOutput, p.ExitCode));
-        return result;
     }
 }

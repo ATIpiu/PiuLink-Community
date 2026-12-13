@@ -128,7 +128,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn safe_name(name: &str) -> bool {
+pub fn safe_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 151
@@ -158,21 +158,109 @@ fn parse_u32_strict(part: &str) -> Option<u32> {
     (n.to_string() == part).then_some(n)
 }
 
+#[derive(Clone, Copy)]
+enum UpdateOrigin {
+    Official,
+    Github,
+    Cdn,
+}
+
+fn origin_for_url(address: &str) -> UpdateOrigin {
+    if address.starts_with(OFFICIAL) {
+        UpdateOrigin::Official
+    } else if address.starts_with(CDN) {
+        UpdateOrigin::Cdn
+    } else {
+        UpdateOrigin::Github
+    }
+}
+
+fn github_authority(authority: &str) -> bool {
+    authority == "github.com"
+        || (authority.ends_with(".githubusercontent.com")
+            && authority.len() > ".githubusercontent.com".len()
+            && !authority.contains(':'))
+}
+
+fn allowed_update_uri(uri: &ureq::http::Uri, origin: UpdateOrigin) -> bool {
+    if uri.scheme_str() != Some("https") {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    let auth = authority.as_str();
+    if auth.contains('@') {
+        return false;
+    }
+    match origin {
+        UpdateOrigin::Official => auth == "piulink.atipiu.org:8443",
+        UpdateOrigin::Cdn => auth == "gh-proxy.org" || github_authority(auth),
+        UpdateOrigin::Github => github_authority(auth),
+    }
+}
+
 fn http_agent(timeout: Duration) -> Agent {
     let config = Agent::config_builder()
+        .https_only(true)
         .timeout_global(Some(timeout))
-        .max_redirects(6)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .http_status_as_error(false)
         .redirect_auth_headers(RedirectAuthHeaders::Never)
         .build();
     config.into()
 }
 
+fn get_with_allowed_redirects(
+    agent: &Agent,
+    address: &str,
+    range: Option<&str>,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let origin = origin_for_url(address);
+    let mut uri: ureq::http::Uri = address
+        .parse()
+        .map_err(|_| "invalid update URL".to_string())?;
+    for _ in 0..7 {
+        if !allowed_update_uri(&uri, origin) {
+            return Err("update redirect target outside allowed origin".into());
+        }
+        let mut req = agent.get(uri.clone());
+        if let Some(range_hdr) = range {
+            req = req
+                .header("Range", range_hdr)
+                .header("Accept-Encoding", "identity");
+        }
+        let resp = req
+            .call()
+            .map_err(|e| format!("update request failed: {e}"))?;
+        if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            return Ok(resp);
+        }
+        let location = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| "update server redirect missing Location".to_string())?;
+        uri = if location.starts_with('/') && !location.starts_with("//") {
+            let auth = uri
+                .authority()
+                .ok_or_else(|| "invalid update redirect authority".to_string())?;
+            format!("https://{auth}{location}")
+                .parse()
+                .map_err(|_| "invalid update redirect URL".to_string())?
+        } else {
+            location
+                .parse()
+                .map_err(|_| "invalid update redirect URL".to_string())?
+        };
+    }
+    Err("update server exceeded redirect limit".into())
+}
+
 fn read_url(address: &str, limit: usize) -> Result<Vec<u8>, String> {
     let agent = http_agent(Duration::from_secs(12));
-    let mut resp = agent
-        .get(address)
-        .call()
-        .map_err(|e| format!("update request failed: {e}"))?;
+    let mut resp = get_with_allowed_redirects(&agent, address, None)?;
     let status = resp.status().as_u16();
     if status != 200 {
         return Err(format!("update server HTTP {status}"));
@@ -193,6 +281,48 @@ fn release_path(origin: &str, r: &Release) -> String {
     format!("{origin}{}/{}", r.tag, r.name)
 }
 
+fn channel_extension_allowed(channel: &str, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if channel.starts_with("mac-") {
+        lower.ends_with(".dmg")
+    } else if channel == "ios-client" {
+        lower.ends_with(".ipa")
+    } else if channel.starts_with("win-") {
+        lower.ends_with(".exe") || lower.ends_with(".msi")
+    } else if channel.starts_with("linux-") {
+        lower.ends_with(".deb") || lower.ends_with(".appimage") || lower.ends_with(".tar.gz")
+    } else if channel.starts_with("android-") {
+        lower.ends_with(".apk")
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_quarantine(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let name = c"com.apple.quarantine";
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let value = format!("0081;{now:08x};PiuLink;");
+    unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        );
+    }
+}
+
 fn check_catalog(origin: &str, channel: &str, installed: [u32; 3]) -> Result<Option<Release>, String> {
     let data = read_url(&format!("{origin}channels.json"), 256 << 10)?;
     let catalog: HashMap<String, Release> =
@@ -204,8 +334,11 @@ fn check_catalog(origin: &str, channel: &str, installed: [u32; 3]) -> Result<Opt
     let Some(candidate) = parse_version(&r.version) else {
         return Err("invalid release version".into());
     };
+    let expected_tag = format!("v{}", r.version.trim_start_matches('v'));
     if !safe_name(&r.tag)
+        || r.tag != expected_tag
         || !safe_name(&r.name)
+        || !channel_extension_allowed(channel, &r.name)
         || !valid_hash(&r.sha256)
         || !valid_hash(&r.map_sha256)
         || r.bytes < 1
@@ -461,6 +594,8 @@ fn prepare_from(
         if digest_file(&tmp_path).as_deref() != Some(r.sha256.as_str()) {
             return Err((true, "installer SHA-256 mismatch".into()));
         }
+        #[cfg(target_os = "macos")]
+        apply_macos_quarantine(&tmp_path);
         if let Err(e) = fs::rename(&tmp_path, &target) {
             if digest_file(&target).as_deref() != Some(r.sha256.as_str()) {
                 return Err((false, e.to_string()));
@@ -483,12 +618,8 @@ fn fetch_range(
     span: Section,
     total: u64,
 ) -> Result<bool, String> {
-    let mut resp = agent
-        .get(address)
-        .header("Range", &format!("bytes={}-{}", span.start, span.end - 1))
-        .header("Accept-Encoding", "identity")
-        .call()
-        .map_err(|e| e.to_string())?;
+    let range_hdr = format!("bytes={}-{}", span.start, span.end - 1);
+    let mut resp = get_with_allowed_redirects(agent, address, Some(&range_hdr))?;
     let status = resp.status().as_u16();
     let full = status == 200;
     let target = if full {

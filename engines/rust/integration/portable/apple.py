@@ -2,6 +2,7 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 HERE = Path(__file__).resolve().parent
@@ -25,6 +26,7 @@ def build(platform, out):
         simulator = out / "simulator/libpiulink_stream_core.a"
         simulator.parent.mkdir(exist_ok=True)
         run("xcrun", "lipo", "-create", *archives[1:], "-output", simulator)
+        shutil.rmtree(out / "PiuLinkCore.xcframework", ignore_errors=True)
         run("xcodebuild", "-create-xcframework", "-library", archives[0], "-library", simulator,
             "-output", out / "PiuLinkCore.xcframework")
     else:

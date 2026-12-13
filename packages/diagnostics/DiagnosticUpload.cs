@@ -236,7 +236,16 @@ internal static class DiagnosticUpload
         }
         var raw = "[env: " + string.Join(" | ", parts) + "]";
         var clean = new string(raw.Where(c => !char.IsControl(c)).ToArray());
-        return clean.Length <= 140 ? clean : clean[..140];
+        return SafeTruncate(clean, 140);
+    }
+
+    private static string SafeTruncate(string value, int maxLen)
+    {
+        if (value.Length <= maxLen) return value;
+        if (maxLen <= 0) return string.Empty;
+        int len = maxLen;
+        if (char.IsHighSurrogate(value[len - 1])) len--;
+        return value[..len];
     }
 
     internal static string AttachDeviceSummary(string? userDescription)
@@ -245,7 +254,7 @@ internal static class DiagnosticUpload
         if (string.IsNullOrWhiteSpace(userDescription)) return env;
         var budget = MaxDescriptionLength - env.Length - 1;
         if (budget <= 0) return env;
-        var trimmed = userDescription.Length <= budget ? userDescription : userDescription[..budget];
+        var trimmed = SafeTruncate(userDescription, budget);
         return trimmed + "\n" + env;
     }
 

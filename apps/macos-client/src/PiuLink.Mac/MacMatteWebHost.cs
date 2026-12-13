@@ -200,10 +200,11 @@ internal sealed class MacMatteWebHost : NativeControlHost
         foreach (Match icon in Regex.Matches(source,
             @"IconKind::(?<name>\w+)\s*=>\s*rsx!\s*\{(?<body>.*?)(?=IconKind::\w+\s*=>|\z)", RegexOptions.Singleline))
         {
-            var body = string.Concat(Regex.Matches(icon.Groups["body"].Value, @"(?<tag>path|line|polyline|polygon|circle|rect)\s*\{(?<attributes>[^}]*)\}")
+            var body = string.Concat(Regex.Matches(icon.Groups["body"].Value, @"(?<tag>path|line|polyline|polygon|circle|rect)\s*\{(?<attributes>(?:""[^""]*""|[^}])*)\}")
                 .Select(element =>
                 {
                     string attributes = string.Concat(Regex.Matches(element.Groups["attributes"].Value, """(?<key>\w+)\s*:\s*"(?<value>[^"]*)["]""")
+                        .Where(attribute => !attribute.Groups["value"].Value.Contains('{'))
                         .Select(attribute => $" {attribute.Groups["key"].Value.Replace('_', '-')}=\"{System.Net.WebUtility.HtmlEncode(attribute.Groups["value"].Value)}\""));
                     return $"<{element.Groups["tag"].Value}{attributes}/>";
                 }));
@@ -221,7 +222,12 @@ internal sealed class MacMatteWebHost : NativeControlHost
     private static NativeApi? LoadNative()
     {
         if (!OperatingSystem.IsMacOS()) return null;
-        foreach (string directory in new[] { AppContext.BaseDirectory, DesktopPlatform.MacHelpers })
+        foreach (string directory in new[]
+        {
+            AppContext.BaseDirectory,
+            Path.GetFullPath(Path.Combine(DesktopPlatform.MacHelpers, "..", "Frameworks")),
+            DesktopPlatform.MacHelpers
+        })
         {
             if (!NativeLibrary.TryLoad(Path.Combine(directory, "PiuLinkMatteWebView.dylib"), out IntPtr library)) continue;
             try

@@ -50,6 +50,8 @@ std::deque<std::unique_ptr<Frame>> frames;
 std::unique_ptr<Frame> assembling;
 bool interrupted = false;
 bool waitingForKeyframe = true;
+bool hasDiscardedFrame = false;
+int32_t discardedFrameNumber = 0;
 uint32_t firstFrameNumber = 0;
 bool haveFirstFrame = false;
 unsigned frameRate = 1;
@@ -90,6 +92,12 @@ int submit(void*, const uint8_t* bytes, size_t size, int32_t type, int32_t numbe
          type != BUFFER_TYPE_VPS)) {
         return DR_NEED_IDR;
     }
+    if (hasDiscardedFrame) {
+        if (number == discardedFrameNumber) {
+            return DR_NEED_IDR;
+        }
+        hasDiscardedFrame = false;
+    }
     if (!assembling || assembling->unit.frameNumber != number) {
         assembling.reset(new Frame());
         auto& unit = assembling->unit;
@@ -103,6 +111,8 @@ int submit(void*, const uint8_t* bytes, size_t size, int32_t type, int32_t numbe
     }
     if (assembling->entries.size() >= 8 ||
         size > maxFrameSize - static_cast<size_t>(assembling->unit.fullLength)) {
+        discardedFrameNumber = assembling->unit.frameNumber;
+        hasDiscardedFrame = true;
         assembling.reset();
         return DR_NEED_IDR;
     }
@@ -110,13 +120,17 @@ int submit(void*, const uint8_t* bytes, size_t size, int32_t type, int32_t numbe
     if (type != BUFFER_TYPE_PICDATA) {
         return DR_OK;
     }
-    if ((waitingForKeyframe && kind != FRAME_TYPE_IDR) || frames.size() >= maxQueuedFrames) {
-        if (frames.size() >= maxQueuedFrames) {
-            frames.clear();
-        }
+    if (waitingForKeyframe && kind != FRAME_TYPE_IDR) {
         assembling.reset();
-        waitingForKeyframe = true;
         return DR_NEED_IDR;
+    }
+    if (frames.size() >= maxQueuedFrames) {
+        frames.clear();
+        if (kind != FRAME_TYPE_IDR) {
+            assembling.reset();
+            waitingForKeyframe = true;
+            return DR_NEED_IDR;
+        }
     }
     if (!haveFirstFrame) {
         firstFrameNumber = static_cast<uint32_t>(number);
@@ -131,6 +145,18 @@ int submit(void*, const uint8_t* bytes, size_t size, int32_t type, int32_t numbe
     return DR_OK;
 }
 
+void flushQueueForIdr()
+{
+    std::lock_guard<std::mutex> lock(queueMutex);
+    frames.clear();
+    if (assembling) {
+        discardedFrameNumber = assembling->unit.frameNumber;
+        hasDiscardedFrame = true;
+    }
+    assembling.reset();
+    waitingForKeyframe = true;
+}
+
 void resetQueue()
 {
     std::lock_guard<std::mutex> lock(queueMutex);
@@ -138,6 +164,7 @@ void resetQueue()
     assembling.reset();
     interrupted = true;
     waitingForKeyframe = true;
+    hasDiscardedFrame = false;
     haveFirstFrame = false;
     queued.notify_all();
 }
@@ -203,15 +230,14 @@ int piulinkStartConnection(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION con
         frameRate = static_cast<unsigned>(std::max(1, config->fps));
         colorSpace = static_cast<uint8_t>(config->colorSpace);
     }
-    connection = *listener;
-    video = *decoder;
-    audio = *audioRenderer;
-    initPcm = pcmInit;
-    playPcm = pcmPlay;
-
     PlClientCallbacks callbacks = {};
     {
         std::lock_guard<std::mutex> lock(callbackMutex);
+        connection = *listener;
+        video = *decoder;
+        audio = *audioRenderer;
+        initPcm = pcmInit;
+        playPcm = pcmPlay;
         callbacks.context = reinterpret_cast<void*>(++generation);
         allowTermination = true;
     }
@@ -223,9 +249,15 @@ int piulinkStartConnection(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION con
         if (connection.connectionStarted) connection.connectionStarted();
     };
     callbacks.connection_terminated = [](void* context, int32_t error) {
-        std::lock_guard<std::mutex> lock(callbackMutex);
-        if (allowTermination && reinterpret_cast<uintptr_t>(context) == generation && connection.connectionTerminated) {
-            connection.connectionTerminated(error);
+        void (*cb)(int) = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(callbackMutex);
+            if (allowTermination && reinterpret_cast<uintptr_t>(context) == generation) {
+                cb = connection.connectionTerminated;
+            }
+        }
+        if (cb) {
+            cb(error);
         }
     };
     callbacks.connection_status_update = [](void*, int32_t status) {
@@ -281,8 +313,23 @@ int piulinkStartConnection(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION con
     params.color_space = config->colorSpace;
     params.color_range = config->colorRange;
 
+    int32_t tuning = -1;
+    const char* autoEnv = std::getenv("PIULINK_AUTO_BITRATE");
+    if (autoEnv && std::strcmp(autoEnv, "1") == 0) {
+        const char* prefEnv = std::getenv("PIULINK_AUTO_BITRATE_PREFERENCE");
+        if (prefEnv && std::strcmp(prefEnv, "1") == 0) {
+            tuning = 2; // stable
+        } else if (prefEnv && std::strcmp(prefEnv, "2") == 0) {
+            tuning = 1; // quality
+        } else {
+            tuning = 0; // balanced
+        }
+    }
+
     usingRust = true;
-    int result = pl_client_engine_register_callbacks(&callbacks) ? pl_client_engine_start(&params) : -1;
+    int result = pl_client_engine_register_callbacks(&callbacks)
+        ? pl_client_engine_start_with_bitrate(&params, tuning)
+        : -1;
     if (result != 0) {
         piulinkStopConnection();
     } else {
@@ -342,6 +389,7 @@ void piulinkWakeWaitForVideoFrame()
 }
 
 extern "C" int LiSendPiuLinkControl(int operation, int value);
+extern "C" int LiGetPiuLinkControlAck(int operation);
 
 void piulinkRequestIdrFrame()
 {
@@ -349,7 +397,7 @@ void piulinkRequestIdrFrame()
         LiRequestIdrFrame();
         return;
     }
-    resetQueue();
+    flushQueueForIdr();
     pl_client_engine_request_idr();
 }
 
@@ -358,6 +406,13 @@ extern "C" int piulinkSendPiuLinkControl(int operation, int value)
     return usingRust
         ? pl_client_engine_send_piulink_control(operation, value)
         : LiSendPiuLinkControl(operation, value);
+}
+
+extern "C" int piulinkGetPiuLinkControlAck(int operation)
+{
+    return usingRust
+        ? pl_client_engine_get_piulink_ack(operation)
+        : LiGetPiuLinkControlAck(operation);
 }
 
 bool piulinkGetEstimatedRttInfo(uint32_t* rtt, uint32_t* variance)

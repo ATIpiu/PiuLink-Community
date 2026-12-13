@@ -320,7 +320,9 @@ public sealed partial class HostCompanionClient : IDisposable
         ValidateSessionId(sessionId);
         var capture = virtualDisplay ? current.Virtual : current.Physical;
         if (capture is null || !IsOutputKey(capture.Key) ||
-            requested is null || requested == capture.Current || !IsModeSize(requested.Width, requested.Height) ||
+            requested is null ||
+            (requested == capture.Current && current.EncodedSize == new HostResolution(requested.Width, requested.Height)) ||
+            !IsModeSize(requested.Width, requested.Height) ||
             !IsDesktopRefreshRate(requested.Fps) ||
             requested.Fps != capture.Current.Fps || !capture.Modes.Contains(requested))
             throw new ArgumentException("The mode is not advertised for this captured display.", nameof(requested));

@@ -10,7 +10,11 @@ pub struct HostText {
 
 impl HostText {
     unsafe fn units(&self) -> &[u16] {
-        if self.len == 0 { &[] } else { slice::from_raw_parts(self.data, self.len) }
+        if self.len == 0 || self.data.is_null() {
+            &[]
+        } else {
+            slice::from_raw_parts(self.data, self.len)
+        }
     }
 }
 

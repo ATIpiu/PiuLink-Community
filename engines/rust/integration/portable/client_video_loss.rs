@@ -101,7 +101,7 @@ static LOSS: Mutex<Option<VideoLoss>> = Mutex::new(None);
 
 #[no_mangle]
 pub extern "C" fn pl_client_video_loss_reset() {
-    *LOSS.lock().unwrap() = Some(VideoLoss {
+    *LOSS.lock().unwrap_or_else(|e| e.into_inner()) = Some(VideoLoss {
         network: ReceiveWindow::default(),
         status: ConnectionStatus::default(),
     });
@@ -109,7 +109,7 @@ pub extern "C" fn pl_client_video_loss_reset() {
 
 #[no_mangle]
 pub extern "C" fn pl_client_video_loss_seen(now: u64, previous: u32, frame: u32) -> i32 {
-    let mut loss = LOSS.lock().unwrap();
+    let mut loss = LOSS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(loss) = loss.as_mut() else {
         return STATUS_UNCHANGED;
     };
@@ -119,14 +119,14 @@ pub extern "C" fn pl_client_video_loss_seen(now: u64, previous: u32, frame: u32)
 
 #[no_mangle]
 pub extern "C" fn pl_client_video_loss_delivered() {
-    if let Some(loss) = LOSS.lock().unwrap().as_mut() {
+    if let Some(loss) = LOSS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         loss.status.good += 1;
     }
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_video_loss_complete(frame: u32) {
-    if let Some(loss) = LOSS.lock().unwrap().as_mut() {
+    if let Some(loss) = LOSS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         loss.network.complete(frame);
     }
 }
@@ -134,7 +134,7 @@ pub extern "C" fn pl_client_video_loss_complete(frame: u32) {
 #[no_mangle]
 pub extern "C" fn pl_client_video_loss_take() -> u32 {
     LOSS.lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .map_or(NO_NETWORK_SAMPLE, |loss| loss.network.take())
 }

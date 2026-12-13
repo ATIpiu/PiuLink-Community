@@ -4,6 +4,7 @@
 
 static NSString *const PLMappingKey = @"PiuLinkHardwareKeyMappings";
 static PLKeyMapping hardwareMap;
+static uint8_t unmappedHeld[256];
 
 static NSDictionary<NSNumber *, NSString *> *PLKeyNames(void) {
     return @{
@@ -19,6 +20,7 @@ static NSDictionary<NSString *, NSNumber *> *PLSavedMappings(void) {
 
 void PLLoadHardwareKeyMappings(void) {
     memset(&hardwareMap, 0, sizeof(hardwareMap));
+    memset(unmappedHeld, 0, sizeof(unmappedHeld));
     NSDictionary *names = PLKeyNames();
     [PLSavedMappings() enumerateKeysAndObjectsUsingBlock:^(NSString *source, NSNumber *target, BOOL *stop) {
         if (names[@(source.intValue)] && names[target]) pl_key_mapping_set(&hardwareMap, source.intValue, target.intValue);
@@ -26,8 +28,31 @@ void PLLoadHardwareKeyMappings(void) {
 }
 
 void PLSendMappedKey(short key, char action, char modifiers) {
-    PLMappedKey event = pl_key_mapping_event(&hardwareMap, (uint8_t)key, action == KEY_ACTION_DOWN, modifiers, 0);
+    uint8_t code = (uint8_t)key;
+    if (!hardwareMap.active) {
+        if (code) unmappedHeld[code] = (action == KEY_ACTION_DOWN) ? 1 : 0;
+        PLSendKeyboardEvent2(0x8000 | code, action, modifiers, 0);
+        return;
+    }
+    PLMappedKey event = pl_key_mapping_event(&hardwareMap, code, action == KEY_ACTION_DOWN, modifiers, 0);
     if (event.send) PLSendKeyboardEvent2(0x8000 | event.key, action, event.modifiers, event.flags);
+}
+
+void PLReleaseHardwareKeys(void) {
+    if (hardwareMap.active) {
+        for (unsigned target = 1; target < 256; ++target) {
+            if (hardwareMap.owners[target]) {
+                PLSendKeyboardEvent2(0x8000 | (short)target, KEY_ACTION_UP, 0, 0);
+            }
+        }
+        pl_key_mapping_clear_keys(&hardwareMap);
+    }
+    for (unsigned code = 1; code < 256; ++code) {
+        if (unmappedHeld[code]) {
+            unmappedHeld[code] = 0;
+            PLSendKeyboardEvent2(0x8000 | (short)code, KEY_ACTION_UP, 0, 0);
+        }
+    }
 }
 
 @interface PLKeyPicker : UITableViewController <UISearchResultsUpdating>
@@ -65,9 +90,16 @@ void PLSendMappedKey(short key, char action, char modifiers) {
     return cell;
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [table deselectRowAtIndexPath:indexPath animated:YES];
     NSNumber *key = self.keys[indexPath.row];
-    self.navigationItem.searchController.active = NO;
-    self.chosen(key);
+    UISearchController *search = self.navigationItem.searchController;
+    void (^finish)(void) = ^{ if (self.chosen) self.chosen(key); };
+    if (search.isActive && self.presentedViewController == search) {
+        [self dismissViewControllerAnimated:NO completion:finish];
+    } else {
+        search.active = NO;
+        finish();
+    }
 }
 @end
 

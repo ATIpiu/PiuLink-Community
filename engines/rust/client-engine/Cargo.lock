@@ -41,6 +41,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -1142,6 +1143,7 @@ dependencies = [
  "sha2",
  "subtle",
  "time",
+ "x509-parser",
  "zeroize",
 ]
 

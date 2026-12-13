@@ -101,7 +101,7 @@ pub fn negotiate(
             "GameStream versions before generation 5 are unsupported",
         ));
     }
-    let legacy_enet = (5..=7).contains(&major) && patch < 404;
+    let legacy_enet = (major, minor, patch) < (7, 1, 404);
     let channels = ((req.audio_configuration >> 8) & 0xFF) as usize;
     let channel_mask = (req.audio_configuration >> 16) & 0xFFFF;
     if !matches!(channels, 2 | 6 | 8) {
@@ -240,7 +240,7 @@ pub fn negotiate(
         refresh_rate: if req.client_refresh_rate_x100 > 0 {
             req.client_refresh_rate_x100
         } else {
-            req.fps * 100
+            req.fps.max(0).saturating_mul(100)
         },
         color_space: req.color_space,
         color_range: req.color_range,
@@ -284,7 +284,13 @@ pub fn negotiate(
 
     let audio_duration_ms = (effects.audio_duration as u32).max(5);
     let samples_per_frame = (48 * audio_duration_ms) as usize;
-    let chosen_opus = if use_hq_surround { hq_opus } else { normal_opus };
+    let chosen_opus = if effects.high_quality_surround {
+        hq_opus
+    } else {
+        normal_opus
+    };
+    let encryption_enabled =
+        effects.encryption_enabled | if effects.audio_encryption { 4 } else { 0 };
 
     Ok(AndroidMediaSetup {
         video: video_channel,
@@ -293,7 +299,7 @@ pub fn negotiate(
         control_data,
         packet_size: effects.packet_size as u32,
         audio_duration_ms,
-        encryption_enabled: effects.encryption_enabled,
+        encryption_enabled,
         sunshine_feature_flags: feature_flags,
         negotiated_video_format: negotiated_format,
         codec,

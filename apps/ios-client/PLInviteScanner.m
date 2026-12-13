@@ -23,7 +23,7 @@ static NSString *PLConnectionFromQRCode(NSString *text) {
             [Utils gameStreamRoutesForAddress:link preferLegacy:NO].count ? link : nil;
     }
     NSURLComponents *url = [NSURLComponents componentsWithString:[link substringToIndex:fragment.location]];
-    if (![url.scheme isEqualToString:@"https"] || !url.host.length ||
+    if (![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host.length ||
         url.user || url.password || url.query || ![url.percentEncodedPath isEqualToString:@"/piulink/join"]) {
         return nil;
     }
@@ -305,7 +305,8 @@ static NSOrderedSet<NSString *> *PLReadGalleryInvitations(NSURL *url) {
 }
 
 - (void)openGallery {
-    if (_finished || _galleryActive) return;
+    if (_finished || _galleryActive || !self.viewIfLoaded.window || self.presentedViewController ||
+        self.isBeingPresented || self.isBeingDismissed) return;
     _galleryActive = YES;
     [self stopCamera];
     _galleryButton.enabled = NO;
@@ -367,7 +368,12 @@ static NSOrderedSet<NSString *> *PLReadGalleryInvitations(NSURL *url) {
     [self stopCamera];
     void (^result)(NSString *, BOOL) = _result;
     _result = nil;
-    [self dismissViewControllerAnimated:YES completion:^{ result(invitation, paste); }];
+    UIViewController *presenter = self.presentingViewController;
+    if (presenter) {
+        [presenter dismissViewControllerAnimated:YES completion:^{ if (result) result(invitation, paste); }];
+    } else if (result) {
+        result(invitation, paste);
+    }
 }
 
 @end

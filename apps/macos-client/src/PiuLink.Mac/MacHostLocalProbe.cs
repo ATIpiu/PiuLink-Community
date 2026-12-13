@@ -27,11 +27,41 @@ internal sealed record MacHostLocalDiagnostics(MacHostLocalConnection Connection
 internal static class MacHostLocalProbe
 {
     private const int MaximumBody = 16 * 1024;
+    private static readonly HttpRequestOptionsKey<IPAddress> TargetIpKey = new("MacHostLocalProbe.TargetIp");
     private static readonly HttpClient Http = new(new SocketsHttpHandler
     {
         AllowAutoRedirect = false,
         UseProxy = false,
-        MaxResponseHeadersLength = 8
+        MaxResponseHeadersLength = 8,
+        ConnectCallback = async (context, cancellationToken) =>
+        {
+            if (context.InitialRequestMessage.Options.TryGetValue(TargetIpKey, out var literalIp))
+            {
+                var socket = new Socket(literalIp.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try
+                {
+                    await socket.ConnectAsync(new IPEndPoint(literalIp, context.DnsEndPoint.Port), cancellationToken)
+                        .ConfigureAwait(false);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            }
+            var defaultSocket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await defaultSocket.ConnectAsync(context.DnsEndPoint, cancellationToken).ConfigureAwait(false);
+                return new NetworkStream(defaultSocket, ownsSocket: true);
+            }
+            catch
+            {
+                defaultSocket.Dispose();
+                throw;
+            }
+        }
     }) { Timeout = Timeout.InfiniteTimeSpan };
 
     internal static Task<MacHostLocalConnection> CheckAsync(int port, Guid? expectedHost,
@@ -47,7 +77,31 @@ internal static class MacHostLocalProbe
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(3));
-        using var request = new HttpRequestMessage(HttpMethod.Get, new UriBuilder("http", host, port, "/serverinfo").Uri);
+        Uri uri;
+        IPAddress? literalIp = null;
+        try
+        {
+            string trimmed = host.Trim();
+            string bare = trimmed.StartsWith('[') && trimmed.EndsWith(']') ? trimmed[1..^1] : trimmed;
+            if (IPAddress.TryParse(bare, out var parsed))
+            {
+                literalIp = parsed;
+                string uriHost = parsed.AddressFamily == AddressFamily.InterNetworkV6
+                    ? new IPAddress(parsed.GetAddressBytes()).ToString()
+                    : parsed.ToString();
+                uri = new UriBuilder("http", uriHost, port, "/serverinfo").Uri;
+            }
+            else
+            {
+                uri = new UriBuilder("http", trimmed, port, "/serverinfo").Uri;
+            }
+        }
+        catch (Exception error) when (error is UriFormatException or ArgumentOutOfRangeException)
+        {
+            return (MacHostLocalConnection.Unreachable, null);
+        }
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        if (literalIp is not null) request.Options.Set(TargetIpKey, literalIp);
         request.Headers.ConnectionClose = true;
         try
         {

@@ -18,24 +18,31 @@ internal sealed class MacMatteWallpaper : Control
     private static readonly IBrush Warm = Gradient("#C8BEB0", "#F2EEE5");
     private static readonly IBrush Frost = new SolidColorBrush(Color.Parse("#8CF7FAF8"));
 
+    private static readonly IBrush DarkCool = Gradient("#1A2B33", "#2A434D");
+    private static readonly IBrush DarkLight = Gradient("#203038", "#17242A");
+    private static readonly IBrush DarkWarm = Gradient("#26353B", "#1A272D");
+    private static readonly IBrush DarkFrost = new SolidColorBrush(Color.Parse("#8C141F24"));
+
     public MacMatteWallpaper()
     {
         IsHitTestVisible = false;
+        ActualThemeVariantChanged += (_, _) => InvalidateVisual();
     }
 
     public override void Render(DrawingContext context)
     {
         if (Bounds.Width <= 0 || Bounds.Height <= 0) return;
+        bool isDark = ActualThemeVariant == Avalonia.Styling.ThemeVariant.Dark;
         var viewport = new Rect(Bounds.Size);
         using (context.PushClip(viewport))
         {
             using (context.PushTransform(Matrix.CreateScale(Bounds.Width, Bounds.Height)))
             {
-                context.DrawGeometry(Cool, null, CoolFold);
-                context.DrawGeometry(Light, null, LightFold);
-                context.DrawGeometry(Warm, null, WarmFold);
+                context.DrawGeometry(isDark ? DarkCool : Cool, null, CoolFold);
+                context.DrawGeometry(isDark ? DarkLight : Light, null, LightFold);
+                context.DrawGeometry(isDark ? DarkWarm : Warm, null, WarmFold);
             }
-            context.FillRectangle(Frost, viewport);
+            context.FillRectangle(isDark ? DarkFrost : Frost, viewport);
         }
     }
 

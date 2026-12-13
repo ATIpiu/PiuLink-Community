@@ -34,7 +34,7 @@ public sealed record StreamProfile(
     bool HoldQualityOnLoss = false)
 {
     private static readonly Regex ResolutionPattern = new(
-        "^[1-9][0-9]{2,4}x[1-9][0-9]{2,4}$",
+        @"\A[1-9][0-9]{2,4}x[1-9][0-9]{2,4}\z",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     public static StreamProfile Default { get; } =
@@ -51,7 +51,7 @@ public sealed record StreamProfile(
 
     public void Validate()
     {
-        if (!ResolutionPattern.IsMatch(Resolution))
+        if (string.IsNullOrEmpty(Resolution) || !ResolutionPattern.IsMatch(Resolution))
         {
             throw new ArgumentException("Resolution must use WIDTHxHEIGHT format.", nameof(Resolution));
         }

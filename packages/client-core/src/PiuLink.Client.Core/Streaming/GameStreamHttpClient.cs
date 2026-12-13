@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -53,7 +54,8 @@ public sealed class GameStreamHttpClient
     internal static IReadOnlyList<(int Id, string Name)> ParseAppList(string xml)
     {
         var doc = XDocument.Parse(xml);
-        return doc.Descendants("App").Select(a => ((int?)a.Element("ID") ?? 0, (string?)a.Element("AppTitle") ?? ""))
+        return doc.Descendants("App")
+            .Select(a => (int.TryParse(a.Element("ID")?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) ? id : 0, (string?)a.Element("AppTitle") ?? ""))
             .Where(a => a.Item1 != 0 && a.Item2.Length != 0).ToArray();
     }
 
@@ -76,7 +78,7 @@ public sealed class GameStreamHttpClient
         if (app.Id == 0) throw new InvalidOperationException($"Sunshine did not advertise {appName}.");
         var key = RandomNumberGenerator.GetBytes(16); var iv = new byte[16]; RandomNumberGenerator.Fill(iv.AsSpan(0, 4));
         var hdr = enableHdr ? "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0" : "";
-        var query = $"appid={app.Id}&mode={width}x{height}x{fps}&additionalStates=1&sops=1&rikey={Convert.ToHexString(key)}&rikeyid={System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(iv.AsSpan(0, 4))}{hdr}&localAudioPlayMode={(playAudioOnHost ? 1 : 0)}&surroundAudioInfo=196610&remoteControllersBitmap=1&gcmap=1&gcpersist=1&piulinkPrepared={PreparedRequests.GetValueOrDefault(_endpoint.Host, "")}";
+        var query = FormattableString.Invariant($"appid={app.Id}&mode={width}x{height}x{fps}&additionalStates=1&sops=1&rikey={Convert.ToHexString(key)}&rikeyid={System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(iv.AsSpan(0, 4))}{hdr}&localAudioPlayMode={(playAudioOnHost ? 1 : 0)}&surroundAudioInfo=196610&remoteControllersBitmap=1&gcmap=1&gcpersist=1&corever=1&piulinkPrepared={PreparedRequests.GetValueOrDefault(_endpoint.Host, "")}");
         var verb = info.CurrentGame == app.Id ? "resume" : "launch";
         string xml;
         string? success;

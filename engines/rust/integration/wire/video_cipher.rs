@@ -41,7 +41,7 @@ impl VideoCipher {
         true
     }
     pub fn open(&self, record: &mut [u8]) -> bool {
-        if record.len() < 32 {
+        if record.len() < 32 || record[8..12] != [0, 0, 0, b'V'] {
             return false;
         }
         let (header, body) = record.split_at_mut(32);

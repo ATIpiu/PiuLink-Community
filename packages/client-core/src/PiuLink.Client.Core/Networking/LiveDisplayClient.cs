@@ -133,7 +133,7 @@ public sealed partial class HostCompanionClient
                     ? inventory.Displays.Where(display => display.IsVirtual == output.Virtual && SameId(display.Name, output.Name))
                     : [];
             var devices = matches.Take(2).ToArray();
-            if (devices is [{ Width: > 0, Height: > 0 } device] && Guid.TryParse(device.DeviceId, out _))
+            if (devices is [{ Width: > 0, Height: > 0 } device] && IsCaptureDeviceId(device.DeviceId))
                 options.Add(new LiveCaptureTarget(device.DeviceId, output.Key!, device.Name, output.Virtual, output.Capture,
                     device.CaptureIndex));
         }
@@ -141,6 +141,12 @@ public sealed partial class HostCompanionClient
         return options.GroupBy(option => option.DeviceId, StringComparer.OrdinalIgnoreCase)
             .Where(group => group.Count() == 1).Select(group => group.Single()).ToArray();
     }
+
+    private static bool IsCaptureDeviceId(string? value) =>
+        Guid.TryParse(value, out _) ||
+        (value is not null && value.StartsWith("macos:", StringComparison.Ordinal) &&
+         uint.TryParse(value.AsSpan(6), System.Globalization.NumberStyles.None,
+             System.Globalization.CultureInfo.InvariantCulture, out var id) && id != 0);
 
     private static bool SameOutputLabel(LiveSessionOutputResponse output, string? name, bool isVirtual) =>
         output.Virtual == isVirtual && !string.IsNullOrWhiteSpace(name) && SameId(output.Name, name);

@@ -81,7 +81,7 @@ fn parse_command(line: &[u8], ceiling_kbps: i32) -> (i32, i32) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn display_menu_payload(line: &[u8]) -> Option<&[u8]> {
     let BridgeFields {
         command,

@@ -1,5 +1,15 @@
 // Included inside MainFrameViewController so the shared home can call the same
 // pairing, discovery, app-selection, stream, and file-transfer paths as UIKit.
+- (void)plApplyInterfaceStyle {
+    NSString *theme = [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.MatteTheme"];
+    UIUserInterfaceStyle style = [theme isEqualToString:@"dark"] ? UIUserInterfaceStyleDark :
+        [theme isEqualToString:@"system"] ? UIUserInterfaceStyleUnspecified : UIUserInterfaceStyleLight;
+    self.overrideUserInterfaceStyle = style;
+    self.navigationController.overrideUserInterfaceStyle = style;
+    _plMatteWeb.overrideUserInterfaceStyle = style;
+    self.view.window.overrideUserInterfaceStyle = style;
+}
+
 - (NSDictionary *)plWebSettings {
     TemporarySettings *prefs = [[[DataManager alloc] init] getSettings];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
@@ -7,16 +17,10 @@
     NSUInteger codec = prefs.preferredCodec;
     NSString *colorRange = [defaults stringForKey:@"PiuLink.ColorRange"];
     if (![@[@"auto", @"limited", @"full"] containsObject:colorRange]) colorRange = @"auto";
-    NSString *captureSystemKeys = [defaults stringForKey:@"PiuLink.CaptureSystemKeys"];
-    if (![@[@"never", @"fullscreen", @"always"] containsObject:captureSystemKeys]) captureSystemKeys = @"fullscreen";
-    BOOL clipboardPrivacyFilter = [defaults objectForKey:@"PiuLink.ClipboardPrivacyFilter"] == nil ||
-        [defaults boolForKey:@"PiuLink.ClipboardPrivacyFilter"];
-    BOOL virtualFileDrag = [defaults objectForKey:@"PiuLink.VirtualFileDrag"] == nil ||
-        [defaults boolForKey:@"PiuLink.VirtualFileDrag"];
-    NSInteger deadzone = [defaults objectForKey:@"PiuLink.GamepadDeadzonePercent"] == nil
-        ? 7 : MAX(0, MIN(30, [defaults integerForKey:@"PiuLink.GamepadDeadzonePercent"]));
     BOOL pictureInPicture = [defaults objectForKey:@"PiuLink.PictureInPictureOnBackground"] == nil ||
         [defaults boolForKey:@"PiuLink.PictureInPictureOnBackground"];
+    NSString *theme = [defaults stringForKey:@"PiuLink.MatteTheme"];
+    if (![@[@"light", @"dark", @"system"] containsObject:theme]) theme = @"light";
     return @{
         @"resolution": [NSString stringWithFormat:@"%@x%@", prefs.width, prefs.height],
         @"fps": prefs.framerate.stringValue ?: @"60",
@@ -25,23 +29,17 @@
         @"autoBitrate": @(PLBitrateMode(defaults) != 0),
         @"defaultPort": @48989,
         @"colorRange": colorRange,
-        @"holdQualityOnLoss": @([defaults boolForKey:@"PiuLink.HoldQualityOnLoss"]),
         @"smartDisplay": @([defaults boolForKey:@"PiuLink.MatteSmartDisplay"]),
         @"trackpad": @(!prefs.absoluteTouchMode),
         @"absMouse": @(prefs.absoluteTouchMode),
         @"localCursor": @([defaults boolForKey:@"PiuLink.MatteLocalCursor"]),
-        @"captureSystemKeys": captureSystemKeys,
-        @"clipboardPrivacyFilter": @(clipboardPrivacyFilter),
-        @"virtualFileDrag": @(virtualFileDrag),
         @"swapGamepadFaceButtons": @(prefs.swapABXYButtons),
-        @"gamepadDeadzonePercent": @(deadzone),
-        @"backgroundGamepad": @([defaults boolForKey:@"PiuLink.BackgroundGamepad"]),
-        @"autoMicrophoneOnDemand": @([defaults boolForKey:@"PiuLink.AutoMicrophoneOnDemand"]),
         @"pictureInPicture": @(pictureInPicture),
         @"hostAudio": @(prefs.playAudioOnPC),
         @"videoFormat": codec < codecs.count ? codecs[codec] : @"auto",
         @"hdr": @(prefs.enableHdr),
         @"perfOverlay": @(prefs.statsOverlay),
+        @"theme": theme,
         @"transparent": @(!PLMatteSolid()),
         @"reducedMotion": @(PLMatteReducedMotion()),
         @"version": [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"",
@@ -60,11 +58,6 @@
         @"matte_reduced_motion": PLMatteReducedMotionPreference,
         @"checkbox_smart_display": @"PiuLink.MatteSmartDisplay",
         @"checkbox_local_cursor": @"PiuLink.MatteLocalCursor",
-        @"checkbox_hold_quality_on_loss": @"PiuLink.HoldQualityOnLoss",
-        @"checkbox_clipboard_privacy_filter": @"PiuLink.ClipboardPrivacyFilter",
-        @"checkbox_virtual_file_drag": @"PiuLink.VirtualFileDrag",
-        @"checkbox_background_gamepad": @"PiuLink.BackgroundGamepad",
-        @"checkbox_auto_microphone_on_demand": @"PiuLink.AutoMicrophoneOnDemand",
         @"checkbox_picture_in_picture": @"PiuLink.PictureInPictureOnBackground",
     };
     NSString *preference = booleans[key];
@@ -74,21 +67,17 @@
         [_plMatteWeb updateSettings:[self plWebSettings]];
         return;
     }
+    if ([key isEqualToString:@"matte_theme"]) {
+        if (![@[@"light", @"dark", @"system"] containsObject:stringValue]) return;
+        [defaults setObject:stringValue forKey:@"PiuLink.MatteTheme"];
+        [self plApplyInterfaceStyle];
+        [_plHomeBackdrop refreshAppearance];
+        [_plMatteWeb updateSettings:[self plWebSettings]];
+        return;
+    }
     if ([key isEqualToString:@"list_color_range"]) {
         if (![@[@"auto", @"limited", @"full"] containsObject:stringValue]) return;
         [defaults setObject:stringValue forKey:@"PiuLink.ColorRange"];
-        [_plMatteWeb updateSettings:[self plWebSettings]];
-        return;
-    }
-    if ([key isEqualToString:@"list_capture_system_keys"]) {
-        if (![@[@"never", @"fullscreen", @"always"] containsObject:stringValue]) return;
-        [defaults setObject:stringValue forKey:@"PiuLink.CaptureSystemKeys"];
-        [_plMatteWeb updateSettings:[self plWebSettings]];
-        return;
-    }
-    if ([key isEqualToString:@"list_gamepad_deadzone"]) {
-        NSInteger deadzone = MAX(0, MIN(30, stringValue.integerValue));
-        [defaults setInteger:deadzone forKey:@"PiuLink.GamepadDeadzonePercent"];
         [_plMatteWeb updateSettings:[self plWebSettings]];
         return;
     }
@@ -186,8 +175,13 @@
 }
 
 - (void)plWebCancelConnection {
-    if (!_plWebRouteAttempt) return;
+    if (!_plWebRouteAttempt && !_plWebConnectID.length && !_awaitingAccess && !_plWebAccessAnswer) return;
+    PLDeviceAccessAnswer pendingAnswer = _plWebAccessAnswer;
+    _plWebAccessAnswer = nil;
+    if (pendingAnswer) pendingAnswer(nil, NO, YES);
     [self plFinishWebConnection];
+    _plWebAccessAttempt = nil;
+    _awaitingAccess = NO;
     _plResolvingRoute = NO;
     ++_plWebRouteGeneration;
     [_discMan startDiscovery];
@@ -199,11 +193,13 @@
     _plWebRouteAttempt = nil;
     if (attempt) {
         [attempt cancel];
+        _plResolvingRoute = NO;
+        ++_plWebRouteGeneration;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             [PiuLinkInvite closeForAttempt:attempt];
         });
     }
-    if (_plWebAccessAttempt && _plWebAccessAttempt == attempt) {
+    if (_plWebAccessAttempt && (!attempt || _plWebAccessAttempt == attempt)) {
         _plWebAccessAttempt = nil;
         _awaitingAccess = NO;
     }
@@ -215,8 +211,13 @@
 }
 
 - (void)plCompleteWebConnection {
-    [PiuLinkInvite completeAttempt:_plWebRouteAttempt];
+    NSProgress *attempt = _plWebRouteAttempt;
+    [PiuLinkInvite completeAttempt:attempt];
     _plWebRouteAttempt = nil;
+    if (_plWebAccessAttempt && (!attempt || _plWebAccessAttempt == attempt)) {
+        _plWebAccessAttempt = nil;
+        _awaitingAccess = NO;
+    }
     [self plFinishWebConnection];
 }
 
@@ -226,10 +227,15 @@
     __weak typeof(self) weakSelf = self;
     return ^(NSString *detail, PLDeviceAccessAnswer answer) {
         MainFrameViewController *owner = weakSelf;
-        if (!owner || attempt.cancelled || owner->_plWebRouteAttempt != attempt || host != owner->_selectedHost) return;
+        if (!owner || attempt.cancelled || owner->_plWebRouteAttempt != attempt || host != owner->_selectedHost) {
+            answer(nil, NO, YES);
+            return;
+        }
         owner->_plWebAccessAnswer = answer;
+        NSString *defaultPrompt = @"输入连接密码，或请电脑主人授权。";
+        NSString *errorText = (detail.length && ![detail isEqualToString:defaultPrompt]) ? detail : @"";
         [owner->_plMatteWeb updatePairing:@{@"mode":@"access", @"title":PLHostDisplayName(host) ?: @"配对与授权",
-            @"error":detail ?: @"", @"message":@"输入连接密码，或请电脑主人授权。"}];
+            @"error":errorText, @"message":defaultPrompt}];
     };
 }
 
@@ -249,8 +255,9 @@
     _plDesktopHostID = host.uuid;
     [_plMatteWeb updateConnecting:YES message:@"正在连接…" hostID:host.uuid];
     BOOL hostBusy = host.currentGame.length && ![host.currentGame isEqualToString:@"0"];
-    if ([NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.MatteSmartDisplay"]) {
-        if (hostBusy || ![self plCanChooseDisplayForHost:host]) {
+    BOOL pairedHost = host.pairState == PairStatePaired && host.serverCert.length > 0;
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.MatteSmartDisplay"] && pairedHost && !hostBusy) {
+        if (![self plCanChooseDisplayForHost:host]) {
             [self plFinishWebConnection];
             [_plMatteWeb toast:@"当前无法开启隔离隐私桌面。请检查主机能力或结束现有串流。"];
             return;
@@ -365,8 +372,11 @@
             NSMutableArray *items = [NSMutableArray array];
             for (TemporaryApp *app in [host.appList.allObjects sortedArrayUsingSelector:@selector(compareName:)]) {
                 if (app.hidden || app.id.integerValue <= 0) continue;
+                BOOL isDesktop = [app.name caseInsensitiveCompare:@"Desktop"] == NSOrderedSame ||
+                    [app.name isEqualToString:@"桌面"];
                 [items addObject:@{@"id":@(app.id.integerValue), @"name":app.name ?: @"",
-                    @"hdr":@(app.hdrSupported), @"running":@([app.id isEqualToString:host.currentGame])}];
+                    @"hdr":@(app.hdrSupported), @"running":@([app.id isEqualToString:host.currentGame]),
+                    @"desktop":@(isDesktop)}];
             }
             [owner->_plMatteWeb updateApps:@{@"uuid":host.uuid, @"request":request, @"items":items}];
         });
@@ -439,7 +449,10 @@
 
     TemporaryHost *host = [self plWebHost:args.firstObject];
     if (!host) return;
-    if ([command isEqualToString:@"connectDesktop"]) { [self plWebConnectHost:host p2pOnly:[args[1] boolValue]]; }
+    if ([command isEqualToString:@"connectDesktop"]) {
+        BOOL p2pOnly = [args[1] isKindOfClass:NSNumber.class] && [args[1] boolValue];
+        [self plWebConnectHost:host p2pOnly:p2pOnly];
+    }
     else if ([command isEqualToString:@"openDeviceRoutes"]) [self plShowRoutesForHost:host];
     else if ([command isEqualToString:@"loadApps"]) [self plWebLoadApps:host request:args[1]];
     else if ([command isEqualToString:@"selectHost"]) {
@@ -454,8 +467,19 @@
         else [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
         [self plRefreshHostCards];
     } else if ([command isEqualToString:@"removeComputer"]) {
+        if (_plWebConnectID.length && [_plWebConnectID caseInsensitiveCompare:host.uuid] == NSOrderedSame) {
+            [self plWebCancelConnection];
+        }
+        if (_plPreferredHomeHostID.length && [_plPreferredHomeHostID caseInsensitiveCompare:host.uuid] == NSOrderedSame) {
+            _plPreferredHomeHostID = nil;
+        }
+        if (_selectedHost == host) {
+            _selectedHost = nil;
+        }
         [_discMan removeHostFromDiscovery:host];
         [[[DataManager alloc] init] removeHost:host];
+        [PiuLinkInvite saveLink:nil uuid:host.uuid];
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:[PLDeviceAccess marker:host]];
         [NSUserDefaults.standardUserDefaults removeObjectForKey:PLHostRemarkKey(host)];
         [NSUserDefaults.standardUserDefaults removeObjectForKey:[self plSavedRoutesKey:host]];
         [NSUserDefaults.standardUserDefaults removeObjectForKey:[self plRouteHistoryKey:host]];
@@ -483,9 +507,13 @@
         if (!running || !host.serverCert.length) { [_plMatteWeb toast:@"没有可退出的应用。"]; return; }
         _selectedHost = host;
         [self appLongClicked:running view:_plMatteWeb];
-    } else if ([command isEqualToString:@"launchApp"] && [args[1] isKindOfClass:NSNumber.class] && host.serverCert.length) {
+    } else if ([command isEqualToString:@"launchApp"]) {
+        if (!host.serverCert.length) { [_plMatteWeb toast:@"启动应用前请先配对电脑。"]; return; }
+        NSInteger targetId = [args[1] isKindOfClass:NSNumber.class] ? [args[1] integerValue] :
+            ([args[1] isKindOfClass:NSString.class] ? [args[1] integerValue] : 0);
+        if (targetId <= 0) { [_plMatteWeb toast:@"应用标识无效，请刷新应用列表。"]; return; }
         for (TemporaryApp *app in host.appList) {
-            if (app.id.integerValue == [args[1] integerValue] && !app.hidden && host.state == StateOnline) {
+            if (app.id.integerValue == targetId && !app.hidden && host.state == StateOnline) {
                 _selectedHost = host;
                 [self appClicked:app view:_plMatteWeb];
                 return;

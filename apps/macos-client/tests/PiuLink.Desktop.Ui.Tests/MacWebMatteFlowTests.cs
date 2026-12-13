@@ -258,7 +258,7 @@ internal sealed class MacWebMatteFlowTests(MacMatteWebHost web, CancellationToke
         }
 
         // 1. Home Footer, Header Settings Popover & Host Quick-Card parity
-        await WaitFor("!!document.querySelector('#p-footer')?.textContent.includes('客户端与被控端一体化工作台 · 默认端口') && !!document.querySelector('#p-footer [data-action=export-skill]')",
+        await WaitFor("!!document.querySelector('#p-footer')?.textContent.includes('客户端与被控端一体化工作台 · 默认端口') && !!document.querySelector('#p-home [data-action=export-skill]')",
             "footer shows Windows-parity title and export-skill action");
         await WaitFor("document.querySelectorAll('.p-settings-popover .p-settings-pop-item').length === 2 && !!document.querySelector('.p-settings-popover [data-action=settings]') && !!document.querySelector('.p-settings-popover [data-action=host-settings]')",
             "header settings popover exposes 2 Windows-parity entries (client settings and host settings)");

@@ -89,6 +89,7 @@ public sealed partial class MainWindow : Window
     private Guid? activeScopedRequest;
     private bool closingCleanupDone;
     private bool closingInProgress;
+    private bool updateInProgress;
     private sealed record DisplayChoice(string? Id, string Label)
     {
         public override string ToString() => Label;
@@ -116,6 +117,7 @@ public sealed partial class MainWindow : Window
         if (mac)
         {
             ReadMacAppearance();
+            Activated += (_, _) => ApplyMacAppearance();
         }
         Title = mac ? "PiuLink" : $"PiuLink · {DesktopPlatform.Name}";
         Width = mac ? 1040 : 1080;
@@ -195,18 +197,23 @@ public sealed partial class MainWindow : Window
         openUpdateButton.Click += (_, _) => OpenPreparedUpdate();
         chooseBase.Click += async (_, _) => await ChooseUpdateBaseAsync();
         updateButton.Click += async (_, _) => {
+            if (updateInProgress) return;
+            updateInProgress = true;
             updateButton.IsEnabled = false;
             chooseBase.IsEnabled = false;
             openUpdateButton.IsEnabled = false;
             try {
                 var channel = PiuLink.Updates.ReleaseDownload.Channel(false);
-                if (offeredUpdate == null) {
+                var targetUpdate = offeredUpdate;
+                if (targetUpdate == null) {
                     preparedUpdatePath = null;
-                    offeredUpdate = await PiuLink.Updates.ReleaseDownload.CheckAsync(channel);
+                    offeredUpdate = await PiuLink.Updates.ReleaseDownload.CheckAsync(channel, lifetime.Token);
+                    if (closed) return;
                     status.Text = offeredUpdate == null ? "当前已是最新版本。" : $"发现 {offeredUpdate.Version} 版，可复用本机旧安装包。";
                 } else {
-                    var prepared = await PiuLink.Updates.ReleaseDownload.PrepareAsync(channel, offeredUpdate, previousInstaller);
-                    string preparedVersion = offeredUpdate.Version;
+                    var prepared = await PiuLink.Updates.ReleaseDownload.PrepareAsync(channel, targetUpdate, previousInstaller, lifetime.Token);
+                    if (closed) return;
+                    string preparedVersion = targetUpdate.Version;
                     offeredUpdate = null;
                     previousInstaller = null;
                     preparedUpdatePath = prepared.Path;
@@ -218,18 +225,23 @@ public sealed partial class MainWindow : Window
                         status.Text += " 文件位于 " + prepared.Path;
                     }
                 }
+            } catch (OperationCanceledException) when (closed || lifetime.IsCancellationRequested) {
+                offeredUpdate = null;
             } catch (Exception error) {
                 offeredUpdate = null;
-                status.Text = "更新未完成：" + error.Message;
+                if (!closed) status.Text = "更新未完成：" + error.Message;
             }
             finally {
-                chooseBase.IsVisible = offeredUpdate != null;
-                chooseBase.IsEnabled = true;
-                openUpdateButton.IsVisible = !string.IsNullOrWhiteSpace(preparedUpdatePath);
-                openUpdateButton.IsEnabled = true;
-                updateButton.Content = offeredUpdate == null ? "检查更新" : "下载更新";
-                updateButton.IsEnabled = true;
-                RefreshWebMatte();
+                updateInProgress = false;
+                if (!closed) {
+                    chooseBase.IsVisible = offeredUpdate != null;
+                    chooseBase.IsEnabled = true;
+                    openUpdateButton.IsVisible = !string.IsNullOrWhiteSpace(preparedUpdatePath);
+                    openUpdateButton.IsEnabled = true;
+                    updateButton.Content = offeredUpdate == null ? "检查更新" : "下载更新";
+                    updateButton.IsEnabled = true;
+                    RefreshWebMatte();
+                }
             }
         };
         var keyMappingsButton = new Button { Content = "键盘按键映射" };
@@ -294,6 +306,8 @@ public sealed partial class MainWindow : Window
             e.Cancel = true;
             if (closingInProgress) return;
             closingInProgress = true;
+            var ep = activeStreamEndpoint;
+            var scopedReq = activeScopedRequest;
             try
             {
                 if (activeClientStreamProcess is { HasExited: false } proc)
@@ -302,15 +316,17 @@ public sealed partial class MainWindow : Window
                     try { proc.Kill(entireProcessTree: true); } catch { }
                     try { await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
                 }
-                if (activeStreamEndpoint is { } ep)
+                if (ep is not null)
                 {
                     try { await Engine().QuitAsync(ep, TimeSpan.FromSeconds(3), CancellationToken.None); }
                     catch (Exception ex) { await LocalLog.WriteAsync("Quit on close failed: " + ex.Message); }
                     try
                     {
                         using var closeCompanion = new HostCompanionClient();
-                        if (activeStreamControl != null) await closeCompanion.AbortAsync(activeStreamControl).WaitAsync(TimeSpan.FromSeconds(3));
-                        else if (activeScopedRequest != null) await closeCompanion.AbortAsync(ep, activeScopedRequest.Value.ToString()).WaitAsync(TimeSpan.FromSeconds(3));
+                        if (activeStreamControl is { } stillLiveControl)
+                            await closeCompanion.AbortAsync(stillLiveControl).WaitAsync(TimeSpan.FromSeconds(3));
+                        else if (scopedReq is { } reqId && activeScopedRequest == reqId)
+                            await closeCompanion.AbortAsync(ep, reqId.ToString()).WaitAsync(TimeSpan.FromSeconds(3));
                     }
                     catch (Exception ex) { await LocalLog.WriteAsync("Abort lease on close failed: " + ex.Message); }
                 }
@@ -889,12 +905,15 @@ public sealed partial class MainWindow : Window
             if (OperatingSystem.IsMacOS() && decision.Value.Once)
                 await LocalLog.WriteAsync($"Requesting one-time owner approval from {endpoint.MoonlightTarget}");
             var authStarted = Stopwatch.GetTimestamp();
+            using var authWait = CancellationTokenSource.CreateLinkedTokenSource(token);
+            webAuthorizationWait = authWait;
             try
             {
-                result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, token);
+                result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, authWait.Token);
             }
             finally
             {
+                if (ReferenceEquals(webAuthorizationWait, authWait)) webAuthorizationWait = null;
                 if (OperatingSystem.IsMacOS()) ClearWebAuthorizationWaiting();
             }
             var authElapsed = Stopwatch.GetElapsedTime(authStarted);
@@ -1114,12 +1133,16 @@ public sealed partial class MainWindow : Window
             bool reportLiveMode = bundledMac && !string.IsNullOrEmpty(lease);
             bool preferSharedRust = mac && profile.MacSharedRustReceiver != false &&
                 string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledMacEngine, StringComparison.Ordinal);
+            using var preparedIpc = reportLiveMode && control is not null ? LiveModeSession.TryPrepareIpcEndpoint() : null;
             Process launched;
             {
                 token.ThrowIfCancellationRequested();
                 if (mac) await GameStreamSessionControl.TriggerSavedMacUnlockAsync(endpoint, host.Id, token);
+                token.ThrowIfCancellationRequested();
+                if (closed) throw new OperationCanceledException();
                 launched = receiver.LaunchExternalStream(endpoint, app, profile, lease,
-                    reportLiveStreamMode: bundledMac, preferSharedRustClient: preferSharedRust);
+                    reportLiveStreamMode: bundledMac, preferSharedRustClient: preferSharedRust,
+                    streamIpcPath: preparedIpc?.SocketPath);
             }
             using var process = launched;
             activeClientStreamProcess = process;
@@ -1137,7 +1160,7 @@ public sealed partial class MainWindow : Window
             if (process.StartInfo.RedirectStandardError)
                 _ = LiveModeSession.ObserveErrorOutputAsync(process.StandardError, RecordReceiverDiagnostic, lifetime.Token);
             using var liveMode = reportLiveMode && control is not null
-                ? new LiveModeSession(this, host.Id, companion, control, lease!, profile.HostMicrophone, process.Id, process.StandardOutput, firstFrame, RecordReceiverDiagnostic) : null;
+                ? new LiveModeSession(this, host.Id, companion, control, lease!, profile.HostMicrophone, process.Id, process.StandardOutput, firstFrame, RecordReceiverDiagnostic, preparedIpc) : null;
             if (bundledMac && liveMode == null)
                 _ = LiveModeSession.ObserveOutputAsync(process.StandardOutput, firstFrame, null, lifetime.Token, RecordReceiverDiagnostic);
             receiverMayBeRunning = true;
@@ -1149,10 +1172,18 @@ public sealed partial class MainWindow : Window
             {
                 status.Text = "正在等待远端首帧画面…";
                 await Task.WhenAny(exit, firstFrame.Task);
-                lifetime.Token.ThrowIfCancellationRequested();
+                if (lifetime.Token.IsCancellationRequested)
+                {
+                    try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+                    lifetime.Token.ThrowIfCancellationRequested();
+                }
             }
             if (bundledMac ? !firstFrame.Task.IsCompletedSuccessfully || !firstFrame.Task.Result : await Task.WhenAny(exit, Task.Delay(750, lifetime.Token)) == exit && process.HasExited)
             {
+                if (bundledMac)
+                {
+                    try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+                }
                 receiverMayBeRunning = !process.HasExited;
                 string? detail;
                 lock (diagnosticGate) detail = lastReceiverError;
@@ -1374,7 +1405,7 @@ public sealed partial class MainWindow : Window
             return await HostEndpoint.ResolveAsync(preferred.Address, cached: null, token: token, useP2p: preferred.UseP2p, progress: progress,
                 tunnelCreated: tunnelCreated, customPort: customPort);
         var endpoint = await HostEndpoint.ResolveAsync(host.InviteLink ?? host.Address, host.Address, token,
-            useP2p: host.InviteLink != null && IsTunnelEndpoint(HostEndpoint.Parse(host.Address, defaultPort).Host), progress: progress,
+            useP2p: false, progress: progress,
             tunnelCreated: tunnelCreated, customPort: customPort);
         if (!allowBonjourRecovery || !OperatingSystem.IsMacOS() || host.InviteLink != null || host.PreferredRouteId != null)
             return endpoint;

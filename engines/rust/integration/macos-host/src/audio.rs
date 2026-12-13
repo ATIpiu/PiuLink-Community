@@ -27,6 +27,7 @@ pub(crate) struct Audio {
     worker: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone)]
 pub(crate) enum AudioInput {
     SystemCapture(PathBuf),
     HeadlessTone,
@@ -161,20 +162,46 @@ impl Audio {
             .name("piulink-macos-audio".into())
             .spawn(move || {
                 let active = || !running.load(Ordering::Acquire) && !stop.load(Ordering::Acquire);
-                let result = (|| {
+                let result = (|| -> Result<()> {
                     let deadline = Instant::now() + ENDPOINT_TIMEOUT;
+                    let mut target = None;
                     while active() {
-                        if let Some(target) = endpoint.wait(Duration::from_millis(40))? {
-                            return transmit(
-                                input,
-                                &endpoint,
-                                target,
-                                &mut packetizer,
-                                layout,
-                                &active,
-                            );
+                        if let Some(found) = endpoint.wait(Duration::from_millis(40))? {
+                            target = Some(found);
+                            break;
                         }
                         ensure!(Instant::now() < deadline, "no authenticated audio endpoint");
+                    }
+                    let Some(target) = target else {
+                        return Ok(());
+                    };
+                    let mut backoff = Duration::from_millis(250);
+                    while active() {
+                        let started = Instant::now();
+                        match transmit(
+                            input.clone(),
+                            &endpoint,
+                            target,
+                            &mut packetizer,
+                            layout,
+                            &active,
+                        ) {
+                            Ok(()) => return Ok(()),
+                            Err(error) => {
+                                if !active() {
+                                    return Ok(());
+                                }
+                                eprintln!("Stream audio capture interrupted (retrying): {error:#}");
+                                if started.elapsed() >= Duration::from_secs(5) {
+                                    backoff = Duration::from_millis(250);
+                                }
+                                let wake_at = Instant::now() + backoff;
+                                while active() && Instant::now() < wake_at {
+                                    thread::sleep(Duration::from_millis(40));
+                                }
+                                backoff = (backoff * 2).min(Duration::from_secs(2));
+                            }
+                        }
                     }
                     Ok(())
                 })();
@@ -246,18 +273,25 @@ fn transmit(
             phase: 0,
         }
     };
+    crate::promote_realtime_thread();
+    let paced = matches!(
+        source,
+        Source::Tone(_) | Source::Surround { capture: None, .. }
+    );
     let period = Duration::from_millis(u64::from(packetizer.milliseconds));
     let mut next = Instant::now();
     while active() {
         let Some(packet) = source.packet()? else {
             continue;
         };
-        while active() {
-            let delay = next.saturating_duration_since(Instant::now());
-            if delay.is_zero() {
-                break;
+        if paced {
+            while active() {
+                let delay = next.saturating_duration_since(Instant::now());
+                if delay.is_zero() {
+                    break;
+                }
+                thread::park_timeout(delay);
             }
-            thread::park_timeout(delay);
         }
         if !active() {
             break;
@@ -265,14 +299,19 @@ fn transmit(
         for datagram in packetizer.packetize(&packet)? {
             match endpoint.socket().send_to(&datagram, target) {
                 Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        || error.kind() == io::ErrorKind::Interrupted
+                        || error.raw_os_error() == Some(libc::ENOBUFS) => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        let now = Instant::now();
-        next += period;
-        if next <= now {
-            next = now + period;
+        if paced {
+            let now = Instant::now();
+            next += period;
+            if next <= now {
+                next = now + period;
+            }
         }
     }
     Ok(())
@@ -323,6 +362,7 @@ impl Source {
 
 struct Capture {
     child: Child,
+    _stdin: Option<std::process::ChildStdin>,
     frames: Option<mpsc::Receiver<Result<Vec<u8>>>>,
     reader: Option<JoinHandle<()>>,
 }
@@ -331,10 +371,11 @@ impl Capture {
     fn start(helper: &Path, arguments: [&str; 2], bytes: usize, framed: bool) -> Result<Self> {
         let mut child = Command::new(helper)
             .args(arguments)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .context("launch system audio capture")?;
+        let _stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("piped audio stdout");
         let (sender, frames) = mpsc::sync_channel(16);
         let reader = thread::Builder::new()
@@ -360,6 +401,7 @@ impl Capture {
         let reader = match reader {
             Ok(reader) => reader,
             Err(error) => {
+                drop(_stdin);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(error.into());
@@ -367,6 +409,7 @@ impl Capture {
         };
         Ok(Self {
             child,
+            _stdin,
             frames: Some(frames),
             reader: Some(reader),
         })

@@ -120,7 +120,8 @@ public sealed class GameStreamSessionControl : IDisposable
 
     public async Task QuitAsync(CancellationToken token)
     {
-        int port = _httpsPort ?? throw new IOException("Host 未公布有效的 HTTPS 控制端口。");
+        int port = _httpsPort ?? HostEndpoint.StandardHttpsPort(Endpoint.Port)
+            ?? throw new IOException("Host 未公布有效的 HTTPS 控制端口。");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(10));
         // Only send cancel once. A lost response can still mean the Host received it.
@@ -159,6 +160,10 @@ public sealed class GameStreamSessionControl : IDisposable
             if (saved == null) return;
             using var control = await ConnectAsync(endpoint, token).ConfigureAwait(false);
             await control.TriggerBoundUnlockAsync(saved, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception error) when (error is IOException or HttpRequestException or AuthenticationException or OperationCanceledException or TimeoutException or FormatException or XmlException or System.Security.Cryptography.CryptographicException) { }
     }

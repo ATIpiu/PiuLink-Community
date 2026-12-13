@@ -100,24 +100,45 @@ static BOOL PLMicWait(dispatch_semaphore_t signal) {
     }, NW_PARAMETERS_DEFAULT_CONFIGURATION);
     nw_endpoint_t endpoint = nw_endpoint_create_host(address.UTF8String, [@(port).stringValue UTF8String]);
     nw_connection_t c = nw_connection_create(endpoint, parameters);
-    self.connection = c;
-    if (self.cancelled) { nw_connection_cancel(c); return NO; }
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     __block BOOL connected = NO;
+    __block BOOL signaled = NO;
     nw_connection_set_queue(c, events);
     nw_connection_set_state_changed_handler(c, ^(nw_connection_state_t state, nw_error_t error) {
-        if (state == nw_connection_state_ready) { connected = YES; dispatch_semaphore_signal(ready); }
-        else if (state == nw_connection_state_failed || state == nw_connection_state_cancelled) dispatch_semaphore_signal(ready);
+        if (signaled) return;
+        if (state == nw_connection_state_ready) {
+            connected = YES;
+            signaled = YES;
+            dispatch_semaphore_signal(ready);
+        } else if (state == nw_connection_state_waiting ||
+                   state == nw_connection_state_failed ||
+                   state == nw_connection_state_cancelled) {
+            signaled = YES;
+            dispatch_semaphore_signal(ready);
+        }
     });
-    nw_connection_start(c);
-    BOOL waited = PLMicWait(ready);
+    @synchronized (self) {
+        if (self.cancelled) {
+            nw_connection_set_state_changed_handler(c, nil);
+            nw_connection_cancel(c);
+            return NO;
+        }
+        self.connection = c;
+        nw_connection_start(c);
+    }
+    BOOL ok = PLMicWait(ready) && connected && !self.cancelled;
     nw_connection_set_state_changed_handler(c, nil);
-    if (!(waited && connected)) { [self cancel]; return NO; }
-    return YES;
+    if (!ok) {
+        [self cancel];
+    }
+    return ok;
 }
 - (void)cancel {
-    self.cancelled = YES;
-    nw_connection_t c = self.connection;
+    nw_connection_t c = nil;
+    @synchronized (self) {
+        self.cancelled = YES;
+        c = self.connection;
+    }
     if (c) {
         nw_connection_set_state_changed_handler(c, nil);
         nw_connection_cancel(c);
@@ -126,7 +147,7 @@ static BOOL PLMicWait(dispatch_semaphore_t signal) {
 - (void)dealloc { [self cancel]; }
 - (BOOL)write:(NSData *)data {
     nw_connection_t c = self.connection;
-    if (!c) return NO;
+    if (!c || !data.length) return NO;
     dispatch_semaphore_t sent = dispatch_semaphore_create(0);
     __block BOOL success = NO;
     // NSData backs this asynchronous send even if the worker times out.
@@ -391,8 +412,11 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     if (_current) [self finish:_current message:@"共享本机麦克风"];
 }
 - (NSString *)hostHeader {
-    return [_address containsString:@":"] ? [NSString stringWithFormat:@"[%@]:%u",_address,_port]
-                                          : [NSString stringWithFormat:@"%@:%u",_address,_port];
+    if ([_address containsString:@":"]) {
+        NSString *safe = [_address stringByReplacingOccurrencesOfString:@"%" withString:@"%25"];
+        return [NSString stringWithFormat:@"[%@]:%u", safe, _port];
+    }
+    return [NSString stringWithFormat:@"%@:%u", _address, _port];
 }
 - (NSArray *)backends:(PLMicWire *)wire {
     if (![wire open:_address port:_port certificate:_certificate]) return nil;
@@ -416,11 +440,12 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     if (![wire open:_address port:_port certificate:_certificate]) return nil;
     NSString *selection = [backend isEqual:@"auto"] ? @"" : [NSString stringWithFormat:@"X-PiuLink-Microphone-Backend: %@\r\n", backend];
     NSString *request = [NSString stringWithFormat:@"GET /v1/microphone HTTP/1.1\r\nHost: %@\r\nConnection: Upgrade\r\nUpgrade: piulink-microphone-v1\r\nX-PiuLink-Session: %@\r\n%@\r\n", [self hostHeader], _lease, selection];
-    if (![wire write:[request dataUsingEncoding:NSASCIIStringEncoding]]) return nil;
+    if (![wire write:[request dataUsingEncoding:NSUTF8StringEncoding]]) return nil;
     NSDictionary *headers = [wire headers:101];
     if (![headers[@"upgrade"] isEqual:@"piulink-microphone-v1"] || ![[headers[@"connection"] lowercaseString] isEqual:@"upgrade"] ||
         (![backend isEqual:@"auto"] && ![headers[@"x-piulink-microphone-backend"] isEqual:backend])) return nil;
     NSData *name = [[NSData alloc] initWithBase64EncodedString:headers[@"x-piulink-input"] ?: @"" options:0];
+    if (!name.length) return nil;
     NSString *device = [[NSString alloc] initWithData:name encoding:NSUTF8StringEncoding];
     if (!device.length || device.length > 256 || [device rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return nil;
     return device;

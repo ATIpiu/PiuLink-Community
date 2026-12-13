@@ -20,19 +20,25 @@ public sealed class UnixAccessTarget
     private readonly MoonlightQtCommandService? protectedSigner;
     private readonly string hostId;
     private readonly HostInvite? invite;
+    private readonly bool alreadyPaired;
     public string Fingerprint { get; }
     public bool CompareOnHost { get; }
 
     private UnixAccessTarget(HostEndpoint endpoint, int companionPort, MoonlightQtCommandService engine, string hostId,
-        HostInvite? invite, string pin, bool compare, MoonlightQtCommandService? protectedSigner) =>
-        (this.endpoint, this.companionPort, this.engine, this.hostId, this.invite, Fingerprint, CompareOnHost, this.protectedSigner) =
-            (endpoint, companionPort, engine, hostId, invite, pin, compare, protectedSigner);
+        HostInvite? invite, string pin, bool compare, bool alreadyPaired, MoonlightQtCommandService? protectedSigner) =>
+        (this.endpoint, this.companionPort, this.engine, this.hostId, this.invite, Fingerprint, CompareOnHost, this.alreadyPaired, this.protectedSigner) =
+            (endpoint, companionPort, engine, hostId, invite, pin, compare, alreadyPaired, protectedSigner);
+
+    private static bool IsLoopbackHost(string host) =>
+        host.Equals("127.0.0.1", StringComparison.Ordinal) ||
+        host.Equals("::1", StringComparison.Ordinal) ||
+        host.Equals("localhost", StringComparison.OrdinalIgnoreCase);
 
     public static async Task<UnixDeviceAccessEnrollment> ReadEnrollmentAsync(HostEndpoint endpoint, CancellationToken token)
     {
         var advertised = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, token).ConfigureAwait(false);
         if (!advertised.DeviceAccess) return UnixDeviceAccessEnrollment.NotRequired;
-        var (identity, pin) = UnixQtIdentity.Read(advertised.Id, false);
+        var (identity, pin) = await Task.Run(() => UnixQtIdentity.Read(advertised.Id, false), token).ConfigureAwait(false);
         using (identity)
             return pin is null ? UnixDeviceAccessEnrollment.Required : UnixDeviceAccessEnrollment.Enrolled;
     }
@@ -49,7 +55,7 @@ public sealed class UnixAccessTarget
         string streamPin = init.StandardOutput.Trim();
         if (!init.IsSuccess || !DeviceProof.IsFingerprint(streamPin))
             throw new IOException("此主机需要支持设备授权的 PiuLink 串流引擎。请先在串流设置中选择新版引擎。");
-        var (client, peer) = UnixQtIdentity.Read(advertised.Id, false);
+        var (client, peer) = await Task.Run(() => UnixQtIdentity.Read(advertised.Id, false), token).ConfigureAwait(false);
         using (client)
             if (client.GetCertHashString(HashAlgorithmName.SHA256) != streamPin)
                 throw new AuthenticationException("本机串流组件与设备配置使用了不同的身份。");
@@ -72,7 +78,7 @@ public sealed class UnixAccessTarget
         if (!DeviceProof.IsFingerprint(pin) || (host.AccessHostKey != null && host.AccessHostKey != pin) ||
             (previousPin != null && previousPin != pin)) throw new AuthenticationException("目标主机的身份已改变。");
         return new(endpoint, advertised.CompanionPort, engine, advertised.Id, invite, pin!, compare,
-            OperatingSystem.IsMacOS() ? protectedSigner : null);
+            previous != null, OperatingSystem.IsMacOS() ? protectedSigner : null);
     }
 
     public Task<DeviceAccessClientResult> AuthorizeAsync(string? password, bool once, CancellationToken token)
@@ -83,14 +89,16 @@ public sealed class UnixAccessTarget
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(once ? 36 : 12));
-        var (cert, _) = UnixQtIdentity.Read(hostId, false);
+        var (cert, _) = await Task.Run(() => UnixQtIdentity.Read(hostId, false), deadline.Token).ConfigureAwait(false);
         using var identity = cert;
         using var socket = new TcpClient();
         await socket.ConnectAsync(endpoint.Host, companionPort, deadline.Token);
         once |= allowLocalApproval && password is null && LocalApprovalRoute.Matches(socket.Client);
         // DeviceAccessClient owns the longer approval-response deadline.
         var operationToken = once ? token : deadline.Token;
-        byte[]? secret = invite?.AccessSecret == null ? null : Convert.FromHexString(invite.AccessSecret);
+        // Already-paired hosts on direct LAN routes must not present a stale 120s invitation secret.
+        bool omitSecret = alreadyPaired && !IsLoopbackHost(endpoint.Host);
+        byte[]? secret = (!omitSecret && invite?.AccessSecret != null) ? Convert.FromHexString(invite.AccessSecret) : null;
         try
         {
             DeviceAccessClientResult result;
@@ -104,6 +112,15 @@ public sealed class UnixAccessTarget
             {
                 throw new AuthenticationException("应用组件已在后台更新，请退出并重新打开 PiuLink 后再连接。", authError);
             }
+            if (result.Status == "InviteRequired" && alreadyPaired && secret != null)
+            {
+                CryptographicOperations.ZeroMemory(secret);
+                secret = null;
+                using var retrySocket = new TcpClient();
+                await retrySocket.ConnectAsync(endpoint.Host, companionPort, deadline.Token);
+                result = await DeviceAccessClient.AuthorizeAsync(retrySocket.GetStream(), Fingerprint, identity, SignAsync,
+                    Environment.MachineName, password, null, operationToken, once, true);
+            }
             if (result.Status != "Authorized") return result;
             if (result.PeerCertificate is not { } der) throw new AuthenticationException("主机没有提供证书。");
             var record = await engine.ExecuteAsync(["--piulink-access-enroll", hostId, endpoint.Host,
@@ -112,7 +129,7 @@ public sealed class UnixAccessTarget
             if (!record.IsSuccess) throw new IOException("串流组件未能保存已核对的配对信息。");
             for (int attempt = 0; ; attempt++)
             {
-                var (current, stored) = UnixQtIdentity.Read(hostId, requirePair: false);
+                var (current, stored) = await Task.Run(() => UnixQtIdentity.Read(hostId, requirePair: false), operationToken).ConfigureAwait(false);
                 using (current)
                 {
                     if (!current.RawData.AsSpan().SequenceEqual(identity.RawData) ||

@@ -1434,6 +1434,12 @@ fn main() -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn main() -> anyhow::Result<()> {
-    piulink_macos_capture::run_host()
+fn main() -> std::process::ExitCode {
+    match piulink_macos_capture::run_host() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            piulink_macos_capture::host_exit_status(&error).into()
+        }
+    }
 }

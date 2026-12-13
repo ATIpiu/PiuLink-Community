@@ -85,7 +85,7 @@
 @@ -173,0 +184,2 @@
 +#endif
 +        }
-@@ -366,0 +379,11 @@
+@@ -367,0 +380,11 @@
 +#if !TARGET_OS_TV
 +    if (!serverInfoResponse) {
 +        for (NSString *route in [Utils gameStreamRoutesForAddress:hostAddress preferLegacy:NO]) {

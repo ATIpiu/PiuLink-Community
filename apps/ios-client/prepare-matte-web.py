@@ -81,26 +81,14 @@ function startIOSDiscovery() {
 }
 
 function openModal(kind) {''', 1)
-    # Extend client/office/gamepad defaults and include the office sub-modal in heavy-modal styling.
+    # Extend client defaults for settings wired to native iOS playback & appearance.
     html = html.replace(
         "    defaultPort: 48989,\n",
         """    defaultPort: 48989,
     colorRange: 'auto',
-    holdQualityOnLoss: false,
-    captureSystemKeys: 'fullscreen',
-    clipboardPrivacyFilter: true,
-    virtualFileDrag: true,
     swapGamepadFaceButtons: false,
-    gamepadDeadzonePercent: 7,
-    backgroundGamepad: false,
-    autoMicrophoneOnDemand: false,
     pictureInPicture: true,
 """,
-        1,
-    )
-    html = html.replace(
-        "['settings', 'quality', 'input', 'audio', 'about'].includes(state.modal)",
-        "['settings', 'quality', 'input', 'audio', 'office', 'about'].includes(state.modal)",
         1,
     )
 
@@ -160,11 +148,6 @@ function openModal(kind) {''', 1)
           <button class="p-list-item" type="button" onclick="openModal('audio')">
             ${ico('volume', 19)}
             <span><strong>声音与超级屏</strong><small>${s.smartDisplay ? '智能超级屏开' : '使用主机当前屏'} · ${s.hostAudio ? '电脑端同步发声' : '仅设备发声'}</small></span>
-            ${ico('chevronRight', 17)}
-          </button>
-          <button class="p-list-item" type="button" onclick="openModal('office')">
-            ${ico('shield', 19)}
-            <span><strong>办公与剪贴板</strong><small>${s.clipboardPrivacyFilter !== false ? '隐私保护开' : '隐私保护关'} · ${s.virtualFileDrag !== false ? '文件拖拽开' : '文件拖拽关'}</small></span>
             ${ico('chevronRight', 17)}
           </button>
         </div>
@@ -294,10 +277,6 @@ function openModal(kind) {''', 1)
             <input class="p-range" type="range" aria-label="码率上限" min="2" max="150" value="${mbps}" onchange="setPref('seekbar_bitrate_kbps', Number(this.value)*1000)">
           </div>
           <div class="p-setting-row">
-            <div class="p-setting-copy"><div>丢包时优先保画质</div><small>弱网短时丢包时避免激进降码率，优先保持文字清晰度</small></div>
-            <input class="p-switch" type="checkbox" aria-label="丢包时优先保画质" ${s.holdQualityOnLoss ? 'checked' : ''} onchange="setPref('checkbox_hold_quality_on_loss', this.checked)">
-          </div>
-          <div class="p-setting-row">
             <div class="p-setting-copy"><div>启用 HDR</div><small>需要显示器与编码器支持</small></div>
             <input class="p-switch" type="checkbox" aria-label="启用 HDR" ${s.hdr ? 'checked' : ''} onchange="setPref('checkbox_enable_hdr', this.checked)">
           </div>
@@ -311,17 +290,13 @@ function openModal(kind) {''', 1)
 
   if (state.modal === 'input') {
     const s = state.settings;
-    const deadzone = Number.isFinite(Number(s.gamepadDeadzonePercent)) ? Number(s.gamepadDeadzonePercent) : 7;
-    const deadzones = [0, 3, 5, 7, 10, 12, 15, 20];
-    if (!deadzones.includes(deadzone)) deadzones.push(deadzone);
-    deadzones.sort((a, b) => a - b);
     modal.innerHTML = `
       <div class="p-modal-head">
         <h2>输入与手柄</h2>
         <button class="p-icon-button" aria-label="返回设置" type="button" onclick="openModal('settings')">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
-        <div class="p-divider-label" style="margin-top:4px;">触控与键盘</div>
+        <div class="p-divider-label" style="margin-top:4px;">触控与指针</div>
         <div class="p-modal-group">
           <div class="p-setting-row">
             <div class="p-setting-copy"><div>触控板相对指针</div><small>像笔记本触控板一样移动光标</small></div>
@@ -335,30 +310,12 @@ function openModal(kind) {''', 1)
             <div class="p-setting-copy"><div>本地硬件光标叠加</div><small>减少弱网环境下的指针拖影感</small></div>
             <input class="p-switch" type="checkbox" aria-label="本地硬件光标叠加" ${s.localCursor ? 'checked' : ''} onchange="setPref('checkbox_local_cursor', this.checked)">
           </div>
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>捕获系统快捷键</div><small>控制外接键盘 Command/Option 等组合键何时透传给远程主机</small></div>
-            <select aria-label="捕获系统快捷键" onchange="setPref('list_capture_system_keys', this.value)">
-              <option value="never" ${s.captureSystemKeys==='never'?'selected':''}>从不捕获</option>
-              <option value="fullscreen" ${(s.captureSystemKeys||'fullscreen')==='fullscreen'?'selected':''}>仅全屏时捕获</option>
-              <option value="always" ${s.captureSystemKeys==='always'?'selected':''}>始终捕获</option>
-            </select>
-          </div>
         </div>
         <div class="p-divider-label">手柄操控</div>
         <div class="p-modal-group">
           <div class="p-setting-row">
             <div class="p-setting-copy"><div>交换手柄 A/B 与 X/Y 键位</div><small>适配 Nintendo Switch 或日系布局手柄</small></div>
             <input class="p-switch" type="checkbox" aria-label="交换手柄键位" ${s.swapGamepadFaceButtons ? 'checked' : ''} onchange="setPref('checkbox_swap_gamepad_face_buttons', this.checked)">
-          </div>
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>手柄摇杆死区</div><small>过滤轻微摇杆漂移，默认 7%</small></div>
-            <select aria-label="手柄摇杆死区" onchange="setPref('list_gamepad_deadzone', this.value)">
-              ${deadzones.map(v => `<option value="${v}" ${deadzone===v?'selected':''}>${v}%</option>`).join('')}
-            </select>
-          </div>
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>后台继续响应手柄</div><small>分屏或画中画期间仍保持向远端发送手柄输入</small></div>
-            <input class="p-switch" type="checkbox" aria-label="后台继续响应手柄" ${s.backgroundGamepad ? 'checked' : ''} onchange="setPref('checkbox_background_gamepad', this.checked)">
           </div>
         </div>
       </div>
@@ -386,41 +343,8 @@ function openModal(kind) {''', 1)
             <input class="p-switch" type="checkbox" aria-label="在被控端同时播放声音" ${s.hostAudio ? 'checked' : ''} onchange="setPref('checkbox_host_audio', this.checked)">
           </div>
           <div class="p-setting-row">
-            <div class="p-setting-copy"><div>按需自动开启麦克风</div><small>检测到远端应用请求录音时自动开启本机麦克风透传</small></div>
-            <input class="p-switch" type="checkbox" aria-label="按需自动开启麦克风" ${s.autoMicrophoneOnDemand ? 'checked' : ''} onchange="setPref('checkbox_auto_microphone_on_demand', this.checked)">
-          </div>
-          <div class="p-setting-row">
             <div class="p-setting-copy"><div>实时性能浮层</div><small>在串流画面展示帧率、解码耗时与丢包</small></div>
             <input class="p-switch" type="checkbox" aria-label="实时性能浮层" ${s.perfOverlay ? 'checked' : ''} onchange="setPref('checkbox_enable_perf_overlay', this.checked)">
-          </div>
-        </div>
-      </div>
-      <div class="p-modal-foot">
-        <button class="p-btn p-primary" type="button" onclick="openModal('settings')">返回设置</button>
-      </div>`;
-    return;
-  }
-
-  if (state.modal === 'office') {
-    const s = state.settings;
-    modal.innerHTML = `
-      <div class="p-modal-head">
-        <h2>办公与剪贴板</h2>
-        <button class="p-icon-button" aria-label="返回设置" type="button" onclick="openModal('settings')">${ico('x', 19)}</button>
-      </div>
-      <div class="p-modal-body">
-        <div class="p-modal-group">
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>剪贴板隐私保护</div><small>自动忽略密码管理器标记及受系统保护的敏感剪贴板内容</small></div>
-            <input class="p-switch" type="checkbox" aria-label="剪贴板隐私保护" ${s.clipboardPrivacyFilter !== false ? 'checked' : ''} onchange="setPref('checkbox_clipboard_privacy_filter', this.checked)">
-          </div>
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>虚拟文件跨屏延迟拖拽</div><small>按需流式传输远程拖拽或复制的文件，减少等待时间</small></div>
-            <input class="p-switch" type="checkbox" aria-label="虚拟文件跨屏延迟拖拽" ${s.virtualFileDrag !== false ? 'checked' : ''} onchange="setPref('checkbox_virtual_file_drag', this.checked)">
-          </div>
-          <div class="p-setting-row">
-            <div class="p-setting-copy"><div>后台画中画 (PiP)</div><small>切到后台或多任务分屏时保持悬浮串流窗口</small></div>
-            <input class="p-switch" type="checkbox" aria-label="后台画中画" ${s.pictureInPicture !== false ? 'checked' : ''} onchange="setPref('checkbox_picture_in_picture', this.checked)">
           </div>
         </div>
       </div>
@@ -433,10 +357,55 @@ function openModal(kind) {''', 1)
 """
     html = html[:settings_start] + ios_settings_block + about_block + ios_submodals_block + html[modal_end:]
 
+    html = html.replace(
+        "function getMobileTheme() {\n"
+        "  try { return localStorage.getItem('piulink_theme') || 'light'; } catch (e) { return 'light'; }\n"
+        "}\n\n"
+        "function setMobileTheme(val) {\n"
+        "  const next = ['light', 'dark', 'system'].includes(val) ? val : 'light';\n"
+        "  try { localStorage.setItem('piulink_theme', next); } catch (e) {}\n"
+        "  applyThemeFlags();\n"
+        "}",
+        "function getMobileTheme() {\n"
+        "  const saved = state && state.settings && state.settings.theme;\n"
+        "  if (['light', 'dark', 'system'].includes(saved)) return saved;\n"
+        "  try { return localStorage.getItem('piulink_theme') || 'light'; } catch (e) { return 'light'; }\n"
+        "}\n\n"
+        "function setMobileTheme(val) {\n"
+        "  const next = ['light', 'dark', 'system'].includes(val) ? val : 'light';\n"
+        "  state.settings.theme = next;\n"
+        "  try { localStorage.setItem('piulink_theme', next); } catch (e) {}\n"
+        "  applyThemeFlags();\n"
+        "  setPref('matte_theme', next);\n"
+        "}"
+    )
+    html = html.replace(
+        "function setPref(key, val) {\n"
+        "  if (native()) native().setPref(key, String(val));\n"
+        "  loadSettingsFromNative();\n"
+        "  renderModal();\n"
+        "}",
+        "function setPref(key, val) {\n"
+        "  if (native()) native().setPref(key, String(val));\n"
+        "  if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.piulink) return;\n"
+        "  loadSettingsFromNative();\n"
+        "  renderModal();\n"
+        "}"
+    )
+    html = html.replace(
+        "  const entry = state.appsCache[primary.uuid];\n"
+        "  const now = Date.now();\n"
+        "  if (entry && (entry.inFlight || (now - entry.fetchedAt < 45000))) return;",
+        "  if (state.modal === 'apps' && state.apps.uuid === primary.uuid && state.apps.loading) return;\n"
+        "  const entry = state.appsCache[primary.uuid];\n"
+        "  const now = Date.now();\n"
+        "  if (entry && (entry.inFlight || (now - entry.fetchedAt < 45000))) return;"
+    )
     html = html.replace("function openAppsModal(uuid) {", """let matteAppsSequence = 0;
 function openAppsModal(uuid) {
   const request = window.plBridgeInstance + '-' + ++matteAppsSequence;""")
-    html = html.replace("search: '', uuid };", "search: '', uuid, request };")
+    html = html.replace("search: '', uuid };",
+                        "search: '', uuid, request };\n  state.appsCache[uuid] = { items: cachedItems, fetchedAt: cached ? cached.fetchedAt : 0, inFlight: true };")
     html = html.replace("if (native() && native().loadApps) native().loadApps(uuid);",
                         "if (native() && native().loadApps) native().loadApps(uuid, request);")
     html = html.replace("if (res.uuid && res.uuid !== state.apps.uuid) return;",
@@ -473,6 +442,23 @@ function openAppsModal(uuid) {
         "  renderHome();\n"
         "  openModal('device_actions');\n"
         "  showToast('备注已更新');\n"
+        "}"
+    )
+    html = html.replace(
+        "function updateMatteAppResults() {\n"
+        "  const results = document.getElementById('matte-app-results');\n"
+        "  if (results) results.innerHTML = matteAppResults();\n"
+        "  else if (state.modal === 'apps') renderModal();\n"
+        "}",
+        "function updateMatteAppResults() {\n"
+        "  if (state.modal === 'apps') {\n"
+        "    const needSearch = state.apps.items.filter(a => !isDesktopApp(a)).length > 6;\n"
+        "    const hasSearch = !!document.querySelector('#p-modal .p-modal-body > input.p-field');\n"
+        "    if (needSearch !== hasSearch) { renderModal(); return; }\n"
+        "  }\n"
+        "  const results = document.getElementById('matte-app-results');\n"
+        "  if (results) results.innerHTML = matteAppResults();\n"
+        "  else if (state.modal === 'apps') renderModal();\n"
         "}"
     )
     html = html.replace(
@@ -513,19 +499,56 @@ function openAppsModal(uuid) {
   font-size: 12px; line-height: 1.55; color: var(--ink); overflow: auto;
 }
 #piulink-app .p-log-box:empty::before { content: '暂无日志输出'; color: var(--muted); }
+#piulink-app #p-modal { max-height: 100%; }
 #piulink-app.p-heavy-modal #p-modal {
-  min-height: min(520px, calc(100vh - 72px));
-  max-height: calc(100vh - 56px);
+  min-height: min(520px, 100%);
+  max-height: 100%;
 }
 @media (min-width: 640px) {
   #piulink-app.p-heavy-modal #p-modal {
     max-width: 560px;
-    height: min(680px, calc(100vh - 56px));
+    height: min(680px, 100%);
   }
+}
+#piulink-app .p-more-pill { flex: none; }
+@media (max-width: 430px) {
+  #piulink-app .p-connect-button {
+    min-width: 124px;
+    flex: 1 1 auto;
+    max-width: 196px;
+    padding: 11px 14px;
+  }
+}
+@media (max-width: 380px) {
+  #piulink-app .p-connect-row { flex-wrap: wrap; }
 }
 #piulink-app[data-piu-theme="dark"] .p-tab.is-active {
   background: var(--piu-primary);
   color: var(--piu-on-primary);
+}
+#piulink-app[data-piu-theme="dark"] .p-more-pill {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: none;
+  color: var(--ink);
+}
+#piulink-app[data-piu-theme="dark"] .p-more-pill:hover,
+#piulink-app[data-piu-theme="dark"] .p-target-pill:hover,
+#piulink-app[data-piu-theme="dark"] .p-app-chip:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+#piulink-app[data-piu-theme="dark"] .p-glass-other-devices {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--piu-glass-edge);
+}
+#piulink-app[data-piu-theme="dark"] .p-status { color: #6ee7b7; }
+#piulink-app[data-piu-theme="dark"] .p-status.offline { color: var(--muted); }
+#piulink-app[data-piu-theme="dark"] .p-status.pending { color: #f6c471; }
+#piulink-app[data-piu-theme="dark"] .p-form-error { color: #f6b2ab; }
+#piulink-app[data-piu-theme="dark"] .p-banner.p-error {
+  background: rgba(163, 76, 73, 0.24);
+  border-color: rgba(246, 178, 171, 0.28);
+  color: #f6b2ab;
 }
 #piulink-app[data-piu-theme="dark"] .p-modal-foot {
   border-top-color: var(--line);
@@ -555,6 +578,72 @@ function openAppsModal(uuid) {
   color: var(--accent);
 }
 @media (prefers-color-scheme: dark) {
+  #piulink-app[data-piu-theme="system"] .p-fold-cool { background: linear-gradient(118deg, #132c34 10%, #1d3c46 52%, #244650 92%); }
+  #piulink-app[data-piu-theme="system"] .p-fold-light { background: linear-gradient(145deg, #1a2d34 20%, #23383f 65%, #16242a 100%); }
+  #piulink-app[data-piu-theme="system"] .p-fold-warm { background: linear-gradient(120deg, #17272d 0%, #242d2c 52%, #1d2528 95%); }
+  #piulink-app[data-piu-theme="system"] .p-glass-screen {
+    border-color: #7c929a;
+    background: linear-gradient(155deg, #324c57 0%, #1c3039 58%, #253d47 100%);
+    box-shadow: 0 0 0 1px rgba(255,255,255,.14), 0 12px 24px rgba(0,0,0,.35);
+  }
+  #piulink-app[data-piu-theme="system"] .p-tab.is-active {
+    background: var(--piu-primary);
+    color: var(--piu-on-primary);
+  }
+  #piulink-app[data-piu-theme="system"] .p-more-pill,
+  #piulink-app[data-piu-theme="system"] .p-target-pill {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.14);
+    box-shadow: none;
+    color: var(--ink);
+  }
+  #piulink-app[data-piu-theme="system"] .p-more-pill:hover,
+  #piulink-app[data-piu-theme="system"] .p-target-pill:hover,
+  #piulink-app[data-piu-theme="system"] .p-app-chip:hover {
+    background: rgba(255, 255, 255, 0.14);
+  }
+  #piulink-app[data-piu-theme="system"] .p-target-pill.is-running {
+    background: rgba(20, 184, 166, 0.16);
+    border-color: rgba(45, 212, 191, 0.36);
+    color: #5eead4;
+  }
+  #piulink-app[data-piu-theme="system"] .p-target-count {
+    background: rgba(255, 255, 255, 0.12);
+    color: var(--muted);
+  }
+  #piulink-app[data-piu-theme="system"] .p-launcher-running {
+    background: rgba(20, 184, 166, 0.14);
+    border-color: rgba(45, 212, 191, 0.28);
+  }
+  #piulink-app[data-piu-theme="system"] .p-launcher-tag {
+    background: rgba(20, 184, 166, 0.18);
+    color: #5eead4;
+  }
+  #piulink-app[data-piu-theme="system"] .p-app-chip {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.1);
+    box-shadow: none;
+  }
+  #piulink-app[data-piu-theme="system"] .p-app-chip.is-running {
+    background: rgba(20, 184, 166, 0.16);
+    border-color: rgba(45, 212, 191, 0.35);
+  }
+  #piulink-app[data-piu-theme="system"] .p-app-chip-ico {
+    background: rgba(255, 255, 255, 0.1);
+  }
+  #piulink-app[data-piu-theme="system"] .p-glass-other-devices {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: var(--piu-glass-edge);
+  }
+  #piulink-app[data-piu-theme="system"] .p-status { color: #6ee7b7; }
+  #piulink-app[data-piu-theme="system"] .p-status.offline { color: var(--muted); }
+  #piulink-app[data-piu-theme="system"] .p-status.pending { color: #f6c471; }
+  #piulink-app[data-piu-theme="system"] .p-form-error { color: #f6b2ab; }
+  #piulink-app[data-piu-theme="system"] .p-banner.p-error {
+    background: rgba(163, 76, 73, 0.24);
+    border-color: rgba(246, 178, 171, 0.28);
+    color: #f6b2ab;
+  }
   #piulink-app[data-piu-theme="system"] .p-modal-foot {
     border-top-color: var(--line);
     background: rgba(16, 27, 32, 0.44);
@@ -581,6 +670,51 @@ function openAppsModal(uuid) {
   #piulink-app[data-piu-theme="system"] .p-port-pill {
     background: rgba(144, 195, 205, 0.16);
     color: var(--accent);
+  }
+  #piulink-app[data-piu-theme="system"] #p-window::before { background: rgba(18, 30, 36, 0.72); }
+  #piulink-app[data-piu-theme="system"] #p-modal { background: rgba(24, 38, 46, 0.88); color: var(--ink); }
+  #piulink-app[data-piu-theme="system"] .p-modal-group,
+  #piulink-app[data-piu-theme="system"] .p-hero-card-mobile { background: rgba(34, 52, 60, 0.78); border-color: var(--piu-glass-edge); color: var(--ink); }
+  #piulink-app[data-piu-theme="system"] .p-field,
+  #piulink-app[data-piu-theme="system"] select { background: rgba(18, 30, 36, 0.86); color: var(--ink); border-color: var(--piu-glass-edge); }
+  #piulink-app[data-piu-theme="system"] .p-brand-btn,
+  #piulink-app[data-piu-theme="system"] .p-top-icon,
+  #piulink-app[data-piu-theme="system"] .p-top-new,
+  #piulink-app[data-piu-theme="system"] .p-secondary { background: rgba(255, 255, 255, 0.08); color: var(--ink); border-color: var(--piu-glass-edge); }
+  #piulink-app.p-solid[data-piu-theme="system"] #p-window::before { background: #142228; }
+  #piulink-app.p-solid[data-piu-theme="system"] #p-modal { background: #1c2d34; }
+  #piulink-app.p-solid[data-piu-theme="system"] .p-modal-group,
+  #piulink-app.p-solid[data-piu-theme="system"] .p-hero-card-mobile { background: #22343c; }
+}
+#piulink-app.p-solid[data-piu-theme="dark"] #p-window::before { background: #142228; }
+#piulink-app.p-solid[data-piu-theme="dark"] #p-modal { background: #1c2d34; }
+#piulink-app.p-solid[data-piu-theme="dark"] .p-modal-group,
+#piulink-app.p-solid[data-piu-theme="dark"] .p-hero-card-mobile { background: #22343c; }
+/* 1:1 Toast animation preserving translateX(-50%) centering and safe-area modal inset */
+@keyframes p-toast-in {
+  from { opacity: 0; transform: translate(-50%, 16px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+#piulink-app #p-toast { animation: p-toast-in .18s both; }
+#piulink-app #p-overlay {
+  padding-top: max(12px, calc(10px + var(--safe-top, env(safe-area-inset-top, 0px))));
+  padding-bottom: max(14px, calc(14px + var(--safe-bottom, env(safe-area-inset-bottom, 0px))));
+  padding-left: max(10px, env(safe-area-inset-left, 0px));
+  padding-right: max(10px, env(safe-area-inset-right, 0px));
+}
+#piulink-app #p-topbar,
+#piulink-app #p-home-scroll {
+  padding-left: max(18px, env(safe-area-inset-left, 0px));
+  padding-right: max(18px, env(safe-area-inset-right, 0px));
+}
+@media (prefers-reduced-motion: reduce) {
+  #piulink-app *, #piulink-app *::before, #piulink-app *::after {
+    animation: none !important; transition: none !important;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  #piulink-app #p-window::before, #piulink-app #p-modal, #piulink-app .p-glass-screen {
+    -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
   }
 }
 """
@@ -623,10 +757,12 @@ def add_matte_resource(repo: Path, checkout: Path, app_store: bool = False) -> N
     pattern = r"'\${esc\((.*?)\)}'"
     html, _ = re.subn(pattern, rf"${{iosMatteArg(\1)}}", html)
     # Compact icon buttons need their own labels for VoiceOver and keyboard navigation.
-    if 'class="p-top-new" type="button"' in html:
+    if 'class="p-top-new" type="button"' in html and 'class="p-top-new" type="button" aria-label=' not in html:
         html = html.replace('class="p-top-new" type="button"', 'class="p-top-new" aria-label="新连接" type="button"')
     html = html.replace('class="p-icon-button" type="button" onclick="closeModal()"',
                         'class="p-icon-button" aria-label="关闭" type="button" onclick="closeModal()"')
+    html = html.replace('class="p-icon-button" type="button" onclick="openModal(\'device_actions\')"',
+                        'class="p-icon-button" aria-label="返回" type="button" onclick="openModal(\'device_actions\')"')
     (checkout / "Limelight" / RESOURCE).write_text(html, encoding="utf-8")
     project = checkout / "Moonlight.xcodeproj" / "project.pbxproj"
     content = project.read_text()

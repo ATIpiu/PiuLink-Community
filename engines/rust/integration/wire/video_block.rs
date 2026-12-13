@@ -42,17 +42,16 @@ pub extern "C" fn pl_video_block_plan(
         return false;
     };
     let requested = product.div_ceil(100);
+    let max_parity = 255usize.saturating_sub(data);
+    let target = minimum.min(max_parity);
     let (parity, percentage) = if percentage == 0 {
         (0, 0)
-    } else if minimum > requested {
-        let Some(scaled) = minimum.checked_mul(100) else {
-            return false;
-        };
-        let pct = scaled.saturating_sub(99).div_ceil(data).min(255);
-        let Some(raised) = data.checked_mul(pct) else {
-            return false;
-        };
-        (raised.div_ceil(100), pct)
+    } else if target > requested {
+        let mut pct = (target * 100 - 99).div_ceil(data).min(255);
+        while pct > 0 && (data * pct).div_ceil(100) > max_parity {
+            pct -= 1;
+        }
+        ((data * pct).div_ceil(100), pct)
     } else {
         (requested, percentage)
     };

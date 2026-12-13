@@ -81,9 +81,27 @@ enum SurroundCapture {
         try check(AudioDeviceStart(aggregate, callback), "Start system audio capture")
         defer { AudioDeviceStop(aggregate, callback) }
 
+        var stdinStat = stat()
+        let watchStdin = fstat(STDIN_FILENO, &stdinStat) == 0 && (stdinStat.st_mode & mode_t(S_IFMT)) == mode_t(S_IFIFO)
         var nextCheck = ProcessInfo.processInfo.systemUptime
         var samples = [Float](repeating: 0, count: channels * 960)
         while !buffer.isStopped {
+            if watchStdin {
+                var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+                let ready = poll(&pfd, 1, 0)
+                if ready > 0 {
+                    if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                        break
+                    }
+                    if (pfd.revents & Int16(POLLIN)) != 0 {
+                        var byte: UInt8 = 0
+                        let n = read(STDIN_FILENO, &byte, 1)
+                        if n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN) {
+                            break
+                        }
+                    }
+                }
+            }
             let now = ProcessInfo.processInfo.systemUptime
             if now >= nextCheck {
                 guard self.route() == route,
@@ -156,7 +174,9 @@ enum SurroundCapture {
         let status = result.withUnsafeMutableBytes {
             AudioObjectGetPropertyData(object, &key, 0, nil, &size, $0.baseAddress!)
         }
-        return status == noErr && Int(size) == result.count * stride ? result : nil
+        return status == noErr && size.isMultiple(of: UInt32(stride)) && Int(size) <= result.count * stride
+            ? Array(result.prefix(Int(size) / stride))
+            : nil
     }
 
     private static func string(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
@@ -253,34 +273,60 @@ enum SurroundCapture {
     }
 
     private final class PCMBuffer: @unchecked Sendable {
-        private let lock = NSLock()
+        private static let frameCapacity = 8192
+        private static let frameMask = frameCapacity - 1
+
         private let sourceChannels: Int
         private let order: [Int]
-        private var samples: [Float]
-        private var start = 0
-        private var count = 0
-        private var failure: Failure?
-        private var stopped = false
+        private let channelCount: Int
+        private let samples: UnsafeMutablePointer<Float>
+        private var writeFrame: UInt64 = 0
+        private var readFrame: UInt64 = 0
+        private var errorCode: Int32 = 0
+        private var stoppedFlag: Int32 = 0
 
         init(sourceChannels: Int, order: [Int]) {
             self.sourceChannels = sourceChannels
             self.order = order
-            samples = [Float](repeating: 0, count: order.count * 8192)
+            self.channelCount = order.count
+            let totalSamples = Self.frameCapacity * order.count
+            self.samples = UnsafeMutablePointer<Float>.allocate(capacity: totalSamples)
+            self.samples.initialize(repeating: 0, count: totalSamples)
         }
 
-        func stop() { lock.withLock { stopped = true } }
-        var isStopped: Bool { lock.withLock { stopped } }
+        deinit {
+            samples.deallocate()
+        }
+
+        func stop() {
+            stoppedFlag = 1
+            OSMemoryBarrier()
+        }
+
+        var isStopped: Bool {
+            OSMemoryBarrier()
+            return stoppedFlag != 0
+        }
+
+        private static func failureForCode(_ code: Int32) -> Failure? {
+            switch code {
+            case 1: return Failure(message: "The surround tap changed its audio buffer layout.")
+            case 2: return Failure(message: "The surround tap returned incomplete audio buffers.")
+            case 3: return Failure(message: "The Host could not keep up with the surround tap.")
+            default: return nil
+            }
+        }
 
         func append(_ input: UnsafePointer<AudioBufferList>) {
-            // The hardware callback may never wait for a slow stdout reader.
-            guard lock.try() else { return }
-            defer { lock.unlock() }
-            guard !stopped, failure == nil else { return }
+            // Lock-free SPSC producer: never blocks or acquires locks on the real-time Core Audio IOProc.
+            OSMemoryBarrier()
+            guard stoppedFlag == 0, errorCode == 0 else { return }
             let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
             let interleaved = buffers.count == 1 && buffers[0].mNumberChannels == sourceChannels
             let planar = buffers.count == sourceChannels && buffers.allSatisfy { $0.mNumberChannels == 1 }
             guard interleaved || planar, let first = buffers.first else {
-                failure = Failure(message: "The surround tap changed its audio buffer layout.")
+                errorCode = 1
+                OSMemoryBarrier()
                 return
             }
             let sourceStride = interleaved ? sourceChannels : 1
@@ -289,45 +335,60 @@ enum SurroundCapture {
             guard bytes > 0 else { return }
             guard bytes % bytesPerFrame == 0,
                   buffers.allSatisfy({ $0.mData != nil && $0.mDataByteSize == first.mDataByteSize }) else {
-                failure = Failure(message: "The surround tap returned incomplete audio buffers.")
+                errorCode = 2
+                OSMemoryBarrier()
                 return
             }
             let frames = bytes / bytesPerFrame
-            guard frames <= (samples.count - count) / order.count else {
-                failure = Failure(message: "The Host could not keep up with the surround tap.")
+            let w = writeFrame
+            let r = readFrame
+            let used = Int(w &- r)
+            guard frames <= Self.frameCapacity - used else {
+                errorCode = 3
+                OSMemoryBarrier()
                 return
             }
-            var end = (start + count) % samples.count
-            withUnsafeTemporaryAllocation(of: UnsafePointer<Float>?.self, capacity: order.count) { channels in
-                for position in order.indices {
+            withUnsafeTemporaryAllocation(of: UnsafePointer<Float>?.self, capacity: channelCount) { channels in
+                for position in 0..<channelCount {
                     let channel = order[position]
                     let sound = buffers[interleaved ? 0 : channel].mData!.assumingMemoryBound(to: Float.self)
                     channels[position] = UnsafePointer(sound.advanced(by: interleaved ? channel : 0))
                 }
                 for frame in 0..<frames {
                     let source = frame * sourceStride
-                    for position in order.indices {
-                        samples[end] = channels[position]![source]
-                        end += 1
-                        if end == samples.count { end = 0 }
+                    let slot = Int((w &+ UInt64(frame)) & UInt64(Self.frameMask)) * channelCount
+                    for position in 0..<channelCount {
+                        samples[slot + position] = channels[position]![source]
                     }
                 }
             }
-            count += frames * order.count
+            OSMemoryBarrier()
+            writeFrame = w &+ UInt64(frames)
+            OSMemoryBarrier()
         }
 
         func take(into output: inout [Float]) throws -> Int {
-            try lock.withLock {
-                if let failure { throw failure }
-                let size = min(count, output.count)
-                for index in 0..<size {
-                    output[index] = samples[start]
-                    start += 1
-                    if start == samples.count { start = 0 }
-                }
-                count -= size
-                return size
+            OSMemoryBarrier()
+            if let failure = Self.failureForCode(errorCode) {
+                throw failure
             }
+            let w = writeFrame
+            let r = readFrame
+            let availableFrames = Int(w &- r)
+            let maxFrames = output.count / channelCount
+            let framesToTake = min(availableFrames, maxFrames)
+            guard framesToTake > 0 else { return 0 }
+            for frame in 0..<framesToTake {
+                let slot = Int((r &+ UInt64(frame)) & UInt64(Self.frameMask)) * channelCount
+                let dst = frame * channelCount
+                for position in 0..<channelCount {
+                    output[dst + position] = samples[slot + position]
+                }
+            }
+            OSMemoryBarrier()
+            readFrame = r &+ UInt64(framesToTake)
+            OSMemoryBarrier()
+            return framesToTake * channelCount
         }
     }
 }

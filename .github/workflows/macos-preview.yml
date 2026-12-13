@@ -49,7 +49,7 @@ jobs:
             app="$root/PiuLink.app"
             arch=arm64; if [ "$rid" = osx-x64 ]; then arch=x86_64; fi
             lipo "$app/Contents/MacOS/PiuLink.Mac" -verify_arch "$arch"
-            matte="$app/Contents/Helpers/PiuLinkMatteWebView.dylib"
+            matte="$app/Contents/Frameworks/PiuLinkMatteWebView.dylib"
             lipo "$matte" -verify_arch "$arch"
             codesign --verify --strict "$matte"
             engine="$app/Contents/Helpers/PiuLinkStream.app/Contents/MacOS/PiuLinkStream"

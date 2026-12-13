@@ -54,7 +54,7 @@ public sealed class GameStreamIdentity : IDisposable
             var request = new CertificateRequest("CN=NVIDIA GameStream Client", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
             using var created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddYears(20));
             WriteAtomically(certPath, created.ExportCertificatePem());
-            WriteAtomically(keyPath, rsa.ExportPkcs8PrivateKeyPem());
+            WriteAtomically(keyPath, rsa.ExportPkcs8PrivateKeyPem(), privateFile: true);
         }
         var certificate = X509Certificate2.CreateFromPemFile(certPath, keyPath);
         try
@@ -80,12 +80,27 @@ public sealed class GameStreamIdentity : IDisposable
         }
     }
 
-    private static void WriteAtomically(string path, string contents)
+    private static void WriteAtomically(string path, string contents, bool privateFile = false)
     {
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            File.WriteAllText(temporary, contents);
+            if (privateFile && !OperatingSystem.IsWindows())
+            {
+                using var stream = new FileStream(temporary, new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
+                });
+                using var writer = new StreamWriter(stream, System.Text.Encoding.UTF8);
+                writer.Write(contents);
+            }
+            else
+            {
+                File.WriteAllText(temporary, contents);
+            }
             File.Move(temporary, path, overwrite: true);
         }
         finally { File.Delete(temporary); }

@@ -118,6 +118,7 @@ internal static class UnixQtIdentity
         {
             try { process.Kill(); }
             catch (InvalidOperationException) when (process.HasExited) { }
+            try { Task.WaitAll([stdout, stderr], 500); } catch { }
             throw new IOException("读取 Moonlight 配置超时。");
         }
         var xml = stdout.GetAwaiter().GetResult();

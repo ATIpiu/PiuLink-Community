@@ -73,7 +73,7 @@ internal static class QtCompanionIdentity
     {
         var (certificate, pin) = ReadIdentity(hostId, true);
         fingerprint = pin is null ? null : Convert.ToHexString(SHA256.HashData(pin));
-        return new PairedClient(CreateHandler(certificate, pin), certificate) { Timeout = TimeSpan.FromSeconds(25) };
+        return new PairedClient(CreateHandler(certificate, pin), certificate) { Timeout = TimeSpan.FromSeconds(45) };
     }
 
     internal static HttpClientHandler CreateHandler(X509Certificate2 certificate, byte[]? pin)

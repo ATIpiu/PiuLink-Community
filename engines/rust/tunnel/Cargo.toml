@@ -18,7 +18,7 @@ name = "piulink-update-map"
 path = "src/bin/piulink-update-map.rs"
 
 [dependencies]
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 async-trait = "0.1"
 base64 = "0.22"
 flate2 = "1"
@@ -46,15 +46,14 @@ webrtc-util = { version = "0.17.3", default-features = false, features = ["conn"
 x509-parser = "0.18"
 zeroize = "1"
 
+[target.'cfg(all(unix, not(target_os = "ios")))'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
-libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_IO"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
 
 [target.'cfg(target_os = "ios")'.dependencies]
 # webrtc-util's nix 0.26 needs Apple socket definitions hidden on iOS in libc 0.2.190.

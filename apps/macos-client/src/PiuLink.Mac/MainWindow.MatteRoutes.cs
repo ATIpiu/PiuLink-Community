@@ -99,7 +99,7 @@ public sealed partial class MainWindow
         {
             try
             {
-                var route = CreateAdditionalMacRoute(host, routes, address.Text, label.Text, tunnel.IsChecked == true);
+                var route = CreateAdditionalMacRoute(host, routes, address.Text, label.Text, tunnel.IsChecked == true, EffectiveDefaultPort);
                 routes.Add(route);
                 preferred = route.Id;
                 label.Clear();
@@ -187,15 +187,16 @@ public sealed partial class MainWindow
     }
 
     private static HostConnectionRoute CreateAdditionalMacRoute(HostProfile host, IReadOnlyCollection<HostConnectionRoute> routes,
-        string? address, string? label, bool useP2p)
+        string? address, string? label, bool useP2p, int defaultPort = 48989)
     {
         var raw = address?.Trim() ?? "";
         if (raw.Length > 2048 || label is { Length: > 80 }) throw new ArgumentException("线路地址或名称过长。");
         var invite = HostInvite.Parse(raw);
-        if (invite == null) HostEndpoint.Parse(raw);
+        HostEndpoint? parsedEndpoint = null;
+        if (invite == null) parsedEndpoint = HostEndpoint.Parse(raw, defaultPort);
         else if (HostInvite.Parse(host.InviteLink ?? "") is { } known && known.HostId != invite.HostId)
             throw new ArgumentException("邀请中的主机标识与已保存设备不符。");
-        var target = invite?.Link ?? raw;
+        var target = invite?.Link ?? parsedEndpoint!.MoonlightTarget;
         if (useP2p && (invite is null || invite.IsDirectOnly))
             throw new ArgumentException("P2P 线路需要支持打洞的完整邀请链接。");
         if (routes.Count >= 12) throw new ArgumentException("每台电脑最多保存 12 条附加线路。");
@@ -278,6 +279,12 @@ public sealed partial class MainWindow
 
     private async Task ReadWebWakeMacAsync(HostProfile selected)
     {
+        var wakeTarget = ActiveRoute(selected) is { } preferredRoute &&
+            HostInvite.Parse(preferredRoute.Address) is null
+            ? preferredRoute.Address : selected.Address;
+        var initialEndpoint = HostEndpoint.Parse(wakeTarget, EffectiveDefaultPort);
+        if (IsTunnelEndpoint(initialEndpoint.Host))
+            throw new InvalidOperationException("请在同一局域网用主机的直连地址读取，或手动填写网卡的 MAC 地址。");
         try
         {
             var endpoint = await ResolveHostAsync(selected, lifetime.Token);

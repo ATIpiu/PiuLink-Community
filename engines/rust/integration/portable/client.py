@@ -366,6 +366,120 @@ def windows_input_worker(text):
     return text[:start] + '#include "piulink_client_input_worker.inc"\n\n' + text[end:]
 
 
+def rtsp_video_format_tiers(text):
+    old = """        if ((StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_AV1) && strstr(response.payload, "AV1/90000")) {
+            if ((serverInfo->serverCodecModeSupport & SCM_AV1_HIGH10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_HIGH10_444)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_AV1_HIGH10_444;
+            }
+            else if ((serverInfo->serverCodecModeSupport & SCM_AV1_MAIN10) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_MAIN10)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_AV1_MAIN10;
+            }
+            else if ((serverInfo->serverCodecModeSupport & SCM_AV1_HIGH8_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_HIGH8_444)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_AV1_HIGH8_444;
+            }
+            else {
+                NegotiatedVideoFormat = VIDEO_FORMAT_AV1_MAIN8;
+            }
+        }
+        else if ((StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_H265) && strstr(response.payload, "sprop-parameter-sets=AAAAAU")) {
+            // The RTSP DESCRIBE reply will contain a collection of SDP media attributes that
+            // describe the various supported video stream formats and include the SPS, PPS,
+            // and VPS (if applicable). We will use this information to determine whether the
+            // server can support HEVC. For some reason, they still set the MIME type of the HEVC
+            // format to H264, so we can't just look for the HEVC MIME type. What we'll do instead is
+            // look for the base 64 encoded VPS NALU prefix that is unique to the HEVC bitstream.
+            if ((serverInfo->serverCodecModeSupport & SCM_HEVC_REXT10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_REXT10_444)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_H265_REXT10_444;
+            }
+            else if ((serverInfo->serverCodecModeSupport & SCM_HEVC_MAIN10) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_MAIN10)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_H265_MAIN10;
+            }
+            else if ((serverInfo->serverCodecModeSupport & SCM_HEVC_REXT8_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_REXT8_444)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_H265_REXT8_444;
+            }
+            else {
+                NegotiatedVideoFormat = VIDEO_FORMAT_H265;
+            }
+        }
+        else {
+            if ((serverInfo->serverCodecModeSupport & SCM_H264_HIGH8_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H264_HIGH8_444)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_H264_HIGH8_444;
+            }
+            else {
+                NegotiatedVideoFormat = VIDEO_FORMAT_H264;
+            }
+
+            // Dimensions over 4096 are only supported with HEVC on NVENC
+            if (StreamConfig.width > 4096 || StreamConfig.height > 4096) {
+                Limelog("WARNING: Host PC doesn't support HEVC. Streaming at resolutions above 4K using H.264 will likely fail!\\n");
+            }
+        }"""
+    new = """        bool av1InSdp = (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_AV1) && strstr(response.payload, "AV1/90000");
+        bool hevcInSdp = (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_H265) && strstr(response.payload, "sprop-parameter-sets=AAAAAU");
+        if (av1InSdp && (serverInfo->serverCodecModeSupport & SCM_AV1_HIGH10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_HIGH10_444)) {
+            NegotiatedVideoFormat = VIDEO_FORMAT_AV1_HIGH10_444;
+        }
+        else if (hevcInSdp && (serverInfo->serverCodecModeSupport & SCM_HEVC_REXT10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_REXT10_444)) {
+            NegotiatedVideoFormat = VIDEO_FORMAT_H265_REXT10_444;
+        }
+        else if (av1InSdp && (serverInfo->serverCodecModeSupport & SCM_AV1_MAIN10) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_MAIN10)) {
+            NegotiatedVideoFormat = VIDEO_FORMAT_AV1_MAIN10;
+        }
+        else if (hevcInSdp && (serverInfo->serverCodecModeSupport & SCM_HEVC_MAIN10) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_MAIN10)) {
+            NegotiatedVideoFormat = VIDEO_FORMAT_H265_MAIN10;
+        }
+        else if (av1InSdp && (serverInfo->serverCodecModeSupport & SCM_AV1_HIGH8_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_HIGH8_444)) {
+            NegotiatedVideoFormat = VIDEO_FORMAT_AV1_HIGH8_444;
+        }
+        else if (hevcInSdp && (serverInfo->serverCodecModeSupport & SCM_HEVC_REXT8_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_REXT8_444)) {
+            NegotiatedVideoFormat = VIDEO_FORMAT_H265_REXT8_444;
+        }
+        else if ((serverInfo->serverCodecModeSupport & SCM_H264_HIGH8_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H264_HIGH8_444)) {
+            NegotiatedVideoFormat = VIDEO_FORMAT_H264_HIGH8_444;
+        }
+        else if (av1InSdp) {
+            NegotiatedVideoFormat = VIDEO_FORMAT_AV1_MAIN8;
+        }
+        else if (hevcInSdp) {
+            NegotiatedVideoFormat = VIDEO_FORMAT_H265;
+        }
+        else {
+            NegotiatedVideoFormat = VIDEO_FORMAT_H264;
+            // Dimensions over 4096 are only supported with HEVC on NVENC
+            if (StreamConfig.width > 4096 || StreamConfig.height > 4096) {
+                Limelog("WARNING: Host PC doesn't support HEVC. Streaming at resolutions above 4K using H.264 will likely fail!\\n");
+            }
+        }"""
+    if old in text:
+        return once(text, old, new)
+    return text
+
+
+def input_utf8_flush(text):
+    old = """                // Use the original packet as a template and fixup to send one code point at a time
+                splitPacket = *holder;
+                splitPacket.packet.unicode.header.size = BE32(sizeof(uint32_t) + codePointLength);
+                memcpy(splitPacket.packet.unicode.text, &holder->packet.unicode.text[i], codePointLength);
+
+                // Encrypt and send the split packet
+                if (!sendInputPacket(&splitPacket, i + 1 < totalLength)) {"""
+    new = """                if (i + codePointLength > totalLength) {
+                    Limelog("Truncated unicode code point at offset %u\\n", i);
+                    break;
+                }
+
+                // Use the original packet as a template and fixup to send one code point at a time
+                splitPacket = *holder;
+                splitPacket.packet.unicode.header.size = BE32(sizeof(uint32_t) + codePointLength);
+                memcpy(splitPacket.packet.unicode.text, &holder->packet.unicode.text[i], codePointLength);
+
+                // Encrypt and send the split packet
+                if (!sendInputPacket(&splitPacket, i + codePointLength < totalLength)) {"""
+    if old in text:
+        return once(text, old, new)
+    return text
+
+
 def integrate(src, platform):
     here = Path(__file__).resolve().parent
     replacements = {"RtpVideoQueue.h": frame_header, "RtpVideoQueue.c": video, "RtpAudioQueue.c": audio, "ByteBuffer.c": lambda _: '#include "ByteBuffer.h"\n'}
@@ -374,18 +488,76 @@ def integrate(src, platform):
     if platform != "harmony":
         replacements["RtspParser.c"] = parser
     if platform == "ios":
-        replacements["RtspConnection.c"] = opus_sdp
+        replacements["RtspConnection.c"] = lambda text: opus_sdp(rtsp_video_format_tiers(text))
+        replacements["InputStream.c"] = input_utf8_flush
+    elif platform in ("macos", "linux"):
+        replacements["RtspConnection.c"] = rtsp_video_format_tiers
+        replacements["InputStream.c"] = input_utf8_flush
+    elif platform == "harmony":
+        replacements["InputStream.c"] = input_utf8_flush
     if platform in ("macos", "linux"):
         def unix_control_extension(text):
             if "LiSendPiuLinkControl(" in text:
                 return text
+            text = once(
+                text,
+                '#include "Limelight-internal.h"\n',
+                '#include "Limelight-internal.h"\n#include <pthread.h>\nstatic pthread_mutex_t plControlExtMutex = PTHREAD_MUTEX_INITIALIZER;\nstatic bool plControlExtActive = false;\nstatic int32_t plControlAcks[5] = {-1, -1, -1, -1, -1};\n',
+            )
+            text = once(
+                text,
+                "int stopControlStream(void) {\n    stopping = true;\n",
+                "int stopControlStream(void) {\n    pthread_mutex_lock(&plControlExtMutex);\n    plControlExtActive = false;\n    for (int i = 0; i < 5; i++) plControlAcks[i] = -1;\n    stopping = true;\n    pthread_mutex_unlock(&plControlExtMutex);\n",
+            )
+            text = once(
+                text,
+                "    return 0;\n}\n\nbool LiGetCurrentHostDisplayHdrMode(void) {",
+                "    pthread_mutex_lock(&plControlExtMutex);\n    for (int i = 0; i < 5; i++) plControlAcks[i] = -1;\n    plControlExtActive = true;\n    pthread_mutex_unlock(&plControlExtMutex);\n    return 0;\n}\n\nbool LiGetCurrentHostDisplayHdrMode(void) {",
+            )
+            ack_anchor = "            // Process client callbacks in a separate thread\n            if (needsAsyncCallback(ctlHdr->type)) {"
+            if ack_anchor in text:
+                text = once(
+                    text,
+                    ack_anchor,
+                    """            if (ctlHdr->type == 0x55A1 && packetLength >= (int)(sizeof(*ctlHdr) + 8)) {
+                uint32_t rawOp = 0, rawVal = 0;
+                memcpy(&rawOp, (const uint8_t*)ctlHdr + sizeof(*ctlHdr), sizeof(rawOp));
+                memcpy(&rawVal, (const uint8_t*)ctlHdr + sizeof(*ctlHdr) + 4, sizeof(rawVal));
+                uint32_t op = LE32(rawOp);
+                int32_t val = (int32_t)LE32(rawVal);
+                if (op < 5) {
+                    pthread_mutex_lock(&plControlExtMutex);
+                    plControlAcks[op] = val;
+                    pthread_mutex_unlock(&plControlExtMutex);
+                }
+            }
+
+""" + ack_anchor,
+                )
             return text + """
 int LiSendPiuLinkControl(int operation, int value) {
-    if (operation < 0 || operation > 4 || !encryptedControlStream || !IS_SUNSHINE()) {
+    if (operation < 0 || operation > 4 || !IS_SUNSHINE()) {
+        return -1;
+    }
+    pthread_mutex_lock(&plControlExtMutex);
+    if (!plControlExtActive || stopping || !encryptedControlStream || peer == NULL || client == NULL) {
+        pthread_mutex_unlock(&plControlExtMutex);
         return -1;
     }
     uint32_t payload[2] = { LE32((uint32_t)operation), LE32((uint32_t)value) };
-    return sendMessageAndForget(0x55A0, sizeof(payload), payload, 0, ENET_PACKET_FLAG_RELIABLE, false) ? 0 : -1;
+    int rc = sendMessageAndForget(0x55A0, sizeof(payload), payload, 0, ENET_PACKET_FLAG_RELIABLE, false) ? 0 : -1;
+    pthread_mutex_unlock(&plControlExtMutex);
+    return rc;
+}
+
+int LiGetPiuLinkControlAck(int operation) {
+    if (operation < 0 || operation > 4) {
+        return -1;
+    }
+    pthread_mutex_lock(&plControlExtMutex);
+    int32_t val = plControlAcks[operation];
+    pthread_mutex_unlock(&plControlExtMutex);
+    return (int)val;
 }
 """
         replacements["ControlStream.c"] = unix_control_extension

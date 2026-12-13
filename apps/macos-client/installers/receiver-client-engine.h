@@ -25,6 +25,7 @@ void piulinkCompleteVideoFrame(VIDEO_FRAME_HANDLE, int);
 void piulinkWakeWaitForVideoFrame();
 void piulinkRequestIdrFrame();
 extern "C" int piulinkSendPiuLinkControl(int operation, int value);
+extern "C" int piulinkGetPiuLinkControlAck(int operation);
 bool piulinkGetEstimatedRttInfo(uint32_t*, uint32_t*);
 int piulinkSendMouseMoveEvent(short, short);
 int piulinkSendMousePositionEvent(short, short, short, short);

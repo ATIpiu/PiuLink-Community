@@ -12,6 +12,32 @@ pub struct UpnpLease {
     pub protocol: &'static str,
 }
 
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    let is_cgnat = a == 100 && (64..=127).contains(&b);
+    let is_benchmark_or_fake = a == 198 && matches!(b, 18 | 19);
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && a < 240
+        && !is_cgnat
+        && !is_benchmark_or_fake
+}
+
+fn same_lan_origin(url_str: &str, expected_ip: Ipv4Addr) -> Option<String> {
+    let parsed = url::Url::parse(url_str).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    match parsed.host()? {
+        url::Host::Ipv4(ip) if ip == expected_ip => Some(parsed.to_string()),
+        _ => None,
+    }
+}
+
 pub async fn try_map_port(
     factory: &dyn UdpSocketFactory,
     local_ip: Ipv4Addr,
@@ -39,7 +65,7 @@ pub async fn try_map_port(
         };
         let pmp_fut = async {
             if let Some(gw_ip) = gw {
-                try_nat_pmp(gw_ip, internal_port).await
+                try_nat_pmp(gw_ip, local_ip, internal_port).await
             } else {
                 None
             }
@@ -78,22 +104,27 @@ pub async fn try_map_port(
     .flatten()
 }
 
-async fn try_nat_pmp(gw: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
-    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+async fn try_nat_pmp(gw: Ipv4Addr, local_ip: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
+    let sock = UdpSocket::bind(SocketAddr::from((local_ip, 0))).await.ok()?;
     let target = SocketAddr::new(IpAddr::V4(gw), 5351);
 
     let ext_req = [0u8, 0u8];
     sock.send_to(&ext_req, target).await.ok()?;
     let mut buf = [0u8; 64];
-    let (n, _) = tokio::time::timeout(Duration::from_millis(250), sock.recv_from(&mut buf))
+    let (n, src) = tokio::time::timeout(Duration::from_millis(250), sock.recv_from(&mut buf))
         .await
         .ok()?
         .ok()?;
-    if n < 12 || buf[0] != 0 || buf[1] != 128 || u16::from_be_bytes([buf[2], buf[3]]) != 0 {
+    if src != target
+        || n < 12
+        || buf[0] != 0
+        || buf[1] != 128
+        || u16::from_be_bytes([buf[2], buf[3]]) != 0
+    {
         return None;
     }
     let ext_ip = Ipv4Addr::new(buf[8], buf[9], buf[10], buf[11]);
-    if ext_ip.is_private() || ext_ip.is_loopback() || ext_ip.is_unspecified() {
+    if !is_public_ipv4(ext_ip) {
         return None;
     }
 
@@ -105,15 +136,21 @@ async fn try_nat_pmp(gw: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
     map_req[8..12].copy_from_slice(&300u32.to_be_bytes());
     sock.send_to(&map_req, target).await.ok()?;
 
-    let (n, _) = tokio::time::timeout(Duration::from_millis(250), sock.recv_from(&mut buf))
+    let (n, src) = tokio::time::timeout(Duration::from_millis(250), sock.recv_from(&mut buf))
         .await
         .ok()?
         .ok()?;
-    if n < 16 || buf[0] != 0 || buf[1] != 129 || u16::from_be_bytes([buf[2], buf[3]]) != 0 {
+    if src != target
+        || n < 16
+        || buf[0] != 0
+        || buf[1] != 129
+        || u16::from_be_bytes([buf[2], buf[3]]) != 0
+    {
         return None;
     }
     let ext_port = u16::from_be_bytes([buf[10], buf[11]]);
-    if ext_port == 0 {
+    let lifetime = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    if ext_port == 0 || lifetime == 0 {
         return None;
     }
     Some(UpnpLease {
@@ -147,16 +184,29 @@ async fn try_pcp(gw: Ipv4Addr, local_ip: Ipv4Addr, internal_port: u16) -> Option
 
     sock.send_to(&req, target).await.ok()?;
     let mut resp = [0u8; 96];
-    let (n, _) = tokio::time::timeout(Duration::from_millis(300), sock.recv_from(&mut resp))
+    let (n, src) = tokio::time::timeout(Duration::from_millis(300), sock.recv_from(&mut resp))
         .await
         .ok()?
         .ok()?;
-    if n < 60 || resp[0] != 2 || resp[1] != 0x81 || resp[3] != 0 || resp[24..36] != nonce {
+    if src != target
+        || n < 60
+        || resp[0] != 2
+        || resp[1] != 0x81
+        || resp[3] != 0
+        || resp[24..36] != nonce
+    {
         return None;
     }
+    let lifetime = u32::from_be_bytes([resp[4], resp[5], resp[6], resp[7]]);
     let ext_port = u16::from_be_bytes([resp[42], resp[43]]);
+    if lifetime == 0
+        || ext_port == 0
+        || resp[44..56] != [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+    {
+        return None;
+    }
     let ext_ip = Ipv4Addr::new(resp[56], resp[57], resp[58], resp[59]);
-    if ext_port == 0 || ext_ip.is_private() || ext_ip.is_unspecified() || ext_ip.is_loopback() {
+    if !is_public_ipv4(ext_ip) {
         return None;
     }
     Some(UpnpLease {
@@ -180,18 +230,23 @@ fn try_upnp_igd(local_ip: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
     }
 
     let mut buf = [0u8; 2048];
-    let mut location = None;
+    let mut location: Option<(String, Ipv4Addr)> = None;
     for _ in 0..4 {
-        let Ok((n, _)) = sock.recv_from(&mut buf) else {
+        let Ok((n, src)) = sock.recv_from(&mut buf) else {
             break;
         };
+        let IpAddr::V4(src_ip) = src.ip() else {
+            continue;
+        };
+        if !src_ip.is_private() {
+            continue;
+        }
         let text = String::from_utf8_lossy(&buf[..n]);
         for line in text.lines() {
             if let Some((k, v)) = line.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("location") {
-                    let url = v.trim().to_owned();
-                    if url.starts_with("http://") {
-                        location = Some(url);
+                    if let Some(validated) = same_lan_origin(v.trim(), src_ip) {
+                        location = Some((validated, src_ip));
                         break;
                     }
                 }
@@ -201,9 +256,11 @@ fn try_upnp_igd(local_ip: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
             break;
         }
     }
-    let location = location?;
+    let (location, router_ip) = location?;
 
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .proxy(None)
         .timeout_global(Some(Duration::from_millis(400)))
         .build()
         .into();
@@ -219,7 +276,14 @@ fn try_upnp_igd(local_ip: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
 
     let (service_type, control_path) = find_igd_control_url(&desc_xml)?;
     let base = extract_xml_tag(&desc_xml, "URLBase");
-    let control_url = resolve_relative_url(base.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&location), &control_path)?;
+    let raw_control_url = resolve_relative_url(
+        base.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&location),
+        &control_path,
+    )?;
+    let control_url = same_lan_origin(&raw_control_url, router_ip)?;
 
     let add_soap = format!(
         r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:AddPortMapping xmlns:u="{service_type}"><NewRemoteHost></NewRemoteHost><NewExternalPort>{internal_port}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>{internal_port}</NewInternalPort><NewInternalClient>{local_ip}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>PiuLink</NewPortMappingDescription><NewLeaseDuration>300</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>"#
@@ -259,7 +323,7 @@ fn try_upnp_igd(local_ip: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
         .trim()
         .parse()
         .ok()?;
-    if ext_ip.is_private() || ext_ip.is_unspecified() || ext_ip.is_loopback() {
+    if !is_public_ipv4(ext_ip) {
         return None;
     }
     Some(UpnpLease {

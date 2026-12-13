@@ -104,7 +104,17 @@ static const char PLFilePickerDelegateKey = 0;
     state.status = status;
     [status addAction:[UIAlertAction actionWithTitle:PLClientText(@"Cancel", @"取消")
         style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) { [state.progress cancel]; }]];
-    [self.owner presentViewController:status animated:YES completion:nil];
+    __block BOOL presentingStatus = NO;
+    __block dispatch_block_t pendingDismiss = nil;
+    [self.owner presentViewController:status animated:YES completion:^{
+        presentingStatus = NO;
+        if (pendingDismiss) {
+            dispatch_block_t run = pendingDismiss;
+            pendingDismiss = nil;
+            run();
+        }
+    }];
+    presentingStatus = status.isBeingPresented;
     NSString *deviceName = UIDevice.currentDevice.name;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
@@ -117,12 +127,14 @@ static const char PLFilePickerDelegateKey = 0;
         __block NSString *transferError = nil;
         if (companionPort && PLFileSendActive((__bridge void *)state)) {
             BOOL scoped = [url startAccessingSecurityScopedResource];
+            NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
             @try {
-                NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+                state.progress.cancellationHandler = ^{ [coordinator cancel]; };
+                if (state.progress.isCancelled) [coordinator cancel];
                 [coordinator coordinateReadingItemAtURL:url options:0 error:&error byAccessor:^(NSURL *readableURL) {
                     if (!readableURL.isFileURL || !PLFileSendActive((__bridge void *)state)) return;
                     char *rawError = NULL;
-                    transferResult = pl_mobile_send_file(address.UTF8String, companionPort, state.initialTunnelPort,
+                    transferResult = pl_mobile_send_file(normalized.UTF8String, companionPort, state.initialTunnelPort,
                         self.serverCertificate.bytes, self.serverCertificate.length, certificate.bytes, certificate.length,
                         key.bytes, key.length, deviceName.UTF8String, readableURL.fileSystemRepresentation,
                         PLFileSendActive, PLFileSendProgress, (__bridge void *)state, &rawError);
@@ -132,6 +144,7 @@ static const char PLFilePickerDelegateKey = 0;
                     }
                 }];
             } @finally {
+                state.progress.cancellationHandler = nil;
                 if (scoped) [url stopAccessingSecurityScopedResource];
             }
         }
@@ -150,11 +163,15 @@ static const char PLFilePickerDelegateKey = 0;
                                   PLClientText(@"The paired file receiver is unavailable.", @"已配对的文件接收端不可用。")];
                 }
             };
-            id<UIViewControllerTransitionCoordinator> transition = status.transitionCoordinator;
-            if (status.isBeingDismissed && [transition animateAlongsideTransition:nil
-                completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> context) { finish(); }]) return;
-            if (status.presentingViewController) [status dismissViewControllerAnimated:YES completion:finish];
-            else finish();
+            dispatch_block_t dismissAndFinish = ^{
+                id<UIViewControllerTransitionCoordinator> transition = status.transitionCoordinator;
+                if (status.isBeingDismissed && [transition animateAlongsideTransition:nil
+                    completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> context) { finish(); }]) return;
+                if (status.presentingViewController) [status dismissViewControllerAnimated:YES completion:finish];
+                else finish();
+            };
+            if (presentingStatus) pendingDismiss = dismissAndFinish;
+            else dismissAndFinish();
         });
     });
 }
@@ -165,6 +182,9 @@ static const char PLFilePickerDelegateKey = 0;
         if (url) [self sendURL:url];
         if (self.owner) objc_setAssociatedObject(self.owner, &PLFilePickerDelegateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     };
+    id<UIViewControllerTransitionCoordinator> transition = controller.transitionCoordinator;
+    if (controller.isBeingDismissed && [transition animateAlongsideTransition:nil
+        completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> context) { begin(); }]) return;
     if (controller.presentingViewController) [controller dismissViewControllerAnimated:YES completion:begin];
     else begin();
 }

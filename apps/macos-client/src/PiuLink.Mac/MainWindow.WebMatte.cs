@@ -26,6 +26,8 @@ public sealed partial class MainWindow
     private object? webPrompt;
     private TaskCompletionSource<(string? Password, bool Once)?>? webPromptResult;
     private bool webPromptOwnerAllowed;
+    private string webAuthorizationPreviousModal = "";
+    private CancellationTokenSource? webAuthorizationWait;
     private Guid? webVerifiedAppHostId;
     private string? webAppsError;
     private object? webHostTrusted;
@@ -99,6 +101,7 @@ public sealed partial class MainWindow
                  currentStatus.StartsWith("已移除", StringComparison.Ordinal) ||
                  currentStatus.StartsWith("已发现", StringComparison.Ordinal) ||
                  currentStatus.StartsWith("已导出", StringComparison.Ordinal) ||
+                 currentStatus.StartsWith("已发送", StringComparison.Ordinal) ||
                  currentStatus.StartsWith("已向", StringComparison.Ordinal) ||
                  currentStatus.StartsWith("更新", StringComparison.Ordinal))
                 ? currentStatus : "",
@@ -139,7 +142,7 @@ public sealed partial class MainWindow
             AppStore = IsAppStoreBuild,
             Theme = NormalizeMacTheme(appearance.Theme),
             Transparent = !Classes.Contains("matte-solid"),
-            ReducedMotion = appearance.ReducedMotion,
+            ReducedMotion = appearance.ReducedMotion || MacPageMotion.ReduceMotion(),
             IsMac = OperatingSystem.IsMacOS(),
             MachineName = System.Net.Dns.GetHostName(),
             DefaultPort = HostEndpoint.DefaultSunshineHttpPort,
@@ -245,11 +248,18 @@ public sealed partial class MainWindow
         if (action == "cancel-startup")
         {
             macStartup?.Cancel();
+            webAuthorizationWait?.Cancel();
             return;
         }
 
         if (action == "close")
         {
+            if (webModal == "authorization" && webPrompt != null && webPromptResult == null)
+            {
+                macStartup?.Cancel();
+                webAuthorizationWait?.Cancel();
+                webPrompt = null;
+            }
             if (webMenu != null) { webMenu = null; RefreshWebMatte(); }
             else OpenWebModal("");
             return;
@@ -257,7 +267,9 @@ public sealed partial class MainWindow
         if (busy && action is not ("about" or "minimize" or "maximize" or "quit" or
             "disconnect-stream" or "live-drawer" or "live-stream-mode" or "live-command" or
             "settings" or "host-settings" or "settings-scope" or "host-settings-action" or
-            "host-disconnect-session" or "host-approval-allow" or "host-approval-trust" or "host-approval-ignore"))
+            "host-disconnect-session" or "host-approval-allow" or "host-approval-trust" or "host-approval-ignore" or
+            "appearance" or "link" or "open-website" or "open-updates" or "diagnostics" or "export-skill" or
+            "refresh-logs" or "copy-logs" or "open-log-dir" or "clear-logs" or "logs" or "host-invite-view"))
             return;
         try
         {
@@ -277,19 +289,24 @@ public sealed partial class MainWindow
                     await RefreshWebHostSettingsAsync();
                     return;
                 case "settings-scope":
+                    webFormError = "";
                     webSettingsScope = !IsAppStoreBuild && Text("scope") == "host" ? "host" : "client";
                     if (webSettingsScope == "host") await RefreshWebHostSettingsAsync();
                     else RefreshWebMatte();
                     return;
                 case "host-settings-action":
                     if (IsAppStoreBuild) return;
+                    webFormError = "";
                     if (runMacHostSettingsAction != null && Text("cmd") is { Length: > 0 } hostCmd)
                     {
                         bool? hostFlag = command.TryGetProperty("flag", out var hf) && hf.ValueKind is JsonValueKind.True or JsonValueKind.False
                             ? hf.GetBoolean()
                             : null;
                         await runMacHostSettingsAction(hostCmd, Text("value"), hostFlag);
-                        await RefreshWebHostSettingsAsync();
+                        if (webModal == "settings" && webSettingsScope == "host")
+                            await RefreshWebHostSettingsAsync();
+                        else
+                            RefreshWebMatte();
                     }
                     return;
                 case "open-updates":
@@ -406,7 +423,8 @@ public sealed partial class MainWindow
                     }
                     return;
                 case "paste":
-                    var clipboardText = await Clipboard!.TryGetTextAsync();
+                    if (Clipboard == null) return;
+                    var clipboardText = await Clipboard.TryGetTextAsync();
                     if (!string.IsNullOrWhiteSpace(clipboardText))
                     {
                         webInputAddress = clipboardText.Trim();
@@ -419,12 +437,18 @@ public sealed partial class MainWindow
                     {
                         Title = "选择邀请二维码图片", AllowMultiple = false, FileTypeFilter = [FilePickerFileTypes.ImageAll],
                     });
-                    if (files.FirstOrDefault()?.TryGetLocalPath() is { } file)
+                    try
                     {
-                        try { webInputAddress = await ReadMacInviteQrAsync(file, lifetime.Token); webInputRevision++; }
-                        finally { foreach (var chosen in files) chosen.Dispose(); }
-                        RefreshWebMatte();
+                        if (files.FirstOrDefault() is { } picked)
+                        {
+                            if (picked.TryGetLocalPath() is not { } file)
+                                throw new IOException("无法读取所选图片的本地路径。");
+                            webInputAddress = await ReadMacInviteQrAsync(file, lifetime.Token);
+                            webInputRevision++;
+                            RefreshWebMatte();
+                        }
                     }
+                    finally { foreach (var chosen in files) chosen.Dispose(); }
                     return;
                 case "history":
                     Guid? historyHostId = Guid.TryParse(Text("id"), out var parsedHistoryHostId) ? parsedHistoryHostId : null;
@@ -494,7 +518,7 @@ public sealed partial class MainWindow
                     return;
                 case "open-log-dir":
                     Directory.CreateDirectory(LocalLog.DirectoryPath);
-                    await Launcher.LaunchUriAsync(new Uri("file://" + LocalLog.DirectoryPath));
+                    await Launcher.LaunchUriAsync(new Uri(LocalLog.DirectoryPath));
                     return;
                 case "clear-logs":
                     LocalLog.Clear();
@@ -509,7 +533,8 @@ public sealed partial class MainWindow
                     await ExportDiagnoseSkillAsync();
                     return;
                 case "updates":
-                    if (!IsAppStoreBuild) macWebUpdateButton?.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    if (!IsAppStoreBuild && macWebUpdateButton is { IsEnabled: true } updBtn && !updateInProgress)
+                        updBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     return;
                 case "open-update":
                     if (!IsAppStoreBuild) OpenPreparedUpdate();
@@ -546,6 +571,7 @@ public sealed partial class MainWindow
                     }
                     return;
                 case "disconnect-stream":
+                    if (webModal == "live-stream") OpenWebModal("");
                     DisconnectActiveClientStream();
                     return;
                 case "host-disconnect-session":
@@ -661,7 +687,7 @@ public sealed partial class MainWindow
                         var host = SelectedHost();
                         var routes = (host.ConnectionRoutes ?? []).ToList();
                         bool preferP2p = command.TryGetProperty("tunnel", out var tunnel) && tunnel.ValueKind == JsonValueKind.True;
-                        var route = CreateAdditionalMacRoute(host, routes, Text("address"), Text("name"), preferP2p);
+                        var route = CreateAdditionalMacRoute(host, routes, Text("address"), Text("name"), preferP2p, EffectiveDefaultPort);
                         routes.Add(route);
                         await SaveRouteProfileAsync(host with { ConnectionRoutes = routes.ToArray() });
                     });
@@ -719,10 +745,16 @@ public sealed partial class MainWindow
             }
         }
         catch (OperationCanceledException) when (closed) { }
-        catch (Exception error) when (error is IOException or ArgumentException or FormatException or InvalidOperationException or UnauthorizedAccessException)
+        catch (Exception error) when (error is IOException or ArgumentException or FormatException or InvalidOperationException or UnauthorizedAccessException or TimeoutException or HttpRequestException or System.ComponentModel.Win32Exception or JsonException or OperationCanceledException)
         {
             webFormError = error.Message;
             status.Text = "未完成：" + error.Message;
+        }
+        catch (Exception error)
+        {
+            webFormError = error.Message;
+            status.Text = "未完成：" + error.Message;
+            _ = LocalLog.WriteAsync($"WebMatte action failed: {error}");
         }
         finally { RefreshWebMatte(); }
     }
@@ -750,6 +782,7 @@ public sealed partial class MainWindow
     private void ShowWebAuthorizationWaiting(string fingerprint, bool once)
     {
         if (!CanShowWebMattePrompt) return;
+        if (webModal != "authorization") webAuthorizationPreviousModal = webModal;
         webPrompt = new
         {
             Host = SelectedHost().DisplayName,
@@ -767,8 +800,10 @@ public sealed partial class MainWindow
     private void ClearWebAuthorizationWaiting()
     {
         if (webPromptResult != null || webModal != "authorization") return;
+        string restore = webAuthorizationPreviousModal;
+        webAuthorizationPreviousModal = "";
         webPrompt = null;
-        OpenWebModal("");
+        OpenWebModal(webMatte?.NeedsRetry == true ? "" : restore);
     }
 
     private async Task<(string? Password, bool Once)?> AskWebPromptAsync(string modal, object prompt, bool canRequestOwner)

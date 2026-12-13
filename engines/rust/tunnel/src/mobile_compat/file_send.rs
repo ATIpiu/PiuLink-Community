@@ -85,10 +85,11 @@ pub(crate) fn send(
     mut progress: impl FnMut(u64, u64),
 ) -> Result<(), FileSendError> {
     send_active(&active)?;
-    let is_loopback = request
-        .host
-        .parse::<IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback());
+    let normalized_host = request.host.trim().trim_matches(['[', ']']);
+    let is_loopback = normalized_host.eq_ignore_ascii_case("localhost")
+        || normalized_host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
     let tunnel_port = match (request.tunnel_file_port, is_loopback) {
         (0, false) => None,
         (port, true)
@@ -126,12 +127,16 @@ pub(crate) fn send(
     let (config, client_der) =
         pinned_tls_config(&pin, request.client_certificate_pem, request.client_key_pem)?;
     let device_id = format!("ios-{}", hex_upper(&Sha256::digest(client_der)));
-    let device_name: String = request
-        .device_name
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(64)
-        .collect();
+    let mut device_name = String::new();
+    let mut utf16_units = 0usize;
+    for character in request.device_name.chars().filter(|character| !character.is_control()) {
+        let len = character.len_utf16();
+        if utf16_units + len > 80 {
+            break;
+        }
+        device_name.push(character);
+        utf16_units += len;
+    }
     let body = serde_json::to_vec(&FileGrantRequest {
         device_id: &device_id,
         device_name: if device_name.trim().is_empty() {
@@ -144,7 +149,7 @@ pub(crate) fn send(
     })
     .map_err(|_| "Could not prepare the file transfer request.")?;
     let response = pinned_http_call(
-        request.host,
+        normalized_host,
         request.companion_port,
         &pin,
         request.client_certificate_pem,
@@ -182,7 +187,7 @@ pub(crate) fn send(
     }
 
     let socket = connect_tcp(
-        request.host,
+        normalized_host,
         tunnel_port.unwrap_or(grant.port),
         Duration::from_secs(4),
     )
@@ -226,9 +231,19 @@ pub(crate) fn send(
         send_active(&active)?;
         return Err("The file transfer stopped before sending the complete file.".into());
     }
-    // The TLS writer has accepted every byte. A flush failure can leave the receiver
-    // with the whole file and no way to return the receipt.
-    stream.flush().map_err(|_| FileSendError::SaveUnconfirmed)?;
+    // Every plaintext byte has been encrypted and flushed out of rustls's user-space buffer.
+    // Refresh the deadline before calling TcpStream::flush so a slow final chunk cannot trip
+    // a spurious timeout, and fall through to the in-flight receipt grace check if cancelled.
+    stream.sock.deadline = Instant::now() + IDLE;
+    if let Err(error) = stream.flush() {
+        if stream.conn.wants_write() {
+            send_active(&active)?;
+            return Err("The file transfer stopped before sending the complete file.".into());
+        }
+        if error.kind() != io::ErrorKind::ConnectionAborted || active() {
+            return Err(FileSendError::SaveUnconfirmed);
+        }
+    }
     progress(size, size);
 
     stream.sock.deadline = Instant::now() + SAVE_TIMEOUT;
@@ -248,6 +263,18 @@ pub(crate) fn send(
         (Ok(()), [0]) => Err("The host did not save the selected file.".into()),
         _ => Err(FileSendError::SaveUnconfirmed),
     }
+}
+
+fn flush_tls(stream: &mut StreamOwned<ClientConnection, TransferSocket<'_>>) -> io::Result<()> {
+    while stream.conn.wants_write() {
+        match stream.conn.write_tls(&mut stream.sock) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn write_payload(
@@ -270,6 +297,7 @@ fn write_payload(
     stream.write_all(device.as_bytes())?;
     stream.write_all(token.as_bytes())?;
     stream.write_all(name.as_bytes())?;
+    flush_tls(stream)?;
     let mut chunk = [0; 65536];
     let mut sent = 0;
     let mut reported = Instant::now();
@@ -278,6 +306,7 @@ fn write_payload(
         file.read_exact(&mut chunk[..length])?;
         stream.sock.deadline = Instant::now() + IDLE;
         stream.write_all(&chunk[..length])?;
+        flush_tls(stream)?;
         sent += length as u64;
         if sent < size && reported.elapsed() >= POLL {
             progress(sent, size);

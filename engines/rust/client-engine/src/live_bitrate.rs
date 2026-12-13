@@ -24,7 +24,19 @@ pub(crate) struct LiveBitrate {
 }
 
 impl LiveBitrate {
+    #[cfg(test)]
     pub fn new(width: i32, height: i32, fps: i32, cap: i32, tuning: i32) -> Option<Self> {
+        Self::new_for_route(width, height, fps, cap, tuning, true)
+    }
+
+    pub fn new_for_route(
+        width: i32,
+        height: i32,
+        fps: i32,
+        cap: i32,
+        tuning: i32,
+        slash_initial: bool,
+    ) -> Option<Self> {
         if cap < MIN_BITRATE_KBPS || !(0..=2).contains(&tuning) {
             return None;
         }
@@ -38,8 +50,16 @@ impl LiveBitrate {
             tuning,
             false,
         );
-        let cap = cap.min((budgets >> 32) as i32);
-        let initial = (budgets as u32 as i32).min(cap);
+        let effective_cap = if slash_initial {
+            cap.min((budgets >> 32) as i32)
+        } else {
+            cap
+        };
+        let initial = if slash_initial {
+            (budgets as u32 as i32).min(effective_cap)
+        } else {
+            effective_cap
+        };
         let mut feedback = [0; FEEDBACK_STATE_BYTES];
         // The wire API initializes and updates the complete, owned buffer.
         unsafe {
@@ -48,13 +68,13 @@ impl LiveBitrate {
                 feedback.len(),
                 false,
                 initial,
-                cap,
+                effective_cap,
                 tuning == 1,
             );
         }
         Some(Self {
             feedback,
-            cap,
+            cap: effective_cap,
             initial,
             applied: 0,
             pending: None,
@@ -112,17 +132,38 @@ impl LiveBitrate {
         Some(command)
     }
 
+    pub fn is_pending(&self, op: i32) -> bool {
+        self.pending.is_some_and(|(expected, _)| expected == op)
+    }
+
+    pub fn cancel_pending(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn note_manual_set(&mut self, kbps: i32) {
+        if (500..=500_000).contains(&kbps) {
+            if kbps > self.cap {
+                self.cap = kbps;
+            }
+            self.applied = kbps;
+            self.pending = None;
+            self.unavailable = false;
+        }
+    }
+
     pub fn acknowledge(&mut self, op: i32, kbps: i32) {
         if !self.pending.is_some_and(|(expected, _)| expected == op) {
             return;
         }
         self.pending = None;
         if !(500..=500_000).contains(&kbps) {
-            self.unavailable = true;
-            eprintln!("PiuLink live bitrate control unavailable: host returned no encoder rate");
+            if self.applied == 0 {
+                self.unavailable = true;
+                eprintln!("PiuLink live bitrate control unavailable: host returned no encoder rate");
+            }
             return;
         }
-        self.applied = kbps;
+        self.applied = kbps.min(self.cap);
         eprintln!("PiuLink live bitrate host confirmed {kbps} kbps (operation {op})");
     }
 }

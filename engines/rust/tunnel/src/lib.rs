@@ -35,7 +35,7 @@ use std::{
 use time::OffsetDateTime;
 use tokio::sync::{mpsc as asynchronous, oneshot};
 use webrtc_util::Conn;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const FILE_TRANSFER_PORT: u16 = 48012;
 pub const DESKTOP_FILE_RECEIVE_PORT: u16 = 48013;
@@ -64,7 +64,7 @@ impl Role {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Lease {
     #[serde(default)]
@@ -76,6 +76,27 @@ pub struct Lease {
     pub host_client_id: String,
     #[serde(default, with = "optional_rfc3339")]
     pub expires_at: Option<OffsetDateTime>,
+}
+
+impl std::fmt::Debug for Lease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lease")
+            .field("service_base", &self.service_base)
+            .field("lease_id", &self.lease_id)
+            .field("ticket", &"[redacted]")
+            .field("transport_key", &"[redacted]")
+            .field("source_client_id", &self.source_client_id)
+            .field("host_client_id", &self.host_client_id)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.ticket.zeroize();
+        self.transport_key.zeroize();
+    }
 }
 
 mod optional_rfc3339 {
@@ -250,14 +271,17 @@ impl Config {
         if &self.client_id != expected_id {
             return Err("client ID does not match the lease role".into());
         }
-        let raw_key = URL_SAFE_NO_PAD
-            .decode(&self.lease.transport_key)
-            .map_err(|_| "transport key must be a 32-byte base64url value".to_string())?;
+        let raw_key = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(&self.lease.transport_key)
+                .map_err(|_| "transport key must be a 32-byte base64url value".to_string())?,
+        );
         if raw_key.len() != 32 {
             return Err("transport key must be a 32-byte base64url value".into());
         }
         let mut secret = Zeroizing::new([0u8; 32]);
         secret.copy_from_slice(&raw_key);
+        self.lease.transport_key.zeroize();
 
         let listen_ip: IpAddr = self
             .listen_host
@@ -335,9 +359,17 @@ pub fn service_base(value: &str, allow_http_loopback: bool) -> Result<String, St
     }
     let uri = ureq::http::Uri::try_from(value)
         .map_err(|_| "invalid HTTPS invitation service".to_string())?;
+    if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+        return Err("invalid HTTPS invitation service".into());
+    }
     let scheme = uri.scheme_str().unwrap_or("");
     let host = uri.host().unwrap_or("");
-    let ok_scheme = scheme == "https" || (allow_http_loopback && scheme == "http");
+    let is_loopback_host = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let ok_scheme = scheme == "https" || (allow_http_loopback && scheme == "http" && is_loopback_host);
     if !ok_scheme || host.is_empty() || uri.path() != "/piulink/" {
         return Err("invalid HTTPS invitation service".into());
     }
@@ -582,7 +614,11 @@ fn run_worker(
                         *guard = Some(msg);
                     }
                 }
+                ended.store(true, Ordering::Release);
                 active.connection.close(0u32.into(), b"closed");
+                // Give the current-thread runtime time to pump QUIC CONNECTION_CLOSE to the peer
+                // before tearing down the underlying transport socket.
+                tokio::time::sleep(Duration::from_millis(35)).await;
                 active.path.close().await;
             }
             Err(e) => {
@@ -818,10 +854,10 @@ async fn read_ice(
             continue;
         }
         let payload = packet[..length].to_vec();
-        if payload[0] == punch::MAGIC_BYTE {
+        if payload.len() == punch::PUNCH_FRAME_LEN && payload.starts_with(&punch::PUNCH_MAGIC) {
             continue;
         }
-        if payload[0] == raw::MAGIC {
+        if payload.len() >= raw::MIN_WIRE_LEN && payload[..2] == [raw::MAGIC, 1] {
             if raw_in.try_send(payload).is_err() {
                 overflow.fetch_add(1, Ordering::Relaxed);
             }
@@ -839,14 +875,21 @@ async fn write_ice(
     mut raw_out: asynchronous::Receiver<Vec<u8>>,
 ) -> Option<String> {
     let mut unreachable_since: Option<Instant> = None;
+    let mut raw_open = true;
     loop {
         let packet = tokio::select! {
             biased;
-            packet = quic_out.recv() => packet,
-            packet = raw_out.recv() => packet,
-        };
-        let Some(packet) = packet else {
-            return None;
+            packet = quic_out.recv() => match packet {
+                Some(p) => p,
+                None => return None,
+            },
+            packet = raw_out.recv(), if raw_open => match packet {
+                Some(p) => p,
+                None => {
+                    raw_open = false;
+                    continue;
+                }
+            },
         };
         match connection.send(&packet).await {
             Ok(_) => {

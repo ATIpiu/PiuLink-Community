@@ -81,7 +81,7 @@ private final class VoiceBuffer {
         guard frame.count == frameBytes else { return }
         lock.lock()
         defer { lock.unlock() }
-        if now &- lastFrame > 250_000_000 {
+        if now > lastFrame && now - lastFrame > 250_000_000 {
             count = 0
             position = 0
         }
@@ -106,7 +106,7 @@ private final class VoiceBuffer {
         // input therefore yields silence instead of blocking the I/O thread.
         guard lock.try() else { return }
         defer { lock.unlock() }
-        if now &- lastFrame > 250_000_000 {
+        if now > lastFrame && now - lastFrame > 250_000_000 {
             count = 0
             position = 0
         }

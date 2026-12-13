@@ -2,6 +2,7 @@
 #define PL_MATTE_WEB_HOME_H
 
 #import <WebKit/WebKit.h>
+#import "PLAndroidTheme.h"
 #include <stdio.h>
 
 @class PLMatteWebHome;
@@ -52,7 +53,7 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
     WKNavigation *_navigation;
     NSString *_bridgeInstance;
     BOOL _loaded;
-    BOOL _retried;
+    NSTimeInterval _lastTerminateUptime;
     NSString *_selectedComputer;
     NSArray<NSDictionary *> *_computers;
     NSDictionary *_settings;
@@ -74,7 +75,7 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
          "for(const method of %@) bridge[method]=(...args)=>window.webkit.messageHandlers.piulink.postMessage({instance,method,args});"
          "bridge.getSettingsJson=()=>JSON.stringify(prefs);"
          "Object.defineProperty(window,'PiuLinkNative',{value:Object.freeze(bridge)});"
-         "window.plSetSettings=value=>{prefs=value;if(typeof loadSettingsFromNative==='function')loadSettingsFromNative();if(typeof renderModal==='function' && typeof state!=='undefined' && ['settings','quality','input','audio','office','about'].includes(state.modal))renderModal();};"
+         "window.plSetSettings=value=>{prefs=value;const body=document.querySelector('#p-modal .p-modal-body');const prevScroll=body?body.scrollTop:0;if(typeof loadSettingsFromNative==='function')loadSettingsFromNative();if(typeof renderModal==='function' && typeof state!=='undefined' && ['settings','quality','input','audio','about'].includes(state.modal)){renderModal();const nextBody=document.querySelector('#p-modal .p-modal-body');if(nextBody&&prevScroll>0)nextBody.scrollTop=prevScroll;}};"
          "})();", initial, methods];
     [content addUserScript:[[WKUserScript alloc] initWithSource:script injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
     self = [super initWithFrame:CGRectZero configuration:configuration];
@@ -84,7 +85,7 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
         _settings = [settings copy];
         self.navigationDelegate = self;
         self.opaque = NO;
-        self.backgroundColor = [UIColor colorWithRed:0.72 green:0.78 blue:0.79 alpha:1];
+        self.backgroundColor = PLClientCanvas();
         self.scrollView.backgroundColor = self.backgroundColor;
         self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
         self.scrollView.bounces = NO;
@@ -141,10 +142,17 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     [self activateFallback:@"navigation"];
 }
 
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    if (navigation != _navigation) return;
+    NSLog(@"PiuLink Matte commit error: %@ %ld", error.domain, (long)error.code);
+    [self activateFallback:@"navigation"];
+}
+
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     [self activateFallback:@"WebContent process"];
-    if (_retried) return;
-    _retried = YES;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (_lastTerminateUptime > 0 && (now - _lastTerminateUptime) < 10.0) return;
+    _lastTerminateUptime = now;
     _navigation = [self loadFileURL:_page allowingReadAccessToURL:_page];
 }
 
@@ -174,8 +182,11 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 }
 
 - (void)applyInsets {
-    [self callPage:@"window.onInsetsChanged(top, bottom);" arguments:@{
-        @"top": @(MAX(24, _insets.top)), @"bottom": @(MAX(16, _insets.bottom))}];
+    [self callPage:@"window.onInsetsChanged(top, bottom); "
+                   "document.documentElement.style.setProperty('--safe-left', left + 'px'); "
+                   "document.documentElement.style.setProperty('--safe-right', right + 'px');" arguments:@{
+        @"top": @(MAX(24, _insets.top)), @"bottom": @(MAX(16, _insets.bottom)),
+        @"left": @(MAX(0, _insets.left)), @"right": @(MAX(0, _insets.right))}];
 }
 
 - (void)updateSafeArea:(UIEdgeInsets)insets {
@@ -202,8 +213,8 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 
 - (void)applySelectedComputer {
     if (!_selectedComputer.length || !_loaded) return;
-    [self callPage:@"if (state.devices.some(device => device.uuid === id)) { "
-                   "state.selectedUuid = id; renderHome(); }"
+    [self callPage:@"const match = state.devices.find(device => device.uuid && device.uuid.toLowerCase() === id.toLowerCase()); "
+                   "if (match) { state.selectedUuid = match.uuid; renderHome(); }"
           arguments:@{@"id": _selectedComputer}];
 }
 
@@ -216,13 +227,16 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 }
 
 - (void)updateConnecting:(BOOL)connecting message:(NSString *)message hostID:(NSString *)hostID {
+    if (connecting && hostID.length) {
+        [self selectComputer:hostID];
+    }
     [self callPage:@"window.onConnectingState(connecting, message, device);" arguments:@{
         @"connecting": @(connecting), @"message": message ?: @"", @"device": hostID ?: @""}];
 }
 
 - (void)showAddressError:(NSString *)message {
     [self callPage:@"if (state.modal === 'new_conn') { state.addressError = error; renderModal(); }"
-          arguments:@{@"error": message}];
+          arguments:@{@"error": message ?: @""}];
 }
 - (void)closeNewConnection {
     [self callPage:@"if (state.modal === 'new_conn') closeModal();" arguments:@{}];

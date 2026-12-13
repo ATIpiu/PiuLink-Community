@@ -172,9 +172,16 @@ public static class DirectInviteClient
                 Sessions.Remove(invite.HostId);
                 Volatile.Write(ref _activeCount, Sessions.Count);
                 active.Closed.Cancel();
-                active.Process.StandardInput.Close();
+                try { active.Process.StandardInput.Close(); }
+                catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException) { }
                 try { await active.Process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
-                catch (TimeoutException) { if (!active.Process.HasExited) active.Process.Kill(); }
+                catch (TimeoutException)
+                {
+                    try { if (!active.Process.HasExited) active.Process.Kill(); }
+                    catch (InvalidOperationException) { }
+                    try { await active.Process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+                    catch (Exception error) when (error is TimeoutException or InvalidOperationException) { }
+                }
             }
         }
         finally { Gate.Release(); }
@@ -300,7 +307,16 @@ public static class DirectInviteClient
 
     private static void Close(Process process)
     {
-        try { process.StandardInput.Close(); if (!process.HasExited) process.Kill(); }
+        try
+        {
+            try { process.StandardInput.Close(); }
+            catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException) { }
+            if (!process.HasExited)
+            {
+                process.Kill();
+                process.WaitForExit(2000);
+            }
+        }
         catch (InvalidOperationException) { }
         finally { process.Dispose(); }
     }

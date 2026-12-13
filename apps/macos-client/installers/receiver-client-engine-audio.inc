@@ -1,8 +1,11 @@
+static uint32_t s_PiuLinkRustAudioPackets = 0;
+
 int Session::arInitRustPcm(int rate, int samples)
 {
     if (rate != 48000 || samples < 1 || samples > 5760) {
         return -1;
     }
+    s_PiuLinkRustAudioPackets = 0;
     auto* session = s_ActiveSession;
     OPUS_MULTISTREAM_CONFIGURATION config = {};
     config.sampleRate = rate;
@@ -16,7 +19,14 @@ int Session::arInitRustPcm(int rate, int samples)
 void Session::arPlayRustPcm(const int16_t* data, size_t count)
 {
     auto* session = s_ActiveSession;
+    if (!session) {
+        return;
+    }
+    s_PiuLinkRustAudioPackets++;
     auto* renderer = session->m_AudioRenderer;
+    if (!renderer && (s_PiuLinkRustAudioPackets % 200) == 0) {
+        renderer = session->m_AudioRenderer = session->createAudioRenderer(&session->m_ActiveAudioConfig);
+    }
     if (session->m_AudioMuted || !renderer ||
         count != static_cast<size_t>(session->m_ActiveAudioConfig.samplesPerFrame) * 2) {
         return;
@@ -26,6 +36,10 @@ void Session::arPlayRustPcm(const int16_t* data, size_t count)
     int available = needed;
     void* buffer = renderer->getAudioBuffer(&available);
     if (!buffer || available < needed) {
+        if (!renderer->submitAudio(0)) {
+            delete renderer;
+            session->m_AudioRenderer = nullptr;
+        }
         return;
     }
     if (renderer->getAudioBufferFormat() == IAudioRenderer::AudioFormat::Float32NE) {

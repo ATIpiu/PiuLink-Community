@@ -3,3 +3,4 @@
 void PLShowKeyMappings(UIViewController *presenter);
 void PLLoadHardwareKeyMappings(void);
 void PLSendMappedKey(short key, char action, char modifiers);
+void PLReleaseHardwareKeys(void);

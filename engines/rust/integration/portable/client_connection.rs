@@ -22,9 +22,12 @@ pub struct ConnectionOps {
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_connection_start(
     stage: *mut i32,
-    ops: &ConnectionOps,
+    ops: *const ConnectionOps,
     context: *mut c_void,
 ) -> i32 {
+    let (Some(ops), false) = (ops.as_ref(), stage.is_null()) else {
+        return -1;
+    };
     if stage.read() != 0 {
         return -1;
     }
@@ -57,6 +60,9 @@ pub unsafe extern "C" fn pl_client_connection_unwind(
     stage: *mut i32,
     stop: unsafe extern "C" fn(i32),
 ) {
+    if stage.is_null() {
+        return;
+    }
     let last = stage.read();
     for completed in (1..=last).rev() {
         if !matches!(completed, NAME_RESOLUTION | RTSP_HANDSHAKE) {

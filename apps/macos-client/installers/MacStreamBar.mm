@@ -250,16 +250,15 @@ void syncRustStateLocked() {
         if (gUiState.ceilingKbps > 0) {
             pl_client_stream_bitrate_set_ceiling(gUiState.ceilingKbps, gUiState.canRestoreAuto);
         }
-        if (gUiState.bitrateKbps > 0) {
-            pl_client_stream_bitrate_confirm(gUiState.bitrateKbps, gUiState.autoBitrate, true);
-        }
     }
 }
 
 void applyEngineAudioMute(bool muted) {
-    if (Session* s = Session::get()) {
-        s->setAudioMuted(muted);
-    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (Session* s = Session::get()) {
+            s->setAudioMuted(muted);
+        }
+    });
 }
 
 void applyEngineLocalCursor(bool showLocal) {
@@ -383,6 +382,26 @@ static void plRevealCursorForChrome();
 }
 
 - (BOOL)mouseDownCanMoveWindow {
+    return NO;
+}
+
+- (BOOL)isAccessibilityElement {
+    return YES;
+}
+
+- (NSAccessibilityRole)accessibilityRole {
+    return NSAccessibilityButtonRole;
+}
+
+- (NSString*)accessibilityLabel {
+    return _titleText ?: @"";
+}
+
+- (BOOL)accessibilityPerformPress {
+    if (_target && _action && [_target respondsToSelector:_action]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(_target, _action, self);
+        return YES;
+    }
     return NO;
 }
 
@@ -744,7 +763,7 @@ static void plRevealCursorForChrome();
 // ============================================================================
 // Main Unified Native Stream Controller
 // ============================================================================
-@interface PiuLinkMacStreamBarController : NSObject <NSMenuDelegate>
+@interface PiuLinkMacStreamBarController : NSObject <NSMenuDelegate, NSWindowDelegate>
 @property(nonatomic, retain) NSWindow* preConnectWindow;
 @property(nonatomic, retain) PiuLinkHeaderBarView* preHeaderBar;
 @property(nonatomic, assign) PiuLinkCapsuleButton* preHeaderCancelBtn;
@@ -790,6 +809,9 @@ static void plRevealCursorForChrome();
 @property(nonatomic, assign) BOOL fullscreenTransitionInFlight;
 @property(nonatomic, assign) CFAbsoluteTime fullscreenTransitionDeadline;
 @property(nonatomic, assign) BOOL menuCurrentlyOpen;
+@property(nonatomic, assign) BOOL fullscreenTransitionInFlight;
+@property(nonatomic, assign) BOOL pendingCompactAfterExitFullscreen;
+@property(nonatomic, assign) BOOL chromeCursorOverride;
 @property(nonatomic, assign) CFAbsoluteTime capsuleRevealUntil;
 
 + (instancetype)shared;
@@ -846,7 +868,7 @@ void positionTrafficLightsInHeader(NSWindow* win) {
 }
 
 void applyCommandFromParent(NSString* cmd, id value) {
-    if (!cmd) return;
+    if (![cmd isKindOfClass:[NSString class]]) return;
     std::string c = cmd.UTF8String ? cmd.UTF8String : "";
     if (c == "disconnect") {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -855,28 +877,38 @@ void applyCommandFromParent(NSString* cmd, id value) {
         return;
     }
     if (c == "set-bitrate" && [value isKindOfClass:[NSNumber class]]) {
-        int kbps = [value intValue];
-        if (kbps > 0) {
+        int rawKbps = [value intValue];
+        if (rawKbps >= 500) {
+            int ceiling = 150000;
+            {
+                std::lock_guard<std::mutex> lock(gStateMutex);
+                ceiling = gUiState.ceilingKbps > 0 ? std::min(gUiState.ceilingKbps, 150000) : 150000;
+            }
+            int kbps = std::clamp(rawKbps, 500, std::max(500, ceiling));
+            if (!pl_client_stream_bitrate_request(kbps)) {
+                return;
+            }
             {
                 std::lock_guard<std::mutex> lock(gStateMutex);
                 gUiState.autoBitrate = false;
                 gUiState.bitrateKbps = kbps;
                 syncRustStateLocked();
             }
-            pl_client_stream_bitrate_request(kbps);
             piulinkSendPiuLinkControl(1, kbps);
             wakeCocoaEventLoop();
         }
     } else if (c == "set-auto-bitrate") {
         bool enable = [value isKindOfClass:[NSNumber class]] ? [value boolValue] : true;
         if (enable) {
+            int ceiling = 20000;
             {
                 std::lock_guard<std::mutex> lock(gStateMutex);
                 gUiState.autoBitrate = true;
+                ceiling = gUiState.ceilingKbps > 0 ? std::min(gUiState.ceilingKbps, 150000) : 20000;
                 syncRustStateLocked();
             }
             pl_client_stream_bitrate_request(0);
-            piulinkSendPiuLinkControl(2, 2);
+            piulinkSendPiuLinkControl(1, std::max(500, ceiling));
             wakeCocoaEventLoop();
         }
     } else if (c == "set-mute" && [value isKindOfClass:[NSNumber class]]) {
@@ -950,7 +982,8 @@ void handleIncomingJsonLine(NSData* lineData) {
                     hasMuted = true;
                     gUiState.muted = mutedValue;
                 }
-                gUiState.micAvailable = [dict[@"micAvailable"] boolValue];
+                if ([dict[@"micAvailable"] isKindOfClass:[NSNumber class]])
+                    gUiState.micAvailable = [dict[@"micAvailable"] boolValue];
                 if ([dict[@"mic"] isKindOfClass:[NSString class]])
                     gUiState.mic = [dict[@"mic"] UTF8String];
                 if ([dict[@"micDetail"] isKindOfClass:[NSString class]])
@@ -987,8 +1020,8 @@ void handleIncomingJsonLine(NSData* lineData) {
             {
                 std::lock_guard<std::mutex> lock(gStateMutex);
                 gUiState.displays.clear();
-                gUiState.canCreateVirtual = [dict[@"canCreateVirtual"] boolValue];
-                gUiState.canChangeMode = [dict[@"canChangeMode"] boolValue];
+                gUiState.canCreateVirtual = [dict[@"canCreateVirtual"] isKindOfClass:[NSNumber class]] && [dict[@"canCreateVirtual"] boolValue];
+                gUiState.canChangeMode = [dict[@"canChangeMode"] isKindOfClass:[NSNumber class]] && [dict[@"canChangeMode"] boolValue];
                 NSArray* items = dict[@"items"];
                 if ([items isKindOfClass:[NSArray class]]) {
                     for (id entry in items) {
@@ -1000,7 +1033,7 @@ void handleIncomingJsonLine(NSData* lineData) {
                         if ([d[@"virtual"] isKindOfClass:[NSNumber class]]) item.isVirtual = [d[@"virtual"] boolValue];
                         if ([d[@"capture"] isKindOfClass:[NSNumber class]]) item.isCapture = [d[@"capture"] boolValue];
                         if ([d[@"active"] isKindOfClass:[NSNumber class]]) item.isActive = [d[@"active"] boolValue];
-                        item.captureAllowed = [d[@"captureAllowed"] boolValue];
+                        item.captureAllowed = [d[@"captureAllowed"] isKindOfClass:[NSNumber class]] && [d[@"captureAllowed"] boolValue];
                         gUiState.displays.push_back(std::move(item));
                     }
                 }
@@ -1060,16 +1093,33 @@ void ipcLoop() {
             continue;
         }
 
+        // Authenticate the IPC server: must be our parent PiuLink process running under the same effective UID.
+        pid_t peerPid = -1;
+        socklen_t peerPidLen = sizeof(peerPid);
+        uid_t peerUid = static_cast<uid_t>(-1);
+        gid_t peerGid = static_cast<gid_t>(-1);
+        if (::getsockopt(fd, 0 /* SOL_LOCAL */, LOCAL_PEERPID, &peerPid, &peerPidLen) != 0 ||
+            peerPidLen != sizeof(peerPid) || peerPid != ::getppid() ||
+            ::getpeereid(fd, &peerUid, &peerGid) != 0 || peerUid != ::geteuid()) {
+            ::close(fd);
+            std::this_thread::sleep_for(std::chrono::milliseconds(350));
+            continue;
+        }
+
         {
             std::lock_guard<std::mutex> lock(gSocketMutex);
             gSocketFd = fd;
         }
+        constexpr size_t kMaxIpcLineBytes = 64 * 1024;
         std::string buffer;
         char chunk[4096];
         while (gRunning.load()) {
             ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
             if (n <= 0) {
                 if (n < 0 && errno == EINTR) continue;
+                break;
+            }
+            if (buffer.size() + static_cast<size_t>(n) > kMaxIpcLineBytes) {
                 break;
             }
             buffer.append(chunk, static_cast<size_t>(n));
@@ -1155,6 +1205,7 @@ void ipcLoop() {
     win.backgroundColor = plColorTitle();
     win.minSize = NSMakeSize(640, 420);
     win.releasedWhenClosed = NO;
+    win.delegate = self;
 
     NSView* root = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, winW, winH)] autorelease];
     root.wantsLayer = YES;
@@ -1248,6 +1299,7 @@ void ipcLoop() {
 - (void)closePreConnectWindow {
     [self.preAnimTimer invalidate];
     self.preAnimTimer = nil;
+    self.activePressedButton = nil;
     if (self.preConnectWindow) {
         NSWindow* win = self.preConnectWindow;
         [[NSNotificationCenter defaultCenter] removeObserver:self
@@ -1529,6 +1581,13 @@ void ipcLoop() {
 
 - (void)attachToSdlWindow:(SDL_Window*)sdlWindow {
     if (isHeadlessLoopbackMode() || !sdlWindow) return;
+    self.activePressedButton = nil;
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidEnterFullScreenNotification object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidExitFullScreenNotification object:nil];
+    if (self.chromeRoot) {
+        [self.chromeRoot removeFromSuperview];
+        self.chromeRoot = nil;
+    }
     gAttachedSdlWindow = sdlWindow;
     NSWindow* nsWin = cocoaWindowFromSdl(sdlWindow);
     if (!nsWin) return;
@@ -1581,10 +1640,15 @@ void ipcLoop() {
 }
 
 - (void)detachFromSdlWindow {
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidEnterFullScreenNotification object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidExitFullScreenNotification object:nil];
     gAttachedSdlWindow = nullptr;
     gCompactActive.store(false, std::memory_order_release);
     gFullscreenActive.store(false, std::memory_order_release);
     self.activePressedButton = nil;
+    self.fullscreenTransitionInFlight = NO;
+    self.pendingCompactAfterExitFullscreen = NO;
+    self.chromeCursorOverride = NO;
     if (self.localMouseMonitor) {
         [NSEvent removeMonitor:self.localMouseMonitor];
         self.localMouseMonitor = nil;
@@ -1922,7 +1986,9 @@ void ipcLoop() {
         if (type == NSEventTypeLeftMouseUp && self.activePressedButton != nil) {
             PiuLinkCapsuleButton* pressed = self.activePressedButton;
             self.activePressedButton = nil;
-            [pressed mouseUp:event];
+            if (pressed.window != nil) {
+                [pressed mouseUp:event];
+            }
             return nil;
         }
 
@@ -2227,13 +2293,15 @@ void ipcLoop() {
 
 - (void)onSelectAutoBitrate:(id)sender {
     (void)sender;
+    int ceiling = 20000;
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         gUiState.autoBitrate = true;
+        ceiling = gUiState.ceilingKbps > 0 ? std::min(gUiState.ceilingKbps, 150000) : 20000;
         syncRustStateLocked();
     }
     pl_client_stream_bitrate_request(0);
-    piulinkSendPiuLinkControl(2, 2);
+    piulinkSendPiuLinkControl(1, std::max(500, ceiling));
     sendActionJson("set-auto-bitrate", @YES);
     wakeCocoaEventLoop();
 }
@@ -2241,14 +2309,19 @@ void ipcLoop() {
 - (void)onSelectBitrate:(NSMenuItem*)item {
     NSNumber* kbps = item.representedObject;
     if (![kbps isKindOfClass:[NSNumber class]]) return;
-    int rate = kbps.intValue;
+    int ceiling = 150000;
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        ceiling = gUiState.ceilingKbps > 0 ? std::min(gUiState.ceilingKbps, 150000) : 150000;
+    }
+    int rate = std::clamp(kbps.intValue, 500, std::max(500, ceiling));
+    if (!pl_client_stream_bitrate_request(rate)) return;
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         gUiState.autoBitrate = false;
         gUiState.bitrateKbps = rate;
         syncRustStateLocked();
     }
-    pl_client_stream_bitrate_request(rate);
     piulinkSendPiuLinkControl(1, rate);
     sendActionJson("set-bitrate", [NSString stringWithFormat:@"%d", rate]);
     wakeCocoaEventLoop();
@@ -2339,10 +2412,12 @@ void ipcLoop() {
     (void)menu;
     self.menuCurrentlyOpen = NO;
     self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 2.5;
+    [self restoreHiddenCursorIfNeeded];
     wakeCocoaEventLoop();
 }
 
 - (void)onOpenMenu:(NSView*)anchorView {
+    self.chromeCursorOverride = YES;
     SDL_ShowCursor(SDL_ENABLE);
     MacStreamUiState snapshot;
     {
@@ -2467,8 +2542,9 @@ void ipcLoop() {
         [brMenu addItem:[NSMenuItem separatorItem]];
 
         const int presets[] = {5000, 10000, 15000, 20000, 35000, 50000, 80000, 100000};
+        const int maxPreset = std::min(ceiling, 150000);
         for (int preset : presets) {
-            if (preset > std::max(ceiling, 100000)) continue;
+            if (preset > maxPreset) continue;
             NSString* label = [NSString stringWithFormat:@"%d Mbps", preset / 1000];
             NSMenuItem* item = [[[NSMenuItem alloc] initWithTitle:label
                                                            action:@selector(onSelectBitrate:)
@@ -2710,6 +2786,27 @@ void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double rec
                                       bool autoBitrateActive, int bitrateAck) {
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
+        if (targetKbps < 0) {
+            const int ack1 = piulinkGetPiuLinkControlAck(1);
+            if (ack1 >= 500) {
+                pl_client_stream_bitrate_confirm(ack1, gUiState.autoBitrate, true);
+            } else if (ack1 == 0) {
+                pl_client_stream_bitrate_confirm(0, gUiState.autoBitrate, false);
+            }
+            PlStreamBitrateState brState = {};
+            pl_client_stream_bitrate_state(&brState);
+            autoBitrateActive = gUiState.autoBitrate;
+            if (ack1 >= 500 && brState.applied_kbps >= 500) {
+                targetKbps = brState.applied_kbps;
+                bitrateAck = 1;
+            } else if (ack1 == 0) {
+                targetKbps = gUiState.autoBitrate ? gUiState.ceilingKbps : gUiState.bitrateKbps;
+                bitrateAck = -1;
+            } else {
+                targetKbps = gUiState.autoBitrate ? gUiState.ceilingKbps : gUiState.bitrateKbps;
+                bitrateAck = 0;
+            }
+        }
         gTelemetry = {
             fps, renderedFps, receivedMbps, lossPercent, rttMs,
             hostMs, decodeMs, renderMs, targetKbps, autoBitrateActive, bitrateAck
@@ -2718,16 +2815,17 @@ void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double rec
     wakeCocoaEventLoop();
 
     @autoreleasepool {
+        auto finite = [](double v) { return std::isfinite(v) ? v : 0.0; };
         writeJsonLine(@{
             @"type": @"telemetry",
-            @"fps": @(fps),
-            @"renderedFps": @(renderedFps),
-            @"receivedMbps": @(receivedMbps),
-            @"lossPercent": @(lossPercent),
-            @"rttMs": @(rttMs),
-            @"hostMs": @(hostMs),
-            @"decodeMs": @(decodeMs),
-            @"renderMs": @(renderMs),
+            @"fps": @(finite(fps)),
+            @"renderedFps": @(finite(renderedFps)),
+            @"receivedMbps": @(finite(receivedMbps)),
+            @"lossPercent": @(finite(lossPercent)),
+            @"rttMs": @(finite(rttMs)),
+            @"hostMs": @(finite(hostMs)),
+            @"decodeMs": @(finite(decodeMs)),
+            @"renderMs": @(finite(renderMs)),
             @"targetKbps": @(targetKbps),
             @"autoBitrateActive": @(autoBitrateActive),
             @"bitrateAck": @(bitrateAck),
@@ -2764,7 +2862,7 @@ int piulinkMacRunNativeStreamCli(QGuiApplication& app, const QString& host,
     });
 
     QObject::connect(launcher, &CliStartStream::Launcher::appQuitRequired, &app, [launcher, &app, appName](QString runningApp) {
-        NSAlert* confirmation = [[NSAlert alloc] init];
+        NSAlert* confirmation = [[[NSAlert alloc] init] autorelease];
         confirmation.messageText = @"切换远程应用？";
         confirmation.informativeText = [NSString stringWithFormat:@"切换到「%@」会退出主机上正在运行的「%@」。未保存的进度可能会丢失。", appName.toNSString(), runningApp.toNSString()];
         [confirmation addButtonWithTitle:@"保留当前应用"];

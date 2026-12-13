@@ -10,7 +10,7 @@ name = "piulink_client_engine"
 path = "src/lib.rs"
 
 [dependencies]
-aes-gcm = { version = "0.10.3", default-features = false, features = ["aes"] }
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "zeroize"] }
 cbc = "0.1.2"
 opus-decoder = "0.1.1"
 piulink-client-core = { path = "../client-core" }

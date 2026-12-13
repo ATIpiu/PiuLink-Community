@@ -6,6 +6,7 @@ typedef void (^PLDeviceAccessChallenge)(NSString *detail, PLDeviceAccessAnswer a
 
 @interface PLDeviceAccess : NSObject
 + (BOOL)isPresentationLink:(NSString *)text;
++ (NSString *)marker:(TemporaryHost *)host;
 + (BOOL)requiredForHost:(TemporaryHost *)host;
 + (BOOL)hasConfirmedProtectedIdentityForHost:(TemporaryHost *)host;
 + (void)authorizeHost:(TemporaryHost *)host from:(UIViewController *)presenter

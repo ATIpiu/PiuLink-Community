@@ -79,11 +79,20 @@ pub struct ChangeResult {
 pub fn change(state: &mut Value, change: Change<'_>) -> Result<ChangeResult> {
     let field = &mut state["root"]["named_devices"];
     if matches!(change, Change::Clear) {
+        let mut revoked = Vec::new();
+        let existing = entries(field)?;
+        let found = !existing.is_empty();
+        for device in existing {
+            if enabled(device) {
+                if let Some(pem) = device.get("cert").and_then(Value::as_str) {
+                    if let Ok(der) = certificate(pem.as_bytes()) {
+                        revoked.push(der);
+                    }
+                }
+            }
+        }
         *field = json!([]);
-        return Ok(ChangeResult {
-            found: true,
-            revoked: Vec::new(),
-        });
+        return Ok(ChangeResult { found, revoked });
     }
     if entries(field)?.is_empty() {
         return Ok(ChangeResult {

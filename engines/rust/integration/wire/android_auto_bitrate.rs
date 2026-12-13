@@ -186,9 +186,10 @@ fn feedback_step(
         && lost >= 2
         && lost.wrapping_mul(4) >= frames;
     // When severe downlink congestion/rate-limiting prevents any complete frame
-    // from being reassembled (0 received kbps, 100% frame loss), still step down
+    // from being reassembled (0 received kbps, high frame loss), still step down
     // bitrate instead of stalling permanently at the startup ceiling.
-    let severe_stall = frames >= 2 && lost == frames && received == 0;
+    let severe_stall =
+        frames >= 2 && received == 0 && lost >= 2 && lost.wrapping_mul(10) >= frames;
     if (frames < 8 && !sparse_loss && !severe_stall)
         || lost < 0
         || lost > frames
@@ -232,8 +233,9 @@ fn feedback_step(
         return 0;
     }
     let target;
+    let floor = 750.min(s.encoder_ceiling).min(applied);
     if loss >= 0.10 || s.lossy_windows >= 2 {
-        target = (750.min(s.encoder_ceiling))
+        target = floor
             .max(applied.wrapping_mul(if loss >= 0.10 { 55 } else { 80 }) / 100);
         if s.last_increase_ms >= 0 && now_ms.wrapping_sub(s.last_increase_ms) < 15_000 {
             s.recovery_delay = s.recovery_delay.wrapping_add(10).min(40);
@@ -243,12 +245,10 @@ fn feedback_step(
             s.delay_reduction_applied = true;
         }
     } else if s.delayed_windows >= 3 && !s.delay_reduction_applied {
-        target = 750
-            .min(s.encoder_ceiling)
-            .max(applied.wrapping_mul(80) / 100);
+        target = floor.max(applied.wrapping_mul(80) / 100);
         s.delay_reduction_applied = true;
         s.last_increase_ms = -1;
-    } else if s.clean_windows >= recovery_windows + s.recovery_delay {
+    } else if applied < s.encoder_ceiling && s.clean_windows >= recovery_windows + s.recovery_delay {
         target = s
             .encoder_ceiling
             .min(applied.wrapping_add(200.max(applied / (if fast_probe { 3 } else { 6 }))));

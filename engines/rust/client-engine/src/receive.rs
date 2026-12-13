@@ -130,6 +130,19 @@ impl VideoReceiver {
         }
     }
 
+    pub fn pending_frame_number(&self) -> Option<u32> {
+        self.frame.as_ref().map(|f| f.number)
+    }
+
+    pub fn expire_pending(&mut self) -> bool {
+        if self.frame.take().is_some() {
+            self.needs_keyframe = true;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn push(&mut self, datagram: &mut [u8]) -> ReceiveEvent {
         if datagram.len() > MAX_DATAGRAM {
             return ReceiveEvent::Discarded;
@@ -349,6 +362,10 @@ impl Shard {
         } else {
             RTP
         };
+        let expected_size = max_size - ((RTP + EXTENSION) - header);
+        if packet.len() > expected_size {
+            return None;
+        }
         let nv = packet.get(header..header + NV)?;
         let fec = u32::from_le_bytes(nv[12..16].try_into().ok()?);
         let index = ((fec >> 12) & 0x3ff) as usize;
@@ -368,7 +385,7 @@ impl Shard {
             let last_source = index + 1 == sources;
             if (nv[8] & START != 0) != (index == 0)
                 || (nv[8] & END != 0) != last_source
-                || (packet.len() != max_size && !(block == last && last_source))
+                || (packet.len() != expected_size && !(block == last && last_source))
             {
                 return None;
             }
@@ -428,9 +445,10 @@ impl Frame {
     }
 
     fn ready(&mut self, size: usize) -> bool {
+        let wire_size = size.saturating_sub(PREFIX.saturating_sub(self.payload_at));
         self.blocks[..=self.last]
             .iter_mut()
-            .all(|b| b.as_mut().is_some_and(|b| b.complete(size)))
+            .all(|b| b.as_mut().is_some_and(|b| b.complete(wire_size)))
     }
 
     fn finish(self, version: &[i32; 4], legacy_codec: Option<Codec>) -> Option<AccessUnit> {

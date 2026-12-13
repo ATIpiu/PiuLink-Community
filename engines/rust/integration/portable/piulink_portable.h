@@ -145,6 +145,21 @@ void pl_client_engine_send_multi_controller(int16_t slot, int16_t active_mask, i
                                             uint8_t lt, uint8_t rt, int16_t lx, int16_t ly,
                                             int16_t rx, int16_t ry);
 
+/* Unified Pure-Rust Apple (macOS + iOS) Application Controller C ABI */
+typedef struct PlAppleApp PlAppleApp;
+PlAppleApp *pl_apple_app_create(int32_t is_ios);
+void pl_apple_app_destroy(PlAppleApp *app);
+char *pl_apple_app_dispatch_mac_json(PlAppleApp *app, const char *payload_json);
+char *pl_apple_app_dispatch_ios_json(PlAppleApp *app, const char *payload_json);
+char *pl_apple_app_state_json(const PlAppleApp *app);
+void pl_apple_app_free_string(char *ptr);
+
+/* Shared Apple Core Utilities (Rust) */
+int32_t pl_apple_host_port_valid(uint16_t port);
+double pl_apple_sanitize_telemetry_double(double value);
+int32_t pl_apple_mac_action_supported(const char *action);
+int32_t pl_apple_ios_command_supported(const char *command);
+
 #ifdef __cplusplus
 }
 #endif

@@ -98,9 +98,16 @@ public static class UnlockCredentialStore
 
     private static void SaveFile(string directory, Guid hostId, string credential)
     {
-        Directory.CreateDirectory(directory);
-        if (!OperatingSystem.IsWindows())
-            TrySetUnixDirectoryMode(directory);
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(directory);
+        }
+        else
+        {
+            const UnixFileMode dirMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            Directory.CreateDirectory(directory, dirMode);
+            File.SetUnixFileMode(directory, dirMode);
+        }
         var path = CredentialPath(directory, hostId);
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         var plain = Encoding.UTF8.GetBytes(credential);
@@ -117,9 +124,23 @@ public static class UnlockCredentialStore
             }
             try
             {
-                File.WriteAllBytes(temp, payload);
-                if (!OperatingSystem.IsWindows())
-                    TrySetUnixFileMode(temp);
+                if (OperatingSystem.IsWindows())
+                {
+                    File.WriteAllBytes(temp, payload);
+                }
+                else
+                {
+                    var options = new FileStreamOptions
+                    {
+                        Mode = FileMode.CreateNew,
+                        Access = FileAccess.Write,
+                        Share = FileShare.None,
+                        UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                    };
+                    using var stream = new FileStream(temp, options);
+                    stream.Write(payload, 0, payload.Length);
+                    stream.Flush(flushToDisk: true);
+                }
                 File.Move(temp, path, overwrite: true);
             }
             finally

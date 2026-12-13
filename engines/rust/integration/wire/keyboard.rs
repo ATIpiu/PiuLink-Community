@@ -15,6 +15,7 @@ pub extern "C" fn pl_write_key(
     sunshine: bool,
 ) {
     if !sunshine {
+        mods &= !0x10;
         match code as u8 {
             0x5b | 0x5c => mods &= !8,
             k @ 0xa0..=0xa5 => {
@@ -66,7 +67,7 @@ mod tests {
     #[test]
     fn round_trips_wire_packet_and_preserves_gfe_quirks() {
         for code in 0..=255u16 {
-            for mods in 0..16 {
+            for mods in 0..32 {
                 for action in [3, 4] {
                     for sun in [false, true] {
                         let mut b = [0xff; 14];
@@ -84,15 +85,16 @@ mod tests {
                         let expected = if sun {
                             mods
                         } else {
+                            let stripped = mods & !0x10;
                             match code {
-                                91 | 92 => mods & !8,
-                                160 => mods | 1,
-                                161 => mods & !1,
-                                162 => mods | 2,
-                                163 => mods & !2,
-                                164 => mods | 4,
-                                165 => mods & !4,
-                                _ => mods,
+                                91 | 92 => stripped & !8,
+                                160 => stripped | 1,
+                                161 => stripped & !1,
+                                162 => stripped | 2,
+                                163 => stripped & !2,
+                                164 => stripped | 4,
+                                165 => stripped & !4,
+                                _ => stripped,
                             }
                         };
                         assert_eq!(key.modifiers, expected);

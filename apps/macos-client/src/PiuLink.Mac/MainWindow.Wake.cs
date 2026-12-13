@@ -44,6 +44,15 @@ public sealed partial class MainWindow
     private async Task ReadClientWakeAddressAsync()
     {
         var host = SelectedHost();
+        var wakeTarget = ActiveRoute(host) is { } preferredRoute &&
+            PiuLink.Rendezvous.HostInvite.Parse(preferredRoute.Address) is null
+            ? preferredRoute.Address : host.Address;
+        var initialEndpoint = HostEndpoint.Parse(wakeTarget, EffectiveDefaultPort);
+        if (IsTunnelEndpoint(initialEndpoint.Host))
+        {
+            if (wakeStatus != null) wakeStatus.Text = "请在同一局域网用主机的直连地址读取，或手动填写网卡的 MAC 地址。";
+            return;
+        }
         try
         {
             var endpoint = await ResolveHostAsync(host, lifetime.Token);
@@ -89,7 +98,10 @@ public sealed partial class MainWindow
     private async Task WakeSelectedHostAsync()
     {
         var host = SelectedHost();
-        var endpoint = HostEndpoint.Parse(host.Address, EffectiveDefaultPort);
+        var wakeTarget = ActiveRoute(host) is { } preferredRoute &&
+            PiuLink.Rendezvous.HostInvite.Parse(preferredRoute.Address) is null
+            ? preferredRoute.Address : host.Address;
+        var endpoint = HostEndpoint.Parse(wakeTarget, EffectiveDefaultPort);
         if (MacNetworkWake.NormalizeAddress(host.MacAddress) is not { } mac)
         {
             const string missing = "请先保存主机网卡的 MAC 地址。";

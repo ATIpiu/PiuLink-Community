@@ -111,12 +111,33 @@ impl VideoFrameProgress {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartState {
+    Pending,
+    Started,
+    Aborted,
+}
+
+fn wait_until_started(gate: &(std::sync::Mutex<StartState>, std::sync::Condvar)) -> bool {
+    let Ok(mut state) = gate.0.lock() else {
+        return false;
+    };
+    while *state == StartState::Pending {
+        let Ok(next) = gate.1.wait(state) else {
+            return false;
+        };
+        state = next;
+    }
+    *state == StartState::Started
+}
+
 struct SharedTelemetry {
     video_progress: Mutex<Option<(u64, u64)>>,
     rtt_packed: AtomicU64,
     piulink_acks: [AtomicI32; 5],
     video_frames_seen: AtomicU32,
     video_frames_decoded: AtomicU32,
+    decode_needs_idr: AtomicBool,
     bitrate_sample: Option<Mutex<Option<VideoRateSample>>>,
     sunshine: bool,
     modern_gen5: bool,
@@ -259,6 +280,14 @@ pub struct StartParams {
     pub color_range: i32,
 }
 
+impl Drop for StartParams {
+    fn drop(&mut self) {
+        for byte in &mut self.ri_aes_key {
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+    }
+}
+
 fn parse_version_quad(version: &str) -> Option<[i32; 4]> {
     let mut parts = version.trim().split('.');
     Some([
@@ -278,7 +307,7 @@ fn resolve_peer_addrs(host: &str) -> io::Result<Vec<SocketAddr>> {
         if let Ok(v6) = format!("[{trimmed}]:0").parse::<std::net::SocketAddrV6>() {
             vec![SocketAddr::V6(v6)]
         } else {
-            format!("[{trimmed}]:48989").to_socket_addrs()?.collect()
+            (trimmed, 48989u16).to_socket_addrs()?.collect()
         }
     } else {
         (trimmed, 48989u16).to_socket_addrs()?.collect()
@@ -340,10 +369,14 @@ fn monotonic_millis() -> i64 {
 }
 
 pub fn start_connection(params: StartParams) -> i32 {
-    start_connection_with_bitrate(params, None)
+    start_connection_with_bitrate_hook(params, None, |_| {})
 }
 
-pub(crate) fn start_connection_with_bitrate(params: StartParams, tuning: Option<i32>) -> i32 {
+pub(crate) fn start_connection_with_bitrate_hook(
+    params: StartParams,
+    tuning: Option<i32>,
+    on_active: impl Fn(bool),
+) -> i32 {
     let Ok(_lifecycle) = SESSION_LIFECYCLE.try_lock() else {
         return -2;
     };
@@ -357,8 +390,10 @@ pub(crate) fn start_connection_with_bitrate(params: StartParams, tuning: Option<
         }
     }
     stop_active_session();
+    on_active(true);
     let result = start_session(params, tuning, &stopped);
     if result != 0 {
+        on_active(false);
         if let Ok(mut current) = SESSION_STOP.lock() {
             *current = None;
         }
@@ -418,7 +453,10 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
     }
     let net_handle = network_handle();
 
-    if params.height & 1 != 0 {
+    if params.width > 1 && params.width & 1 != 0 {
+        params.width &= !1;
+    }
+    if params.height > 1 && params.height & 1 != 0 {
         params.height &= !1;
     }
     let Some(version) = parse_version_quad(&params.app_version) else {
@@ -442,8 +480,16 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
     };
     platform::cl_stage_complete(STAGE_NAME_RESOLUTION);
 
+    let slash_initial = params.streaming_remotely != 0;
     let live_bitrate = tuning.filter(|_| version[3] < 0).and_then(|tuning| {
-        LiveBitrate::new(params.width, params.height, params.fps, params.bitrate_kbps, tuning)
+        LiveBitrate::new_for_route(
+            params.width,
+            params.height,
+            params.fps,
+            params.bitrate_kbps,
+            tuning,
+            slash_initial,
+        )
     });
     if let Some(rate) = live_bitrate.as_ref() {
         params.bitrate_kbps = rate.initial();
@@ -685,6 +731,7 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
         ],
         video_frames_seen: AtomicU32::new(0),
         video_frames_decoded: AtomicU32::new(0),
+        decode_needs_idr: AtomicBool::new(false),
         bitrate_sample: live_bitrate.as_ref().map(|_| Mutex::new(None)),
         sunshine: version[3] < 0,
         modern_gen5: version[0] >= 5,
@@ -694,16 +741,18 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
         absolute_pointer: Mutex::new(AbsolutePointer::default()),
     });
     let terminated_latch = Arc::new(AtomicBool::new(false));
+    let start_gate = Arc::new((Mutex::new(StartState::Pending), std::sync::Condvar::new()));
 
     // Spawn Video Receiver Thread
     let video_stop = Arc::clone(stopped);
     let video_cmd = cmd_tx.clone();
     let video_tel = Arc::clone(&telemetry);
     let video_term = Arc::clone(&terminated_latch);
+    let video_gate = Arc::clone(&start_gate);
     let v_ping_token = setup.video.ping;
     let codec = setup.codec;
     let is_hdr_stream = (setup.negotiated_video_format & 0x2200) != 0;
-    let video_thread = thread::Builder::new()
+    let video_thread = match thread::Builder::new()
         .name("pl-video-rx".into())
         .spawn(move || {
             run_video_loop(
@@ -717,15 +766,31 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
                 video_cmd,
                 video_tel,
                 video_term,
+                video_gate,
             );
-        })
-        .expect("spawn pl-video-rx");
+        }) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("pl-client-engine: failed to spawn pl-video-rx: {err}");
+            stopped.store(true, Ordering::Release);
+            {
+                let mut state = start_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                *state = StartState::Aborted;
+                start_gate.1.notify_all();
+            }
+            platform::dr_stop();
+            platform::dr_cleanup();
+            platform::ar_stop();
+            platform::ar_cleanup();
+            return -10;
+        }
+    };
 
     // Spawn Audio Receiver Thread
     let audio_stop = Arc::clone(stopped);
     let a_ping_token = setup.audio.ping;
     let pcm_samples_cap = setup.opus.samples_per_frame * setup.opus.channels;
-    let audio_thread = thread::Builder::new()
+    let audio_thread = match thread::Builder::new()
         .name("pl-audio-rx".into())
         .spawn(move || {
             run_audio_loop(
@@ -736,19 +801,61 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
                 pcm_samples_cap,
                 audio_stop,
             );
-        })
-        .expect("spawn pl-audio-rx");
+        }) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("pl-client-engine: failed to spawn pl-audio-rx: {err}");
+            stopped.store(true, Ordering::Release);
+            {
+                let mut state = start_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                *state = StartState::Aborted;
+                start_gate.1.notify_all();
+            }
+            let _ = video_thread.join();
+            platform::dr_stop();
+            platform::dr_cleanup();
+            platform::ar_stop();
+            platform::ar_cleanup();
+            return -10;
+        }
+    };
 
     // Spawn Control & Input Worker Thread
     let ctrl_stop = Arc::clone(stopped);
     let ctrl_tel = Arc::clone(&telemetry);
     let ctrl_term = Arc::clone(&terminated_latch);
-    let control_thread = thread::Builder::new()
+    let ctrl_gate = Arc::clone(&start_gate);
+    let control_thread = match thread::Builder::new()
         .name("pl-control".into())
         .spawn(move || {
-            run_control_loop(&mut control, cmd_rx, ctrl_stop, ctrl_tel, ctrl_term, live_bitrate);
-        })
-        .expect("spawn pl-control");
+            run_control_loop(
+                &mut control,
+                cmd_rx,
+                ctrl_stop,
+                ctrl_tel,
+                ctrl_term,
+                ctrl_gate,
+                live_bitrate,
+            );
+        }) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("pl-client-engine: failed to spawn pl-control: {err}");
+            stopped.store(true, Ordering::Release);
+            {
+                let mut state = start_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                *state = StartState::Aborted;
+                start_gate.1.notify_all();
+            }
+            let _ = video_thread.join();
+            let _ = audio_thread.join();
+            platform::dr_stop();
+            platform::dr_cleanup();
+            platform::ar_stop();
+            platform::ar_cleanup();
+            return -10;
+        }
+    };
 
     if let Ok(mut guard) = ACTIVE_SESSION.lock() {
         *guard = Some(ActiveSession {
@@ -762,10 +869,18 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
     }
 
     if stopped.load(Ordering::Acquire) {
+        if let Ok(mut state) = start_gate.0.lock() {
+            *state = StartState::Aborted;
+            start_gate.1.notify_all();
+        }
         stop_active_session();
         return -4;
     }
     platform::cl_connection_started();
+    if let Ok(mut state) = start_gate.0.lock() {
+        *state = StartState::Started;
+        start_gate.1.notify_all();
+    }
     0
 }
 
@@ -786,17 +901,16 @@ fn run_video_loop(
     cmd_tx: CommandSender,
     telemetry: Arc<SharedTelemetry>,
     terminated: Arc<AtomicBool>,
+    start_gate: Arc<(Mutex<StartState>, std::sync::Condvar)>,
 ) {
     let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(4);
-    let decode_needs_idr = Arc::new(AtomicBool::new(false));
     let first_frame_decoded = Arc::new(AtomicBool::new(false));
 
     let dec_stopped = Arc::clone(&stopped);
-    let dec_needs_idr = Arc::clone(&decode_needs_idr);
     let dec_first_decoded = Arc::clone(&first_frame_decoded);
     let dec_telemetry = Arc::clone(&telemetry);
     let dec_cmd_tx = cmd_tx.clone();
-    let decode_thread = thread::Builder::new()
+    let decode_thread = match thread::Builder::new()
         .name("pl-video-dec".into())
         .spawn(move || {
             let Some(mut video_sink) = platform::bridge().and_then(|b| b.open_video_sink()) else {
@@ -844,8 +958,8 @@ fn run_video_loop(
                 }
                 if failed_idr || !submitted_picture {
                     wait_idr = true;
-                    dec_needs_idr.store(true, Ordering::Release);
-                    let _ = dec_cmd_tx.try_send(SessionCommand::RequestIdr);
+                    dec_telemetry.decode_needs_idr.store(true, Ordering::Release);
+                    let _ = dec_cmd_tx.enqueue(SessionCommand::RequestIdr, true);
                 } else {
                     dec_first_decoded.store(true, Ordering::Release);
                     dec_telemetry
@@ -853,8 +967,19 @@ fn run_video_loop(
                         .store(job.unit.number, Ordering::Release);
                 }
             }
-        })
-        .expect("spawn pl-video-dec");
+        }) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("pl-client-engine: failed to spawn pl-video-dec: {err}");
+            if wait_until_started(&start_gate)
+                && !stopped.load(Ordering::Acquire)
+                && !terminated.swap(true, Ordering::AcqRel)
+            {
+                platform::cl_connection_terminated_async(-101);
+            }
+            return;
+        }
+    };
 
     let started = Instant::now();
     let mut last_ping = started;
@@ -866,20 +991,39 @@ fn run_video_loop(
     let mut window_bytes = 0u64;
     let mut progress = VideoFrameProgress::default();
     let mut window_baseline = (0_u64, 0_u64);
+    let mut partial_frame_since: Option<(u32, Instant)> = None;
 
     while !stopped.load(Ordering::Acquire) {
         if decode_thread.is_finished() || (!first_frame_decoded.load(Ordering::Acquire)
             && started.elapsed() >= Duration::from_secs(12)) {
-            if !stopped.load(Ordering::Acquire) && !terminated.swap(true, Ordering::AcqRel) {
+            if wait_until_started(&start_gate)
+                && !stopped.load(Ordering::Acquire)
+                && !terminated.swap(true, Ordering::AcqRel)
+            {
                 platform::cl_connection_terminated_async(if any_traffic { -101 } else { -100 });
             }
             break;
         }
-        if decode_needs_idr.swap(false, Ordering::AcqRel) {
+        if telemetry.decode_needs_idr.swap(false, Ordering::AcqRel) {
             needs_idr = true;
             receiver.require_keyframe();
-            let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
             last_idr_req = Instant::now();
+        }
+        if let Some((pending_num, since)) = partial_frame_since {
+            if receiver.pending_frame_number() != Some(pending_num) {
+                partial_frame_since = receiver
+                    .pending_frame_number()
+                    .map(|num| (num, Instant::now()));
+            } else if since.elapsed() >= Duration::from_millis(150) {
+                partial_frame_since = None;
+                if receiver.expire_pending() {
+                    needs_idr = true;
+                    if last_idr_req.elapsed() >= Duration::from_millis(120) {
+                        let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
+                        last_idr_req = Instant::now();
+                    }
+                }
+            }
         }
         if let Some(sample) = &telemetry.bitrate_sample {
             let elapsed = window_started.elapsed();
@@ -910,7 +1054,7 @@ fn run_video_loop(
             last_ping = Instant::now();
         }
         if needs_idr && last_idr_req.elapsed() >= Duration::from_millis(250) {
-            let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+            let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
             last_idr_req = Instant::now();
         }
 
@@ -922,6 +1066,7 @@ fn run_video_loop(
                 let mut disconnected = false;
                 while let Some(ev) = next_ev.take() {
                     if !matches!(ev, ReceiveEvent::Discarded) {
+                        window_bytes += n as u64;
                         if let Some(seen) = receiver.latest_seen_frame() {
                             if progress.update(seen, receiver.last_assembled()) {
                                 telemetry.video_frames_seen.store(seen, Ordering::Relaxed);
@@ -931,11 +1076,13 @@ fn run_video_loop(
                             }
                         }
                     }
-                    if decode_needs_idr.swap(false, Ordering::AcqRel) {
+                    if telemetry.decode_needs_idr.swap(false, Ordering::AcqRel) {
                         needs_idr = true;
                         receiver.require_keyframe();
-                        let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
-                        last_idr_req = Instant::now();
+                        if last_idr_req.elapsed() >= Duration::from_millis(120) {
+                            let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
+                            last_idr_req = Instant::now();
+                        }
                     }
                     next_ev = handle_receive_event(
                         ev,
@@ -957,7 +1104,10 @@ fn run_video_loop(
                     break;
                 }
             }
-            _ => {}
+            Err(ref err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            _ => {
+                thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 
@@ -1059,11 +1209,15 @@ fn run_audio_loop(
             send_media_ping(&sock, ping_token.as_ref(), &mut ping_seq);
             last_ping = Instant::now();
         }
-        if let Ok(n) = sock.recv(&mut pkt) {
-            if n > 0 {
+        match sock.recv(&mut pkt) {
+            Ok(n) if n > 0 => {
                 receiver.push(&pkt[..n], |pcm| {
                     audio_sink.play_sample(pcm);
                 });
+            }
+            Err(ref err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            _ => {
+                thread::sleep(Duration::from_millis(5));
             }
         }
     }
@@ -1075,12 +1229,15 @@ fn run_control_loop(
     stopped: Arc<AtomicBool>,
     telemetry: Arc<SharedTelemetry>,
     terminated: Arc<AtomicBool>,
+    start_gate: Arc<(Mutex<StartState>, std::sync::Condvar)>,
     mut live_bitrate: Option<LiveBitrate>,
 ) {
     let mut last_rtt_update = Instant::now();
     let started = last_rtt_update;
     let mut pending_cmd: Option<SessionCommand> = None;
     let mut sending_text: Option<(String, usize)> = None;
+    let mut manual_op1_seen = false;
+    let mut manual_op2_inflight = 0usize;
     while !stopped.load(Ordering::Acquire) {
         let seen = telemetry.video_frames_seen.load(Ordering::Relaxed);
         let decoded = telemetry.video_frames_decoded.load(Ordering::Acquire);
@@ -1093,10 +1250,16 @@ fn run_control_loop(
         );
 
         let mut flushed = false;
+        let mut send_fatal = false;
         for _ in 0..128 {
             if let Some((text, cursor)) = sending_text.as_mut() {
                 let packet = utf8_input_packet(text, cursor);
-                let _ = control.send_input(&packet, 6, true);
+                if let Err(err) = control.send_input(&packet, 6, true) {
+                    if err.kind() == io::ErrorKind::BrokenPipe {
+                        send_fatal = true;
+                        break;
+                    }
+                }
                 flushed = true;
                 if *cursor == text.len() {
                     sending_text = None;
@@ -1107,23 +1270,40 @@ fn run_control_loop(
                 break;
             };
             cmd_rx.pending.fetch_sub(1, Ordering::Relaxed);
-            match cmd {
-                SessionCommand::Utf8Text(text) => { sending_text = Some((text, 0)); }
+            let send_res = match cmd {
+                SessionCommand::Utf8Text(text) => {
+                    sending_text = Some((text, 0));
+                    Ok(())
+                }
                 SessionCommand::Input {
                     bytes,
                     channel,
                     reliable,
                 } => {
-                    let _ = control.send_input(&bytes, channel, reliable);
                     flushed = true;
+                    control.send_input(&bytes, channel, reliable)
                 }
                 SessionCommand::PiuLink { op, value } => {
-                    let _ = control.send_piulink_control(op, value);
                     flushed = true;
+                    let res = control.send_piulink_control(op, value);
+                    if res.is_ok() {
+                        if op == 1 {
+                            manual_op1_seen = true;
+                        } else if op == 2 && value != 2 {
+                            manual_op2_inflight = manual_op2_inflight.saturating_add(1);
+                        }
+                    }
+                    res
                 }
                 SessionCommand::RequestIdr => {
-                    let _ = control.request_idr();
                     flushed = true;
+                    control.request_idr()
+                }
+            };
+            if let Err(err) = send_res {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    send_fatal = true;
+                    break;
                 }
             }
         }
@@ -1131,52 +1311,60 @@ fn run_control_loop(
             control.flush();
         }
 
-        let mut remote_terminated = None;
-        if control
-            .service(|ev| match ev {
-                IncomingControl::Rumble {
-                    controller,
-                    low,
-                    high,
-                } => platform::cl_rumble(controller, low, high),
-                IncomingControl::RumbleTriggers {
-                    controller,
-                    left,
-                    right,
-                } => platform::cl_rumble_triggers(controller, left, right),
-                IncomingControl::MotionState {
-                    controller,
-                    motion_type,
-                    rate_hz,
-                } => platform::cl_set_motion_event_state(controller, motion_type, rate_hz),
-                IncomingControl::ControllerLed {
-                    controller,
-                    r,
-                    g,
-                    b,
-                } => platform::cl_set_controller_led(controller, r, g, b),
-                IncomingControl::HdrMode { enabled, metadata } => {
-                    platform::cl_set_hdr_mode(enabled, metadata.as_ref().map(|m| &m[..]));
-                }
-                IncomingControl::PiuLinkAck { op, value } => {
-                    if let Some(rate) = &mut live_bitrate {
-                        rate.acknowledge(op as i32, value);
+        let mut remote_terminated = if send_fatal { Some(-1) } else { None };
+        if remote_terminated.is_none()
+            && control
+                .service(|ev| match ev {
+                    IncomingControl::Rumble {
+                        controller,
+                        low,
+                        high,
+                    } => platform::cl_rumble(controller, low, high),
+                    IncomingControl::RumbleTriggers {
+                        controller,
+                        left,
+                        right,
+                    } => platform::cl_rumble_triggers(controller, left, right),
+                    IncomingControl::MotionState {
+                        controller,
+                        motion_type,
+                        rate_hz,
+                    } => platform::cl_set_motion_event_state(controller, motion_type, rate_hz),
+                    IncomingControl::ControllerLed {
+                        controller,
+                        r,
+                        g,
+                        b,
+                    } => platform::cl_set_controller_led(controller, r, g, b),
+                    IncomingControl::HdrMode { enabled, metadata } => {
+                        platform::cl_set_hdr_mode(enabled, metadata.as_ref().map(|m| &m[..]));
                     }
-                    if let Some(slot) = telemetry.piulink_acks.get(op as usize) {
-                        slot.store(value, Ordering::Release);
+                    IncomingControl::PiuLinkAck { op, value } => {
+                        if op == 2 && manual_op2_inflight > 0 && (0..=2).contains(&value) {
+                            manual_op2_inflight -= 1;
+                        } else if let Some(rate) = &mut live_bitrate {
+                            if op == 1 && !rate.is_pending(1) && manual_op1_seen {
+                                rate.note_manual_set(value);
+                            } else {
+                                rate.acknowledge(op as i32, value);
+                            }
+                        }
+                        if let Some(slot) = telemetry.piulink_acks.get(op as usize) {
+                            slot.store(value, Ordering::Release);
+                        }
                     }
-                }
-                IncomingControl::Terminated(code) => {
-                    remote_terminated = Some(code);
-                }
-            })
-            .is_err()
+                    IncomingControl::Terminated(code) => {
+                        remote_terminated = Some(code);
+                    }
+                })
+                .is_err()
         {
             remote_terminated = Some(-1);
         }
 
         if let Some(code) = remote_terminated {
-            if !stopped.load(Ordering::Acquire)
+            if wait_until_started(&start_gate)
+                && !stopped.load(Ordering::Acquire)
                 && terminated
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
@@ -1202,8 +1390,23 @@ fn run_control_loop(
                 if let Some((op, value)) =
                     rate.poll(started.elapsed().as_millis() as i64, sample, rtt.max(0))
                 {
-                    let _ = control.send_piulink_control(op, value);
-                    control.flush();
+                    match control.send_piulink_control(op, value) {
+                        Ok(()) => control.flush(),
+                        Err(err) => {
+                            rate.cancel_pending();
+                            if err.kind() == io::ErrorKind::BrokenPipe {
+                                if wait_until_started(&start_gate)
+                                    && !stopped.load(Ordering::Acquire)
+                                    && terminated
+                                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                        .is_ok()
+                                {
+                                    platform::cl_connection_terminated_async(-1);
+                                }
+                                return;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1245,8 +1448,9 @@ pub fn estimated_rtt_info() -> i64 {
 }
 
 pub fn request_idr() {
-    with_session((), |tx, _| {
-        let _ = tx.try_send(SessionCommand::RequestIdr);
+    with_session((), |tx, tel| {
+        tel.decode_needs_idr.store(true, Ordering::Release);
+        let _ = tx.enqueue(SessionCommand::RequestIdr, true);
     });
 }
 
@@ -1260,7 +1464,7 @@ pub fn send_piulink_control(op: i32, value: i32) -> i32 {
         }
         tel.piulink_acks[op as usize].store(-1, Ordering::Release);
         if tx
-            .try_send(SessionCommand::PiuLink { op, value })
+            .enqueue(SessionCommand::PiuLink { op, value }, true)
             .is_ok()
         {
             0
@@ -1538,13 +1742,11 @@ pub fn send_pen_event(
         if tel.feature_flags & 0x01 == 0 {
             return LI_ERR_UNSUPPORTED;
         }
-        let buttons_changed = if let Ok(mut prev) = tel.pen_buttons.lock() {
-            let changed = *prev != pen_buttons;
-            *prev = pen_buttons;
-            changed
-        } else {
-            true
-        };
+        let buttons_changed = tel
+            .pen_buttons
+            .lock()
+            .map(|prev| *prev != pen_buttons)
+            .unwrap_or(true);
         let mut pkt = [0u8; 36];
         pkt[0..4].copy_from_slice(&32u32.to_be_bytes());
         pkt[4..8].copy_from_slice(&0x5500_0003u32.to_le_bytes());
@@ -1572,6 +1774,9 @@ pub fn send_pen_event(
             )
             .is_ok()
         {
+            if let Ok(mut prev) = tel.pen_buttons.lock() {
+                *prev = pen_buttons;
+            }
             0
         } else {
             -1
@@ -1596,14 +1801,19 @@ pub fn send_controller_arrival(
             pkt[9] = ctype;
             pkt[10..12].copy_from_slice(&capabilities.to_le_bytes());
             pkt[12..16].copy_from_slice(&supported_buttons.to_le_bytes());
-            let _ = tx.enqueue(
-                SessionCommand::Input {
-                    bytes: pkt.to_vec(),
-                    channel: 0x10 + slot,
-                    reliable: true,
-                },
-                true,
-            );
+            if tx
+                .enqueue(
+                    SessionCommand::Input {
+                        bytes: pkt.to_vec(),
+                        channel: 0x10 + slot,
+                        reliable: true,
+                    },
+                    true,
+                )
+                .is_err()
+            {
+                return -1;
+            }
         }
         0
     });
@@ -1661,6 +1871,9 @@ pub fn send_controller_motion(
     y: f32,
     z: f32,
 ) -> i32 {
+    if !(1..=2).contains(&motion_type) {
+        return -3;
+    }
     let slot = controller_number % 16;
     with_session(-2, |tx, tel| {
         if tel.feature_flags & 0x02 == 0 {
@@ -1674,14 +1887,19 @@ pub fn send_controller_motion(
         pkt[12..16].copy_from_slice(&x.to_le_bytes());
         pkt[16..20].copy_from_slice(&y.to_le_bytes());
         pkt[20..24].copy_from_slice(&z.to_le_bytes());
-        if tx
-            .try_send(SessionCommand::Input {
-                bytes: pkt.to_vec(),
-                channel: 0x10 + slot,
-                reliable: false,
-            })
-            .is_ok()
-        {
+        // Zero-gyro stop packets must be delivered reliably so host gyro drift halts.
+        let reliable = motion_type == 2 && x == 0.0 && y == 0.0 && z == 0.0;
+        let cmd = SessionCommand::Input {
+            bytes: pkt.to_vec(),
+            channel: 0x20 + slot, // CTRL_CHANNEL_SENSOR_BASE + slot
+            reliable,
+        };
+        let sent = if reliable {
+            tx.enqueue(cmd, true)
+        } else {
+            tx.try_send(cmd)
+        };
+        if sent.is_ok() {
             0
         } else {
             -1
@@ -1706,11 +1924,14 @@ pub fn send_controller_battery(
         pkt[9] = battery_state;
         pkt[10] = battery_percentage;
         if tx
-            .try_send(SessionCommand::Input {
-                bytes: pkt.to_vec(),
-                channel: 0x10 + slot,
-                reliable: true,
-            })
+            .enqueue(
+                SessionCommand::Input {
+                    bytes: pkt.to_vec(),
+                    channel: 0x10 + slot,
+                    reliable: true,
+                },
+                true,
+            )
             .is_ok()
         {
             0

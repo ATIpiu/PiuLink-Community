@@ -12,6 +12,7 @@ use rustls::{
 };
 use subtle::ConstantTimeEq;
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
+use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
 pub struct GeneratedClientIdentity {
@@ -135,6 +136,84 @@ impl PinVerifier {
             Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
         }
     }
+
+    fn verify_spki_fallback(
+        &self,
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+        payload: &[u8],
+    ) -> Result<HandshakeSignatureValid, Error> {
+        let (_, parsed) = parse_x509_certificate(cert.as_ref())
+            .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        let key_bytes = parsed.tbs_certificate.subject_pki.subject_public_key.data.as_ref();
+        let candidates = self
+            .algorithms
+            .mapping
+            .iter()
+            .find(|(scheme, _)| *scheme == dss.scheme)
+            .map(|(_, list)| *list)
+            .ok_or(Error::PeerIncompatible(
+                rustls::PeerIncompatible::NoSignatureSchemesInCommon,
+            ))?;
+        for alg in candidates {
+            if alg
+                .verify_signature(key_bytes, payload, dss.signature())
+                .is_ok()
+            {
+                return Ok(HandshakeSignatureValid::assertion());
+            }
+        }
+        Err(Error::InvalidCertificate(CertificateError::BadSignature))
+    }
+
+    fn verify_tls12_with_fallback(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        match verify_tls12_signature(message, cert, dss, &self.algorithms) {
+            Ok(ok) => Ok(ok),
+            Err(
+                err @ (Error::InvalidCertificate(CertificateError::BadSignature)
+                | Error::PeerMisbehaved(_)
+                | Error::PeerIncompatible(_)),
+            ) => Err(err),
+            Err(_) => self.verify_spki_fallback(cert, dss, message),
+        }
+    }
+
+    fn verify_tls13_with_fallback(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        if !matches!(
+            dss.scheme,
+            SignatureScheme::RSA_PSS_SHA256
+                | SignatureScheme::RSA_PSS_SHA384
+                | SignatureScheme::RSA_PSS_SHA512
+                | SignatureScheme::ECDSA_NISTP256_SHA256
+                | SignatureScheme::ECDSA_NISTP384_SHA384
+                | SignatureScheme::ECDSA_NISTP521_SHA512
+                | SignatureScheme::ED25519
+                | SignatureScheme::ED448
+        ) {
+            return Err(Error::PeerMisbehaved(
+                rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme,
+            ));
+        }
+        match verify_tls13_signature(message, cert, dss, &self.algorithms) {
+            Ok(ok) => Ok(ok),
+            Err(
+                err @ (Error::InvalidCertificate(CertificateError::BadSignature)
+                | Error::PeerMisbehaved(_)
+                | Error::PeerIncompatible(_)),
+            ) => Err(err),
+            Err(_) => self.verify_spki_fallback(cert, dss, message),
+        }
+    }
 }
 
 impl ServerCertVerifier for PinVerifier {
@@ -156,7 +235,7 @@ impl ServerCertVerifier for PinVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(message, cert, dss, &self.algorithms)
+        self.verify_tls12_with_fallback(message, cert, dss)
     }
 
     fn verify_tls13_signature(
@@ -165,7 +244,7 @@ impl ServerCertVerifier for PinVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(message, cert, dss, &self.algorithms)
+        self.verify_tls13_with_fallback(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -194,7 +273,7 @@ impl ClientCertVerifier for PinVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(message, cert, dss, &self.algorithms)
+        self.verify_tls12_with_fallback(message, cert, dss)
     }
 
     fn verify_tls13_signature(
@@ -203,7 +282,7 @@ impl ClientCertVerifier for PinVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(message, cert, dss, &self.algorithms)
+        self.verify_tls13_with_fallback(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

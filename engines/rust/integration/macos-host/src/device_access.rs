@@ -585,13 +585,36 @@ impl Authority {
         self.state.lock().unwrap().settings.password.is_some()
     }
 
-    pub fn current_password(&self) -> Option<String> {
+    pub fn current_password(&self) -> Option<Zeroizing<String>> {
         self.state
             .lock()
             .unwrap()
             .current_password
-            .as_ref()
-            .map(|value| value.as_str().to_owned())
+            .clone()
+    }
+
+    pub fn has_active_grant(
+        &self,
+        owner: [u8; 32],
+        local: crate::listener::HostAddress,
+        remote: crate::listener::HostAddress,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        state.purge(now);
+        state.permits.values().any(|permit| {
+            permit.channel.owner == owner
+                && state.route_enabled(permit.channel, now)
+                && match permit.channel.route {
+                    ChannelRoute::Lan => {
+                        crate::enrollment_transport::local_route(local, remote)
+                            && permit.channel.local == local
+                            && permit.channel.remote == remote
+                    }
+                    ChannelRoute::Tunnel => local.ip().is_loopback() && remote.ip().is_loopback(),
+                    ChannelRoute::Unavailable => false,
+                }
+        })
     }
 
     pub fn verify_local_password(&self, candidate: &str) -> std::result::Result<(), &'static str> {
@@ -645,7 +668,11 @@ impl Authority {
         if let Some(raw) = password {
             // The verifier is the commit point. Startup also reads the staged file if
             // a crash or filesystem error precedes this final rename.
-            let _ = fs::rename(&pending, &self.secret_path);
+            if let Err(error) = fs::rename(&pending, &self.secret_path) {
+                eprintln!("Warning: could not finalize rotated secret file: {error}");
+                let _ = fs::remove_file(&self.secret_path);
+                let _ = fs::rename(&pending, &self.secret_path);
+            }
             state.current_password = Some(Zeroizing::new(raw.to_owned()));
         }
         state.settings = settings;
@@ -859,7 +886,7 @@ impl Authority {
             .iter()
             .find(|item| item.certificate == entry.channel.owner);
         let key_cert_mismatch = by_key.is_some_and(|item| item.certificate != entry.channel.owner);
-        let cert_taken_by_other_key = by_key.is_none() && by_cert.is_some();
+        let cert_taken_by_other_key = by_cert.is_some_and(|item| item.key != key);
         let is_new = by_key.is_none() && by_cert.is_none();
         let device = Device {
             key,
@@ -872,12 +899,13 @@ impl Authority {
                 .is_some_and(|item| !key_cert_mismatch && !cert_taken_by_other_key && item.trusted),
         };
         let allow_rebind = (key_cert_mismatch
+            && !cert_taken_by_other_key
             && (proof.password.is_some() || (proof.request_approval && entry.allow_approval)))
             || (cert_taken_by_other_key && proof.request_approval && entry.allow_approval);
         if let Some(status) = state.binding_status(&device, allow_rebind) {
             return Ok(Outcome::reject(status));
         }
-        if is_new
+        if (is_new || (!device.trusted && proof.invitation.is_some()))
             && (entry.channel.route != ChannelRoute::Lan
                 || !proof.direct_address
                 || proof.invitation.is_some())
@@ -895,7 +923,7 @@ impl Authority {
         if proof.request_approval
             && (entry.allow_approval || (proof.password.is_none() && entry.invitation.is_some()))
         {
-            entry.expires = entry.expires.min(Instant::now() + APPROVAL_LIFETIME);
+            entry.expires = Instant::now() + APPROVAL_LIFETIME;
             let approval = Approval {
                 id: challenge.id,
                 name: device.name.clone(),
@@ -1111,12 +1139,51 @@ fn load_saved_password(
 }
 
 fn save_saved_password(path: &Path, host_pin: &str, password: &str) -> Result<()> {
-    let payload = serde_json::json!({
-        "version": 1,
-        "hostPin": host_pin,
-        "password": password,
-    });
-    crate::identity::save(path, &payload).context("save local connection password")
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SavedPasswordRef<'a> {
+        version: u32,
+        host_pin: &'a str,
+        password: &'a str,
+    }
+    let payload = SavedPasswordRef {
+        version: 1,
+        host_pin,
+        password,
+    };
+    let bytes = Zeroizing::new(serde_json::to_vec_pretty(&payload)?);
+    let dir = path.parent().context("missing profile directory")?;
+    let mut file = tempfile::NamedTempFile::new_in(dir).context("save local connection password")?;
+    file.write_all(&bytes).context("save local connection password")?;
+    file.flush().context("save local connection password")?;
+    file.as_file().sync_all().context("save local connection password")?;
+    file.persist(path).context("save local connection password")?;
+    #[cfg(target_os = "macos")]
+    exclude_from_macos_backup(path);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn exclude_from_macos_backup(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    // Standard macOS Time Machine exclusion xattr (binary plist encoding of "com.apple.backupd").
+    const EXCLUDE_PLIST: &[u8] =
+        b"bplist00_\x10\x11com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c";
+    let name = c"com.apple.metadata:com_apple_backup_excludeItem";
+    unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            name.as_ptr(),
+            EXCLUDE_PLIST.as_ptr().cast(),
+            EXCLUDE_PLIST.len(),
+            0,
+            0,
+        );
+    }
 }
 
 fn ready(
@@ -1913,14 +1980,14 @@ mod tests {
         let staging = profile.path().join("device-access.secret.next");
         fs::create_dir(&staging).unwrap();
         assert!(host.configure(true, Some("FixtureNew-2")).is_err());
-        assert_eq!(open().current_password().as_deref(), Some("FixtureOld-1"));
+        assert_eq!(open().current_password().as_deref().map(String::as_str), Some("FixtureOld-1"));
         fs::remove_dir(&staging).unwrap();
         let primary = profile.path().join("device-access.secret");
         fs::remove_file(&primary).unwrap();
         fs::create_dir(&primary).unwrap();
         host.configure(true, Some("FixtureNew-2")).unwrap();
         assert!(host.verify_local_password("FixtureNew-2").is_ok());
-        assert_eq!(open().current_password().as_deref(), Some("FixtureNew-2"));
+        assert_eq!(open().current_password().as_deref().map(String::as_str), Some("FixtureNew-2"));
     }
 
     #[test]
@@ -1932,15 +1999,15 @@ mod tests {
         assert!(profile.path().join("device-access.json").is_file());
 
         host.configure(true, Some("UnifiedPass-1")).unwrap();
-        assert_eq!(host.current_password().as_deref(), Some("UnifiedPass-1"));
+        assert_eq!(host.current_password().as_deref().map(String::as_str), Some("UnifiedPass-1"));
         assert!(host.verify_local_password("UnifiedPass-1").is_ok());
         assert!(host.verify_local_password("wrong-pass").is_err());
 
         let reopened = Authority::open(profile.path(), b"rebind host").unwrap();
-        assert_eq!(reopened.current_password().as_deref(), Some("UnifiedPass-1"));
+        assert_eq!(reopened.current_password().as_deref().map(String::as_str), Some("UnifiedPass-1"));
         reopened.configure(true, Some("ResetWithoutOld-2")).unwrap();
         assert_eq!(
-            reopened.current_password().as_deref(),
+            reopened.current_password().as_deref().map(String::as_str),
             Some("ResetWithoutOld-2")
         );
 

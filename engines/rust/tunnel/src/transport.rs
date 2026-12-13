@@ -193,6 +193,7 @@ impl UdpSocketFactory for OsSocketFactory {
                 name: bound.clone(),
                 ip: Ipv4Addr::UNSPECIFIED,
                 if_index: 0,
+                netmask: None,
             }];
         }
         if all.is_empty() {
@@ -200,6 +201,7 @@ impl UdpSocketFactory for OsSocketFactory {
                 name: "default".into(),
                 ip: Ipv4Addr::UNSPECIFIED,
                 if_index: 0,
+                netmask: None,
             }];
         }
         all

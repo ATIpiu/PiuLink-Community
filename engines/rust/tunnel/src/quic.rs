@@ -133,14 +133,15 @@ impl AsyncUdpSocket for Socket {
             return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
         };
         let mut received = 0;
-        for (buf, meta) in bufs.iter_mut().zip(meta) {
+        let mut idx = 0;
+        while idx < bufs.len() && idx < meta.len() {
             match rx.poll_recv(cx) {
                 Poll::Ready(Some(packet)) => {
-                    if packet.len() > buf.len() || packet.is_empty() {
-                        break;
+                    if packet.len() > bufs[idx].len() || packet.is_empty() {
+                        continue;
                     }
-                    buf[..packet.len()].copy_from_slice(&packet);
-                    *meta = RecvMeta {
+                    bufs[idx][..packet.len()].copy_from_slice(&packet);
+                    meta[idx] = RecvMeta {
                         addr: self.peer,
                         len: packet.len(),
                         stride: packet.len(),
@@ -148,6 +149,7 @@ impl AsyncUdpSocket for Socket {
                         dst_ip: Some(self.local.ip()),
                     };
                     received += 1;
+                    idx += 1;
                 }
                 Poll::Ready(None) if received == 0 => {
                     return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
@@ -165,6 +167,10 @@ impl AsyncUdpSocket for Socket {
 }
 
 fn transport_config(idle_timeout: Duration) -> Result<quinn::TransportConfig, String> {
+    if idle_timeout < Duration::from_millis(1) {
+        return Err("invalid QUIC idle timeout".to_string());
+    }
+    let keep_alive = Duration::from_secs(10).min((idle_timeout / 3).max(Duration::from_millis(1)));
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_idle_timeout(Some(
@@ -172,10 +178,20 @@ fn transport_config(idle_timeout: Duration) -> Result<quinn::TransportConfig, St
                 .try_into()
                 .map_err(|_| "invalid QUIC idle timeout".to_string())?,
         ))
-        .keep_alive_interval(Some(Duration::from_secs(10)))
+        .keep_alive_interval(Some(keep_alive))
+        .datagram_receive_buffer_size(None)
+        .receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024))
         .max_concurrent_bidi_streams(64u32.into())
         .max_concurrent_uni_streams(0u32.into());
     Ok(transport)
+}
+
+fn endpoint_config() -> quinn::EndpointConfig {
+    let mut cfg = quinn::EndpointConfig::default();
+    // Disable RFC 9287 QUIC bit greasing so 1-RTT headers always have fixed bit 0x40 set
+    // and never collide with punch (0x09) or raw UDP (0x21) multiplex magic bytes.
+    cfg.grease_quic_bit(false);
+    cfg
 }
 
 pub async fn connect(
@@ -185,7 +201,7 @@ pub async fn connect(
 ) -> Result<(quinn::Endpoint, quinn::Connection), String> {
     let peer = socket.peer;
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
+        endpoint_config(),
         None,
         Arc::new(socket),
         Arc::new(quinn::TokioRuntime),
@@ -232,8 +248,11 @@ pub async fn accept(
     let crypto = QuicServerConfig::try_from(tls).map_err(|e| format!("QUIC server crypto: {e}"))?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     server.transport_config(Arc::new(transport_config(idle_timeout)?));
+    server.max_incoming(4);
+    server.incoming_buffer_size(16 * 1024);
+    server.incoming_buffer_size_total(64 * 1024);
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
+        endpoint_config(),
         Some(server),
         Arc::new(socket),
         Arc::new(quinn::TokioRuntime),
@@ -246,6 +265,8 @@ pub async fn accept(
     let connection = incoming
         .await
         .map_err(|e| format!("establish QUIC tunnel: {e}"))?;
+    // Tunnel endpoints are strictly 1:1; reject any further inbound QUIC handshakes.
+    endpoint.set_server_config(None);
     Ok((endpoint, connection))
 }
 

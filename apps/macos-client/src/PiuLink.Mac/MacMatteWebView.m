@@ -66,6 +66,38 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
 @property(nonatomic, strong) PLMatteController *bridge;
 @end
 @implementation PLMatteWebView
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
+    return YES;
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown) {
+        NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+        NSString *chars = event.charactersIgnoringModifiers.lowercaseString;
+        BOOL isFirstResponder = NO;
+        NSResponder *responder = self.window.firstResponder;
+        while (responder) {
+            if (responder == self) {
+                isFirstResponder = YES;
+                break;
+            }
+            responder = responder.nextResponder;
+        }
+        if (isFirstResponder && chars.length == 1) {
+            if (mods == NSEventModifierFlagCommand) {
+                if ([chars isEqualToString:@"x"]) return [NSApp sendAction:@selector(cut:) to:nil from:self];
+                if ([chars isEqualToString:@"c"]) return [NSApp sendAction:@selector(copy:) to:nil from:self];
+                if ([chars isEqualToString:@"v"]) return [NSApp sendAction:@selector(paste:) to:nil from:self];
+                if ([chars isEqualToString:@"a"]) return [NSApp sendAction:@selector(selectAll:) to:nil from:self];
+                if ([chars isEqualToString:@"z"]) return [NSApp sendAction:NSSelectorFromString(@"undo:") to:nil from:self];
+            } else if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) &&
+                       [chars isEqualToString:@"z"]) {
+                return [NSApp sendAction:NSSelectorFromString(@"redo:") to:nil from:self];
+            }
+        }
+    }
+    return [super performKeyEquivalent:event];
+}
 @end
 
 void *PiuLinkMatteCreateWithLifecycle(const char *markup, MatteMessage callback, MatteLifecycle lifecycle) {
@@ -80,10 +112,13 @@ void *PiuLinkMatteCreateWithLifecycle(const char *markup, MatteMessage callback,
     configuration.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
     [configuration.userContentController addScriptMessageHandler:controller name:@"piulink"];
     PLMatteWebView *view = [[PLMatteWebView alloc] initWithFrame:NSZeroRect configuration:configuration];
+    if (@available(macOS 12.0, *)) {
+        view.underPageBackgroundColor = NSColor.clearColor;
+    }
     view.bridge = controller;
     view.navigationDelegate = controller;
     if (![controller loadInto:view]) {
-        [configuration.userContentController removeScriptMessageHandlerForName:@"piulink"];
+        [view.configuration.userContentController removeScriptMessageHandlerForName:@"piulink"];
         return NULL;
     }
     return (__bridge_retained void *)view;
@@ -100,6 +135,7 @@ void PiuLinkMatteSetState(void *handle, const char *state) {
     PLMatteWebView *view = (__bridge PLMatteWebView *)handle;
     if (!view.bridge.committed) return;
     NSString *json = [NSString stringWithUTF8String:state];
+    if (!json) return;
     WKNavigation *navigation = view.bridge.navigation;
     [view evaluateJavaScript:[NSString stringWithFormat:@"window.PiuLinkRender(%@)", json] completionHandler:^(id result, NSError *error) {
         PLMatteController *bridge = view.bridge;

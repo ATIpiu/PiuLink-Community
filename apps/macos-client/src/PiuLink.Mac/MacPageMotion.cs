@@ -29,6 +29,9 @@ internal static class MacPageMotion
     internal static bool ReduceTransparency() => OperatingSystem.IsMacOS() &&
         ReadWorkspaceAccessibilityFlag("accessibilityDisplayShouldReduceTransparency");
 
+    internal static bool ReduceMotion() => OperatingSystem.IsMacOS() &&
+        ReadWorkspaceAccessibilityFlag("accessibilityDisplayShouldReduceMotion");
+
     private static bool ReadWorkspaceAccessibilityFlag(string selector)
     {
         var workspaceClass = objc_getClass("NSWorkspace");

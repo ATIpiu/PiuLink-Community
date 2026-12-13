@@ -238,6 +238,7 @@ public sealed partial class MainWindow
         {
             Title = title, Width = width, SizeToContent = SizeToContent.Height, CanResize = false,
             MaxHeight = Math.Max(350, ClientSize.Height - 60), WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Light,
         };
         var done = HostMatteButton("关闭");
         done.IsCancel = true;

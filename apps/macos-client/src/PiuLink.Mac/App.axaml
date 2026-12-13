@@ -419,13 +419,13 @@
       <Setter Property="Padding" Value="26,20" />
       <Setter Property="Background">
         <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,100%">
-          <GradientStop Color="#BFFFFFFF" Offset="0" />
-          <GradientStop Color="#99F0F6F5" Offset="1" />
+          <GradientStop Color="{DynamicResource HeroStartColor}" Offset="0" />
+          <GradientStop Color="{DynamicResource HeroEndColor}" Offset="1" />
         </LinearGradientBrush>
       </Setter>
       <Setter Property="CornerRadius" Value="22" />
       <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="BorderBrush" Value="#E5FFFFFF" />
+      <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
       <Setter Property="BoxShadow" Value="0 14 32 0 #1523323A" />
     </Style>
     <Style Selector="Window.matte-solid Border.matte-device-hero, Window.matte-solid Border.matte-device-group">
@@ -473,7 +473,7 @@
     <Style Selector="Button.matte-device-row">
       <Setter Property="HorizontalAlignment" Value="Stretch" />
       <Setter Property="HorizontalContentAlignment" Value="Left" />
-      <Setter Property="Background" Value="#3FFFFFFF" />
+      <Setter Property="Background" Value="{DynamicResource RowBrush}" />
     </Style>
     <Style Selector="Border.matte-host-entry">
       <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />

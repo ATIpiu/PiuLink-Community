@@ -188,13 +188,13 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
     NSDictionary *video = fields[@"video"];
     if (![video isKindOfClass:NSDictionary.class]) return nil;
     PLWindowsSuperScreenState *state = [PLWindowsSuperScreenState new];
-    state.enabled = [fields[@"enabled"] boolValue];
-    state.superScreenAvailable = [fields[@"superScreenAvailable"] boolValue];
-    state.displayName = fields[@"displayName"];
+    state.enabled = [fields[@"enabled"] isKindOfClass:NSNumber.class] && [fields[@"enabled"] boolValue];
+    state.superScreenAvailable = [fields[@"superScreenAvailable"] isKindOfClass:NSNumber.class] && [fields[@"superScreenAvailable"] boolValue];
+    state.displayName = [fields[@"displayName"] isKindOfClass:NSString.class] ? fields[@"displayName"] : nil;
     state.outputKey = [fields[@"outputKey"] isKindOfClass:NSString.class] ? fields[@"outputKey"] : nil;
-    state.width = [video[@"width"] integerValue];
-    state.height = [video[@"height"] integerValue];
-    state.frameRate = [video[@"fps"] integerValue];
+    state.width = [video[@"width"] isKindOfClass:NSNumber.class] ? [video[@"width"] integerValue] : 0;
+    state.height = [video[@"height"] isKindOfClass:NSNumber.class] ? [video[@"height"] integerValue] : 0;
+    state.frameRate = [video[@"fps"] isKindOfClass:NSNumber.class] ? [video[@"fps"] integerValue] : 0;
     if ([fields[@"physicalDesktop"] isKindOfClass:NSDictionary.class]) state.physicalDesktop = fields[@"physicalDesktop"];
     return state;
 }

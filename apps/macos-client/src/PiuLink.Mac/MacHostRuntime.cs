@@ -47,7 +47,7 @@ internal sealed record MacHostInvitation(Guid Id, Guid HostId, string HostFinger
         var room = owner is null ? Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant()
             : HostInvite.FromOwner(owner, HostId).Room;
         string hint = address ?? string.Empty;
-        if (!IsExternal && HttpPort is int port and not (MacHostPortConfig.DefaultHttpPort or MacHostPortConfig.LegacyHttpPort))
+        if (!IsExternal && HttpPort is int port and not MacHostPortConfig.DefaultHttpPort)
             hint = MacHostPortConfig.FormatEndpoint(hint, port);
         var invite = new HostInvite(room, HostId, HostKey: HostFingerprint, AccessSecret: secret, LocalHints: hint);
         return HostInvite.Parse(invite.Link) ?? throw new IOException("主机无法生成有效的邀请链接。");
@@ -357,7 +357,7 @@ internal sealed class MacHostRuntime : IDisposable
                 {
                     "--profile", profile, "--capture", CapturePath, "--bind", "::",
                     "--port", port.ToString(System.Globalization.CultureInfo.InvariantCulture), "--managed-ports",
-                    "--name", Dns.GetHostName(),
+                    "--name", TruncateHostName(Dns.GetHostName()),
                     "--file-inbox", FileInbox, "--session-guardian-default", "true"
                 }
             };
@@ -411,6 +411,11 @@ internal sealed class MacHostRuntime : IDisposable
                 if (!process.Start()) throw new InvalidOperationException("无法启动 Rust 主机。");
                 lock (state)
                 {
+                    if (disposed)
+                    {
+                        try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+                        throw new ObjectDisposedException(nameof(MacHostRuntime));
+                    }
                     engine = process;
                     hostIdentity = null;
                     identityAnnounced = false;
@@ -967,11 +972,19 @@ internal sealed class MacHostRuntime : IDisposable
     private async Task<MacHostVirtualDisplayState> RequestVirtualDisplaysAsync(Func<Guid, string> command,
         CancellationToken cancellationToken)
     {
-        var reply = await RequestAdminAsync<MacHostVirtualDisplayState>(VirtualDisplaysReplyPrefix, command,
-            TimeSpan.FromSeconds(9), cancellationToken).ConfigureAwait(false);
+        MacHostVirtualDisplayState reply;
+        try
+        {
+            reply = await RequestAdminAsync<MacHostVirtualDisplayState>(VirtualDisplaysReplyPrefix, command,
+                TimeSpan.FromSeconds(9), cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException error)
+        {
+            throw new IOException("等待主机响应虚拟屏幕操作超时。", error);
+        }
         if (reply.Displays is not { Length: <= 4 } screens ||
             screens.Any(screen => screen is null || screen.Id == 0 || screen.Width is < 320 or > 3840 ||
-                screen.Height is < 240 or > 2160 || screen.Fps is < 24 or > 120) ||
+                screen.Height is < 240 or > 2160 || screen.Fps is < 24 or > 240) ||
             screens.Select(screen => screen.Id).Distinct().Count() != screens.Length)
             throw new IOException("主机返回了无效的虚拟显示器列表。");
         return reply;
@@ -1029,6 +1042,16 @@ internal sealed class MacHostRuntime : IDisposable
         var state = await UpdateInvitesAsync(request => $"invite-create {request:D} p2p", true, cancellationToken)
             .ConfigureAwait(false);
         if (state.Invitation is not { IsExternal: true }) throw new IOException("主机未返回外部 P2P 邀请。");
+        return state;
+    }
+
+    internal async Task<MacHostInviteState> RenewExternalInviteAsync(Guid invitation, CancellationToken cancellationToken)
+    {
+        if (invitation == Guid.Empty) throw new ArgumentException("无效的邀请标识。", nameof(invitation));
+        var state = await UpdateInvitesAsync(request => $"invite-renew {request:D} {invitation:D}", false, cancellationToken)
+            .ConfigureAwait(false);
+        if (state.Invitation is not { IsExternal: true } renewed || renewed.Id != invitation)
+            throw new IOException("主机未确认续期外部 P2P 邀请。");
         return state;
     }
 
@@ -1261,7 +1284,7 @@ internal sealed class MacHostRuntime : IDisposable
                 request.Completion.TrySetResult(reply);
             }
             else if (JsonSerializer.Deserialize<FileProgress>(json, ReplyJsonOptions) is { } bytes &&
-                bytes.Sent >= 0 && bytes.Sent <= bytes.Total && bytes.Total <= 2_147_483_648)
+                bytes.Sent >= 0 && bytes.Sent <= bytes.Total && bytes.Total <= 17_179_869_184)
                 request.Progress?.Report((bytes.Sent, bytes.Total));
         }
         catch (JsonException error)
@@ -1297,6 +1320,7 @@ internal sealed class MacHostRuntime : IDisposable
         lock (state)
         {
             process = engine;
+            engine = null;
             stopping = true;
             ready = false;
             hostIdentity = null;
@@ -1330,7 +1354,6 @@ internal sealed class MacHostRuntime : IDisposable
         {
             lock (state)
             {
-                engine = null;
                 stopping = false;
             }
             process.Dispose();
@@ -1371,6 +1394,22 @@ internal sealed class MacHostRuntime : IDisposable
                 all.Except(preferred).Select(address => address.ToString()).ToArray());
         }
         catch (NetworkInformationException) { return ([], []); }
+    }
+
+    private static string TruncateHostName(string raw)
+    {
+        var trimmed = string.IsNullOrWhiteSpace(raw) ? "Mac" : raw.Trim();
+        if (System.Text.Encoding.UTF8.GetByteCount(trimmed) <= 63) return trimmed;
+        var builder = new System.Text.StringBuilder();
+        int bytes = 0;
+        foreach (var rune in trimmed.EnumerateRunes())
+        {
+            int next = rune.Utf8SequenceLength;
+            if (bytes + next > 63) break;
+            builder.Append(rune);
+            bytes += next;
+        }
+        return builder.Length > 0 ? builder.ToString() : "Mac";
     }
 
     public void Dispose()

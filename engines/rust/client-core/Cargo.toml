@@ -19,7 +19,5 @@ rustls-pemfile = "2"
 sha2 = "0.10"
 subtle = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
-zeroize = "1"
-
-[dev-dependencies]
 x509-parser = "0.18"
+zeroize = "1"

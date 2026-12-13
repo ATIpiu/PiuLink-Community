@@ -19,12 +19,18 @@ public sealed class WindowsAccessTarget
     private readonly int companionPort;
     private readonly string uuid;
     private readonly HostInvite? invitation;
+    private readonly bool alreadyPaired;
     public string Fingerprint { get; }
     public bool RequiresComparison { get; }
 
-    private WindowsAccessTarget(HostEndpoint endpoint, int companionPort, string uuid, string pin, HostInvite? invitation, bool compare)
-        => (this.endpoint, this.companionPort, this.uuid, Fingerprint, this.invitation, RequiresComparison) =
-            (endpoint, companionPort, uuid, pin, invitation, compare);
+    private WindowsAccessTarget(HostEndpoint endpoint, int companionPort, string uuid, string pin, HostInvite? invitation, bool compare, bool alreadyPaired)
+        => (this.endpoint, this.companionPort, this.uuid, Fingerprint, this.invitation, RequiresComparison, this.alreadyPaired) =
+            (endpoint, companionPort, uuid, pin, invitation, compare, alreadyPaired);
+
+    private static bool IsLoopbackHost(string host) =>
+        host.Equals("127.0.0.1", StringComparison.Ordinal) ||
+        host.Equals("::1", StringComparison.Ordinal) ||
+        host.Equals("localhost", StringComparison.OrdinalIgnoreCase);
 
     public static async Task<WindowsAccessTarget?> FindAsync(HostEndpoint endpoint, string? link, CancellationToken token)
     {
@@ -67,7 +73,7 @@ public sealed class WindowsAccessTarget
                 if (DeviceAccessProtocol.HostKey(cert) != pin) throw new AuthenticationException("主机与原配对证书不匹配。");
             }
         }
-        return new(endpoint, companionPort, uuid, pin, invite, invite?.HostKey == null && saved == null && peer == null);
+        return new(endpoint, companionPort, uuid, pin, invite, invite?.HostKey == null && saved == null && peer == null, peer != null);
     }
 
     public async Task<DeviceAccessClientResult> AuthorizeAsync(string? password, bool once, CancellationToken token)
@@ -90,12 +96,27 @@ public sealed class WindowsAccessTarget
         var (certificate, _) = QtCompanionIdentity.ReadIdentity(uuid, false);
         using (certificate)
         {
-            var secret = invitation?.AccessSecret is string text ? Convert.FromHexString(text) : null;
+            bool omitSecret = alreadyPaired && !IsLoopbackHost(endpoint.Host);
+            var secret = (!omitSecret && invitation?.AccessSecret is string text) ? Convert.FromHexString(text) : null;
             try
             {
                 var result = await DeviceAccessClient.AuthorizeAsync(socket.GetStream(), Fingerprint, certificate, key,
                     Environment.MachineName, password, secret, token,
                     once || (password is null && secret is null && LocalApprovalRoute.Matches(socket.Client)), secret is null);
+                if (result.Status == "InviteRequired" && alreadyPaired && secret != null)
+                {
+                    CryptographicOperations.ZeroMemory(secret);
+                    secret = null;
+                    using var retrySocket = new TcpClient();
+                    using (var retryDeadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+                    {
+                        retryDeadline.CancelAfter(TimeSpan.FromSeconds(5));
+                        await retrySocket.ConnectAsync(endpoint.Host, companionPort, retryDeadline.Token);
+                    }
+                    result = await DeviceAccessClient.AuthorizeAsync(retrySocket.GetStream(), Fingerprint, certificate, key,
+                        Environment.MachineName, password, null, token,
+                        once || (password is null && LocalApprovalRoute.Matches(retrySocket.Client)), true);
+                }
                 if (result.Status == "Authorized" && result.PeerCertificate != null)
                     RememberVerifiedPeer(result.PeerCertificate, certificate);
                 return result;

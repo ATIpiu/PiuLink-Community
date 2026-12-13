@@ -66,6 +66,8 @@ struct Owned {
     multi_mode: bool,
 }
 
+pub(crate) struct DetachedDisplay(#[allow(dead_code)] Owned);
+
 impl VirtualDisplays {
     pub(crate) fn new(capture: &Path, enabled: bool) -> Self {
         Self {
@@ -247,14 +249,38 @@ impl VirtualDisplays {
     }
 
     pub(crate) fn remove(&mut self, id: u32) -> CommandResult<()> {
+        let _ = self.take(id)?;
+        Ok(())
+    }
+
+    pub(crate) fn take(&mut self, id: u32) -> CommandResult<DetachedDisplay> {
         self.reap();
         let index = self
             .displays
             .iter()
             .position(|entry| entry.display.id == id)
             .ok_or("virtual_display_not_found")?;
-        self.displays.remove(index);
-        Ok(())
+        Ok(DetachedDisplay(self.displays.remove(index)))
+    }
+
+    pub(crate) fn take_session(
+        &mut self,
+        id: u32,
+        session: &Arc<AtomicBool>,
+    ) -> CommandResult<DetachedDisplay> {
+        self.reap();
+        let index = self
+            .displays
+            .iter()
+            .position(|entry| {
+                entry.display.id == id
+                    && entry
+                        .session
+                        .as_ref()
+                        .is_some_and(|owner| Arc::ptr_eq(owner, session))
+            })
+            .ok_or("output_protected")?;
+        Ok(DetachedDisplay(self.displays.remove(index)))
     }
 
     pub(crate) fn clear_session(&mut self, session: &Arc<AtomicBool>) {
@@ -272,10 +298,10 @@ impl VirtualDisplays {
 }
 
 fn supported_dimensions(width: u32, height: u32) -> bool {
-    (320..=3840).contains(&width)
-        && width % 2 == 0
-        && (240..=2160).contains(&height)
+    width % 2 == 0
         && height % 2 == 0
+        && (((320..=3840).contains(&width) && (240..=2160).contains(&height))
+            || ((240..=2160).contains(&width) && (320..=3840).contains(&height)))
 }
 
 struct Helper {

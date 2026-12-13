@@ -42,6 +42,12 @@ thread_local! {
     static OPUS_CBC_CACHE: RefCell<Option<CachedOpusCiphers>> = const { RefCell::new(None) };
 }
 
+#[allow(dead_code)]
+pub(crate) fn clear_thread_caches() {
+    CONTROL_GCM_CACHE.with(|slot| *slot.borrow_mut() = None);
+    OPUS_CBC_CACHE.with(|slot| *slot.borrow_mut() = None);
+}
+
 fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
     let mut diff = 0u8;
     for i in 0..16 {
