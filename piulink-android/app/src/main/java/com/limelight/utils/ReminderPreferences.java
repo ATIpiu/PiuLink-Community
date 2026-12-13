@@ -97,6 +97,11 @@ public final class ReminderPreferences {
         CheckBox choice = addCheckbox(a, builder);
         android.app.AlertDialog dialog = builder.setMessage(message)
                 .setPositiveButton(retryLabel, (d, w) -> retry.run())
+                .setNeutralButton(R.string.diag_upload, (d, w) -> {
+                    a.startActivity(new android.content.Intent(a, com.limelight.preferences.LogActivity.class)
+                            .putExtra(com.limelight.preferences.LogActivity.EXTRA_START_UPLOAD, true));
+                    cancel.run();
+                })
                 .setNegativeButton(android.R.string.cancel, (d, w) -> cancel.run())
                 .setOnCancelListener(d -> cancel.run()).create();
         dialog.setOnDismissListener(d -> remember(a, topic, choice));

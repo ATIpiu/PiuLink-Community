@@ -971,6 +971,40 @@ fn configured_installed_port(profile: &std::path::Path) -> u16 {
 }
 
 #[cfg(windows)]
+fn spawn_companion_host_watchdog() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let Ok(exe) = env::current_exe() else { return; };
+    let Some(host_exe) = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("PiuLink.Host.exe"))
+        .filter(|p| p.is_file())
+    else {
+        return;
+    };
+    std::thread::Builder::new()
+        .name("companion-host-watchdog".to_string())
+        .spawn(move || {
+            let probe_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 48011));
+            loop {
+                let alive = TcpStream::connect_timeout(&probe_addr, Duration::from_millis(400)).is_ok();
+                if !alive {
+                    let _ = std::process::Command::new(&host_exe)
+                        .arg("--silent")
+                        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+                        .spawn();
+                    std::thread::sleep(Duration::from_secs(12));
+                } else {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            }
+        })
+        .ok();
+}
+
+#[cfg(windows)]
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().collect();
     if args.len() == 2 && args[1] == "--recover-audio" {
@@ -1024,6 +1058,7 @@ fn main() -> Result<()> {
         if env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_none() {
             bootstrap::ensure_managed_credential(&profile)?;
         }
+        spawn_companion_host_watchdog();
         let port = configured_installed_port(&profile);
         (
             profile,
