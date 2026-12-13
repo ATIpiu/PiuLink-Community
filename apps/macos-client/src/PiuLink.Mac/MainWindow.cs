@@ -80,6 +80,7 @@ public sealed partial class MainWindow : Window
     private HostDisplayInventory? displayInventory;
     private PiuLink.Updates.UpdateInfo? offeredUpdate;
     private string? previousInstaller;
+    private string? preparedUpdatePath;
     private Button? macWebUpdateBaseButton;
     private Process? activeClientStreamProcess;
     private bool userRequestedStreamDisconnect;
@@ -190,21 +191,8 @@ public sealed partial class MainWindow : Window
         macWebUpdateButton = updateButton;
         var chooseBase = new Button { Content = "选择旧安装包", IsVisible = false };
         macWebUpdateBaseButton = chooseBase;
-        string? preparedUpdatePath = null;
         var openUpdateButton = new Button { Content = "打开安装包", IsVisible = false };
-        openUpdateButton.Click += (_, _) => {
-            if (string.IsNullOrWhiteSpace(preparedUpdatePath)) return;
-            try {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(preparedUpdatePath) { UseShellExecute = true });
-            } catch (Exception launchError) when (launchError is System.ComponentModel.Win32Exception or InvalidOperationException) {
-                try {
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
-                        System.IO.Path.GetDirectoryName(preparedUpdatePath)!) { UseShellExecute = true });
-                } catch {
-                    status.Text = "无法直接打开，请手动打开：" + preparedUpdatePath;
-                }
-            }
-        };
+        openUpdateButton.Click += (_, _) => OpenPreparedUpdate();
         chooseBase.Click += async (_, _) => await ChooseUpdateBaseAsync();
         updateButton.Click += async (_, _) => {
             updateButton.IsEnabled = false;
@@ -1576,6 +1564,29 @@ public sealed partial class MainWindow : Window
         {
             if (macWebUpdateBaseButton != null) macWebUpdateBaseButton.IsEnabled = true;
             if (macWebUpdateButton != null) macWebUpdateButton.IsEnabled = true;
+        }
+    }
+
+    private bool HasPreparedUpdate => !string.IsNullOrWhiteSpace(preparedUpdatePath) && File.Exists(preparedUpdatePath);
+
+    private void OpenPreparedUpdate()
+    {
+        if (string.IsNullOrWhiteSpace(preparedUpdatePath)) return;
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(preparedUpdatePath) { UseShellExecute = true });
+        }
+        catch (Exception launchError) when (launchError is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                    System.IO.Path.GetDirectoryName(preparedUpdatePath)!) { UseShellExecute = true });
+            }
+            catch
+            {
+                status.Text = "无法直接打开，请手动打开：" + preparedUpdatePath;
+            }
         }
     }
 

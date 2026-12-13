@@ -122,6 +122,7 @@ struct SharedTelemetry {
     modern_gen5: bool,
     feature_flags: u32,
     pen_buttons: Mutex<u8>,
+    pad_state: Mutex<[(u16, u32, bool); 16]>,
     absolute_pointer: Mutex<AbsolutePointer>,
 }
 
@@ -689,6 +690,7 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
         modern_gen5: version[0] >= 5,
         feature_flags: setup.sunshine_feature_flags,
         pen_buttons: Mutex::new(0),
+        pad_state: Mutex::new([(0, 0, false); 16]),
         absolute_pointer: Mutex::new(AbsolutePointer::default()),
     });
     let terminated_latch = Arc::new(AtomicBool::new(false));
@@ -916,76 +918,82 @@ fn run_video_loop(
             Ok(n) if n > 0 => {
                 any_traffic = true;
                 let recv_ms = monotonic_millis();
-                let ev = receiver.push(&mut dgram[..n]);
-                if !matches!(ev, ReceiveEvent::Discarded) {
-                    if let Some(seen) = receiver.latest_seen_frame() {
-                        if progress.update(seen, receiver.last_assembled()) {
-                            telemetry.video_frames_seen.store(seen, Ordering::Relaxed);
-                            if let Ok(mut slot) = telemetry.video_progress.lock() {
-                                *slot = Some((progress.observed, progress.assembled));
+                let mut next_ev = Some(receiver.push(&mut dgram[..n]));
+                let mut disconnected = false;
+                while let Some(ev) = next_ev.take() {
+                    if !matches!(ev, ReceiveEvent::Discarded) {
+                        if let Some(seen) = receiver.latest_seen_frame() {
+                            if progress.update(seen, receiver.last_assembled()) {
+                                telemetry.video_frames_seen.store(seen, Ordering::Relaxed);
+                                if let Ok(mut slot) = telemetry.video_progress.lock() {
+                                    *slot = Some((progress.observed, progress.assembled));
+                                }
                             }
                         }
                     }
-                }
-                if decode_needs_idr.swap(false, Ordering::AcqRel) {
-                    needs_idr = true;
-                    receiver.require_keyframe();
-                    let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
-                    last_idr_req = Instant::now();
-                }
-                match ev {
-                    ReceiveEvent::Frame(unit) => {
-                        window_bytes += unit.bytes.len() as u64;
-                        let is_keyframe = unit.keyframe;
-                        if is_keyframe {
-                            needs_idr = false;
-                        }
-                        if needs_idr {
-                            continue;
-                        }
-                        let mut job = DecodeJob { unit, recv_ms };
-                        let mut queued = false;
-                        let mut disconnected = false;
-                        let retry_limit = if is_keyframe { 20 } else { 0 };
-                        for attempt in 0..=retry_limit {
-                            match decode_tx.try_send(job) {
-                                Ok(()) => {
-                                    queued = true;
-                                    break;
-                                }
-                                Err(mpsc::TrySendError::Full(returned)) => {
-                                    job = returned;
-                                    if attempt == retry_limit || stopped.load(Ordering::Acquire) {
+                    if decode_needs_idr.swap(false, Ordering::AcqRel) {
+                        needs_idr = true;
+                        receiver.require_keyframe();
+                        let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+                        last_idr_req = Instant::now();
+                    }
+                    match ev {
+                        ReceiveEvent::Frame(unit) => {
+                            next_ev = receiver.pop_ready();
+                            window_bytes += unit.bytes.len() as u64;
+                            let is_keyframe = unit.keyframe;
+                            if is_keyframe {
+                                needs_idr = false;
+                            }
+                            if needs_idr {
+                                continue;
+                            }
+                            let mut job = DecodeJob { unit, recv_ms };
+                            let mut queued = false;
+                            let retry_limit = if is_keyframe { 20 } else { 0 };
+                            for attempt in 0..=retry_limit {
+                                match decode_tx.try_send(job) {
+                                    Ok(()) => {
+                                        queued = true;
                                         break;
                                     }
-                                    thread::sleep(Duration::from_millis(1));
+                                    Err(mpsc::TrySendError::Full(returned)) => {
+                                        job = returned;
+                                        if attempt == retry_limit || stopped.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                        thread::sleep(Duration::from_millis(1));
+                                    }
+                                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                                        disconnected = true;
+                                        break;
+                                    }
                                 }
-                                Err(mpsc::TrySendError::Disconnected(_)) => {
-                                    disconnected = true;
-                                    break;
+                            }
+                            if disconnected {
+                                break;
+                            }
+                            if !queued {
+                                needs_idr = true;
+                                receiver.require_keyframe();
+                                if last_idr_req.elapsed() >= Duration::from_millis(120) {
+                                    let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+                                    last_idr_req = Instant::now();
                                 }
                             }
                         }
-                        if disconnected {
-                            break;
-                        }
-                        if !queued {
+                        ReceiveEvent::NeedKeyframe => {
                             needs_idr = true;
-                            receiver.require_keyframe();
                             if last_idr_req.elapsed() >= Duration::from_millis(120) {
                                 let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
                                 last_idr_req = Instant::now();
                             }
                         }
+                        ReceiveEvent::Pending | ReceiveEvent::Discarded => {}
                     }
-                    ReceiveEvent::NeedKeyframe => {
-                        needs_idr = true;
-                        if last_idr_req.elapsed() >= Duration::from_millis(120) {
-                            let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
-                            last_idr_req = Instant::now();
-                        }
-                    }
-                    ReceiveEvent::Pending | ReceiveEvent::Discarded => {}
+                }
+                if disconnected {
+                    break;
                 }
             }
             _ => {}
@@ -1372,6 +1380,24 @@ pub fn send_utf8_text(bytes: &[u8]) {
     }
 }
 
+fn pad_state_transition(
+    pad_state: &Mutex<[(u16, u32, bool); 16]>,
+    slot: usize,
+    pad: &gamepad::Pad,
+) -> bool {
+    let any_analog = pad.lt != 0 || pad.rt != 0 || pad.axes != [0, 0, 0, 0];
+    if let Ok(mut prev) = pad_state.lock() {
+        let idx = slot % prev.len();
+        let (prev_mask, prev_buttons, prev_analog) = prev[idx];
+        let transition =
+            prev_mask != pad.mask || prev_buttons != pad.buttons || (prev_analog && !any_analog);
+        prev[idx] = (pad.mask, pad.buttons, any_analog);
+        transition
+    } else {
+        true
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn send_multi_controller(
     controller_number: i16,
@@ -1400,11 +1426,15 @@ pub fn send_multi_controller(
         };
         if slot >= 0 {
             let len = if gen >= 5 { 34 } else { 28 };
-            let _ = tx.try_send(SessionCommand::Input {
-                bytes: pkt[..len].to_vec(),
-                channel: 0x10 + slot as u8,
-                reliable: true,
-            });
+            let transition = pad_state_transition(&tel.pad_state, slot as usize, &pad);
+            let _ = tx.enqueue(
+                SessionCommand::Input {
+                    bytes: pkt[..len].to_vec(),
+                    channel: 0x10 + slot as u8,
+                    reliable: true,
+                },
+                transition,
+            );
         }
     });
 }
@@ -1438,11 +1468,14 @@ pub fn send_touch_event(
         pkt[32..36].copy_from_slice(&minor.to_le_bytes());
         let reliable = !matches!(event_type, 0x00 | 0x03); // HOVER or MOVE
         if tx
-            .try_send(SessionCommand::Input {
-                bytes: pkt.to_vec(),
-                channel: 4, // CTRL_CHANNEL_TOUCH
+            .enqueue(
+                SessionCommand::Input {
+                    bytes: pkt.to_vec(),
+                    channel: 4, // CTRL_CHANNEL_TOUCH
+                    reliable,
+                },
                 reliable,
-            })
+            )
             .is_ok()
         {
             0
@@ -1493,11 +1526,14 @@ pub fn send_pen_event(
         pkt[32..36].copy_from_slice(&minor.to_le_bytes());
         let reliable = !matches!(event_type, 0x00 | 0x03) || buttons_changed;
         if tx
-            .try_send(SessionCommand::Input {
-                bytes: pkt.to_vec(),
-                channel: 5, // CTRL_CHANNEL_PEN
+            .enqueue(
+                SessionCommand::Input {
+                    bytes: pkt.to_vec(),
+                    channel: 5, // CTRL_CHANNEL_PEN
+                    reliable,
+                },
                 reliable,
-            })
+            )
             .is_ok()
         {
             0
@@ -1524,11 +1560,14 @@ pub fn send_controller_arrival(
             pkt[9] = ctype;
             pkt[10..12].copy_from_slice(&capabilities.to_le_bytes());
             pkt[12..16].copy_from_slice(&supported_buttons.to_le_bytes());
-            let _ = tx.try_send(SessionCommand::Input {
-                bytes: pkt.to_vec(),
-                channel: 0x10 + slot,
-                reliable: true,
-            });
+            let _ = tx.enqueue(
+                SessionCommand::Input {
+                    bytes: pkt.to_vec(),
+                    channel: 0x10 + slot,
+                    reliable: true,
+                },
+                true,
+            );
         }
         0
     });
@@ -1562,11 +1601,14 @@ pub fn send_controller_touch(
         pkt[24..28].copy_from_slice(&pressure.to_le_bytes());
         let reliable = !matches!(event_type, 0x00 | 0x03);
         if tx
-            .try_send(SessionCommand::Input {
-                bytes: pkt.to_vec(),
-                channel: 0x10 + slot,
+            .enqueue(
+                SessionCommand::Input {
+                    bytes: pkt.to_vec(),
+                    channel: 0x10 + slot,
+                    reliable,
+                },
                 reliable,
-            })
+            )
             .is_ok()
         {
             0
@@ -1730,5 +1772,36 @@ mod tests {
         assert_eq!(absolute_words(clamped), [200, 0, 0, 200, 100]);
         let inward = pointer.packet(Delta([-1, 1]), [201, 101]).unwrap();
         assert_eq!(absolute_words(inward), [199, 1, 0, 200, 100]);
+    }
+
+    #[test]
+    fn gamepad_button_and_neutral_transitions_bypass_motion_cap() {
+        use super::{pad_state_transition, CommandSender, SessionCommand};
+        use super::gamepad::Pad;
+        use std::sync::Mutex;
+
+        let state = Mutex::new([(0u16, 0u32, false); 16]);
+        let (tx, _rx) = CommandSender::channel();
+        for _ in 0..512 {
+            tx.try_send(SessionCommand::RequestIdr).unwrap();
+        }
+        // First arrival / mask change is a transition.
+        let p_mask = Pad { slot: 0, mask: 1, buttons: 0, lt: 0, rt: 0, axes: [0; 4] };
+        assert!(pad_state_transition(&state, 0, &p_mask));
+        // Continuous analog motion is NOT a transition (sheddable under backlog).
+        let p_move1 = Pad { slot: 0, mask: 1, buttons: 0, lt: 10, rt: 0, axes: [500, 0, 0, 0] };
+        assert!(!pad_state_transition(&state, 0, &p_move1));
+        assert!(tx.enqueue(SessionCommand::Input { bytes: vec![1], channel: 0x10, reliable: true }, false).is_err());
+        // Button press & release ARE transitions (delivered under backlog).
+        let p_btn = Pad { slot: 0, mask: 1, buttons: 0x1000, lt: 10, rt: 0, axes: [500, 0, 0, 0] };
+        assert!(pad_state_transition(&state, 0, &p_btn));
+        assert!(tx.enqueue(SessionCommand::Input { bytes: vec![2], channel: 0x10, reliable: true }, true).is_ok());
+        let p_rel = Pad { slot: 0, mask: 1, buttons: 0, lt: 10, rt: 0, axes: [500, 0, 0, 0] };
+        assert!(pad_state_transition(&state, 0, &p_rel));
+        // Returning analog sticks/triggers to neutral IS a transition.
+        let p_zero = Pad { slot: 0, mask: 1, buttons: 0, lt: 0, rt: 0, axes: [0; 4] };
+        assert!(pad_state_transition(&state, 0, &p_zero));
+        // Repeated idle zero is NOT a transition.
+        assert!(!pad_state_transition(&state, 0, &p_zero));
     }
 }

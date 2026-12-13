@@ -17,6 +17,7 @@ void PLCheckUpdate(UIViewController *owner) {
 @property(nonatomic, copy) NSString *version;
 @property(nonatomic, copy) NSString *confirmedVersion;
 @property(nonatomic, copy) NSString *confirmedSha256;
+@property(nonatomic, assign) BOOL inFlight;
 @end
 
 @implementation PLReleaseUpdate
@@ -36,6 +37,7 @@ void PLCheckUpdate(UIViewController *owner) {
         if (scoped) [seed stopAccessingSecurityScopedResource];
         NSDictionary *result = json ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&error] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.inFlight = NO;
             if (!result[@"path"]) { [self message:error.localizedDescription ?: @"无法准备 IPA。"]; return; }
             UIViewController *owner = self.owner;
             if (!owner.view.window) return;
@@ -49,6 +51,10 @@ void PLCheckUpdate(UIViewController *owner) {
 }
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     if (urls.firstObject) [self prepare:urls.firstObject];
+    else self.inFlight = NO;
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    self.inFlight = NO;
 }
 - (void)check {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -56,33 +62,40 @@ void PLCheckUpdate(UIViewController *owner) {
         NSString *json = MobileCheckUpdate(@"ios-client",self.version,&error);
         NSDictionary *release = json && ![json isEqualToString:@"null"] ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&error] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!release) { [self message:error.localizedDescription ?: @"当前已是最新版本。"]; return; }
+            if (!release) { self.inFlight = NO; [self message:error.localizedDescription ?: @"当前已是最新版本。"]; return; }
             self.confirmedVersion = release[@"version"];
             self.confirmedSha256 = release[@"sha256"];
             if (![self.confirmedVersion isKindOfClass:NSString.class] || !self.confirmedVersion.length ||
                 ![self.confirmedSha256 isKindOfClass:NSString.class] || self.confirmedSha256.length != 64) {
+                self.inFlight = NO;
                 [self message:@"更新清单缺少版本或文件校验值。"];
                 return;
             }
+            if (!self.owner.view.window) { self.inFlight = NO; return; }
             UIAlertController *a = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"更新到 %@", self.confirmedVersion] message:@"选择以前下载的官方 IPA 可以节省流量。校验完成后，用现有签名工具安装。" preferredStyle:UIAlertControllerStyleAlert];
             [a addAction:[UIAlertAction actionWithTitle:@"选择旧 IPA" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
                 UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:NO];
                 picker.delegate = self;
-                [self.owner presentViewController:picker animated:YES completion:nil];
+                if (self.owner.view.window) [self.owner presentViewController:picker animated:YES completion:nil];
+                else self.inFlight = NO;
             }]];
             [a addAction:[UIAlertAction actionWithTitle:@"使用本机缓存下载" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [self prepare:nil]; }]];
-            [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-            if (self.owner.view.window) [self.owner presentViewController:a animated:YES completion:nil];
+            [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) { self.inFlight = NO; }]];
+            [self.owner presentViewController:a animated:YES completion:nil];
         });
     });
 }
 @end
 
 void PLCheckUpdate(UIViewController *owner) {
+    if (!owner) return;
     static char key;
+    PLReleaseUpdate *existing = objc_getAssociatedObject(owner, &key);
+    if (existing.inFlight) return;
     PLReleaseUpdate *update = [[PLReleaseUpdate alloc] init];
     update.owner = owner;
     update.version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    update.inFlight = YES;
     objc_setAssociatedObject(owner, &key, update, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [update check];
 }

@@ -1716,9 +1716,15 @@ public class ComputerManagerService extends Service {
         stopHomePolling();
         appStatusWorker.shutdownNow();
         desktopCatalogWorker.shutdownNow();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && networkCallback != null) {
             ConnectivityManager connMgr = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-            connMgr.unregisterNetworkCallback(networkCallback);
+            if (connMgr != null) {
+                try {
+                    connMgr.unregisterNetworkCallback(networkCallback);
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+            networkCallback = null;
         }
 
         if (discoveryBinder != null) {

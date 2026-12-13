@@ -149,6 +149,8 @@ public sealed partial class MainWindow
                 HasOffered = HasOfferedUpdate,
                 OfferedVersion = OfferedUpdateVersion,
                 PreviousInstaller = PreviousInstallerName,
+                HasPreparedUpdate,
+                PreparedUpdatePath = preparedUpdatePath ?? "",
             },
             LiveStream = GetLiveStreamSnapshot(),
             HostSummary = readWebHostSummary?.Invoke(),
@@ -506,6 +508,9 @@ public sealed partial class MainWindow
                     return;
                 case "updates":
                     if (!IsAppStoreBuild) macWebUpdateButton?.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    return;
+                case "open-update":
+                    if (!IsAppStoreBuild) OpenPreparedUpdate();
                     return;
                 case "choose-update-base":
                     if (!IsAppStoreBuild) await ChooseUpdateBaseAsync();

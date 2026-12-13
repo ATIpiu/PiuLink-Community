@@ -202,7 +202,7 @@ impl Sftp {
         if !local.metadata().map_err(|_| Error::Storage)?.is_file() {
             return Err(Error::Storage);
         }
-        let mut target = self.create_new(&temporary, cancel).await?;
+        let mut target = Some(self.create_new(&temporary, cancel).await?);
         let result = async {
             let mut buffer = vec![0; TRANSFER_BLOCK];
             let mut count = 0u64;
@@ -211,19 +211,22 @@ impl Sftp {
                 if read == 0 {
                     break;
                 }
+                let file = target.as_mut().ok_or(Error::Sftp)?;
                 wait(
                     cancel,
                     Some(REQUEST_TIMEOUT),
-                    target.write_all(&buffer[..read]),
+                    file.write_all(&buffer[..read]),
                 )
                 .await?
                 .map_err(|_| Error::Sftp)?;
                 count = count.saturating_add(read as u64);
                 progress(count);
             }
-            wait(cancel, Some(REQUEST_TIMEOUT), target.close())
-                .await?
-                .map_err(|_| Error::Sftp)?;
+            if let Some(file) = target.take() {
+                wait(cancel, Some(REQUEST_TIMEOUT), file.close())
+                    .await?
+                    .map_err(|_| Error::Sftp)?;
+            }
             wait(
                 cancel,
                 Some(REQUEST_TIMEOUT),
@@ -235,6 +238,9 @@ impl Sftp {
         }
         .await;
         if result.is_err() {
+            if let Some(file) = target.take() {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), file.close()).await;
+            }
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 self.0.remove_file(temporary),

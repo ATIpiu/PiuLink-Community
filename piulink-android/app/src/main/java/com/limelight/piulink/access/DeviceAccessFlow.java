@@ -224,10 +224,17 @@ public final class DeviceAccessFlow {
         return false;
     }
 
+    private static boolean isPrivateIpv4(byte[] addr) {
+        if (addr == null || addr.length != 4) return false;
+        int b0 = addr[0] & 0xff;
+        int b1 = addr[1] & 0xff;
+        return b0 == 10
+                || (b0 == 172 && b1 >= 16 && b1 <= 31)
+                || (b0 == 192 && b1 == 168);
+    }
+
     static boolean samePrivateLan(byte[] local, byte[] peer, int prefix) {
-        if (local.length != 4 || peer.length != 4 || prefix < 0 || prefix > 32 ||
-                (local[0] & 255) != 192 || (local[1] & 255) != 168 ||
-                (peer[0] & 255) != 192 || (peer[1] & 255) != 168) return false;
+        if (!isPrivateIpv4(local) || !isPrivateIpv4(peer) || prefix < 0 || prefix > 32) return false;
         for (int i = 0; i < 4; i++) {
             int bits = Math.max(0, Math.min(8, prefix - 8 * i));
             if (((local[i] ^ peer[i]) & (0xff << (8 - bits)) & 0xff) != 0) return false;

@@ -445,7 +445,7 @@ diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/Vie
 +                else [PiuLinkInvite closeForHost:host.uuid];
 +            }
              dispatch_async(dispatch_get_main_queue(), ^{
-+                if (routeAttempt.cancelled || routeGeneration != self->_plWebRouteGeneration) return;
++                if (routeAttempt.cancelled || routeGeneration != self->_plWebRouteGeneration) { self->_plResolvingRoute = NO; return; }
                  [self hideLoadingFrame:^{
                      self->_plResolvingRoute = NO;
                      if (!matched.length) {

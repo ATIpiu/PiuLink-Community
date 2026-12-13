@@ -860,6 +860,32 @@ internal static class Program
             string displayDetail = (string)snapshot.GetType().GetProperty("DisplayDetail")!.GetValue(snapshot)!;
             Check(displayDetail.Contains("主机屏幕服务暂不可用", StringComparison.Ordinal),
                 "LiveMode surfaces Companion 503 errors in DisplayDetail");
+
+            // Wave 139: ReleaseDownload failure parser handles JSON, non-JSON stderr, and empty output without throwing.
+            Check(PiuLink.Updates.ReleaseDownload.ParseFailureMessage("""{"message":"校验失败"}""", "", 1) == "校验失败" &&
+                  PiuLink.Updates.ReleaseDownload.ParseFailureMessage("not json", "network unreachable\ntrace", 1) == "network unreachable" &&
+                  PiuLink.Updates.ReleaseDownload.ParseFailureMessage("", "", 2).Contains("2", StringComparison.Ordinal),
+                "ReleaseDownload.ParseFailureMessage guards non-JSON/empty updater output");
+
+            // Wave 139: WebMatte Updates exposes HasPreparedUpdate.
+            var preparedField = typeof(MainWindow).GetField("preparedUpdatePath", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var hasPreparedProp = typeof(MainWindow).GetProperty("HasPreparedUpdate", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            Check(!(bool)hasPreparedProp.GetValue(hostWindow)!,
+                "WebMatte Updates reports HasPreparedUpdate=false before download");
+            string dummyPkg = Path.Combine(Path.GetDirectoryName(repository.FilePath)!, "PiuLink-test.zip");
+            File.WriteAllText(dummyPkg, "zip");
+            preparedField.SetValue(hostWindow, dummyPkg);
+            Check((bool)hasPreparedProp.GetValue(hostWindow)!,
+                "WebMatte Updates reports HasPreparedUpdate=true when installer is ready");
+
+            // Wave 139: OpenMacSshAsync target parsing honors ConfiguredCustomPort for bare IPs.
+            var savePort = typeof(MainWindow).GetMethod("SaveConfiguredCustomPort", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            savePort.Invoke(hostWindow, [51000]);
+            var bareIpHost = new HostProfile(Guid.NewGuid(), "SSH Bare IP", "192.0.2.88", DateTimeOffset.UtcNow);
+            var sshTarget = hostWindow.ParseSshInitialTarget(bareIpHost, out bool isInvite);
+            Check(!isInvite && sshTarget == new HostEndpoint("192.0.2.88", 51000),
+                "OpenMacSshAsync parses bare-IP hosts using the configured custom base port");
+            savePort.Invoke(hostWindow, [null]);
         }
         finally { hostWindow.Close(); }
     }

@@ -44,6 +44,7 @@ pub struct VideoReceiver {
     version: [i32; 4],
     shard_size: usize,
     frame: Option<Frame>,
+    next_frame: Option<Frame>,
     completed: Option<u32>,
     assembled: Option<u32>,
     needs_keyframe: bool,
@@ -68,6 +69,7 @@ impl VideoReceiver {
             version,
             shard_size,
             frame: None,
+            next_frame: None,
             completed: None,
             assembled: None,
             needs_keyframe: true,
@@ -76,7 +78,11 @@ impl VideoReceiver {
     }
 
     pub fn latest_seen_frame(&self) -> Option<u32> {
-        self.frame.as_ref().map(|f| f.number).or(self.completed)
+        self.next_frame
+            .as_ref()
+            .or(self.frame.as_ref())
+            .map(|f| f.number)
+            .or(self.completed)
     }
 
     pub(crate) fn last_assembled(&self) -> Option<u32> {
@@ -85,6 +91,43 @@ impl VideoReceiver {
 
     pub fn require_keyframe(&mut self) {
         self.needs_keyframe = true;
+    }
+
+    /// Drains the head frame if it became ready while waiting behind a previous frame.
+    pub fn pop_ready(&mut self) -> Option<ReceiveEvent> {
+        if self
+            .frame
+            .as_mut()
+            .is_some_and(|f| f.ready(self.shard_size))
+        {
+            Some(self.emit_head_frame())
+        } else {
+            None
+        }
+    }
+
+    fn emit_head_frame(&mut self) -> ReceiveEvent {
+        let frame = self.frame.take().expect("frame");
+        self.frame = self.next_frame.take();
+        if let Some(prev) = self.completed {
+            if frame.number != prev.wrapping_add(1) {
+                self.needs_keyframe = true;
+            }
+        }
+        self.completed = Some(frame.number);
+        let Some(unit) = frame.finish(&self.version, self.legacy_codec) else {
+            self.needs_keyframe = true;
+            return ReceiveEvent::NeedKeyframe;
+        };
+        self.assembled = Some(unit.number);
+        if unit.keyframe {
+            self.needs_keyframe = false;
+        }
+        if self.needs_keyframe {
+            ReceiveEvent::NeedKeyframe
+        } else {
+            ReceiveEvent::Frame(unit)
+        }
     }
 
     pub fn push(&mut self, datagram: &mut [u8]) -> ReceiveEvent {
@@ -102,54 +145,86 @@ impl VideoReceiver {
         if self.completed.is_some_and(|n| !ahead(packet.number, n)) {
             return ReceiveEvent::Discarded;
         }
+
         let mut loss = false;
-        if self
+        let inserted = if self
             .frame
             .as_ref()
-            .is_some_and(|f| ahead(f.number, packet.number))
+            .is_some_and(|f| f.number == packet.number)
         {
-            return ReceiveEvent::Discarded;
-        }
-        if self
-            .frame
+            self.frame.as_mut().unwrap().insert(packet, clear)
+        } else if self
+            .next_frame
             .as_ref()
-            .is_some_and(|f| f.number != packet.number)
+            .is_some_and(|f| f.number == packet.number)
         {
-            self.frame = None;
-            self.needs_keyframe = true;
-            loss = true;
-        }
-        if let Some(prev) = self.completed {
-            if self.frame.is_none() && packet.number != prev.wrapping_add(1) {
-                self.needs_keyframe = true;
-                loss = true;
+            self.next_frame.as_mut().unwrap().insert(packet, clear)
+        } else {
+            match (self.frame.as_ref(), self.next_frame.as_ref()) {
+                (None, _) => {
+                    if let Some(prev) = self.completed {
+                        let gap = packet.number.wrapping_sub(prev);
+                        if gap > 2 {
+                            self.needs_keyframe = true;
+                            loss = true;
+                        }
+                    }
+                    let mut frame = Frame::new(&packet);
+                    let ok = frame.insert(packet, clear);
+                    self.frame = Some(frame);
+                    ok
+                }
+                (Some(cur), None) => {
+                    if ahead(packet.number, cur.number) {
+                        let mut next = Frame::new(&packet);
+                        let ok = next.insert(packet, clear);
+                        self.next_frame = Some(next);
+                        ok
+                    } else {
+                        // Out-of-order earlier frame arrived while a newer frame is buffered.
+                        let mut older = Frame::new(&packet);
+                        let ok = older.insert(packet, clear);
+                        self.next_frame = self.frame.take();
+                        self.frame = Some(older);
+                        ok
+                    }
+                }
+                (Some(cur), Some(nxt)) => {
+                    if ahead(cur.number, packet.number) {
+                        return ReceiveEvent::Discarded;
+                    }
+                    self.needs_keyframe = true;
+                    loss = true;
+                    if ahead(nxt.number, packet.number) {
+                        let mut mid = Frame::new(&packet);
+                        let ok = mid.insert(packet, clear);
+                        self.frame = Some(mid);
+                        ok
+                    } else {
+                        let mut newest = Frame::new(&packet);
+                        let ok = newest.insert(packet, clear);
+                        self.frame = self.next_frame.take();
+                        self.next_frame = Some(newest);
+                        ok
+                    }
+                }
             }
-        }
-        let frame = self.frame.get_or_insert_with(|| Frame::new(&packet));
-        if !frame.insert(packet, clear) {
+        };
+
+        if !inserted {
             return ReceiveEvent::Discarded;
         }
-        if !frame.ready(self.shard_size) {
-            return if loss {
-                ReceiveEvent::NeedKeyframe
-            } else {
-                ReceiveEvent::Pending
-            };
+        if self
+            .frame
+            .as_mut()
+            .is_some_and(|f| f.ready(self.shard_size))
+        {
+            return self.emit_head_frame();
         }
-        let frame = self.frame.take().expect("frame");
-        self.completed = Some(frame.number);
-        let Some(unit) = frame.finish(&self.version, self.legacy_codec) else {
-            self.needs_keyframe = true;
-            return ReceiveEvent::NeedKeyframe;
-        };
-        self.assembled = Some(unit.number);
-        if unit.keyframe {
-            self.needs_keyframe = false;
-        }
-        if self.needs_keyframe {
+        if loss {
             ReceiveEvent::NeedKeyframe
         } else {
-            ReceiveEvent::Frame(unit)
+            ReceiveEvent::Pending
         }
     }
 }
@@ -510,5 +585,106 @@ mod tests {
         assert_eq!(out[2].0, BUFFER_TYPE_PPS);
         assert_eq!(out[3].0, BUFFER_TYPE_PICDATA);
         assert_eq!(out[3].1, vec![0, 0, 0, 1, 0x26, 0x01, 0xdd]);
+    }
+
+    fn make_modern_shard(
+        frame_number: u32,
+        frame_type: u8,
+        shard_index: u8,
+        total_shards: u8,
+        packet_size: usize,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let shard_size = packet_size + RTP + EXTENSION;
+        let mut buf = vec![0u8; shard_size];
+        // RTP header (12 bytes): version 2, extension bit set (0x90)
+        buf[0] = 0x90;
+        let seq = (frame_number as u16).wrapping_mul(16).wrapping_add(shard_index as u16);
+        buf[2..4].copy_from_slice(&seq.to_be_bytes());
+        buf[4..8].copy_from_slice(&(frame_number * 3000).to_be_bytes());
+        // NV_VIDEO_PACKET at offset 16..32 (after 12B RTP + 4B ext):
+        // streamPacketIndex = frame_number, frameIndex = frame_number,
+        // flags = START(0x04) on shard 0 | END(0x02) on last shard,
+        // multiFecFlags = 0x10 (block 0 of 0), multiFecBlocks = 0x00,
+        // fecInfo = (shard_index << 12) | (total_shards << 22) | (0 << 4)
+        let mut flags = 0u8;
+        if shard_index == 0 {
+            flags |= 0x04;
+        }
+        if shard_index + 1 == total_shards {
+            flags |= 0x02;
+        }
+        let fec_info: u32 = ((shard_index as u32) << 12) | ((total_shards as u32) << 22);
+        buf[20..24].copy_from_slice(&frame_number.to_le_bytes());
+        buf[24] = flags;
+        buf[25] = 0;
+        buf[26] = 0x10;
+        buf[27] = 0;
+        buf[28..32].copy_from_slice(&fec_info.to_le_bytes());
+        let mut cursor = PREFIX;
+        if shard_index == 0 {
+            // Frame header (8 bytes for modern >= 7.1.431): headerType at +0, frameType at +3
+            buf[cursor] = 0x01;
+            buf[cursor + 3] = frame_type;
+            cursor += 8;
+        }
+        let copy_len = payload.len().min(buf.len() - cursor);
+        buf[cursor..cursor + copy_len].copy_from_slice(&payload[..copy_len]);
+        buf
+    }
+
+    #[test]
+    fn two_slot_window_handles_cross_frame_udp_reordering_without_idr() {
+        let packet_size = 64u32;
+        let mut rx = VideoReceiver::for_codec(None, packet_size, [7, 1, 450, -1], Codec::H264)
+            .expect("receiver");
+
+        // Frame 1: 2-shard IDR (frame_type = 2)
+        let mut f1_s0 = make_modern_shard(1, 2, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x65, 1]);
+        let mut f1_s1 = make_modern_shard(1, 2, 1, 2, packet_size as usize, &[2, 3, 4, 5]);
+        // Frame 2: 2-shard P-frame (frame_type = 1)
+        let mut f2_s0 = make_modern_shard(2, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41, 6]);
+        let mut f2_s1 = make_modern_shard(2, 1, 1, 2, packet_size as usize, &[7, 8, 9, 10]);
+
+        // Cross-frame reorder: f1_s0 -> f2_s0 -> f1_s1 -> f2_s1
+        assert!(matches!(rx.push(&mut f1_s0), ReceiveEvent::Pending));
+        assert!(matches!(rx.push(&mut f2_s0), ReceiveEvent::Pending));
+        match rx.push(&mut f1_s1) {
+            ReceiveEvent::Frame(u) => {
+                assert_eq!(u.number, 1);
+                assert!(u.keyframe);
+            }
+            other => panic!("expected frame 1, got {other:?}"),
+        }
+        match rx.push(&mut f2_s1) {
+            ReceiveEvent::Frame(u) => {
+                assert_eq!(u.number, 2);
+                assert!(!u.keyframe);
+            }
+            other => panic!("expected frame 2 without IDR, got {other:?}"),
+        }
+        assert!(rx.pop_ready().is_none());
+
+        // Frame 3 (2 shards) + Frame 4 (1 shard arriving before f3_s1):
+        // f3 completes on f3_s1, then f4 drains immediately via pop_ready().
+        let mut f3_s0 = make_modern_shard(3, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41, 11]);
+        let mut f3_s1 = make_modern_shard(3, 1, 1, 2, packet_size as usize, &[12, 13]);
+        let mut f4_s0 = make_modern_shard(4, 1, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x41, 14]);
+        assert!(matches!(rx.push(&mut f3_s0), ReceiveEvent::Pending));
+        assert!(matches!(rx.push(&mut f4_s0), ReceiveEvent::Pending));
+        match rx.push(&mut f3_s1) {
+            ReceiveEvent::Frame(u) => {
+                assert_eq!(u.number, 3);
+                assert!(!u.keyframe);
+            }
+            other => panic!("expected frame 3, got {other:?}"),
+        }
+        match rx.pop_ready() {
+            Some(ReceiveEvent::Frame(u)) => {
+                assert_eq!(u.number, 4);
+                assert!(!u.keyframe);
+            }
+            other => panic!("expected frame 4 via pop_ready(), got {other:?}"),
+        }
     }
 }
