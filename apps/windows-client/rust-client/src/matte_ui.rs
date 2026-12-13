@@ -109,6 +109,8 @@ enum ModalKind {
     Ssh,
     Transfer,
     Settings,
+    ClientPrefs,
+    HostPassword,
     About,
     RemoveDeviceConfirm,
     HostInviteQr,
@@ -529,6 +531,8 @@ struct MatteUiState {
     local_host_gen_atomic: Arc<AtomicU64>,
     local_host_busy: bool,
     local_host_error: String,
+    host_static_low_hz: bool,
+    host_encoder_mode: String,
     public_toggle_rev: u64,
     host_new_pwd_input: String,
     host_pwd_error: String,
@@ -675,6 +679,8 @@ impl MatteUiState {
             local_host_gen_atomic: Arc::new(AtomicU64::new(0)),
             local_host_busy: false,
             local_host_error: String::new(),
+            host_static_low_hz: true,
+            host_encoder_mode: "auto".to_string(),
             public_toggle_rev: 0,
             host_new_pwd_input: String::new(),
             host_pwd_error: String::new(),
@@ -794,6 +800,7 @@ impl MatteUiState {
         match modal {
             ModalKind::None => 0,
             ModalKind::Settings
+            | ModalKind::ClientPrefs
             | ModalKind::Apps
             | ModalKind::Displays
             | ModalKind::Ssh
@@ -804,6 +811,7 @@ impl MatteUiState {
             | ModalKind::HostInviteQr => 1,
             ModalKind::EditDevice
             | ModalKind::UnlockCredential
+            | ModalKind::HostPassword
             | ModalKind::RemoveDeviceConfirm
             | ModalKind::AuthPrompt
             | ModalKind::DeviceRoutes
@@ -1341,12 +1349,23 @@ pub fn run_matte_window() {
     std::thread::spawn(|| settings::record_event("app.start"));
 
     let icon = load_window_icon();
+    let initial_theme = match settings::load_matte_theme() {
+        settings::MatteTheme::Light => Theme::Light,
+        settings::MatteTheme::Dark => Theme::Dark,
+        settings::MatteTheme::System => {
+            if settings::system_prefers_dark() {
+                Theme::Dark
+            } else {
+                Theme::Light
+            }
+        }
+    };
     let mut wb = WindowBuilder::new()
         .with_title("PiuLink")
         .with_decorations(false)
         .with_inner_size(LogicalSize::new(1120.0, 700.0))
         .with_min_inner_size(LogicalSize::new(880.0, 600.0))
-        .with_theme(Some(Theme::Light))
+        .with_theme(Some(initial_theme))
         .with_resizable(true);
     if let Some(icon) = icon {
         wb = wb.with_window_icon(Some(icon));
@@ -1549,7 +1568,7 @@ fn open_diagnostics_upload(mut state: Signal<MatteUiState>, prefill_error: Strin
         if st.diag_desc.trim().is_empty() && !prefill_error.trim().is_empty() {
             st.diag_desc = prefill_error.chars().take(180).collect();
         }
-        st.navigate_to_modal(ModalKind::Settings);
+        st.navigate_to_modal(ModalKind::ClientPrefs);
         if st.diag_busy {
             return;
         }
@@ -2812,13 +2831,20 @@ fn App() -> Element {
                     let has_menu = state.read().menu_open;
                     let connecting = state.read().connecting;
                     if has_modal {
-                        let was_settings = state.read().modal == ModalKind::Settings;
+                        let was_settings = matches!(state.read().modal, ModalKind::Settings | ModalKind::ClientPrefs);
                         {
                             let mut st = state.write();
                             if st.modal == ModalKind::AuthPrompt {
                                 st.pending_prompt = None;
                             }
-                            if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt | ModalKind::UnlockCredential) {
+                            if matches!(
+                                st.modal,
+                                ModalKind::Settings
+                                    | ModalKind::ClientPrefs
+                                    | ModalKind::HostPassword
+                                    | ModalKind::AuthPrompt
+                                    | ModalKind::UnlockCredential
+                            ) {
                                 clear_host_passwords(&mut st);
                             }
                             st.navigate_back_home();
@@ -2869,6 +2895,25 @@ fn App() -> Element {
                                 span { "PiuLink" }
                                 span { class: "p-brand-tag", "开源 · 关于" }
                             }
+                            if in_settings_cockpit {
+                                button {
+                                    r#type: "button",
+                                    class: "p-topbar-back",
+                                    "data-act": "back-home",
+                                    onmousedown: move |e| e.stop_propagation(),
+                                    ondoubleclick: move |e| e.stop_propagation(),
+                                    onclick: move |e| {
+                                        e.stop_propagation();
+                                        {
+                                            let mut st = state.write();
+                                            clear_host_passwords(&mut st);
+                                            st.navigate_back_home();
+                                        }
+                                        persist_draft_settings(state);
+                                    },
+                                    "← 返回设备"
+                                }
+                            }
                             if approval_pending {
                                 span { class: "p-badge p-badge-warn", "有待批准的本机连接" }
                             }
@@ -2891,29 +2936,24 @@ fn App() -> Element {
                                     Icon { kind: IconKind::Plus, size: 15 }
                                     span { "新连接" }
                                 }
-                                if in_settings_cockpit {
+                                div { class: "p-settings-split",
                                     button {
                                         r#type: "button",
-                                        class: "p-topbar-back",
-                                        "data-act": "back-home",
+                                        class: if in_settings_cockpit { "p-settings-trigger is-active" } else { "p-settings-trigger" },
+                                        "data-act": "settings",
+                                        "aria-label": "设置",
                                         onclick: move |_| {
-                                            {
-                                                let mut st = state.write();
-                                                clear_host_passwords(&mut st);
-                                                st.navigate_back_home();
-                                            }
-                                            persist_draft_settings(state);
-                                        },
-                                        "← 返回设备"
-                                    }
-                                } else {
-                                    div { class: "p-settings-split",
-                                        button {
-                                            r#type: "button",
-                                            class: "p-settings-trigger",
-                                            "data-act": "settings",
-                                            "aria-label": "设置",
-                                            onclick: move |_| {
+                                            if in_settings_cockpit {
+                                                {
+                                                    let mut st = state.write();
+                                                    st.menu_open = false;
+                                                    st.sync_draft_from_selected();
+                                                    st.set_settings_scope(SettingsScope::Client);
+                                                    st.set_settings_tab(SettingsTab::Stream);
+                                                    st.navigate_to_modal(ModalKind::ClientPrefs);
+                                                }
+                                                spawn_probe_host_codecs(state);
+                                            } else {
                                                 {
                                                     let mut st = state.write();
                                                     st.menu_open = false;
@@ -2922,58 +2962,60 @@ fn App() -> Element {
                                                     st.auth_devices_error.clear();
                                                     st.host_pwd_error.clear();
                                                     st.host_port_error.clear();
-                                                    st.navigate_to_modal(ModalKind::Settings);
+                                                    st.navigate_to_modal(ModalKind::ClientPrefs);
                                                 }
                                                 spawn_load_authorized_devices(state);
                                                 spawn_load_host_languages(state);
                                                 spawn_probe_host_codecs(state);
-                                            },
-                                            Icon { kind: IconKind::Settings2, size: 15 }
-                                            span { "设置" }
+                                            }
+                                        },
+                                        Icon { kind: IconKind::Settings2, size: 15 }
+                                        span { "设置" }
+                                        if !in_settings_cockpit {
                                             Icon { kind: IconKind::ChevronDown, size: 13 }
                                         }
-                                        div { class: "p-settings-popover",
-                                            button {
-                                                r#type: "button",
-                                                class: "p-settings-pop-item",
-                                                onclick: move |_| {
-                                                    {
-                                                        let mut st = state.write();
-                                                        st.menu_open = false;
-                                                        st.sync_draft_from_selected();
-                                                        st.set_settings_scope(SettingsScope::Client);
-                                                        st.set_settings_tab(SettingsTab::Stream);
-                                                        st.navigate_to_modal(ModalKind::Settings);
-                                                    }
-                                                    spawn_probe_host_codecs(state);
-                                                },
-                                                Icon { kind: IconKind::Monitor, size: 16 }
-                                                span {
-                                                    strong { "客户端设置" }
-                                                    small { "画面、高级连接端口与外观" }
+                                    }
+                                    div { class: "p-settings-popover",
+                                        button {
+                                            r#type: "button",
+                                            class: "p-settings-pop-item",
+                                            onclick: move |_| {
+                                                {
+                                                    let mut st = state.write();
+                                                    st.menu_open = false;
+                                                    st.sync_draft_from_selected();
+                                                    st.set_settings_scope(SettingsScope::Client);
+                                                    st.set_settings_tab(SettingsTab::Stream);
+                                                    st.navigate_to_modal(ModalKind::ClientPrefs);
                                                 }
+                                                spawn_probe_host_codecs(state);
+                                            },
+                                            Icon { kind: IconKind::Monitor, size: 16 }
+                                            span {
+                                                strong { "客户端偏好" }
+                                                small { "画面参数、外观主题与更新" }
                                             }
-                                            button {
-                                                r#type: "button",
-                                                class: "p-settings-pop-item",
-                                                onclick: move |_| {
-                                                    {
-                                                        let mut st = state.write();
-                                                        st.menu_open = false;
-                                                        st.set_settings_scope(SettingsScope::Host);
-                                                        st.auth_devices_error.clear();
-                                                        st.host_pwd_error.clear();
-                                                        st.host_port_error.clear();
-                                                        st.navigate_to_modal(ModalKind::Settings);
-                                                    }
-                                                    spawn_load_authorized_devices(state);
-                                                    spawn_load_host_languages(state);
-                                                },
-                                                Icon { kind: IconKind::Shield, size: 16 }
-                                                span {
-                                                    strong { "本机被控中心" }
-                                                    small { "超级屏拓扑、连接密码与授权设备" }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-settings-pop-item",
+                                            onclick: move |_| {
+                                                {
+                                                    let mut st = state.write();
+                                                    st.menu_open = false;
+                                                    st.set_settings_scope(SettingsScope::Host);
+                                                    st.auth_devices_error.clear();
+                                                    st.host_pwd_error.clear();
+                                                    st.host_port_error.clear();
+                                                    st.navigate_to_modal(ModalKind::ClientPrefs);
                                                 }
+                                                spawn_load_authorized_devices(state);
+                                                spawn_load_host_languages(state);
+                                            },
+                                            Icon { kind: IconKind::Shield, size: 16 }
+                                            span {
+                                                strong { "本机被控中心" }
+                                                small { "超级屏拓扑、已配对设备与驱动" }
                                             }
                                         }
                                     }
@@ -3064,10 +3106,11 @@ fn App() -> Element {
 
 #[component]
 fn DeviceArt() -> Element {
+    let inner_svg = r#"<svg width="34" height="44" viewBox="0 0 34 44" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M11 10C14.3 7.2 19.7 7.2 23 10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M13.5 14C15.5 12.2 18.5 12.2 20.5 14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><rect x="11" y="18" width="12" height="19" rx="4" stroke="currentColor" stroke-width="1.8"/><circle cx="17" cy="24" r="2" fill="currentColor"/><path d="M15 31H19" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>"#;
     rsx! {
         div { class: "p-device-art", "aria-hidden": "true",
             div { class: "p-display-object",
-                div { class: "p-glass-screen" }
+                div { class: "p-glass-screen", dangerous_inner_html: "{inner_svg}" }
                 div { class: "p-glass-neck" }
                 div { class: "p-glass-foot" }
             }
@@ -3075,49 +3118,550 @@ fn DeviceArt() -> Element {
     }
 }
 
+fn super_screen_topology_svg(vdd_enabled: bool) -> String {
+    let vdd_stroke = if vdd_enabled { "#8EC5D0" } else { "rgba(142, 197, 208, 0.42)" };
+    let vdd_glow = if vdd_enabled { "rgba(142, 197, 208, 0.24)" } else { "rgba(142, 197, 208, 0.08)" };
+    let phys_label = if vdd_enabled { "实体屏已自动熄灭" } else { "物理屏保持输出" };
+    let phys_zzz = if vdd_enabled { "zZ" } else { "ON" };
+    format!(
+        r##"<svg viewBox="0 0 340 164" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="超级屏与实体屏双屏拓扑">
+  <defs>
+    <linearGradient id="vddFill" x1="16" y1="36" x2="176" y2="132" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="{vdd_glow}"/>
+      <stop offset="100%" stop-color="rgba(22, 42, 52, 0.48)"/>
+    </linearGradient>
+    <filter id="vddShadow" x="0" y="20" width="210" height="140" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="0" stdDeviation="7" flood-color="{vdd_stroke}" flood-opacity="0.32"/>
+    </filter>
+  </defs>
+  <!-- Connecting topology curves -->
+  <path d="M104 38 V26 Q104 20 110 20 H164" stroke="rgba(142, 197, 208, 0.35)" stroke-width="1.3" stroke-dasharray="3 3"/>
+  <path d="M138 148 H232 Q238 148 238 142 V124" stroke="rgba(142, 197, 208, 0.28)" stroke-width="1.3"/>
+  <!-- Back physical monitor (dimmed / sleeping) -->
+  <rect x="166" y="18" width="146" height="92" rx="10" fill="rgba(18, 28, 36, 0.72)" stroke="rgba(255, 255, 255, 0.18)" stroke-width="1.4"/>
+  <rect x="174" y="26" width="130" height="76" rx="6" fill="rgba(14, 21, 27, 0.78)" stroke="rgba(255, 255, 255, 0.08)" stroke-width="1"/>
+  <rect x="230" y="110" width="18" height="16" rx="2" fill="rgba(141, 161, 176, 0.26)"/>
+  <rect x="210" y="126" width="58" height="6" rx="3" fill="rgba(141, 161, 176, 0.32)"/>
+  <text x="239" y="57" text-anchor="middle" fill="#8DA1B0" font-size="14" font-weight="600" font-family="Inter, Segoe UI, sans-serif">{phys_zzz}</text>
+  <text x="239" y="79" text-anchor="middle" fill="#8DA1B0" font-size="11" font-family="PingFang SC, Microsoft YaHei, sans-serif">{phys_label}</text>
+  <!-- Front virtual super-screen monitor (glacier glow) -->
+  <g filter="url(#vddShadow)">
+    <rect x="22" y="38" width="166" height="102" rx="12" fill="url(#vddFill)" stroke="{vdd_stroke}" stroke-width="2"/>
+  </g>
+  <rect x="32" y="48" width="146" height="82" rx="7" fill="rgba(14, 26, 34, 0.52)" stroke="rgba(142, 197, 208, 0.28)" stroke-width="1"/>
+  <rect x="40" y="56" width="54" height="32" rx="4" fill="rgba(142, 197, 208, 0.12)" stroke="rgba(142, 197, 208, 0.22)" stroke-width="0.9"/>
+  <rect x="100" y="56" width="70" height="32" rx="4" fill="rgba(142, 197, 208, 0.10)" stroke="rgba(142, 197, 208, 0.20)" stroke-width="0.9"/>
+  <rect x="40" y="94" width="130" height="28" rx="4" fill="rgba(142, 197, 208, 0.08)" stroke="rgba(142, 197, 208, 0.16)" stroke-width="0.9"/>
+  <rect x="42" y="75" width="126" height="26" rx="6" fill="rgba(14, 21, 27, 0.84)" stroke="{vdd_stroke}" stroke-width="1"/>
+  <text x="105" y="92" text-anchor="middle" fill="#F1F5F9" font-size="11" font-weight="600" font-family="PingFang SC, Microsoft YaHei, sans-serif">超级屏 · 独立虚拟桌面</text>
+  <rect x="95" y="140" width="20" height="14" rx="2" fill="rgba(142, 197, 208, 0.42)"/>
+  <rect x="74" y="154" width="62" height="6" rx="3" fill="rgba(142, 197, 208, 0.56)"/>
+</svg>"##
+    )
+}
+
 #[component]
 fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
-    let scope = s.settings_scope;
     let view_gen = s.view_transition_gen;
-    let title = if scope == SettingsScope::Host {
-        "本机被控中心"
-    } else {
-        "客户端与串流设置"
-    };
-    let subtitle = if scope == SettingsScope::Host {
-        "Plan B 毛玻璃 Bento 驾驶舱 · 同窗无缝切换"
-    } else {
-        "画面参数、外观主题与整包统一更新"
-    };
+    let exe_path = s.exe_path.clone();
+    let host = s.local_host.clone();
+    let busy = s.local_host_busy;
+    let local_host_err = s.local_host_error.clone();
+    let auth_devices = s.auth_devices.clone();
+    let auth_loading = s.auth_devices_loading;
+    let auth_err = s.auth_devices_error.clone();
+    let static_low_hz = s.host_static_low_hz;
+    let encoder_mode = s.host_encoder_mode.clone();
+    let draft_display = s.draft_display.clone().unwrap_or_else(|| "DISPLAY1".to_string());
+    let displays = s.displays_for_selected().to_vec();
+    let audio_cfg = s.draft_settings.audio_configuration.clone();
+    let upd_busy = s.update_busy;
+    let upd_status = s.update_status.clone();
+    let tx = s.tx.clone();
     drop(s);
+
+    let machine_name = std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "ATIPiu-Host".to_string());
+    let port_now = if host.host_port == 0 {
+        crate::devices::DEFAULT_PORT
+    } else {
+        host.host_port
+    };
+    let primary_ip = host
+        .addresses
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let service_on = host.enabled || host.link.is_some();
+    let link_text = host.link.as_ref().map(|l| (**l).clone());
+    let ver_label = settings::installed_version_label(&exe_path);
+    let topology_svg = super_screen_topology_svg(host.vdd_enabled);
+
+    let exe_copy = exe_path.clone();
+    let exe_toggle = exe_path.clone();
+    let exe_p2p = exe_path.clone();
+    let exe_upd = exe_path;
+    let tx_p2p = tx;
+
+    let display_options: Vec<(String, String)> = if displays.is_empty() {
+        vec![
+            ("DISPLAY1".to_string(), "DISPLAY1 · 2560×1440".to_string()),
+            ("VDD_SUPER".to_string(), "超级屏 · 虚拟桌面".to_string()),
+        ]
+    } else {
+        displays
+            .iter()
+            .map(|d| {
+                let res = match (d.width, d.height) {
+                    (Some(w), Some(h)) => format!("{} · {w}×{h}", d.name),
+                    _ => d.name.clone(),
+                };
+                (d.device_id.clone(), res)
+            })
+            .collect()
+    };
 
     rsx! {
         div { id: "p-home-content",
             div {
                 key: "cockpit-{view_gen}",
                 class: "p-cockpit-shell pl-page-forward",
-                div { class: "p-cockpit-head",
-                    div {
-                        h2 { class: "p-home-label", "{title}" }
-                        span { class: "p-host-sub", "{subtitle}" }
-                    }
-                    button {
-                        r#type: "button",
-                        class: "p-topbar-back",
-                        onclick: move |_| {
-                            {
-                                let mut st = state.write();
-                                clear_host_passwords(&mut st);
-                                st.navigate_back_home();
+
+                // Region 1: Top Status Glass Bar
+                section { class: "p-host-status-bar", "aria-label": "本机被控状态",
+                    div { class: "p-host-status-left",
+                        span {
+                            class: if host.ready { "p-host-orb" } else { "p-host-orb is-offline" },
+                            span { class: if host.ready { "p-host-orb-dot pl-status-dot-live" } else { "p-host-orb-dot" } }
+                        }
+                        strong { class: "p-host-machine-name", "{machine_name}" }
+                        span {
+                            class: if host.ready { "p-status-pill-ok" } else { "p-status-pill-ok is-offline" },
+                            span { class: if host.ready { "p-dot online" } else { "p-dot" } }
+                            if host.ready {
+                                span { "被控服务运行中 · {primary_ip}:{port_now}" }
+                            } else if !host.installed {
+                                span { "未检测到本机被控组件 · :{port_now}" }
+                            } else {
+                                span { "正在启动被控服务 · :{port_now}" }
                             }
-                            persist_draft_settings(state);
-                        },
-                        "← 返回设备"
+                        }
+                    }
+                    div { class: "p-host-status-right",
+                        button {
+                            r#type: "button",
+                            class: "p-host-pill-primary",
+                            "data-act": "bento-copy-invite",
+                            disabled: busy,
+                            onclick: move |_| {
+                                if let Some(link) = link_text.clone() {
+                                    if copy_text(&link) {
+                                        state.write().invite_copied = true;
+                                        announce(state, "已复制本机邀请链接");
+                                    }
+                                } else {
+                                    state.write().local_host_busy = true;
+                                    let exe = exe_copy.clone();
+                                    let tx = state.read().tx.clone();
+                                    std::thread::spawn(move || {
+                                        let stop = AtomicBool::new(false);
+                                        let result = settings::enable_local_invite(&exe, &stop);
+                                        if let Ok(ref summary) = result {
+                                            if let Some(ref l) = summary.link {
+                                                let _ = copy_text(l);
+                                            }
+                                        }
+                                        let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                            result,
+                                            notice: "已开启并复制邀请链接",
+                                        });
+                                    });
+                                }
+                            },
+                            Icon { kind: IconKind::Copy, size: 14 }
+                            span { "复制邀请" }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-host-pill-glass",
+                            "data-act": "bento-qr",
+                            onclick: move |_| {
+                                let mut st = state.write();
+                                st.invite_copied = false;
+                                st.navigate_to_modal(ModalKind::HostInviteQr);
+                            },
+                            Icon { kind: IconKind::QrCode, size: 14 }
+                            span { "二维码" }
+                        }
+                        label { class: "p-host-service-toggle",
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                "data-act": "bento-service-toggle",
+                                "aria-label": "服务开启",
+                                disabled: busy || !host.installed,
+                                checked: service_on,
+                                onchange: move |e| {
+                                    let turn_on = e.checked();
+                                    {
+                                        let mut st = state.write();
+                                        st.local_host.enabled = turn_on;
+                                        st.local_host_busy = true;
+                                        st.invite_copied = false;
+                                    }
+                                    let exe = exe_toggle.clone();
+                                    let tx = state.read().tx.clone();
+                                    std::thread::spawn(move || {
+                                        let stop = AtomicBool::new(false);
+                                        let (result, notice) = if turn_on {
+                                            (settings::enable_local_invite(&exe, &stop), "已开启被控服务与邀请")
+                                        } else {
+                                            (settings::disable_local_invite(&exe, &stop), "已暂停本机邀请服务")
+                                        };
+                                        let _ = tx.send(UiEvent::LocalInviteUpdated { result, notice });
+                                    });
+                                },
+                            }
+                            span { "服务开启" }
+                        }
                     }
                 }
-                div { class: "p-cockpit-body",
-                    { render_settings_modal(state) }
+
+                if !local_host_err.is_empty() {
+                    div { class: "p-banner p-error", role: "alert",
+                        Icon { kind: IconKind::CircleAlert, size: 15 }
+                        span { "{local_host_err}" }
+                    }
+                }
+
+                // Region 2 & 3: 2-Column Bento Glass Grid (48% / 52%)
+                div { class: "p-bento-grid",
+                    // Left Tall Card (48%): 显示与超级屏
+                    section { class: "p-bento-card p-bento-display", "aria-label": "显示与超级屏",
+                        div { class: "p-bento-card-head",
+                            Icon { kind: IconKind::Monitor, size: 16 }
+                            span { "显示与超级屏" }
+                        }
+                        div { class: "p-super-topology", dangerous_inner_html: "{topology_svg}" }
+                        div { class: "p-bento-toggle-pair",
+                            label { class: "p-bento-toggle-item",
+                                span { "超级屏隔离" }
+                                input {
+                                    class: "p-switch",
+                                    r#type: "checkbox",
+                                    "data-act": "bento-vdd-isolation",
+                                    "aria-label": "超级屏隔离",
+                                    checked: host.vdd_enabled,
+                                    onchange: move |e| {
+                                        let on = e.checked();
+                                        state.write().local_host.vdd_enabled = on;
+                                        spawn_host_pref(state, "exclusiveDisplay", on, "已更新超级屏隔离策略");
+                                    },
+                                }
+                            }
+                            span { class: "p-bento-vdiv", "aria-hidden": "true" }
+                            label { class: "p-bento-toggle-item",
+                                span { "静态 10Hz 降载" }
+                                input {
+                                    class: "p-switch",
+                                    r#type: "checkbox",
+                                    "data-act": "bento-static-10hz",
+                                    "aria-label": "静态 10Hz 降载",
+                                    checked: static_low_hz,
+                                    onchange: move |e| {
+                                        let on = e.checked();
+                                        state.write().host_static_low_hz = on;
+                                        spawn_host_pref(state, "staticLowHz", on, "已更新静态 10Hz 降载策略");
+                                    },
+                                }
+                            }
+                        }
+                        div { class: "p-bento-control-row",
+                            span { "默认显示器" }
+                            select {
+                                class: "p-bento-select",
+                                "data-act": "bento-default-display",
+                                "aria-label": "默认显示器",
+                                value: "{draft_display}",
+                                onchange: move |e| {
+                                    let val = e.value();
+                                    state.write().draft_display = Some(val);
+                                    persist_draft_settings(state);
+                                    announce(state, "已更新默认显示器");
+                                },
+                                for (id, label) in display_options.iter() {
+                                    option { value: "{id}", selected: draft_display == *id, "{label}" }
+                                }
+                            }
+                        }
+                        div { class: "p-bento-control-row",
+                            span { "硬件编码" }
+                            div { class: "p-bento-seg", role: "group", "aria-label": "硬件编码",
+                                for (code, label) in [("auto", "自动"), ("nvenc", "NVENC"), ("qsv", "QSV"), ("software", "软件")] {
+                                    button {
+                                        r#type: "button",
+                                        class: if encoder_mode == code { "p-bento-seg-btn is-active" } else { "p-bento-seg-btn" },
+                                        "data-act": "bento-encoder-{code}",
+                                        onclick: move |_| {
+                                            {
+                                                let mut st = state.write();
+                                                st.host_encoder_mode = code.to_string();
+                                                st.draft_settings.video_codec = match code {
+                                                    "auto" => "auto".to_string(),
+                                                    "nvenc" | "qsv" => "hevc".to_string(),
+                                                    _ => "h264".to_string(),
+                                                };
+                                            }
+                                            persist_draft_settings(state);
+                                            announce(state, format!("已切换编码模式：{label}"));
+                                        },
+                                        "{label}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Right Column (52%): Security + Audio/Network/Engine
+                    div { class: "p-bento-col",
+                        // Right Top Card: 安全与已配对设备
+                        section { class: "p-bento-card p-bento-security", "aria-label": "安全与已配对设备",
+                            div { class: "p-bento-card-head",
+                                Icon { kind: IconKind::Shield, size: 16 }
+                                span { "安全与已配对设备" }
+                            }
+                            if !auth_err.is_empty() {
+                                p { class: "p-form-error", style: "margin: 0 0 8px;", "{auth_err}" }
+                            }
+                            div { class: "p-bento-device-list",
+                                if auth_loading && auth_devices.is_empty() {
+                                    p { class: "p-note", style: "margin: 0;", "正在读取已配对设备…" }
+                                } else if auth_devices.is_empty() {
+                                    p { class: "p-note", style: "margin: 0;", "暂无已配对设备 · 扫码或输入连接密码配对后显示" }
+                                } else {
+                                    for dev in auth_devices.iter().take(4).cloned() {
+                                        {
+                                            let fp_act = dev.fingerprint.clone();
+                                            let is_online = dev.trusted && host.active_stream_count > 0;
+                                            let status_label = if is_online {
+                                                "在线"
+                                            } else if dev.trusted {
+                                                "已授权"
+                                            } else {
+                                                "离线"
+                                            };
+                                            let btn_label = if is_online { "断开" } else { "移除" };
+                                            let has_pwd = host.has_password;
+                                            rsx! {
+                                                div { class: "p-bento-device-row",
+                                                    div { class: "p-bento-device-info",
+                                                        Icon { kind: IconKind::Monitor, size: 15 }
+                                                        strong { "{dev.name}" }
+                                                        span { class: "p-bento-device-state", "· {status_label}" }
+                                                        span { class: if is_online || dev.trusted { "p-dot online" } else { "p-dot" } }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: if is_online { "p-bento-mini-btn" } else { "p-bento-mini-btn is-danger" },
+                                                        "data-act": "bento-device-action",
+                                                        disabled: auth_loading,
+                                                        onclick: move |_| {
+                                                            if is_online {
+                                                                spawn_host_action(state, "disconnectStream", "已断开当前远端连接");
+                                                            } else {
+                                                                let pwd = effective_host_action_password(&state.read());
+                                                                if has_pwd && pwd.is_empty() {
+                                                                    state.write().navigate_to_modal(ModalKind::HostPassword);
+                                                                    announce(state, "请先在密码框确认或更新本机访问密码");
+                                                                    return;
+                                                                }
+                                                                spawn_change_authorized_device(
+                                                                    state,
+                                                                    fp_act.clone(),
+                                                                    "removeDevice",
+                                                                    if pwd.is_empty() { None } else { Some(pwd) },
+                                                                    "已移除该设备授权",
+                                                                );
+                                                            }
+                                                        },
+                                                        "{btn_label}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            div { class: "p-bento-sec-footer",
+                                div { class: "p-bento-pwd-group",
+                                    span {
+                                        if host.has_password { "访问密码 · ••••••••" } else { "访问密码 · 未设置" }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "p-bento-mini-btn",
+                                        "data-act": "bento-edit-password",
+                                        onclick: move |_| {
+                                            let mut st = state.write();
+                                            st.host_pwd_error.clear();
+                                            st.navigate_to_modal(ModalKind::HostPassword);
+                                        },
+                                        "修改"
+                                    }
+                                }
+                                label { class: "p-bento-inline-switch",
+                                    span { "锁屏无感唤醒代理" }
+                                    input {
+                                        class: "p-switch",
+                                        r#type: "checkbox",
+                                        "data-act": "bento-lock-wake",
+                                        "aria-label": "锁屏无感唤醒代理",
+                                        checked: host.session_guardian,
+                                        onchange: move |e| {
+                                            let on = e.checked();
+                                            state.write().local_host.session_guardian = on;
+                                            spawn_host_pref(state, "sessionGuardian", on, "已更新锁屏无感唤醒代理");
+                                        },
+                                    }
+                                }
+                            }
+                        }
+
+                        // Right Bottom Card: 音频、网络与驱动引擎
+                        section { class: "p-bento-card p-bento-engine", "aria-label": "音频、网络与驱动引擎",
+                            div { class: "p-bento-card-head",
+                                Icon { kind: IconKind::Volume2, size: 16 }
+                                span { "音频、网络与驱动引擎" }
+                            }
+                            div { class: "p-bento-control-row", style: "padding-top: 2px;",
+                                span { "音频路由" }
+                                select {
+                                    class: "p-bento-select",
+                                    "data-act": "bento-audio-route",
+                                    "aria-label": "音频路由",
+                                    value: "{audio_cfg}",
+                                    onchange: move |e| {
+                                        state.write().draft_settings.audio_configuration = e.value();
+                                        persist_draft_settings(state);
+                                        announce(state, "已更新音频路由配置");
+                                    },
+                                    option { value: "stereo", selected: audio_cfg == "stereo" || audio_cfg.is_empty(), "自动 · 支持 5.1/7.1" }
+                                    option { value: "5.1-surround", selected: audio_cfg == "5.1-surround", "5.1 环绕声" }
+                                    option { value: "7.1-surround", selected: audio_cfg == "7.1-surround", "7.1 环绕声" }
+                                }
+                            }
+                            div { class: "p-bento-control-row",
+                                span { "虚拟手柄" }
+                                button {
+                                    r#type: "button",
+                                    class: "p-vigem-pill",
+                                    "data-act": "bento-vigem-status",
+                                    onclick: move |_| {
+                                        spawn_refresh_host_all(state);
+                                        announce(state, "已刷新虚拟手柄与驱动引擎状态");
+                                    },
+                                    span { class: "p-dot online" }
+                                    span { "ViGEm 已就绪" }
+                                }
+                            }
+                            div { class: "p-bento-engine-footer",
+                                label { class: "p-bento-inline-switch",
+                                    span { "P2P 直连穿透" }
+                                    input {
+                                        class: "p-switch",
+                                        r#type: "checkbox",
+                                        "data-act": "bento-p2p",
+                                        "aria-label": "P2P 直连穿透",
+                                        checked: host.public_enabled,
+                                        onchange: move |e| {
+                                            let desired = e.checked();
+                                            let pwd = effective_host_action_password(&state.read());
+                                            state.write().local_host.public_enabled = desired;
+                                            let exe = exe_p2p.clone();
+                                            let tx = tx_p2p.clone();
+                                            std::thread::spawn(move || {
+                                                let stop = AtomicBool::new(false);
+                                                let result = settings::set_local_public(
+                                                    &exe,
+                                                    desired,
+                                                    if pwd.is_empty() { None } else { Some(&pwd) },
+                                                    &stop,
+                                                );
+                                                let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                                    kind: HostUpdateKind::Public,
+                                                    result,
+                                                    notice: if desired { "已开启 P2P 直连穿透" } else { "已关闭 P2P 直连穿透" },
+                                                    clear_passwords: false,
+                                                });
+                                            });
+                                        },
+                                    }
+                                }
+                                label { class: "p-bento-inline-switch",
+                                    span { "开机自启" }
+                                    input {
+                                        class: "p-switch",
+                                        r#type: "checkbox",
+                                        "data-act": "bento-autostart",
+                                        "aria-label": "开机自启",
+                                        checked: host.auto_start,
+                                        onchange: move |e| {
+                                            let on = e.checked();
+                                            state.write().local_host.auto_start = on;
+                                            spawn_host_pref(state, "autoStart", on, "已更新开机自启设置");
+                                        },
+                                    }
+                                }
+                                div { class: "p-bento-ver-group",
+                                    span { "整包 v{ver_label}" }
+                                    button {
+                                        r#type: "button",
+                                        class: "p-bento-mini-btn",
+                                        "data-act": "bento-check-update",
+                                        disabled: upd_busy,
+                                        onclick: move |_| {
+                                            {
+                                                let mut st = state.write();
+                                                st.update_busy = true;
+                                                st.update_status = "正在检查更新…".to_string();
+                                            }
+                                            let exe = exe_upd.clone();
+                                            let tx = state.read().tx.clone();
+                                            std::thread::spawn(move || {
+                                                let cancel = AtomicBool::new(false);
+                                                let res = settings::check_for_update(&exe, &cancel);
+                                                let _ = tx.send(UiEvent::UpdateChecked(res));
+                                            });
+                                            announce(state, "正在检查整包更新…");
+                                        },
+                                        if upd_busy { "检查中…" } else { "检查更新" }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "p-bento-mini-btn",
+                                        "data-act": "bento-client-prefs",
+                                        onclick: move |_| {
+                                            {
+                                                let mut st = state.write();
+                                                st.sync_draft_from_selected();
+                                                st.set_settings_scope(SettingsScope::Client);
+                                                st.set_settings_tab(SettingsTab::Appearance);
+                                                st.navigate_to_modal(ModalKind::ClientPrefs);
+                                            }
+                                            spawn_probe_host_codecs(state);
+                                        },
+                                        "客户端偏好"
+                                    }
+                                }
+                            }
+                            if !upd_status.is_empty() {
+                                p { class: "p-note", style: "margin-top: 8px;", "{upd_status}" }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3203,6 +3747,18 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                 span { "最近使用" }
                                             }
                                             h1 { "{d.name}" }
+                                            div { class: "p-hero-status",
+                                                span { class: if !error.is_empty() { "p-dot warning" } else { "p-dot online" } }
+                                                span {
+                                                    if !error.is_empty() {
+                                                        "连接异常 · 可重试"
+                                                    } else if connecting {
+                                                        "正在建立加密连接"
+                                                    } else {
+                                                        "在线 · 已配对"
+                                                    }
+                                                }
+                                            }
                                             if connecting {
                                                 p { class: "p-connect-status",
                                                     if streaming_ready {
@@ -3491,7 +4047,7 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                                 }
                                 button {
                                     r#type: "button",
-                                    class: "p-icon-button",
+                                    class: "p-icon-button p-qr-refresh-btn",
                                     title: "刷新二维码",
                                     "aria-label": "刷新二维码",
                                     disabled: busy || !host.ready,
@@ -3542,13 +4098,13 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                             st.auth_devices_error.clear();
                             st.host_pwd_error.clear();
                             st.host_port_error.clear();
-                            st.navigate_to_modal(ModalKind::Settings);
+                            st.navigate_to_modal(ModalKind::ClientPrefs);
                         }
                         spawn_load_authorized_devices(state);
                         spawn_load_host_languages(state);
                     },
                     Icon { kind: IconKind::Shield, size: 16 }
-                    span { "连接设置" }
+                    span { "本机被控中心" }
                     Icon { kind: IconKind::ChevronRight, size: 15 }
                 }
             }
@@ -3577,7 +4133,10 @@ fn HomeFooterBar(mut state: Signal<MatteUiState>) -> Element {
     drop(s);
     rsx! {
         footer { class: "p-footer-bar",
-            span { class: "p-note", style: "margin-top: 0;", "{status_text}" }
+            div { class: "p-footer-status",
+                span { class: "p-dot online" }
+                span { "{status_text}" }
+            }
             div { class: "p-community-strip",
                 button {
                     r#type: "button",
@@ -3617,7 +4176,7 @@ fn HomeFooterBar(mut state: Signal<MatteUiState>) -> Element {
                             st.diag_confirm_open = false;
                             st.diag_result.clear();
                             st.logs_loading = true;
-                            st.navigate_to_modal(ModalKind::Settings);
+                            st.navigate_to_modal(ModalKind::ClientPrefs);
                             st.tx.clone()
                         };
                         std::thread::spawn(move || {
@@ -3907,6 +4466,7 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
     let wide_modal = matches!(
         modal,
         ModalKind::Settings
+        | ModalKind::ClientPrefs
         | ModalKind::About
         | ModalKind::Ssh
         | ModalKind::Apps
@@ -3940,7 +4500,9 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
         ModalKind::Displays => format!("{dev_name} · 显示器"),
         ModalKind::Ssh => format!("{dev_name} · SSH 终端"),
         ModalKind::Transfer => format!("文件传输 · {dev_name}"),
-        ModalKind::Settings => "设置".to_string(),
+        ModalKind::Settings => "本机被控中心".to_string(),
+        ModalKind::ClientPrefs => "客户端偏好与设置".to_string(),
+        ModalKind::HostPassword => "修改访问密码".to_string(),
         ModalKind::About => "关于 PiuLink · 开源与交流".to_string(),
         ModalKind::RemoveDeviceConfirm => "移除设备？".to_string(),
         ModalKind::HostInviteQr => "邀请连接".to_string(),
@@ -3953,13 +4515,20 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
             id: "p-overlay",
             class: "is-open pl-modal-backdrop",
             onclick: move |_| {
-                let was_settings = state.read().modal == ModalKind::Settings;
+                let was_settings = matches!(state.read().modal, ModalKind::Settings | ModalKind::ClientPrefs);
                 {
                     let mut st = state.write();
                     if st.modal == ModalKind::AuthPrompt {
                         st.pending_prompt = None;
                     }
-                    if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt | ModalKind::UnlockCredential) {
+                    if matches!(
+                        st.modal,
+                        ModalKind::Settings
+                            | ModalKind::ClientPrefs
+                            | ModalKind::HostPassword
+                            | ModalKind::AuthPrompt
+                            | ModalKind::UnlockCredential
+                    ) {
                         clear_host_passwords(&mut st);
                     }
                     st.navigate_back_home();
@@ -3985,13 +4554,20 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
                             class: "p-icon-button",
                             "aria-label": "关闭面板",
                             onclick: move |_| {
-                                let was_settings = state.read().modal == ModalKind::Settings;
+                                let was_settings = matches!(state.read().modal, ModalKind::Settings | ModalKind::ClientPrefs);
                                 {
                                     let mut st = state.write();
                                     if st.modal == ModalKind::AuthPrompt {
                                         st.pending_prompt = None;
                                     }
-                                    if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt | ModalKind::UnlockCredential) {
+                                    if matches!(
+                                        st.modal,
+                                        ModalKind::Settings
+                                            | ModalKind::ClientPrefs
+                                            | ModalKind::HostPassword
+                                            | ModalKind::AuthPrompt
+                                            | ModalKind::UnlockCredential
+                                    ) {
                                         clear_host_passwords(&mut st);
                                     }
                                     st.navigate_back_home();
@@ -4027,7 +4603,8 @@ fn ModalBody(mut state: Signal<MatteUiState>, modal: ModalKind) -> Element {
         ModalKind::Displays => render_displays_modal(state),
         ModalKind::Ssh => render_ssh_modal(state),
         ModalKind::Transfer => render_transfer_modal(state),
-        ModalKind::Settings => render_settings_modal(state),
+        ModalKind::Settings | ModalKind::ClientPrefs => render_settings_modal(state),
+        ModalKind::HostPassword => render_host_password_modal(state),
         ModalKind::About => render_about_modal(state),
         ModalKind::RemoveDeviceConfirm => render_remove_confirm_modal(state),
         ModalKind::HostInviteQr => render_host_invite_qr_modal(state),
@@ -5358,7 +5935,7 @@ fn render_displays_modal(mut state: Signal<MatteUiState>) -> Element {
                             if st.privacy_target.as_deref() == Some(dev_target_auto.as_str()) {
                                 st.privacy_target = None;
                             }
-                            st.navigate_to_modal(ModalKind::Settings);
+                            st.navigate_to_modal(ModalKind::ClientPrefs);
                         }
                         apply_active_stream_reconfigure(state);
                     } else {
@@ -5418,7 +5995,7 @@ fn render_displays_modal(mut state: Signal<MatteUiState>) -> Element {
                                         if st.privacy_target.as_deref() == Some(target_for_disp.as_str()) {
                                             st.privacy_target = None;
                                         }
-                                        st.navigate_to_modal(ModalKind::Settings);
+                                        st.navigate_to_modal(ModalKind::ClientPrefs);
                                     }
                                     apply_active_stream_reconfigure(state);
                                 } else {
@@ -6104,7 +6681,7 @@ fn render_about_modal(mut state: Signal<MatteUiState>) -> Element {
                     let mut st = state.write();
                     st.set_settings_scope(SettingsScope::Client);
                     st.set_settings_tab(SettingsTab::Updates);
-                    st.navigate_to_modal(ModalKind::Settings);
+                    st.navigate_to_modal(ModalKind::ClientPrefs);
                 },
                 "检查版本更新"
             }
@@ -6113,6 +6690,86 @@ fn render_about_modal(mut state: Signal<MatteUiState>) -> Element {
                 class: "p-btn p-primary",
                 onclick: move |_| { state.write().modal = ModalKind::None; },
                 "关闭"
+            }
+        }
+    }
+}
+
+fn render_host_password_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let exe_path = s.exe_path.clone();
+    let tx = s.tx.clone();
+    let host = s.local_host.clone();
+    let busy = s.local_host_busy;
+    let new_pwd = s.host_new_pwd_input.clone();
+    let pwd_err = s.host_pwd_error.clone();
+    drop(s);
+
+    rsx! {
+        div { class: "p-modal-body",
+            p { class: "p-note", style: "margin-top: 0;",
+                if host.has_password {
+                    "修改本机远程连接访问密码（8 到 128 个字符）。"
+                } else {
+                    "设置本机远程连接访问密码（8 到 128 个字符）。"
+                }
+            }
+            input {
+                class: "p-field",
+                r#type: "password",
+                placeholder: "输入新的访问密码（8-128 个字符）",
+                value: "{new_pwd}",
+                oninput: move |e| {
+                    let mut st = state.write();
+                    st.host_new_pwd_input = e.value();
+                    st.host_pwd_error.clear();
+                },
+            }
+            if !pwd_err.is_empty() {
+                p { class: "p-form-error", "{pwd_err}" }
+            }
+        }
+        div { class: "p-modal-foot",
+            button {
+                r#type: "button",
+                class: "p-btn p-secondary",
+                onclick: move |_| {
+                    let mut st = state.write();
+                    clear_host_passwords(&mut st);
+                    st.navigate_to_modal(ModalKind::Settings);
+                },
+                "取消"
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-primary",
+                disabled: busy,
+                onclick: move |_| {
+                    let next = Zeroizing::new(state.read().host_new_pwd_input.clone());
+                    let len = next.chars().count();
+                    if !(8..=128).contains(&len)
+                        || next.chars().all(char::is_whitespace)
+                        || next.chars().any(char::is_control)
+                    {
+                        state.write().host_pwd_error = "请输入 8 到 128 个字符的访问密码，不能全为空白或包含控制字符。".to_string();
+                        return;
+                    }
+                    state.write().local_host_busy = true;
+                    let exe = exe_path.clone();
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        let stop = AtomicBool::new(false);
+                        let result = settings::set_local_password(&exe, None, &next, &stop);
+                        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                            kind: HostUpdateKind::Password,
+                            result,
+                            notice: "本机访问密码已更新",
+                            clear_passwords: true,
+                        });
+                    });
+                    state.write().navigate_to_modal(ModalKind::Settings);
+                },
+                "保存"
             }
         }
     }
@@ -6165,7 +6822,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
     let upd_status = s.update_status.clone();
     let upd_rel = s.update_release.clone();
     let prepared_update = s.prepared_update.clone();
-    let host_port_display = if s.local_host.host_port == 0 {
+    let _host_port_display = if s.local_host.host_port == 0 {
         crate::devices::DEFAULT_PORT
     } else {
         s.local_host.host_port
@@ -6179,40 +6836,6 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
 
     rsx! {
         div { class: "p-modal-body",
-            div { style: "display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px;",
-                div { class: "p-scope-switch", style: "margin-bottom: 0;",
-                    button {
-                        r#type: "button",
-                        class: if scope == SettingsScope::Client { "p-scope-btn is-active" } else { "p-scope-btn" },
-                        onclick: move |_| { state.write().set_settings_scope(SettingsScope::Client); },
-                        "客户端设置"
-                    }
-                    button {
-                        r#type: "button",
-                        class: if scope == SettingsScope::Host { "p-scope-btn is-active" } else { "p-scope-btn" },
-                        onclick: move |_| {
-                            {
-                                let mut st = state.write();
-                                st.set_settings_scope(SettingsScope::Host);
-                                st.auth_devices_error.clear();
-                                st.host_pwd_error.clear();
-                                st.host_port_error.clear();
-                            }
-                            spawn_load_authorized_devices(state);
-                            spawn_load_host_languages(state);
-                        },
-                        "被控端设置"
-                    }
-                }
-                span { class: "p-note", style: "margin-top: 0;",
-                    if scope == SettingsScope::Host {
-                        "当前被控端口 {host_port_display}（默认 {crate::devices::DEFAULT_PORT}）"
-                    } else {
-                        "默认连接端口 {crate::devices::DEFAULT_PORT}"
-                    }
-                }
-            }
-
             if scope == SettingsScope::Host {
                 { render_host_settings_body(state) }
             } else {
@@ -8887,16 +9510,32 @@ mod tests {
     struct MutationAttrCollector {
         classes: Vec<String>,
         templates: Vec<String>,
+        texts: Vec<String>,
+        data_acts: Vec<String>,
+        event_listeners: Vec<(&'static str, dioxus::dioxus_core::ElementId)>,
+        act_element_ids: std::collections::HashMap<String, dioxus::dioxus_core::ElementId>,
+        last_template_acts: std::collections::HashMap<Vec<u8>, String>,
     }
 
     impl dioxus::dioxus_core::WriteMutations for MutationAttrCollector {
         fn append_children(&mut self, _id: dioxus::dioxus_core::ElementId, _m: usize) {}
-        fn assign_node_id(&mut self, _path: &'static [u8], _id: dioxus::dioxus_core::ElementId) {}
+        fn assign_node_id(&mut self, path: &'static [u8], id: dioxus::dioxus_core::ElementId) {
+            if let Some(act) = self.last_template_acts.get(path) {
+                self.act_element_ids.insert(act.clone(), id);
+            }
+        }
         fn create_placeholder(&mut self, _id: dioxus::dioxus_core::ElementId) {}
-        fn create_text_node(&mut self, _value: &str, _id: dioxus::dioxus_core::ElementId) {}
-        fn load_template(&mut self, template: dioxus::dioxus_core::Template, _index: usize, _id: dioxus::dioxus_core::ElementId) {
-            for node in template.roots {
-                self.collect_template_node(node);
+        fn create_text_node(&mut self, value: &str, _id: dioxus::dioxus_core::ElementId) {
+            self.texts.push(value.to_string());
+        }
+        fn load_template(&mut self, template: dioxus::dioxus_core::Template, index: usize, id: dioxus::dioxus_core::ElementId) {
+            self.last_template_acts.clear();
+            if let Some(root) = template.roots.get(index) {
+                let mut path = Vec::new();
+                self.collect_template_node(root, &mut path);
+                if let Some(act) = self.last_template_acts.get(&path) {
+                    self.act_element_ids.insert(act.clone(), id);
+                }
             }
         }
         fn replace_node_with(&mut self, _id: dioxus::dioxus_core::ElementId, _m: usize) {}
@@ -8908,34 +9547,52 @@ mod tests {
             name: &'static str,
             _ns: Option<&'static str>,
             value: &dioxus::dioxus_core::AttributeValue,
-            _id: dioxus::dioxus_core::ElementId,
+            id: dioxus::dioxus_core::ElementId,
         ) {
-            if name == "class" {
-                if let dioxus::dioxus_core::AttributeValue::Text(text) = value {
+            if let dioxus::dioxus_core::AttributeValue::Text(text) = value {
+                if name == "class" {
                     self.classes.push(text.clone());
+                } else if name == "data-act" {
+                    self.data_acts.push(text.clone());
+                    self.act_element_ids.insert(text.clone(), id);
                 }
             }
         }
-        fn set_node_text(&mut self, _value: &str, _id: dioxus::dioxus_core::ElementId) {}
-        fn create_event_listener(&mut self, _name: &'static str, _id: dioxus::dioxus_core::ElementId) {}
+        fn set_node_text(&mut self, value: &str, _id: dioxus::dioxus_core::ElementId) {
+            self.texts.push(value.to_string());
+        }
+        fn create_event_listener(&mut self, name: &'static str, id: dioxus::dioxus_core::ElementId) {
+            self.event_listeners.push((name, id));
+        }
         fn remove_event_listener(&mut self, _name: &'static str, _id: dioxus::dioxus_core::ElementId) {}
         fn remove_node(&mut self, _id: dioxus::dioxus_core::ElementId) {}
         fn push_root(&mut self, _id: dioxus::dioxus_core::ElementId) {}
     }
 
     impl MutationAttrCollector {
-        fn collect_template_node(&mut self, node: &dioxus::dioxus_core::TemplateNode) {
-            if let dioxus::dioxus_core::TemplateNode::Element { attrs, children, .. } = node {
-                for attr in *attrs {
-                    if let dioxus::dioxus_core::TemplateAttribute::Static { name, value, .. } = attr {
-                        if *name == "class" {
-                            self.templates.push((*value).to_string());
+        fn collect_template_node(&mut self, node: &dioxus::dioxus_core::TemplateNode, path: &mut Vec<u8>) {
+            match node {
+                dioxus::dioxus_core::TemplateNode::Element { attrs, children, .. } => {
+                    for attr in *attrs {
+                        if let dioxus::dioxus_core::TemplateAttribute::Static { name, value, .. } = attr {
+                            if *name == "class" {
+                                self.templates.push((*value).to_string());
+                            } else if *name == "data-act" {
+                                self.data_acts.push((*value).to_string());
+                                self.last_template_acts.insert(path.clone(), (*value).to_string());
+                            }
                         }
                     }
+                    for (idx, child) in children.iter().enumerate() {
+                        path.push(idx as u8);
+                        self.collect_template_node(child, path);
+                        path.pop();
+                    }
                 }
-                for child in *children {
-                    self.collect_template_node(child);
+                dioxus::dioxus_core::TemplateNode::Text { text } => {
+                    self.texts.push((*text).to_string());
                 }
+                _ => {}
             }
         }
 
@@ -8944,6 +9601,14 @@ mod tests {
                 .iter()
                 .chain(self.templates.iter())
                 .any(|cls| cls.split_whitespace().any(|tok| tok == needle))
+        }
+
+        fn has_text(&self, needle: &str) -> bool {
+            self.texts.iter().any(|t| t.contains(needle))
+        }
+
+        fn has_data_act(&self, needle: &str) -> bool {
+            self.data_acts.iter().any(|a| a == needle)
         }
     }
 
@@ -9473,6 +10138,7 @@ mod tests {
         }
         assert!(css.contains(".p-bento-grid"));
         assert!(css.contains(".p-cockpit-shell"));
+        assert!(css.contains(".p-host-status-bar"));
         assert!(css.contains("@media (max-width: 920px)"));
 
         #[component]
@@ -9493,24 +10159,212 @@ mod tests {
             }
         }
 
-        for scope in [SettingsScope::Host, SettingsScope::Client] {
-            let (mut s, _rx) = populated_state();
-            s.navigate_to_modal(ModalKind::Settings);
-            s.set_settings_scope(scope);
-            let props = HarnessProps {
-                init: Arc::new(Mutex::new(Some(s))),
-                render_menu: false,
-                render_modal: false,
-            };
-            let mut dom = VirtualDom::new_with_props(CockpitHarness, props);
-            let mut collector = MutationAttrCollector::default();
-            dom.rebuild(&mut collector);
-            assert!(collector.has_class("p-cockpit-shell"));
-            assert!(collector.has_class("p-topbar-back"));
-            if scope == SettingsScope::Host {
-                assert!(collector.has_class("p-bento-grid"));
+        let (mut s, _rx) = populated_state();
+        s.navigate_to_modal(ModalKind::Settings);
+        s.set_settings_scope(SettingsScope::Host);
+        let props = HarnessProps {
+            init: Arc::new(Mutex::new(Some(s))),
+            render_menu: false,
+            render_modal: false,
+        };
+        let mut dom = VirtualDom::new_with_props(CockpitHarness, props);
+        let mut collector = MutationAttrCollector::default();
+        dom.rebuild(&mut collector);
+
+        // 3-region Bento Cockpit structure matches master_2
+        assert!(collector.has_class("p-cockpit-shell"));
+        assert!(collector.has_class("p-host-status-bar"));
+        assert!(collector.has_class("p-bento-grid"));
+        assert!(collector.has_class("p-bento-display"));
+        assert!(collector.has_class("p-bento-security"));
+        assert!(collector.has_class("p-bento-engine"));
+
+        // NO duplicate back button inside InWindowSettingsCockpit (single back button lives in topbar)
+        assert!(
+            !collector.has_class("p-topbar-back"),
+            "InWindowSettingsCockpit must not render a duplicate back button"
+        );
+        assert!(
+            !collector.has_text("← 返回设备"),
+            "InWindowSettingsCockpit must not duplicate ← 返回设备"
+        );
+
+        // NO literal developer text
+        for forbidden in [
+            "Plan B",
+            "驾驶舱",
+            "同窗无缝切换",
+            "客户端设置",
+            "被控端设置",
+            "安全与授权",
+            "显示与运行",
+            "网络与端口",
+            "文件与服务",
+        ] {
+            assert!(
+                !collector.has_text(forbidden),
+                "Bento Cockpit must not contain old/developer text: {forbidden}"
+            );
+        }
+
+        // Every Bento interactive control is rendered & wired
+        for act in [
+            "bento-copy-invite",
+            "bento-qr",
+            "bento-service-toggle",
+            "bento-vdd-isolation",
+            "bento-static-10hz",
+            "bento-default-display",
+            "bento-encoder-auto",
+            "bento-encoder-nvenc",
+            "bento-encoder-qsv",
+            "bento-encoder-software",
+            "bento-device-action",
+            "bento-edit-password",
+            "bento-lock-wake",
+            "bento-audio-route",
+            "bento-vigem-status",
+            "bento-p2p",
+            "bento-autostart",
+            "bento-check-update",
+            "bento-client-prefs",
+        ] {
+            assert!(
+                collector.has_data_act(act),
+                "missing Bento interactive control data-act={act}"
+            );
+        }
+
+        // Verify ClientPrefs and HostPassword modals render cleanly without panic
+        for modal in [ModalKind::ClientPrefs, ModalKind::HostPassword] {
+            let (mut ms, _rx) = populated_state();
+            ms.modal = modal;
+            ms.settings_scope = SettingsScope::Client;
+            render_harness(ms, false, true);
+        }
+    }
+
+    #[test]
+    fn bento_cockpit_control_clicks_update_state() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _enter = rt.enter();
+        dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+        #[derive(Clone)]
+        struct ClickHarnessProps {
+            init: Arc<Mutex<Option<MatteUiState>>>,
+            probe: Arc<Mutex<Option<Signal<MatteUiState>>>>,
+        }
+        impl PartialEq for ClickHarnessProps {
+            fn eq(&self, _other: &Self) -> bool {
+                false
             }
         }
+
+        #[component]
+        fn ClickHarness(props: ClickHarnessProps) -> Element {
+            let state = use_signal(move || {
+                props
+                    .init
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("click harness state initialized once")
+            });
+            *props.probe.lock().unwrap() = Some(state);
+            rsx! {
+                div {
+                    InWindowSettingsCockpit { state }
+                }
+            }
+        }
+
+        let (mut s, _rx) = populated_state();
+        s.navigate_to_modal(ModalKind::Settings);
+        let probe: Arc<Mutex<Option<Signal<MatteUiState>>>> = Arc::new(Mutex::new(None));
+        let props = ClickHarnessProps {
+            init: Arc::new(Mutex::new(Some(s))),
+            probe: probe.clone(),
+        };
+        let mut dom = VirtualDom::new_with_props(ClickHarness, props);
+        let mut collector = MutationAttrCollector::default();
+        dom.rebuild(&mut collector);
+
+        // Verify every click listener is registered in the VirtualDom
+        let click_ids: Vec<dioxus::dioxus_core::ElementId> = collector
+            .event_listeners
+            .iter()
+            .filter(|(name, _)| *name == "click")
+            .map(|(_, id)| *id)
+            .collect();
+        assert!(
+            click_ids.len() >= 10,
+            "expected >= 10 click listeners in Bento Cockpit, found {}",
+            click_ids.len()
+        );
+
+        let change_ids: Vec<dioxus::dioxus_core::ElementId> = collector
+            .event_listeners
+            .iter()
+            .filter(|(name, _)| *name == "change")
+            .map(|(_, id)| *id)
+            .collect();
+        assert!(
+            change_ids.len() >= 8,
+            "expected >= 8 change listeners (toggles + dropdowns) in Bento Cockpit, found {}",
+            change_ids.len()
+        );
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _enter = rt.enter();
+        dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+        let make_click = || {
+            dioxus::dioxus_core::Event::new(
+                std::rc::Rc::new(dioxus::html::PlatformEventData::new(Box::new(
+                    dioxus::html::SerializedMouseData::default(),
+                ))) as std::rc::Rc<dyn std::any::Any>,
+                true,
+            )
+        };
+
+        // Dispatch real click event on `bento-encoder-nvenc` and confirm state mutates
+        let nvenc_id = *collector
+            .act_element_ids
+            .get("bento-encoder-nvenc")
+            .expect("bento-encoder-nvenc element id");
+        dom.runtime().handle_event("click", make_click(), nvenc_id);
+        let _ = dom.render_immediate_to_vec();
+
+        dom.runtime().on_scope(dioxus::dioxus_core::ScopeId::ROOT, || {
+            let sig = probe.lock().unwrap().expect("signal captured");
+            assert_eq!(sig.read().host_encoder_mode, "nvenc");
+            assert_eq!(sig.read().draft_settings.video_codec, "hevc");
+        });
+
+        // Dispatch real click event on `bento-edit-password` -> opens HostPassword modal
+        let pwd_id = *collector
+            .act_element_ids
+            .get("bento-edit-password")
+            .expect("bento-edit-password element id");
+        dom.runtime().handle_event("click", make_click(), pwd_id);
+        let _ = dom.render_immediate_to_vec();
+
+        dom.runtime().on_scope(dioxus::dioxus_core::ScopeId::ROOT, || {
+            let sig = probe.lock().unwrap().expect("signal captured");
+            assert_eq!(sig.read().modal, ModalKind::HostPassword);
+        });
+
+        // Dispatch real click event on `bento-client-prefs` -> opens ClientPrefs modal
+        let prefs_id = *collector
+            .act_element_ids
+            .get("bento-client-prefs")
+            .expect("bento-client-prefs element id");
+        dom.runtime().handle_event("click", make_click(), prefs_id);
+        let _ = dom.render_immediate_to_vec();
+
+        dom.runtime().on_scope(dioxus::dioxus_core::ScopeId::ROOT, || {
+            let sig = probe.lock().unwrap().expect("signal captured");
+            assert_eq!(sig.read().modal, ModalKind::ClientPrefs);
+        });
     }
 }
 
