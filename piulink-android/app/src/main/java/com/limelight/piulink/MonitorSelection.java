@@ -1639,9 +1639,16 @@ public final class MonitorSelection {
             return "准备屏幕超时。请确认电脑在线、网络可达，然后重试。未开始串流的屏幕改动会由 Host 恢复。";
         if (error instanceof java.net.ConnectException || error instanceof java.net.UnknownHostException)
             return "无法连接电脑的屏幕服务。请打开 PiuLink Host，并检查网络或 Tailscale 连接。";
-        if (error.getMessage() != null && error.getMessage().contains("请更新 Host")) return error.getMessage();
+        String detail = error.getMessage();
+        if (detail != null && (detail.contains("请更新 Host")
+                || detail.contains("Host 串流服务暂不可用")
+                || detail.contains("Host 拒绝了设备身份")
+                || detail.contains("修复桌面布局")
+                || detail.contains("电脑仍保留原应用"))) {
+            return detail;
+        }
         return activity.getString(R.string.monitor_prepare_failed) + "\n\n" +
-                (error.getMessage() == null ? "电脑未确认屏幕就绪，请检查 Host 的显示器状态。" : error.getMessage());
+                (detail == null ? "电脑未确认屏幕就绪，请检查 Host 的显示器状态。" : detail);
     }
 
     private static String formatMerge(Activity activity, DisplayInventoryClient.Display display) {

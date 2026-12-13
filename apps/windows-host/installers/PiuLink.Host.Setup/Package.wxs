@@ -180,7 +180,7 @@
       <?endif?>
       <Custom Action="UnregisterPiuLinkShareTarget" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <?endif?>
-      <Custom Action="StopPiuLinkHostOnUninstall" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="StopPiuLinkHostOnUninstall" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot;" />
       <Custom Action="CleanupLegacyPiuLinkServiceOnInstall" Before="InstallServices" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="CleanupPiuLinkDisplayRecoveryOnUninstall" Before="InstallFinalize" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>

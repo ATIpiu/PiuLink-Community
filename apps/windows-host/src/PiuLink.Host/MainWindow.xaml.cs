@@ -3457,6 +3457,15 @@ public partial class MainWindow : Window
             await RegisterPreparedDisplayLeaseAsync(credential, target, exclusive, cancellationToken);
             return true;
         }
+        catch (HttpRequestException exception) when (exception.StatusCode == HttpStatusCode.Conflict &&
+            exception.Message.Contains("stream_active", StringComparison.OrdinalIgnoreCase))
+        {
+            var failed = transactionStarted ? DisplayRecoveryJournal.Read() : null;
+            preparationLock?.Dispose(); preparationLock = null;
+            if (failed is not null) await DisplayRecoveryJournal.RestoreAsync(observed: failed);
+            await _log.WriteAsync($"Remote display preparation deferred (409 stream_active): Device={deviceId ?? "automatic"}; Exclusive={exclusive}; {DescribeExceptionForLog(exception)}");
+            return false;
+        }
         catch (Exception exception)
         {
             var failed = transactionStarted ? DisplayRecoveryJournal.Read() : null;

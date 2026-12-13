@@ -40,6 +40,12 @@ struct Grants {
 #[derive(Default)]
 pub struct Gate(Mutex<Grants>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrepareOutcome {
+    Ready,
+    Conflict(&'static str),
+}
+
 impl Gate {
     fn arm(&self, id: &str, owner: [u8; 32], address: HostAddress) -> Result<()> {
         ensure!(
@@ -64,7 +70,7 @@ impl Gate {
             grants.permit = None;
         }
     }
-    fn prepare(&self, obj: &Value, busy: impl FnOnce() -> bool) -> Result<()> {
+    fn prepare(&self, obj: &Value, busy: impl FnOnce() -> bool) -> Result<PrepareOutcome> {
         let id = obj["requestId"]
             .as_str()
             .context("missing display request ID")?;
@@ -74,29 +80,36 @@ impl Gate {
             "invalid display request ID"
         );
         let mut grants = self.0.lock().unwrap();
-        ensure!(!busy(), "stream active");
+        if busy() {
+            return Ok(PrepareOutcome::Conflict("stream active"));
+        }
         let now = Instant::now();
         if grants.display.as_ref().is_some_and(|l| l.expires <= now) {
             grants.display = None;
         }
-        let same = grants
+        let same_id = grants
             .display
             .as_ref()
             .is_some_and(|l| l.id.eq_ignore_ascii_case(id) && l.owner == owner);
+        let same_owner = grants
+            .display
+            .as_ref()
+            .is_some_and(|l| l.owner == owner);
         match obj["action"].as_str().unwrap_or("") {
             "abort" => {
-                if same {
+                if same_id {
                     grants.display = None;
                 }
-                return Ok(());
+                return Ok(PrepareOutcome::Ready);
             }
             "" => {}
             _ => anyhow::bail!("unsupported display action"),
         }
-        ensure!(
-            grants.display.is_none() || same,
-            "another display session owns the desktop"
-        );
+        if grants.display.is_some() && !same_owner {
+            return Ok(PrepareOutcome::Conflict(
+                "another display session owns the desktop",
+            ));
+        }
         let output = obj["output"].as_str().filter(|s| !s.is_empty());
         if let Some(id) = output {
             ensure!(
@@ -113,7 +126,7 @@ impl Gate {
         let expires = grants
             .display
             .as_ref()
-            .filter(|_| ready && same)
+            .filter(|_| ready && same_id)
             .map_or(now + Duration::from_secs(45), |l| l.expires);
         grants.display = Some(DisplayLease {
             output: output.map(str::to_owned),
@@ -123,7 +136,7 @@ impl Gate {
             ready,
             expires,
         });
-        Ok(())
+        Ok(PrepareOutcome::Ready)
     }
     pub fn launch<T>(
         &self,
@@ -798,8 +811,11 @@ fn handle<R: BufRead>(
                 }),
             )
                 .into());
-        } else {
-            gate.prepare(&obj, || host.sessions.display_busy(&owner))?;
+        } else if let PrepareOutcome::Conflict(reason) =
+            gate.prepare(&obj, || host.sessions.display_busy(&owner))?
+        {
+            eprintln!("Host admin /api/piulink/prepared returned 409: {reason}");
+            return Ok((409, json!({"status":false,"error":"stream_active","detail":reason})).into());
         }
         return Ok((
             200,
@@ -854,8 +870,13 @@ fn serve_connection(
         eprintln!("Host admin connection returned 503: sessions stopping/restarting");
         (503, json!({"status": false, "error": "restarting"})).into()
     } else {
-        handle(host, tokens, &mut BufReader::new(&mut stream), restart, credentials)
-            .unwrap_or_else(|_| (400, json!({"status": false})).into())
+        match handle(host, tokens, &mut BufReader::new(&mut stream), restart, credentials) {
+            Ok(resp) => resp,
+            Err(err) => {
+                eprintln!("Host admin request rejected (400): {err:#}");
+                (400, json!({"status": false})).into()
+            }
+        }
     };
     let reason = match code {
         200 => "OK",
@@ -1005,5 +1026,40 @@ mod tests {
         assert!(!prelogin_token_authenticated(&wrong));
         std::env::remove_var("PIULINK_PRELOGIN_ADMIN_TOKEN");
         std::env::remove_var("PIULINK_PROFILE_LOCALAPPDATA");
+    }
+    #[test]
+    fn same_owner_prepare_supersedes_stale_lease_after_failed_launch() {
+        let gate = Gate::default();
+        let owner_a = hex::encode(Sha256::digest(b"device-a"));
+        let owner_b = hex::encode(Sha256::digest(b"device-b"));
+        let id1 = uuid::Uuid::new_v4().to_string();
+        let id2 = uuid::Uuid::new_v4().to_string();
+        let id3 = uuid::Uuid::new_v4().to_string();
+        let peer = "192.0.2.3".parse().unwrap();
+        let mode = String::from("1920x1080x60");
+        gate.arm(&id1, Sha256::digest(b"device-a").into(), peer).unwrap();
+        assert_eq!(
+            gate.prepare(&json!({"requestId": id1, "owner": owner_a, "mode": mode, "ready": true}), || false).unwrap(),
+            PrepareOutcome::Ready
+        );
+        // Simulate a failed /launch that restores the previous DisplayLease (0.2.297 launch_checked).
+        let failed: Option<Result<Option<()>, &'static str>> =
+            gate.launch_checked(Some(&id1), b"device-a", peer, Some(&mode), |_| Err("transient"));
+        assert!(matches!(failed, Some(Err("transient"))));
+        // Same owner retrying with a new requestId must supersede its own stale lease when idle.
+        assert_eq!(
+            gate.prepare(&json!({"requestId": id2, "owner": owner_a, "mode": mode, "ready": true}), || false).unwrap(),
+            PrepareOutcome::Ready
+        );
+        // A different owner must receive Conflict (409) instead of generic 400.
+        assert_eq!(
+            gate.prepare(&json!({"requestId": id3, "owner": owner_b, "mode": mode, "ready": true}), || false).unwrap(),
+            PrepareOutcome::Conflict("another display session owns the desktop")
+        );
+        // Busy engine must also return Conflict (409) instead of generic 400.
+        assert_eq!(
+            gate.prepare(&json!({"requestId": id2, "owner": owner_a, "mode": mode, "ready": true}), || true).unwrap(),
+            PrepareOutcome::Conflict("stream active")
+        );
     }
 }

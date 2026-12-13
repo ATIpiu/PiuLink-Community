@@ -999,12 +999,18 @@ impl AccessState {
     fn can_prepare(&mut self, request: Uuid, channel: Channel, display: u32) -> bool {
         self.expire();
         self.pending_display.as_ref().is_none_or(|lease| {
-            lease.request == request && lease.display == display && lease.matches_channel(channel)
+            lease.owner == channel.owner
+                || (lease.request == request
+                    && lease.display == display
+                    && lease.matches_channel(channel))
         })
     }
 
     fn prepare(&mut self, request: Uuid, channel: Channel, display: u32) {
-        if self.pending_display.is_some() {
+        self.expire();
+        if self.pending_display.as_ref().is_some_and(|lease| {
+            lease.request == request && lease.display == display && lease.matches_channel(channel)
+        }) {
             return;
         }
         self.pending_display = Some(DisplayLease {
@@ -4317,7 +4323,7 @@ mod tests {
         assert_eq!(access.launch_display(None, other_remote, false), Some(None));
         assert_eq!(access.launch_display(None, other_owner, true), None);
         assert_eq!(access.launch_display(None, other_local, false), None);
-        assert!(!access.can_prepare(request, channel, 13));
+        assert!(access.can_prepare(request, channel, 13));
         assert!(!access.can_prepare(unrelated_request, other_owner, 13));
         assert!(!access.abort(request, other_owner));
         assert_eq!(access.consume(request, other_remote), None);
@@ -4342,6 +4348,40 @@ mod tests {
         access.prepare(unrelated_request, other_owner, 13);
         assert!(access.abort(unrelated_request, other_owner));
         assert!(access.pending_display.is_none());
+    }
+
+    #[test]
+    fn same_owner_can_supersede_stale_pending_display_lease_while_other_owner_is_blocked() {
+        let address = network::loopback_v4();
+        let owner_a = observed_channel(b"owner-a", address, address, Protocol::Companion);
+        let owner_b = observed_channel(b"owner-b", address, address, Protocol::Companion);
+        let first_request = Uuid::new_v4();
+        let retry_request = Uuid::new_v4();
+        let other_request = Uuid::new_v4();
+        let mut access = AccessState::default();
+
+        assert!(access.can_prepare(first_request, owner_a, 12));
+        access.prepare(first_request, owner_a, 12);
+
+        // A different owner must still be blocked with 409 display_preparing.
+        assert!(!access.can_prepare(other_request, owner_b, 12));
+
+        // The same owner can supersede its own stale pending lease with a new requestId/display.
+        assert!(access.can_prepare(retry_request, owner_a, 13));
+        access.prepare(retry_request, owner_a, 13);
+
+        // The old lease is replaced and cannot be consumed; the new lease succeeds.
+        assert_eq!(access.consume(first_request, owner_a), None);
+        assert!(!access.can_prepare(other_request, owner_b, 13));
+        assert_eq!(
+            access.consume(retry_request, owner_a),
+            Some(Preparation {
+                request: retry_request,
+                channel: owner_a,
+                display: 13,
+            })
+        );
+        assert!(access.can_prepare(other_request, owner_b, 13));
     }
 
     #[test]

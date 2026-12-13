@@ -583,6 +583,7 @@ public sealed class DisplayCompanionServer : IDisposable
                     }
                     catch (Exception exception) when (exception is not OperationCanceledException)
                     {
+                        LogError?.Invoke($"POST /v1/displays/select failed (503): {exception.GetType().Name}: {exception.Message}");
                         await WriteResponseAsync(stream, 503,
                             new { error = "display_prepare_failed" }, cancellationToken);
                     }
@@ -875,6 +876,7 @@ public sealed class DisplayCompanionServer : IDisposable
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
+            LogError?.Invoke($"GET /v1/displays failed (503): {exception.GetType().Name}: {exception.Message}");
             await WriteResponseAsync(stream, 503, new { error = "display_inventory_unavailable" }, cancellationToken);
         }
     }
