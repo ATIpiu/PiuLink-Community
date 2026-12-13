@@ -187,7 +187,17 @@ public sealed class GameStreamSessionControl : IDisposable
             using var content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json");
             using var request = new HttpRequestMessage(HttpMethod.Post, uri) { Content = content };
             request.Headers.ConnectionClose = true;
-            using var _ = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+            using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+            if (response.StatusCode == HttpStatusCode.NotFound && port.Value != CompanionPort)
+            {
+                using var fallbackDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                fallbackDeadline.CancelAfter(TimeSpan.FromMilliseconds(1500));
+                var companionUri = new UriBuilder("https", Endpoint.Host, CompanionPort, "piulink/auto-unlock").Uri;
+                using var companionContent = new StringContent(payload, System.Text.Encoding.UTF8, "application/json");
+                using var companionRequest = new HttpRequestMessage(HttpMethod.Post, companionUri) { Content = companionContent };
+                companionRequest.Headers.ConnectionClose = true;
+                using var _ = await Client.SendAsync(companionRequest, HttpCompletionOption.ResponseHeadersRead, fallbackDeadline.Token).ConfigureAwait(false);
+            }
         }
         catch
         {

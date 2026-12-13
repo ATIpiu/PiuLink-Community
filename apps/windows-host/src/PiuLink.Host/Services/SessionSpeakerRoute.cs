@@ -38,42 +38,55 @@ internal sealed record SessionSpeakerRoute(Dictionary<Role, string> Original)
                name.Contains("Virtual", StringComparison.OrdinalIgnoreCase);
     }
 
-    internal bool Restore()
+    internal bool Restore(TimeSpan? waitBudget = null, TimeSpan? pollInterval = null)
     {
         using var devices = new MMDeviceEnumerator();
         var policy = CreatePolicy();
-        var allRestored = true;
         try
         {
-            foreach (var (role, old) in Original)
-            {
-                string? currentId = null;
-                try
+            return SpeakerRestorePolicy.RestoreRoles(
+                Original,
+                role =>
                 {
-                    using var current = devices.GetDefaultAudioEndpoint(DataFlow.Render, role);
-                    currentId = current.ID;
-                }
-                catch (COMException e) when (e.HResult == unchecked((int)0x80070490)) { /* No default yet. */ }
-
-                if (string.Equals(currentId, old, StringComparison.OrdinalIgnoreCase)) continue;
-
-                try
+                    try
+                    {
+                        using var current = devices.GetDefaultAudioEndpoint(DataFlow.Render, role);
+                        return current.ID;
+                    }
+                    catch (COMException e) when (e.HResult == unchecked((int)0x80070490)) { return null; }
+                },
+                id =>
                 {
-                    using var previous = devices.GetDevice(old);
-                    if (previous.State != DeviceState.Active) continue;
-                }
-                catch (COMException) { continue; } // Original hardware was unplugged.
-
-                try
+                    try
+                    {
+                        using var previous = devices.GetDevice(id);
+                        return previous.State == DeviceState.Active
+                            ? SpeakerEndpointState.Active
+                            : SpeakerEndpointState.Absent;
+                    }
+                    catch (COMException e) when (e.HResult == unchecked((int)0x80070490))
+                    {
+                        return SpeakerEndpointState.Absent;
+                    }
+                    catch (COMException)
+                    {
+                        return SpeakerEndpointState.TransientError;
+                    }
+                },
+                (id, role) =>
                 {
-                    Marshal.ThrowExceptionForHR(policy.SetDefaultEndpoint(old, role));
-                }
-                catch (COMException)
-                {
-                    allRestored = false;
-                }
-            }
-            return allRestored;
+                    try
+                    {
+                        Marshal.ThrowExceptionForHR(policy.SetDefaultEndpoint(id, role));
+                        return true;
+                    }
+                    catch (COMException)
+                    {
+                        return false;
+                    }
+                },
+                waitBudget,
+                pollInterval);
         }
         finally
         {

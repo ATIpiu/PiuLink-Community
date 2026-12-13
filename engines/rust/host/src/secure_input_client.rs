@@ -53,6 +53,17 @@ pub(crate) fn inject_events(events: &[INPUT]) -> anyhow::Result<Option<usize>> {
     inject_batch(events, false)
 }
 
+#[derive(Debug)]
+pub(crate) struct BrokerError;
+
+impl std::fmt::Display for BrokerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Windows input broker did not acknowledge the request")
+    }
+}
+
+impl std::error::Error for BrokerError {}
+
 fn inject_batch(events: &[INPUT], winlogon_only: bool) -> anyhow::Result<Option<usize>> {
     if events.is_empty() {
         return Ok(Some(0));
@@ -75,7 +86,7 @@ fn inject_batch(events: &[INPUT], winlogon_only: bool) -> anyhow::Result<Option<
             Err(_) => {
                 // Previously acknowledged downs and this chunk may be active. Only send releases.
                 release_unconfirmed(&mut guard, &events[..total_delivered + chunk.len()], winlogon_only);
-                anyhow::bail!("Windows input broker did not acknowledge the request");
+                return Err(BrokerError.into());
             }
         };
         if reply[0] != STATUS_OK {

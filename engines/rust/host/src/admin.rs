@@ -80,9 +80,6 @@ impl Gate {
             "invalid display request ID"
         );
         let mut grants = self.0.lock().unwrap();
-        if busy() {
-            return Ok(PrepareOutcome::Conflict("stream active"));
-        }
         let now = Instant::now();
         if grants.display.as_ref().is_some_and(|l| l.expires <= now) {
             grants.display = None;
@@ -104,6 +101,9 @@ impl Gate {
             }
             "" => {}
             _ => anyhow::bail!("unsupported display action"),
+        }
+        if busy() {
+            return Ok(PrepareOutcome::Conflict("stream active"));
         }
         if grants.display.is_some() && !same_owner {
             return Ok(PrepareOutcome::Conflict(
@@ -1060,6 +1060,11 @@ mod tests {
         assert_eq!(
             gate.prepare(&json!({"requestId": id2, "owner": owner_a, "mode": mode, "ready": true}), || true).unwrap(),
             PrepareOutcome::Conflict("stream active")
+        );
+        // Aborting a stale display lease must succeed even while busy.
+        assert_eq!(
+            gate.prepare(&json!({"requestId": id2, "owner": owner_a, "action": "abort"}), || true).unwrap(),
+            PrepareOutcome::Ready
         );
     }
 }

@@ -1428,9 +1428,11 @@ public final class MonitorSelection {
                         // display accepts a Host-side desktop mode; physical displays keep
                         // their Windows mode even when they are the only active display.
                         if (permit == null) {
-                            permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(activity, uuid,
-                                    hostAddress, accessPassword, askOwner);
-                            permitIssued = android.os.SystemClock.elapsedRealtime();
+                            com.limelight.piulink.access.DeviceAccessFlow.PermitLease permitLease =
+                                    com.limelight.piulink.access.DeviceAccessFlow.launchPermitLease(activity, uuid,
+                                            hostAddress, accessPassword, askOwner);
+                            permit = permitLease == null ? null : permitLease.value;
+                            permitIssued = permitLease == null ? 0 : permitLease.issuedAtElapsedMs;
                         }
                         if (guarded.confirmedRunningAppId > 0 && guarded.takeover != null) {
                             int expectedApp = guarded.confirmedRunningAppId;
@@ -1450,16 +1452,20 @@ public final class MonitorSelection {
                         }
                         break;
                     } catch (DisplayInventoryClient.StreamActiveException busy) {
-                        if (!busy.retrySamePermit) permit = null;
+                        if (!busy.retrySamePermit || (permit != null && android.os.SystemClock.elapsedRealtime() - permitIssued >= 25_000)) {
+                            permit = null;
+                        }
                         if (!busy.recovering && guarded.takeover != null && !guarded.takeoverOffered) {
                             guarded.takeoverOffered = true;
                             com.limelight.nvstream.http.NvHTTP http = guarded.takeover.call();
                             int running = http.getPairedCurrentGame();
                             if (running > 0 && confirmTakeover(activity, selected)) {
-                                if (!busy.retrySamePermit || android.os.SystemClock.elapsedRealtime() - permitIssued >= 30_000) {
-                                    permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(activity, uuid,
-                                            hostAddress, accessPassword, askOwner);
-                                    permitIssued = android.os.SystemClock.elapsedRealtime();
+                                if (!busy.retrySamePermit || android.os.SystemClock.elapsedRealtime() - permitIssued >= 25_000) {
+                                    com.limelight.piulink.access.DeviceAccessFlow.PermitLease refreshed =
+                                            com.limelight.piulink.access.DeviceAccessFlow.launchPermitLease(activity, uuid,
+                                                    hostAddress, accessPassword, askOwner);
+                                    permit = refreshed == null ? null : refreshed.value;
+                                    permitIssued = refreshed == null ? 0 : refreshed.issuedAtElapsedMs;
                                 }
                                 endExistingStream(activity, selected, preparing, http, running);
                                 busySince = 0;
@@ -1616,6 +1622,10 @@ public final class MonitorSelection {
                     if (!password.isEmpty()) submit.accept(password);
                     else cancelReconnect(activity);
                 }).show();
+    }
+
+    public static void invalidateDisplayCache(String host) {
+        DisplayInventoryClient.invalidate(host);
     }
 
     private static String format(Activity activity, DisplayInventoryClient.Display display) {

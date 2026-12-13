@@ -830,6 +830,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     @Override
     public int setup(int format, int width, int height, int redrawRate) {
+        this.stopping = false;
         this.initialWidth = width;
         this.initialHeight = height;
         this.videoFormat = format;

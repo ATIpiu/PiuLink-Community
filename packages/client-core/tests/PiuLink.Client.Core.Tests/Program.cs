@@ -80,6 +80,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Virtual screens use session-scoped create, advertised capture, and owned removal", CompanionTests.VerifyLiveVirtualDisplays),
     ("Windows Super Screen enters and exits on the same paired session", CompanionTests.VerifyWindowsSuperScreen),
     ("macOS unlock is bound to the authenticated host and certificate", CompanionTests.VerifyBoundUnlock),
+    ("macOS unlock falls back to CompanionPort on 404 for Linux Host", CompanionTests.VerifyAutoUnlockCompanionFallback),
+    ("PrepareAsync honors 409 display_preparing + retrySamePermit and surfaces 503 display_prepare_failed", CompanionTests.VerifyPrepareRetrySamePermitAndErrors),
     ("Live display and microphone requests carry a known byte count", CompanionTests.CompanionJsonHasContentLength),
     ("Microphone sends real PCM over paired TLS and waits for the Host ACK", GameStreamHostProbeTests.MicrophoneLoopback),
     ("File registration uses the Windows TLS v2 companion contract", CompanionTests.VerifyFileTransferRegistration),

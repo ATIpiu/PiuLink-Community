@@ -705,6 +705,23 @@ impl Sessions {
         let worker = thread::Builder::new()
             .name("piulink-session".into())
             .spawn(move || {
+                struct WorkerCleanup {
+                    registry: std::sync::Weak<Mutex<Registry>>,
+                    done: Arc<AtomicBool>,
+                    stop: Arc<SessionStop>,
+                }
+                impl Drop for WorkerCleanup {
+                    fn drop(&mut self) {
+                        finish_active_session(&self.registry, &self.done);
+                        self.stop.finish();
+                    }
+                }
+                let _cleanup = WorkerCleanup {
+                    registry: worker_registry,
+                    done: worker_done,
+                    stop: worker_stop.clone(),
+                };
+                let (listener, transport) = (listener, transport);
                 let started = (|| -> Result<()> {
                     if let Some(ready) = ready {
                         ready.recv().context("application launch interrupted")??;
@@ -717,8 +734,6 @@ impl Sessions {
                     diagnostics.record(Event::SessionFailed);
                     drop(listener);
                     drop(transport);
-                    finish_active_session(&worker_registry, &worker_done);
-                    worker_stop.finish();
                     let _ = confirm.send(Err(e));
                     return;
                 }
@@ -741,8 +756,6 @@ impl Sessions {
                 } else {
                     diagnostics.record(Event::NegotiationEnded);
                 }
-                finish_active_session(&worker_registry, &worker_done);
-                worker_stop.finish();
             });
         if let Err(e) = worker {
             self.diagnostics.record(Event::SessionFailed);
@@ -900,7 +913,10 @@ impl Sessions {
         use sha2::{Digest, Sha256};
         let state = self.registry.lock().unwrap();
         state.stopping
-            || state.active().next().is_some()
+            || state.active().any(|active| {
+                active.playing.load(Ordering::Acquire)
+                    || &<[u8; 32]>::from(Sha256::digest(&active.owner)) != owner
+            })
             || state.application.as_ref().is_some_and(|a| {
                 !a.done.load(Ordering::Acquire)
                     && (a.stop.load(Ordering::Acquire)

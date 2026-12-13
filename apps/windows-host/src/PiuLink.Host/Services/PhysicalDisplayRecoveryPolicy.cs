@@ -66,3 +66,88 @@ internal sealed class PhysicalDisplayRecoveryPolicy
         return PhysicalDisplayAction.Capture;
     }
 }
+
+internal enum SpeakerEndpointState
+{
+    Active,
+    Absent,
+    TransientError
+}
+
+internal static class SpeakerRestorePolicy
+{
+    internal static readonly TimeSpan DefaultWaitBudget = TimeSpan.FromSeconds(3);
+    internal static readonly TimeSpan DefaultPollInterval = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>
+    /// Restores pre-stream default playback endpoints after physical displays are re-enabled.
+    /// Waits up to <paramref name="waitBudget"/> for HDMI/DP audio endpoints to re-enumerate
+    /// from Unplugged/NotPresent to Active. Returns false only when an active or transiently
+    /// failing endpoint still could not be restored (so the recovery journal retries); permanently
+    /// absent endpoints after the retry budget do not block journal cleanup.
+    /// </summary>
+    internal static bool RestoreRoles<TRole>(
+        IReadOnlyDictionary<TRole, string> original,
+        Func<TRole, string?> getCurrentDefault,
+        Func<string, SpeakerEndpointState> getEndpointState,
+        Func<string, TRole, bool> setDefaultEndpoint,
+        TimeSpan? waitBudget = null,
+        TimeSpan? pollInterval = null,
+        Action<TimeSpan>? sleep = null)
+        where TRole : notnull
+    {
+        if (original.Count == 0) return true;
+        var budget = waitBudget ?? DefaultWaitBudget;
+        var interval = pollInterval ?? DefaultPollInterval;
+        if (interval <= TimeSpan.Zero) interval = TimeSpan.FromMilliseconds(1);
+        var doSleep = sleep ?? Thread.Sleep;
+
+        var remaining = new Dictionary<TRole, string>(original);
+        var retryableFailed = new HashSet<TRole>();
+        var elapsed = TimeSpan.Zero;
+
+        while (remaining.Count > 0)
+        {
+            var resolved = new List<TRole>();
+            foreach (var (role, oldId) in remaining)
+            {
+                var currentId = getCurrentDefault(role);
+                if (string.Equals(currentId, oldId, StringComparison.OrdinalIgnoreCase))
+                {
+                    resolved.Add(role);
+                    retryableFailed.Remove(role);
+                    continue;
+                }
+
+                var state = getEndpointState(oldId);
+                if (state == SpeakerEndpointState.Active)
+                {
+                    if (setDefaultEndpoint(oldId, role))
+                    {
+                        resolved.Add(role);
+                        retryableFailed.Remove(role);
+                    }
+                    else
+                    {
+                        retryableFailed.Add(role);
+                    }
+                }
+                else if (state == SpeakerEndpointState.TransientError)
+                {
+                    retryableFailed.Add(role);
+                }
+                // SpeakerEndpointState.Absent: wait for HDMI/DP audio endpoint re-enumeration
+                // until the wait budget expires, then treat as permanently absent.
+            }
+
+            foreach (var role in resolved) remaining.Remove(role);
+            if (remaining.Count == 0 || elapsed >= budget) break;
+
+            var step = budget - elapsed < interval ? budget - elapsed : interval;
+            doSleep(step);
+            elapsed += step;
+        }
+
+        return retryableFailed.Count == 0;
+    }
+}

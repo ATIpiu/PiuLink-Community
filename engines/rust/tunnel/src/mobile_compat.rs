@@ -1461,6 +1461,9 @@ pub fn prepare_desktop_on_display_at(
             }
         }
         if status != 200 {
+            if let Some(reason) = reply.as_ref().map(|r| r.error.trim()).filter(|e| !e.is_empty()) {
+                return Err(format!("Host could not prepare the desktop ({status}: {reason})"));
+            }
             return Err(format!("Host could not prepare the desktop ({status})"));
         }
         return match reply {

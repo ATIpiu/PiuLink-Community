@@ -95,14 +95,27 @@ public final class DeviceAccessFlow {
         return hostId == null ? "" : sessionMethods.getOrDefault(key(hostId), "");
     }
 
+    public static final class PermitLease {
+        public final String value;
+        public final long issuedAtElapsedMs;
+
+        public PermitLease(String value, long issuedAtElapsedMs) {
+            this.value = value;
+            this.issuedAtElapsedMs = issuedAtElapsedMs;
+        }
+    }
+
     private static final class SavedPermit {
         final String address;
         final String value;
-        final long expires = SystemClock.elapsedRealtime() + 30000;
+        final long issuedAtElapsedMs;
+        final long expires;
 
         SavedPermit(String address, String value) {
             this.address = address;
             this.value = value;
+            this.issuedAtElapsedMs = SystemClock.elapsedRealtime();
+            this.expires = this.issuedAtElapsedMs + 30000;
         }
     }
 
@@ -266,12 +279,17 @@ public final class DeviceAccessFlow {
     }
 
     public static String launchPermit(Context context, String hostId, String address, String password, boolean askOwner) throws Exception {
+        PermitLease lease = launchPermitLease(context, hostId, address, password, askOwner);
+        return lease == null ? null : lease.value;
+    }
+
+    public static PermitLease launchPermitLease(Context context, String hostId, String address, String password, boolean askOwner) throws Exception {
         String pin = pinnedKey(context, hostId);
         if (pin == null) return null;
         String normalized = key(hostId);
         SavedPermit saved = permits.remove(normalized);
         if (saved != null && saved.address.equalsIgnoreCase(address) && SystemClock.elapsedRealtime() < saved.expires)
-            return saved.value;
+            return new PermitLease(saved.value, saved.issuedAtElapsedMs);
         if (password == null && !askOwner) {
             PendingPermit pending = pendingPermits.get(normalized);
             if (pending != null && pending.address.equalsIgnoreCase(address)) {
@@ -279,7 +297,7 @@ public final class DeviceAccessFlow {
                     SavedPermit warmed = pending.task.get();
                     if (warmed != null && SystemClock.elapsedRealtime() < warmed.expires &&
                             permits.remove(normalized, warmed)) {
-                        return warmed.value;
+                        return new PermitLease(warmed.value, warmed.issuedAtElapsedMs);
                     }
                 } catch (java.util.concurrent.ExecutionException failure) {
                     // A failed warmup is retried through the normal authorization path.
@@ -291,6 +309,6 @@ public final class DeviceAccessFlow {
         DeviceAccessClient.Result result = authorize(context, address, companionPort(context, hostId, address), pin,
                 password, null, askOwner, false, null);
         sessionMethods.put(normalized, result.method);
-        return result.launchPermit;
+        return result.launchPermit == null ? null : new PermitLease(result.launchPermit, SystemClock.elapsedRealtime());
     }
 }

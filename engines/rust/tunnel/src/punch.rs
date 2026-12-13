@@ -162,7 +162,11 @@ impl Conn for PunchedConn {
 
     async fn recv(&self, buf: &mut [u8]) -> webrtc_util::Result<usize> {
         loop {
-            let (n, src) = self.sock.recv_from(buf).await?;
+            let (n, src) = match self.sock.recv_from(buf).await {
+                Ok(pair) => pair,
+                Err(err) if crate::net_iface::is_transient_udp_recv_error(&err) => continue,
+                Err(err) => return Err(err.into()),
+            };
             if src != self.peer || n == 0 {
                 continue;
             }

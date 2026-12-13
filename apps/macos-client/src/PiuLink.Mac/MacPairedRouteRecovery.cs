@@ -47,7 +47,7 @@ internal static class MacPairedRouteRecovery
             recovery.CancelAfter(RecoveryBudget);
             try
             {
-                var endpoints = (await browse(recovery.Token)).Where(endpoint => endpoint.Port != saved.Port)
+                var endpoints = (await browse(recovery.Token)).Where(endpoint => endpoint != saved)
                     .Distinct().OrderByDescending(endpoint => string.Equals(endpoint.Host, saved.Host, StringComparison.OrdinalIgnoreCase))
                     .Take(16).ToArray();
                 foreach (var group in endpoints.Chunk(4))

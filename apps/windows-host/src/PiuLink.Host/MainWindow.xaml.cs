@@ -344,9 +344,16 @@ public partial class MainWindow : Window
             _exitRequested = true;
             return IntPtr.Zero;
         }
-        if (msg == WmEndSession && wParam != IntPtr.Zero)
+        if (msg == WmEndSession)
         {
-            RequestUpgradeExit();
+            if (wParam != IntPtr.Zero)
+            {
+                RequestUpgradeExit();
+            }
+            else if (!_exitInProgress)
+            {
+                _exitRequested = false;
+            }
         }
         return IntPtr.Zero;
     }
@@ -1062,20 +1069,7 @@ public partial class MainWindow : Window
         base.OnSourceInitialized(e);
         if (System.Windows.Application.Current is { } app)
         {
-            app.SessionEnding += (_, _) => _exitRequested = true;
-        }
-        if (System.Windows.Interop.HwndSource.FromHwnd(new System.Windows.Interop.WindowInteropHelper(this).Handle) is { } source)
-        {
-            source.AddHook((IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) =>
-            {
-                const int WmQueryEndSession = 0x0011;
-                const int WmEndSession = 0x0016;
-                if (msg == WmQueryEndSession || (msg == WmEndSession && wParam != IntPtr.Zero))
-                {
-                    _exitRequested = true;
-                }
-                return IntPtr.Zero;
-            });
+            app.SessionEnding += (_, _) => RequestUpgradeExit();
         }
     }
 

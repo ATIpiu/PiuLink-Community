@@ -229,7 +229,7 @@ impl LiveCapture {
             let retry_interval = Duration::from_millis(250);
             while Instant::now() < deadline {
                 if opened.output.is_some() {
-                    match self.replace_before(fallback.clone(), deadline) {
+                    match self.replace_before_as(fallback.clone(), opened.clone(), deadline) {
                         Ok(()) => return Ok(()),
                         Err(err) => last_err = err,
                     }
@@ -252,20 +252,24 @@ impl LiveCapture {
     }
 
     fn replace_before(&self, opened: Opened, deadline: Instant) -> Result<()> {
+        self.replace_before_as(opened.clone(), opened, deadline)
+    }
+
+    fn replace_before_as(&self, start_with: Opened, record_as: Opened, deadline: Instant) -> Result<()> {
         ensure!(Instant::now() < deadline, "capture change expired");
         let (next, target, display_generation) = {
             // Do not keep this guard while waiting for the media-thread acknowledgement.
-            let generation = match &opened.feeds {
+            let generation = match &start_with.feeds {
                 Some(feeds) => Some(feeds.try_display_generation()?.context("display settings are changing")?),
                 None => None,
             };
             let (next, target) = Capture::start(
-                opened.mode,
-                opened.output.as_deref(),
-                opened.method.as_deref(),
-                opened.adapter.as_deref(),
+                start_with.mode,
+                start_with.output.as_deref(),
+                start_with.method.as_deref(),
+                start_with.adapter.as_deref(),
                 Some(deadline),
-                opened.feeds.as_ref(),
+                start_with.feeds.as_ref(),
             )?;
             (next, target, generation.as_deref().copied().unwrap_or_default())
         };
@@ -278,7 +282,7 @@ impl LiveCapture {
         self.changes
             .try_send(Change::Replace(Replacement {
                 next,
-                mode: opened.mode,
+                mode: start_with.mode,
                 target,
                 deadline,
                 cancelled: cancelled.clone(),
@@ -295,7 +299,7 @@ impl LiveCapture {
             *cancelled.lock().unwrap() = true;
             rx.try_recv().context("capture change was not confirmed")?;
         }
-        *self.opened.lock().unwrap() = Some(opened);
+        *self.opened.lock().unwrap() = Some(record_as);
         Ok(())
     }
 }

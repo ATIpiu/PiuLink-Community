@@ -4,9 +4,12 @@ use std::{array, io, ptr};
 use windows::{
     core::GUID,
     Win32::{
-        Foundation::RPC_E_CHANGED_MODE,
+        Foundation::{E_FAIL, RPC_E_CHANGED_MODE},
         Media::Audio::*,
-        System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED},
+        System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+            COINIT_MULTITHREADED,
+        },
     },
 };
 use zeroize::Zeroizing;
@@ -16,12 +19,14 @@ const MAX_PACKET: usize = 2048;
 const SOURCE: usize = 4;
 const REPAIRS: usize = 2;
 const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const DEFAULT_DEVICE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub(crate) struct Audio {
     pending: Option<Block>,
     codec: OpusMultistreamDecoder,
     output: Option<Output>,
     next_output_attempt: std::time::Instant,
+    next_device_check: std::time::Instant,
     key: Option<(Zeroizing<[u8; 16]>, u32)>,
     samples: Vec<f32>,
     channels: usize,
@@ -40,8 +45,10 @@ impl Audio {
         let channels = usize::from(channels);
         // Headless sessions and machines with no default render device can still display video.
         let output = Output::open(channels as u16).ok();
+        let now = std::time::Instant::now();
         Ok(Self {
-            next_output_attempt: std::time::Instant::now() + std::time::Duration::from_secs(1),
+            next_output_attempt: now + std::time::Duration::from_secs(1),
+            next_device_check: now + DEFAULT_DEVICE_CHECK_INTERVAL,
             pending: None, codec, output, key: key.map(|(key, id)| (Zeroizing::new(*key), id)),
             samples: vec![0.0; 5760 * channels], channels, started: false,
         })
@@ -93,9 +100,22 @@ impl Audio {
             let Ok(frames) = self.codec.decode_float(clear, &mut self.samples, false) else { continue };
             self.started |= !clear.is_empty();
             if muted { continue; }
-            if self.output.is_none() && std::time::Instant::now() >= self.next_output_attempt {
+            let now = std::time::Instant::now();
+            if let Some(output) = &self.output {
+                if should_reopen_for_default_change(
+                    now,
+                    &mut self.next_device_check,
+                    &output.device_id,
+                    || output.current_default_device_id(),
+                ) {
+                    self.output = None;
+                    self.next_output_attempt = now;
+                }
+            }
+            if self.output.is_none() && now >= self.next_output_attempt {
                 self.output = Output::open(self.channels as u16).ok();
-                self.next_output_attempt = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                self.next_output_attempt = now + std::time::Duration::from_secs(1);
+                self.next_device_check = now + DEFAULT_DEVICE_CHECK_INTERVAL;
             }
             if let Some(output) = &self.output {
                 if output.write(&self.samples[..frames * self.channels]).is_err() {
@@ -193,8 +213,32 @@ impl Drop for ComGuard {
     }
 }
 
+fn should_reopen_for_default_change(
+    now: std::time::Instant,
+    next_check: &mut std::time::Instant,
+    current_id: &str,
+    query_default_id: impl FnOnce() -> Option<String>,
+) -> bool {
+    if now < *next_check {
+        return false;
+    }
+    *next_check = now + DEFAULT_DEVICE_CHECK_INTERVAL;
+    query_default_id().is_some_and(|id| !id.is_empty() && id != current_id)
+}
+
+unsafe fn endpoint_id(endpoint: &IMMDevice) -> windows::core::Result<String> {
+    let raw = endpoint.GetId()?;
+    let id = raw
+        .to_string()
+        .map_err(|_| windows::core::Error::from(E_FAIL));
+    CoTaskMemFree(Some(raw.0.cast()));
+    id
+}
+
 struct Output {
     _com: ComGuard,
+    enumerator: IMMDeviceEnumerator,
+    device_id: String,
     client: IAudioClient,
     render: IAudioRenderClient,
     capacity: u32,
@@ -219,6 +263,7 @@ impl Output {
         unsafe {
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let endpoint = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let device_id = endpoint_id(&endpoint)?;
             let client: IAudioClient = endpoint.Activate(CLSCTX_ALL, None)?;
             client.Initialize(AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
@@ -226,7 +271,14 @@ impl Output {
             let capacity = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
-            Ok(Self { _com: com, client, render, capacity, channels })
+            Ok(Self { _com: com, enumerator, device_id, client, render, capacity, channels })
+        }
+    }
+
+    fn current_default_device_id(&self) -> Option<String> {
+        unsafe {
+            let endpoint = self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+            endpoint_id(&endpoint).ok()
         }
     }
 
@@ -246,5 +298,49 @@ impl Output {
 impl Drop for Output {
     fn drop(&mut self) {
         unsafe { let _ = self.client.Stop(); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_endpoint_hotswap_triggers_reopen_after_interval() {
+        let start = std::time::Instant::now();
+        let mut next_check = start + DEFAULT_DEVICE_CHECK_INTERVAL;
+
+        // Before interval elapses, does not query or reopen.
+        let mut queried = false;
+        assert!(!should_reopen_for_default_change(
+            start + std::time::Duration::from_millis(100),
+            &mut next_check,
+            "endpoint-speakers",
+            || {
+                queried = true;
+                Some("endpoint-headphones".into())
+            }
+        ));
+        assert!(!queried);
+
+        // At interval with same endpoint ID: no reopen, schedules next check.
+        assert!(!should_reopen_for_default_change(
+            start + DEFAULT_DEVICE_CHECK_INTERVAL,
+            &mut next_check,
+            "endpoint-speakers",
+            || Some("endpoint-speakers".into())
+        ));
+        assert_eq!(
+            next_check,
+            start + DEFAULT_DEVICE_CHECK_INTERVAL + DEFAULT_DEVICE_CHECK_INTERVAL
+        );
+
+        // At next interval with new default endpoint ID: triggers reopen.
+        assert!(should_reopen_for_default_change(
+            next_check,
+            &mut next_check,
+            "endpoint-speakers",
+            || Some("endpoint-headphones".into())
+        ));
     }
 }

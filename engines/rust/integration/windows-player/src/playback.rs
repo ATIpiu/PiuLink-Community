@@ -304,11 +304,15 @@ pub fn play(
                                 last_idr = Instant::now();
                                 DecodedFrames::None
                             }
-                            Err(_) if decoder.uses_d3d11() => {
-                                // A stream profile or device state can fail after MFT setup.
-                                match SessionDecoder::open(profile, request, false) {
-                                    Ok(sw) => {
-                                        decoder = sw;
+                            Err(error) if decoder.uses_d3d11() => {
+                                let device_lost = is_dxgi_device_lost_hresult(error.code());
+                                match recover_mf_d3d11_decoder(
+                                    device_lost,
+                                    || SessionDecoder::open(profile, request, true),
+                                    || SessionDecoder::open(profile, request, false),
+                                ) {
+                                    Ok(replacement) => {
+                                        decoder = replacement;
                                         needs_idr = true;
                                         if let Err(err) = control.request_keyframe() {
                                             burst_err = Some(err);
@@ -319,7 +323,7 @@ pub fn play(
                                         DecodedFrames::None
                                     }
                                     Err(err) => {
-                                        burst_err = Some(io::Error::other(err));
+                                        burst_err = Some(err);
                                         break;
                                     }
                                 }
@@ -465,6 +469,20 @@ impl DecodedFrames {
             Self::Yuv444(_) | Self::Hdr(_) | Self::None => Ok(false),
         }
     }
+}
+
+fn recover_mf_d3d11_decoder<D, E: std::fmt::Display>(
+    device_lost: bool,
+    open_hw: impl FnOnce() -> Result<D, E>,
+    open_sw: impl FnOnce() -> Result<D, E>,
+) -> io::Result<D> {
+    if device_lost {
+        if let Ok(hw) = open_hw() {
+            return Ok(hw);
+        }
+        return open_sw().map_err(|err| io::Error::new(io::ErrorKind::ConnectionReset, err.to_string()));
+    }
+    open_sw().map_err(|err| io::Error::other(err.to_string()))
 }
 
 fn is_dxgi_device_lost_hresult(hr: windows::core::HRESULT) -> bool {
@@ -648,5 +666,37 @@ mod tests {
             );
             assert_eq!(hooks.frames, usize::from(host_hdr));
         }
+    }
+
+    #[test]
+    fn mf_d3d11_device_lost_retries_hardware_before_software_and_marks_unrecoverable_retryable() {
+        let mut sw_called = false;
+        let recovered = recover_mf_d3d11_decoder(
+            true,
+            || Ok::<_, &str>("hw-rebuilt"),
+            || {
+                sw_called = true;
+                Ok("sw")
+            },
+        )
+        .unwrap();
+        assert_eq!(recovered, "hw-rebuilt");
+        assert!(!sw_called);
+
+        let fallback = recover_mf_d3d11_decoder(
+            true,
+            || Err::<&str, _>("adapter still resetting"),
+            || Ok("sw-fallback"),
+        )
+        .unwrap();
+        assert_eq!(fallback, "sw-fallback");
+
+        let unrecoverable = recover_mf_d3d11_decoder(
+            true,
+            || Err::<&str, _>("hw unavailable"),
+            || Err("no software HEVC MFT"),
+        )
+        .unwrap_err();
+        assert_eq!(unrecoverable.kind(), io::ErrorKind::ConnectionReset);
     }
 }

@@ -389,7 +389,7 @@ struct State {
     virtual_pad: RefCell<Option<VirtualPad>>,
     surface: RefCell<Option<VideoSurface>>,
     stats_hud: RefCell<StatsHud>,
-    surface_unavailable: Cell<bool>,
+    surface_retry: Cell<SurfaceRetryState>,
     surface_monitor: Cell<isize>,
     last_gpu_present: Cell<Option<GpuPresentKey>>,
     last_chrome_layout: Cell<Option<ChromeLayout>>,
@@ -810,7 +810,7 @@ fn new_state(
         virtual_pad: RefCell::new(None),
         surface: RefCell::new(None),
         stats_hud: RefCell::new(StatsHud::default()),
-        surface_unavailable: Cell::new(false),
+        surface_retry: Cell::new(SurfaceRetryState::default()),
         surface_monitor: Cell::new(0),
         last_gpu_present: Cell::new(None),
         last_chrome_layout: Cell::new(None),
@@ -1094,6 +1094,7 @@ unsafe fn wndproc_inner(
         }
         WM_DPICHANGED => {
             state.chrome.replace(Some(std::rc::Rc::new(Chrome::new(window))));
+            state.reset_surface_retry();
             if let Some(next) = (lparam as *const RECT).as_ref() {
                 SetWindowPos(
                     window,
@@ -1106,6 +1107,10 @@ unsafe fn wndproc_inner(
                 );
             }
         }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
+            state.reset_surface_retry();
+            InvalidateRect(window, null(), 0);
+        }
         WM_SIZE | WM_MOVE => {
             if message == WM_SIZE {
                 if wparam == SIZE_MINIMIZED as usize {
@@ -1113,6 +1118,8 @@ unsafe fn wndproc_inner(
                     if let Ok(mut hud) = state.stats_hud.try_borrow_mut() {
                         hud.hide();
                     }
+                } else {
+                    state.reset_surface_retry_if_failed();
                 }
                 state
                     .controls
@@ -2084,6 +2091,20 @@ impl State {
         self.update_pointer_lock(window);
     }
 
+    fn reset_surface_retry(&self) {
+        let mut retry = self.surface_retry.get();
+        retry.reset();
+        self.surface_retry.set(retry);
+        self.last_gpu_present.set(None);
+    }
+
+    fn reset_surface_retry_if_failed(&self) {
+        let retry = self.surface_retry.get();
+        if retry.consecutive_failures > 0 || retry.permanently_failed {
+            self.reset_surface_retry();
+        }
+    }
+
     unsafe fn draw_surface(
         &self,
         window: HWND,
@@ -2091,7 +2112,12 @@ impl State {
         area: RECT,
         overlays: [Option<RECT>; 3],
     ) -> bool {
-        if self.surface_unavailable.get() {
+        if area.right <= area.left || area.bottom <= area.top {
+            return false;
+        }
+        let now = Instant::now();
+        let mut retry = self.surface_retry.get();
+        if !retry.can_attempt(now) {
             return false;
         }
         let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) as isize;
@@ -2123,8 +2149,11 @@ impl State {
         if !succeeded {
             surface.take();
             self.last_gpu_present.set(None);
-            self.surface_unavailable.set(true);
+            retry.record_failure(now);
+            self.surface_retry.set(retry);
         } else {
+            retry.record_success();
+            self.surface_retry.set(retry);
             self.last_gpu_present.set(Some(key));
         }
         succeeded
@@ -2134,7 +2163,7 @@ impl State {
         if !self.controls.painting.load(Ordering::Relaxed) {
             return false;
         }
-        if self.surface_unavailable.get() {
+        if !self.surface_retry.get().can_attempt(Instant::now()) {
             return true;
         }
         let Some(frame) = self.picture.lock().ok().and_then(|slot| slot.clone()) else {
@@ -2277,7 +2306,12 @@ impl State {
             }
             _ => false,
         };
-        if presenting && !on_gpu && frame.as_ref().is_some_and(|frame| frame.format.hdr()) {
+        if presenting
+            && !on_gpu
+            && target.is_some_and(|area| area.right > area.left && area.bottom > area.top)
+            && self.surface_retry.get().is_permanently_unavailable()
+            && frame.as_ref().is_some_and(|frame| frame.format.hdr())
+        {
             self.failure.set(Some(
                 "无法继续 HDR 播放。请检查当前显示器的 Windows HDR 设置。",
             ));
@@ -2700,5 +2734,79 @@ mod codec_tests {
             resolve_video_codec("AV1", Some(0x0001), false, false, true).unwrap(),
             Codec::H264
         );
+    }
+
+    #[test]
+    fn gpu_surface_retry_backs_off_without_permanent_latch_and_resets_on_display_change() {
+        let mut retry = SurfaceRetryState::default();
+        let t0 = Instant::now();
+        assert!(retry.can_attempt(t0));
+        assert!(!retry.is_permanently_unavailable());
+
+        // Single GPU TDR / display-switch failure enters backoff without latching permanently.
+        retry.record_failure(t0);
+        assert!(!retry.is_permanently_unavailable());
+        assert!(!retry.can_attempt(t0 + Duration::from_millis(100)));
+        assert!(retry.can_attempt(t0 + GPU_SURFACE_RETRY_BACKOFF));
+
+        // Success clears failure count.
+        retry.record_success();
+        assert_eq!(retry.consecutive_failures, 0);
+        assert!(!retry.is_permanently_unavailable());
+
+        // Exhausting bounded retries marks permanently unavailable until display change / resize resets it.
+        let mut now = t0;
+        for _ in 0..GPU_SURFACE_MAX_RETRIES {
+            retry.record_failure(now);
+            now += GPU_SURFACE_RETRY_BACKOFF;
+        }
+        assert!(retry.is_permanently_unavailable());
+        assert!(!retry.can_attempt(now + Duration::from_secs(10)));
+
+        retry.reset();
+        assert!(!retry.is_permanently_unavailable());
+        assert!(retry.can_attempt(now));
+    }
+}
+
+const GPU_SURFACE_MAX_RETRIES: u32 = 5;
+const GPU_SURFACE_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SurfaceRetryState {
+    consecutive_failures: u32,
+    retry_after: Option<Instant>,
+    permanently_failed: bool,
+}
+
+impl SurfaceRetryState {
+    fn can_attempt(&self, now: Instant) -> bool {
+        !self.permanently_failed && self.retry_after.is_none_or(|until| now >= until)
+    }
+
+    fn is_permanently_unavailable(&self) -> bool {
+        self.permanently_failed
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.retry_after = None;
+        self.permanently_failed = false;
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= GPU_SURFACE_MAX_RETRIES {
+            self.permanently_failed = true;
+            self.retry_after = None;
+        } else {
+            self.retry_after = Some(now + GPU_SURFACE_RETRY_BACKOFF);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.retry_after = None;
+        self.permanently_failed = false;
     }
 }

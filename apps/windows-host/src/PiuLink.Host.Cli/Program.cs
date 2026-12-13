@@ -58,6 +58,13 @@ try
             return 0;
         case ["set-port", var portArg]:
             return await SetCustomPortAsync(portArg);
+        case ["reconcile-firewall", .. var configPaths]:
+        {
+            var customPort = RustHostPortConfig.FindConfiguredCustomHttpPort(configPaths.FirstOrDefault());
+            if (!customPort.HasValue) return 0;
+            var health = await new FirewallProbe(new ProcessRunner()).ApplyConfiguredPortsAsync(customPort.Value, token);
+            return health.IsReady ? 0 : 1;
+        }
         case ["check", .. var checkFlags] when checkFlags.All(f => f is "--json" or "--upload" or "--dry-run" or "--yes"):
             return await RunSelfCheckAsync(checkFlags.Contains("--json"), checkFlags.Contains("--upload"), checkFlags.Contains("--dry-run"), checkFlags.Contains("--yes"), token);
         case ["upload-logs", .. var uploadFlags]:

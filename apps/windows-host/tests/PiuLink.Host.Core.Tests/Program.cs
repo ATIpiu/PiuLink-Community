@@ -25,6 +25,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Host readiness accepts a healthy LAN or Tailscale route", TestHostReadiness),
     ("The local streaming probe validates the service response", TestLocalStreamingResponse),
     ("Firewall rule JSON supports one or many rules", TestFirewallRuleParsing),
+    ("Custom base-port discovery preserves non-default firewall ports across MSI upgrade", TestCustomBasePortDiscovery),
     ("Artifact hash verification rejects mismatches", TestArtifactHashVerification),
     ("Sunshine overview uses local basic authentication", TestSunshineOverview),
     ("Sunshine read retries are bounded and preserve HTTP errors", TestSunshineReadFailures),
@@ -193,6 +194,40 @@ static Task TestFirewallRuleParsing()
     AssertEqual(2, FirewallProbe.ReadRuleNames("[\"Sunshine TCP\",\"Sunshine UDP\"]").Count);
     AssertEqual(0, FirewallProbe.ReadRuleNames(string.Empty).Count);
     AssertEqual(0, FirewallProbe.ReadRuleNames("not-json").Count);
+    return Task.CompletedTask;
+}
+
+static Task TestCustomBasePortDiscovery()
+{
+    var tempRoot = Path.Combine(Path.GetTempPath(), "piulink-port-test-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        var userA = Path.Combine(tempRoot, "UserA", "AppData", "Local", "PiuLink", "RustHost");
+        var userB = Path.Combine(tempRoot, "UserB", "AppData", "Local", "PiuLink", "RustHost");
+        Directory.CreateDirectory(userA);
+        Directory.CreateDirectory(userB);
+        var confA = Path.Combine(userA, "sunshine.conf");
+        var confB = Path.Combine(userB, "sunshine.conf");
+
+        File.WriteAllText(confA, "port = 51000\n");
+        File.SetLastWriteTimeUtc(confA, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        File.WriteAllText(confB, "port = 52000\n");
+        File.SetLastWriteTimeUtc(confB, new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc));
+
+        AssertEqual(51000, RustHostPortConfig.FindConfiguredCustomHttpPort(confA, tempRoot) ?? 0);
+        AssertEqual(52000, RustHostPortConfig.FindConfiguredCustomHttpPort(Path.Combine(tempRoot, "missing.conf"), tempRoot) ?? 0);
+
+        var defaultConf = Path.Combine(tempRoot, "default.conf");
+        File.WriteAllText(defaultConf, $"port = {RustHostPortConfig.DefaultHttpPort}\n");
+        AssertEqual(true, RustHostPortConfig.FindConfiguredCustomHttpPort(defaultConf, tempRoot) is null);
+
+        var cmd = FirewallProbe.BuildCommand(@"C:\Program Files\ATIPiu Labs\PiuLink Host\engine\piulink-stream-host.exe", 52000, apply: true);
+        AssertEqual(true, cmd.Contains("$basePort = 52000", StringComparison.Ordinal) && cmd.Contains("$apply = $true", StringComparison.Ordinal));
+    }
+    finally
+    {
+        try { Directory.Delete(tempRoot, recursive: true); } catch { }
+    }
     return Task.CompletedTask;
 }
 

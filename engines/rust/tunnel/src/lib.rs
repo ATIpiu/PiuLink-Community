@@ -574,8 +574,8 @@ fn run_worker(
                             other => Some(other.to_string()),
                         }
                     }
-                    _ = active.from_ice => None,
-                    _ = active.to_ice => None,
+                    res = active.from_ice => res.unwrap_or_else(|e| Some(format!("tunnel recv task panicked: {e}"))),
+                    res = active.to_ice => res.unwrap_or_else(|e| Some(format!("tunnel send task panicked: {e}"))),
                 };
                 if let Some(msg) = terminal_err {
                     if let Ok(mut guard) = err_slot.lock() {
@@ -642,8 +642,8 @@ struct ActiveSession {
     path: TransportPath,
     _endpoint: quinn::Endpoint,
     connection: quinn::Connection,
-    from_ice: tokio::task::JoinHandle<()>,
-    to_ice: tokio::task::JoinHandle<()>,
+    from_ice: tokio::task::JoinHandle<Option<String>>,
+    to_ice: tokio::task::JoinHandle<Option<String>>,
 }
 
 async fn establish_path(
@@ -807,9 +807,13 @@ async fn read_ice(
     quic_in: asynchronous::Sender<Vec<u8>>,
     raw_in: asynchronous::Sender<Vec<u8>>,
     overflow: Arc<AtomicU64>,
-) {
+) -> Option<String> {
     let mut packet = vec![0u8; 65535];
-    while let Ok(length) = connection.recv(&mut packet).await {
+    loop {
+        let length = match connection.recv(&mut packet).await {
+            Ok(length) => length,
+            Err(err) => return Some(format!("tunnel recv failed: {err}")),
+        };
         if length == 0 {
             continue;
         }
@@ -827,11 +831,14 @@ async fn read_ice(
     }
 }
 
+const MAX_NETWORK_UNREACHABLE_DURATION: Duration = Duration::from_secs(5);
+
 async fn write_ice(
     connection: Arc<dyn Conn + Send + Sync>,
     mut quic_out: asynchronous::Receiver<Vec<u8>>,
     mut raw_out: asynchronous::Receiver<Vec<u8>>,
-) {
+) -> Option<String> {
+    let mut unreachable_since: Option<Instant> = None;
     loop {
         let packet = tokio::select! {
             biased;
@@ -839,15 +846,47 @@ async fn write_ice(
             packet = raw_out.recv() => packet,
         };
         let Some(packet) = packet else {
-            break;
+            return None;
         };
-        if let Err(err) = connection.send(&packet).await {
-            if is_transient_udp_send_error(&err) {
+        match connection.send(&packet).await {
+            Ok(_) => {
+                unreachable_since = None;
+            }
+            Err(err) if is_network_unreachable_error(&err) => {
+                let since = *unreachable_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= MAX_NETWORK_UNREACHABLE_DURATION {
+                    return Some(format!("tunnel network unreachable: {err}"));
+                }
                 continue;
             }
-            break;
+            Err(err) if is_transient_udp_send_error(&err) => {
+                continue;
+            }
+            Err(err) => {
+                return Some(format!("tunnel send failed: {err}"));
+            }
         }
     }
+}
+
+fn is_network_unreachable_error(err: &webrtc_util::Error) -> bool {
+    let webrtc_util::Error::Io(io_err) = err else {
+        return false;
+    };
+    let io_err = &io_err.0;
+    #[cfg(windows)]
+    if matches!(io_err.raw_os_error(), Some(10051 | 10065)) {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if matches!(io_err.raw_os_error(), Some(51 | 65)) {
+        return true;
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+    if matches!(io_err.raw_os_error(), Some(101 | 113)) {
+        return true;
+    }
+    false
 }
 
 fn is_transient_udp_send_error(err: &webrtc_util::Error) -> bool {

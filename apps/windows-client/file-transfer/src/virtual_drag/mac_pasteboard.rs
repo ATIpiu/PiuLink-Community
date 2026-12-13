@@ -145,45 +145,54 @@ impl PasteboardPromiseStageCache {
             return Err(VirtualFileError::Cancelled { file_index: 0 });
         }
 
-        let mut guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
-        let state = guard
-            .as_mut()
-            .ok_or_else(|| VirtualFileError::Disconnected {
-                file_index: 0,
-                reason: "no active pasteboard promise offer".to_string(),
-            })?;
-        if state.offer_id != offer_id {
-            return Err(VirtualFileError::Disconnected {
-                file_index: 0,
-                reason: format!(
-                    "pasteboard offer superseded (requested {offer_id}, active {})",
-                    state.offer_id
-                ),
-            });
-        }
-
-        if let Some(ref cached) = state.staged_top_paths {
-            if !cached.is_empty() && cached.iter().all(|p| fs::symlink_metadata(p).is_ok()) {
-                return Ok(cached.clone());
+        let (offer_dir, entries, top_names, reader) = {
+            let guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
+            let state = guard
+                .as_ref()
+                .ok_or_else(|| VirtualFileError::Disconnected {
+                    file_index: 0,
+                    reason: "no active pasteboard promise offer".to_string(),
+                })?;
+            if state.offer_id != offer_id {
+                return Err(VirtualFileError::Disconnected {
+                    file_index: 0,
+                    reason: format!(
+                        "pasteboard offer superseded (requested {offer_id}, active {})",
+                        state.offer_id
+                    ),
+                });
             }
-        }
 
-        if state.offer_dir.exists() {
-            let _ = fs::remove_dir_all(&state.offer_dir);
+            if let Some(ref cached) = state.staged_top_paths {
+                if !cached.is_empty() && cached.iter().all(|p| fs::symlink_metadata(p).is_ok()) {
+                    return Ok(cached.clone());
+                }
+            }
+
+            (
+                state.offer_dir.clone(),
+                state.entries.clone(),
+                state.top_names.clone(),
+                Arc::clone(&state.reader),
+            )
+        };
+
+        if offer_dir.exists() {
+            let _ = fs::remove_dir_all(&offer_dir);
         }
-        fs::create_dir_all(&state.offer_dir).map_err(|err| VirtualFileError::LocalIo {
+        fs::create_dir_all(&offer_dir).map_err(|err| VirtualFileError::LocalIo {
             context: "create_mac_promise_stage_dir",
             reason: err.to_string(),
         })?;
 
-        for entry in &state.entries {
+        for entry in &entries {
             if self.cancelled.load(Ordering::Acquire) {
-                let _ = fs::remove_dir_all(&state.offer_dir);
+                let _ = fs::remove_dir_all(&offer_dir);
                 return Err(VirtualFileError::Cancelled {
                     file_index: entry.source_file_index.unwrap_or(0),
                 });
             }
-            let target_path = join_relative_under(&state.offer_dir, &entry.relative_path)?;
+            let target_path = join_relative_under(&offer_dir, &entry.relative_path)?;
             if entry.is_dir {
                 fs::create_dir_all(&target_path).map_err(|err| VirtualFileError::LocalIo {
                     context: "create_mac_promise_subdir",
@@ -195,7 +204,7 @@ impl PasteboardPromiseStageCache {
                 .source_file_index
                 .ok_or(VirtualFileError::InvalidFileIndex {
                     file_index: 0,
-                    total_files: state.entries.len(),
+                    total_files: entries.len(),
                 })?;
             if let Some(parent) = target_path.parent() {
                 fs::create_dir_all(parent).map_err(|err| VirtualFileError::LocalIo {
@@ -208,19 +217,35 @@ impl PasteboardPromiseStageCache {
                 file_index,
                 entry.size_bytes,
                 entry.modified_unix_secs,
-                Arc::clone(&state.reader),
+                Arc::clone(&reader),
                 &self.cancelled,
             ) {
-                let _ = fs::remove_dir_all(&state.offer_dir);
+                let _ = fs::remove_dir_all(&offer_dir);
                 return Err(err);
             }
         }
 
-        let top_paths: Vec<PathBuf> = state
-            .top_names
-            .iter()
-            .map(|name| state.offer_dir.join(name))
-            .collect();
+        if self.cancelled.load(Ordering::Acquire) {
+            let _ = fs::remove_dir_all(&offer_dir);
+            return Err(VirtualFileError::Cancelled { file_index: 0 });
+        }
+
+        let top_paths: Vec<PathBuf> = top_names.iter().map(|name| offer_dir.join(name)).collect();
+        let mut guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(state) = guard.as_mut() else {
+            let _ = fs::remove_dir_all(&offer_dir);
+            return Err(VirtualFileError::Cancelled { file_index: 0 });
+        };
+        if state.offer_id != offer_id {
+            let _ = fs::remove_dir_all(&offer_dir);
+            return Err(VirtualFileError::Disconnected {
+                file_index: 0,
+                reason: format!(
+                    "pasteboard offer superseded (requested {offer_id}, active {})",
+                    state.offer_id
+                ),
+            });
+        }
         state.staged_top_paths = Some(top_paths.clone());
         Ok(top_paths)
     }
@@ -821,5 +846,73 @@ mod objc_bridge {
             }
             out
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{mpsc, Condvar};
+    use std::time::Duration;
+
+    struct BlockingReader {
+        entered: mpsc::SyncSender<()>,
+        state: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl RangeReader for BlockingReader {
+        fn read_range(
+            &self,
+            file_index: usize,
+            _offset: u64,
+            _len: usize,
+        ) -> Result<Vec<u8>, VirtualFileError> {
+            let _ = self.entered.try_send(());
+            let mut cancelled = self.state.lock().unwrap();
+            while !*cancelled {
+                cancelled = self.cv.wait(cancelled).unwrap();
+            }
+            Err(VirtualFileError::Cancelled { file_index })
+        }
+
+        fn cancel(&self, _file_index: usize) {
+            let mut cancelled = self.state.lock().unwrap();
+            *cancelled = true;
+            self.cv.notify_all();
+        }
+    }
+
+    #[test]
+    fn withdraw_current_cancels_in_flight_fulfill_offer_without_deadlocking() {
+        let root = std::env::temp_dir().join(format!("piulink-pb-test-{}", Uuid::new_v4().simple()));
+        let cache = Arc::new(PasteboardPromiseStageCache::new(root.clone()));
+        let (tx, rx) = mpsc::sync_channel(1);
+        let reader = Arc::new(BlockingReader {
+            entered: tx,
+            state: Mutex::new(false),
+            cv: Condvar::new(),
+        });
+        let entries = vec![PasteboardPromiseTreeEntry {
+            relative_path: "big.bin".to_string(),
+            is_dir: false,
+            size_bytes: 1024,
+            modified_unix_secs: None,
+            source_file_index: Some(0),
+        }];
+        cache
+            .install_offer(42, vec!["big.bin".to_string()], entries, reader)
+            .unwrap();
+
+        let cache_bg = Arc::clone(&cache);
+        let handle = std::thread::spawn(move || cache_bg.fulfill_offer(42));
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("fulfill_offer entered read_range");
+
+        cache.withdraw_current();
+
+        let res = handle.join().expect("fulfill_offer thread joined");
+        assert!(matches!(res, Err(VirtualFileError::Cancelled { .. })), "{res:?}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

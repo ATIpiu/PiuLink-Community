@@ -187,11 +187,11 @@ internal static class DisplayRecoveryJournal
         }
     }
 
-    private static Entry RestoreSpeaker(Entry entry)
+    private static Entry RestoreSpeaker(Entry entry, TimeSpan? waitBudget = null)
     {
         if (entry.Speaker == null) return entry;
         var restoredOk = true;
-        try { restoredOk = entry.Speaker.Restore(); }
+        try { restoredOk = entry.Speaker.Restore(waitBudget); }
         catch (Exception error) when (error is System.Runtime.InteropServices.COMException or InvalidOperationException or IOException) {
             restoredOk = false;
         }
@@ -413,7 +413,6 @@ internal static class DisplayRecoveryJournal
                     }
                 }
                 entry = RestoreMicrophone(entry);
-                entry = RestoreSpeaker(entry);
                 if (!desktopRecovered) {
                     Save(entry with { Phase = "Restoring" });
                     var needsPhysicalFallback = !DisplayTopologyService.SnapshotHasPhysicalTarget(entry.Desktop) &&
@@ -442,6 +441,7 @@ internal static class DisplayRecoveryJournal
                     Save(entry);
                 }
                 if (engineDead) {
+                    entry = RestoreSpeaker(entry, SpeakerRestorePolicy.DefaultWaitBudget);
                     Save(entry with { Phase = "AwaitingEngine", Fault = "Desktop recovered; engine and managed display reconciliation pending." });
                     return false;
                 }
@@ -452,12 +452,16 @@ internal static class DisplayRecoveryJournal
                     {
                         // The desktop is already restored. Keep the transaction eligible for recovery
                         // whenever the supervised adapter and its CCD state become reachable again.
+                        entry = RestoreSpeaker(entry, SpeakerRestorePolicy.DefaultWaitBudget);
                         Save(entry with { Phase = "AwaitingEngine", Fault = error.Message });
                         return false;
                     }
                     entry = entry with { ManagedVirtual = managed with { DriverRestored = true } };
                     Save(entry with { Phase = "AwaitingEngine", Fault = null });
                 }
+                // Restore physical playback endpoints AFTER physical displays are re-enabled and
+                // managed virtual displays are detached so HDMI/DP audio endpoints can re-enumerate.
+                entry = RestoreSpeaker(entry, SpeakerRestorePolicy.DefaultWaitBudget);
                 var state = await api.GetOverviewAsync(credential!.Username, credential.Secret);
                 if (state.HasActiveStreams) throw new IOException("A stream became active during recovery.");
                 if (!await api.RestoreDisplayConfigurationAsync(entry.Configuration, credential.Username, credential.Secret,
@@ -478,8 +482,13 @@ internal static class DisplayRecoveryJournal
                         break;
                     } catch (Exception) when (attempt < 10) { await Task.Delay(500); }
                 }
-                if (entry.Microphone is not null) {
-                    Save(entry with { Phase = "AwaitingMicrophone", Fault = "Waiting for Windows to restore the capture endpoint." });
+                if (entry.Microphone is not null || entry.Speaker is not null) {
+                    var fault = entry.Microphone is not null && entry.Speaker is not null
+                        ? "Waiting for Windows to restore the audio endpoints."
+                        : entry.Microphone is not null
+                            ? "Waiting for Windows to restore the capture endpoint."
+                            : "Waiting for Windows to restore the playback endpoint.";
+                    Save(entry with { Phase = "AwaitingMicrophone", Fault = fault });
                     return false;
                 }
                 if (!DisplayTopologyService.AllSnapshotTargetsActive(entry.Desktop)) {
@@ -700,13 +709,15 @@ internal static class DisplayRecoveryJournal
                         } catch (Exception ex) when (ex is IOException or System.Runtime.InteropServices.COMException) { /* The preparing or recovering process still owns the journal, or audio endpoint is unavailable. */ }
                     }
                 } else {
-                    if ((active == false || engineDead) && (entry.Microphone != null || entry.Speaker != null)) {
+                    var speakerEligible = entry.Speaker != null && entry.Phase is "AwaitingEngine" or "AwaitingMicrophone";
+                    if ((active == false || engineDead) && (entry.Microphone != null || speakerEligible)) {
                         try {
                             using var writer = AcquireSessionWriter();
                             var current = Read();
                             if (current?.RequestId == entry.RequestId) {
                                 entry = RestoreMicrophone(current);
-                                entry = RestoreSpeaker(entry);
+                                if (current.Phase is "AwaitingEngine" or "AwaitingMicrophone")
+                                    entry = RestoreSpeaker(entry, TimeSpan.FromMilliseconds(500));
                             }
                         } catch (IOException) { /* Another process holds recovery.lock; retry on the next tick. */ }
                     }

@@ -133,6 +133,12 @@ impl D3dPresenter {
         vsync: bool,
     ) -> Result<()> {
         validate_size(target)?;
+        if self.inner.is_none() {
+            unsafe {
+                self.inner = Some(PresenterInner::new(self.window, target, self.color)?);
+            }
+            self.configure_color_space()?;
+        }
         match self.present_inner(data, source, target, vsync) {
             Ok(()) => Ok(()),
             Err(err) if is_device_lost(err.code()) => {

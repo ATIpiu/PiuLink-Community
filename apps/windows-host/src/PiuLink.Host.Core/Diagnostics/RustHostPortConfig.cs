@@ -23,12 +23,14 @@ public static class RustHostPortConfig
 
     public static bool IsValidBasePort(int port) => port is >= MinPort and <= MaxPort;
 
-    public static int GetConfiguredHttpPort()
+    public static int GetConfiguredHttpPort() =>
+        TryReadConfiguredHttpPortFromFile(ConfigPath) ?? DefaultHttpPort;
+
+    public static int? TryReadConfiguredHttpPortFromFile(string path)
     {
         try
         {
-            var path = ConfigPath;
-            if (!File.Exists(path)) return DefaultHttpPort;
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
             foreach (var raw in File.ReadLines(path, Encoding.UTF8))
             {
                 var line = raw.Trim();
@@ -46,7 +48,51 @@ public static class RustHostPortConfig
         {
             // Fall back to default port when config cannot be read.
         }
-        return DefaultHttpPort;
+        return null;
+    }
+
+    /// <summary>
+    /// Resolves a non-default custom base port for SYSTEM-context MSI reconciliation.
+    /// Checks <paramref name="preferredConfigPath"/> first, then scans user profiles under
+    /// <paramref name="usersRoot"/> (newest sunshine.conf first). Returns null when the
+    /// configured port is absent or equals <see cref="DefaultHttpPort"/>.
+    /// </summary>
+    public static int? FindConfiguredCustomHttpPort(string? preferredConfigPath = null, string? usersRoot = null)
+    {
+        if (!string.IsNullOrWhiteSpace(preferredConfigPath) && File.Exists(preferredConfigPath))
+        {
+            var preferred = TryReadConfiguredHttpPortFromFile(preferredConfigPath);
+            if (preferred.HasValue)
+                return preferred.Value == DefaultHttpPort ? null : preferred.Value;
+        }
+
+        try
+        {
+            var root = !string.IsNullOrWhiteSpace(usersRoot)
+                ? usersRoot
+                : Path.Combine(Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\", "Users");
+            if (!Directory.Exists(root)) return null;
+
+            var candidates = new List<(DateTime LastWriteUtc, int Port)>();
+            foreach (var profileDir in Directory.EnumerateDirectories(root))
+            {
+                var conf = Path.Combine(profileDir, "AppData", "Local", "PiuLink", "RustHost", "sunshine.conf");
+                if (!File.Exists(conf)) continue;
+                var port = TryReadConfiguredHttpPortFromFile(conf);
+                if (port.HasValue && port.Value != DefaultHttpPort)
+                {
+                    candidates.Add((File.GetLastWriteTimeUtc(conf), port.Value));
+                }
+            }
+
+            if (candidates.Count == 0) return null;
+            candidates.Sort((a, b) => b.LastWriteUtc.CompareTo(a.LastWriteUtc));
+            return candidates[0].Port;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public static void SetConfiguredHttpPort(int? port)

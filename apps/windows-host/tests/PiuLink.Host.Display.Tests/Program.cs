@@ -466,6 +466,64 @@ Require(PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(true, "Aborted", 
         PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(false, "Aborted", TimeSpan.Zero) == 2000 &&
         PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(true, "Streaming", TimeSpan.Zero) == 2000,
     "Only a newly released, still active stream needs fast teardown checks");
+// SpeakerRestorePolicy regression tests:
+{
+    var polls = 0;
+    var restoredIds = new List<string>();
+    var sleeps = 0;
+    var ok = SpeakerRestorePolicy.RestoreRoles(
+        new Dictionary<string, string> { ["Multimedia"] = "hdmi-1" },
+        _ => "virtual-speaker",
+        _ => ++polls >= 3 ? SpeakerEndpointState.Active : SpeakerEndpointState.Absent,
+        (id, _) => { restoredIds.Add(id); return true; },
+        TimeSpan.FromSeconds(3),
+        TimeSpan.FromMilliseconds(250),
+        _ => sleeps++);
+    Require(ok && restoredIds.SequenceEqual(["hdmi-1"]) && sleeps == 2,
+        "SpeakerRestorePolicy must wait for re-enumerating HDMI/DP audio endpoints");
+}
+{
+    var sleeps = 0;
+    var setCalls = 0;
+    var ok = SpeakerRestorePolicy.RestoreRoles(
+        new Dictionary<string, string> { ["Multimedia"] = "unplugged-usb" },
+        _ => "virtual-speaker",
+        _ => SpeakerEndpointState.Absent,
+        (_, _) => { setCalls++; return true; },
+        TimeSpan.FromSeconds(1),
+        TimeSpan.FromMilliseconds(250),
+        _ => sleeps++);
+    Require(ok && setCalls == 0 && sleeps == 4,
+        "Permanently absent speaker after wait budget must not wedge recovery journal");
+}
+{
+    var ok = SpeakerRestorePolicy.RestoreRoles(
+        new Dictionary<string, string> { ["Multimedia"] = "hdmi-1" },
+        _ => "virtual-speaker",
+        _ => SpeakerEndpointState.Active,
+        (_, _) => false,
+        TimeSpan.FromMilliseconds(500),
+        TimeSpan.FromMilliseconds(250),
+        _ => { });
+    Require(!ok,
+        "Retryable COM failure on active speaker must return false so journal is not silently deleted");
+}
+{
+    var sleeps = 0;
+    var setCalls = 0;
+    var ok = SpeakerRestorePolicy.RestoreRoles(
+        new Dictionary<string, string> { ["Multimedia"] = "hdmi-1" },
+        _ => "hdmi-1",
+        _ => SpeakerEndpointState.Active,
+        (_, _) => { setCalls++; return true; },
+        TimeSpan.FromSeconds(3),
+        TimeSpan.FromMilliseconds(250),
+        _ => sleeps++);
+    Require(ok && setCalls == 0 && sleeps == 0,
+        "Already-restored speaker must skip immediately");
+}
+Console.WriteLine("PASS speaker restoration waits for HDMI/DP re-enumeration and distinguishes retryable vs absent");
+
 internal static class DpiProbe
 {
     [DllImport("user32.dll")]

@@ -172,7 +172,7 @@ diff --git a/Limelight/Stream/StreamManager.m b/Limelight/Stream/StreamManager.m
 -        if (!ready) { [_callbacks launchFailed:@"主机未确认本次桌面请求，请返回后重新连接。"]; return; }
 +        if (!ready) {
 +            if (error) Log(LOG_W, @"Protected desktop preparation failed: %@", error.localizedDescription);
-+            [_callbacks launchFailed:displayFailure ?: @"主机未确认本次桌面请求，请返回后重新连接。"];
++            [_callbacks launchFailed:displayFailure ?: (error.localizedDescription.length ? error.localizedDescription : @"主机未确认本次桌面请求，请返回后重新连接。")];
 +            return;
 +        }
          _config.preparedRequest = request;

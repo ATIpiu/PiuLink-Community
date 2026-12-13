@@ -3902,8 +3902,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void prepareReplacementDisplay(int attempt) {
+        String host = getIntent().getStringExtra(EXTRA_HOST);
+        com.limelight.piulink.MonitorSelection.invalidateDisplayCache(host);
         com.limelight.piulink.MonitorSelection.connectDefault(this, getIntent().getStringExtra(EXTRA_PC_UUID),
-                getIntent().getStringExtra(EXTRA_HOST), getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false),
+                host, getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false),
                 (index, w, h, fps, id) -> replacePreparedStream(attempt, w, h, fps, id));
     }
 
@@ -5533,15 +5535,16 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
             // Stop may take a few hundred ms to do some network I/O to tell
             // the server we're going away and clean up. Let it run in a separate
-            // thread to keep things smooth for the UI. Inside moonlight-common,
-            // we prevent another thread from starting a connection before and
-            // during the process of stopping this one.
+            // thread to keep things smooth for the UI. Capture the stop generation
+            // synchronously so a rapid surface restart cannot be cancelled by this
+            // background stop thread.
+            final int stopGeneration = conn.requestStop();
             new Thread() {
                 public void run() {
                     boolean switching = quitOwnedSession && afterStopped != null;
                     boolean handoff = switching && reuseDisplayLease && com.limelight.piulink.MonitorSelection.beginSwitch(
                             Game.this, getIntent().getStringExtra(EXTRA_HOST), getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION));
-                    conn.stop(quitOwnedSession);
+                    conn.completeStop(stopGeneration, quitOwnedSession);
                     if (quitOwnedSession && (!switching || !handoff)) {
                         // Release the display preparation lease immediately when ending the session
                         // (or when a switch handoff failed) so the Host restores defaults promptly.

@@ -337,7 +337,12 @@ impl Route {
                     }
                 }
             }
-            return Err(error);
+            // If the previous physical speaker/headset is still unplugged when a new
+            // stream acquires audio routing, fall back to an active physical speaker
+            // (or clear the stale role) rather than permanently silencing future streams.
+            if let Err(fallback_error) = lease.restore_with_fallback() {
+                return Err(fallback_error);
+            }
         }
         #[cfg(target_arch = "x86_64")]
         if self.sinks.install_steam_drivers {
@@ -931,10 +936,18 @@ impl OutputLease {
     }
 
     fn restore(&mut self) -> Result<()> {
-        self.restore_matching(None)
+        self.restore_matching(None, false)
     }
 
-    fn restore_matching(&mut self, generation: Option<&str>) -> Result<()> {
+    fn restore_with_fallback(&mut self) -> Result<()> {
+        self.restore_matching(None, true)
+    }
+
+    fn restore_matching(
+        &mut self,
+        generation: Option<&str>,
+        allow_unplugged_fallback: bool,
+    ) -> Result<()> {
         let Some(mut pending) = self.pending()? else {
             return Ok(());
         };
@@ -955,9 +968,27 @@ impl OutputLease {
             }
         }
         let policy = unsafe { CoCreateInstance(&POLICY_CLIENT, None, CLSCTX_ALL)? };
-        let roles = restore_roles(&mut pending, |i| devices.role(ROLES[i]), |i, id| {
-            set_default(&policy, id, ROLES[i])
-        }, |pending| self.write_pending(pending, true));
+        let target_id = pending.target.clone();
+        let fallback_physical = || {
+            devices.endpoints().ok().and_then(|list| {
+                list.into_iter()
+                    .find(|d| {
+                        d[0] != target_id
+                            && !d[3].eq_ignore_ascii_case("Steam Streaming Speakers")
+                            && !d[1].contains("Steam Streaming Speakers")
+                    })
+                    .map(|d| d[0].clone())
+            })
+        };
+        let roles = restore_roles(
+            &mut pending,
+            |i| devices.role(ROLES[i]),
+            |i, id| set_default(&policy, id, ROLES[i]),
+            |pending| self.write_pending(pending, true),
+            |id| display_context::is_active(&devices, id),
+            fallback_physical,
+            allow_unplugged_fallback,
+        );
         // The format is owned independently of the default roles. Restore it
         // even when a previous speaker for one role is still unavailable.
         if let Some(format) = pending.format {
@@ -990,6 +1021,9 @@ fn restore_roles(
     read: impl Fn(usize) -> Result<String>,
     set: impl Fn(usize, &str) -> Result<()>,
     save: impl Fn(&Pending) -> Result<()>,
+    is_active: impl Fn(&str) -> Result<bool>,
+    fallback_physical: impl Fn() -> Option<String>,
+    allow_unplugged_fallback: bool,
 ) -> Result<()> {
     let mut error = None;
     for i in 0..3 {
@@ -1004,6 +1038,26 @@ fn restore_roles(
                 return Ok(());
             }
             let id = pending.previous[i].clone();
+            if !is_active(&id)? {
+                if !allow_unplugged_fallback {
+                    anyhow::bail!(
+                        "previous audio output endpoint {id} for role {i} is currently unavailable"
+                    );
+                }
+                if let Some(fallback) = fallback_physical() {
+                    if set(i, &fallback).is_ok() {
+                        pending.previous[i] = fallback;
+                        save(pending)?;
+                        return Ok(());
+                    }
+                }
+                // Original endpoint is unplugged and no active physical fallback could be applied;
+                // drop this role from the journal so route.json does not permanently poison future streams.
+                pending.previous[i].clear();
+                pending.linked[i] = None;
+                save(pending)?;
+                return Ok(());
+            }
             let before: [_; 3] = std::array::from_fn(|j| read(j).ok());
             set(i, &id)?;
             let mut displaced = false;
@@ -1123,8 +1177,16 @@ fn schedule_restoration(path: PathBuf, id: String) {
 }
 
 fn recover_output(path: &std::path::Path, generation: Option<&str>) -> Result<()> {
+    recover_output_with_fallback(path, generation, false)
+}
+
+fn recover_output_with_fallback(
+    path: &std::path::Path,
+    generation: Option<&str>,
+    allow_unplugged_fallback: bool,
+) -> Result<()> {
     let mut lease = OutputLease::lock_path(path.to_owned())?;
-    display_context::com(|| lease.restore_matching(generation))
+    display_context::com(|| lease.restore_matching(generation, allow_unplugged_fallback))
 }
 
 const RESTORE_RETRIES: usize = 15;
@@ -1133,7 +1195,9 @@ const RESTORE_INTERVAL: Duration = Duration::from_secs(2);
 fn retry_restoration(path: &std::path::Path, generation: &str) {
     let result = retry_delayed(thread::sleep, || recover_output(path, Some(generation)));
     if let Err(error) = result {
-        eprintln!("Audio: output restoration still pending: {error}");
+        if let Err(fallback_error) = recover_output_with_fallback(path, Some(generation), true) {
+            eprintln!("Audio: output restoration still pending: {error}; fallback failed: {fallback_error}");
+        }
     }
 }
 
@@ -1171,9 +1235,73 @@ mod recovery_tests {
         restore_roles(&mut restored, |i| Ok(current.borrow()[i].clone()), |i, id| {
             current.borrow_mut()[i] = id.to_owned();
             Ok(())
-        }, |_| Ok(()))?;
+        }, |_| Ok(()), |_| Ok(true), || None, false)?;
         assert_eq!(current.into_inner(), ["before-console", "user-choice", "steam"]);
         Ok(())
+    }
+
+    #[test]
+    fn unplugged_original_endpoint_retries_before_falling_back_without_poisoning() {
+        let current = std::cell::RefCell::new(["virtual", "virtual", "virtual"].map(str::to_owned));
+        let mut pending = Pending {
+            generation: Some("gen-1".into()),
+            driver_wait_until_ms: None,
+            previous: ["unplugged-bt", "unplugged-bt", "unplugged-bt"].map(str::to_owned),
+            linked: Default::default(),
+            target: "virtual".into(),
+            format: None,
+        };
+        // Initial restore defers when the original endpoint is temporarily unplugged (e.g. waking HDMI monitor).
+        assert!(restore_roles(
+            &mut pending,
+            |i| Ok(current.borrow()[i].clone()),
+            |_, _| anyhow::bail!("should not set unavailable endpoint on initial pass"),
+            |_| Ok(()),
+            |id| Ok(id != "unplugged-bt"),
+            || Some("physical-speakers".into()),
+            false,
+        )
+        .is_err());
+        assert_eq!(pending.previous, ["unplugged-bt", "unplugged-bt", "unplugged-bt"]);
+        // Once fallback is allowed (retry budget exhausted or new stream starting), recover cleanly.
+        restore_roles(
+            &mut pending,
+            |i| Ok(current.borrow()[i].clone()),
+            |i, id| {
+                current.borrow_mut()[i] = id.to_owned();
+                Ok(())
+            },
+            |_| Ok(()),
+            |id| Ok(id != "unplugged-bt"),
+            || Some("physical-speakers".into()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            current.into_inner(),
+            ["physical-speakers", "physical-speakers", "physical-speakers"]
+        );
+
+        let still_virtual = std::cell::RefCell::new(["virtual", "virtual", "virtual"].map(str::to_owned));
+        let mut no_fallback = Pending {
+            generation: Some("gen-2".into()),
+            driver_wait_until_ms: None,
+            previous: ["unplugged-bt", "unplugged-bt", "unplugged-bt"].map(str::to_owned),
+            linked: Default::default(),
+            target: "virtual".into(),
+            format: None,
+        };
+        restore_roles(
+            &mut no_fallback,
+            |i| Ok(still_virtual.borrow()[i].clone()),
+            |_, _| anyhow::bail!("should not set unplugged endpoint"),
+            |_| Ok(()),
+            |_| Ok(false),
+            || None,
+            true,
+        )
+        .unwrap();
+        assert!(no_fallback.previous.iter().all(String::is_empty));
     }
 
     #[test]
@@ -1231,6 +1359,9 @@ mod recovery_tests {
                     Ok(())
                 },
                 |_| Ok(()),
+                |_| Ok(true),
+                || None,
+                false,
             )
         };
         assert!(apply(false).is_err());
@@ -1254,6 +1385,9 @@ mod recovery_tests {
                 Ok(())
             },
             |_| Ok(()),
+            |_| Ok(true),
+            || None,
+            false,
         )
         .unwrap();
         assert_eq!(*current.borrow(), ["speaker", "monitor", "manual"]);
@@ -1276,7 +1410,10 @@ mod recovery_tests {
             |state| {
                 *saved.borrow_mut() = Some(serde_json::to_vec(state)?);
                 Ok(())
-            }
+            },
+            |_| Ok(true),
+            || None,
+            false,
         )
         .is_err());
         let mut restarted = serde_json::from_slice(&saved.into_inner().unwrap())?;
@@ -1291,6 +1428,9 @@ mod recovery_tests {
                 Ok(())
             },
             |_| Ok(()),
+            |_| Ok(true),
+            || None,
+            false,
         )?;
         assert_eq!(*current.borrow(), ["speaker", "bluetooth", "manual"]);
         Ok(())
@@ -1395,7 +1535,7 @@ mod recovery_tests {
         new.owned = false;
         drop(new);
         let mut check = OutputLease::lock_path(path.clone())?;
-        check.restore_matching(Some("expired"))?;
+        check.restore_matching(Some("expired"), false)?;
         assert_eq!(check.pending()?.unwrap().generation, pending.generation);
         Ok(())
     }

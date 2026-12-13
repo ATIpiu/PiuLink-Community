@@ -23,6 +23,7 @@ import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 import javax.crypto.KeyGenerator;
@@ -66,7 +67,7 @@ public class NvConnection {
 
     private void onNativeStreamReady() {
         synchronized (nativeControlLock) {
-            nativeControlReady = piuLinkControlSupported && !stopRequested;
+            nativeControlReady = piuLinkControlSupported && !isStopped(lifecycleGeneration.get());
         }
     }
 
@@ -99,7 +100,9 @@ public class NvConnection {
     private ConnectionContext context;
     private static Semaphore connectionAllowed = new Semaphore(1);
     private static final ReentrantLock sessionControl = new ReentrantLock();
-    private volatile boolean stopRequested;
+    private final AtomicInteger lifecycleGeneration = new AtomicInteger(0);
+    private final AtomicInteger stoppedGeneration = new AtomicInteger(-1);
+    private int ownerGeneration = -1;
     private volatile boolean ownsConnectionPermit;
     private boolean ownsHostSession;
     private int selectedHostAppId;
@@ -111,6 +114,14 @@ public class NvConnection {
     private final Object prelaunchLock = new Object();
     private java.util.concurrent.FutureTask<Boolean> prelaunchTask;
     private volatile Exception prelaunchError;
+
+    // Package-private constructor for pure-JVM lifecycle unit tests.
+    NvConnection() {
+        this.appContext = null;
+        this.switchConfirmation = null;
+        this.pairedHostUuid = null;
+        this.isMonkey = false;
+    }
 
     public NvConnection(Context appContext, ComputerDetails.AddressTuple host, int httpsPort, String uniqueId, StreamConfiguration config, LimelightCryptoProvider cryptoProvider, X509Certificate serverCert, String pairedHostUuid)
     {
@@ -160,14 +171,35 @@ public class NvConnection {
         stop(false);
     }
 
-    public void stop(boolean endSession) {
+    boolean isStopped(int generation) {
+        return stoppedGeneration.get() >= generation;
+    }
+
+    int currentLifecycleGeneration() {
+        return lifecycleGeneration.get();
+    }
+
+    int beginStartGeneration(boolean hasPrelaunch) {
+        return hasPrelaunch ? lifecycleGeneration.get() : lifecycleGeneration.incrementAndGet();
+    }
+
+    public int requestStop() {
+        int generation;
         synchronized (nativeControlLock) {
-            stopRequested = true;
+            generation = lifecycleGeneration.get();
+            stoppedGeneration.accumulateAndGet(generation, Math::max);
             nativeControlReady = false;
         }
         // Interrupt any pending connection. This is thread-safe.
         if (ownsConnectionPermit) MoonBridge.interruptConnection();
+        return generation;
+    }
 
+    public void stop(boolean endSession) {
+        completeStop(requestStop(), endSession);
+    }
+
+    public void completeStop(int stopGeneration, boolean endSession) {
         // Moonlight-core is not thread-safe with respect to connection start and stop, so
         // we must not invoke that functionality in parallel. Avoid blocking indefinitely
         // if startup is still in flight on a slow network call.
@@ -179,7 +211,7 @@ public class NvConnection {
         }
         if (acquired) {
             try {
-                finishStop(endSession);
+                finishStop(stopGeneration, endSession);
             } finally {
                 sessionControl.unlock();
             }
@@ -188,7 +220,7 @@ public class NvConnection {
         Thread cleanup = new Thread(() -> {
             sessionControl.lock();
             try {
-                finishStop(endSession);
+                finishStop(stopGeneration, endSession);
             } finally {
                 sessionControl.unlock();
             }
@@ -197,8 +229,8 @@ public class NvConnection {
         cleanup.start();
     }
 
-    private void finishStop(boolean endSession) {
-        if (!ownsConnectionPermit) return;
+    private void finishStop(int stopGeneration, boolean endSession) {
+        if (!ownsConnectionPermit || ownerGeneration > stopGeneration) return;
         try {
             synchronized (MoonBridge.class) {
                 MoonBridge.stopConnection();
@@ -220,6 +252,7 @@ public class NvConnection {
         } finally {
             ownsHostSession = false;
             ownsConnectionPermit = false;
+            ownerGeneration = -1;
             connectionAllowed.release();
         }
     }
@@ -676,8 +709,9 @@ public class NvConnection {
     public void prelaunchApp(final NvConnectionListener connectionListener)
     {
         final java.util.concurrent.FutureTask<Boolean> task;
+        final int generation = lifecycleGeneration.get();
         synchronized (prelaunchLock) {
-            if (stopRequested || prelaunchTask != null) {
+            if (isStopped(generation) || prelaunchTask != null) {
                 return;
             }
             context.connListener = connectionListener;
@@ -685,11 +719,12 @@ public class NvConnection {
                 connectionAllowed.acquire();
                 sessionControl.lock();
                 try {
-                    if (stopRequested) {
+                    if (isStopped(generation)) {
                         connectionAllowed.release();
                         return false;
                     }
                     ownsConnectionPermit = true;
+                    ownerGeneration = generation;
                     try {
                         ownsHostSession = startApp();
                         return ownsHostSession;
@@ -699,6 +734,7 @@ public class NvConnection {
                     } finally {
                         if (!ownsHostSession) {
                             ownsConnectionPermit = false;
+                            ownerGeneration = -1;
                             connectionAllowed.release();
                         }
                     }
@@ -715,6 +751,13 @@ public class NvConnection {
 
     public void start(final AudioRenderer audioRenderer, final VideoDecoderRenderer videoDecoderRenderer, final NvConnectionListener connectionListener)
     {
+        final java.util.concurrent.FutureTask<Boolean> pending;
+        final int generation;
+        synchronized (prelaunchLock) {
+            pending = prelaunchTask;
+            prelaunchTask = null;
+            generation = beginStartGeneration(pending != null);
+        }
         new Thread(new Runnable() {
             public void run() {
                 context.connListener = connectionListener;
@@ -724,35 +767,29 @@ public class NvConnection {
 
                 context.connListener.stageStarting(appName);
 
-                final java.util.concurrent.FutureTask<Boolean> pending;
-                synchronized (prelaunchLock) {
-                    pending = prelaunchTask;
-                    prelaunchTask = null;
-                }
-
                 if (pending != null) {
                     boolean appStarted;
                     try {
                         appStarted = Boolean.TRUE.equals(pending.get());
                     } catch (InterruptedException error) {
                         Thread.currentThread().interrupt();
-                        if (!stopRequested) context.connListener.launchFailed(appName, error);
+                        if (!isStopped(generation)) context.connListener.launchFailed(appName, error);
                         return;
                     } catch (java.util.concurrent.ExecutionException error) {
                         Throwable cause = error.getCause();
                         Exception failure = cause instanceof Exception ? (Exception) cause : new IOException(cause);
-                        if (!stopRequested) context.connListener.launchFailed(appName, failure);
+                        if (!isStopped(generation)) context.connListener.launchFailed(appName, failure);
                         return;
                     }
                     if (!appStarted) {
-                        if (!stopRequested) context.connListener.launchFailed(appName, prelaunchError);
+                        if (!isStopped(generation)) context.connListener.launchFailed(appName, prelaunchError);
                         return;
                     }
                 } else {
                     try { connectionAllowed.acquire(); }
                     catch (InterruptedException error) {
                         Thread.currentThread().interrupt();
-                        if (!stopRequested) context.connListener.launchFailed(appName, error);
+                        if (!isStopped(generation)) context.connListener.launchFailed(appName, error);
                         return;
                     }
                 }
@@ -760,9 +797,10 @@ public class NvConnection {
                 sessionControl.lock();
                 try {
                 if (pending == null) {
-                    if (stopRequested) { connectionAllowed.release(); return; }
+                    if (isStopped(generation)) { connectionAllowed.release(); return; }
                     ownsConnectionPermit = true;
-                } else if (stopRequested || !ownsConnectionPermit) {
+                    ownerGeneration = generation;
+                } else if (isStopped(generation) || !ownsConnectionPermit) {
                     return;
                 }
                 boolean established = false;
@@ -776,12 +814,12 @@ public class NvConnection {
                             return;
                         }
                         ownsHostSession = true;
-                        if (stopRequested) return;
+                        if (isStopped(generation)) return;
                     } catch (XmlPullParserException | IOException e) {
-                        if (!stopRequested) context.connListener.launchFailed(appName, e);
+                        if (!isStopped(generation)) context.connListener.launchFailed(appName, e);
                         return;
                     }
-                } else if (stopRequested) {
+                } else if (isStopped(generation)) {
                     return;
                 }
                 context.connListener.stageComplete(appName);
@@ -839,8 +877,9 @@ public class NvConnection {
                 } finally {
                     // A queued stop owns cleanup after cancellation, including a Host app
                     // launched just before Back. Otherwise failed startup releases exactly once.
-                    if (!established && !stopRequested && ownsConnectionPermit) {
+                    if (!established && !isStopped(generation) && ownsConnectionPermit) {
                         ownsConnectionPermit = false;
+                        ownerGeneration = -1;
                         connectionAllowed.release();
                     }
                 }
