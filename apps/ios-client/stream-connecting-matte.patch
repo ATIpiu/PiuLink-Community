@@ -1,0 +1,213 @@
+--- a/Limelight/ViewControllers/StreamFrameViewController.m
++++ b/Limelight/ViewControllers/StreamFrameViewController.m
+@@ -59,6 +59,9 @@
+     UILabel *_stageLabel;
+     UILabel *_tipLabel;
+     UIActivityIndicatorView *_spinner;
++#if !TARGET_OS_TV
++    UIView *_connectingCard;
++#endif
+     StreamView *_streamView;
+     UIScrollView *_scrollView;
+     BOOL _userIsInteracting;
+@@ -132,6 +135,8 @@
+ - (void)viewDidLoad
+ {
+     [super viewDidLoad];
++
++    self.view.backgroundColor = [UIColor colorWithRed:11/255.0 green:13/255.0 blue:16/255.0 alpha:1.0];
+     
+     [self.navigationController setNavigationBarHidden:YES animated:YES];
+     
+@@ -141,22 +146,30 @@
+     
+     _stageLabel = [[UILabel alloc] init];
+     [_stageLabel setUserInteractionEnabled:NO];
+-    [_stageLabel setText:[NSString stringWithFormat:@"Starting %@...", self.streamConfig.appName]];
+-    [_stageLabel sizeToFit];
++    [_stageLabel setText:[NSString stringWithFormat:@"正在准备 %@...", self.streamConfig.appName]];
+     _stageLabel.textAlignment = NSTextAlignmentCenter;
+-    _stageLabel.textColor = [UIColor whiteColor];
+-    _stageLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height / 2);
+-    
++    _stageLabel.numberOfLines = 2;
++    _stageLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
++    _stageLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.72];
++
+     _spinner = [[UIActivityIndicatorView alloc] init];
+     [_spinner setUserInteractionEnabled:NO];
+ #if TARGET_OS_TV
+     [_spinner setActivityIndicatorViewStyle:UIActivityIndicatorViewStyleWhiteLarge];
+-#else
+-    [_spinner setActivityIndicatorViewStyle:UIActivityIndicatorViewStyleWhite];
+-#endif
+     [_spinner sizeToFit];
+     [_spinner startAnimating];
+     _spinner.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height / 2 - _stageLabel.frame.size.height - _spinner.frame.size.height);
++    [_stageLabel sizeToFit];
++    _stageLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height / 2);
++#else
++    if (@available(iOS 13.0, *)) {
++        _spinner.activityIndicatorViewStyle = UIActivityIndicatorViewStyleMedium;
++    } else {
++        _spinner.activityIndicatorViewStyle = UIActivityIndicatorViewStyleWhite;
++    }
++    _spinner.color = [UIColor whiteColor];
++    [_spinner startAnimating];
++#endif
+     
+     _controllerSupport = [[ControllerSupport alloc] initWithConfig:self.streamConfig delegate:self];
+     _inactivityTimer = nil;
+@@ -196,14 +209,21 @@
+     
+ #if TARGET_OS_TV
+     [_tipLabel setText:@"Tip: Tap the Play/Pause button on the Apple TV Remote to disconnect from your PC"];
+-#else
+-    [_tipLabel setText:@"提示：从左侧边缘打开串流菜单"];
+-#endif
+-    
+     [_tipLabel sizeToFit];
+     _tipLabel.textColor = [UIColor whiteColor];
+     _tipLabel.textAlignment = NSTextAlignmentCenter;
+     _tipLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height * 0.9);
++#else
++    [_tipLabel setText:@"  从左侧边缘轻扫打开串流菜单  "];
++    _tipLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
++    _tipLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.78];
++    _tipLabel.textAlignment = NSTextAlignmentCenter;
++    _tipLabel.backgroundColor = [UIColor colorWithRed:23/255.0 green:27/255.0 blue:32/255.0 alpha:0.84];
++    _tipLabel.layer.cornerRadius = 14;
++    _tipLabel.layer.masksToBounds = YES;
++    _tipLabel.layer.borderWidth = 1.0;
++    _tipLabel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
++#endif
+     
+     _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
+                                             renderView:_streamView
+@@ -279,16 +299,82 @@
+     }
+ #endif
+ 
++#if TARGET_OS_TV
+     [self.view addSubview:_stageLabel];
+     [self.view addSubview:_spinner];
+     [self.view addSubview:_tipLabel];
+-#if !TARGET_OS_TV
++#else
++    [self installMatteConnectingOverlay];
+     _streamMenuWarnings = YES;
+     [self installStreamMenu];
+ #endif
+ }
+ 
+ #if !TARGET_OS_TV
++- (void)installMatteConnectingOverlay {
++    UIView *card = [[UIView alloc] init];
++    card.translatesAutoresizingMaskIntoConstraints = NO;
++    card.backgroundColor = [UIColor colorWithRed:23/255.0 green:27/255.0 blue:32/255.0 alpha:0.88];
++    card.layer.cornerRadius = 22;
++    card.layer.borderWidth = 1.0;
++    card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
++    card.layer.shadowColor = [UIColor blackColor].CGColor;
++    card.layer.shadowOpacity = 0.45;
++    card.layer.shadowRadius = 24;
++    card.layer.shadowOffset = CGSizeMake(0, 10);
++
++    if (@available(iOS 13.0, *)) {
++        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
++        blur.translatesAutoresizingMaskIntoConstraints = NO;
++        blur.layer.cornerRadius = 22;
++        blur.layer.masksToBounds = YES;
++        [card addSubview:blur];
++        [NSLayoutConstraint activateConstraints:@[
++            [blur.topAnchor constraintEqualToAnchor:card.topAnchor],
++            [blur.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
++            [blur.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
++            [blur.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
++        ]];
++    }
++
++    UILabel *titleLabel = [[UILabel alloc] init];
++    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
++    NSString *appName = self.streamConfig.appName.length ? self.streamConfig.appName : @"Desktop";
++    titleLabel.text = [NSString stringWithFormat:@"正在连接 · %@", appName];
++    titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
++    titleLabel.textColor = [UIColor whiteColor];
++    titleLabel.textAlignment = NSTextAlignmentCenter;
++
++    _spinner.translatesAutoresizingMaskIntoConstraints = NO;
++    _stageLabel.translatesAutoresizingMaskIntoConstraints = NO;
++    _tipLabel.translatesAutoresizingMaskIntoConstraints = NO;
++
++    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_spinner, titleLabel, _stageLabel]];
++    stack.translatesAutoresizingMaskIntoConstraints = NO;
++    stack.axis = UILayoutConstraintAxisVertical;
++    stack.alignment = UIStackViewAlignmentCenter;
++    stack.spacing = 10;
++    [card addSubview:stack];
++
++    [self.view addSubview:card];
++    [self.view addSubview:_tipLabel];
++    _connectingCard = card;
++
++    [NSLayoutConstraint activateConstraints:@[
++        [card.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
++        [card.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
++        [card.widthAnchor constraintGreaterThanOrEqualToConstant:220],
++        [card.widthAnchor constraintLessThanOrEqualToConstant:320],
++        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:22],
++        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-22],
++        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
++        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
++        [_tipLabel.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
++        [_tipLabel.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-20],
++        [_tipLabel.heightAnchor constraintEqualToConstant:28],
++    ]];
++}
++
+ - (void)insertAbsoluteStreamScrollView {
+     _scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+     _scrollView.panGestureRecognizer.minimumNumberOfTouches = 2;
+@@ -1560,10 +1646,6 @@
+     [self layoutStreamViewport];
+     _streamMenuBackground.frame = _streamMenuPanel.bounds;
+     CGFloat midX = CGRectGetMidX(self.view.bounds);
+-    CGFloat midY = CGRectGetMidY(self.view.bounds);
+-    if (_spinner) _spinner.center = CGPointMake(midX, midY);
+-    if (_stageLabel) _stageLabel.center = CGPointMake(midX, midY + 40);
+-    if (_tipLabel) _tipLabel.center = CGPointMake(midX, self.view.bounds.size.height - 48);
+     if (_overlayView && !_overlayView.hidden) {
+         _overlayView.center = CGPointMake(midX, _overlayView.frame.size.height / 2);
+     }
+@@ -1794,6 +1876,9 @@
+         // the first frame of video.
+         strongSelf->_stageLabel.hidden = YES;
+         strongSelf->_tipLabel.hidden = YES;
++#if !TARGET_OS_TV
++        strongSelf->_connectingCard.hidden = YES;
++#endif
+         
+ #if !TARGET_OS_TV
+         strongSelf->_streamMenuReady = YES;
+@@ -1919,8 +2004,10 @@
+         NSString* lowerCase = [NSString stringWithFormat:@"%s in progress...", stageName];
+         NSString* titleCase = [[[lowerCase substringToIndex:1] uppercaseString] stringByAppendingString:[lowerCase substringFromIndex:1]];
+         [self->_stageLabel setText:titleCase];
++#if TARGET_OS_TV
+         [self->_stageLabel sizeToFit];
+         self->_stageLabel.center = CGPointMake(self.view.frame.size.width / 2, self->_stageLabel.center.y);
++#endif
+     });
+ }
+ 
+@@ -2096,6 +2183,10 @@
+     [self prepareStreamPictureInPicture:NO];
+ #endif
+     [_spinner stopAnimating];
++#if !TARGET_OS_TV
++    _connectingCard.hidden = YES;
++    _tipLabel.hidden = YES;
++#endif
+     [self.view setBackgroundColor:[UIColor blackColor]];
+ }
+ 
