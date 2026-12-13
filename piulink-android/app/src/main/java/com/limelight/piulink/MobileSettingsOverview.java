@@ -5,6 +5,8 @@ import androidx.core.content.ContextCompat;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -18,6 +20,7 @@ import android.widget.CheckBox;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.SeekBar;
 import android.widget.TextView;
 
 import com.limelight.BuildConfig;
@@ -48,9 +51,10 @@ public final class MobileSettingsOverview extends LinearLayout {
         FilterTab(int labelRes) { this.labelRes = labelRes; }
     }
 
-    private static final int[] QUICK_BITRATES_KBPS = {10_000, 20_000, 35_000, 60_000, 100_000};
+    private static final int BITRATE_MIN_MBPS = 5;
+    private static final int BITRATE_MAX_MBPS = 150;
     private static final String[] QUICK_RES_VALUES = {"smart", "1920x1080", "2560x1440", "3840x2160"};
-    private static final String[] QUICK_RES_LABELS = {"Smart", "1080p", "1440p", "4K"};
+    private static final String[] QUICK_RES_LABELS = {"Smart", "1080p", "2K", "4K"};
     private static final String[] QUICK_FPS_VALUES = {"60", "90", "120"};
     private static final String[] AUDIO_CHANNEL_VALUES = {"2", "51", "71"};
     private static final String[] AUDIO_CHANNEL_LABELS = {"2.0", "5.1", "7.1"};
@@ -69,17 +73,24 @@ public final class MobileSettingsOverview extends LinearLayout {
     // Display & Bitrate inline controls
     private final QualityModeBar modes;
     private final View quality, presetRow;
-    private final Button bitrateAutoBtn, bitrateFixedBtn;
-    private final HorizontalScrollView fixedPresetScroll;
-    private final Button[] quickBitrateChips = new Button[QUICK_BITRATES_KBPS.length];
+    private final CheckBox smartDisplaySwitch;
+    private final View smartDisplayRow;
+    private final CheckBox autoBitrateSwitch;
+    private final View autoBitrateRow;
+    private final SeekBar bitrateSlider;
+    private final TextView bitrateSliderValue;
     private final Button[] quickResChips = new Button[QUICK_RES_VALUES.length];
     private final Button[] quickFpsChips = new Button[QUICK_FPS_VALUES.length];
     private final TextView bitrate, resChip, fpsChip;
+    private boolean updatingSlider;
 
     // Input inline controls
     private final Button touchTrackpadBtn, touchDirectBtn;
     private final CheckBox localCursorSwitch;
     private final View localCursorRow;
+
+    // Appearance inline theme controls
+    private final Button themeDarkBtn, themeLightBtn;
 
     // Audio inline controls
     private final Button[] audioChannelBtns = new Button[AUDIO_CHANNEL_VALUES.length];
@@ -157,25 +168,80 @@ public final class MobileSettingsOverview extends LinearLayout {
         FluidMotion.installPressSpring(quality, 0.982f);
         quality.setOnClickListener(v -> open.accept(0));
 
-        // Inline Auto vs Fixed Bitrate segmented switcher
-        LinearLayout bitrateSwitchTrack = createSegmentTrack();
-        bitrateAutoBtn = createSegmentButton(activity.getString(R.string.settings_quick_bitrate_auto));
-        bitrateFixedBtn = createSegmentButton(activity.getString(R.string.settings_quick_bitrate_fixed));
-        bitrateAutoBtn.setOnClickListener(v -> {
-            PreferenceManager.getDefaultSharedPreferences(activity).edit()
-                    .putBoolean("checkbox_auto_bitrate", true).apply();
-            refresh(true);
-        });
-        bitrateFixedBtn.setOnClickListener(v -> {
-            PreferenceManager.getDefaultSharedPreferences(activity).edit()
-                    .putBoolean("checkbox_auto_bitrate", false).apply();
-            refresh(true);
-        });
-        bitrateSwitchTrack.addView(bitrateAutoBtn, new LayoutParams(0, -2, 1));
-        bitrateSwitchTrack.addView(bitrateFixedBtn, new LayoutParams(0, -2, 1));
-        LayoutParams switchTrackLp = new LayoutParams(-1, -2);
-        switchTrackLp.setMargins(dp(16), 0, dp(16), dp(10));
-        studioCard.addView(bitrateSwitchTrack, 1, switchTrackLp);
+        // Inline Smart Super Display switch (matches master_4 & master_5)
+        addDivider(studioCard);
+        View[] smartRowOut = new View[1];
+        smartDisplaySwitch = addSwitchRow(studioCard, R.string.settings_quick_smart_display,
+                "checkbox_smart_display", true, true, smartRowOut);
+        smartDisplayRow = smartRowOut[0];
+
+        // Inline Resolution row (自适应 / 1080p / 2K / 4K)
+        LinearLayout resWrap = new LinearLayout(activity);
+        resWrap.setOrientation(HORIZONTAL);
+        resWrap.setGravity(Gravity.CENTER_VERTICAL);
+        resWrap.setPaddingRelative(dp(16), dp(10), dp(16), dp(10));
+        TextView resLabel = label(14.5f, R.color.piulink_text_primary);
+        resLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        resLabel.setText(R.string.settings_quick_resolution);
+        resWrap.addView(resLabel, new LayoutParams(0, -2, 1));
+        HorizontalScrollView resScroll = new HorizontalScrollView(activity);
+        resScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout resTrack = createSegmentTrack();
+        for (int i = 0; i < QUICK_RES_VALUES.length; i++) {
+            final String val = QUICK_RES_VALUES[i];
+            String labelText = "smart".equals(val)
+                    ? activity.getString(R.string.settings_chip_smart_res)
+                    : QUICK_RES_LABELS[i];
+            Button chip = createSegmentButton(labelText);
+            chip.setOnClickListener(v -> {
+                SharedPreferences.Editor ed = PreferenceManager.getDefaultSharedPreferences(activity).edit();
+                if ("smart".equals(val)) {
+                    ed.putBoolean("checkbox_smart_display", true);
+                } else {
+                    ed.putBoolean("checkbox_smart_display", false);
+                    ed.putString("list_resolution", val);
+                }
+                ed.apply();
+                refresh(true);
+            });
+            resTrack.addView(chip, new LayoutParams(-2, -2));
+            quickResChips[i] = chip;
+        }
+        resScroll.addView(resTrack);
+        resWrap.addView(resScroll, new LayoutParams(-2, -2));
+        studioCard.addView(resWrap, new LayoutParams(-1, -2));
+        addDivider(studioCard);
+
+        // Inline Frame Rate row (60 / 90 / 120)
+        LinearLayout fpsWrap = new LinearLayout(activity);
+        fpsWrap.setOrientation(HORIZONTAL);
+        fpsWrap.setGravity(Gravity.CENTER_VERTICAL);
+        fpsWrap.setPaddingRelative(dp(16), dp(10), dp(16), dp(10));
+        TextView fpsLabel = label(14.5f, R.color.piulink_text_primary);
+        fpsLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        fpsLabel.setText(R.string.settings_quick_fps);
+        fpsWrap.addView(fpsLabel, new LayoutParams(0, -2, 1));
+        LinearLayout fpsTrack = createSegmentTrack();
+        for (int i = 0; i < QUICK_FPS_VALUES.length; i++) {
+            final String fpsVal = QUICK_FPS_VALUES[i];
+            Button chip = createSegmentButton(fpsVal);
+            chip.setOnClickListener(v -> {
+                PreferenceManager.getDefaultSharedPreferences(activity).edit()
+                        .putString("list_fps", fpsVal).apply();
+                refresh(true);
+            });
+            fpsTrack.addView(chip, new LayoutParams(-2, -2));
+            quickFpsChips[i] = chip;
+        }
+        fpsWrap.addView(fpsTrack, new LayoutParams(-2, -2));
+        studioCard.addView(fpsWrap, new LayoutParams(-1, -2));
+        addDivider(studioCard);
+
+        // Inline Auto Bitrate switch + Glacier Bitrate Slider (matches master_4 & master_5)
+        View[] autoBitrateRowOut = new View[1];
+        autoBitrateSwitch = addSwitchRow(studioCard, R.string.settings_quick_bitrate_auto,
+                "checkbox_auto_bitrate", true, false, autoBitrateRowOut);
+        autoBitrateRow = autoBitrateRowOut[0];
 
         modeValues = getResources().getStringArray(R.array.auto_bitrate_mode_values);
         String[] names = getResources().getStringArray(R.array.auto_bitrate_mode_names);
@@ -201,83 +267,57 @@ public final class MobileSettingsOverview extends LinearLayout {
             modes.addView(choice, new LayoutParams(0, -2, 1));
         }
 
-        // Inline Fixed-Bitrate Preset Chips (visible when Auto Bitrate is OFF)
-        fixedPresetScroll = new HorizontalScrollView(activity);
-        fixedPresetScroll.setHorizontalScrollBarEnabled(false);
-        fixedPresetScroll.setPaddingRelative(dp(16), dp(2), dp(16), dp(6));
-        fixedPresetScroll.setClipToPadding(false);
-        LinearLayout fixedPresetRow = new LinearLayout(activity);
-        fixedPresetRow.setOrientation(HORIZONTAL);
-        fixedPresetScroll.addView(fixedPresetRow);
-        for (int i = 0; i < QUICK_BITRATES_KBPS.length; i++) {
-            final int kbps = QUICK_BITRATES_KBPS[i];
-            Button chip = createPillButton((kbps / 1000) + " Mbps", 12.5f, 32, 12);
-            chip.setOnClickListener(v -> {
-                PreferenceManager.getDefaultSharedPreferences(activity).edit()
-                        .putBoolean("checkbox_auto_bitrate", false)
-                        .putInt("seekbar_bitrate_kbps", kbps)
-                        .apply();
-                refresh(true);
-            });
-            LayoutParams lp = new LayoutParams(-2, -2);
-            if (i > 0) lp.setMarginStart(dp(6));
-            fixedPresetRow.addView(chip, lp);
-            quickBitrateChips[i] = chip;
+        // Move presetRow below autoBitrateSwitch for clean visual hierarchy
+        if (presetRow.getParent() == studioCard) {
+            studioCard.removeView(presetRow);
+            LayoutParams presetLp = new LayoutParams(-1, -2);
+            presetLp.bottomMargin = dp(6);
+            studioCard.addView(presetRow, presetLp);
         }
-        studioCard.addView(fixedPresetScroll, new LayoutParams(-1, -2));
 
-        // Inline Resolution & FPS Quick Pills (flat one-page control)
-        addDivider(studioCard);
-        HorizontalScrollView resFpsScroll = new HorizontalScrollView(activity);
-        resFpsScroll.setHorizontalScrollBarEnabled(false);
-        resFpsScroll.setClipToPadding(false);
-        resFpsScroll.setPaddingRelative(dp(16), dp(10), dp(16), dp(4));
-        LinearLayout resFpsRow = new LinearLayout(activity);
-        resFpsRow.setOrientation(HORIZONTAL);
-        resFpsRow.setGravity(Gravity.CENTER_VERTICAL);
-        for (int i = 0; i < QUICK_RES_VALUES.length; i++) {
-            final String val = QUICK_RES_VALUES[i];
-            String labelText = "smart".equals(val)
-                    ? activity.getString(R.string.settings_chip_smart_res)
-                    : QUICK_RES_LABELS[i];
-            Button chip = createPillButton(labelText, 12f, 32, 11);
-            chip.setOnClickListener(v -> {
-                SharedPreferences.Editor ed = PreferenceManager.getDefaultSharedPreferences(activity).edit();
-                if ("smart".equals(val)) {
-                    ed.putBoolean("checkbox_smart_display", true);
-                } else {
-                    ed.putBoolean("checkbox_smart_display", false);
-                    ed.putString("list_resolution", val);
+        // Glacier Bitrate Slider row (5..150 Mbps + live value label)
+        LinearLayout sliderRow = new LinearLayout(activity);
+        sliderRow.setOrientation(HORIZONTAL);
+        sliderRow.setGravity(Gravity.CENTER_VERTICAL);
+        sliderRow.setPaddingRelative(dp(16), dp(2), dp(16), dp(8));
+        bitrateSlider = new SeekBar(activity);
+        bitrateSlider.setMax(BITRATE_MAX_MBPS - BITRATE_MIN_MBPS);
+        int accentTint = ContextCompat.getColor(activity, R.color.piulink_blue);
+        int trackTint = ContextCompat.getColor(activity, R.color.airbuddy_mode_track);
+        bitrateSlider.setProgressTintList(ColorStateList.valueOf(accentTint));
+        bitrateSlider.setProgressBackgroundTintList(ColorStateList.valueOf(trackTint));
+        bitrateSlider.setThumbTintList(ColorStateList.valueOf(Color.WHITE));
+        bitrateSlider.setSplitTrack(false);
+        bitrateSliderValue = label(13f, R.color.piulink_text_secondary);
+        bitrateSliderValue.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        bitrateSliderValue.setMinWidth(dp(64));
+        bitrateSliderValue.setGravity(Gravity.END);
+        bitrateSlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                int mbps = BITRATE_MIN_MBPS + progress;
+                bitrateSliderValue.setText(mbps + " Mbps");
+                if (fromUser && !updatingSlider) {
+                    PreferenceManager.getDefaultSharedPreferences(activity).edit()
+                            .putBoolean("checkbox_auto_bitrate", false)
+                            .putInt("seekbar_bitrate_kbps", mbps * 1000)
+                            .apply();
                 }
-                ed.apply();
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) { }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
                 refresh(true);
-            });
-            LayoutParams lp = new LayoutParams(-2, -2);
-            if (i > 0) lp.setMarginStart(dp(6));
-            resFpsRow.addView(chip, lp);
-            quickResChips[i] = chip;
-        }
-        View sep = new View(activity);
-        sep.setBackgroundColor(ContextCompat.getColor(activity, R.color.airbuddy_inner_divider));
-        LayoutParams sepLp = new LayoutParams(dp(1), dp(18));
-        sepLp.setMarginStart(dp(8));
-        sepLp.setMarginEnd(dp(8));
-        resFpsRow.addView(sep, sepLp);
-        for (int i = 0; i < QUICK_FPS_VALUES.length; i++) {
-            final String fpsVal = QUICK_FPS_VALUES[i];
-            Button chip = createPillButton(fpsVal + " FPS", 12f, 32, 11);
-            chip.setOnClickListener(v -> {
-                PreferenceManager.getDefaultSharedPreferences(activity).edit()
-                        .putString("list_fps", fpsVal).apply();
-                refresh(true);
-            });
-            LayoutParams lp = new LayoutParams(-2, -2);
-            if (i > 0) lp.setMarginStart(dp(6));
-            resFpsRow.addView(chip, lp);
-            quickFpsChips[i] = chip;
-        }
-        resFpsScroll.addView(resFpsRow);
-        studioCard.addView(resFpsScroll, new LayoutParams(-1, -2));
+            }
+        });
+        sliderRow.addView(bitrateSlider, new LayoutParams(0, -2, 1f));
+        LayoutParams valLp = new LayoutParams(-2, -2);
+        valLp.setMarginStart(dp(10));
+        sliderRow.addView(bitrateSliderValue, valLp);
+        studioCard.addView(sliderRow, new LayoutParams(-1, -2));
 
         // Video codec & advanced picture card directly under studioCard
         LinearLayout displayCard = createGroupCard(displayGroup);
@@ -331,6 +371,27 @@ public final class MobileSettingsOverview extends LinearLayout {
         leftColumn.addView(appearanceGroup, new LayoutParams(-1, -2));
         addSectionHeading(appearanceGroup, R.string.settings_group_appearance, false);
         LinearLayout appearanceCard = createGroupCard(appearanceGroup);
+
+        // Inline Dark / Light theme segmented toggle (1-tap switch without sub-page)
+        LinearLayout themeSegWrap = new LinearLayout(activity);
+        themeSegWrap.setOrientation(HORIZONTAL);
+        themeSegWrap.setGravity(Gravity.CENTER_VERTICAL);
+        themeSegWrap.setPaddingRelative(dp(16), dp(12), dp(16), dp(12));
+        TextView themeSegLabel = label(14.5f, R.color.piulink_text_primary);
+        themeSegLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        themeSegLabel.setText(R.string.display_theme);
+        themeSegWrap.addView(themeSegLabel, new LayoutParams(0, -2, 1));
+        LinearLayout themeTrack = createSegmentTrack();
+        themeDarkBtn = createSegmentButton(activity.getString(R.string.settings_quick_theme_dark));
+        themeLightBtn = createSegmentButton(activity.getString(R.string.settings_quick_theme_light));
+        themeDarkBtn.setOnClickListener(v -> applyThemeChoice("dark"));
+        themeLightBtn.setOnClickListener(v -> applyThemeChoice("light"));
+        themeTrack.addView(themeDarkBtn, new LayoutParams(-2, -2));
+        themeTrack.addView(themeLightBtn, new LayoutParams(-2, -2));
+        themeSegWrap.addView(themeTrack, new LayoutParams(-2, -2));
+        appearanceCard.addView(themeSegWrap, new LayoutParams(-1, -2));
+        addDivider(appearanceCard);
+
         themeValue = addSectionRow(appearanceCard, R.string.settings_row_appearance_theme, 6, true, open, sections);
         View[] perfRowOut = new View[1];
         perfSwitch = addSwitchRow(appearanceCard, R.string.settings_row_perf_overlay,
@@ -428,29 +489,34 @@ public final class MobileSettingsOverview extends LinearLayout {
         String mode = prefs.autoBitrate ? current : activity.getString(R.string.settings_quality_fixed) + " · " + current;
         quality.setContentDescription(activity.getString(R.string.settings_quality) + " · " + mode);
 
-        styleSegmentState(bitrateAutoBtn, prefs.autoBitrate);
-        styleSegmentState(bitrateFixedBtn, !prefs.autoBitrate);
+        smartDisplaySwitch.setChecked(smart);
+        smartDisplayRow.setContentDescription(activity.getString(R.string.settings_quick_smart_display) + " · "
+                + activity.getString(smart ? R.string.settings_on_state : R.string.settings_off_state));
+
+        autoBitrateSwitch.setChecked(prefs.autoBitrate);
+        autoBitrateRow.setContentDescription(activity.getString(R.string.settings_quick_bitrate_auto) + " · "
+                + activity.getString(prefs.autoBitrate ? R.string.settings_on_state : R.string.settings_off_state));
 
         presetRow.setVisibility(prefs.autoBitrate ? VISIBLE : GONE);
         modes.setVisibility(prefs.autoBitrate ? VISIBLE : GONE);
-        fixedPresetScroll.setVisibility(prefs.autoBitrate ? GONE : VISIBLE);
 
         int selectedMode = Arrays.asList(modeValues).indexOf(prefs.autoBitrateMode);
         modes.select(selectedMode >= 0 ? selectedMode : Arrays.asList(modeValues).indexOf("balanced"), animate);
 
-        for (int i = 0; i < QUICK_BITRATES_KBPS.length; i++) {
-            boolean active = !prefs.autoBitrate && Math.abs(prefs.bitrate - QUICK_BITRATES_KBPS[i]) < 500;
-            stylePillButton(quickBitrateChips[i], active);
-        }
+        int currentMbps = Math.max(BITRATE_MIN_MBPS, Math.min(BITRATE_MAX_MBPS, Math.round(prefs.bitrate / 1000f)));
+        updatingSlider = true;
+        bitrateSlider.setProgress(currentMbps - BITRATE_MIN_MBPS);
+        bitrateSliderValue.setText(currentMbps + " Mbps");
+        updatingSlider = false;
 
         String currentRes = prefs.width + "x" + prefs.height;
         for (int i = 0; i < QUICK_RES_VALUES.length; i++) {
             boolean active = "smart".equals(QUICK_RES_VALUES[i]) ? smart : (!smart && QUICK_RES_VALUES[i].equals(currentRes));
-            stylePillButton(quickResChips[i], active);
+            styleSegmentState(quickResChips[i], active);
         }
         String currentFps = Integer.toString(prefs.fps);
         for (int i = 0; i < QUICK_FPS_VALUES.length; i++) {
-            stylePillButton(quickFpsChips[i], QUICK_FPS_VALUES[i].equals(currentFps));
+            styleSegmentState(quickFpsChips[i], QUICK_FPS_VALUES[i].equals(currentFps));
         }
 
         styleSegmentState(touchTrackpadBtn, prefs.touchscreenTrackpad);
@@ -479,6 +545,8 @@ public final class MobileSettingsOverview extends LinearLayout {
         hostValue.setText(prefs.playHostAudio ? R.string.detail_both_devices : R.string.detail_client_only);
 
         String rawTheme = store.getString("display_theme", "dark");
+        styleSegmentState(themeDarkBtn, !"light".equals(rawTheme));
+        styleSegmentState(themeLightBtn, "light".equals(rawTheme));
         String[] themeNames = getResources().getStringArray(R.array.display_theme_names);
         String[] themeValues = getResources().getStringArray(R.array.display_theme_values);
         int themeIdx = Arrays.asList(themeValues).indexOf(rawTheme);
@@ -498,6 +566,15 @@ public final class MobileSettingsOverview extends LinearLayout {
             versionValue.setText("v" + BuildConfig.VERSION_NAME);
         }
         updateFilterPills();
+    }
+
+    private void applyThemeChoice(String target) {
+        SharedPreferences store = PreferenceManager.getDefaultSharedPreferences(activity);
+        if (target.equals(store.getString("display_theme", "dark"))) {
+            return;
+        }
+        store.edit().putString("display_theme", target).apply();
+        activity.recreate();
     }
 
     private void updateFilterPills() {
@@ -769,13 +846,8 @@ public final class MobileSettingsOverview extends LinearLayout {
             right.topMargin = wide ? 0 : dp(16);
             rightColumn.setLayoutParams(right);
 
-            // Show top filter pills in phone portrait / single-column mode; show full 2-column Bento on wide tablet
-            filterBarScroll.setVisibility(wide ? GONE : VISIBLE);
-            if (wide && activeFilter != FilterTab.ALL) {
-                activeFilter = FilterTab.ALL;
-                updateFilterPills();
-                applyFilterVisibility();
-            }
+            // Keep filter pills available on both phone portrait and tablet Bento (matches master_4 & master_5)
+            filterBarScroll.setVisibility(VISIBLE);
         }
         super.onMeasure(width, height);
     }

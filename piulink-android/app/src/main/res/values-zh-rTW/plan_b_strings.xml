@@ -6,7 +6,17 @@
     <string name="settings_filter_audio">聲音</string>
     <string name="settings_quick_bitrate_auto">自動碼率</string>
     <string name="settings_quick_bitrate_fixed">固定碼率</string>
+    <string name="settings_quick_smart_display">智慧超級螢幕</string>
+    <string name="settings_quick_resolution">解析度</string>
+    <string name="settings_quick_fps">幀率</string>
+    <string name="settings_quick_theme_dark">深色</string>
+    <string name="settings_quick_theme_light">淺色</string>
     <string name="settings_quick_host_audio">電腦同時發聲</string>
+    <string name="stream_quick_tile_keyboard">鍵盤</string>
+    <string name="stream_quick_tile_display">切換螢幕</string>
+    <string name="stream_quick_tile_perf">效能 HUD</string>
+    <string name="stream_quick_tile_touch_trackpad">觸控板</string>
+    <string name="stream_quick_tile_touch_direct">直接觸控</string>
     <string name="stream_toast_applied">已即時生效 · %1$s</string>
     <string name="stream_toast_bitrate_applied">碼率已熱切換 · %1$.0f Mbps</string>
     <string name="stream_toast_touch_trackpad">觸控模式 · 觸控板</string>

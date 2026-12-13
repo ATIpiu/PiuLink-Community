@@ -51,7 +51,7 @@
             <item android:left="22dp" android:top="2dp" android:right="2dp" android:bottom="2dp">
                 <shape android:shape="oval">
                     <size android:width="18dp" android:height="18dp" />
-                    <solid android:color="@color/piulink_on_accent" />
+                    <solid android:color="#FFFFFFFF" />
                 </shape>
             </item>
         </layer-list>

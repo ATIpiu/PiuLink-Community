@@ -126,6 +126,10 @@ public class StreamSettings extends ThemedActivity {
         sectionTitle = findViewById(R.id.settings_section_title);
         sectionScroller = findViewById(R.id.settings_tab_scroller);
         backButton = findViewById(R.id.settings_back);
+        TextView versionBadge = findViewById(R.id.settings_version_badge);
+        if (versionBadge != null) {
+            versionBadge.setText("v" + com.limelight.BuildConfig.VERSION_NAME);
+        }
         backButton.setOnClickListener(view -> onBackPressed());
         backButton.setOnKeyListener((view, keyCode, event) -> {
             if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN &&

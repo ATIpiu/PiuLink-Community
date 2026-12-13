@@ -6,7 +6,17 @@
     <string name="settings_filter_audio">声音</string>
     <string name="settings_quick_bitrate_auto">自动码率</string>
     <string name="settings_quick_bitrate_fixed">固定码率</string>
+    <string name="settings_quick_smart_display">智能超级屏</string>
+    <string name="settings_quick_resolution">分辨率</string>
+    <string name="settings_quick_fps">帧率</string>
+    <string name="settings_quick_theme_dark">深色</string>
+    <string name="settings_quick_theme_light">浅色</string>
     <string name="settings_quick_host_audio">电脑同时发声</string>
+    <string name="stream_quick_tile_keyboard">键盘</string>
+    <string name="stream_quick_tile_display">切屏</string>
+    <string name="stream_quick_tile_perf">性能 HUD</string>
+    <string name="stream_quick_tile_touch_trackpad">触控板</string>
+    <string name="stream_quick_tile_touch_direct">直接触控</string>
     <string name="stream_toast_applied">已热生效 · %1$s</string>
     <string name="stream_toast_bitrate_applied">码率已热切 · %1$.0f Mbps</string>
     <string name="stream_toast_touch_trackpad">触控模式 · 触控板</string>

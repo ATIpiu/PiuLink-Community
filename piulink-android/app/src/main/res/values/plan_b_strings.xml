@@ -6,7 +6,17 @@
     <string name="settings_filter_audio">Audio</string>
     <string name="settings_quick_bitrate_auto">Auto</string>
     <string name="settings_quick_bitrate_fixed">Fixed</string>
+    <string name="settings_quick_smart_display">Smart Super Display</string>
+    <string name="settings_quick_resolution">Resolution</string>
+    <string name="settings_quick_fps">Frame rate</string>
+    <string name="settings_quick_theme_dark">Dark</string>
+    <string name="settings_quick_theme_light">Light</string>
     <string name="settings_quick_host_audio">Play audio on PC too</string>
+    <string name="stream_quick_tile_keyboard">Keyboard</string>
+    <string name="stream_quick_tile_display">Displays</string>
+    <string name="stream_quick_tile_perf">Perf HUD</string>
+    <string name="stream_quick_tile_touch_trackpad">Trackpad</string>
+    <string name="stream_quick_tile_touch_direct">Direct Touch</string>
     <string name="stream_toast_applied">Applied · %1$s</string>
     <string name="stream_toast_bitrate_applied">Bitrate set to %1$.0f Mbps</string>
     <string name="stream_toast_touch_trackpad">Touch mode · Trackpad</string>

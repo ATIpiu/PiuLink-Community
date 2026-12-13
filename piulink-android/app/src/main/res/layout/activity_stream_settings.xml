@@ -34,6 +34,14 @@
             android:letterSpacing="-0.015"
             android:textColor="@color/piulink_text_primary"
             android:textSize="22sp" />
+
+        <TextView
+            android:id="@+id/settings_version_badge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="sans-serif-medium"
+            android:textColor="@color/piulink_text_secondary"
+            android:textSize="12.5sp" />
     </LinearLayout>
 
     <ScrollView

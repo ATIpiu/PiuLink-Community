@@ -57,8 +57,8 @@ public final class MatteHomeController {
     private static final String PREF_TRANSPARENT = "matte_transparent";
     private static final String PREF_REDUCED_MOTION = "matte_reduced_motion";
     private static final String PREF_DISPLAY_THEME = "display_theme";
-    private static final int BG_COLOR_LIGHT = 0xFFB8C8CA;
-    private static final int BG_COLOR_DARK = 0xFF101B20;
+    private static final int BG_COLOR_LIGHT = 0xFFE2ECEE;
+    private static final int BG_COLOR_DARK = 0xFF0E151B;
 
     public interface Callbacks {
         ComputerDetails findComputer(String uuid);
@@ -641,7 +641,7 @@ public final class MatteHomeController {
                 obj.put("videoFormat", prefs.getString("video_format", "auto"));
                 obj.put("hdr", prefs.getBoolean("checkbox_enable_hdr", false));
                 obj.put("perfOverlay", prefs.getBoolean("checkbox_enable_perf_overlay", false));
-                obj.put("theme", prefs.getString(PREF_DISPLAY_THEME, "light"));
+                obj.put("theme", prefs.getString(PREF_DISPLAY_THEME, "dark"));
                 obj.put("transparent", prefs.getBoolean(PREF_TRANSPARENT, true));
                 obj.put("reducedMotion", prefs.getBoolean(PREF_REDUCED_MOTION, false));
                 obj.put("customPort", NvHTTP.getConfiguredCustomHttpPort(activity));

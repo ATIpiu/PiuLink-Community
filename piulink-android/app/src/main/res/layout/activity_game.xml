@@ -127,6 +127,8 @@
         android:paddingTop="6dp"
         android:paddingBottom="6dp"
         android:background="@drawable/bg_plan_b_toast_pill"
+        android:drawableStart="@drawable/ic_plan_b_toast_dot"
+        android:drawablePadding="8dp"
         android:textColor="@color/plan_b_stream_text_primary"
         android:textSize="13sp"
         android:fontFamily="sans-serif-medium"
@@ -207,6 +209,13 @@
                 android:textColor="@color/plan_b_stream_text_primary"
                 android:textSize="18sp" />
         </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/streamMenuQuickGrid"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="10dp"
+            android:orientation="vertical" />
 
         <HorizontalScrollView
             android:id="@+id/streamMenuTabsScroll"

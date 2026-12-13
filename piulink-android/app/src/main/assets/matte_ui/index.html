@@ -15,8 +15,8 @@ html, body {
   height: 100%;
   margin: 0;
   padding: 0;
-  background: #b8c8ca;
-  color: #24323a;
+  background: #0e151b;
+  color: #f1f5f9;
   font-family: Inter, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
@@ -153,25 +153,25 @@ html, body {
     --piu-btn-secondary-border: rgba(255, 255, 255, 0.14);
     --piu-error: #f87171;
     --piu-error-bg: rgba(248, 113, 113, 0.16);
-    --piu-error-border: rgba(242, 170, 162, 0.28);
-    --piu-focus: #a5d5df;
-    --piu-disabled-bg: #2d434b;
-    --piu-disabled-text: #8da4ab;
-    --piu-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
-    --piu-shadow-soft: 0 6px 18px rgba(0, 0, 0, 0.20);
-    --piu-window-wash: linear-gradient(145deg, rgba(16, 27, 32, 0.56) 0%, rgba(19, 34, 41, 0.52) 52%, rgba(21, 32, 36, 0.60) 100%);
-    --piu-solid-window: #142228;
-    --piu-solid-card: #22343c;
-    --piu-solid-modal: #1c2d34;
-    --piu-card-bg: rgba(34, 52, 60, 0.78);
-    --piu-card-hover: rgba(44, 67, 77, 0.92);
-    --piu-about-bg: linear-gradient(150deg, rgba(34, 52, 60, 0.84), rgba(24, 39, 46, 0.76));
-    --piu-modal-bg: rgba(26, 42, 50, 0.95);
-    --piu-modal-foot-bg: rgba(16, 27, 32, 0.36);
+    --piu-error-border: rgba(248, 113, 113, 0.28);
+    --piu-focus: #8ec5d0;
+    --piu-disabled-bg: rgba(255, 255, 255, 0.08);
+    --piu-disabled-text: #8da1b0;
+    --piu-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+    --piu-shadow-soft: 0 8px 24px rgba(0, 0, 0, 0.35);
+    --piu-window-wash: radial-gradient(circle at 25% 15%, #16222b 0%, #0e151b 75%);
+    --piu-solid-window: #0e151b;
+    --piu-solid-card: #182026;
+    --piu-solid-modal: #1c252c;
+    --piu-card-bg: rgba(24, 32, 38, 0.74);
+    --piu-card-hover: rgba(34, 45, 53, 0.84);
+    --piu-about-bg: rgba(28, 37, 44, 0.88);
+    --piu-modal-bg: rgba(28, 37, 44, 0.88);
+    --piu-modal-foot-bg: rgba(20, 28, 34, 0.72);
     --piu-modal-foot-border: rgba(255, 255, 255, 0.12);
-    --piu-banner-bg: rgba(34, 52, 60, 0.72);
+    --piu-banner-bg: rgba(24, 32, 38, 0.74);
     --piu-hover-subtle: rgba(255, 255, 255, 0.08);
-    --piu-inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --piu-inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.14);
   }
 }
 #piulink-app *, #piulink-app *::before, #piulink-app *::after { box-sizing: border-box; }
@@ -244,10 +244,14 @@ html, body {
   background: linear-gradient(120deg, #17272d 0%, #242d2c 52%, #1d2528 95%);
   box-shadow: 0 -15px 40px rgba(0, 0, 0, 0.22);
 }
-#piulink-app[data-piu-theme="dark"] .p-status { color: #8ad1ae; }
+#piulink-app[data-piu-theme="dark"] .p-status { color: #4ade80; }
+#piulink-app[data-piu-theme="dark"] .p-dot.online { background: #4ade80; }
+#piulink-app[data-piu-theme="dark"] .p-switch { background: rgba(255, 255, 255, 0.16); }
+#piulink-app[data-piu-theme="dark"] .p-switch:checked { background: var(--piu-primary); }
 #piulink-app[data-piu-theme="dark"] #p-modal,
-#piulink-app[data-piu-theme="dark"] .p-modal-group,
-#piulink-app[data-piu-theme="dark"] .p-hero-card-mobile { background: var(--piu-surface); border-color: var(--piu-glass-edge); }
+#piulink-app[data-piu-theme="dark"] .p-modal-group { background: var(--piu-surface); border-color: var(--piu-glass-edge); }
+#piulink-app[data-piu-theme="dark"] .p-hero-card-mobile,
+#piulink-app[data-piu-theme="dark"] .p-device-group { background: var(--piu-glass); border-color: var(--piu-glass-edge); }
 #piulink-app[data-piu-theme="dark"] .p-field,
 #piulink-app[data-piu-theme="dark"] .p-setting-row select { background: var(--piu-input-bg); border-color: var(--piu-input-border); color: var(--ink); }
 #piulink-app[data-piu-theme="dark"] .p-brand-btn,
@@ -273,10 +277,14 @@ html, body {
     background: linear-gradient(120deg, #17272d 0%, #242d2c 52%, #1d2528 95%);
     box-shadow: 0 -15px 40px rgba(0, 0, 0, 0.22);
   }
-  #piulink-app[data-piu-theme="system"] .p-status { color: #8ad1ae; }
+  #piulink-app[data-piu-theme="system"] .p-status { color: #4ade80; }
+  #piulink-app[data-piu-theme="system"] .p-dot.online { background: #4ade80; }
+  #piulink-app[data-piu-theme="system"] .p-switch { background: rgba(255, 255, 255, 0.16); }
+  #piulink-app[data-piu-theme="system"] .p-switch:checked { background: var(--piu-primary); }
   #piulink-app[data-piu-theme="system"] #p-modal,
-  #piulink-app[data-piu-theme="system"] .p-modal-group,
-  #piulink-app[data-piu-theme="system"] .p-hero-card-mobile { background: var(--piu-surface); border-color: var(--piu-glass-edge); }
+  #piulink-app[data-piu-theme="system"] .p-modal-group { background: var(--piu-surface); border-color: var(--piu-glass-edge); }
+  #piulink-app[data-piu-theme="system"] .p-hero-card-mobile,
+  #piulink-app[data-piu-theme="system"] .p-device-group { background: var(--piu-glass); border-color: var(--piu-glass-edge); }
   #piulink-app[data-piu-theme="system"] .p-field,
   #piulink-app[data-piu-theme="system"] .p-setting-row select { background: var(--piu-input-bg); border-color: var(--piu-input-border); color: var(--ink); }
   #piulink-app[data-piu-theme="system"] .p-brand-btn,
@@ -529,28 +537,48 @@ html, body {
 #piulink-app .p-primary:hover { background: var(--piu-primary-hover); }
 .p-mobile-bottom-bar {
   display: grid;
-  grid-template-columns: 1.25fr 1fr;
+  grid-template-columns: 1fr 1fr;
   gap: 12px;
   padding-top: 6px;
+}
+.p-mobile-bottom-bar .p-btn {
+  min-height: 44px;
+  border-radius: 999px;
+}
+@media (min-width: 640px) {
+  .p-mobile-bottom-bar {
+    display: flex;
+    justify-content: center;
+    gap: 12px;
+  }
+  .p-mobile-bottom-bar .p-btn {
+    min-width: 128px;
+    padding: 10px 20px;
+  }
 }
 .p-mobile-feedback-row {
   display: flex;
   justify-content: center;
-  padding-top: 10px;
+  padding-top: 4px;
 }
 .p-feedback-pill {
-  min-height: 34px !important;
-  padding: 6px 14px !important;
+  min-height: 32px !important;
+  padding: 5px 14px !important;
   border-radius: 999px !important;
-  font-size: 12.5px !important;
+  font-size: 12px !important;
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
   color: var(--muted) !important;
 }
 .p-hero-card-mobile {
-  padding: 20px 18px 22px;
-  border-radius: 22px;
+  padding: 20px 20px 22px;
+  border-radius: 20px;
   background: var(--piu-glass);
   border: 1px solid var(--piu-glass-edge);
-  box-shadow: var(--piu-shadow);
+  -webkit-backdrop-filter: blur(var(--piu-blur)) saturate(120%);
+  backdrop-filter: blur(var(--piu-blur)) saturate(120%);
+  box-shadow: var(--piu-inset-highlight), var(--piu-shadow);
 }
 #piulink-app .p-secondary {
   background: var(--piu-card-bg);
@@ -721,6 +749,13 @@ html, body {
 .p-device-group {
   display: flex;
   flex-direction: column;
+  padding: 4px 14px;
+  border-radius: 20px;
+  background: var(--piu-glass);
+  border: 1px solid var(--piu-glass-edge);
+  -webkit-backdrop-filter: blur(var(--piu-blur)) saturate(120%);
+  backdrop-filter: blur(var(--piu-blur)) saturate(120%);
+  box-shadow: var(--piu-inset-highlight), var(--piu-shadow-soft);
 }
 .p-device-row {
   display: flex; align-items: center; gap: 10px;
@@ -1226,7 +1261,7 @@ html, body {
 </style>
 </head>
 <body>
-<div id="piulink-app">
+<div id="piulink-app" data-piu-theme="dark">
   <div id="p-stage">
     <div class="p-wallpaper" aria-hidden="true">
       <div class="p-wallpaper-fold p-fold-cool"></div>
@@ -1273,6 +1308,7 @@ const PIULINK_MARK = `<svg viewBox="0 0 1024 1024" fill="none" style="width:100%
 function ico(name, size = 18, cls = '') {
   const paths = {
     plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+    cog: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
     sliders: '<path d="M10 5H3"/><path d="M12 19H3"/><path d="M14 3v4"/><path d="M16 17v4"/><path d="M21 12h-9"/><path d="M21 19h-5"/><path d="M21 5h-7"/><path d="M8 10v4"/><path d="M8 12H3"/>',
     monitor: '<rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>',
     arrowUpRight: '<path d="M7 7h10v10"/><path d="M7 17 17 7"/>',
@@ -1335,6 +1371,7 @@ const state = {
     videoFormat: 'auto',
     hdr: false,
     perfOverlay: false,
+    theme: 'dark',
     transparent: true,
     reducedMotion: false,
     customPort: 0,
@@ -1649,7 +1686,7 @@ function renderHome() {
       </div>
       ${othersHtml}
       <div class="p-mobile-bottom-bar">
-        <button class="p-btn p-primary pl-interactive" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新连接</span></button>
+        <button class="p-btn p-secondary pl-interactive" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新连接</span></button>
         <button class="p-btn p-secondary pl-interactive" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫一扫</span></button>
       </div>
       <div class="p-mobile-feedback-row">
@@ -1751,11 +1788,11 @@ function getMobileTheme() {
   if (state.settings && ['light', 'dark', 'system'].includes(state.settings.theme)) {
     return state.settings.theme;
   }
-  try { return localStorage.getItem('piulink_theme') || 'light'; } catch (e) { return 'light'; }
+  try { return localStorage.getItem('piulink_theme') || 'dark'; } catch (e) { return 'dark'; }
 }
 
 function setMobileTheme(val) {
-  const next = ['light', 'dark', 'system'].includes(val) ? val : 'light';
+  const next = ['light', 'dark', 'system'].includes(val) ? val : 'dark';
   state.settings.theme = next;
   try { localStorage.setItem('piulink_theme', next); } catch (e) {}
   if (native() && typeof native().setPref === 'function') {
@@ -2519,7 +2556,7 @@ document.addEventListener('click', function (e) {
 
 document.getElementById('brand-logo').innerHTML = PIULINK_MARK;
 document.getElementById('ico-top-plus').innerHTML = ico('plus', 17);
-document.getElementById('ico-top-settings').innerHTML = ico('sliders', 17);
+document.getElementById('ico-top-settings').innerHTML = ico('cog', 17);
 loadSettingsFromNative();
 applyThemeFlags();
 renderHome();
