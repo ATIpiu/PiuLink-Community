@@ -114,15 +114,22 @@ public final class TouchDialog extends AlertDialog.Builder {
     }
 
     public static void positionOnStreamLeft(AlertDialog dialog, android.app.Activity activity) {
+        positionOnStreamRight(dialog, activity);
+    }
+
+    public static void positionOnStreamRight(AlertDialog dialog, android.app.Activity activity) {
         Window window = dialog.getWindow();
         if (window == null) return;
         int available = activity.getWindow().getDecorView().getWidth();
         if (available <= 0) available = activity.getResources().getDisplayMetrics().widthPixels;
+        boolean tablet = activity.getResources().getConfiguration().smallestScreenWidthDp >= 600;
+        float ratio = tablet ? 0.42f : 0.46f;
+        int maxW = dp(activity, tablet ? 520 : 440);
         android.view.WindowManager.LayoutParams bounds = window.getAttributes();
-        bounds.width = Math.min(Math.max(1, available - dp(activity, 16)),
-                Math.min(dp(activity, 420), Math.max(dp(activity, 296), Math.round(available * .36f))));
-        bounds.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
-        bounds.x = dp(activity, 12);
+        bounds.width = Math.min(Math.max(1, available - dp(activity, 24)),
+                Math.min(maxW, Math.max(dp(activity, 300), Math.round(available * ratio))));
+        bounds.gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
+        bounds.x = dp(activity, 14);
         bounds.dimAmount = .28f;
         window.setAttributes(bounds);
     }

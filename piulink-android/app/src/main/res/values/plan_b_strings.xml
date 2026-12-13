@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_filter_all">All</string>
+    <string name="settings_filter_display">Display</string>
+    <string name="settings_filter_input">Input</string>
+    <string name="settings_filter_audio">Audio</string>
+    <string name="settings_quick_bitrate_auto">Auto</string>
+    <string name="settings_quick_bitrate_fixed">Fixed</string>
+    <string name="settings_quick_host_audio">Play audio on PC too</string>
+    <string name="stream_toast_applied">Applied · %1$s</string>
+    <string name="stream_toast_bitrate_applied">Bitrate set to %1$.0f Mbps</string>
+    <string name="stream_toast_touch_trackpad">Touch mode · Trackpad</string>
+    <string name="stream_toast_touch_direct">Touch mode · Direct touch</string>
+    <string name="stream_toast_cursor_on">Local cursor · On</string>
+    <string name="stream_toast_cursor_off">Local cursor · Off</string>
+    <string name="stream_toast_perf_on">Performance HUD · On</string>
+    <string name="stream_toast_perf_off">Performance HUD · Off</string>
+    <string name="stream_toast_warnings_on">Network alerts · On</string>
+    <string name="stream_toast_warnings_off">Network alerts · Off</string>
+    <string name="stream_toast_vkeys_on">Virtual keys · On</string>
+    <string name="stream_toast_vkeys_off">Virtual keys · Off</string>
+    <string name="stream_toast_pip_on">Auto PiP · On</string>
+    <string name="stream_toast_pip_off">Auto PiP · Off</string>
+    <string name="stream_toast_mic_on">Microphone · Active</string>
+    <string name="stream_toast_mic_off">Microphone · Muted</string>
+    <string name="stream_toast_fps_applied">Frame rate · %1$d FPS</string>
+    <string name="stream_toast_display_applied">Display updated · %1$dx%2$d</string>
+    <string name="stream_hot_apply_badge">Live · No Disconnect</string>
+</resources>

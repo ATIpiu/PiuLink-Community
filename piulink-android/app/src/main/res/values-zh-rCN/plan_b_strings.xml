@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_filter_all">全部</string>
+    <string name="settings_filter_display">画面</string>
+    <string name="settings_filter_input">输入</string>
+    <string name="settings_filter_audio">声音</string>
+    <string name="settings_quick_bitrate_auto">自动码率</string>
+    <string name="settings_quick_bitrate_fixed">固定码率</string>
+    <string name="settings_quick_host_audio">电脑同时发声</string>
+    <string name="stream_toast_applied">已热生效 · %1$s</string>
+    <string name="stream_toast_bitrate_applied">码率已热切 · %1$.0f Mbps</string>
+    <string name="stream_toast_touch_trackpad">触控模式 · 触控板</string>
+    <string name="stream_toast_touch_direct">触控模式 · 直接触控</string>
+    <string name="stream_toast_cursor_on">本地指针 · 已开启</string>
+    <string name="stream_toast_cursor_off">本地指针 · 已关闭</string>
+    <string name="stream_toast_perf_on">性能监控 HUD · 已开启</string>
+    <string name="stream_toast_perf_off">性能监控 HUD · 已关闭</string>
+    <string name="stream_toast_warnings_on">弱网提示 · 已开启</string>
+    <string name="stream_toast_warnings_off">弱网提示 · 已关闭</string>
+    <string name="stream_toast_vkeys_on">虚拟按键 · 已开启</string>
+    <string name="stream_toast_vkeys_off">虚拟按键 · 已关闭</string>
+    <string name="stream_toast_pip_on">自动画中画 · 已开启</string>
+    <string name="stream_toast_pip_off">自动画中画 · 已关闭</string>
+    <string name="stream_toast_mic_on">远程麦克风 · 已开启</string>
+    <string name="stream_toast_mic_off">远程麦克风 · 已关闭</string>
+    <string name="stream_toast_fps_applied">帧率已热切 · %1$d FPS</string>
+    <string name="stream_toast_display_applied">显示已热切 · %1$dx%2$d</string>
+    <string name="stream_hot_apply_badge">实时热生效 · 不断连</string>
+</resources>

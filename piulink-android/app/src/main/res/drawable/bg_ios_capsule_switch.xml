@@ -5,14 +5,14 @@
         <layer-list>
             <item>
                 <shape android:shape="rectangle">
-                    <size android:width="42dp" android:height="24dp" />
+                    <size android:width="42dp" android:height="22dp" />
                     <corners android:radius="999dp" />
                     <solid android:color="@color/airbuddy_switch_on_disabled" />
                 </shape>
             </item>
-            <item android:left="20dp" android:top="2dp" android:right="2dp" android:bottom="2dp">
+            <item android:left="22dp" android:top="2dp" android:right="2dp" android:bottom="2dp">
                 <shape android:shape="oval">
-                    <size android:width="20dp" android:height="20dp" />
+                    <size android:width="18dp" android:height="18dp" />
                     <solid android:color="#99FFFFFF" />
                 </shape>
             </item>
@@ -24,53 +24,53 @@
         <layer-list>
             <item>
                 <shape android:shape="rectangle">
-                    <size android:width="42dp" android:height="24dp" />
+                    <size android:width="42dp" android:height="22dp" />
                     <corners android:radius="999dp" />
                     <solid android:color="@color/airbuddy_switch_off_disabled" />
                 </shape>
             </item>
-            <item android:left="2dp" android:top="2dp" android:right="20dp" android:bottom="2dp">
+            <item android:left="2dp" android:top="2dp" android:right="22dp" android:bottom="2dp">
                 <shape android:shape="oval">
-                    <size android:width="20dp" android:height="20dp" />
-                    <solid android:color="#779E9FA7" />
+                    <size android:width="18dp" android:height="18dp" />
+                    <solid android:color="#778DA1B0" />
                 </shape>
             </item>
         </layer-list>
     </item>
 
-    <!-- Checked & Enabled (AirBuddy Apple Emerald #30D158) -->
+    <!-- Checked & Enabled (Plan B Glacier Accent #8EC5D0 / Light #234B53) -->
     <item android:state_checked="true">
         <layer-list>
             <item>
                 <shape android:shape="rectangle">
-                    <size android:width="42dp" android:height="24dp" />
+                    <size android:width="42dp" android:height="22dp" />
                     <corners android:radius="999dp" />
-                    <solid android:color="@color/piulink_success" />
+                    <solid android:color="@color/piulink_blue" />
                 </shape>
             </item>
-            <item android:left="20dp" android:top="2dp" android:right="2dp" android:bottom="2dp">
+            <item android:left="22dp" android:top="2dp" android:right="2dp" android:bottom="2dp">
                 <shape android:shape="oval">
-                    <size android:width="20dp" android:height="20dp" />
-                    <solid android:color="#FFFFFFFF" />
+                    <size android:width="18dp" android:height="18dp" />
+                    <solid android:color="@color/piulink_on_accent" />
                 </shape>
             </item>
         </layer-list>
     </item>
 
-    <!-- Unchecked & Enabled (#32343A Frosted Track) -->
+    <!-- Unchecked & Enabled (Frosted Track) -->
     <item>
         <layer-list>
             <item>
                 <shape android:shape="rectangle">
-                    <size android:width="42dp" android:height="24dp" />
+                    <size android:width="42dp" android:height="22dp" />
                     <corners android:radius="999dp" />
                     <solid android:color="@color/airbuddy_switch_off" />
                     <stroke android:width="1dp" android:color="@color/airbuddy_glass_rim_subtle" />
                 </shape>
             </item>
-            <item android:left="2dp" android:top="2dp" android:right="20dp" android:bottom="2dp">
+            <item android:left="2dp" android:top="2dp" android:right="22dp" android:bottom="2dp">
                 <shape android:shape="oval">
-                    <size android:width="20dp" android:height="20dp" />
+                    <size android:width="18dp" android:height="18dp" />
                     <solid android:color="#FFFFFFFF" />
                 </shape>
             </item>

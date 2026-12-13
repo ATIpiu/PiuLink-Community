@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_filter_all">全部</string>
+    <string name="settings_filter_display">畫面</string>
+    <string name="settings_filter_input">輸入</string>
+    <string name="settings_filter_audio">聲音</string>
+    <string name="settings_quick_bitrate_auto">自動碼率</string>
+    <string name="settings_quick_bitrate_fixed">固定碼率</string>
+    <string name="settings_quick_host_audio">電腦同時發聲</string>
+    <string name="stream_toast_applied">已即時生效 · %1$s</string>
+    <string name="stream_toast_bitrate_applied">碼率已熱切換 · %1$.0f Mbps</string>
+    <string name="stream_toast_touch_trackpad">觸控模式 · 觸控板</string>
+    <string name="stream_toast_touch_direct">觸控模式 · 直接觸控</string>
+    <string name="stream_toast_cursor_on">本地游標 · 已開啟</string>
+    <string name="stream_toast_cursor_off">本地游標 · 已關閉</string>
+    <string name="stream_toast_perf_on">效能監控 HUD · 已開啟</string>
+    <string name="stream_toast_perf_off">效能監控 HUD · 已關閉</string>
+    <string name="stream_toast_warnings_on">弱網提示 · 已開啟</string>
+    <string name="stream_toast_warnings_off">弱網提示 · 已關閉</string>
+    <string name="stream_toast_vkeys_on">虛擬按鍵 · 已開啟</string>
+    <string name="stream_toast_vkeys_off">虛擬按鍵 · 已關閉</string>
+    <string name="stream_toast_pip_on">自動子母畫面 · 已開啟</string>
+    <string name="stream_toast_pip_off">自動子母畫面 · 已關閉</string>
+    <string name="stream_toast_mic_on">遠端麥克風 · 已開啟</string>
+    <string name="stream_toast_mic_off">遠端麥克風 · 已關閉</string>
+    <string name="stream_toast_fps_applied">幀率已熱切換 · %1$d FPS</string>
+    <string name="stream_toast_display_applied">顯示已熱切換 · %1$dx%2$d</string>
+    <string name="stream_hot_apply_badge">即時熱生效 · 不斷線</string>
+</resources>

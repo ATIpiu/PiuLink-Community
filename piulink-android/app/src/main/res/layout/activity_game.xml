@@ -114,6 +114,28 @@
         android:padding="1dp"
         android:visibility="gone" />
 
+    <TextView
+        android:id="@+id/streamToastPill"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="14dp"
+        android:minHeight="34dp"
+        android:gravity="center"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        android:paddingTop="6dp"
+        android:paddingBottom="6dp"
+        android:background="@drawable/bg_plan_b_toast_pill"
+        android:textColor="@color/plan_b_stream_text_primary"
+        android:textSize="13sp"
+        android:fontFamily="sans-serif-medium"
+        android:elevation="20dp"
+        android:clickable="false"
+        android:focusable="false"
+        android:importantForAccessibility="no"
+        android:visibility="gone" />
+
     <View
         android:id="@+id/streamOverlayScrim"
         android:layout_width="match_parent"
@@ -127,47 +149,63 @@
         android:id="@+id/streamMenuPanel"
         android:layout_width="@dimen/stream_menu_fallback_width"
         android:layout_height="match_parent"
-        android:layout_gravity="left|center_vertical"
-        android:layout_marginTop="12dp"
-        android:layout_marginBottom="12dp"
+        android:layout_gravity="right|center_vertical"
+        android:layout_marginTop="14dp"
+        android:layout_marginBottom="14dp"
+        android:layout_marginRight="14dp"
         android:background="@drawable/bg_stream_menu_panel"
         android:clickable="true"
+        android:clipToOutline="true"
         android:clipToPadding="false"
-        android:elevation="12dp"
+        android:elevation="16dp"
         android:orientation="vertical"
         android:paddingStart="18dp"
-        android:paddingTop="20dp"
+        android:paddingTop="18dp"
         android:paddingEnd="18dp"
-        android:paddingBottom="20dp"
+        android:paddingBottom="16dp"
         android:visibility="gone">
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="8dp"
+            android:layout_marginBottom="10dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
-            <TextView
-                android:id="@+id/streamMenuTitle"
+            <LinearLayout
                 android:layout_width="0dp"
-                android:layout_weight="1"
                 android:layout_height="wrap_content"
-                android:text="@string/stream_menu_title"
-                android:textColor="#FFFFFFFF"
-                android:textSize="22sp"
-                android:textStyle="bold" />
+                android:layout_weight="1"
+                android:orientation="vertical">
+                <TextView
+                    android:id="@+id/streamMenuTitle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/stream_menu_title"
+                    android:textColor="@color/plan_b_stream_text_primary"
+                    android:fontFamily="sans-serif-medium"
+                    android:textSize="19sp" />
+                <TextView
+                    android:id="@+id/streamMenuHotBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:text="@string/stream_hot_apply_badge"
+                    android:textColor="@color/plan_b_stream_ok"
+                    android:fontFamily="sans-serif-medium"
+                    android:textSize="11.5sp" />
+            </LinearLayout>
             <Button
                 android:id="@+id/streamMenuClose"
-                android:layout_width="38dp"
-                android:layout_height="38dp"
-                android:minWidth="38dp"
-                android:minHeight="38dp"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:minWidth="36dp"
+                android:minHeight="36dp"
                 android:padding="0dp"
                 android:background="@drawable/bg_stream_action"
                 android:contentDescription="@string/screen_close_panel"
                 android:text="×"
-                android:textColor="#E6E8EF"
-                android:textSize="19sp" />
+                android:textColor="@color/plan_b_stream_text_primary"
+                android:textSize="18sp" />
         </LinearLayout>
 
         <HorizontalScrollView

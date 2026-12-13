@@ -264,6 +264,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private ScrollView streamMenuScroll;
     private View streamMenuClose;
     private View streamMenuExit;
+    private TextView streamToastPill;
+    private final Runnable hideStreamToastRunnable = this::hideStreamToast;
     private LinearLayout streamDisplayContent;
     private MonitorSelection.StreamDisplayAttachment streamDisplayAttachment;
     private TextView localCursorMenuButton;
@@ -2517,7 +2519,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private android.widget.Switch addStreamSwitch(LinearLayout page, int label, boolean checked) {
         android.widget.Switch toggle = new android.widget.Switch(this);
         toggle.setText(label);
-        toggle.setTextColor(0xFFF4F4F6);
+        toggle.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
         toggle.setTextSize(15f);
         toggle.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         toggle.setMinHeight(dpToPixels(48));
@@ -2768,19 +2770,27 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             performanceOverlayView.setLayoutParams(statsParams);
         }
 
-        int leftWidth = Math.min(windowWidth, clampPixels(Math.round(windowWidth * 0.34f),
-                dpToPixels(296), dpToPixels(388)));
+        boolean isTablet = getResources().getConfiguration().smallestScreenWidthDp >= 600;
+        int drawerMargin = dpToPixels(isTablet ? 16 : 12);
+        float drawerRatio = isTablet ? 0.42f : 0.46f;
+        int drawerWidth = Math.min(Math.max(1, windowWidth - drawerMargin * 2),
+                clampPixels(Math.round(windowWidth * drawerRatio),
+                        dpToPixels(isTablet ? 360 : 296),
+                        dpToPixels(isTablet ? 520 : 440)));
         int rightWidth = clampPixels(Math.round(windowWidth * 0.18f),
                 dpToPixels(150), dpToPixels(210));
         int verticalMargin = clampPixels(Math.round(windowHeight * 0.02f),
                 dpToPixels(6), dpToPixels(24));
 
-        FrameLayout.LayoutParams leftParams = (FrameLayout.LayoutParams)
+        FrameLayout.LayoutParams drawerParams = (FrameLayout.LayoutParams)
                 streamMenuPanel.getLayoutParams();
-        leftParams.width = leftWidth;
-        leftParams.topMargin = verticalMargin;
-        leftParams.bottomMargin = verticalMargin;
-        streamMenuPanel.setLayoutParams(leftParams);
+        drawerParams.gravity = android.view.Gravity.RIGHT | android.view.Gravity.CENTER_VERTICAL;
+        drawerParams.width = drawerWidth;
+        drawerParams.topMargin = drawerMargin;
+        drawerParams.bottomMargin = drawerMargin;
+        drawerParams.rightMargin = drawerMargin;
+        drawerParams.leftMargin = 0;
+        streamMenuPanel.setLayoutParams(drawerParams);
 
         FrameLayout.LayoutParams rightParams = (FrameLayout.LayoutParams)
                 shortcutRail.getLayoutParams();
@@ -2789,9 +2799,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         rightParams.bottomMargin = verticalMargin;
         shortcutRail.setLayoutParams(rightParams);
 
-        int leftInset = clampPixels(Math.round(leftWidth * 0.055f),
-                dpToPixels(10), dpToPixels(20));
-        streamMenuPanel.setPadding(leftInset, dpToPixels(12), leftInset, dpToPixels(8));
+        int drawerInset = clampPixels(Math.round(drawerWidth * 0.045f),
+                dpToPixels(14), dpToPixels(20));
+        streamMenuPanel.setPadding(drawerInset, dpToPixels(16), drawerInset, dpToPixels(14));
         int rightInset = clampPixels(Math.round(rightWidth * 0.05f),
                 dpToPixels(6), dpToPixels(12));
         shortcutRail.setPadding(rightInset, dpToPixels(10), rightInset, dpToPixels(8));
@@ -3362,8 +3372,18 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         streamMenuScroll = findViewById(R.id.streamMenuScroll);
         streamMenuClose = findViewById(R.id.streamMenuClose);
         streamMenuHandle = findViewById(R.id.streamMenuHandle);
+        streamToastPill = findViewById(R.id.streamToastPill);
 
-        // The panel stays on the physical left while its content follows reading order.
+        TextView hotBadge = findViewById(R.id.streamMenuHotBadge);
+        if (hotBadge != null) {
+            android.graphics.drawable.GradientDrawable badgeBg = new android.graphics.drawable.GradientDrawable();
+            badgeBg.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_ok_bg));
+            badgeBg.setCornerRadius(dpToPixels(999));
+            hotBadge.setBackground(badgeBg);
+            hotBadge.setPadding(dpToPixels(8), dpToPixels(2), dpToPixels(8), dpToPixels(2));
+        }
+
+        // The Plan B drawer floats on the physical right while its content follows reading order.
         Locale locale = UiHelper.currentLocale(this);
         streamMenuPanel.setLayoutDirection(android.text.TextUtils.getLayoutDirectionFromLocale(locale));
         setupStreamMenuTabs(findViewById(R.id.streamMenuTabs));
@@ -3405,8 +3425,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     virtualKeyOverlay != null && virtualKeyOverlay.isEnabled());
             virtualKeysMenuButton.setOnClickListener(view -> {
                 if (virtualKeyOverlay != null) {
-                    virtualKeyOverlay.setEnabled(!virtualKeyOverlay.isEnabled());
+                    boolean next = !virtualKeyOverlay.isEnabled();
+                    virtualKeyOverlay.setEnabled(next);
                     updateStreamMenuSettingStates();
+                    showStreamToast(getString(next ? R.string.stream_toast_vkeys_on : R.string.stream_toast_vkeys_off));
                 }
             });
             virtualKeysEditMenuButton = addStreamMenuButton(input, R.drawable.ic_settings,
@@ -3458,6 +3480,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             prefConfig.disableWarnings = !enabled;
             layoutPrefs.edit().putBoolean("checkbox_disable_warnings", !enabled).apply();
             updateConnectionWarning();
+            showStreamToast(getString(enabled ? R.string.stream_toast_warnings_on : R.string.stream_toast_warnings_off));
         });
         String peer = getIntent().getStringExtra(EXTRA_HOST);
         if (NetHelper.isActiveNetworkVpn(this) && com.limelight.computers.DirectInviteTunnel.isEndpoint(peer)) {
@@ -3535,9 +3558,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private void setupStreamMenuTabs(LinearLayout tabs) {
         float density = getResources().getDisplayMetrics().density;
         android.graphics.drawable.GradientDrawable track = new android.graphics.drawable.GradientDrawable();
-        track.setColor(0xFF141519);
+        track.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_control));
         track.setCornerRadius(999f * density);
-        track.setStroke(Math.max(1, Math.round(density)), 0xFF282A31);
+        track.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(this, R.color.plan_b_stream_hairline));
         tabs.setBackground(track);
         int pad = dpToPixels(3);
         tabs.setPadding(pad, pad, pad, pad);
@@ -3593,14 +3616,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         boolean changed = selected != selectedStreamTab;
         selectedStreamTab = selected;
         float density = getResources().getDisplayMetrics().density;
+        int accentColor = ContextCompat.getColor(this, R.color.plan_b_stream_accent);
+        int onAccentColor = ContextCompat.getColor(this, R.color.plan_b_stream_on_accent);
+        int mutedColor = ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary);
         for (StreamMenuTab tab : StreamMenuTab.values()) {
             boolean active = tab == selected;
             TextView button = streamTabButtons[tab.ordinal()];
             button.setSelected(active);
-            button.setTextColor(active ? 0xFF121316 : 0xFF989CA8);
+            button.setTextColor(active ? onAccentColor : mutedColor);
             if (active) {
                 android.graphics.drawable.GradientDrawable pill = new android.graphics.drawable.GradientDrawable();
-                pill.setColor(0xFFF2F3F7);
+                pill.setColor(accentColor);
                 pill.setCornerRadius(999f * density);
                 button.setBackground(pill);
             } else {
@@ -3651,6 +3677,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (prefConfig.touchscreenTrackpad == trackpad) return;
         layoutPrefs.edit().putBoolean("checkbox_touchscreen_trackpad", trackpad).apply();
         applyTouchMode(trackpad);
+        showStreamToast(getString(trackpad ? R.string.stream_toast_touch_trackpad : R.string.stream_toast_touch_direct));
     }
 
     private void applyTouchMode(boolean trackpad) {
@@ -3792,8 +3819,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     manualStreamBitrateKbps = restore ? 0 : target;
                     lastRequestedNetworkBitrate = restore && autoBitrateSession != null ? target : 0;
                     LimeLog.info("Sidebar confirmed bitrate " + target + " Kbps");
-                    Toast.makeText(Game.this, getString(R.string.stream_bitrate_value, target / 1000f), Toast.LENGTH_SHORT).show();
-                } else Toast.makeText(Game.this, R.string.stream_bitrate_failed, Toast.LENGTH_SHORT).show();
+                    showStreamToast(getString(R.string.stream_toast_bitrate_applied, target / 1000f));
+                } else showStreamToast(getString(R.string.stream_bitrate_failed));
                 refreshStreamBitrateLabel();
             }
         }, 200);
@@ -3808,13 +3835,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         TextView button = new TextView(this);
         button.setText(textResource);
         android.graphics.drawable.Drawable icon = getDrawable(iconResource).mutate();
-        icon.setTint(ContextCompat.getColor(Game.this, R.color.home_device_action));
+        icon.setTint(ContextCompat.getColor(Game.this, R.color.plan_b_stream_accent));
         button.setCompoundDrawablesRelativeWithIntrinsicBounds(icon, null, null, null);
         button.setCompoundDrawablePadding(dpToPixels(12));
         button.setContentDescription(getString(textResource));
-        button.setTextColor(0xFFFFFFFF);
+        button.setTextColor(ContextCompat.getColor(Game.this, R.color.plan_b_stream_text_primary));
         if (textResource == R.string.stream_tab_exit) {
-            int color = ContextCompat.getColor(Game.this, R.color.piulink_danger);
+            int color = ContextCompat.getColor(Game.this, R.color.plan_b_stream_danger);
             icon.setTint(color);
             button.setTextColor(color);
         }
@@ -3886,6 +3913,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 Surface surface = streamView.getHolder().getSurface();
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface.isValid())
                     surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+                showStreamToast(getString(R.string.stream_toast_fps_applied, fps));
             }
             @Override
             public void superScreenSwitched(boolean superScreen, int width, int height, int fps) {
@@ -3893,6 +3921,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 if (width > 0 && height > 0) {
                     onVideoSizeRendered(width, height);
                     onLiveCaptureChanged(width, height);
+                    showStreamToast(getString(R.string.stream_toast_display_applied, width, height));
                 }
                 if (fps > 0) applied(fps);
             }
@@ -4072,6 +4101,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 .putBoolean("checkbox_local_cursor", enabled).apply();
         updateLocalCursor(enabled);
         updateStreamMenuSettingStates();
+        showStreamToast(getString(enabled ? R.string.stream_toast_cursor_on : R.string.stream_toast_cursor_off));
     }
 
     private void setPerformanceOverlayEnabled(boolean enabled) {
@@ -4080,6 +4110,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 .putBoolean("checkbox_enable_perf_overlay", enabled).apply();
         performanceOverlayView.setVisibility(enabled ? View.VISIBLE : View.GONE);
         updateStreamMenuSettingStates();
+        showStreamToast(getString(enabled ? R.string.stream_toast_perf_on : R.string.stream_toast_perf_off));
     }
 
     private void setPipEnabled(boolean enabled) {
@@ -4091,6 +4122,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
         updatePipAutoEnter();
         updateStreamMenuSettingStates();
+        showStreamToast(getString(enabled ? R.string.stream_toast_pip_on : R.string.stream_toast_pip_off));
     }
 
     private void updateStreamMenuSettingStates() {
@@ -4142,14 +4174,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             streamView.invalidateInputSession();
         }
         syncKeyboardOwner();
-        int travel = streamMenuPanel.getWidth() > 0 ? streamMenuPanel.getWidth() : dpToPixels(300);
+        int travel = (streamMenuPanel.getWidth() > 0 ? streamMenuPanel.getWidth() : dpToPixels(360)) + dpToPixels(24);
+        android.view.animation.Interpolator drawerEase = Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP
+                ? new android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f)
+                : new DecelerateInterpolator();
         if (open) {
             if (shortcutRailOpen) setShortcutRailOpen(false, false);
             streamMenuHandle.setVisibility(View.GONE);
             streamMenuPanel.setVisibility(View.VISIBLE);
-            streamMenuPanel.setTranslationX(animate ? -travel : 0);
-            streamMenuPanel.animate().translationX(0).setDuration(animate ? 180 : 0)
-                    .setInterpolator(new DecelerateInterpolator()).start();
+            streamMenuPanel.setTranslationX(animate ? travel : 0);
+            streamMenuPanel.animate().translationX(0).setDuration(animate ? 220 : 0)
+                    .setInterpolator(drawerEase).start();
             attachStreamDisplayControls();
             revealStreamMenuTab(!streamMenuPanel.isInTouchMode());
             updateStreamOverlayScrim();
@@ -4159,8 +4194,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         detachStreamDisplayControls();
         if (streamMenuPanel.hasFocus()) streamView.requestFocus();
         if (animate && streamMenuPanel.getVisibility() == View.VISIBLE) {
-            streamMenuPanel.animate().translationX(-travel).setDuration(160)
-                    .setInterpolator(new DecelerateInterpolator()).withEndAction(() -> {
+            streamMenuPanel.animate().translationX(travel).setDuration(180)
+                    .setInterpolator(drawerEase).withEndAction(() -> {
                         streamMenuPanel.setVisibility(View.GONE);
                         streamMenuPanel.setTranslationX(0);
                         if (!isHidingOverlays) streamMenuHandle.setVisibility(View.VISIBLE);
@@ -4172,6 +4207,43 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             if (!isHidingOverlays) streamMenuHandle.setVisibility(View.VISIBLE);
         }
         updateStreamOverlayScrim();
+    }
+
+    /** Plan B non-blocking 2.2s top toast pill for live hot-apply feedback. */
+    private void showStreamToast(CharSequence message) {
+        if (streamToastPill == null || message == null || message.length() == 0 || isFinishing() || isDestroyed()) {
+            return;
+        }
+        streamToastPill.removeCallbacks(hideStreamToastRunnable);
+        streamToastPill.animate().cancel();
+        streamToastPill.setText(message);
+        streamToastPill.setVisibility(View.VISIBLE);
+        streamToastPill.setAlpha(0f);
+        streamToastPill.setTranslationY(-dpToPixels(18));
+        streamToastPill.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(180)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
+        streamToastPill.postDelayed(hideStreamToastRunnable, 2200L);
+    }
+
+    private void hideStreamToast() {
+        if (streamToastPill == null || streamToastPill.getVisibility() != View.VISIBLE) return;
+        streamToastPill.animate().cancel();
+        streamToastPill.animate()
+                .alpha(0f)
+                .translationY(-dpToPixels(12))
+                .setDuration(180)
+                .setInterpolator(new DecelerateInterpolator())
+                .withEndAction(() -> {
+                    if (streamToastPill != null) {
+                        streamToastPill.setVisibility(View.GONE);
+                        streamToastPill.setTranslationY(0f);
+                    }
+                })
+                .start();
     }
 
     private void enterBackgroundFromMenu() {

@@ -93,7 +93,7 @@ public final class SessionDisplayControls {
         };
         panel.setOrientation(LinearLayout.VERTICAL);
         status = new TextView(activity);
-        status.setTextColor(ContextCompat.getColor(activity, R.color.home_muted));
+        status.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_secondary));
         status.setTextSize(14);
         status.setPadding(0, dp(6), 0, dp(8));
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -114,7 +114,7 @@ public final class SessionDisplayControls {
         headerRow.setPaddingRelative(dp(4), dp(8), dp(2), dp(6));
         TextView sectionLabel = new TextView(activity);
         sectionLabel.setText(activity.getString(R.string.session_displays));
-        sectionLabel.setTextColor(ContextCompat.getColor(activity, R.color.home_muted));
+        sectionLabel.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_secondary));
         sectionLabel.setTextSize(12.5f);
         sectionLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         headerRow.addView(sectionLabel, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -123,7 +123,7 @@ public final class SessionDisplayControls {
         refreshButton.setText(activity.getString(R.string.monitor_refresh));
         refreshButton.setAllCaps(false);
         refreshButton.setTextSize(12f);
-        refreshButton.setTextColor(ContextCompat.getColor(activity, R.color.home_ink));
+        refreshButton.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_primary));
         refreshButton.setMinHeight(dp(28));
         refreshButton.setMinimumHeight(dp(28));
         refreshButton.setMinWidth(0);
@@ -131,9 +131,9 @@ public final class SessionDisplayControls {
         refreshButton.setPaddingRelative(dp(11), dp(2), dp(11), dp(2));
         refreshButton.setStateListAnimator(null);
         android.graphics.drawable.GradientDrawable refreshBg = new android.graphics.drawable.GradientDrawable();
-        refreshBg.setColor(0xFF1E2026);
+        refreshBg.setColor(ContextCompat.getColor(activity, R.color.plan_b_stream_control));
         refreshBg.setCornerRadius(dp(999));
-        refreshBg.setStroke(Math.max(1, dp(1)), 0xFF31343E);
+        refreshBg.setStroke(Math.max(1, dp(1)), ContextCompat.getColor(activity, R.color.plan_b_stream_rim_l2));
         refreshButton.setBackground(refreshBg);
         com.limelight.utils.FluidMotion.installPressSpring(refreshButton);
         refreshButton.setOnClickListener(v -> refresh());
@@ -215,20 +215,20 @@ public final class SessionDisplayControls {
     private int dp(int value) { return Math.round(value * activity.getResources().getDisplayMetrics().density); }
 
     void styleAction(Button button, int icon) {
-        int ink = ContextCompat.getColor(activity, R.color.home_ink);
-        int muted = ContextCompat.getColor(activity, R.color.home_muted);
+        int ink = ContextCompat.getColor(activity, R.color.plan_b_stream_text_primary);
+        int muted = ContextCompat.getColor(activity, R.color.plan_b_stream_text_secondary);
         ColorStateList colors = new ColorStateList(new int[][] {{-android.R.attr.state_enabled}, {}}, new int[] {muted, ink});
         button.setAllCaps(false);
         button.setStateListAnimator(null);
-        button.setMinHeight(dp(48));
-        button.setTextSize(15);
+        button.setMinHeight(dp(46));
+        button.setTextSize(14.5f);
         button.setTextColor(colors);
         button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         button.setPaddingRelative(dp(14), dp(6), dp(14), dp(6));
-        button.setBackgroundResource(R.drawable.bg_home_add);
+        button.setBackgroundResource(R.drawable.bg_stream_action);
         Drawable glyph = activity.getDrawable(icon).mutate();
-        glyph.setTintList(colors);
+        glyph.setTint(ContextCompat.getColor(activity, R.color.plan_b_stream_accent));
         button.setCompoundDrawablesRelativeWithIntrinsicBounds(glyph, null, null, null);
         button.setCompoundDrawablePadding(dp(10));
     }
