@@ -10,6 +10,7 @@ use std::{
         mpsc, Arc, Mutex, Weak,
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use windows_sys::{
@@ -54,6 +55,46 @@ use super::{
 
 // Standard COM interface GUIDs.
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
+const PM_REMOVE: u32 = 0x0001;
+const QS_ALLINPUT: u32 = 0x04FF;
+const ASYNC_DROP_PUMP_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[repr(C)]
+struct Win32Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct Win32Msg {
+    hwnd: *mut c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt: Win32Point,
+    lprivate: u32,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn MsgWaitForMultipleObjects(
+        ncount: u32,
+        phandles: *const *mut c_void,
+        fwaitall: BOOL,
+        dwmilliseconds: u32,
+        dwwakemask: u32,
+    ) -> u32;
+    fn PeekMessageW(
+        lpmsg: *mut Win32Msg,
+        hwnd: *mut c_void,
+        wmsgfiltermin: u32,
+        wmsgfiltermax: u32,
+        wremovemsg: u32,
+    ) -> BOOL;
+    fn TranslateMessage(lpmsg: *const Win32Msg) -> BOOL;
+    fn DispatchMessageW(lpmsg: *const Win32Msg) -> isize;
+}
 const IID_ISEQUENTIALSTREAM: GUID = GUID::from_u128(0x0c733a30_2a1c_11ce_ade5_00aa0044773d);
 const IID_ISTREAM: GUID = GUID::from_u128(0x0000000c_0000_0000_c000_000000000046);
 const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
@@ -895,6 +936,16 @@ impl ComDataObjectHandle {
     pub fn as_raw(&self) -> *mut c_void {
         self.raw
     }
+
+    pub fn is_in_async_operation(&self) -> bool {
+        if self.raw.is_null() {
+            return false;
+        }
+        unsafe {
+            let obj = &*(self.raw.cast::<ComDataObjectObj>());
+            obj.inner.in_operation.load(Ordering::Acquire)
+        }
+    }
 }
 
 impl Drop for ComDataObjectHandle {
@@ -1498,6 +1549,44 @@ pub fn place_virtual_files_on_clipboard(
     })
 }
 
+/// Pumps the current STA message loop until `IDataObjectAsyncCapability::EndOperation`
+/// clears `in_operation`, cancellation is requested, or the safety timeout expires.
+fn pump_async_operation_until_done(
+    data_object: &ComDataObjectHandle,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+) {
+    let started = Instant::now();
+    while data_object.is_in_async_operation() {
+        if cancelled.load(Ordering::Acquire) || started.elapsed() >= timeout {
+            break;
+        }
+        unsafe {
+            let mut msg: Win32Msg = std::mem::zeroed();
+            while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if !data_object.is_in_async_operation()
+            || cancelled.load(Ordering::Acquire)
+            || started.elapsed() >= timeout
+        {
+            break;
+        }
+        let remaining_ms = timeout
+            .saturating_sub(started.elapsed())
+            .min(Duration::from_millis(25))
+            .as_millis() as u32;
+        if remaining_ms == 0 {
+            break;
+        }
+        unsafe {
+            MsgWaitForMultipleObjects(0, ptr::null(), 0, remaining_ms, QS_ALLINPUT);
+        }
+    }
+}
+
 /// Runs a modal OLE `DoDragDrop` loop on the current STA thread.
 pub fn begin_virtual_file_drag_out(
     files: Vec<VirtualFileDescriptor>,
@@ -1508,6 +1597,7 @@ pub fn begin_virtual_file_drag_out(
     let file_count = files.len();
     let data_object = create_virtual_file_data_object(files, Arc::clone(&reader), false)?;
     let cancelled = cancel_flag.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let cancelled_for_pump = Arc::clone(&cancelled);
     let drop_source = ComDropSourceHandle::new(cancelled);
     let mut final_effect: u32 = DROPEFFECT_NONE;
 
@@ -1521,6 +1611,18 @@ pub fn begin_virtual_file_drag_out(
     };
 
     if hr == DRAGDROP_S_DROP {
+        if data_object.is_in_async_operation() {
+            pump_async_operation_until_done(
+                &data_object,
+                &cancelled_for_pump,
+                ASYNC_DROP_PUMP_TIMEOUT,
+            );
+            if cancelled_for_pump.load(Ordering::Acquire) {
+                for idx in 0..file_count {
+                    reader.cancel(idx);
+                }
+            }
+        }
         return Ok(if final_effect != DROPEFFECT_NONE {
             VirtualFileDragOutcome::DroppedCopy
         } else {
@@ -1646,4 +1748,59 @@ pub fn spawn_virtual_file_drag_out(
         result_rx: Mutex::new(Some(rx)),
         thread: Mutex::new(Some(handle)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyReader;
+    impl RangeReader for DummyReader {
+        fn read_range(
+            &self,
+            _file_index: usize,
+            _offset: u64,
+            _length: usize,
+        ) -> Result<Vec<u8>, VirtualFileError> {
+            Ok(vec![])
+        }
+
+        fn cancel(&self, _file_index: usize) {}
+    }
+
+    #[test]
+    fn pump_async_operation_waits_until_end_operation_clears_in_operation() {
+        let _sta = OleStaGuard::enter().unwrap();
+        let files = vec![VirtualFileDescriptor {
+            name: "demo.txt".to_string(),
+            size: 16,
+            mime_type: None,
+            modified_unix_secs: None,
+        }];
+        let data_object =
+            create_virtual_file_data_object(files, Arc::new(DummyReader), false).unwrap();
+        let raw_obj = data_object.as_raw() as usize;
+        unsafe {
+            let obj = &*(raw_obj as *const ComDataObjectObj);
+            obj.inner.in_operation.store(true, Ordering::Release);
+        }
+        assert!(data_object.is_in_async_operation());
+
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            unsafe {
+                let obj = &*(raw_obj as *const ComDataObjectObj);
+                obj.inner.in_operation.store(false, Ordering::Release);
+            }
+        });
+        let cancelled = AtomicBool::new(false);
+        let started = Instant::now();
+        pump_async_operation_until_done(&data_object, &cancelled, Duration::from_secs(2));
+        let elapsed = started.elapsed();
+        closer.join().unwrap();
+
+        assert!(!data_object.is_in_async_operation());
+        assert!(elapsed >= Duration::from_millis(30));
+        assert!(elapsed < Duration::from_secs(1));
+    }
 }

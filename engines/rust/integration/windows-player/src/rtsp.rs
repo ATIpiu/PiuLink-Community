@@ -590,8 +590,10 @@ struct Response {
 impl Response {
     fn parse(message: &[u8], sequence: u32) -> io::Result<Self> {
         let (mut response, body) = Self::parse_header(message, sequence)?;
-        if body.len() != response.body_length()?.unwrap_or(0) {
-            return Err(invalid("RTSP body length does not match its header"));
+        if let Some(expected) = response.body_length()? {
+            if body.len() != expected {
+                return Err(invalid("RTSP body length does not match its header"));
+            }
         }
         response.body.extend_from_slice(body);
         Ok(response)
@@ -1119,5 +1121,21 @@ mod tests {
                 stream.write_all(&record[3..]).unwrap();
             }
         })
+    }
+
+    #[test]
+    fn response_parse_accepts_eof_delimited_body_without_content_length_and_checks_explicit_length()
+    {
+        let eof_describe = b"RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: application/sdp\r\n\r\na=fmtp:97 surround-params=21101\r\n";
+        let parsed = Response::parse(eof_describe, 2).expect("EOF-delimited SDP should parse");
+        assert_eq!(parsed.status, 200);
+        assert_eq!(parsed.body, b"a=fmtp:97 surround-params=21101\r\n");
+
+        let mismatched = b"RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Length: 99\r\n\r\nshort";
+        assert!(Response::parse(mismatched, 2).is_err());
+
+        let exact = b"RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Length: 5\r\n\r\nhello";
+        let parsed_exact = Response::parse(exact, 2).expect("matching Content-Length should parse");
+        assert_eq!(parsed_exact.body, b"hello");
     }
 }

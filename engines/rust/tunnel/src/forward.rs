@@ -320,7 +320,12 @@ async fn read_source_udp(
     raw_out: mpsc::Sender<Vec<u8>>,
 ) {
     let mut packet = vec![0u8; 65535];
-    while let Ok((len, origin)) = proxy.socket.recv_from(&mut packet).await {
+    loop {
+        let (len, origin) = match proxy.socket.recv_from(&mut packet).await {
+            Ok(pair) => pair,
+            Err(e) if crate::net_iface::is_transient_udp_recv_error(&e) => continue,
+            Err(_) => break,
+        };
         if !origin.ip().is_loopback() {
             continue;
         }

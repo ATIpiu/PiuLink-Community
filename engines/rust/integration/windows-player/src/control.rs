@@ -126,7 +126,15 @@ impl Control {
             .id();
         let deadline = Instant::now() + Duration::from_secs(10);
         while !stopped.load(Ordering::Acquire) && Instant::now() < deadline {
-            match host.service()?.map(Event::no_ref) {
+            let event = match host.service() {
+                Ok(event) => event.map(Event::no_ref),
+                Err(error) if is_transient_udp_error(&error) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match event {
                 Some(EventNoRef::Connect {
                     peer: connected, ..
                 }) if connected == peer => {
@@ -361,7 +369,12 @@ impl Control {
             self.last_ping = Instant::now();
         }
         for _ in 0..32 {
-            match self.host.service()?.map(Event::no_ref) {
+            let event = match self.host.service() {
+                Ok(event) => event.map(Event::no_ref),
+                Err(error) if is_transient_udp_error(&error) => break,
+                Err(error) => return Err(error),
+            };
+            match event {
                 Some(EventNoRef::Disconnect { peer, .. }) if peer == self.peer => {
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionAborted,
@@ -465,6 +478,18 @@ impl Drop for Control {
     }
 }
 
+pub(crate) fn is_transient_udp_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::Interrupted
+    ) || matches!(error.raw_os_error(), Some(10054 | 10061))
+}
+
 pub(crate) fn wildcard(peer: SocketAddr) -> (IpAddr, u16) {
     let local = if peer.is_ipv4() {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
@@ -472,4 +497,31 @@ pub(crate) fn wildcard(peer: SocketAddr) -> (IpAddr, u16) {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     };
     (local, 0)
+}
+
+#[cfg(test)]
+mod udp_error_tests {
+    use super::*;
+
+    #[test]
+    fn transient_udp_errors_cover_windows_icmp_connreset_and_refused() {
+        assert!(is_transient_udp_error(&io::Error::from_raw_os_error(10054)));
+        assert!(is_transient_udp_error(&io::Error::from_raw_os_error(10061)));
+        assert!(is_transient_udp_error(&io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "reset"
+        )));
+        assert!(is_transient_udp_error(&io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "refused"
+        )));
+        assert!(is_transient_udp_error(&io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "would block"
+        )));
+        assert!(!is_transient_udp_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
+    }
 }

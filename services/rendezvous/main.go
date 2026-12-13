@@ -81,6 +81,21 @@ type directory struct {
 	webRooms map[string]*webRoom
 }
 
+func (d *directory) pruneExpired(now time.Time) {
+	d.Lock()
+	for k, v := range d.rooms {
+		if !now.Before(v.until) {
+			delete(d.rooms, k)
+		}
+	}
+	for k, v := range d.webRooms {
+		if !now.Before(v.until) {
+			delete(d.webRooms, k)
+		}
+	}
+	d.Unlock()
+}
+
 func roomKey(owner, hostID string) string {
 	sum := sha256.Sum256([]byte(owner + "\n" + hostID))
 	return hex.EncodeToString(sum[:])
@@ -239,16 +254,10 @@ func main() {
 			log.Printf("optional udp6 STUN port %d disabled: %v", port, err)
 		}
 	}
-	d := &directory{rooms: make(map[string]entry), now: time.Now}
+	d := &directory{rooms: make(map[string]entry), webRooms: make(map[string]*webRoom), now: time.Now}
 	go func() {
 		for now := range time.Tick(lease) {
-			d.Lock()
-			for k, v := range d.rooms {
-				if !now.Before(v.until) {
-					delete(d.rooms, k)
-				}
-			}
-			d.Unlock()
+			d.pruneExpired(now)
 		}
 	}()
 	server := &http.Server{Addr: "127.0.0.1:5086", Handler: d, ReadTimeout: 4 * time.Second,

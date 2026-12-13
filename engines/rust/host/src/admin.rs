@@ -867,10 +867,14 @@ fn serve_connection(
     credentials: &CredentialMode,
     restart: &mut bool,
 ) -> Result<()> {
-    socket.set_read_timeout(Some(Duration::from_secs(4)))?;
     socket.set_write_timeout(Some(Duration::from_secs(4)))?;
+    let deadline_sock = crate::DeadlineStream::new(
+        socket,
+        Instant::now() + Duration::from_secs(30),
+        Some(Duration::from_secs(4)),
+    );
     let connection = ServerConnection::new(tls)?;
-    let mut stream = StreamOwned::new(connection, socket);
+    let mut stream = StreamOwned::new(connection, deadline_sock);
     let Response(code, response) = if host.sessions.is_stopping() {
         eprintln!("Host admin connection returned 503: sessions stopping/restarting");
         (503, json!({"status": false, "error": "restarting"})).into()
@@ -923,21 +927,23 @@ pub fn start(host: Arc<Host>, listener: TcpListener, credentials: CredentialMode
             if host.sessions.is_stopping() {
                 break;
             }
-            if workers.fetch_add(1, Ordering::Relaxed) >= 16 {
-                workers.fetch_sub(1, Ordering::Relaxed);
+            let Some(worker_guard) = crate::ConnectionGuard::try_acquire(&workers, 16) else {
                 continue;
-            }
+            };
             let host = host.clone();
             let tls = tls.clone();
-            let workers = workers.clone();
             let tokens = tokens.clone();
             let credentials = credentials.clone();
             thread::spawn(move || {
-            let mut restart = false;
-            let result = serve_connection(&host, socket, tls, &tokens, &credentials, &mut restart);
-            if result.is_err() {eprintln!("Local management connection closed");}
-            workers.fetch_sub(1, Ordering::Relaxed);
-            if restart { host.shutdown(0); }
+                let _worker_guard = worker_guard;
+                let mut restart = false;
+                let result = serve_connection(&host, socket, tls, &tokens, &credentials, &mut restart);
+                if result.is_err() {
+                    eprintln!("Local management connection closed");
+                }
+                if restart {
+                    host.shutdown(0);
+                }
             });
         }
     })?;
@@ -1071,5 +1077,65 @@ mod tests {
             gate.prepare(&json!({"requestId": id2, "owner": owner_a, "action": "abort"}), || true).unwrap(),
             PrepareOutcome::Ready
         );
+    }
+
+    #[test]
+    fn admin_worker_guard_and_deadline_stream_bound_slowloris() {
+        // 1) Verify ConnectionGuard enforces the 16-worker cap and releases on unwind.
+        let workers = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..16 {
+            guards.push(crate::ConnectionGuard::try_acquire(&workers, 16).unwrap());
+        }
+        assert!(crate::ConnectionGuard::try_acquire(&workers, 16).is_none());
+        guards.pop();
+        let workers_panic = workers.clone();
+        assert!(std::panic::catch_unwind(move || {
+            let _g = crate::ConnectionGuard::try_acquire(&workers_panic, 16).unwrap();
+            panic!("simulated admin handler panic");
+        })
+        .is_err());
+        assert_eq!(workers.load(Ordering::Acquire), 15);
+        drop(guards);
+        assert_eq!(workers.load(Ordering::Acquire), 0);
+
+        // 2) Verify DeadlineStream wrapping StreamOwned evicts a 1-byte TLS dripper.
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_pem, key_pem) = crate::bootstrap::windows::new_identity().unwrap();
+        std::fs::write(dir.path().join("host.pem"), &cert_pem).unwrap();
+        std::fs::write(dir.path().join("host-key.pem"), key_pem.as_bytes()).unwrap();
+        let id = crate::identity::Identity::open(dir.path()).unwrap();
+        let tls = id.admin_tls().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(&[0x16, 0x03, 0x01, 0x40, 0x00]);
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(80));
+                if s.write_all(&[0x00]).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (sock, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let deadline_sock = crate::DeadlineStream::new(
+            sock,
+            started + Duration::from_millis(350),
+            Some(Duration::from_secs(4)),
+        );
+        let connection = ServerConnection::new(tls).unwrap();
+        let mut stream = StreamOwned::new(connection, deadline_sock);
+        let mut byte = [0u8; 1];
+        let err = stream.read(&mut byte).unwrap_err();
+        assert!(
+            matches!(err.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock),
+            "expected timeout, got {err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(1200));
+        let _ = client.join();
     }
 }

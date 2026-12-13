@@ -44,14 +44,14 @@ public sealed partial class MainWindow
     private async Task ReadClientWakeAddressAsync()
     {
         var host = SelectedHost();
-        var endpoint = HostEndpoint.Parse(host.Address);
-        if (IsTunnelEndpoint(endpoint.Host))
-        {
-            wakeStatus!.Text = "请在同一局域网用主机的直连地址读取，或手动填写网卡的 MAC 地址。";
-            return;
-        }
         try
         {
+            var endpoint = await ResolveHostAsync(host, lifetime.Token);
+            if (IsTunnelEndpoint(endpoint.Host))
+            {
+                wakeStatus!.Text = "请在同一局域网用主机的直连地址读取，或手动填写网卡的 MAC 地址。";
+                return;
+            }
             using var control = await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token);
             string? mac = MacNetworkWake.NormalizeAddress(await control.ReadWakeAddressAsync(lifetime.Token));
             if (closed) return;
@@ -63,7 +63,7 @@ public sealed partial class MainWindow
             wakeAddress!.Text = mac;
             await SaveClientWakeAddressAsync();
         }
-        catch (Exception error) when (error is IOException or HttpRequestException or TimeoutException)
+        catch (Exception error) when (error is IOException or HttpRequestException or TimeoutException or FormatException or InvalidOperationException)
         {
             if (!closed) wakeStatus!.Text = $"无法读取 MAC 地址。{error.Message}";
         }
@@ -89,20 +89,26 @@ public sealed partial class MainWindow
     private async Task WakeSelectedHostAsync()
     {
         var host = SelectedHost();
-        var endpoint = HostEndpoint.Parse(host.Address);
+        var endpoint = HostEndpoint.Parse(host.Address, EffectiveDefaultPort);
         if (MacNetworkWake.NormalizeAddress(host.MacAddress) is not { } mac)
         {
-            wakeStatus!.Text = "请先保存主机网卡的 MAC 地址。";
+            const string missing = "请先保存主机网卡的 MAC 地址。";
+            if (wakeStatus != null) wakeStatus.Text = missing;
+            status.Text = "未完成：" + missing;
             return;
         }
         try
         {
             await new WakeOnLanService().SendAsync(endpoint, mac, lifetime.Token);
-            wakeStatus!.Text = $"已向「{host.Name}」发送唤醒包。等待电脑恢复后可刷新应用。";
+            var sent = $"已向「{host.Name}」发送唤醒包。等待电脑恢复后可刷新应用。";
+            if (wakeStatus != null) wakeStatus.Text = sent;
+            status.Text = sent;
         }
         catch (IOException error)
         {
-            wakeStatus!.Text = $"发送唤醒包失败。{error.Message}";
+            var failed = $"发送唤醒包失败。{error.Message}";
+            if (wakeStatus != null) wakeStatus.Text = failed;
+            status.Text = "未完成：" + failed;
         }
     }
 

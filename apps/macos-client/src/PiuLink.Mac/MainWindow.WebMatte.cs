@@ -78,7 +78,8 @@ public sealed partial class MainWindow
             h.Id, Name = h.DisplayName, h.Remark, h.Address, h.PreferredRouteId, Recent = h.LastConnectedAt.HasValue,
             AuthorizationRequired = h.AppAuthorizationRequired, Invite = h.InviteLink != null,
             CanDisconnectP2p = MacHostInvites(h).Any(IsP2pInvite),
-            MacAddress = h.MacAddress ?? ""
+            MacAddress = h.MacAddress ?? "",
+            HasUnlockCredential = OperatingSystem.IsMacOS() && PiuLink.Client.Core.Storage.UnlockCredentialStore.HasBoundMac(h.Id),
         };
         var currentStatus = status.Text ?? "";
         var profile = host?.StreamSettings ?? StreamProfile.Default;
@@ -98,6 +99,7 @@ public sealed partial class MainWindow
                  currentStatus.StartsWith("已移除", StringComparison.Ordinal) ||
                  currentStatus.StartsWith("已发现", StringComparison.Ordinal) ||
                  currentStatus.StartsWith("已导出", StringComparison.Ordinal) ||
+                 currentStatus.StartsWith("已向", StringComparison.Ordinal) ||
                  currentStatus.StartsWith("更新", StringComparison.Ordinal))
                 ? currentStatus : "",
             Modal = webModal,
@@ -709,6 +711,7 @@ public sealed partial class MainWindow
                     await RunWebFormAsync(async () => { await ReadWebWakeMacAsync(SelectedHost()); });
                     break;
                 case "ssh": OpenWebModal(""); await Run(OpenMacSshAsync); break;
+                case "unlock": OpenWebModal(""); await Run(EditMacUnlockCredentialAsync); break;
                 case "transfer": OpenWebModal(""); await Run(() => OpenClientFileSender()); break;
                 case "transfer-folder": OpenWebModal(""); await Run(() => OpenClientFileSender(directory: true)); break;
                 case "disconnect-p2p": OpenWebModal(""); await Run(() => DisconnectMacHostTunnelsAsync(SelectedHost())); break;

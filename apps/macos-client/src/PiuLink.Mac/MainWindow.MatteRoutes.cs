@@ -278,11 +278,11 @@ public sealed partial class MainWindow
 
     private async Task ReadWebWakeMacAsync(HostProfile selected)
     {
-        var endpoint = HostEndpoint.Parse(selected.Address);
-        if (IsTunnelEndpoint(endpoint.Host))
-            throw new InvalidOperationException("请在同一局域网用主机的直连地址读取，或手动填写网卡的 MAC 地址。");
         try
         {
+            var endpoint = await ResolveHostAsync(selected, lifetime.Token);
+            if (IsTunnelEndpoint(endpoint.Host))
+                throw new InvalidOperationException("请在同一局域网用主机的直连地址读取，或手动填写网卡的 MAC 地址。");
             using var control = await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token);
             string? mac = MacNetworkWake.NormalizeAddress(await control.ReadWakeAddressAsync(lifetime.Token));
             if (closed) return;

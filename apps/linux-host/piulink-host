@@ -108,6 +108,8 @@ run)
     sink_module=
     mic_sink_module=
     mic_source_module=
+    previous_sink=
+    previous_source=
     unset PIULINK_MICROPHONE_SINK PIULINK_MICROPHONE_SOURCE
     capture=x11
     input_ready="$base/config/headless-input.ready"
@@ -121,6 +123,10 @@ run)
         if [[ -n "$mic_source_module" ]]; then pactl unload-module "$mic_source_module" || true; fi
         if [[ -n "$mic_sink_module" ]]; then pactl unload-module "$mic_sink_module" || true; fi
         if [[ -n "$sink_module" ]]; then pactl unload-module "$sink_module" || true; fi
+        if command -v pactl >/dev/null; then
+            if [[ -n "$previous_sink" ]]; then pactl set-default-sink "$previous_sink" >/dev/null 2>&1 || true; fi
+            if [[ -n "$previous_source" ]]; then pactl set-default-source "$previous_source" >/dev/null 2>&1 || true; fi
+        fi
     }
     trap cleanup EXIT
     trap 'exit 0' TERM INT
@@ -136,6 +142,12 @@ run)
         done < <(pactl list short modules 2>/dev/null || true)
     }
     sweep_orphaned_audio_modules
+    if command -v pactl >/dev/null && pactl info >/dev/null 2>&1; then
+        previous_sink=$(pactl get-default-sink 2>/dev/null || true)
+        previous_source=$(pactl get-default-source 2>/dev/null || true)
+        case "$previous_sink" in piulink_desktop|piulink_mic_*) previous_sink= ;; esac
+        case "$previous_source" in piulink_desktop.monitor|piulink_mic_*.monitor|piulink_mic_source_*) previous_source= ;; esac
+    fi
     if [[ "$PIULINK_SESSION_MODE" == headless ]]; then
         input_bridge="${PIULINK_X11_INPUT_LIB:-$base/runtime/libpiulink-x11-input.so}"
         [[ -r "$input_bridge" ]] || { echo 'PiuLink X11 input is missing. Install the headless runtime.' >&2; exit 1; }
@@ -167,6 +179,9 @@ run)
         if command -v pactl >/dev/null && pactl info >/dev/null 2>&1; then
             sink_module=$(pactl load-module module-null-sink sink_name=piulink_desktop sink_properties=device.description=PiuLink_Desktop)
             export PULSE_SINK=piulink_desktop
+            if [[ -n "$previous_sink" && "$(pactl get-default-sink 2>/dev/null || true)" == piulink_desktop ]]; then
+                pactl set-default-sink "$previous_sink" || true
+            fi
         fi
         if command -v xterm >/dev/null; then
             xterm -T 'PiuLink Linux Desktop' -geometry 96x28+72+64 9>&- &
@@ -199,10 +214,6 @@ run)
     if [[ "$(cat "$base/config/microphone" 2>/dev/null || printf off)" == on ]]; then
         # A dedicated sink keeps the incoming signal out of the desktop playback mix.
         # Only this launch owns the module IDs below. A separate server may use the same device labels.
-        previous_sink=$(pactl get-default-sink 2>/dev/null || true)
-        previous_source=$(pactl get-default-source 2>/dev/null || true)
-        case "$previous_sink" in piulink_desktop|piulink_mic_*) previous_sink= ;; esac
-        case "$previous_source" in piulink_desktop.monitor|piulink_mic_*.monitor|piulink_mic_source_*) previous_source= ;; esac
         if command -v pacat >/dev/null && command -v pactl >/dev/null &&
            mic_sink_module=$(pactl load-module module-null-sink sink_name=piulink_mic_$$ channels=1 rate=16000 sink_properties=device.description=PiuLink_Mic_Return) &&
            mic_source_module=$(pactl load-module module-remap-source master=piulink_mic_$$.monitor source_name=piulink_mic_source_$$ channels=1 source_properties=device.description=PiuLink_Remote_Microphone); then

@@ -543,16 +543,20 @@ impl MediaSocket {
     }
 
     fn ping(&mut self) -> io::Result<()> {
-        if let Some(payload) = self.payload {
+        let result = if let Some(payload) = self.payload {
             self.sequence = self.sequence.wrapping_add(1);
             let mut ping = [0; 20];
             ping[..16].copy_from_slice(&payload);
             ping[16..].copy_from_slice(&self.sequence.to_be_bytes());
-            self.socket.send(&ping)?;
+            self.socket.send(&ping)
         } else {
-            self.socket.send(b"PING")?;
+            self.socket.send(b"PING")
+        };
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) if is_transient_media_udp_error(&error) => Ok(()),
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 
     fn set_burst_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
@@ -567,19 +571,21 @@ impl MediaSocket {
         match self.socket.recv(buffer) {
             Ok(0) => Ok(None),
             Ok(size) => Ok(Some(size)),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::TimedOut
-                        | io::ErrorKind::WouldBlock
-                        | io::ErrorKind::Interrupted
-                ) || error.raw_os_error() == Some(10040) =>
-            {
-                Ok(None)
-            }
+            Err(error) if is_transient_media_udp_error(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }
+}
+
+fn is_transient_media_udp_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+    ) || matches!(error.raw_os_error(), Some(10040 | 10054 | 10061))
 }
 
 #[derive(Default)]
@@ -711,5 +717,30 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(unrecoverable.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[test]
+    fn media_socket_treats_wsa_connreset_and_connrefused_as_transient() {
+        assert!(is_transient_media_udp_error(&io::Error::from_raw_os_error(
+            10054
+        )));
+        assert!(is_transient_media_udp_error(&io::Error::from_raw_os_error(
+            10061
+        )));
+        assert!(is_transient_media_udp_error(&io::Error::from_raw_os_error(
+            10040
+        )));
+        assert!(is_transient_media_udp_error(&io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "icmp port unreachable"
+        )));
+        assert!(is_transient_media_udp_error(&io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "refused"
+        )));
+        assert!(!is_transient_media_udp_error(&io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "fatal"
+        )));
     }
 }
