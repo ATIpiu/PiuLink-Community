@@ -1095,10 +1095,11 @@ unsafe fn wndproc_inner(
         WM_DPICHANGED => {
             state.chrome.replace(Some(std::rc::Rc::new(Chrome::new(window))));
             state.reset_surface_retry();
+            let suggested = (lparam as *const RECT).as_ref().copied();
             if let Some(next) = target_rect_for_dpi_change(
                 state.windowed.get().is_some(),
-                State::monitor_rect(window),
-                (lparam as *const RECT).as_ref().copied(),
+                State::monitor_rect_for_dpi_change(window, suggested),
+                suggested,
             ) {
                 SetWindowPos(
                     window,
@@ -2098,13 +2099,27 @@ impl State {
         self.update_pointer_lock(window);
     }
 
-    unsafe fn monitor_rect(window: HWND) -> Option<RECT> {
-        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    unsafe fn monitor_rect_from_handle(monitor: HMONITOR) -> Option<RECT> {
+        if monitor.is_null() {
+            return None;
+        }
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcMonitor)
+    }
+
+    unsafe fn monitor_rect(window: HWND) -> Option<RECT> {
+        Self::monitor_rect_from_handle(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST))
+    }
+
+    unsafe fn monitor_rect_for_dpi_change(window: HWND, suggested: Option<RECT>) -> Option<RECT> {
+        suggested
+            .and_then(|rect| {
+                Self::monitor_rect_from_handle(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST))
+            })
+            .or_else(|| Self::monitor_rect(window))
     }
 
     unsafe fn fit_fullscreen_monitor(&self, window: HWND) {

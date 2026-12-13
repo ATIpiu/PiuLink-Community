@@ -937,59 +937,20 @@ fn run_video_loop(
                         let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
                         last_idr_req = Instant::now();
                     }
-                    match ev {
-                        ReceiveEvent::Frame(unit) => {
-                            next_ev = receiver.pop_ready();
-                            window_bytes += unit.bytes.len() as u64;
-                            let is_keyframe = unit.keyframe;
-                            if is_keyframe {
-                                needs_idr = false;
-                            }
-                            if needs_idr {
-                                continue;
-                            }
-                            let mut job = DecodeJob { unit, recv_ms };
-                            let mut queued = false;
-                            let retry_limit = if is_keyframe { 20 } else { 0 };
-                            for attempt in 0..=retry_limit {
-                                match decode_tx.try_send(job) {
-                                    Ok(()) => {
-                                        queued = true;
-                                        break;
-                                    }
-                                    Err(mpsc::TrySendError::Full(returned)) => {
-                                        job = returned;
-                                        if attempt == retry_limit || stopped.load(Ordering::Acquire) {
-                                            break;
-                                        }
-                                        thread::sleep(Duration::from_millis(1));
-                                    }
-                                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                                        disconnected = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if disconnected {
-                                break;
-                            }
-                            if !queued {
-                                needs_idr = true;
-                                receiver.require_keyframe();
-                                if last_idr_req.elapsed() >= Duration::from_millis(120) {
-                                    let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
-                                    last_idr_req = Instant::now();
-                                }
-                            }
-                        }
-                        ReceiveEvent::NeedKeyframe => {
-                            needs_idr = true;
-                            if last_idr_req.elapsed() >= Duration::from_millis(120) {
-                                let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
-                                last_idr_req = Instant::now();
-                            }
-                        }
-                        ReceiveEvent::Pending | ReceiveEvent::Discarded => {}
+                    next_ev = handle_receive_event(
+                        ev,
+                        receiver,
+                        &mut needs_idr,
+                        &mut window_bytes,
+                        recv_ms,
+                        &decode_tx,
+                        &cmd_tx,
+                        &mut last_idr_req,
+                        &stopped,
+                        &mut disconnected,
+                    );
+                    if disconnected {
+                        break;
                     }
                 }
                 if disconnected {
@@ -1002,6 +963,81 @@ fn run_video_loop(
 
     drop(decode_tx);
     let _ = decode_thread.join();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_receive_event(
+    ev: ReceiveEvent,
+    receiver: &mut VideoReceiver,
+    needs_idr: &mut bool,
+    window_bytes: &mut u64,
+    recv_ms: i64,
+    decode_tx: &mpsc::SyncSender<DecodeJob>,
+    cmd_tx: &CommandSender,
+    last_idr_req: &mut Instant,
+    stopped: &AtomicBool,
+    disconnected: &mut bool,
+) -> Option<ReceiveEvent> {
+    match ev {
+        ReceiveEvent::Frame(unit) => {
+            *window_bytes += unit.bytes.len() as u64;
+            let is_keyframe = unit.keyframe;
+            if is_keyframe {
+                *needs_idr = false;
+            }
+            if *needs_idr {
+                return receiver.pop_ready();
+            }
+            let mut job = DecodeJob { unit, recv_ms };
+            let mut queued = false;
+            let retry_limit = if is_keyframe { 20 } else { 0 };
+            for attempt in 0..=retry_limit {
+                match decode_tx.try_send(job) {
+                    Ok(()) => {
+                        queued = true;
+                        break;
+                    }
+                    Err(mpsc::TrySendError::Full(returned)) => {
+                        job = returned;
+                        if attempt == retry_limit || stopped.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        *disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if *disconnected {
+                return None;
+            }
+            if !queued {
+                *needs_idr = true;
+                receiver.require_keyframe();
+                let next_ev = receiver.pop_ready();
+                let next_is_idr = matches!(&next_ev, Some(ReceiveEvent::Frame(u)) if u.keyframe);
+                if !next_is_idr && last_idr_req.elapsed() >= Duration::from_millis(120) {
+                    let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+                    *last_idr_req = Instant::now();
+                }
+                return next_ev;
+            }
+            receiver.pop_ready()
+        }
+        ReceiveEvent::NeedKeyframe => {
+            *needs_idr = true;
+            let next_ev = receiver.pop_ready();
+            let next_is_idr = matches!(&next_ev, Some(ReceiveEvent::Frame(u)) if u.keyframe);
+            if !next_is_idr && last_idr_req.elapsed() >= Duration::from_millis(120) {
+                let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+                *last_idr_req = Instant::now();
+            }
+            next_ev
+        }
+        ReceiveEvent::Pending | ReceiveEvent::Discarded => None,
+    }
 }
 
 fn run_audio_loop(
@@ -1803,5 +1839,208 @@ mod tests {
         assert!(pad_state_transition(&state, 0, &p_zero));
         // Repeated idle zero is NOT a transition.
         assert!(!pad_state_transition(&state, 0, &p_zero));
+    }
+
+    fn make_modern_video_shard(
+        frame_number: u32,
+        frame_type: u8,
+        shard_index: u8,
+        total_shards: u8,
+        packet_size: usize,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let shard_size = packet_size + 12 + 4;
+        let mut buf = vec![0u8; shard_size];
+        buf[0] = 0x90;
+        let seq = (frame_number as u16)
+            .wrapping_mul(16)
+            .wrapping_add(shard_index as u16);
+        buf[2..4].copy_from_slice(&seq.to_be_bytes());
+        buf[4..8].copy_from_slice(&(frame_number * 3000).to_be_bytes());
+        let mut flags = 0u8;
+        if shard_index == 0 {
+            flags |= 0x04;
+        }
+        if shard_index + 1 == total_shards {
+            flags |= 0x02;
+        }
+        let fec_info: u32 = ((shard_index as u32) << 12) | ((total_shards as u32) << 22);
+        buf[20..24].copy_from_slice(&frame_number.to_le_bytes());
+        buf[24] = flags;
+        buf[26] = 0x10;
+        buf[28..32].copy_from_slice(&fec_info.to_le_bytes());
+        let mut cursor = 32;
+        if shard_index == 0 {
+            buf[cursor] = 0x01;
+            buf[cursor + 3] = frame_type;
+            cursor += 8;
+        }
+        let copy_len = payload.len().min(buf.len() - cursor);
+        buf[cursor..cursor + copy_len].copy_from_slice(&payload[..copy_len]);
+        buf
+    }
+
+    #[test]
+    fn full_decode_queue_on_pframe_defers_pop_ready_so_promoted_idr_clears_receiver_needs_keyframe()
+    {
+        use super::{handle_receive_event, CommandSender, DecodeJob};
+        use crate::receive::{AccessUnit, ReceiveEvent, VideoReceiver};
+        use crate::Codec;
+        use std::sync::{atomic::AtomicBool, mpsc};
+        use std::time::{Duration, Instant};
+
+        let packet_size = 64u32;
+        let mut receiver =
+            VideoReceiver::for_codec(None, packet_size, [7, 1, 450, -1], Codec::H264).unwrap();
+        let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(1);
+        let (cmd_tx, cmd_rx) = CommandSender::channel();
+        let stopped = AtomicBool::new(false);
+        let mut needs_idr = false;
+        let mut window_bytes = 0u64;
+        let mut last_idr_req = Instant::now() - Duration::from_secs(1);
+        let mut disconnected = false;
+
+        // Frame 1: initial IDR establishes receiver baseline (needs_keyframe = false).
+        let mut f1 = make_modern_video_shard(1, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65]);
+        assert!(matches!(receiver.push(&mut f1), ReceiveEvent::Frame(u) if u.keyframe));
+
+        // Frame 2 (2-shard P-frame) shard 0 arrives; then Frame 3 (1-shard IDR) arrives in next_frame.
+        let mut f2_s0 =
+            make_modern_video_shard(2, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41]);
+        assert!(matches!(receiver.push(&mut f2_s0), ReceiveEvent::Pending));
+        let mut f3_idr =
+            make_modern_video_shard(3, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65]);
+        assert!(matches!(receiver.push(&mut f3_idr), ReceiveEvent::Pending));
+
+        // Fill decode_tx so P-frame 2 hits TrySendError::Full.
+        decode_tx
+            .try_send(DecodeJob {
+                unit: AccessUnit {
+                    number: 0,
+                    timestamp_90khz: 0,
+                    host_latency_100us: 0,
+                    keyframe: false,
+                    bytes: vec![],
+                },
+                recv_ms: 0,
+            })
+            .unwrap();
+
+        // Frame 2 shard 1 completes P-frame 2 and promotes ready IDR 3 to receiver.frame.
+        let mut f2_s1 = make_modern_video_shard(2, 1, 1, 2, packet_size as usize, &[0xaa]);
+        let ev2 = receiver.push(&mut f2_s1);
+        assert!(matches!(&ev2, ReceiveEvent::Frame(u) if u.number == 2 && !u.keyframe));
+
+        let next = handle_receive_event(
+            ev2,
+            &mut receiver,
+            &mut needs_idr,
+            &mut window_bytes,
+            10,
+            &decode_tx,
+            &cmd_tx,
+            &mut last_idr_req,
+            &stopped,
+            &mut disconnected,
+        );
+        // Deferred pop_ready() yields promoted IDR 3 AFTER require_keyframe(), clearing receiver.needs_keyframe.
+        assert!(matches!(&next, Some(ReceiveEvent::Frame(u)) if u.number == 3 && u.keyframe));
+        assert!(
+            cmd_rx.receiver.try_recv().is_err(),
+            "no spurious RequestIdr when IDR 3 is already ready"
+        );
+
+        // Free decode_tx slot and process promoted IDR 3.
+        let _ = decode_rx.recv().unwrap();
+        let after_idr = handle_receive_event(
+            next.unwrap(),
+            &mut receiver,
+            &mut needs_idr,
+            &mut window_bytes,
+            11,
+            &decode_tx,
+            &cmd_tx,
+            &mut last_idr_req,
+            &stopped,
+            &mut disconnected,
+        );
+        assert!(after_idr.is_none());
+        assert!(!needs_idr);
+        let decoded_idr = decode_rx.recv().unwrap();
+        assert_eq!(decoded_idr.unit.number, 3);
+        assert!(decoded_idr.unit.keyframe);
+
+        // Subsequent P-frame 4 must NOT be dropped as NeedKeyframe!
+        let mut f4 = make_modern_video_shard(4, 1, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x41]);
+        assert!(matches!(receiver.push(&mut f4), ReceiveEvent::Frame(u) if u.number == 4));
+    }
+
+    #[test]
+    fn need_keyframe_drains_ready_promoted_idr_without_spurious_request_idr() {
+        use super::{handle_receive_event, CommandSender, DecodeJob};
+        use crate::receive::{ReceiveEvent, VideoReceiver};
+        use crate::Codec;
+        use std::sync::{atomic::AtomicBool, mpsc};
+        use std::time::{Duration, Instant};
+
+        let packet_size = 64u32;
+        let mut receiver =
+            VideoReceiver::for_codec(None, packet_size, [7, 1, 450, -1], Codec::H264).unwrap();
+        let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(4);
+        let (cmd_tx, cmd_rx) = CommandSender::channel();
+        let stopped = AtomicBool::new(false);
+        let mut needs_idr = true;
+        let mut window_bytes = 0u64;
+        let mut last_idr_req = Instant::now() - Duration::from_secs(1);
+        let mut disconnected = false;
+
+        // Receiver starts needing a keyframe. P-frame 1 shard 0 arrives, then complete IDR 2 arrives in next_frame.
+        let mut f1_s0 =
+            make_modern_video_shard(1, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41]);
+        assert!(matches!(receiver.push(&mut f1_s0), ReceiveEvent::Pending));
+        let mut f2_idr =
+            make_modern_video_shard(2, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65]);
+        assert!(matches!(receiver.push(&mut f2_idr), ReceiveEvent::Pending));
+
+        // P-frame 1 shard 1 completes P-frame 1 -> emits NeedKeyframe and promotes ready IDR 2 to receiver.frame.
+        let mut f1_s1 = make_modern_video_shard(1, 1, 1, 2, packet_size as usize, &[0xbb]);
+        let ev1 = receiver.push(&mut f1_s1);
+        assert!(matches!(ev1, ReceiveEvent::NeedKeyframe));
+
+        let next = handle_receive_event(
+            ev1,
+            &mut receiver,
+            &mut needs_idr,
+            &mut window_bytes,
+            20,
+            &decode_tx,
+            &cmd_tx,
+            &mut last_idr_req,
+            &stopped,
+            &mut disconnected,
+        );
+        assert!(matches!(&next, Some(ReceiveEvent::Frame(u)) if u.number == 2 && u.keyframe));
+        assert!(
+            cmd_rx.receiver.try_recv().is_err(),
+            "must not emit spurious RequestIdr when pop_ready() yields an IDR"
+        );
+
+        let after_idr = handle_receive_event(
+            next.unwrap(),
+            &mut receiver,
+            &mut needs_idr,
+            &mut window_bytes,
+            21,
+            &decode_tx,
+            &cmd_tx,
+            &mut last_idr_req,
+            &stopped,
+            &mut disconnected,
+        );
+        assert!(after_idr.is_none());
+        assert!(!needs_idr);
+        let queued = decode_rx.recv().unwrap();
+        assert_eq!(queued.unit.number, 2);
+        assert!(queued.unit.keyframe);
     }
 }

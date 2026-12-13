@@ -388,19 +388,147 @@ pub struct CompanionServer {
     thread: Option<JoinHandle<()>>,
 }
 
-fn bind_companion_listener(bind_addr: SocketAddr) -> Result<TcpListener> {
-    match TcpListener::bind(bind_addr) {
-        Ok(listener) => Ok(listener),
-        Err(v6_err) if bind_addr.is_ipv6() && bind_addr.ip().is_unspecified() => {
-            let fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bind_addr.port());
-            TcpListener::bind(fallback).with_context(|| {
-                format!(
-                    "bind Companion TCP server on {bind_addr} ({v6_err}) and IPv4 fallback {fallback}"
-                )
-            })
+#[cfg(unix)]
+fn bind_dual_stack_ipv6(port: u16) -> std::io::Result<TcpListener> {
+    use std::os::unix::io::FromRawFd;
+    unsafe {
+        let fd = libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        Err(err) => Err(err).with_context(|| format!("bind Companion TCP server on {bind_addr}")),
+        let reuse: libc::c_int = 1;
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&reuse as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let v6only: libc::c_int = 0;
+        if libc::setsockopt(
+            fd,
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            (&v6only as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) != 0
+        {
+            let err = std::io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        let mut addr: libc::sockaddr_in6 = std::mem::zeroed();
+        addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        addr.sin6_port = port.to_be();
+        if libc::bind(
+            fd,
+            (&addr as *const libc::sockaddr_in6).cast(),
+            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+        ) != 0
+        {
+            let err = std::io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        if libc::listen(fd, 128) != 0 {
+            let err = std::io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        Ok(TcpListener::from_raw_fd(fd))
     }
+}
+
+#[cfg(windows)]
+fn bind_dual_stack_ipv6(port: u16) -> std::io::Result<TcpListener> {
+    use std::os::windows::io::{FromRawSocket, RawSocket};
+    #[repr(C)]
+    struct SockAddrIn6 {
+        sin6_family: u16,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn socket(af: i32, sock_type: i32, protocol: i32) -> RawSocket;
+        fn setsockopt(
+            s: RawSocket,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+        fn bind(s: RawSocket, name: *const SockAddrIn6, namelen: i32) -> i32;
+        fn listen(s: RawSocket, backlog: i32) -> i32;
+        fn closesocket(s: RawSocket) -> i32;
+    }
+    const AF_INET6: i32 = 23;
+    const SOCK_STREAM: i32 = 1;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_V6ONLY: i32 = 27;
+    const INVALID_SOCKET: RawSocket = !0;
+
+    // Ensure Winsock is initialized via std before calling raw ws2_32 functions.
+    let _ = std::net::UdpSocket::bind("127.0.0.1:0");
+
+    unsafe {
+        let sock = socket(AF_INET6, SOCK_STREAM, 0);
+        if sock == INVALID_SOCKET {
+            return Err(std::io::Error::last_os_error());
+        }
+        let v6only: i32 = 0;
+        if setsockopt(
+            sock,
+            IPPROTO_IPV6,
+            IPV6_V6ONLY,
+            (&v6only as *const i32).cast(),
+            std::mem::size_of::<i32>() as i32,
+        ) != 0
+        {
+            let err = std::io::Error::last_os_error();
+            closesocket(sock);
+            return Err(err);
+        }
+        let addr = SockAddrIn6 {
+            sin6_family: AF_INET6 as u16,
+            sin6_port: port.to_be(),
+            sin6_flowinfo: 0,
+            sin6_addr: [0u8; 16],
+            sin6_scope_id: 0,
+        };
+        if bind(sock, &addr, std::mem::size_of::<SockAddrIn6>() as i32) != 0 {
+            let err = std::io::Error::last_os_error();
+            closesocket(sock);
+            return Err(err);
+        }
+        if listen(sock, 128) != 0 {
+            let err = std::io::Error::last_os_error();
+            closesocket(sock);
+            return Err(err);
+        }
+        Ok(TcpListener::from_raw_socket(sock))
+    }
+}
+
+fn bind_companion_listener(bind_addr: SocketAddr) -> Result<TcpListener> {
+    if bind_addr.is_ipv6() && bind_addr.ip().is_unspecified() {
+        return match bind_dual_stack_ipv6(bind_addr.port()) {
+            Ok(listener) => Ok(listener),
+            Err(v6_err) => {
+                let fallback =
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bind_addr.port());
+                TcpListener::bind(fallback).with_context(|| {
+                    format!(
+                        "bind Companion TCP server on {bind_addr} ({v6_err}) and IPv4 fallback {fallback}"
+                    )
+                })
+            }
+        };
+    }
+    TcpListener::bind(bind_addr)
+        .with_context(|| format!("bind Companion TCP server on {bind_addr}"))
 }
 
 impl CompanionServer {
@@ -1523,6 +1651,32 @@ mod tests {
         let second = fetch(server.local_addr());
         assert!(first.contains("\"DP-0\""), "first={first}");
         assert!(second.contains("\"DP-1\""), "second={second}");
+        server.stop();
+    }
+
+    #[test]
+    fn dual_stack_ipv6_listener_accepts_ipv4_loopback_client() {
+        let fp = "B".repeat(64);
+        let mut server = CompanionServer::start(
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
+            CompanionServerConfig {
+                host_fingerprint: fp.clone(),
+                ssh_port: 22,
+                username: "tester".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let port = server.local_addr().port();
+
+        let mut v4_client =
+            TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).unwrap();
+        v4_client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        v4_client.write_all(&[MARKER_FINGERPRINT]).unwrap();
+        let mut reply = [0u8; 64];
+        v4_client.read_exact(&mut reply).unwrap();
+        assert_eq!(std::str::from_utf8(&reply).unwrap(), fp);
+
         server.stop();
     }
 }

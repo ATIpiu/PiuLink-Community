@@ -442,8 +442,40 @@ impl Sessions {
         );
         ensure!(matches!(capture, None | Some("wgc" | "ddx")), "unsupported Windows capture method");
         media::encoder_path()?;
+        self.launch_after_encoder_check(
+            owner,
+            launch,
+            q,
+            peer,
+            local,
+            output,
+            video,
+            prepared_display,
+            key_id,
+            capture,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_after_encoder_check(
+        &self,
+        owner: &[u8],
+        launch: Option<&Application>,
+        q: &Query,
+        peer: HostAddress,
+        local: HostAddress,
+        output: Option<String>,
+        video: &crate::engine_config::VideoSettings,
+        prepared_display: bool,
+        key_id: i64,
+        capture: Option<&str>,
+    ) -> Result<Option<Launch>> {
         let mut key = Zeroizing::new([0; 16]);
         hex::decode_to_slice(q.get("rikey").context("missing session key")?, &mut key[..])?;
+        let mut reservation = LaunchReservation {
+            registry: &self.registry,
+            active: false,
+        };
         let mut registry = self.registry.lock().unwrap();
         let retired = registry.prune_finished_active();
         if !retired.is_empty() {
@@ -461,10 +493,7 @@ impl Sessions {
         registry.launching = true;
         registry.launching_owner = Some(owner.to_vec());
         registry.launching_revoked = false;
-        let mut reservation = LaunchReservation {
-            registry: &self.registry,
-            active: true,
-        };
+        reservation.active = true;
         let mut retained = registry
             .application
             .as_ref()
@@ -2414,5 +2443,108 @@ mod tests {
             worker.join().unwrap().unwrap();
             assert!(playing.load(Ordering::Acquire));
         });
+    }
+
+    #[test]
+    fn launch_early_returns_do_not_deadlock_and_clear_reservation() {
+        let rtsp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sessions = Sessions {
+            registry: Arc::new(Mutex::new(Registry {
+                rtsp: Some(rtsp),
+                ..Registry::default()
+            })),
+            diagnostics: Arc::new(Diagnostics::default()),
+            media_udp: crate::media_udp::MediaUdp::default(),
+            control_host: crate::control_transport::ControlHost::default(),
+            base: 47989,
+            audio_sinks: None,
+            audio_route: Arc::default(),
+            display_modes: DisplayModes::default(),
+            fec_percentage: 20,
+            ping_timeout: Duration::from_secs(10),
+            input: crate::input::Settings::read(""),
+            windows: Arc::default(),
+            teardown_watchdog: None,
+        };
+
+        // Insert an active session owned by Client A.
+        let (live, _live_rx) = media::LiveCapture::channel();
+        {
+            let mut reg = sessions.registry.lock().unwrap();
+            reg.active.push(Active {
+                lease: None,
+                encoder: Selection {
+                    backend: crate::encoder_policy::Backend::Nvenc,
+                    support: crate::codec_support::CodecSupport::AVC_ONLY,
+                },
+                live,
+                app_id: 1,
+                playing: Arc::new(AtomicBool::new(true)),
+                owner: b"client-a".to_vec(),
+                stop: Arc::new(SessionStop::new(None)),
+                done: Arc::new(AtomicBool::new(false)),
+                desktop: None,
+            });
+        }
+
+        let mut q = Query::default();
+        q.insert("corever".to_string(), "1".to_string());
+        q.insert("rikeyid".to_string(), "1".to_string());
+        q.insert("rikey".to_string(), "00112233445566778899aabbccddeeff".to_string());
+        let video = crate::engine_config::VideoSettings::default();
+        let peer = loopback();
+
+        // 1) Second-client /launch while Client A is active must return Ok(None) without deadlocking
+        //    and must clear launching / launching_owner.
+        let res = sessions
+            .launch_after_encoder_check(
+                b"client-b",
+                None,
+                &q,
+                peer,
+                peer,
+                None,
+                &video,
+                false,
+                1,
+                None,
+            )
+            .unwrap();
+        assert!(res.is_none());
+        {
+            let reg = sessions.registry.lock().unwrap();
+            assert!(!reg.launching);
+            assert!(reg.launching_owner.is_none());
+            assert!(!reg.launching_revoked);
+        }
+
+        // 2) Early `?` failure after reservation (invalid continuousaudio) while resuming a retained
+        //    app must return Err without deadlocking and must clear launching / launching_owner.
+        {
+            let mut reg = sessions.registry.lock().unwrap();
+            reg.active.clear();
+            let stop = Arc::new(SessionStop::new(None));
+            reg.application = Some(ApplicationSession::new(1, b"client-b", &stop));
+        }
+        q.insert("continuousaudio".to_string(), "invalid".to_string());
+        let err = sessions.launch_after_encoder_check(
+            b"client-b",
+            None,
+            &q,
+            peer,
+            peer,
+            None,
+            &video,
+            false,
+            1,
+            None,
+        );
+        assert!(err.is_err());
+        {
+            let reg = sessions.registry.lock().unwrap();
+            assert!(!reg.launching);
+            assert!(reg.launching_owner.is_none());
+            assert!(!reg.launching_revoked);
+        }
     }
 }

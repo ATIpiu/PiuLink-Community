@@ -25,6 +25,7 @@ struct SharedAAudioSink {
     aaudio: Arc<Mutex<Option<AAudioSink>>>,
     fallback: Option<AndroidAudioSink>,
     fallback_attempted: bool,
+    stopped: bool,
     params: Option<ActiveAudioParams>,
 }
 
@@ -34,40 +35,85 @@ impl SharedAAudioSink {
             aaudio,
             fallback: None,
             fallback_attempted: false,
+            stopped: false,
             params,
         }
     }
 
     fn activate_jni_fallback(&mut self, pcm_len: usize) {
-        if self.fallback_attempted {
+        let Ok(_lifecycle) = AUDIO_LIFECYCLE_LOCK.lock() else {
             return;
-        }
-        self.fallback_attempted = true;
-        AAUDIO_ACTIVE.store(false, Ordering::SeqCst);
-        if let Ok(mut guard) = ACTIVE_AAUDIO_SINK.lock() {
-            if let Some(prev) = guard.take() {
-                if let Ok(mut inner) = prev.lock() {
-                    *inner = None;
-                }
-            }
+        };
+        if self.fallback_attempted || self.stopped || AUDIO_STOPPED.load(Ordering::SeqCst) {
+            self.stopped = true;
+            return;
         }
         let params = self
             .params
             .or_else(|| AAUDIO_PARAMS.lock().ok().and_then(|g| *g));
-        if let Some(p) = params {
-            if ar_init(p.audio_config, p.sample_rate, p.samples_per_frame) != 0 {
-                return;
-            }
-            ar_start();
+        let started = transition_to_jni_fallback_locked(
+            &mut self.fallback_attempted,
+            &mut self.stopped,
+            params,
+            |p| ar_init(p.audio_config, p.sample_rate, p.samples_per_frame),
+            ar_start,
+        );
+        if started {
             self.fallback = open_jni_audio_sink(pcm_len);
         }
     }
 }
 
+fn transition_to_jni_fallback_locked<FInit, FStart>(
+    fallback_attempted: &mut bool,
+    stopped: &mut bool,
+    params: Option<ActiveAudioParams>,
+    init_fn: FInit,
+    start_fn: FStart,
+) -> bool
+where
+    FInit: FnOnce(ActiveAudioParams) -> i32,
+    FStart: FnOnce(),
+{
+    if *fallback_attempted || *stopped || AUDIO_STOPPED.load(Ordering::SeqCst) {
+        *stopped = true;
+        return false;
+    }
+    *fallback_attempted = true;
+    AAUDIO_ACTIVE.store(false, Ordering::SeqCst);
+    if let Ok(mut guard) = ACTIVE_AAUDIO_SINK.lock() {
+        if let Some(prev) = guard.take() {
+            if let Ok(mut inner) = prev.lock() {
+                *inner = None;
+            }
+        }
+    }
+    let Some(p) = params else {
+        return false;
+    };
+    if init_fn(p) != 0 {
+        return false;
+    }
+    start_fn();
+    true
+}
+
 impl AudioSink for SharedAAudioSink {
     fn play_sample(&mut self, pcm: &[i16]) {
-        if let Some(fb) = self.fallback.as_mut() {
-            fb.play_sample(pcm);
+        if self.stopped || AUDIO_STOPPED.load(Ordering::SeqCst) {
+            self.stopped = true;
+            return;
+        }
+        if self.fallback.is_some() {
+            if let Ok(_lifecycle) = AUDIO_LIFECYCLE_LOCK.lock() {
+                if self.stopped || AUDIO_STOPPED.load(Ordering::SeqCst) {
+                    self.stopped = true;
+                    return;
+                }
+                if let Some(fb) = self.fallback.as_mut() {
+                    fb.play_sample(pcm);
+                }
+            }
             return;
         }
         let mut need_fallback = false;
@@ -82,13 +128,21 @@ impl AudioSink for SharedAAudioSink {
         }
         if need_fallback {
             self.activate_jni_fallback(pcm.len());
-            if let Some(fb) = self.fallback.as_mut() {
-                fb.play_sample(pcm);
+            if self.fallback.is_some() {
+                if let Ok(_lifecycle) = AUDIO_LIFECYCLE_LOCK.lock() {
+                    if !self.stopped && !AUDIO_STOPPED.load(Ordering::SeqCst) {
+                        if let Some(fb) = self.fallback.as_mut() {
+                            fb.play_sample(pcm);
+                        }
+                    }
+                }
             }
         }
     }
 }
 
+static AUDIO_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+static AUDIO_STOPPED: AtomicBool = AtomicBool::new(false);
 static AAUDIO_ENABLED: AtomicBool = AtomicBool::new(true);
 static AAUDIO_ACTIVE: AtomicBool = AtomicBool::new(false);
 static AAUDIO_PARAMS: Mutex<Option<ActiveAudioParams>> = Mutex::new(None);
@@ -322,6 +376,8 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
         Some(Box::new(AndroidVideoSink { cache: c, jbuf, cap }))
     }
     fn ar_init(&self, audio_config: i32, sample_rate: i32, samples_per_frame: i32) -> i32 {
+        let _lifecycle = AUDIO_LIFECYCLE_LOCK.lock().ok();
+        AUDIO_STOPPED.store(false, Ordering::SeqCst);
         let channels = channel_count_from_audio_config(audio_config);
         let rate = if sample_rate > 0 { sample_rate } else { 48_000 };
         if channels <= 2 && is_aaudio_enabled() && aaudio::probe_aaudio().available {
@@ -360,6 +416,10 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
         ar_init(audio_config, sample_rate, samples_per_frame)
     }
     fn ar_start(&self) {
+        let _lifecycle = AUDIO_LIFECYCLE_LOCK.lock().ok();
+        if AUDIO_STOPPED.load(Ordering::SeqCst) {
+            return;
+        }
         if is_aaudio_active() {
             let started = ACTIVE_AAUDIO_SINK
                 .lock()
@@ -394,6 +454,8 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
         }
     }
     fn ar_stop(&self) {
+        let _lifecycle = AUDIO_LIFECYCLE_LOCK.lock().ok();
+        AUDIO_STOPPED.store(true, Ordering::SeqCst);
         if is_aaudio_active() {
             if let Some(handle) = ACTIVE_AAUDIO_SINK.lock().ok().and_then(|g| g.clone()) {
                 if let Ok(mut inner) = handle.lock() {
@@ -407,6 +469,8 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
         }
     }
     fn ar_cleanup(&self) {
+        let _lifecycle = AUDIO_LIFECYCLE_LOCK.lock().ok();
+        AUDIO_STOPPED.store(true, Ordering::SeqCst);
         if AAUDIO_ACTIVE.swap(false, Ordering::SeqCst) {
             if let Ok(mut guard) = ACTIVE_AAUDIO_SINK.lock() {
                 if let Some(handle) = guard.take() {
@@ -423,6 +487,10 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
         }
     }
     fn open_audio_sink(&self, default_pcm_len: usize) -> Option<Box<dyn AudioSink>> {
+        let _lifecycle = AUDIO_LIFECYCLE_LOCK.lock().ok()?;
+        if AUDIO_STOPPED.load(Ordering::SeqCst) {
+            return None;
+        }
         if is_aaudio_active() {
             let params = AAUDIO_PARAMS.lock().ok().and_then(|g| *g);
             if let Some(handle) = ACTIVE_AAUDIO_SINK.lock().ok().and_then(|g| g.clone()) {
@@ -931,5 +999,140 @@ mod tests {
         assert!(is_aaudio_enabled());
         assert!(!is_aaudio_active());
         set_aaudio_enabled(orig);
+    }
+
+    #[test]
+    fn jni_fallback_is_blocked_once_audio_stopped() {
+        let _guard = AUDIO_LIFECYCLE_LOCK.lock().unwrap();
+        let params = Some(ActiveAudioParams {
+            audio_config: 0x0302CA,
+            sample_rate: 48_000,
+            samples_per_frame: 240,
+            channel_count: 2,
+        });
+
+        // When stopped is already set (ar_stop / ar_cleanup raced ahead), fallback must NOT init/start.
+        AUDIO_STOPPED.store(true, Ordering::SeqCst);
+        AAUDIO_ACTIVE.store(true, Ordering::SeqCst);
+        let mut attempted = false;
+        let mut stopped = false;
+        let mut init_calls = 0usize;
+        let mut start_calls = 0usize;
+        let started = transition_to_jni_fallback_locked(
+            &mut attempted,
+            &mut stopped,
+            params,
+            |_| {
+                init_calls += 1;
+                0
+            },
+            || {
+                start_calls += 1;
+            },
+        );
+        assert!(!started);
+        assert!(stopped);
+        assert_eq!(init_calls, 0);
+        assert_eq!(start_calls, 0);
+
+        // When active & not stopped, fallback flips AAUDIO_ACTIVE=false and runs init+start once.
+        AUDIO_STOPPED.store(false, Ordering::SeqCst);
+        AAUDIO_ACTIVE.store(true, Ordering::SeqCst);
+        attempted = false;
+        stopped = false;
+        let started = transition_to_jni_fallback_locked(
+            &mut attempted,
+            &mut stopped,
+            params,
+            |_| {
+                init_calls += 1;
+                0
+            },
+            || {
+                start_calls += 1;
+            },
+        );
+        assert!(started);
+        assert!(!stopped);
+        assert!(attempted);
+        assert!(!is_aaudio_active());
+        assert_eq!(init_calls, 1);
+        assert_eq!(start_calls, 1);
+
+        // Cleanup global test state.
+        AUDIO_STOPPED.store(false, Ordering::SeqCst);
+        AAUDIO_ACTIVE.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn jni_fallback_vs_teardown_never_leaks_running_track() {
+        use std::sync::Barrier;
+
+        let params = Some(ActiveAudioParams {
+            audio_config: 0x0302CA,
+            sample_rate: 48_000,
+            samples_per_frame: 240,
+            channel_count: 2,
+        });
+
+        for _ in 0..32 {
+            {
+                let _guard = AUDIO_LIFECYCLE_LOCK.lock().unwrap();
+                AUDIO_STOPPED.store(false, Ordering::SeqCst);
+                AAUDIO_ACTIVE.store(true, Ordering::SeqCst);
+            }
+
+            let barrier = Arc::new(Barrier::new(2));
+            let track_running = Arc::new(AtomicBool::new(false));
+
+            let b1 = barrier.clone();
+            let r1 = track_running.clone();
+            let fallback_thread = std::thread::spawn(move || {
+                b1.wait();
+                let _guard = AUDIO_LIFECYCLE_LOCK.lock().unwrap();
+                let mut attempted = false;
+                let mut stopped = false;
+                transition_to_jni_fallback_locked(
+                    &mut attempted,
+                    &mut stopped,
+                    params,
+                    |_| 0,
+                    || {
+                        r1.store(true, Ordering::SeqCst);
+                    },
+                );
+            });
+
+            let b2 = barrier.clone();
+            let r2 = track_running.clone();
+            let teardown_thread = std::thread::spawn(move || {
+                b2.wait();
+                // Mirrors ar_stop + ar_cleanup serialization under AUDIO_LIFECYCLE_LOCK.
+                {
+                    let _guard = AUDIO_LIFECYCLE_LOCK.lock().unwrap();
+                    AUDIO_STOPPED.store(true, Ordering::SeqCst);
+                    if !is_aaudio_active() {
+                        r2.store(false, Ordering::SeqCst);
+                    }
+                }
+                {
+                    let _guard = AUDIO_LIFECYCLE_LOCK.lock().unwrap();
+                    AUDIO_STOPPED.store(true, Ordering::SeqCst);
+                    if !AAUDIO_ACTIVE.swap(false, Ordering::SeqCst) {
+                        r2.store(false, Ordering::SeqCst);
+                    }
+                }
+            });
+
+            fallback_thread.join().unwrap();
+            teardown_thread.join().unwrap();
+
+            // Regardless of thread scheduling, a Java AudioTrack must NEVER remain running after teardown.
+            assert!(!track_running.load(Ordering::SeqCst));
+        }
+
+        let _guard = AUDIO_LIFECYCLE_LOCK.lock().unwrap();
+        AUDIO_STOPPED.store(false, Ordering::SeqCst);
+        AAUDIO_ACTIVE.store(false, Ordering::SeqCst);
     }
 }
