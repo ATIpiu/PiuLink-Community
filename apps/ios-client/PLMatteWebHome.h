@@ -2,6 +2,7 @@
 #define PL_MATTE_WEB_HOME_H
 
 #import <WebKit/WebKit.h>
+#import "PLAndroidTheme.h"
 #include <stdio.h>
 
 @class PLMatteWebHome;
@@ -74,7 +75,7 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
          "for(const method of %@) bridge[method]=(...args)=>window.webkit.messageHandlers.piulink.postMessage({instance,method,args});"
          "bridge.getSettingsJson=()=>JSON.stringify(prefs);"
          "Object.defineProperty(window,'PiuLinkNative',{value:Object.freeze(bridge)});"
-         "window.plSetSettings=value=>{prefs=value;const body=document.querySelector('#p-modal .p-modal-body');const prevScroll=body?body.scrollTop:0;if(typeof loadSettingsFromNative==='function')loadSettingsFromNative();if(typeof renderModal==='function' && typeof state!=='undefined' && ['settings','quality','input','audio','office','about'].includes(state.modal)){renderModal();const nextBody=document.querySelector('#p-modal .p-modal-body');if(nextBody&&prevScroll>0)nextBody.scrollTop=prevScroll;}};"
+         "window.plSetSettings=value=>{prefs=value;const body=document.querySelector('#p-modal .p-modal-body');const prevScroll=body?body.scrollTop:0;if(typeof loadSettingsFromNative==='function')loadSettingsFromNative();if(typeof renderModal==='function' && typeof state!=='undefined' && ['settings','quality','input','audio','about'].includes(state.modal)){renderModal();const nextBody=document.querySelector('#p-modal .p-modal-body');if(nextBody&&prevScroll>0)nextBody.scrollTop=prevScroll;}};"
          "})();", initial, methods];
     [content addUserScript:[[WKUserScript alloc] initWithSource:script injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
     self = [super initWithFrame:CGRectZero configuration:configuration];
@@ -84,7 +85,7 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
         _settings = [settings copy];
         self.navigationDelegate = self;
         self.opaque = NO;
-        self.backgroundColor = [UIColor colorWithRed:0.72 green:0.78 blue:0.79 alpha:1];
+        self.backgroundColor = PLClientCanvas();
         self.scrollView.backgroundColor = self.backgroundColor;
         self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
         self.scrollView.bounces = NO;

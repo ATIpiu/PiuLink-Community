@@ -115,6 +115,7 @@ public sealed partial class MainWindow : Window
         if (mac)
         {
             ReadMacAppearance();
+            Activated += (_, _) => ApplyMacAppearance();
         }
         Title = mac ? "PiuLink" : $"PiuLink · {DesktopPlatform.Name}";
         Width = mac ? 1040 : 1080;
@@ -899,12 +900,15 @@ public sealed partial class MainWindow : Window
             if (OperatingSystem.IsMacOS() && decision.Value.Once)
                 await LocalLog.WriteAsync($"Requesting one-time owner approval from {endpoint.MoonlightTarget}");
             var authStarted = Stopwatch.GetTimestamp();
+            using var authWait = CancellationTokenSource.CreateLinkedTokenSource(token);
+            webAuthorizationWait = authWait;
             try
             {
-                result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, token);
+                result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, authWait.Token);
             }
             finally
             {
+                if (ReferenceEquals(webAuthorizationWait, authWait)) webAuthorizationWait = null;
                 if (OperatingSystem.IsMacOS()) ClearWebAuthorizationWaiting();
             }
             var authElapsed = Stopwatch.GetElapsedTime(authStarted);

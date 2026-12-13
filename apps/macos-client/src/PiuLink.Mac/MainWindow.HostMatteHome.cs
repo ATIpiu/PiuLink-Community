@@ -242,10 +242,14 @@ public sealed partial class MainWindow
             SwitchStage(false);
         };
         SwitchStage(false);
-        return new Panel
+        return new ThemeVariantScope
         {
-            Name = "HostMatteShell", ClipToBounds = true,
-            Children = { new HostMatteBackdrop(), new DockPanel { Children = { header, stage } } },
+            RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Light,
+            Child = new Panel
+            {
+                Name = "HostMatteShell", ClipToBounds = true,
+                Children = { new HostMatteBackdrop(), new DockPanel { Children = { header, stage } } },
+            },
         };
     }
 

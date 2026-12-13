@@ -203,7 +203,7 @@ impl PlAppleVideoTimeline {
 
     pub fn update_fps(&mut self, fps: u32) {
         let clamped = fps.max(1);
-        if self.has_first_frame != 0 {
+        if self.has_first_frame != 0 && self.frame_rate != clamped {
             self.timeline_frame_number = self.last_presented_frame_number;
             self.timeline_position_us = self.last_presentation_us;
         }

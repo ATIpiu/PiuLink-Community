@@ -93,16 +93,20 @@ public sealed partial class MainWindow
         if (MacNetworkWake.NormalizeAddress(host.MacAddress) is not { } mac)
         {
             wakeStatus!.Text = "请先保存主机网卡的 MAC 地址。";
+            status.Text = "未完成：请先保存主机网卡的 MAC 地址。";
             return;
         }
         try
         {
             await new WakeOnLanService().SendAsync(endpoint, mac, lifetime.Token);
-            wakeStatus!.Text = $"已向「{host.Name}」发送唤醒包。等待电脑恢复后可刷新应用。";
+            var okMessage = $"已向「{host.Name}」发送唤醒包。等待电脑恢复后可刷新应用。";
+            wakeStatus!.Text = okMessage;
+            status.Text = okMessage;
         }
         catch (IOException error)
         {
             wakeStatus!.Text = $"发送唤醒包失败。{error.Message}";
+            status.Text = $"未完成：发送唤醒包失败。{error.Message}";
         }
     }
 

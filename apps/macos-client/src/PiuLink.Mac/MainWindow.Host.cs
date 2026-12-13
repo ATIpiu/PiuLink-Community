@@ -1723,7 +1723,17 @@ public sealed partial class MainWindow
                     break;
                 case "toggle-public-direct":
                     if (runMacHostInviteAction != null)
-                        await runMacHostInviteAction((flag ?? webInviteState?.Active != true) ? "enable" : "disable");
+                    {
+                        bool wantEnable = flag ?? webInviteState?.Active != true;
+                        await runMacHostInviteAction(wantEnable ? "enable" : "disable");
+                        if (wantEnable && webInviteState?.Active != true)
+                        {
+                            throw new InvalidOperationException(
+                                !string.IsNullOrWhiteSpace(webInviteState?.Status)
+                                    ? webInviteState.Status!
+                                    : "无法开启跨网 P2P 邀请。请先启动被控服务并设置连接密码。");
+                        }
+                    }
                     break;
                 case "save-host-port":
                     int? nextPort = string.IsNullOrWhiteSpace(value) ? null

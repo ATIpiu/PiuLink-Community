@@ -425,7 +425,7 @@ function renderHostSettingsBody() {
     tabBody = group('运行与守护',
       '<label class="p-setting-row"><span>登录时打开 PiuLink<small>登录 ' + (state.isMac ? 'macOS' : '系统') + ' 时启动应用</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-autostart" ' + (hs.autoStart ? 'checked' : '') + '></label>' +
       '<label class="p-setting-row"><span>随应用启动本机被控<small>开启后启动被控服务，以后打开 PiuLink 时也会启动服务</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-silentstart" ' + (hs.silentStart ? 'checked' : '') + '></label>' +
-      '<label class="p-setting-row"><span>残留会话自动守护<small>客户端异常断开后自动清理残留会话</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-session-guardian" ' + (hs.sessionGuardian ? 'checked' : '') + '></label>') +
+      '<label class="p-setting-row"><span>残留会话自动守护<small>客户端异常断开后自动清理残留会话</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-session-guardian" ' + (hs.sessionGuardian ? 'checked' : '') + ' ' + disabled(!hs.running) + '></label>') +
       group('虚拟屏幕与会话控制',
         '<p class="p-note" style="margin-top:0">当前状态：<strong>' + esc(hs.virtualDisplayStatus || '物理屏采集') + '</strong>。' +
         (state.isMac
@@ -530,7 +530,8 @@ function renderHostSettingsBody() {
           : '<p class="p-note" style="margin-top:0">暂无已授权或已配对设备。</p>');
   }
 
-  return statusBanner + statusGrid + tabsHtml + tabBody;
+  const errBanner = hs.error ? '<div class="p-banner p-error" role="alert" style="margin-bottom:10px">' + glyph('CircleAlert') + '<span>' + esc(hs.error) + '</span></div>' : '';
+  return errBanner + statusBanner + statusGrid + tabsHtml + tabBody;
 }
 function settings() {
   const defaultPort = state.defaultPort || 48989;
@@ -757,9 +758,9 @@ function liveStreamModal() {
       (ls.ceilingKbps ? ' · 会话上限 ' + esc(Math.round(ls.ceilingKbps / 1000)) + ' Mbps' : '') +
       (ls.bitrateStatus ? ' · ' + esc(ls.bitrateStatus) : '') + '</p>' +
     '<div class="p-inline-actions" style="flex-wrap:wrap">' +
-      '<button type="button" class="p-btn ' + (ls.autoBitrate ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="set-auto-bitrate">自动</button>' +
-      presets.map(mbps => '<button type="button" class="p-btn ' + (!ls.autoBitrate && ls.bitrateKbps === mbps * 1000 ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="set-bitrate" data-val="' + (mbps * 1000) + '">' + mbps + ' Mbps</button>').join('') +
-      (ls.ceilingKbps ? '<button type="button" class="p-btn ' + (!ls.autoBitrate && ls.bitrateKbps === ls.ceilingKbps ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="set-bitrate" data-val="' + ls.ceilingKbps + '">会话上限</button>' : '') +
+      '<button type="button" class="p-btn ' + (ls.autoBitrate ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="set-auto-bitrate" ' + liveDisabled + '>自动</button>' +
+      presets.map(mbps => '<button type="button" class="p-btn ' + (!ls.autoBitrate && ls.bitrateKbps === mbps * 1000 ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="set-bitrate" data-val="' + (mbps * 1000) + '" ' + liveDisabled + '>' + mbps + ' Mbps</button>').join('') +
+      (ls.ceilingKbps ? '<button type="button" class="p-btn ' + (!ls.autoBitrate && ls.bitrateKbps === ls.ceilingKbps ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="set-bitrate" data-val="' + ls.ceilingKbps + '" ' + liveDisabled + '>会话上限</button>' : '') +
     '</div>');
   const displaySection = group('画面分辨率、帧率与显示器',
     '<p class="p-note" style="margin-top:0">' + esc(ls.displayDetail || '正在读取主机画面…') + '</p>' +
@@ -770,26 +771,26 @@ function liveStreamModal() {
       '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="refresh" ' + liveDisabled + '>刷新列表</button>' +
     '</div>' +
     outputs.map(o => '<div class="p-setting-row"><span><strong>' + esc(o.name) + '</strong><small>' + (o.virtual ? '虚拟屏幕' : '物理屏幕') + (o.capture ? ' · 串流中' : '') + '</small></span><div class="p-inline-actions">' +
-      (!o.capture && o.active && o.captureAllowed ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="capture-output" data-val="' + esc(o.key) + '">切换到此屏</button>' : '') +
-      (!o.capture && o.virtual && o.removeAllowed ? '<button type="button" class="p-btn p-danger p-compact-pill" data-action="live-cmd" data-cmd="remove-virtual" data-val="' + esc(o.key) + '">移除</button>' : '') +
+      (!o.capture && o.active && o.captureAllowed ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="capture-output" data-val="' + esc(o.key) + '" ' + liveDisabled + '>切换到此屏</button>' : '') +
+      (!o.capture && o.virtual && o.removeAllowed ? '<button type="button" class="p-btn p-danger p-compact-pill" data-action="live-cmd" data-cmd="remove-virtual" data-val="' + esc(o.key) + '" ' + liveDisabled + '>移除</button>' : '') +
       '</div></div>').join('') +
     (ls.canCreateVirtualDisplay || ls.windowsSuperScreen != null ? '<div class="p-inline-actions" style="margin-top:8px">' +
-      (ls.canCreateVirtualDisplay ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="create-virtual">创建虚拟屏幕</button>' : '') +
-      (ls.windowsSuperScreen != null ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="toggle-super-screen">' + (ls.windowsSuperScreen ? '返回实体屏幕' : '切换到超级屏幕') + '</button>' : '') +
+      (ls.canCreateVirtualDisplay ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="create-virtual" ' + liveDisabled + '>创建虚拟屏幕</button>' : '') +
+      (ls.windowsSuperScreen != null ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="toggle-super-screen" ' + liveDisabled + '>' + (ls.windowsSuperScreen ? '返回实体屏幕' : '切换到超级屏幕') + '</button>' : '') +
       '</div>' : ''));
   const controlsSection = group('音频、麦克风与窗口控制',
     '<div class="p-inline-actions" style="flex-wrap:wrap">' +
-      '<button type="button" class="p-btn ' + (ls.muted ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-mute">' + (ls.muted ? '取消静音' : '静音串流声音') + '</button>' +
-      '<button type="button" ' + (ls.micAvailable && ls.micState !== 'stopping' ? '' : 'disabled ') + 'class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="toggle-mic">' + (!ls.micAvailable ? '麦克风回传不可用' : ['on','starting','stopping'].includes(ls.micState) ? '停止共享麦克风' : '共享本机麦克风') + '</button>' +
-      '<button type="button" class="p-btn ' + (ls.localCursor ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-cursor">' + (ls.localCursor ? '隐藏本地鼠标' : '显示本地鼠标') + '</button>' +
-      '<button type="button" class="p-btn ' + (ls.hud ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-hud">' + (ls.hud ? '隐藏性能 HUD' : '显示性能 HUD') + '</button>' +
-      '<button type="button" class="p-btn ' + (ls.compact ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-compact">' + (ls.compact ? '退出小窗' : '进入小窗') + '</button>' +
-      '<button type="button" class="p-btn ' + (ls.fullscreen ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-fullscreen">' + (ls.fullscreen ? '退出全屏' : '进入全屏') + '</button>' +
+      '<button type="button" class="p-btn ' + (ls.muted ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-mute" ' + liveDisabled + '>' + (ls.muted ? '取消静音' : '静音串流声音') + '</button>' +
+      '<button type="button" ' + (ls.micAvailable && ls.micState !== 'stopping' && !(ls.busy || (ls.available === false && !ls.active)) ? '' : 'disabled ') + 'class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="toggle-mic">' + (!ls.micAvailable ? '麦克风回传不可用' : ['on','starting','stopping'].includes(ls.micState) ? '停止共享麦克风' : '共享本机麦克风') + '</button>' +
+      '<button type="button" class="p-btn ' + (ls.localCursor ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-cursor" ' + liveDisabled + '>' + (ls.localCursor ? '隐藏本地鼠标' : '显示本地鼠标') + '</button>' +
+      '<button type="button" class="p-btn ' + (ls.hud ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-hud" ' + liveDisabled + '>' + (ls.hud ? '隐藏性能 HUD' : '显示性能 HUD') + '</button>' +
+      '<button type="button" class="p-btn ' + (ls.compact ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-compact" ' + liveDisabled + '>' + (ls.compact ? '退出小窗' : '进入小窗') + '</button>' +
+      '<button type="button" class="p-btn ' + (ls.fullscreen ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-fullscreen" ' + liveDisabled + '>' + (ls.fullscreen ? '退出全屏' : '进入全屏') + '</button>' +
     '</div>' +
     '<p class="p-note">串流快捷键：Ctrl+Alt+Shift+Q 退出串流 · Ctrl+Alt+Shift+Z 释放鼠标</p>' +
     (ls.micDetail ? '<p class="p-note">' + esc(ls.micDetail) + '</p>' : ''));
   return '<div class="p-modal-body">' + telHtml + bitrateSection + displaySection + controlsSection + '</div>' +
-    foot(withAction('disconnect-stream', '断开串流', 'Power', 'p-btn p-danger') + close());
+    foot(withAction('disconnect-stream', '断开串流', 'Power', 'p-btn p-danger', liveDisabled) + close());
 }
 function hostTrustedModal() {
   const data = state.hostTrusted || {};
@@ -934,7 +935,11 @@ window.PiuLinkRender = next => {
   if(nextMode==='settings' && next.settingsScope && next.settingsScope !== state.settingsScope) scope=next.settingsScope;
   if(nextMode==='settings' && next.hostTab && next.hostTab !== state.hostTab) hostTab=next.hostTab;
   if(nextMode==='settings' && next.stream && streamDraft) {
-    if (next.stream.enginePath !== state.stream?.enginePath) streamDraft.enginePath = next.stream.enginePath;
+    if (window._plForceSyncEnginePath || next.stream.enginePath !== state.stream?.enginePath) {
+      streamDraft.enginePath = next.stream.enginePath;
+      window._plForceSyncEnginePath = false;
+      seen.delete($('#p-modal-content'));
+    }
     if (next.stream.displayId !== state.stream?.displayId) streamDraft.displayId = next.stream.displayId;
   }
   if(nextMode==='settings' && next.hostSettings && document.activeElement?.id !== 'p-host-port-input' &&
@@ -1001,7 +1006,7 @@ window.PiuLinkRender = next => {
     toast.classList.toggle('is-visible',!!nextToast);
     toast.textContent=nextToast;
     if (nextToast && !state.reducedMotion) { toast.style.animation='none'; void toast.offsetWidth; toast.style.animation=''; }
-    if (nextToast) toastTimeout=setTimeout(()=>{toast.hidden=true;toast.classList.remove('is-visible');seenToast='';},3400);
+    if (nextToast) toastTimeout=setTimeout(()=>{toast.hidden=true;toast.classList.remove('is-visible');},3400);
   }
 };
 document.addEventListener('click', event => {
@@ -1018,7 +1023,14 @@ document.addEventListener('click', event => {
   if(action==='host-tab') { hostTab=button.dataset.tab||'security'; modal(); return; }
   if(action==='host-toggle-pwd') { hostPwdRevealed=!hostPwdRevealed; modal(); return; }
   if(action==='host-save-pwd') { msg('host-settings-action',{cmd:'set-password',value:hostPwdDraft}); hostPwdDraft=''; hostPwdRevealed=false; seen.delete($('#p-modal-content')); modal(); return; }
-  if(action==='reset-engine') { seen.delete($('#p-modal-content')); msg(action,{}); return; }
+  if(action==='reset-engine' || action==='pick-engine') {
+    window._plForceSyncEnginePath = true;
+    if(action==='reset-engine' && streamDraft) streamDraft.enginePath = state.stream?.enginePath || '';
+    seen.delete($('#p-modal-content'));
+    if(action==='reset-engine') modal();
+    msg(action,{});
+    return;
+  }
   if(action==='host-save-port') { msg('host-settings-action',{cmd:'save-host-port',value:hostPortDraft,flag:hostPortCustom}); return; }
   if(action==='host-settings-cmd' || action==='host-device-cmd') { msg('host-settings-action',{cmd:button.dataset.cmd,value:button.dataset.val,...(button.dataset.flag!=null?{flag:button.dataset.flag==='1'}:{})}); return; }
   if(action==='new-mode') { newMode=button.dataset.tab==='manual'?'manual':'invite';modal();return; }
@@ -1039,12 +1051,16 @@ document.addEventListener('click', event => {
 });
 document.addEventListener('change', event => {
   if(event.target.id==='p-host-service-switch') {
-    msg('host-toggle-service', { enabled: event.target.checked });
+    const next = event.target.checked;
+    event.target.checked = !next;
+    msg('host-toggle-service', { enabled: next });
     return;
   }
   if(event.target.id==='p-host-invite-switch') {
+    const next = event.target.checked;
+    event.target.checked = !next;
     inviteCopied=false;
-    msg(event.target.checked ? 'host-invite-enable' : 'host-invite-disable');
+    msg(next ? 'host-invite-enable' : 'host-invite-disable');
     return;
   }
   if(event.target.id==='p-live-res') { liveResDraft=event.target.value; return; }
@@ -1060,7 +1076,9 @@ document.addEventListener('change', event => {
     return;
   }
   if(event.target.dataset.hostToggle) {
-    msg('host-settings-action', { cmd: event.target.dataset.hostToggle, flag: event.target.checked });
+    const next = event.target.checked;
+    event.target.checked = !next;
+    msg('host-settings-action', { cmd: event.target.dataset.hostToggle, flag: next });
     return;
   }
   if(event.target.id==='p-route-tunnel') routeTunnel=event.target.checked;
@@ -1073,7 +1091,10 @@ document.addEventListener('change', event => {
   const key=event.target.dataset.setting;
   if(!key) return;
   const value=event.target.type==='checkbox'?event.target.checked:event.target.value;
-  if(key==='transparent'||key==='reducedMotion') msg('appearance',{key,value});
+  if(key==='transparent'||key==='reducedMotion') {
+    if(event.target.type==='checkbox') event.target.checked = !value;
+    msg('appearance',{key,value});
+  }
   else if(streamDraft) {
     streamDraft[key]=value;
     if(state.selected && !state.busy) msg('save-settings',{draft:streamDraft});

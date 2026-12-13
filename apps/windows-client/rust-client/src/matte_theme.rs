@@ -1327,6 +1327,7 @@ html, body, #main {
 .p-app-arrow { color: var(--muted); opacity: 0.65; }
 .p-app-tile:hover .p-app-arrow { color: var(--accent); opacity: 1; }
 .p-star-btn.is-fav { color: #c2882b; }
+.p-star-btn.is-fav svg { fill: currentColor; }
 
 .p-scope-switch {
   display: inline-flex; align-items: center; gap: 4px; padding: 4px; border-radius: 999px;
@@ -1480,7 +1481,6 @@ html, body, #main {
 }
 .p-connection-row { display: flex; align-items: center; gap: 8px; }
 .p-connection-row > .p-list-item { flex: 1; min-width: 0; }
-.p-star-btn.is-fav { color: var(--brand); }
 #piulink-demo.p-reduced-motion *, #piulink-demo.p-reduced-motion *::before, #piulink-demo.p-reduced-motion *::after {
   animation: none !important; transition: none !important;
 }

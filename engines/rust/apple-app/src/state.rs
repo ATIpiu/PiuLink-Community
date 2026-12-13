@@ -356,8 +356,8 @@ impl Default for HostSettingsState {
             open_ssh_status: "已就绪".into(),
             auto_start: false,
             silent_start: false,
-            allow_public_direct: false,
-            public_direct: false,
+            allow_public_direct: true,
+            public_direct: true,
             session_guardian: true,
             open_ssh_running: false,
             open_ssh_enabled: false,
@@ -436,7 +436,7 @@ impl Default for StreamSettingsState {
             hdr: false,
             yuv444: false,
             color_range: "auto".into(),
-            display_scale_percent: 100,
+            display_scale_percent: 0,
             content_adaptive: false,
             hold_quality_on_loss: false,
             gather_windows: false,
@@ -617,7 +617,8 @@ impl AppleAppState {
             .as_ref()
             .map(|d| d.routes.clone())
             .unwrap_or_default();
-        self.host_settings.public_direct = self.host_settings.allow_public_direct;
+        self.host_settings.allow_public_direct = self.host_settings.invite_enabled;
+        self.host_settings.public_direct = self.host_settings.invite_enabled;
         self.host_settings.open_ssh_enabled = self.host_settings.open_ssh_running;
         self.host_settings.authorized_device_count = self.host_settings.authorized_devices.len();
         self.host_summary.running = self.host_settings.running;
@@ -626,6 +627,7 @@ impl AppleAppState {
         self.host_summary.active_session_peer = self.host_settings.active_session_peer.clone();
         self.host_summary.input_access_allowed = self.host_settings.input_access_allowed;
         self.host_summary.screen_access_allowed = self.host_settings.screen_access_allowed;
+        self.host_summary.pending_approval_can_trust = !self.host_settings.has_password;
         if let Some(ref pending) = self.host_settings.pending_approval {
             self.host_summary.pending_approval = Some(pending.device_name.clone());
             self.host_summary.pending_approval_id = Some(pending.id.clone());

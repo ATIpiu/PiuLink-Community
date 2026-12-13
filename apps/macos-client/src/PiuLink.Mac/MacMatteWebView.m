@@ -70,6 +70,34 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     (void)event;
     return YES;
 }
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown) {
+        NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+        NSString *chars = event.charactersIgnoringModifiers.lowercaseString;
+        BOOL isFirstResponder = NO;
+        NSResponder *responder = self.window.firstResponder;
+        while (responder) {
+            if (responder == self) {
+                isFirstResponder = YES;
+                break;
+            }
+            responder = responder.nextResponder;
+        }
+        if (isFirstResponder && chars.length == 1) {
+            if (mods == NSEventModifierFlagCommand) {
+                if ([chars isEqualToString:@"x"]) return [NSApp sendAction:@selector(cut:) to:nil from:self];
+                if ([chars isEqualToString:@"c"]) return [NSApp sendAction:@selector(copy:) to:nil from:self];
+                if ([chars isEqualToString:@"v"]) return [NSApp sendAction:@selector(paste:) to:nil from:self];
+                if ([chars isEqualToString:@"a"]) return [NSApp sendAction:@selector(selectAll:) to:nil from:self];
+                if ([chars isEqualToString:@"z"]) return [NSApp sendAction:NSSelectorFromString(@"undo:") to:nil from:self];
+            } else if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) &&
+                       [chars isEqualToString:@"z"]) {
+                return [NSApp sendAction:NSSelectorFromString(@"redo:") to:nil from:self];
+            }
+        }
+    }
+    return [super performKeyEquivalent:event];
+}
 @end
 
 void *PiuLinkMatteCreateWithLifecycle(const char *markup, MatteMessage callback, MatteLifecycle lifecycle) {

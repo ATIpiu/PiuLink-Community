@@ -24,6 +24,8 @@
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) NSVisualEffectView *vibrancyView;
 @property(nonatomic, strong) PLRustMacWebView *webView;
+@property(nonatomic, strong) WKNavigation *currentNavigation;
+@property(nonatomic, assign) BOOL allowsInitialBlank;
 @property(nonatomic, assign) BOOL committed;
 @property(nonatomic, assign) BOOL presented;
 @property(nonatomic, assign) BOOL tornDown;
@@ -43,6 +45,34 @@
 static PLRustMacShell *gActiveRustMacShell = nil;
 
 @implementation PLRustMacShell
+
+- (void)installMainMenu {
+    NSMenu *mainMenu = [[NSMenu alloc] initWithTitle:@""];
+
+    NSMenuItem *appItem = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"PiuLink"];
+    [appMenu addItemWithTitle:@"最小化" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [appMenu addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"退出 PiuLink" action:@selector(terminate:) keyEquivalent:@"q"];
+    appItem.submenu = appMenu;
+    [mainMenu addItem:appItem];
+
+    NSMenuItem *editItem = [[NSMenuItem alloc] initWithTitle:@"编辑" action:nil keyEquivalent:@""];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"编辑"];
+    [editMenu addItemWithTitle:@"撤销" action:@selector(undo:) keyEquivalent:@"z"];
+    NSMenuItem *redoItem = [editMenu addItemWithTitle:@"重做" action:@selector(redo:) keyEquivalent:@"Z"];
+    redoItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    [editMenu addItemWithTitle:@"剪切" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"拷贝" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"粘贴" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"全选" action:@selector(selectAll:) keyEquivalent:@"a"];
+    editItem.submenu = editMenu;
+    [mainMenu addItem:editItem];
+
+    NSApp.mainMenu = mainMenu;
+}
 
 - (void)syncSystemAccessibilityToRust {
     if (!self.app) return;
@@ -67,16 +97,27 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     [self pushRustState];
 }
 
-- (void)syncWindowAppearanceFromStateJSON:(NSString *)json {
-    if (!self.window || !json) return;
-    if ([json containsString:@"\"theme\":\"dark\""]) {
+- (NSDictionary *)parseStateDictionaryFromJSON:(NSString *)json {
+    if (!json.length) return nil;
+    NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [obj isKindOfClass:NSDictionary.class] ? (NSDictionary *)obj : nil;
+}
+
+- (void)syncWindowAppearanceFromStateDict:(NSDictionary *)stateDict {
+    if (!self.window || !stateDict) return;
+    NSString *theme = [stateDict[@"theme"] isKindOfClass:NSString.class] ? stateDict[@"theme"] : nil;
+    if ([theme isEqualToString:@"dark"]) {
         self.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    } else if ([json containsString:@"\"theme\":\"light\""]) {
+    } else if ([theme isEqualToString:@"light"]) {
         self.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
     } else {
         self.window.appearance = nil;
     }
-    BOOL solid = [json containsString:@"\"transparent\":false"];
+    NSNumber *transparentNum = [stateDict[@"transparent"] isKindOfClass:NSNumber.class] ? stateDict[@"transparent"] : nil;
+    BOOL solid = transparentNum ? !transparentNum.boolValue
+                                : NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
     self.vibrancyView.state = solid ? NSVisualEffectStateInactive : NSVisualEffectStateActive;
 }
 
@@ -87,13 +128,18 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     NSString *json = [NSString stringWithUTF8String:stateJson];
     pl_apple_app_free_string(stateJson);
     if (!json) return;
-    [self syncWindowAppearanceFromStateJSON:json];
+    NSDictionary *stateDict = [self parseStateDictionaryFromJSON:json];
+    [self syncWindowAppearanceFromStateDict:stateDict];
     NSString *js = [NSString stringWithFormat:@"window.PiuLinkRender && window.PiuLinkRender(%@)", json];
     __weak typeof(self) weakSelf = self;
     [self.webView evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
         (void)result;
         PLRustMacShell *strong = weakSelf;
-        if (!strong || strong.tornDown || error) return;
+        if (!strong || strong.tornDown) return;
+        if (error) {
+            if (!strong.presented) [strong recoverWebView];
+            return;
+        }
         if (!strong.presented) {
             strong.presented = YES;
             strong.webView.hidden = NO;
@@ -109,6 +155,7 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     [self.webView.configuration.userContentController removeScriptMessageHandlerForName:@"piulink"];
     self.webView.navigationDelegate = nil;
     self.window.delegate = nil;
+    self.currentNavigation = nil;
     self.app = NULL;
     gActiveRustMacShell = nil;
 }
@@ -122,11 +169,13 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     self.recoveryCount += 1;
     self.committed = NO;
     self.presented = NO;
-    [self.webView loadHTMLString:self.markup baseURL:nil];
+    self.allowsInitialBlank = YES;
+    self.currentNavigation = [self.webView loadHTMLString:self.markup baseURL:nil];
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
+    [self installMainMenu];
     [self syncSystemAccessibilityToRust];
     [NSWorkspace.sharedWorkspace.notificationCenter
         addObserver:self
@@ -153,11 +202,14 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     self.vibrancyView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.vibrancyView.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     self.vibrancyView.material = NSVisualEffectMaterialUnderWindowBackground;
-    self.vibrancyView.state = NSVisualEffectStateActive;
+    self.vibrancyView.state = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency
+        ? NSVisualEffectStateInactive
+        : NSVisualEffectStateActive;
     self.window.contentView = self.vibrancyView;
 
     WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
     cfg.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    cfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
     PLRustMacScriptSink *sink = [PLRustMacScriptSink new];
     sink.owner = self;
     [cfg.userContentController addScriptMessageHandler:sink name:@"piulink"];
@@ -171,7 +223,8 @@ static PLRustMacShell *gActiveRustMacShell = nil;
         self.webView.underPageBackgroundColor = NSColor.clearColor;
     }
     [self.vibrancyView addSubview:self.webView];
-    [self.webView loadHTMLString:self.markup baseURL:nil];
+    self.allowsInitialBlank = YES;
+    self.currentNavigation = [self.webView loadHTMLString:self.markup baseURL:nil];
 
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
@@ -194,8 +247,8 @@ static PLRustMacShell *gActiveRustMacShell = nil;
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     (void)webView;
-    (void)navigation;
-    if (self.tornDown) return;
+    if (self.tornDown || (self.currentNavigation && navigation != self.currentNavigation)) return;
+    self.allowsInitialBlank = NO;
     self.committed = YES;
     self.recoveryCount = 0;
     [self pushRustState];
@@ -203,15 +256,15 @@ static PLRustMacShell *gActiveRustMacShell = nil;
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     (void)webView;
-    (void)navigation;
-    (void)error;
+    if (self.tornDown || error.code == NSURLErrorCancelled) return;
+    if (self.currentNavigation && navigation != self.currentNavigation) return;
     [self recoverWebView];
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     (void)webView;
-    (void)navigation;
-    (void)error;
+    if (self.tornDown || error.code == NSURLErrorCancelled) return;
+    if (self.currentNavigation && navigation != self.currentNavigation) return;
     [self recoverWebView];
 }
 
@@ -223,7 +276,7 @@ static PLRustMacShell *gActiveRustMacShell = nil;
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
 decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     (void)webView;
-    BOOL isBlank = action.targetFrame.mainFrame &&
+    BOOL isBlank = self.allowsInitialBlank && action.targetFrame.mainFrame &&
         [action.request.URL.absoluteString isEqualToString:@"about:blank"];
     decide(isBlank ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
@@ -237,11 +290,37 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     [NSWorkspace.sharedWorkspace openURL:url];
 }
 
+- (void)copyTextToPasteboard:(NSString *)text {
+    if (![text isKindOfClass:NSString.class] || text.length == 0) return;
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    [pb setString:text forType:NSPasteboardTypeString];
+}
+
 - (void)handleScriptMessage:(WKScriptMessage *)message {
     if (self.tornDown || !self.app || !message.frameInfo.mainFrame || ![message.body isKindOfClass:NSString.class]) return;
     NSString *json = (NSString *)message.body;
     const char *utf8 = json.UTF8String;
     if (!utf8 || strlen(utf8) > 32768) return;
+
+    // Intercept paste so the Rust controller receives real macOS NSPasteboard text.
+    NSData *inData = [json dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *inDict = inData ? [NSJSONSerialization JSONObjectWithData:inData options:0 error:nil] : nil;
+    if ([inDict isKindOfClass:NSDictionary.class] && [inDict[@"action"] isEqualToString:@"paste"]) {
+        NSString *clip = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+        if (clip.length > 0 && clip.length <= 4096) {
+            NSMutableDictionary *mut = [inDict mutableCopy];
+            mut[@"text"] = clip;
+            NSData *patched = [NSJSONSerialization dataWithJSONObject:mut options:0 error:nil];
+            if (patched) {
+                NSString *patchedStr = [[NSString alloc] initWithData:patched encoding:NSUTF8StringEncoding];
+                if (patchedStr.UTF8String) {
+                    json = patchedStr;
+                    utf8 = json.UTF8String;
+                }
+            }
+        }
+    }
 
     char *resp = pl_apple_app_dispatch_mac_json(self.app, utf8);
     if (resp) {
@@ -258,6 +337,19 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
                 [self.window miniaturize:nil];
             } else if ([act isEqualToString:@"maximize"]) {
                 [self.window zoom:nil];
+            } else if ([act isEqualToString:@"host-invite-copy"] || [act isEqualToString:@"copy-logs"]) {
+                char *stateRaw = pl_apple_app_state_json(self.app);
+                if (stateRaw) {
+                    NSString *stateStr = [NSString stringWithUTF8String:stateRaw];
+                    pl_apple_app_free_string(stateRaw);
+                    NSDictionary *st = [self parseStateDictionaryFromJSON:stateStr];
+                    if ([act isEqualToString:@"host-invite-copy"]) {
+                        NSDictionary *hs = [st[@"hostSettings"] isKindOfClass:NSDictionary.class] ? st[@"hostSettings"] : nil;
+                        [self copyTextToPasteboard:hs[@"inviteLink"]];
+                    } else {
+                        [self copyTextToPasteboard:st[@"logsText"]];
+                    }
+                }
             }
             [self openValidatedURLString:parsed[@"sshUrl"] allowedSchemes:@[@"ssh"]];
             [self openValidatedURLString:parsed[@"externalUrl"] allowedSchemes:@[@"https", @"http"]];

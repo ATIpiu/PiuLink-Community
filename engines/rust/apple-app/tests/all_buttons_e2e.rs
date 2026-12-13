@@ -409,6 +409,77 @@ fn security_and_regression_invariants_hold() {
     assert!(!ctrl
         .dispatch_ios_command("openExternalUrl", &json!({ "url": "file:///etc/passwd" }))
         .ok);
+
+    // 8. Round 13 invariants: community links, displayScalePercent allowlist, open-updates,
+    //    password validation (char count, whitespace, empty), empty ID rejection, prefixed IDs,
+    //    host disconnect-stream isolation, and blank route label rejection.
+    let gh = ctrl.dispatch_mac_action("link", &json!({ "index": 0 }));
+    assert_eq!(gh.external_url.as_deref(), Some("https://github.com/ATIpiu/PiuLink-Community"));
+    let qq = ctrl.dispatch_mac_action("link", &json!({ "index": 1 }));
+    assert_eq!(qq.external_url.as_deref(), Some("https://blog.atipiu.org/community/"));
+    let bili = ctrl.dispatch_mac_action("link", &json!({ "index": 4 }));
+    assert_eq!(bili.external_url.as_deref(), Some("https://space.bilibili.com/113593166"));
+    assert!(ctrl.dispatch_mac_action("open-updates", &json!({})).ok);
+    assert_eq!(ctrl.state.modal.as_deref(), Some("settings"));
+    assert_eq!(ctrl.state.settings_tab, "updates");
+
+    assert!(ctrl
+        .dispatch_mac_action("save-settings", &json!({ "draft": { "displayScalePercent": 0 } }))
+        .ok);
+    assert_eq!(ctrl.state.stream.display_scale_percent, 0);
+    assert!(ctrl
+        .dispatch_mac_action("save-settings", &json!({ "draft": { "displayScalePercent": 400 } }))
+        .ok);
+    assert_eq!(ctrl.state.stream.display_scale_percent, 400);
+    assert!(ctrl
+        .dispatch_mac_action("save-settings", &json!({ "draft": { "displayScalePercent": 99 } }))
+        .ok);
+    assert_eq!(ctrl.state.stream.display_scale_percent, 400);
+
+    assert!(!ctrl.dispatch_mac_action("host-save-pwd", &json!({ "password": "" })).ok);
+    assert!(!ctrl.dispatch_mac_action("host-save-pwd", &json!({ "password": "        " })).ok);
+    assert!(!ctrl.dispatch_mac_action("host-save-pwd", &json!({ "password": "abc\n12345" })).ok);
+    assert!(!ctrl.dispatch_mac_action("host-save-pwd", &json!({ "password": "密码只有五" })).ok);
+    assert!(ctrl.dispatch_mac_action("host-save-pwd", &json!({ "password": "密码长度刚刚八位" })).ok);
+    assert!(!ctrl.dispatch_live_or_host_cmd("set-password", &json!({ "val": "" })).ok);
+    assert!(!ctrl.dispatch_live_or_host_cmd("remove-device", &json!({ "id": "" })).ok);
+    assert!(ctrl
+        .dispatch_mac_action("route-add", &json!({ "label": "   ", "address": "10.0.0.1:48989" }))
+        .ok);
+    assert_eq!(ctrl.state.devices[0].routes.last().unwrap().label, "备用线路");
+    assert!(!ctrl
+        .dispatch_mac_action(
+            "route-add",
+            &json!({ "label": "BadP2P", "address": "10.0.0.1:48989", "useP2p": true })
+        )
+        .ok);
+
+    // host-settings-action disconnect-stream clears host session, not client liveStream.
+    ctrl.state.live_stream.active = true;
+    ctrl.state.host_settings.active_session_peer = Some("client-1".into());
+    assert!(ctrl
+        .dispatch_mac_action("host-settings-action", &json!({ "cmd": "disconnect-stream" }))
+        .ok);
+    assert!(ctrl.state.live_stream.active);
+    assert!(ctrl.state.host_settings.active_session_peer.is_none());
+
+    // Prefixed device IDs ("paired:...") work cleanly for toggle/remove.
+    ctrl.state.host_settings.authorized_devices.push(AuthorizedDevice {
+        id: "dev-prefixed".into(),
+        key: "paired:dev-prefixed".into(),
+        kind: "paired".into(),
+        paired_id: "dev-prefixed".into(),
+        fingerprint: "fp-prefixed".into(),
+        name: "iPad Air".into(),
+        enabled: true,
+        trusted: false,
+    });
+    assert!(ctrl
+        .dispatch_live_or_host_cmd("toggle-device", &json!({ "id": "paired:dev-prefixed" }))
+        .ok);
+    assert!(ctrl
+        .dispatch_live_or_host_cmd("remove-device", &json!({ "id": "paired:dev-prefixed" }))
+        .ok);
 }
 
 #[test]
@@ -488,6 +559,21 @@ fn real_jsc_clicks_every_matte_button_and_dispatches_to_rust() {
     let cmds_json = serde_json::to_string(&cmds.into_iter().collect::<Vec<_>>()).unwrap();
     let toggles_json = serde_json::to_string(&host_toggles.into_iter().collect::<Vec<_>>()).unwrap();
 
+    // Serialize a REAL Rust controller state snapshot via the C ABI and render it in jsc!
+    let real_state_json = unsafe {
+        let app = pl_apple_app_create(0);
+        let seed = CString::new(
+            r#"{"action":"save-new","name":"Mac Studio","address":"192.168.1.50","port":"48989"}"#,
+        )
+        .unwrap();
+        pl_apple_app_free_string(pl_apple_app_dispatch_mac_json(app, seed.as_ptr()));
+        let ptr = pl_apple_app_state_json(app);
+        let s = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+        pl_apple_app_free_string(ptr);
+        pl_apple_app_destroy(app);
+        s
+    };
+
     let runner = format!(
         r##"
 const emitted = [];
@@ -554,6 +640,7 @@ globalThis.document = {{
   addEventListener(ev, fn) {{ (listeners.document[ev] ||= []).push(fn); }}
 }};
 {js}
+window.PiuLinkRender({real_state_json});
 window.PiuLinkRender({{
   theme: "dark", transparent: true, reducedMotion: false, busy: false, status: "就绪",
   defaultPort: 48989, customPort: null, selectedId: "dev-1",
