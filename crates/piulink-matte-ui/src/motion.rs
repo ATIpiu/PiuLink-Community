@@ -3,6 +3,14 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Plan B IDE Glass motion timing constants (ms / CSS cubic-bezier).
+pub const PLAN_B_DRAWER_DURATION_MS: u32 = 220;
+pub const PLAN_B_DRAWER_EASING: &str = "cubic-bezier(0.22, 1, 0.36, 1)";
+pub const PLAN_B_MODAL_DURATION_MS: u32 = 180;
+pub const PLAN_B_TOAST_ENTER_MS: u32 = 180;
+pub const PLAN_B_TOAST_HOLD_MS: u32 = 2200;
+pub const PLAN_B_SEGMENT_DURATION_MS: u32 = 160;
+
 /// All canonical `--pl-*` motion CSS custom property names.
 pub const MOTION_TOKEN_NAMES: &[&str] = &[
     "--pl-ease-spring",
@@ -167,8 +175,11 @@ pub const PIULINK_MOTION_CSS: &str = r#"
   --pl-ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
   --pl-dur-page: 260ms;
   --pl-dur-modal: 220ms;
+  --pl-dur-drawer: 220ms;
   --pl-dur-tab: 200ms;
+  --pl-dur-segment: 160ms;
   --pl-dur-micro: 140ms;
+  --pl-dur-toast-hold: 2200ms;
 }
 
 /* Page & View Navigation Transitions */
@@ -241,6 +252,17 @@ pub const PIULINK_MOTION_CSS: &str = r#"
   from {
     opacity: 0;
     transform: translate3d(0, 28px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes pl-drawer-slide-in {
+  from {
+    opacity: 0;
+    transform: translate3d(28px, 0, 0);
   }
   to {
     opacity: 1;
@@ -339,6 +361,11 @@ pub const PIULINK_MOTION_CSS: &str = r#"
 .pl-sheet,
 #p-modal.pl-sheet {
   animation: pl-sheet-slide-up var(--pl-dur-page) var(--pl-ease-sheet) both;
+  will-change: transform, opacity;
+}
+
+.pl-drawer-right {
+  animation: pl-drawer-slide-in var(--pl-dur-drawer) var(--pl-ease-spring) both;
   will-change: transform, opacity;
 }
 

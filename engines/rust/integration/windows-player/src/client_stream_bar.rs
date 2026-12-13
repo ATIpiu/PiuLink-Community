@@ -25,6 +25,7 @@ use std::{
     slice,
     sync::atomic::{AtomicI32, Ordering::Relaxed},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 const WIDTH: i32 = 316;
@@ -33,6 +34,106 @@ const BUTTONS: [(i32, i32, &str, &str); 2] = [
     (85, 206, "Stream controls", "串流控制"),
     (212, 308, "Disconnect", "断开串流"),
 ];
+
+// Plan B · 现代 IDE 质感毛玻璃 (Dark IDE Glass L2/L4 + Glacier Accent)
+pub const PLAN_B_BAR_BG: u32 = 0xff161e24;
+pub const PLAN_B_BAR_EDGE: u32 = 0xff3b444b;
+pub const PLAN_B_ACCENT_GLACIER: u32 = 0xff8ec5d0;
+pub const PLAN_B_ON_GLACIER: u32 = 0xff0f1c22;
+pub const PLAN_B_DANGER_BG: u32 = 0xff3d252b;
+pub const PLAN_B_DANGER_TEXT: u32 = 0xfff87171;
+pub const PLAN_B_TEXT_PRIMARY: u32 = 0xfff1f5f9;
+#[allow(dead_code)]
+pub const PLAN_B_TEXT_SECONDARY: u32 = 0xff8da1b0;
+pub const PLAN_B_HAIRLINE: u32 = 0xff273037;
+#[allow(dead_code)]
+pub const PLAN_B_TOAST_BG: u32 = 0xff141c22;
+#[allow(dead_code)]
+pub const PLAN_B_TOAST_EDGE: u32 = 0xff333c43;
+pub const PLAN_B_DRAWER_RADIUS_PX: i32 = 22;
+pub const PLAN_B_DRAWER_MIN_WIDTH_PX: i32 = 420;
+pub const PLAN_B_DRAWER_MAX_WIDTH_PX: i32 = 560;
+pub const PLAN_B_DRAWER_WIDTH_PERCENT: i32 = 42;
+pub const PLAN_B_TOAST_DURATION_MS: u64 = 2200;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct DrawerLayout {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub radius: i32,
+    pub margin: i32,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveToast {
+    message: String,
+    created_at: Instant,
+    duration_ms: u64,
+}
+
+static ACTIVE_TOAST: Mutex<Option<ActiveToast>> = Mutex::new(None);
+
+/// Computes the Plan B right-side floating IDE glass drawer geometry:
+/// - Standard/ultrawide desktop (`>= 920px`): 42% width clamped to `420..=560px`,
+///   `22px` corner radius, `16px` floating margin (`20px` right margin on `>= 1920px`).
+/// - Narrow window (`< 920px`): 75% width with `12px` margin so controls stay readable.
+pub fn compute_drawer_layout(window_width: i32, window_height: i32) -> DrawerLayout {
+    let w = window_width.max(320);
+    let h = window_height.max(240);
+    let margin = if w >= 1920 {
+        20
+    } else if w < 920 {
+        12
+    } else {
+        16
+    };
+    let drawer_w = if w < 920 {
+        ((w * 75) / 100).min(w - margin * 2).max(260)
+    } else {
+        ((w * PLAN_B_DRAWER_WIDTH_PERCENT) / 100)
+            .clamp(PLAN_B_DRAWER_MIN_WIDTH_PX, PLAN_B_DRAWER_MAX_WIDTH_PX)
+            .min((w - margin * 2).max(PLAN_B_DRAWER_MIN_WIDTH_PX))
+    };
+    let drawer_h = (h - margin * 2).max(200);
+    DrawerLayout {
+        x: (w - drawer_w - margin).max(margin),
+        y: margin,
+        width: drawer_w,
+        height: drawer_h,
+        radius: PLAN_B_DRAWER_RADIUS_PX,
+        margin,
+    }
+}
+
+pub fn push_hot_apply_toast(message: impl Into<String>) {
+    let msg = message.into();
+    if msg.trim().is_empty() {
+        return;
+    }
+    *ACTIVE_TOAST
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(ActiveToast {
+        message: msg,
+        created_at: Instant::now(),
+        duration_ms: PLAN_B_TOAST_DURATION_MS,
+    });
+}
+
+pub fn current_hot_apply_toast() -> Option<String> {
+    let mut guard = ACTIVE_TOAST
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let active = guard.as_ref()?;
+    if active.created_at.elapsed() <= Duration::from_millis(active.duration_ms) {
+        Some(active.message.clone())
+    } else {
+        *guard = None;
+        None
+    }
+}
 const SIZE_EDGES: [i32; 4] = [1280, 1920, 2560, 3840];
 const FRAME_RATES: [i32; 8] = [24, 30, 45, 60, 90, 120, 144, 165];
 const BITRATES: [i32; 10] = [
@@ -351,7 +452,7 @@ pub extern "C" fn pl_client_stream_display_take() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn pl_client_stream_display_finish(applied: bool) -> bool {
-    DISPLAY_STATUS
+    let changed = DISPLAY_STATUS
         .compare_exchange(
             DISPLAY_PENDING,
             if applied {
@@ -362,7 +463,20 @@ pub extern "C" fn pl_client_stream_display_finish(applied: bool) -> bool {
             Relaxed,
             Relaxed,
         )
-        .is_ok()
+        .is_ok();
+    if changed {
+        let chinese = CONTROL_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .chinese;
+        push_hot_apply_toast(match (applied, chinese) {
+            (true, true) => "已无中断热切换显示设置",
+            (true, false) => "Display settings hot-applied",
+            (false, true) => "主机未确认显示设置变更",
+            (false, false) => "Host could not confirm display change",
+        });
+    }
+    changed
 }
 
 /// Opens the native menu on the stream window thread. The window handle must
@@ -636,7 +750,10 @@ unsafe fn show_menu(
     if GetClientRect(window, &mut rect) == 0 {
         return MenuAction::default();
     }
-    let (x, y) = anchor.unwrap_or_else(|| ((rect.right / 2).max(0), HEIGHT));
+    let (x, y) = anchor.unwrap_or_else(|| {
+        let drawer = compute_drawer_layout(rect.right, rect.bottom);
+        (drawer.x, HEIGHT + drawer.margin)
+    });
     let mut point = Point { x, y };
     if ClientToScreen(window, &mut point) == 0 {
         return MenuAction::default();
@@ -704,10 +821,16 @@ unsafe fn label(dc: Handle, text: &str, left: i32, right: i32) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn draw_software_label(surface: &mut [u32], text: &str, left: i32, right: i32, chinese_style: bool) {
-    // Render crisp 3x5 indicator blocks centered in [left, right) using 0xfff3fbf8 so
-    // software surfaces on macOS match the Windows palette and distinguish locales.
-    const TEXT_COLOR: u32 = 0xfff3fbf8;
+fn draw_software_label(
+    surface: &mut [u32],
+    text: &str,
+    left: i32,
+    right: i32,
+    chinese_style: bool,
+    text_color: u32,
+) {
+    // Render crisp 3x5 indicator blocks centered in [left, right) so
+    // software surfaces on macOS match the Windows Plan B IDE Glass palette.
     let count = text.chars().count().min(12) as i32;
     if count == 0 {
         return;
@@ -734,10 +857,43 @@ fn draw_software_label(surface: &mut [u32], text: &str, left: i32, right: i32, c
                     let px = gx + col;
                     let py = start_y + row;
                     if (0..WIDTH).contains(&px) && (0..HEIGHT).contains(&py) {
-                        surface[(py * WIDTH + px) as usize] = TEXT_COLOR;
+                        surface[(py * WIDTH + px) as usize] = text_color;
                     }
                 }
             }
+        }
+    }
+}
+
+#[inline]
+fn argb_to_gdi_colorref(argb: u32) -> u32 {
+    let r = (argb >> 16) & 0xff;
+    let g = (argb >> 8) & 0xff;
+    let b = argb & 0xff;
+    (b << 16) | (g << 8) | r
+}
+
+fn paint_plan_b_bar_chrome(surface: &mut [u32]) {
+    surface.fill(PLAN_B_BAR_BG);
+    // 1px Plan B top & left glass specular highlight border
+    for x in 0..WIDTH as usize {
+        surface[x] = PLAN_B_BAR_EDGE;
+    }
+    for y in 0..HEIGHT as usize {
+        surface[y * WIDTH as usize] = PLAN_B_BAR_EDGE;
+    }
+    for (index, &(left, right, _, _)) in BUTTONS.iter().enumerate() {
+        let color = if index == 1 {
+            PLAN_B_DANGER_BG
+        } else {
+            PLAN_B_ACCENT_GLACIER
+        };
+        for row in surface
+            .chunks_exact_mut(WIDTH as usize)
+            .skip(5)
+            .take((HEIGHT - 10) as usize)
+        {
+            row[left as usize..right as usize].fill(color);
         }
     }
 }
@@ -787,23 +943,19 @@ pub unsafe extern "C" fn pl_client_stream_bar_draw(
         let bitmap_data = bitmap_pixels.cast::<u32>();
         {
             let surface = slice::from_raw_parts_mut(bitmap_data, required);
-            surface.fill(0xff141d1c);
-            for (index, &(left, right, _, _)) in BUTTONS.iter().enumerate() {
-                let color = if index == 1 { 0xff623635 } else { 0xff2a453f };
-                for row in surface
-                    .chunks_exact_mut(WIDTH as usize)
-                    .skip(5)
-                    .take((HEIGHT - 10) as usize)
-                {
-                    row[left as usize..right as usize].fill(color);
-                }
-            }
+            paint_plan_b_bar_chrome(surface);
         }
 
         SetBkMode(dc, 1); // TRANSPARENT
-        SetTextColor(dc, 0x00f8fbf3); // GDI COLORREF stores RGB in low-to-high byte order.
+        SetTextColor(dc, argb_to_gdi_colorref(PLAN_B_TEXT_PRIMARY));
         label(dc, "PiuLink", 0, BUTTONS[0].0);
-        for &(left, right, english, chinese_label) in &BUTTONS {
+        for (index, &(left, right, english, chinese_label)) in BUTTONS.iter().enumerate() {
+            let fg = if index == 1 {
+                PLAN_B_DANGER_TEXT
+            } else {
+                PLAN_B_ON_GLACIER
+            };
+            SetTextColor(dc, argb_to_gdi_colorref(fg));
             label(
                 dc,
                 if chinese { chinese_label } else { english },
@@ -827,29 +979,123 @@ pub unsafe extern "C" fn pl_client_stream_bar_draw(
     #[cfg(not(target_os = "windows"))]
     {
         let surface = slice::from_raw_parts_mut(pixels, required);
-        surface.fill(0xff141d1c);
-        for (index, &(left, right, _, _)) in BUTTONS.iter().enumerate() {
-            let color = if index == 1 { 0xff623635 } else { 0xff2a453f };
-            for row in surface
-                .chunks_exact_mut(WIDTH as usize)
-                .skip(5)
-                .take((HEIGHT - 10) as usize)
-            {
-                row[left as usize..right as usize].fill(color);
-            }
-        }
-        draw_software_label(surface, "PiuLink", 0, BUTTONS[0].0, false);
-        for &(left, right, english, chinese_label) in &BUTTONS {
+        paint_plan_b_bar_chrome(surface);
+        draw_software_label(surface, "PiuLink", 0, BUTTONS[0].0, false, PLAN_B_TEXT_PRIMARY);
+        for (index, &(left, right, english, chinese_label)) in BUTTONS.iter().enumerate() {
+            let fg = if index == 1 {
+                PLAN_B_DANGER_TEXT
+            } else {
+                PLAN_B_ON_GLACIER
+            };
             draw_software_label(
                 surface,
                 if chinese { chinese_label } else { english },
                 left,
                 right,
                 chinese,
+                fg,
             );
         }
         true
     }
+}
+
+/// Computes and writes the Plan B right-side floating IDE glass drawer layout.
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_drawer_layout(
+    window_width: i32,
+    window_height: i32,
+    out: *mut DrawerLayout,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    *out = compute_drawer_layout(window_width, window_height);
+    true
+}
+
+/// Paints a Plan B L2 right-side dark IDE glass floating drawer panel (`22px` corner radius,
+/// `1px` top/left glass specular border, `#8EC5D0` glacier header accent bar, and hairline dividers)
+/// into a caller-provided ARGB8888 pixel buffer.
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_drawer_draw(
+    pixels: *mut u32,
+    width: i32,
+    height: i32,
+) -> bool {
+    if pixels.is_null() || !pixels.is_aligned() || width <= 0 || height <= 0 {
+        return false;
+    }
+    let Some(total) = (width as usize).checked_mul(height as usize) else {
+        return false;
+    };
+    let surface = slice::from_raw_parts_mut(pixels, total);
+    let r = PLAN_B_DRAWER_RADIUS_PX.min(width / 2).min(height / 2);
+    let r_sq = (r * r) as i64;
+    let w = width as usize;
+
+    for y in 0..height {
+        for x in 0..width {
+            let dx = if x < r {
+                r - 1 - x
+            } else if x >= width - r {
+                x - (width - r)
+            } else {
+                0
+            };
+            let dy = if y < r {
+                r - 1 - y
+            } else if y >= height - r {
+                y - (height - r)
+            } else {
+                0
+            };
+            let dist_sq = (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64);
+            let idx = (y as usize) * w + (x as usize);
+            if dist_sq > r_sq {
+                surface[idx] = 0x00000000;
+            } else if y == 0 || x == 0 || (dist_sq >= (r - 1).max(0) as i64 * (r - 1).max(0) as i64)
+            {
+                surface[idx] = PLAN_B_BAR_EDGE;
+            } else if y == 54 {
+                surface[idx] = PLAN_B_HAIRLINE;
+            } else if (16..20).contains(&y) && (20..88).contains(&x) {
+                surface[idx] = PLAN_B_ACCENT_GLACIER;
+            } else {
+                surface[idx] = PLAN_B_BAR_BG;
+            }
+        }
+    }
+    true
+}
+
+/// Pushes a non-disconnecting hot-apply top toast pill (`2.2s` auto-fade).
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_toast_push(message_utf8: *const c_char) -> bool {
+    if message_utf8.is_null() {
+        return false;
+    }
+    let msg = CStr::from_ptr(message_utf8).to_string_lossy().into_owned();
+    if msg.trim().is_empty() {
+        return false;
+    }
+    push_hot_apply_toast(msg);
+    true
+}
+
+/// Copies the active `2.2s` hot-apply toast pill message into `buf`, returning byte length (0 if none/expired).
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_toast_active(buf: *mut c_char, buf_len: usize) -> usize {
+    let Some(msg) = current_hot_apply_toast() else {
+        return 0;
+    };
+    let bytes = msg.as_bytes();
+    if !buf.is_null() && buf_len > 0 {
+        let copy_len = bytes.len().min(buf_len - 1);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), copy_len);
+        *buf.add(copy_len) = 0;
+    }
+    bytes.len()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1037,8 +1283,33 @@ pub extern "C" fn pl_client_stream_bitrate_confirm(
         }
         state.requested_kbps = 0;
         state.auto_active = auto_active && state.can_restore_auto;
+        let chinese = CONTROL_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .chinese;
+        let toast = if state.auto_active {
+            if chinese {
+                "已无中断切换为自动码率".to_string()
+            } else {
+                "Bitrate hot-applied: Automatic".to_string()
+            }
+        } else if chinese {
+            format!("已无中断切换码率至 {:.1} Mbps", f64::from(state.applied_kbps) / 1000.0)
+        } else {
+            format!("Bitrate hot-applied: {:.1} Mbps", f64::from(state.applied_kbps) / 1000.0)
+        };
+        push_hot_apply_toast(toast);
     } else {
         state.requested_kbps = -1;
+        let chinese = CONTROL_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .chinese;
+        push_hot_apply_toast(if chinese {
+            "主机未确认码率变更"
+        } else {
+            "Host could not confirm bitrate change"
+        });
     }
     ok
 }
@@ -1164,10 +1435,49 @@ mod tests {
         assert_ne!(english, chinese);
         for pixels in [english, chinese] {
             assert!(pixels.iter().all(|pixel| pixel >> 24 == 0xff));
-            assert_eq!(pixels[(5 * WIDTH + BUTTONS[0].0) as usize], 0xff2a453f);
-            assert_eq!(pixels[(5 * WIDTH + BUTTONS[1].0) as usize], 0xff623635);
-            assert!(pixels.contains(&0xfff3fbf8));
+            assert_eq!(pixels[0], PLAN_B_BAR_EDGE);
+            assert_eq!(pixels[(5 * WIDTH + BUTTONS[0].0) as usize], PLAN_B_ACCENT_GLACIER);
+            assert_eq!(pixels[(5 * WIDTH + BUTTONS[1].0) as usize], PLAN_B_DANGER_BG);
+            assert!(pixels.contains(&PLAN_B_TEXT_PRIMARY) || pixels.contains(&PLAN_B_ON_GLACIER));
         }
+    }
+
+    #[test]
+    fn plan_b_drawer_layout_surface_and_hot_apply_toast_match_spec() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Standard 1280x720 desktop: 42% = 537px (within 420..=560), 22px radius, 16px margin
+        let std_layout = compute_drawer_layout(1280, 720);
+        assert_eq!(std_layout.width, 537);
+        assert_eq!(std_layout.radius, 22);
+        assert_eq!(std_layout.margin, 16);
+        assert_eq!(std_layout.x, 1280 - 537 - 16);
+
+        // Ultrawide 2560x1080: clamped to 560px max, 20px right margin
+        let wide_layout = compute_drawer_layout(2560, 1080);
+        assert_eq!(wide_layout.width, 560);
+        assert_eq!(wide_layout.margin, 20);
+        assert_eq!(wide_layout.x, 2560 - 560 - 20);
+
+        // Narrow <920px: 75% width, 12px margin
+        let narrow_layout = compute_drawer_layout(800, 600);
+        assert_eq!(narrow_layout.width, 600);
+        assert_eq!(narrow_layout.margin, 12);
+
+        // Drawer pixel surface has transparent 22px rounded corner, L2 glass bg, glacier accent, hairline
+        let mut buf = vec![0u32; (420 * 240) as usize];
+        assert!(unsafe { pl_client_stream_drawer_draw(buf.as_mut_ptr(), 420, 240) });
+        assert_eq!(buf[0], 0x00000000);
+        assert_eq!(buf[18 * 420 + 30], PLAN_B_ACCENT_GLACIER);
+        assert_eq!(buf[54 * 420 + 100], PLAN_B_HAIRLINE);
+        assert_eq!(buf[100 * 420 + 100], PLAN_B_BAR_BG);
+
+        // 2.2s non-disconnecting hot-apply toast pill
+        assert_eq!(PLAN_B_TOAST_DURATION_MS, 2200);
+        let msg = b"1440p 120Hz applied\0";
+        assert!(unsafe { pl_client_stream_toast_push(msg.as_ptr().cast()) });
+        let mut out = [0u8; 64];
+        let len = unsafe { pl_client_stream_toast_active(out.as_mut_ptr().cast(), out.len()) };
+        assert_eq!(&out[..len], b"1440p 120Hz applied");
     }
 
     #[test]

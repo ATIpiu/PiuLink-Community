@@ -441,7 +441,7 @@ fn resolve_display_capabilities(
         .or_else(|| displays.first().and_then(|d| d.supports_window_gathering));
     let effective_virtual = privacy_enabled || active_display.as_ref().is_some_and(|d| d.is_virtual);
     let (supports_window_gathering, window_gathering_note) = if host_supports_gathering == Some(false) {
-        (false, Some("当前被控端不支持串流时自动归集窗口，请更新被控端"))
+        (false, Some("当前远端主机版本不支持串流时自动归集窗口，请升级至最新 PiuLink 整合包"))
     } else if effective_virtual {
         (false, Some("虚拟屏 / 隐私屏模式不使用窗口归集"))
     } else {
@@ -2778,8 +2778,9 @@ fn App() -> Element {
             }
         }
     };
-    let modal_open = s.modal != ModalKind::None;
-    let heavy_modal = matches!(s.modal, ModalKind::Settings | ModalKind::About);
+    let in_settings_cockpit = s.modal == ModalKind::Settings;
+    let modal_open = s.modal != ModalKind::None && !in_settings_cockpit;
+    let heavy_modal = matches!(s.modal, ModalKind::About);
     let win_classes = format!(
         "p-windows{}{}{}",
         if s.connecting { " p-connecting" } else { "" },
@@ -2890,55 +2891,33 @@ fn App() -> Element {
                                     Icon { kind: IconKind::Plus, size: 15 }
                                     span { "新连接" }
                                 }
-                                div { class: "p-settings-split",
+                                if in_settings_cockpit {
                                     button {
                                         r#type: "button",
-                                        class: "p-settings-trigger",
-                                        "data-act": "settings",
-                                        "aria-label": "设置",
+                                        class: "p-topbar-back",
+                                        "data-act": "back-home",
                                         onclick: move |_| {
                                             {
                                                 let mut st = state.write();
-                                                st.menu_open = false;
-                                                st.sync_draft_from_selected();
-                                                st.set_settings_scope(SettingsScope::Client);
-                                                st.set_settings_tab(SettingsTab::Stream);
-                                                st.navigate_to_modal(ModalKind::Settings);
+                                                clear_host_passwords(&mut st);
+                                                st.navigate_back_home();
                                             }
-                                            spawn_probe_host_codecs(state);
+                                            persist_draft_settings(state);
                                         },
-                                        Icon { kind: IconKind::Settings2, size: 15 }
-                                        span { "设置" }
-                                        Icon { kind: IconKind::ChevronDown, size: 13 }
+                                        "← 返回设备"
                                     }
-                                    div { class: "p-settings-popover",
+                                } else {
+                                    div { class: "p-settings-split",
                                         button {
                                             r#type: "button",
-                                            class: "p-settings-pop-item",
+                                            class: "p-settings-trigger",
+                                            "data-act": "settings",
+                                            "aria-label": "设置",
                                             onclick: move |_| {
                                                 {
                                                     let mut st = state.write();
                                                     st.menu_open = false;
                                                     st.sync_draft_from_selected();
-                                                    st.set_settings_scope(SettingsScope::Client);
-                                                    st.set_settings_tab(SettingsTab::Stream);
-                                                    st.navigate_to_modal(ModalKind::Settings);
-                                                }
-                                                spawn_probe_host_codecs(state);
-                                            },
-                                            Icon { kind: IconKind::Monitor, size: 16 }
-                                            span {
-                                                strong { "客户端设置" }
-                                                small { "画面、高级连接端口与外观" }
-                                            }
-                                        }
-                                        button {
-                                            r#type: "button",
-                                            class: "p-settings-pop-item",
-                                            onclick: move |_| {
-                                                {
-                                                    let mut st = state.write();
-                                                    st.menu_open = false;
                                                     st.set_settings_scope(SettingsScope::Host);
                                                     st.auth_devices_error.clear();
                                                     st.host_pwd_error.clear();
@@ -2947,11 +2926,54 @@ fn App() -> Element {
                                                 }
                                                 spawn_load_authorized_devices(state);
                                                 spawn_load_host_languages(state);
+                                                spawn_probe_host_codecs(state);
                                             },
-                                            Icon { kind: IconKind::Shield, size: 16 }
-                                            span {
-                                                strong { "被控端设置" }
-                                                small { "连接密码、公网直连与授权设备" }
+                                            Icon { kind: IconKind::Settings2, size: 15 }
+                                            span { "设置" }
+                                            Icon { kind: IconKind::ChevronDown, size: 13 }
+                                        }
+                                        div { class: "p-settings-popover",
+                                            button {
+                                                r#type: "button",
+                                                class: "p-settings-pop-item",
+                                                onclick: move |_| {
+                                                    {
+                                                        let mut st = state.write();
+                                                        st.menu_open = false;
+                                                        st.sync_draft_from_selected();
+                                                        st.set_settings_scope(SettingsScope::Client);
+                                                        st.set_settings_tab(SettingsTab::Stream);
+                                                        st.navigate_to_modal(ModalKind::Settings);
+                                                    }
+                                                    spawn_probe_host_codecs(state);
+                                                },
+                                                Icon { kind: IconKind::Monitor, size: 16 }
+                                                span {
+                                                    strong { "客户端设置" }
+                                                    small { "画面、高级连接端口与外观" }
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "p-settings-pop-item",
+                                                onclick: move |_| {
+                                                    {
+                                                        let mut st = state.write();
+                                                        st.menu_open = false;
+                                                        st.set_settings_scope(SettingsScope::Host);
+                                                        st.auth_devices_error.clear();
+                                                        st.host_pwd_error.clear();
+                                                        st.host_port_error.clear();
+                                                        st.navigate_to_modal(ModalKind::Settings);
+                                                    }
+                                                    spawn_load_authorized_devices(state);
+                                                    spawn_load_host_languages(state);
+                                                },
+                                                Icon { kind: IconKind::Shield, size: 16 }
+                                                span {
+                                                    strong { "本机被控中心" }
+                                                    small { "超级屏拓扑、连接密码与授权设备" }
+                                                }
                                             }
                                         }
                                     }
@@ -2999,7 +3021,11 @@ fn App() -> Element {
                         id: "p-home",
                         class: "{home_class}",
                         "data-nav-dir": "{nav_dir_attr}",
-                        HomeContent { state }
+                        if in_settings_cockpit {
+                            InWindowSettingsCockpit { state }
+                        } else {
+                            HomeContent { state }
+                        }
                         HomeFooterBar { state }
                         div { class: "p-home-skill-hint",
                             span { "遇到问题了？用 AI 导出诊断 Skill 试着自己解决一下（上传日志前会先征求同意并供检查隐私）" }
@@ -3044,6 +3070,55 @@ fn DeviceArt() -> Element {
                 div { class: "p-glass-screen" }
                 div { class: "p-glass-neck" }
                 div { class: "p-glass-foot" }
+            }
+        }
+    }
+}
+
+#[component]
+fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let scope = s.settings_scope;
+    let view_gen = s.view_transition_gen;
+    let title = if scope == SettingsScope::Host {
+        "本机被控中心"
+    } else {
+        "客户端与串流设置"
+    };
+    let subtitle = if scope == SettingsScope::Host {
+        "Plan B 毛玻璃 Bento 驾驶舱 · 同窗无缝切换"
+    } else {
+        "画面参数、外观主题与整包统一更新"
+    };
+    drop(s);
+
+    rsx! {
+        div { id: "p-home-content",
+            div {
+                key: "cockpit-{view_gen}",
+                class: "p-cockpit-shell pl-page-forward",
+                div { class: "p-cockpit-head",
+                    div {
+                        h2 { class: "p-home-label", "{title}" }
+                        span { class: "p-host-sub", "{subtitle}" }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "p-topbar-back",
+                        onclick: move |_| {
+                            {
+                                let mut st = state.write();
+                                clear_host_passwords(&mut st);
+                                st.navigate_back_home();
+                            }
+                            persist_draft_settings(state);
+                        },
+                        "← 返回设备"
+                    }
+                }
+                div { class: "p-cockpit-body",
+                    { render_settings_modal(state) }
+                }
             }
         }
     }
@@ -7044,12 +7119,12 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                 },
                 SettingsTab::Updates => rsx! {
                     section { class: "p-modal-group",
-                        div { class: "p-modal-group-title", "版本信息与增量更新" }
+                        div { class: "p-modal-group-title", "整包版本信息与统一增量更新" }
                         div { class: "p-banner",
                             span { class: "p-dot online" }
-                            span { "当前客户端版本：{ver_label}" }
+                            span { "当前 PiuLink 版本：{ver_label}（控制端与被控端整包统一更新）" }
                         }
-                        p { class: "p-note", "支持自动复用本地已有组件进行增量更新下载。" }
+                        p { class: "p-note", "PiuLink 采用整包统一分发，不再区分控制端与被控端安装包；自动复用本地已有组件进行增量更新下载。" }
                         if !upd_status.is_empty() {
                             div { class: "p-banner",
                                 Icon { kind: IconKind::CircleCheck, size: 16 }
@@ -7436,7 +7511,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
 
         div {
             key: "host-tab-{host_tab_gen}",
-            class: "pl-tab-panel",
+            class: "pl-tab-panel p-bento-grid",
             match host_tab {
             HostSettingsTab::Security => rsx! {
                 section { class: "p-modal-group",
@@ -7511,8 +7586,11 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                             r#type: "button",
                             class: "p-btn p-secondary",
                             disabled: busy || !host.installed,
-                            onclick: move |_| { spawn_host_action(state, "openHostConsole", "已呼出独立控制台检查服务权限"); },
-                            "检查服务与提权状态"
+                            onclick: move |_| {
+                                spawn_refresh_host_all(state);
+                                announce(state, "已刷新本机被控服务与 UIPI 提权状态");
+                            },
+                            "刷新服务与提权状态"
                         }
                     }
                 }
@@ -8019,9 +8097,9 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                     div { class: "p-modal-group-title", "Tailscale 私有组网与网络唤醒 (WoL)" }
                     p { class: "p-note", style: "margin-top: 0;",
                         if let Some(ip) = host.tailscale_ip.as_deref().filter(|_| host.tailscale_ready) {
-                            "Tailscale 已连接（{ip}），可在高级控制台管理 DNS、子网路由与 Shields Up 策略。"
+                            "Tailscale 已连接（{ip}），已就绪跨网私有直连。"
                         } else {
-                            "未检测到活跃的 Tailscale 组网，可前往高级控制台一键安装并配置组网，或管理局域网唤醒 (Wake-on-LAN) 网卡策略。"
+                            "未检测到活跃的 Tailscale 组网（跨网将自动使用原生 P2P 打洞直连）；也可安装 Tailscale 或启用局域网唤醒 (Wake-on-LAN)。"
                         }
                     }
                     div { class: "p-inline-actions", style: "margin-top: 8px;",
@@ -8029,8 +8107,11 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                             r#type: "button",
                             class: "p-btn p-secondary",
                             disabled: busy || !host.installed,
-                            onclick: move |_| { spawn_host_action(state, "openHostConsole", "已打开高级控制台管理 Tailscale 与 WoL"); },
-                            "管理 Tailscale / 网络唤醒…"
+                            onclick: move |_| {
+                                spawn_refresh_host_all(state);
+                                announce(state, "已刷新 Tailscale 与网络状态");
+                            },
+                            "刷新组网状态"
                         }
                     }
                 }
@@ -8100,11 +8181,11 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                 }
 
                 section { class: "p-modal-group",
-                    div { class: "p-modal-group-title", "被控端界面语言、日志与完整控制台" }
+                    div { class: "p-modal-group-title", "被控端界面语言与日志" }
                     label { class: "p-setting-row",
                         span {
                             "被控端界面语言"
-                            small { "支持简体中文、English 等界面语言，切换后即时同步被控端托盘与控制台" }
+                            small { "支持简体中文、English 等界面语言，切换后即时同步本机托盘与服务" }
                         }
                         if !host_langs.options.is_empty() {
                             select {
@@ -8134,13 +8215,6 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                             disabled: busy || !host.ready,
                             onclick: move |_| { spawn_host_action(state, "openHostLogs", "已打开被控端日志目录"); },
                             "打开被控端日志"
-                        }
-                        button {
-                            r#type: "button",
-                            class: "p-btn p-ghost",
-                            disabled: busy || !host.installed,
-                            onclick: move |_| { spawn_host_action(state, "openHostConsole", "已呼出独立控制台窗口"); },
-                            "展开高级控制台"
                         }
                     }
                 }
@@ -9385,6 +9459,57 @@ mod tests {
                 !is_valid_host_base_port(invalid),
                 "expected invalid/colliding port {invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn plan_b_in_window_cockpit_tokens_and_no_standalone_console() {
+        let css = &*FULL_MATTE_CSS;
+        for token in crate::matte_theme::PLAN_B_CSS_TOKENS {
+            assert!(
+                css.contains(token),
+                "missing Plan B token in FULL_MATTE_CSS: {token}"
+            );
+        }
+        assert!(css.contains(".p-bento-grid"));
+        assert!(css.contains(".p-cockpit-shell"));
+        assert!(css.contains("@media (max-width: 920px)"));
+
+        #[component]
+        fn CockpitHarness(props: HarnessProps) -> Element {
+            let state = use_signal(move || {
+                props
+                    .init
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("cockpit harness state initialized once")
+            });
+            rsx! {
+                div {
+                    InWindowSettingsCockpit { state }
+                    HomeFooterBar { state }
+                }
+            }
+        }
+
+        for scope in [SettingsScope::Host, SettingsScope::Client] {
+            let (mut s, _rx) = populated_state();
+            s.navigate_to_modal(ModalKind::Settings);
+            s.set_settings_scope(scope);
+            let props = HarnessProps {
+                init: Arc::new(Mutex::new(Some(s))),
+                render_menu: false,
+                render_modal: false,
+            };
+            let mut dom = VirtualDom::new_with_props(CockpitHarness, props);
+            let mut collector = MutationAttrCollector::default();
+            dom.rebuild(&mut collector);
+            assert!(collector.has_class("p-cockpit-shell"));
+            assert!(collector.has_class("p-topbar-back"));
+            if scope == SettingsScope::Host {
+                assert!(collector.has_class("p-bento-grid"));
+            }
         }
     }
 }
