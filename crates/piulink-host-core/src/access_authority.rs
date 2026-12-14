@@ -105,14 +105,65 @@ impl DeviceAccessAuthority {
             atomic_write(&path, &serde_json::to_vec_pretty(&fresh)?)?;
             fresh
         };
-        Ok(Self {
+        let mut authority = Self {
             path,
             state,
             session_password: None,
             failed_attempts: Mutex::new(VecDeque::new()),
             pending_approval: None,
             last_approval_decision: None,
-        })
+        };
+        let _ = authority.sync_runtime_host_identity();
+        Ok(authority)
+    }
+
+    /// Synchronizes `host_id` from sibling `state.json` (`root.uniqueid`) and
+    /// `host_fingerprint` from sibling `host.pem` (SHA-256 of DER cert) so QR invites
+    /// and Rendezvous registration always match the live `piulink-stream-host` identity.
+    pub fn sync_runtime_host_identity(&mut self) -> bool {
+        let Some(dir) = self.path.parent() else {
+            return false;
+        };
+        let mut changed = false;
+
+        if let Some(real_id) = read_stream_host_unique_id(&dir.join("state.json")) {
+            if self.state.host_id != real_id {
+                self.state.host_id = real_id;
+                changed = true;
+            }
+        }
+        if let Some(real_fp) = read_host_cert_sha256(&dir.join("host.pem")) {
+            if self.state.host_fingerprint != real_fp {
+                self.state.host_fingerprint = real_fp;
+                changed = true;
+            }
+        }
+
+        if let Some(owner) = self.state.owner_token.as_mut() {
+            let lower = owner.trim().to_ascii_lowercase();
+            if *owner != lower {
+                *owner = lower;
+                changed = true;
+            }
+        }
+        if changed {
+            if self.state.invite_enabled {
+                if let Some(owner) = self.state.owner_token.as_deref() {
+                    let hints = detect_lan_ipv4();
+                    if let Ok(link) = build_invite_link(
+                        INVITE_SERVICE_BASE,
+                        owner,
+                        self.state.host_id,
+                        &self.state.host_fingerprint,
+                        &hints,
+                    ) {
+                        self.state.invite_link = Some(link);
+                    }
+                }
+            }
+            let _ = self.persist();
+        }
+        changed
     }
 
     fn fresh_state() -> PersistedAuthorityState {
@@ -172,6 +223,7 @@ impl DeviceAccessAuthority {
                 self.state = parsed;
             }
         }
+        let _ = self.sync_runtime_host_identity();
     }
 
     pub fn verify_password_checked(&self, candidate: &str) -> std::result::Result<(), String> {
@@ -338,9 +390,10 @@ impl DeviceAccessAuthority {
     }
 
     pub fn rotate_invite(&mut self) -> Result<String> {
+        let _ = self.sync_runtime_host_identity();
         let mut owner_bytes = Zeroizing::new([0u8; 32]);
         rand::thread_rng().fill_bytes(&mut *owner_bytes);
-        let owner_hex = hex_upper(&*owner_bytes);
+        let owner_hex = hex_lower(&*owner_bytes);
         let hints = detect_lan_ipv4();
         let link = build_invite_link(
             INVITE_SERVICE_BASE,
@@ -477,6 +530,27 @@ impl DeviceAccessAuthority {
         self.persist()?;
         Ok(DeviceOutcome::Changed)
     }
+}
+
+fn read_stream_host_unique_id(state_json_path: &std::path::Path) -> Option<Uuid> {
+    let raw = fs::read_to_string(state_json_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let id_str = val
+        .get("root")
+        .and_then(|r| r.get("uniqueid"))
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("uniqueid").and_then(|v| v.as_str()))?;
+    Uuid::parse_str(id_str.trim()).ok()
+}
+
+/// Computes `SHA-256(SubjectPublicKeyInfo DER)` of `host.pem` (uppercase hex),
+/// matching `DirectInviteTunnel.java:384` (`MessageDigest("SHA-256").digest(cert.getPublicKey().getEncoded())`).
+fn read_host_cert_sha256(cert_pem_path: &std::path::Path) -> Option<String> {
+    let raw = fs::read_to_string(cert_pem_path).ok()?;
+    let mut reader = std::io::Cursor::new(raw.as_bytes());
+    let cert_der = rustls_pemfile::certs(&mut reader).next()?.ok()?;
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert_der.as_ref()).ok()?;
+    Some(sha256_upper_hex(parsed.tbs_certificate.subject_pki.raw))
 }
 
 pub fn is_valid_fingerprint(fp: &str) -> bool {
@@ -709,7 +783,7 @@ mod tests {
         assert_eq!(owner.len(), 64);
         assert!(owner
             .bytes()
-            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)));
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
         assert_eq!(auth.invite_service_base(), "https://atipiu.org:8443/piulink/");
 
         let fragment = link

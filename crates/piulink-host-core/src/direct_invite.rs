@@ -5,6 +5,7 @@
 
 use crate::access_authority::{compute_invite_room, DeviceAccessAuthority};
 use crate::config::HostConfig;
+use crate::diagnostics::detect_lan_ipv4;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -23,10 +24,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 const MAX_CONCURRENT_PUNCHES: usize = 4;
+const PRESENCE_RENEW_INTERVAL: Duration = Duration::from_secs(25);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -308,6 +310,32 @@ pub fn build_sidecar_start_json(
     serde_json::to_string(&payload).context("serialize piulink-direct start payload")
 }
 
+/// Publishes host presence (`POST {serviceBase}v1/publish`) with `Authorization: Bearer {owner}`
+/// so `POST {serviceBase}v1/resolve` returns the host's live `hostId` and LAN/Tailscale addresses.
+pub fn publish_presence(
+    agent: &ureq::Agent,
+    service_base: &str,
+    owner: &str,
+    host_id: uuid::Uuid,
+    addresses: &[String],
+) -> Result<()> {
+    let url = format!("{service_base}v1/publish");
+    let body = serde_json::json!({
+        "hostId": host_id.hyphenated().to_string(),
+        "addresses": addresses,
+    });
+    let response = agent
+        .post(&url)
+        .header("Authorization", &format!("Bearer {owner}"))
+        .send_json(&body)
+        .with_context(|| format!("POST {url}"))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        bail!("Rendezvous v1/publish returned HTTP {status}");
+    }
+    Ok(())
+}
+
 fn run_poll_loop(
     authority: Arc<Mutex<DeviceAccessAuthority>>,
     root_dir: PathBuf,
@@ -324,6 +352,7 @@ fn run_poll_loop(
     let mut running: Vec<ActivePunch> = Vec::new();
     let mut seen: HashMap<String, i64> = HashMap::new();
     let host_config = HostConfig::new(root_dir.clone());
+    let mut last_publish: Option<(Instant, String, uuid::Uuid, Vec<String>)> = None;
 
     while !stop.load(Ordering::Relaxed) {
         running.retain(|slot| !slot.is_done());
@@ -345,9 +374,28 @@ fn run_poll_loop(
                 slot.cancel_and_kill();
             }
             running.clear();
+            last_publish = None;
             sleep_interruptible(Duration::from_secs(1), &stop);
             continue;
         };
+
+        // Publish/renew presence on `v1/publish` so clients calling `v1/resolve` find us immediately.
+        let addresses = detect_lan_ipv4();
+        let need_publish = match &last_publish {
+            None => true,
+            Some((when, prev_owner, prev_id, prev_addrs)) => {
+                when.elapsed() >= PRESENCE_RENEW_INTERVAL
+                    || prev_owner != &owner
+                    || *prev_id != host_id
+                    || prev_addrs != &addresses
+            }
+        };
+        if need_publish
+            && !addresses.is_empty()
+            && publish_presence(&agent, &service_base, &owner, host_id, &addresses).is_ok()
+        {
+            last_publish = Some((Instant::now(), owner.clone(), host_id, addresses));
+        }
 
         let public_enabled = host_config.load_preferences().public_enabled;
 

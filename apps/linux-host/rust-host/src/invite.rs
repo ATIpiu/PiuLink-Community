@@ -1,6 +1,6 @@
 //! Invite link enable/rotate/disable and rendezvous registration payload builder.
 
-use crate::host_state::{encode_upper_hex, now_epoch_secs, HostStateStore};
+use crate::host_state::{now_epoch_secs, HostStateStore};
 use anyhow::{bail, Context, Result};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -74,9 +74,9 @@ pub fn normalize_service_url(raw: &str) -> Result<String> {
 }
 
 pub fn generate_owner_token() -> String {
-    let mut bytes = [0u8; 24];
+    let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
-    encode_upper_hex(&bytes)
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn encode_lower_hex(bytes: &[u8]) -> String {
