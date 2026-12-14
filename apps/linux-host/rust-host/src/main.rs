@@ -925,18 +925,30 @@ fn run() -> Result<()> {
             }
         }
         ["invite", "service"] | ["invite-service"] => {
+            let service_urls = store.data().invite.effective_service_urls();
+            let service_url = service_urls
+                .first()
+                .cloned()
+                .unwrap_or_else(|| store.data().invite.service_url.clone());
             if opts.json {
-                print_value(&serde_json::json!({ "serviceUrl": store.data().invite.service_url }))?;
+                print_value(&serde_json::json!({
+                    "serviceUrl": service_url,
+                    "serviceUrls": service_urls,
+                }))?;
             } else {
-                println!("{}", store.data().invite.service_url);
+                println!("{}", service_urls.join("\n"));
             }
         }
         ["invite", "service", url] | ["invite-service", url] => {
-            let normalized = InviteManager::set_service(&mut store, url)?;
+            let normalized = InviteManager::set_services(&mut store, url)?;
+            let primary = normalized.first().cloned().unwrap_or_default();
             if opts.json {
-                print_value(&serde_json::json!({ "serviceUrl": normalized }))?;
+                print_value(&serde_json::json!({
+                    "serviceUrl": primary,
+                    "serviceUrls": normalized,
+                }))?;
             } else {
-                println!("{normalized}");
+                println!("{}", normalized.join("\n"));
             }
         }
         ["invite", "public-direct"] | ["public-direct"] => {

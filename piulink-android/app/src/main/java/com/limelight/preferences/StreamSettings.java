@@ -679,6 +679,15 @@ public class StreamSettings extends ThemedActivity {
                 });
             }
 
+            Preference rendezvousServers = findPreference(com.limelight.computers.HostInvite.PREF_RENDEZVOUS_SERVERS);
+            if (rendezvousServers != null) {
+                rendezvousServers.setSummary(RendezvousServersDialog.summary(getActivity()));
+                rendezvousServers.setOnPreferenceClickListener(preference -> {
+                    RendezvousServersDialog.show(getActivity(), () ->
+                            rendezvousServers.setSummary(RendezvousServersDialog.summary(getActivity())));
+                    return true;
+                });
+            }
             Preference autoUnlock = findPreference("auto_unlock_credentials");
             if (autoUnlock != null) {
                 autoUnlock.setSummary(AutoUnlockDialog.summary(getActivity()));

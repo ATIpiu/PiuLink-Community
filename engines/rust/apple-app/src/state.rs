@@ -1,6 +1,128 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub const DEFAULT_RENDEZVOUS_SERVERS: &[&str] = &[
+    "https://47.93.41.226:8443/piulink/",
+    "https://atipiu.org:8443/piulink/",
+];
+
+pub fn default_rendezvous_servers() -> Vec<String> {
+    DEFAULT_RENDEZVOUS_SERVERS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+/// Normalizes a rendezvous server URL (`https://host[:port]` or `https://host[:port]/piulink[/]`)
+/// into canonical `https://host[:port]/piulink/` form.
+pub fn normalize_rendezvous_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return None;
+    }
+    let (authority, path_raw) = match rest.split_once('/') {
+        Some((a, p)) => (a, p),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let authority_norm = authority.to_ascii_lowercase();
+    let trimmed_path = path_raw.trim_matches('/');
+    let norm_path = if trimmed_path.is_empty()
+        || trimmed_path.eq_ignore_ascii_case("piulink")
+        || trimmed_path.eq_ignore_ascii_case("piulink/join")
+    {
+        "piulink/".to_owned()
+    } else if let Some(prefix) = trimmed_path.strip_suffix("/join") {
+        format!("{prefix}/")
+    } else {
+        format!("{trimmed_path}/")
+    };
+    Some(format!("https://{authority_norm}/{norm_path}"))
+}
+
+/// Parses a newline / comma / semicolon separated list of rendezvous servers,
+/// normalizes each entry, deduplicates preserving order, and falls back to defaults if empty.
+pub fn parse_rendezvous_servers(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(|c| matches!(c, '\n' | '\r' | ',' | ';')) {
+        if let Some(norm) = normalize_rendezvous_server(part) {
+            if !out.iter().any(|existing| existing == &norm) {
+                out.push(norm);
+            }
+        }
+    }
+    if out.is_empty() {
+        default_rendezvous_servers()
+    } else {
+        out
+    }
+}
+
+/// Normalizes and deduplicates a slice of rendezvous server URLs, falling back to defaults if empty.
+pub fn normalize_rendezvous_server_list(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(norm) = normalize_rendezvous_server(item) {
+            if !out.iter().any(|existing| existing == &norm) {
+                out.push(norm);
+            }
+        }
+    }
+    if out.is_empty() {
+        default_rendezvous_servers()
+    } else {
+        out
+    }
+}
+
+/// Extracts the normalized rendezvous service base from an invite URL such as
+/// `https://host:8443/piulink/join#<fragment>`.
+pub fn extract_invite_service_base(invite_url: &str) -> Option<String> {
+    let before_frag = invite_url.trim().split('#').next()?;
+    normalize_rendezvous_server(before_frag)
+}
+
+/// Builds deduplicated candidate rendezvous servers `[invite_server] + configured_servers`
+/// for concurrent client racing.
+pub fn build_candidate_rendezvous_servers(invite_url: &str, configured: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(inv_base) = extract_invite_service_base(invite_url) {
+        out.push(inv_base);
+    }
+    for item in configured {
+        if let Some(norm) = normalize_rendezvous_server(item) {
+            if !out.iter().any(|existing| existing == &norm) {
+                out.push(norm);
+            }
+        }
+    }
+    if out.is_empty() {
+        default_rendezvous_servers()
+    } else {
+        out
+    }
+}
+
+/// Builds a full invite join URL from a normalized service base and fragment.
+pub fn invite_join_url(service_base: &str, fragment: &str) -> String {
+    let base = normalize_rendezvous_server(service_base)
+        .unwrap_or_else(|| DEFAULT_RENDEZVOUS_SERVERS[0].to_owned());
+    format!("{base}join#{fragment}")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteEntry {
@@ -555,6 +677,8 @@ pub struct AppleAppState {
     pub host_settings: HostSettingsState,
     pub live_stream: LiveStreamState,
     pub stream: StreamSettingsState,
+    #[serde(default = "default_rendezvous_servers")]
+    pub rendezvous_servers: Vec<String>,
 }
 
 impl AppleAppState {
@@ -619,12 +743,23 @@ impl AppleAppState {
             host_settings: HostSettingsState::default(),
             live_stream: LiveStreamState::default(),
             stream: StreamSettingsState::default(),
+            rendezvous_servers: default_rendezvous_servers(),
         }
+    }
+
+    pub fn primary_rendezvous_server(&self) -> String {
+        self.rendezvous_servers
+            .first()
+            .and_then(|s| normalize_rendezvous_server(s))
+            .unwrap_or_else(|| DEFAULT_RENDEZVOUS_SERVERS[0].to_owned())
     }
 
     /// Synchronizes derived projection fields (`selected`, `routes`, `host_summary`, `host_trusted`)
     /// so `window.PiuLinkRender(state)` always gets 1:1 canonical Matte Glass state.
     pub fn sync_projections(&mut self) {
+        if self.rendezvous_servers.is_empty() {
+            self.rendezvous_servers = default_rendezvous_servers();
+        }
         self.transparent = self.user_transparent && !self.system_reduce_transparency;
         self.reduced_motion = self.user_reduced_motion || self.system_reduced_motion;
         self.active_view = if self.modal.as_deref() == Some("settings") {

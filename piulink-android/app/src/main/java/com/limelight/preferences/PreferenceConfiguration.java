@@ -84,6 +84,7 @@ public class PreferenceConfiguration {
     private static final String EXTERNAL_KEYBOARD_ESC_PASSTHROUGH_PREF_STRING = "checkbox_external_keyboard_esc_passthrough";
     private static final String SHORTCUT_RAIL_ENABLED_PREF_STRING = "checkbox_shortcut_rail";
     private static final String SHORTCUT_RAIL_ACTIONS_PREF_STRING = "multiselect_shortcut_rail_actions";
+    public static final String RENDEZVOUS_SERVERS_PREF_STRING = "rendezvous_servers";
 
     static final String DEFAULT_RESOLUTION = "1280x720";
     static final String DEFAULT_FPS = "30";
@@ -165,6 +166,7 @@ public class PreferenceConfiguration {
     public boolean shortcutRailEnabled;
     public Set<String> shortcutRailActions;
     public String language;
+    public String rendezvousServers;
     public String hostGamepadMode;
     public String requestedMicrophoneBackend;
     public boolean smallIconMode, multiController, usbDriver, flipFaceButtons;
@@ -780,6 +782,8 @@ public class PreferenceConfiguration {
                 SHORTCUT_RAIL_ENABLED_PREF_STRING, DEFAULT_SHORTCUT_RAIL_ENABLED);
         config.shortcutRailActions = prefs.getStringSet(
                 SHORTCUT_RAIL_ACTIONS_PREF_STRING, ShortcutRailConfiguration.defaults());
+        config.rendezvousServers = prefs.getString(
+                RENDEZVOUS_SERVERS_PREF_STRING, com.limelight.computers.HostInvite.DEFAULT_RENDEZVOUS_SERVERS);
 
         return config;
     }

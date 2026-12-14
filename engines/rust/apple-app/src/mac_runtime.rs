@@ -135,6 +135,48 @@ pub fn hosts_json_path() -> PathBuf {
     app_support_dir().join("hosts.json")
 }
 
+pub fn rendezvous_servers_json_path() -> PathBuf {
+    host_profile_dir().join("rendezvous_servers.json")
+}
+
+pub fn load_rendezvous_servers() -> Vec<String> {
+    let path = rendezvous_servers_json_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return crate::state::default_rendezvous_servers();
+    };
+    if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+        return crate::state::normalize_rendezvous_server_list(&list);
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+        if let Some(arr) = val.get("servers").and_then(Value::as_array) {
+            let list: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect();
+            return crate::state::normalize_rendezvous_server_list(&list);
+        }
+    }
+    crate::state::default_rendezvous_servers()
+}
+
+pub fn save_rendezvous_servers(servers: &[String]) -> Result<(), String> {
+    let normalized = crate::state::normalize_rendezvous_server_list(servers);
+    let path = rendezvous_servers_json_path();
+    let Some(parent) = path.parent() else {
+        return Err("无效的打洞服务器配置路径。".into());
+    };
+    fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
+    let serialized = serde_json::to_string_pretty(&normalized)
+        .map_err(|e| format!("序列化打洞服务器列表失败：{e}"))?;
+    let tmp = parent.join(format!(".rendezvous_servers.{}.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, serialized + "\n").map_err(|e| format!("写入打洞服务器配置失败：{e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("保存打洞服务器配置失败：{e}")
+    })
+}
+
 fn run_bounded_cmd(bin: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     if !bin.exists() {
         return Err(format!("missing helper: {}", bin.display()));
@@ -458,6 +500,7 @@ pub struct MacRuntime {
     active_invitation_id: Option<String>,
     active_invite_secret: Option<String>,
     active_p2p_owner: Option<String>,
+    active_p2p_servers: Vec<String>,
     p2p_runner: Option<P2pRendezvousRunner>,
     live_ipc: Option<LiveStreamIpc>,
     p2p_client_child: Option<Child>,
@@ -472,6 +515,7 @@ impl MacRuntime {
             active_invitation_id: None,
             active_invite_secret: None,
             active_p2p_owner: None,
+            active_p2p_servers: Vec::new(),
             p2p_runner: None,
             live_ipc: None,
             p2p_client_child: None,
@@ -533,8 +577,9 @@ impl MacRuntime {
         // Probe helpers (non-fatal if absent or denied)
         self.probe_helpers(state);
 
-        // Load persisted hosts.json
+        // Load persisted hosts.json and rendezvous_servers.json
         load_hosts_json(state);
+        state.rendezvous_servers = load_rendezvous_servers();
 
         // Auto-start PiuLinkHost if available
         if state.host_summary.can_start {
@@ -849,6 +894,7 @@ impl MacRuntime {
         if let Some(mut p2p) = self.p2p_runner.take() {
             p2p.stop();
         }
+        self.active_p2p_servers.clear();
         let (stdin_opt, child_opt) = {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let s = g.stdin.take();
@@ -1071,10 +1117,32 @@ impl MacRuntime {
         self.create_invite(state)
     }
 
+    pub fn apply_rendezvous_servers(&mut self, state: &mut AppleAppState) -> Result<(), String> {
+        let normalized = crate::state::normalize_rendezvous_server_list(&state.rendezvous_servers);
+        state.rendezvous_servers = normalized.clone();
+        save_rendezvous_servers(&normalized)?;
+        if state.host_settings.invite_enabled {
+            if let Some(mut old) = self.p2p_runner.take() {
+                old.stop();
+            }
+            self.active_p2p_servers.clear();
+            if state.host_settings.running {
+                let _ = self.refresh_invite_state(state);
+            } else if let Some(ref existing) = state.host_settings.invite_link {
+                if let Some((_, frag)) = existing.split_once('#') {
+                    let updated = crate::state::invite_join_url(&normalized[0], frag);
+                    state.host_settings.invite_link = Some(updated);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn revoke_invite(&mut self, state: &mut AppleAppState) -> Result<(), String> {
         if let Some(mut p2p) = self.p2p_runner.take() {
             p2p.stop();
         }
+        self.active_p2p_servers.clear();
         if let Some(inv_id) = self.active_invitation_id.clone() {
             let json_str = self.send_ipc("Invite reply ", |id| format!("invite-revoke {id} {inv_id}"))?;
             self.apply_invite_reply(&json_str, state)?;
@@ -1174,17 +1242,21 @@ impl MacRuntime {
         } else {
             random_hex_32()
         };
+        let servers = crate::state::normalize_rendezvous_server_list(&state.rendezvous_servers);
+        let primary_base = &servers[0];
         let link = format!(
-            "https://47.93.41.226:8443/piulink/join#{room}.{}.{}.{}.{}",
-            inv.host_id, inv.host_fingerprint, secret, local_hints
+            "{}join#{room}.{}.{}.{}.{}",
+            primary_base, inv.host_id, inv.host_fingerprint, secret, local_hints
         );
         if let Some(owner) = owner_for_p2p {
-            if !same_invite || self.p2p_runner.is_none() {
+            let servers_changed = self.active_p2p_servers != servers;
+            if !same_invite || self.p2p_runner.is_none() || servers_changed {
                 if let Some(mut old) = self.p2p_runner.take() {
                     old.stop();
                 }
+                self.active_p2p_servers = servers.clone();
                 self.p2p_runner = Some(P2pRendezvousRunner::start(
-                    "https://47.93.41.226:8443/piulink/".into(),
+                    servers,
                     inv.host_id.clone(),
                     owner,
                     host_profile_dir(),
@@ -1543,6 +1615,7 @@ impl MacRuntime {
         device: &DeviceEntry,
         app_name: &str,
         stream: &StreamSettingsState,
+        configured_servers: &[String],
     ) -> Result<(), String> {
         self.stop_stream();
         if !self.paths.stream_bin.exists() {
@@ -1567,10 +1640,16 @@ impl MacRuntime {
             if let (Some(frag), Some(direct)) = (raw_target.split('#').nth(1), self.paths.direct_bin.as_ref()) {
                 let parts: Vec<&str> = frag.split('.').collect();
                 if parts.len() >= 2 {
-                    let addrs = resolve_p2p_invite_client(direct, "https://47.93.41.226:8443/piulink/", parts[0], parts[1])
-                        .unwrap_or_default();
-                    if let Some(first) = addrs.first() {
-                        target = first.clone();
+                    let candidates = crate::state::build_candidate_rendezvous_servers(
+                        raw_target,
+                        configured_servers,
+                    );
+                    if let Ok(resolved) =
+                        resolve_p2p_invite_client(direct, candidates, parts[0], parts[1])
+                    {
+                        if let Some(first) = resolved.addresses.first() {
+                            target = first.clone();
+                        }
                     }
                 }
             }

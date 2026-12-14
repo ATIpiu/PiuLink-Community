@@ -27,6 +27,7 @@ import com.limelight.BuildConfig;
 import com.limelight.R;
 import com.limelight.preferences.LogActivity;
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.preferences.RendezvousServersDialog;
 import com.limelight.preferences.UpdateActivity;
 import com.limelight.utils.FluidMotion;
 import com.limelight.utils.TailscaleLauncher;
@@ -108,7 +109,7 @@ public final class MobileSettingsOverview extends LinearLayout {
 
     // Detail values & switches
     private final TextView codecValue, touchValue, soundValue, hwPadValue,
-            gamepadValue, hostValue, themeValue, versionValue;
+            gamepadValue, hostValue, themeValue, rendezvousValue, versionValue;
     private final CheckBox perfSwitch, pipSwitch;
     private final View perfRow, pipRow;
     private final String[] modeValues;
@@ -461,6 +462,8 @@ public final class MobileSettingsOverview extends LinearLayout {
         rightColumn.addView(toolsGroup, new LayoutParams(-1, -2));
         addSectionHeading(toolsGroup, R.string.settings_group_tools, false);
         LinearLayout toolsCard = createGroupCard(toolsGroup);
+        rendezvousValue = addActionRow(toolsCard, R.string.title_rendezvous_servers, true, true,
+                () -> RendezvousServersDialog.show(activity, () -> refresh(false)));
         addActionRow(toolsCard, R.string.settings_row_view_logs, false, true,
                 () -> activity.startActivity(new Intent(activity, LogActivity.class)));
         versionValue = addActionRow(toolsCard, R.string.check_for_update, true, true,
@@ -575,6 +578,9 @@ public final class MobileSettingsOverview extends LinearLayout {
         pipRow.setContentDescription(activity.getString(R.string.settings_row_pip) + " · "
                 + activity.getString(pipOn ? R.string.settings_on_state : R.string.settings_off_state));
 
+        if (rendezvousValue != null) {
+            rendezvousValue.setText(RendezvousServersDialog.shortSummary(activity));
+        }
         if (versionValue != null) {
             versionValue.setText("v" + BuildConfig.VERSION_NAME);
         }

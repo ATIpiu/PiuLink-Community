@@ -1455,7 +1455,7 @@ public class ComputerManagerService extends Service {
         if (!directOnly) {
             try {
                 if (progress != null) progress.accept(com.limelight.R.string.connection_lookup_invite);
-                published = invite.resolve(defaultHttpPort);
+                published = invite.resolve(ComputerManagerService.this, defaultHttpPort);
                 List<ComputerDetails.AddressTuple> preferred = invite.hostKey == null ? published : invitationLanAddresses(published);
                 ComputerDetails reachable = pollAddresses(details, preferred, SystemClock.elapsedRealtime() + DIRECT_LAN_PREFERENCE_WINDOW_MS);
                 if (reachable != null) return reachable;
@@ -1486,7 +1486,7 @@ public class ComputerManagerService extends Service {
             // invitation before falling back after a definitive (non-network) signaling error.
             if (!(failure instanceof DirectInviteTunnel.PublicDirectDisabled) &&
                     !(failure instanceof DirectInviteTunnel.PunchUnsuccessful) && !HostInvite.isTransient(failure)) {
-                published = invite.resolve(defaultHttpPort);
+                published = invite.resolve(ComputerManagerService.this, defaultHttpPort);
             }
             ComputerDetails slowRoute = pollAddresses(details, published);
             if (slowRoute != null) return slowRoute;

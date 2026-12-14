@@ -23,9 +23,10 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::{
-    clipboard, companion, files, gamestream, invite, load_prefs,
-    load_registry, local_host, player::PlayerManager, run_diagnostics, save_host_record,
-    save_prefs, save_registry, ssh, ui_assets, ClientPaths, UiPrefs, DEFAULT_COMPANION_PORT,
+    clipboard, companion, files, gamestream, invite, load_prefs, load_registry,
+    load_rendezvous_servers, local_host, p2p_tunnel, player::PlayerManager, run_diagnostics,
+    save_host_record, save_prefs, save_registry, save_rendezvous_servers, ssh, ui_assets,
+    ClientPaths, UiPrefs, DEFAULT_COMPANION_PORT,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,8 +298,51 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             if let Some(l) = body.get("language").and_then(Value::as_str) {
                 ui.language = l.to_string();
             }
+            if let Some(arr) = body.get("rendezvousServers").and_then(Value::as_array) {
+                let list: Vec<String> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                ui.rendezvous_servers = invite::normalize_rendezvous_servers_list(&list);
+            }
             crate::save_ui_prefs(&state.paths, &ui)?;
             Ok(serde_json::to_value(ui)?)
+        }
+        "rendezvous-servers" => {
+            let defaults = invite::default_rendezvous_servers();
+            if body.is_null() {
+                let servers = load_rendezvous_servers(&state.paths);
+                return Ok(json!({ "servers": servers, "defaults": defaults }));
+            }
+            let reset = body
+                .get("reset")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let next_servers = if reset {
+                defaults.clone()
+            } else if let Some(raw) = body.get("raw").and_then(Value::as_str) {
+                invite::normalize_rendezvous_servers_text(raw)?
+            } else if let Some(arr) = body.get("servers").and_then(Value::as_array) {
+                let raw_joined = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                invite::normalize_rendezvous_servers_text(&raw_joined)?
+            } else {
+                load_rendezvous_servers(&state.paths)
+            };
+            let saved = save_rendezvous_servers(&state.paths, next_servers)?;
+            // Best-effort sync to local host invite service list so host publishes & polls
+            // the same rendezvous servers concurrently.
+            let sync_arg = if reset {
+                "official".to_string()
+            } else {
+                saved.join(",")
+            };
+            let _ = local_host::local_host_invite_action("service", Some(&sync_arg));
+            Ok(json!({ "servers": saved, "defaults": defaults }))
         }
         "hosts" => {
             let reg = load_registry(&state.paths)?;
@@ -331,10 +375,61 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Host-{}", &parsed.host_id[..8]));
-            let (addr, port) = invite::best_local_hint(&parsed)
-                .unwrap_or_else(|| (parsed.service_base.clone(), None));
+            let configured_servers = load_rendezvous_servers(&state.paths);
+            let (addr, port, resolved_server, resolved_addresses) =
+                if let Some((hint_addr, hint_port)) = invite::best_local_hint(&parsed) {
+                    (hint_addr, hint_port, None, Vec::new())
+                } else {
+                    match p2p_tunnel::resolve_presence_concurrent(&parsed, &configured_servers) {
+                        Ok((winner, presence)) => {
+                            let best_ip = presence
+                                .addresses
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| winner.clone());
+                            (best_ip, None, Some(winner), presence.addresses)
+                        }
+                        Err(_) => (parsed.service_base.clone(), None, None, Vec::new()),
+                    }
+                };
             let rec = save_host_record(&state.paths, &parsed.host_id, &name, &addr, port, None)?;
-            Ok(json!({ "host": rec, "invite": parsed }))
+            Ok(json!({
+                "host": rec,
+                "invite": parsed,
+                "resolvedServer": resolved_server,
+                "resolvedAddresses": resolved_addresses,
+            }))
+        }
+        "hosts/p2p-resolve" => {
+            let url = body["url"].as_str().unwrap_or("");
+            let parsed = invite::parse_invite_link(url)?;
+            let configured_servers = load_rendezvous_servers(&state.paths);
+            let (winner, presence) =
+                p2p_tunnel::resolve_presence_concurrent(&parsed, &configured_servers)?;
+            Ok(json!({
+                "server": winner,
+                "presence": presence,
+            }))
+        }
+        "hosts/p2p-open" => {
+            let url = body["url"].as_str().unwrap_or("");
+            let parsed = invite::parse_invite_link(url)?;
+            let configured_servers = load_rendezvous_servers(&state.paths);
+            let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let tunnel =
+                p2p_tunnel::connect_p2p_invite_with_servers(&parsed, &identity, &configured_servers)?;
+            let local_address = tunnel.local_address.to_string();
+            let lease_id = tunnel.lease_id.clone();
+            let server = tunnel.service_base.clone();
+            let host_id = tunnel.host_id.clone();
+            let alive = tunnel.session.alive();
+            Ok(json!({
+                "server": server,
+                "hostId": host_id,
+                "leaseId": lease_id,
+                "localAddress": local_address,
+                "alive": alive,
+            }))
         }
         "hosts/remove" => {
             let uuid = body["uuid"].as_str().unwrap_or("");

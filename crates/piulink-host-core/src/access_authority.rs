@@ -26,6 +26,112 @@ const PASSWORD_RATE_LIMIT_MAX_FAILURES: usize = 12;
 const PASSWORD_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 /// Official PiuLink rendezvous service base (`HostInvite.Base`).
 pub const INVITE_SERVICE_BASE: &str = "https://47.93.41.226:8443/piulink/";
+/// Default official PiuLink rendezvous servers (used concurrently for publishing & racing).
+pub const DEFAULT_RENDEZVOUS_SERVERS: [&str; 2] = [
+    "https://47.93.41.226:8443/piulink/",
+    "https://atipiu.org:8443/piulink/",
+];
+
+pub fn default_rendezvous_servers() -> Vec<String> {
+    DEFAULT_RENDEZVOUS_SERVERS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Normalizes a single rendezvous server entry:
+/// `https://host[:port]` or `https://host[:port]/piulink[/]` -> `https://host[:port]/piulink/`.
+pub fn normalize_rendezvous_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .map(|_| &trimmed[8..])?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty()
+        || !authority.is_ascii()
+        || authority.bytes().any(|b| b.is_ascii_whitespace())
+        || authority.contains(['?', '#', '\\', '@', '%'])
+    {
+        return None;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (host, port_rest) = after_open.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if !port_rest.is_empty() {
+            let port_str = port_rest.strip_prefix(':')?;
+            let port: u16 = port_str.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+        }
+    } else {
+        if authority.contains(['[', ']']) {
+            return None;
+        }
+        if let Some((host, port_str)) = authority.split_once(':') {
+            if host.is_empty() || port_str.contains(':') {
+                return None;
+            }
+            let port: u16 = port_str.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+        }
+    }
+    if path.contains(['?', '#']) {
+        return None;
+    }
+    let clean_path = path.trim_end_matches('/');
+    if !clean_path.is_empty() && !clean_path.eq_ignore_ascii_case("/piulink") {
+        return None;
+    }
+    Some(format!("https://{}/piulink/", authority.to_ascii_lowercase()))
+}
+
+/// Parses a newline/comma/semicolon-separated list of rendezvous servers, normalizes and
+/// deduplicates preserving order, falling back to `default_rendezvous_servers()` if empty.
+pub fn parse_rendezvous_servers(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(['\n', '\r', ',', ';']) {
+        if let Some(normalized) = normalize_rendezvous_server(part) {
+            if !out.contains(&normalized) {
+                out.push(normalized);
+            }
+        }
+    }
+    if out.is_empty() {
+        default_rendezvous_servers()
+    } else {
+        out
+    }
+}
+
+/// Normalizes and deduplicates a slice of rendezvous server URLs, falling back to
+/// `default_rendezvous_servers()` if no valid servers remain.
+pub fn sanitize_rendezvous_servers(servers: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in servers {
+        if let Some(normalized) = normalize_rendezvous_server(entry) {
+            if !out.contains(&normalized) {
+                out.push(normalized);
+            }
+        }
+    }
+    if out.is_empty() {
+        default_rendezvous_servers()
+    } else {
+        out
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +173,8 @@ struct PersistedAuthorityState {
     invitation_presentations: u64,
     #[serde(default)]
     devices: Vec<AuthorizedDevice>,
+    #[serde(default)]
+    rendezvous_servers: Vec<String>,
 }
 
 pub struct DeviceAccessAuthority {
@@ -152,8 +260,9 @@ impl DeviceAccessAuthority {
             if self.state.invite_enabled {
                 if let Some(owner) = self.state.owner_token.as_deref() {
                     let hints = detect_lan_ipv4();
+                    let primary = self.invite_service_base();
                     if let Ok(link) = build_invite_link(
-                        INVITE_SERVICE_BASE,
+                        &primary,
                         owner,
                         self.state.host_id,
                         &self.state.host_fingerprint,
@@ -182,6 +291,7 @@ impl DeviceAccessAuthority {
             owner_token: None,
             invitation_presentations: 0,
             devices: Vec::new(),
+            rendezvous_servers: default_rendezvous_servers(),
         }
     }
 
@@ -371,8 +481,39 @@ impl DeviceAccessAuthority {
         }
     }
 
-    pub fn invite_service_base(&self) -> &str {
-        INVITE_SERVICE_BASE
+    pub fn rendezvous_servers(&self) -> Vec<String> {
+        sanitize_rendezvous_servers(&self.state.rendezvous_servers)
+    }
+
+    pub fn invite_service_base(&self) -> String {
+        self.rendezvous_servers()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| INVITE_SERVICE_BASE.to_string())
+    }
+
+    pub fn set_rendezvous_servers(&mut self, servers: Vec<String>) -> Result<Vec<String>> {
+        let sanitized = sanitize_rendezvous_servers(&servers);
+        self.state.rendezvous_servers = sanitized.clone();
+        if self.state.invite_enabled {
+            if let Some(owner) = self.state.owner_token.as_deref() {
+                let hints = detect_lan_ipv4();
+                let primary = sanitized
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or(INVITE_SERVICE_BASE);
+                let link = build_invite_link(
+                    primary,
+                    owner,
+                    self.state.host_id,
+                    &self.state.host_fingerprint,
+                    &hints,
+                )?;
+                self.state.invite_link = Some(link);
+            }
+        }
+        self.persist()?;
+        Ok(sanitized)
     }
 
     pub fn invitation_presentations(&self) -> u64 {
@@ -380,6 +521,7 @@ impl DeviceAccessAuthority {
     }
 
     pub fn enable_invite(&mut self) -> Result<String> {
+        let expected_prefix = format!("{}join#", self.invite_service_base());
         let needs_rotate = !self.state.invite_enabled
             || self.state.invite_link.is_none()
             || self.state.owner_token.is_none()
@@ -387,7 +529,7 @@ impl DeviceAccessAuthority {
                 .state
                 .invite_link
                 .as_deref()
-                .is_some_and(|l| l.starts_with(&format!("{INVITE_SERVICE_BASE}join#")));
+                .is_some_and(|l| l.starts_with(&expected_prefix));
         if needs_rotate {
             self.rotate_invite()?;
         }
@@ -400,8 +542,9 @@ impl DeviceAccessAuthority {
         rand::thread_rng().fill_bytes(&mut *owner_bytes);
         let owner_hex = hex_lower(&*owner_bytes);
         let hints = detect_lan_ipv4();
+        let primary = self.invite_service_base();
         let link = build_invite_link(
-            INVITE_SERVICE_BASE,
+            &primary,
             &owner_hex,
             self.state.host_id,
             &self.state.host_fingerprint,
@@ -955,10 +1098,74 @@ mod tests {
         assert_eq!(
             link,
             format!(
-                "https://atipiu.org:8443/piulink/join#{expected_room}.11111111-2222-3333-4444-555555555555.{}.{expected_secret}.192.168.1.50~100.80.1.2",
+                "{INVITE_SERVICE_BASE}join#{expected_room}.11111111-2222-3333-4444-555555555555.{}.{expected_secret}.192.168.1.50~100.80.1.2",
                 "AB".repeat(32)
             )
         );
+    }
+
+    #[test]
+    fn rendezvous_server_normalization_parsing_and_persistence() {
+        assert_eq!(
+            normalize_rendezvous_server("https://Example.COM:8443"),
+            Some("https://example.com:8443/piulink/".to_string())
+        );
+        assert_eq!(
+            normalize_rendezvous_server("  https://atipiu.org:8443/piulink  "),
+            Some("https://atipiu.org:8443/piulink/".to_string())
+        );
+        assert_eq!(
+            normalize_rendezvous_server("https://47.93.41.226:8443/piulink///"),
+            Some("https://47.93.41.226:8443/piulink/".to_string())
+        );
+        assert_eq!(
+            normalize_rendezvous_server("https://[2001:db8::1]:8443"),
+            Some("https://[2001:db8::1]:8443/piulink/".to_string())
+        );
+        assert_eq!(normalize_rendezvous_server("http://insecure.example:8443"), None);
+        assert_eq!(normalize_rendezvous_server("https://bad.example/other"), None);
+        assert_eq!(normalize_rendezvous_server(""), None);
+
+        let parsed = parse_rendezvous_servers(
+            "https://custom.example:9443\nhttps://atipiu.org:8443/piulink/, https://CUSTOM.example:9443/piulink; invalid",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "https://custom.example:9443/piulink/".to_string(),
+                "https://atipiu.org:8443/piulink/".to_string(),
+            ]
+        );
+        assert_eq!(parse_rendezvous_servers("   \n , ; "), default_rendezvous_servers());
+
+        let path = temp_path("rendezvous");
+        let mut auth = DeviceAccessAuthority::open(path.clone()).unwrap();
+        assert_eq!(auth.rendezvous_servers(), default_rendezvous_servers());
+        assert_eq!(auth.invite_service_base(), "https://47.93.41.226:8443/piulink/");
+
+        let _ = auth.enable_invite().unwrap();
+        let saved = auth
+            .set_rendezvous_servers(vec![
+                "https://relay-a.example:8443".to_string(),
+                "https://atipiu.org:8443/piulink".to_string(),
+            ])
+            .unwrap();
+        assert_eq!(
+            saved,
+            vec![
+                "https://relay-a.example:8443/piulink/".to_string(),
+                "https://atipiu.org:8443/piulink/".to_string(),
+            ]
+        );
+        assert_eq!(auth.invite_service_base(), "https://relay-a.example:8443/piulink/");
+        assert!(auth
+            .invite_link()
+            .unwrap()
+            .starts_with("https://relay-a.example:8443/piulink/join#"));
+
+        let reloaded = DeviceAccessAuthority::open(path.clone()).unwrap();
+        assert_eq!(reloaded.rendezvous_servers(), saved);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

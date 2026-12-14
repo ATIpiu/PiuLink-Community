@@ -42,6 +42,68 @@ fn default_stream_settings_file() -> Option<PathBuf> {
         })
 }
 
+fn rendezvous_servers_file() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|base| {
+            base.join("PiuLink")
+                .join("Client")
+                .join("rendezvous-servers.json")
+        })
+}
+
+pub(crate) fn load_rendezvous_servers() -> Vec<String> {
+    if let Some(path) = rendezvous_servers_file() {
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(list) = serde_json::from_str::<Vec<String>>(&text) {
+                return piulink_host_core::access_authority::sanitize_rendezvous_servers(&list);
+            }
+            return piulink_host_core::access_authority::parse_rendezvous_servers(&text);
+        }
+    }
+    if let Ok(auth) = piulink_host_core::access_authority::DeviceAccessAuthority::open_default() {
+        return auth.rendezvous_servers();
+    }
+    piulink_host_core::access_authority::default_rendezvous_servers()
+}
+
+pub(crate) fn save_rendezvous_servers(servers: &[String]) -> Result<Vec<String>, String> {
+    let sanitized = piulink_host_core::access_authority::sanitize_rendezvous_servers(servers);
+    let Some(path) = rendezvous_servers_file() else {
+        return Err("无法定位本地配置目录。".into());
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建配置目录：{e}"))?;
+    }
+    let body = serde_json::to_string_pretty(&sanitized)
+        .map_err(|e| format!("无法序列化打洞服务器列表：{e}"))?;
+    fs::write(&path, body).map_err(|e| format!("无法保存打洞服务器列表：{e}"))?;
+    if let Ok(mut auth) = piulink_host_core::access_authority::DeviceAccessAuthority::open_default()
+    {
+        let _ = auth.set_rendezvous_servers(sanitized.clone());
+    }
+    Ok(sanitized)
+}
+
+pub(crate) fn candidate_rendezvous_servers(invite_base: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(primary) =
+        piulink_host_core::access_authority::normalize_rendezvous_server(invite_base)
+    {
+        out.push(primary);
+    }
+    for server in load_rendezvous_servers() {
+        if !out.contains(&server) {
+            out.push(server);
+        }
+    }
+    if out.is_empty() {
+        piulink_host_core::access_authority::default_rendezvous_servers()
+    } else {
+        out
+    }
+}
+
 pub(crate) fn load_default_stream_settings() -> StreamSettings {
     default_stream_settings_file()
         .and_then(|path| fs::read_to_string(path).ok())

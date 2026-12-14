@@ -618,4 +618,13 @@
     <string name="microphone_backend_title">主机麦克风后端</string>
     <string name="microphone_backend_summary">使用主机默认配置，或仅将声音发送到指定的虚拟麦克风后端。</string>
     <string name="mic_destination_backend">正在共享至 %1$s（%2$s）</string>
+    <string name="title_rendezvous_servers">打洞服务器列表</string>
+    <string name="summary_rendezvous_servers">配置多个 HTTPS 打洞服务器，连接时并发打洞、谁通就用谁。</string>
+    <string name="summary_rendezvous_servers_count">%1$d 个服务器</string>
+    <string name="summary_rendezvous_servers_detail">%1$d 个服务器 · %2$s</string>
+    <string name="dialog_message_rendezvous_servers">每行输入一个 HTTPS 打洞服务器地址（如 https://host:8443/piulink/）。连接时将并发请求所有服务器，谁先通就用谁。清空保存可恢复默认列表。</string>
+    <string name="button_reset_default">恢复默认</string>
+    <string name="toast_rendezvous_servers_saved">已保存 %1$d 个打洞服务器。</string>
+    <string name="toast_rendezvous_servers_reset">已恢复默认打洞服务器列表。</string>
+    <string name="toast_rendezvous_servers_invalid">未识别到有效的 HTTPS 服务器地址，请使用 https://host[:port]/piulink/</string>
 </resources>

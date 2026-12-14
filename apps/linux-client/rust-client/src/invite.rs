@@ -5,6 +5,133 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 pub const OFFICIAL_RENDEZVOUS_BASE: &str = "https://47.93.41.226:8443/piulink/";
+pub const DEFAULT_RENDEZVOUS_SERVERS: &[&str] = &[
+    "https://47.93.41.226:8443/piulink/",
+    "https://atipiu.org:8443/piulink/",
+];
+
+pub fn default_rendezvous_servers() -> Vec<String> {
+    DEFAULT_RENDEZVOUS_SERVERS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Normalizes a single rendezvous server URL (`"official"` -> `OFFICIAL_RENDEZVOUS_BASE`).
+pub fn normalize_rendezvous_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("official") {
+        return Ok(OFFICIAL_RENDEZVOUS_BASE.to_string());
+    }
+    if !trimmed.starts_with("https://") {
+        bail!("打洞服务器地址必须使用 https:// 协议: {trimmed}");
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("打洞服务器地址不能包含空白或控制字符: {trimmed}");
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '?' | '#' | '&' | '\\' | '@'))
+    {
+        bail!("打洞服务器地址不能包含查询参数或凭据字符: {trimmed}");
+    }
+    let rest = &trimmed["https://".len()..];
+    let (authority, path_rest) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        bail!("无效的打洞服务器地址: {trimmed}");
+    }
+    let trimmed_path = path_rest.trim_end_matches('/');
+    if !matches!(trimmed_path, "" | "/piulink") {
+        bail!("打洞服务器路径仅支持 / 或 /piulink/: {trimmed}");
+    }
+    Ok(format!("https://{authority}/piulink/"))
+}
+
+/// Parses multiline / comma / semicolon separated rendezvous servers into a deduplicated list.
+/// Empty input or `"official"` / `"default"` expands to `DEFAULT_RENDEZVOUS_SERVERS`.
+pub fn normalize_rendezvous_servers_text(raw: &str) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |url: String| {
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&url)) {
+            out.push(url);
+        }
+    };
+
+    for token in raw.split(|c| matches!(c, '\n' | '\r' | ',' | ';')) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("official") || trimmed.eq_ignore_ascii_case("default") {
+            for def in DEFAULT_RENDEZVOUS_SERVERS {
+                push_unique((*def).to_string());
+            }
+        } else {
+            push_unique(normalize_rendezvous_url(trimmed)?);
+        }
+    }
+
+    if out.is_empty() {
+        return Ok(default_rendezvous_servers());
+    }
+    Ok(out)
+}
+
+/// Normalizes a persisted list of rendezvous servers, falling back to `DEFAULT_RENDEZVOUS_SERVERS`.
+pub fn normalize_rendezvous_servers_list(list: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |url: String| {
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&url)) {
+            out.push(url);
+        }
+    };
+
+    for item in list {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("https://invite.piulink.app/") {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("official") || trimmed.eq_ignore_ascii_case("default") {
+            for def in DEFAULT_RENDEZVOUS_SERVERS {
+                push_unique((*def).to_string());
+            }
+        } else if let Ok(norm) = normalize_rendezvous_url(trimmed) {
+            push_unique(norm);
+        }
+    }
+
+    if out.is_empty() {
+        default_rendezvous_servers()
+    } else {
+        out
+    }
+}
+
+/// Builds the deduplicated candidate rendezvous server list:
+/// `[invite.service_base] + configured_servers`.
+pub fn build_candidate_servers(invite_service_base: &str, configured: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |url: String| {
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&url)) {
+            out.push(url);
+        }
+    };
+
+    if let Ok(primary) = normalize_rendezvous_url(invite_service_base) {
+        push_unique(primary);
+    }
+    for srv in normalize_rendezvous_servers_list(configured) {
+        push_unique(srv);
+    }
+    if out.is_empty() {
+        default_rendezvous_servers()
+    } else {
+        out
+    }
+}
 
 /// Returns `true` if `ip` is in the Clash / Mihomo / Surge TUN fake-IP range `198.18.0.0/15`.
 pub fn is_clash_fake_ip(ip: IpAddr) -> bool {

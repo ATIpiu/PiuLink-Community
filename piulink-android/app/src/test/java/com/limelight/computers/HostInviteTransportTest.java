@@ -60,4 +60,27 @@ public class HostInviteTransportTest {
         try { assertFalse(HostInvite.isTransient(new SocketTimeoutException())); }
         finally { Thread.interrupted(); }
     }
+
+    @Test public void parseServerListNormalizesDeduplicatesAndFallsBackToDefaults() {
+        java.util.List<String> defaults = HostInvite.parseServerList("");
+        assertEquals(2, defaults.size());
+        assertEquals("https://47.93.41.226:8443/piulink/", defaults.get(0));
+        assertEquals("https://atipiu.org:8443/piulink/", defaults.get(1));
+
+        java.util.List<String> custom = HostInvite.parseServerList(
+                "https://relay-a.example:8443, https://relay-b.example/piulink; " +
+                "https://relay-a.example:8443/piulink/\nhttp://insecure.example\nhttps://relay-c.example/");
+        assertEquals(3, custom.size());
+        assertEquals("https://relay-a.example:8443/piulink/", custom.get(0));
+        assertEquals("https://relay-b.example/piulink/", custom.get(1));
+        assertEquals("https://relay-c.example/piulink/", custom.get(2));
+
+        String fragment = "/piulink/join#" + new String(new char[64]).replace('\0', 'a') +
+                ".12345678-1234-1234-1234-123456789abc";
+        HostInvite invite = HostInvite.parse("https://atipiu.org:8443" + fragment);
+        java.util.List<String> candidates = invite.candidateServers(defaults);
+        assertEquals(2, candidates.size());
+        assertEquals("https://atipiu.org:8443/piulink/", candidates.get(0));
+        assertEquals("https://47.93.41.226:8443/piulink/", candidates.get(1));
+    }
 }

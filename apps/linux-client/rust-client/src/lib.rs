@@ -24,8 +24,9 @@ pub use companion::{
     DEFAULT_COMPANION_PORT, MARKER_DISPLAY_INVENTORY, MARKER_FINGERPRINT,
 };
 pub use invite::{
-    best_local_hint, is_clash_fake_ip, parse_invite_link, ParsedHostInvite,
-    OFFICIAL_RENDEZVOUS_BASE,
+    best_local_hint, build_candidate_servers, default_rendezvous_servers, is_clash_fake_ip,
+    normalize_rendezvous_servers_list, normalize_rendezvous_servers_text, parse_invite_link,
+    ParsedHostInvite, DEFAULT_RENDEZVOUS_SERVERS, OFFICIAL_RENDEZVOUS_BASE,
 };
 pub use ui_assets::{app_stylesheet, export_ui_bundle, render_app_html, UiBundleManifest};
 
@@ -126,6 +127,8 @@ pub fn append_client_log(line: &str) {
 pub struct UiPrefs {
     pub language: String,
     pub theme: String,
+    #[serde(default = "crate::invite::default_rendezvous_servers")]
+    pub rendezvous_servers: Vec<String>,
 }
 
 impl Default for UiPrefs {
@@ -133,22 +136,43 @@ impl Default for UiPrefs {
         Self {
             language: "zh-CN".to_string(),
             theme: "light".to_string(),
+            rendezvous_servers: crate::invite::default_rendezvous_servers(),
         }
     }
 }
 
 pub fn load_ui_prefs(paths: &ClientPaths) -> UiPrefs {
     let file = paths.ui_prefs_file();
-    fs::read_to_string(&file)
+    let mut prefs: UiPrefs = fs::read_to_string(&file)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    prefs.rendezvous_servers = crate::invite::normalize_rendezvous_servers_list(&prefs.rendezvous_servers);
+    prefs
 }
 
 pub fn save_ui_prefs(paths: &ClientPaths, prefs: &UiPrefs) -> Result<()> {
+    let mut normalized = prefs.clone();
+    normalized.rendezvous_servers =
+        crate::invite::normalize_rendezvous_servers_list(&normalized.rendezvous_servers);
     fs::create_dir_all(&paths.data_dir)?;
-    fs::write(paths.ui_prefs_file(), serde_json::to_string_pretty(prefs)?)?;
+    fs::write(
+        paths.ui_prefs_file(),
+        serde_json::to_string_pretty(&normalized)?,
+    )?;
     Ok(())
+}
+
+pub fn load_rendezvous_servers(paths: &ClientPaths) -> Vec<String> {
+    load_ui_prefs(paths).rendezvous_servers
+}
+
+pub fn save_rendezvous_servers(paths: &ClientPaths, servers: Vec<String>) -> Result<Vec<String>> {
+    let mut prefs = load_ui_prefs(paths);
+    let normalized = crate::invite::normalize_rendezvous_servers_list(&servers);
+    prefs.rendezvous_servers = normalized.clone();
+    save_ui_prefs(paths, &prefs)?;
+    Ok(normalized)
 }
 
 pub fn load_registry(paths: &ClientPaths) -> Result<ComputerRegistry> {
@@ -555,5 +579,50 @@ mod tests {
         assert!(is_clash_fake_ip("198.18.0.1".parse().unwrap()));
         assert!(is_clash_fake_ip("198.19.10.2".parse().unwrap()));
         assert!(!is_clash_fake_ip("192.168.1.50".parse().unwrap()));
+    }
+
+    #[test]
+    fn rendezvous_servers_defaults_persistence_and_candidate_dedup() {
+        let paths = test_paths("rendezvous-servers");
+        let defaults = load_rendezvous_servers(&paths);
+        assert_eq!(
+            defaults,
+            vec![
+                "https://47.93.41.226:8443/piulink/".to_string(),
+                "https://atipiu.org:8443/piulink/".to_string(),
+            ]
+        );
+
+        let parsed = normalize_rendezvous_servers_text(
+            "https://custom.example.com:8443\nhttps://atipiu.org:8443/piulink/",
+        )
+        .unwrap();
+        let saved = save_rendezvous_servers(&paths, parsed).unwrap();
+        assert_eq!(
+            saved,
+            vec![
+                "https://custom.example.com:8443/piulink/".to_string(),
+                "https://atipiu.org:8443/piulink/".to_string(),
+            ]
+        );
+        assert_eq!(load_rendezvous_servers(&paths), saved);
+
+        let candidates = build_candidate_servers("https://47.93.41.226:8443/piulink/", &saved);
+        assert_eq!(
+            candidates,
+            vec![
+                "https://47.93.41.226:8443/piulink/".to_string(),
+                "https://custom.example.com:8443/piulink/".to_string(),
+                "https://atipiu.org:8443/piulink/".to_string(),
+            ]
+        );
+
+        let html = render_app_html("zh-CN", "light", None, false, false);
+        assert!(html.contains("rendezvous-servers-input"));
+        assert!(html.contains("btn-rendezvous-save"));
+        assert!(html.contains("btn-rendezvous-reset"));
+        assert!(html.contains("打洞服务器（支持多个，每行一个，并发优先取最快）"));
+
+        let _ = fs::remove_dir_all(&paths.data_dir);
     }
 }

@@ -87,7 +87,7 @@ pub fn render_app_html(
         <button class="pl-nav-btn" data-tab="local-host">{icon_host}<span data-i18n="navLocalHost">本机被控端</span></button>
         <button class="pl-nav-btn" data-tab="ssh">{icon_ssh}<span data-i18n="navSsh">SSH 终端</span></button>
         <button class="pl-nav-btn" data-tab="files">{icon_files}<span data-i18n="navFiles">文件传输</span></button>
-        <button class="pl-nav-btn" data-tab="settings">{icon_settings}<span data-i18n="navSettings">串流设置</span></button>
+        <button class="pl-nav-btn" data-tab="settings">{icon_settings}<span data-i18n="navSettings">设置</span></button>
         <button class="pl-nav-btn" data-tab="diagnostics">{icon_diag}<span data-i18n="navDiag">诊断与更新</span></button>
       </nav>
       <div class="pl-sidebar-foot">
@@ -256,11 +256,26 @@ pub fn render_app_html(
       <section id="tab-settings" class="pl-tab">
         <header class="pl-header">
           <div>
-            <h1 data-i18n="settingsTitle">串流设置</h1>
-            <p class="pl-muted" data-i18n="settingsSub">配置默认分辨率、帧率、码率、编码格式与剪贴板同步</p>
+            <h1 data-i18n="settingsTitle">设置</h1>
+            <p class="pl-muted" data-i18n="settingsSub">配置打洞服务器及默认分辨率、帧率、码率、编码格式与剪贴板同步</p>
           </div>
-          <button id="btn-prefs-save" class="p-btn p-primary" type="button" data-i18n="saveSettings">保存设置</button>
+          <button id="btn-prefs-save" class="p-btn p-primary" type="button" data-i18n="saveSettings">保存串流设置</button>
         </header>
+
+        <div id="rendezvous-servers-card" class="pl-card" style="margin-bottom:16px;">
+          <div class="pl-row-between" style="margin-bottom:8px;">
+            <div>
+              <h3 data-i18n="rendezvousTitle" style="margin:0;">打洞服务器（支持多个，每行一个，并发优先取最快）</h3>
+              <p class="pl-muted" style="margin:4px 0 0;" data-i18n="rendezvousHint">客户端解析/打洞与本机被控端发布将同时并发连接以下服务器，谁先通就用谁。</p>
+            </div>
+          </div>
+          <textarea id="rendezvous-servers-input" class="pl-input" rows="4" style="width:100%;font-family:monospace;resize:vertical;" placeholder="https://47.93.41.226:8443/piulink/&#10;https://atipiu.org:8443/piulink/"></textarea>
+          <div class="pl-actions" style="margin-top:10px;justify-content:flex-end;">
+            <button id="btn-rendezvous-reset" class="p-btn" type="button" data-i18n="rendezvousReset">恢复默认</button>
+            <button id="btn-rendezvous-save" class="p-btn p-primary" type="button" data-i18n="rendezvousSave">保存</button>
+          </div>
+        </div>
+
         <div class="pl-card">
           <div class="pl-form-grid">
             <label>Width <input id="pref-width" class="pl-input" type="number" value="1920" /></label>
@@ -396,7 +411,7 @@ pub fn render_app_html(
         navLocalHost: '本机被控端',
         navSsh: 'SSH 终端',
         navFiles: '文件传输',
-        navSettings: '串流设置',
+        navSettings: '设置',
         navDiag: '诊断与更新',
         toggleTheme: '切换主题',
         devicesTitle: '我的设备',
@@ -437,9 +452,13 @@ pub fn render_app_html(
         filesSub: '向已配对主机排队发送文件并追踪 SHA-256 校验与状态',
         clearFinished: '清理已完成',
         enqueueFile: '加入队列',
-        settingsTitle: '串流设置',
-        settingsSub: '配置默认分辨率、帧率、码率、编码格式与剪贴板同步',
-        saveSettings: '保存设置',
+        settingsTitle: '设置',
+        settingsSub: '配置打洞服务器及默认分辨率、帧率、码率、编码格式与剪贴板同步',
+        saveSettings: '保存串流设置',
+        rendezvousTitle: '打洞服务器（支持多个，每行一个，并发优先取最快）',
+        rendezvousHint: '客户端解析/打洞与本机被控端发布将同时并发连接以下服务器，谁先通就用谁。',
+        rendezvousSave: '保存',
+        rendezvousReset: '恢复默认',
         diagTitle: '诊断与更新',
         diagSub: '检查本机 Wayland/X11、播放器、被控端组件与版本信息',
         addHostTitle: '添加远程主机',
@@ -454,7 +473,7 @@ pub fn render_app_html(
         navLocalHost: 'Local Host',
         navSsh: 'SSH Terminal',
         navFiles: 'File Transfer',
-        navSettings: 'Stream Settings',
+        navSettings: 'Settings',
         navDiag: 'Diagnostics',
         toggleTheme: 'Toggle Theme',
         devicesTitle: 'My Devices',
@@ -495,9 +514,13 @@ pub fn render_app_html(
         filesSub: 'Queue local files for paired hosts with SHA-256 verification',
         clearFinished: 'Clear Finished',
         enqueueFile: 'Enqueue',
-        settingsTitle: 'Stream Settings',
-        settingsSub: 'Configure resolution, FPS, bitrate, codec, HDR, and audio',
-        saveSettings: 'Save Settings',
+        settingsTitle: 'Settings',
+        settingsSub: 'Configure rendezvous servers, resolution, FPS, bitrate, codec, HDR, and audio',
+        saveSettings: 'Save Stream Settings',
+        rendezvousTitle: 'Rendezvous Servers (multiple supported, one per line, concurrent race)',
+        rendezvousHint: 'Client connect and Local Host publish race all listed servers concurrently and use the fastest.',
+        rendezvousSave: 'Save',
+        rendezvousReset: 'Restore Defaults',
         diagTitle: 'Diagnostics & Updates',
         diagSub: 'Inspect Wayland/X11 session, player, local host, and version info',
         addHostTitle: 'Add Remote Host',
@@ -965,8 +988,18 @@ pub fn render_app_html(
       }});
     }}
 
+    async function refreshRendezvousServers() {{
+      if (!TOKEN) return;
+      const res = await api('rendezvous-servers');
+      const box = document.getElementById('rendezvous-servers-input');
+      if (box && Array.isArray(res.servers)) {{
+        box.value = res.servers.join('\n');
+      }}
+    }}
+
     async function refreshPrefs() {{
       if (!TOKEN) return;
+      await refreshRendezvousServers().catch(() => {{}});
       const p = await api('prefs');
       document.getElementById('pref-width').value = p.width;
       document.getElementById('pref-height').value = p.height;
@@ -1160,6 +1193,27 @@ pub fn render_app_html(
     document.getElementById('btn-files-clear').addEventListener('click', async () => {{
       await api('files/clear', {{}});
       await refreshFiles();
+    }});
+    document.getElementById('btn-rendezvous-save').addEventListener('click', async () => {{
+      const isZh = CURRENT_LANG.startsWith('zh');
+      try {{
+        const raw = document.getElementById('rendezvous-servers-input').value;
+        const res = await api('rendezvous-servers', {{ raw }});
+        if (Array.isArray(res.servers)) {{
+          document.getElementById('rendezvous-servers-input').value = res.servers.join('\n');
+        }}
+        toast(isZh ? '打洞服务器配置已保存' : 'Rendezvous servers saved');
+      }} catch (e) {{ toast(e.message, true); }}
+    }});
+    document.getElementById('btn-rendezvous-reset').addEventListener('click', async () => {{
+      const isZh = CURRENT_LANG.startsWith('zh');
+      try {{
+        const res = await api('rendezvous-servers', {{ reset: true }});
+        if (Array.isArray(res.servers)) {{
+          document.getElementById('rendezvous-servers-input').value = res.servers.join('\n');
+        }}
+        toast(isZh ? '已恢复默认打洞服务器' : 'Default rendezvous servers restored');
+      }} catch (e) {{ toast(e.message, true); }}
     }});
     document.getElementById('btn-prefs-save').addEventListener('click', async () => {{
       try {{

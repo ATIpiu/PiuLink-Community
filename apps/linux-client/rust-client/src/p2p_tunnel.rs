@@ -14,7 +14,9 @@ use rsa::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -22,7 +24,9 @@ use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
 use crate::gamestream::ClientIdentity;
-use crate::invite::ParsedHostInvite;
+use crate::invite::{
+    build_candidate_servers, default_rendezvous_servers, is_clash_fake_ip, ParsedHostInvite,
+};
 
 const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(8);
 const DIRECTORY_LIMIT: u64 = 4096;
@@ -48,15 +52,26 @@ struct Opened {
     ticket: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedPresence {
+    pub host_id: String,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+}
+
 pub struct P2pTunnelHandle {
     pub local_address: Ipv4Addr,
     pub host_id: String,
     pub lease_id: String,
+    pub service_base: String,
     pub session: TunnelSession,
 }
 
-fn post_rendezvous<T: DeserializeOwned>(
-    invite: &ParsedHostInvite,
+fn post_rendezvous_at<T: DeserializeOwned>(
+    service_base: &str,
+    room: &str,
+    api_version: &str,
     action: &str,
     body: Option<&Offer<'_>>,
 ) -> Result<T> {
@@ -65,11 +80,11 @@ fn post_rendezvous<T: DeserializeOwned>(
         .timeout_global(Some(DIRECTORY_TIMEOUT))
         .build()
         .into();
-    let header_val = Zeroizing::new(format!("Bearer {}", invite.room));
+    let header_val = Zeroizing::new(format!("Bearer {room}"));
     let mut header = ureq::http::HeaderValue::from_str(&header_val)
         .map_err(|_| anyhow!("invalid invite room bearer token"))?;
     header.set_sensitive(true);
-    let url = format!("{}v2/{action}", invite.service_base);
+    let url = format!("{service_base}{api_version}/{action}");
     let req = client.post(&url).header("Authorization", header);
     let response = if let Some(b) = body {
         req.send_json(b)
@@ -85,17 +100,20 @@ fn post_rendezvous<T: DeserializeOwned>(
             bail!("invite is closed, expired, or host offline (404)")
         }
         Err(ureq::Error::StatusCode(code)) => {
-            bail!("rendezvous {action} failed with HTTP {code}")
+            bail!("rendezvous {api_version}/{action} failed with HTTP {code}")
         }
-        Ok(r) => bail!("rendezvous {action} returned HTTP {}", r.status()),
-        Err(err) => bail!("rendezvous {action} request failed: {err}"),
+        Ok(r) => bail!(
+            "rendezvous {api_version}/{action} returned HTTP {}",
+            r.status()
+        ),
+        Err(err) => bail!("rendezvous {api_version}/{action} request failed: {err}"),
     };
     reply
         .into_body()
         .into_with_config()
         .limit(DIRECTORY_LIMIT)
         .read_json()
-        .map_err(|e| anyhow!("invalid JSON from rendezvous {action}: {e}"))
+        .map_err(|e| anyhow!("invalid JSON from rendezvous {api_version}/{action}: {e}"))
 }
 
 fn validate_peer_cert(cert_b64: &str, host_key: Option<&str>) -> Result<RsaPublicKey> {
@@ -175,40 +193,160 @@ fn loopback_for_host(host_id: &str) -> Ipv4Addr {
     Ipv4Addr::new(127, 1 + tag[0] % 254, tag[1], 1 + tag[2] % 254)
 }
 
-/// Establishes a live P2P tunnel (ICE + QUIC/RawUDP) via the rendezvous server
-/// and maps the remote host's ports onto a dedicated loopback IPv4 (`127.x.y.z`).
-pub fn connect_p2p_invite(
+struct OpenedP2pLease {
+    service_base: String,
+    lease_id: String,
+    ticket: Zeroizing<String>,
+    secret: Zeroizing<[u8; 32]>,
+}
+
+/// Races `POST {server}v1/resolve` concurrently across `[invite.service_base] + configured_servers`
+/// (deduplicated). The first server returning a valid matching host presence wins immediately.
+pub fn resolve_presence_concurrent(
+    invite: &ParsedHostInvite,
+    configured_servers: &[String],
+) -> Result<(String, ResolvedPresence)> {
+    let candidates = build_candidate_servers(&invite.service_base, configured_servers);
+    let total = candidates.len();
+    let (tx, rx) = mpsc::channel::<Result<(String, ResolvedPresence)>>();
+
+    for server in candidates {
+        let tx = tx.clone();
+        let room = invite.room.clone();
+        let expected_host_id = invite.host_id.clone();
+        let _ = thread::Builder::new()
+            .name("piulink-v1-resolve".to_string())
+            .spawn(move || {
+                let res = (|| -> Result<(String, ResolvedPresence)> {
+                    let mut presence: ResolvedPresence =
+                        post_rendezvous_at(&server, &room, "v1", "resolve", None)?;
+                    if !presence.host_id.eq_ignore_ascii_case(&expected_host_id) {
+                        bail!("rendezvous v1/resolve hostId mismatch from {server}");
+                    }
+                    presence.addresses.retain(|addr| {
+                        addr.parse::<IpAddr>()
+                            .map(|ip| !is_clash_fake_ip(ip))
+                            .unwrap_or(false)
+                    });
+                    if presence.addresses.is_empty() {
+                        bail!("rendezvous v1/resolve returned no valid addresses from {server}");
+                    }
+                    Ok((server.clone(), presence))
+                })();
+                let _ = tx.send(res);
+            });
+    }
+    drop(tx);
+
+    let mut errors = Vec::new();
+    for _ in 0..total {
+        match rx.recv() {
+            Ok(Ok(winner)) => return Ok(winner),
+            Ok(Err(err)) => errors.push(err.to_string()),
+            Err(_) => break,
+        }
+    }
+    bail!(
+        "all rendezvous servers failed v1/resolve: {}",
+        errors.join("; ")
+    )
+}
+
+/// Races `v2/identity` + `v2/open` concurrently across `[invite.service_base] + configured_servers`
+/// (deduplicated). The first server that opens a valid P2P lease wins immediately.
+fn open_p2p_lease_concurrent(
     invite: &ParsedHostInvite,
     identity: &ClientIdentity,
+    configured_servers: &[String],
+) -> Result<OpenedP2pLease> {
+    let candidates = build_candidate_servers(&invite.service_base, configured_servers);
+    let total = candidates.len();
+    let (tx, rx) = mpsc::channel::<Result<OpenedP2pLease>>();
+
+    for server in candidates {
+        let tx = tx.clone();
+        let invite_clone = invite.clone();
+        let identity_clone = identity.clone();
+        let _ = thread::Builder::new()
+            .name("piulink-v2-open".to_string())
+            .spawn(move || {
+                let res = (|| -> Result<OpenedP2pLease> {
+                    let peer: PeerInfo =
+                        post_rendezvous_at(&server, &invite_clone.room, "v2", "identity", None)?;
+                    if invite_clone.host_key.is_some()
+                        && peer.public_direct.as_deref() == Some("disabled")
+                    {
+                        bail!("host public direct entry is disabled ({server})");
+                    }
+                    let peer_key =
+                        validate_peer_cert(&peer.cert, invite_clone.host_key.as_deref())?;
+                    let lease_id = Uuid::new_v4().simple().to_string();
+                    let timestamp = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| anyhow!("invalid system clock"))?
+                        .as_secs() as i64;
+                    let mut secret = Zeroizing::new([0u8; 32]);
+                    OsRng.fill_bytes(secret.as_mut());
+
+                    let offer = create_offer(
+                        &invite_clone.room,
+                        &lease_id,
+                        timestamp,
+                        &peer_key,
+                        &identity_clone,
+                        &secret,
+                    )?;
+                    let opened: Opened = post_rendezvous_at(
+                        &server,
+                        &invite_clone.room,
+                        "v2",
+                        "open",
+                        Some(&offer),
+                    )?;
+                    let ticket = Zeroizing::new(opened.ticket);
+                    if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        bail!("rendezvous returned invalid P2P ticket ({server})");
+                    }
+                    Ok(OpenedP2pLease {
+                        service_base: server,
+                        lease_id,
+                        ticket,
+                        secret,
+                    })
+                })();
+                let _ = tx.send(res);
+            });
+    }
+    drop(tx);
+
+    let mut errors = Vec::new();
+    for _ in 0..total {
+        match rx.recv() {
+            Ok(Ok(winner)) => return Ok(winner),
+            Ok(Err(err)) => errors.push(err.to_string()),
+            Err(_) => break,
+        }
+    }
+    bail!("all rendezvous servers failed v2/open: {}", errors.join("; "))
+}
+
+/// Establishes a live P2P tunnel (ICE + QUIC/RawUDP) by racing `[invite.service_base] + configured_servers`
+/// concurrently — the first server that succeeds wins immediately — and maps the remote host's ports
+/// onto a dedicated loopback IPv4 (`127.x.y.z`).
+pub fn connect_p2p_invite_with_servers(
+    invite: &ParsedHostInvite,
+    identity: &ClientIdentity,
+    configured_servers: &[String],
 ) -> Result<P2pTunnelHandle> {
-    let peer: PeerInfo = post_rendezvous(invite, "identity", None)?;
-    if invite.host_key.is_some() && peer.public_direct.as_deref() == Some("disabled") {
-        bail!("host public direct entry is disabled");
-    }
-    let peer_key = validate_peer_cert(&peer.cert, invite.host_key.as_deref())?;
-    let lease_id = Uuid::new_v4().simple().to_string();
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| anyhow!("invalid system clock"))?
-        .as_secs() as i64;
-    let mut secret = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(secret.as_mut());
-
-    let offer = create_offer(&invite.room, &lease_id, timestamp, &peer_key, identity, &secret)?;
-    let opened: Opened = post_rendezvous(invite, "open", Some(&offer))?;
-    let ticket = Zeroizing::new(opened.ticket);
-    if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("rendezvous returned invalid P2P ticket");
-    }
-
+    let opened = open_p2p_lease_concurrent(invite, identity, configured_servers)?;
     let local_address = loopback_for_host(&invite.host_id);
     let cfg = Config::from_input(
         InputConfig {
             lease: Lease {
-                service_base: invite.service_base.clone(),
-                lease_id: lease_id.clone(),
-                ticket: ticket.to_string(),
-                transport_key: URL_SAFE_NO_PAD.encode(secret.as_ref()),
+                service_base: opened.service_base.clone(),
+                lease_id: opened.lease_id.clone(),
+                ticket: opened.ticket.to_string(),
+                transport_key: URL_SAFE_NO_PAD.encode(opened.secret.as_ref()),
                 source_client_id: "source".into(),
                 host_client_id: "host".into(),
                 expires_at: None,
@@ -236,7 +374,16 @@ pub fn connect_p2p_invite(
     Ok(P2pTunnelHandle {
         local_address,
         host_id: invite.host_id.clone(),
-        lease_id,
+        lease_id: opened.lease_id,
+        service_base: opened.service_base,
         session,
     })
+}
+
+/// Establishes a live P2P tunnel using the default official rendezvous servers alongside `invite.service_base`.
+pub fn connect_p2p_invite(
+    invite: &ParsedHostInvite,
+    identity: &ClientIdentity,
+) -> Result<P2pTunnelHandle> {
+    connect_p2p_invite_with_servers(invite, identity, &default_rendezvous_servers())
 }

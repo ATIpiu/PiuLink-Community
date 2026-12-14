@@ -877,3 +877,116 @@ print(JSON.stringify({{ clickErrors, emitted }}));
         pl_apple_app_destroy(app);
     }
 }
+
+#[test]
+fn rendezvous_servers_normalize_parse_and_actions() {
+    use piulink_apple_app::state::{
+        build_candidate_rendezvous_servers, default_rendezvous_servers,
+        normalize_rendezvous_server, parse_rendezvous_servers,
+    };
+
+    assert_eq!(
+        normalize_rendezvous_server("https://47.93.41.226:8443"),
+        Some("https://47.93.41.226:8443/piulink/".into())
+    );
+    assert_eq!(
+        normalize_rendezvous_server("HTTPS://ATIPIU.ORG:8443/piulink"),
+        Some("https://atipiu.org:8443/piulink/".into())
+    );
+    assert_eq!(
+        normalize_rendezvous_server("https://relay.example.com/piulink/"),
+        Some("https://relay.example.com/piulink/".into())
+    );
+    assert_eq!(normalize_rendezvous_server("http://insecure.example.com"), None);
+    assert_eq!(normalize_rendezvous_server(""), None);
+
+    let parsed = parse_rendezvous_servers(
+        "https://a.example.com:8443\nhttps://b.example.com/piulink, https://A.EXAMPLE.COM:8443/piulink/; invalid",
+    );
+    assert_eq!(
+        parsed,
+        vec![
+            "https://a.example.com:8443/piulink/".to_owned(),
+            "https://b.example.com/piulink/".to_owned(),
+        ]
+    );
+    assert_eq!(parse_rendezvous_servers("   \n , ; "), default_rendezvous_servers());
+
+    let candidates = build_candidate_rendezvous_servers(
+        "https://invite.example.com:8443/piulink/join#room.host.fp.sec.192.168.1.2",
+        &[
+            "https://47.93.41.226:8443/piulink/".into(),
+            "https://invite.example.com:8443/piulink/".into(),
+            "https://atipiu.org:8443/piulink/".into(),
+        ],
+    );
+    assert_eq!(
+        candidates,
+        vec![
+            "https://invite.example.com:8443/piulink/".to_owned(),
+            "https://47.93.41.226:8443/piulink/".to_owned(),
+            "https://atipiu.org:8443/piulink/".to_owned(),
+        ]
+    );
+
+    // macOS controller: save & reset rendezvous servers and refresh invite link prefix
+    let mut mac = AppleAppController::new(false);
+    assert_eq!(mac.state.rendezvous_servers, default_rendezvous_servers());
+    let save_res = mac.dispatch_mac_action(
+        "saveRendezvousServers",
+        &json!({ "servers": "https://custom1.example.com:8443\nhttps://atipiu.org:8443/piulink/" }),
+    );
+    assert!(save_res.ok, "saveRendezvousServers failed: {save_res:?}");
+    assert_eq!(
+        mac.state.rendezvous_servers,
+        vec![
+            "https://custom1.example.com:8443/piulink/".to_owned(),
+            "https://atipiu.org:8443/piulink/".to_owned(),
+        ]
+    );
+    assert!(
+        mac.state
+            .host_settings
+            .invite_link
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("https://custom1.example.com:8443/piulink/join#"),
+        "expected invite link to use new primary server, got {:?}",
+        mac.state.host_settings.invite_link
+    );
+
+    let reset_res = mac.dispatch_mac_action("resetRendezvousServers", &json!({}));
+    assert!(reset_res.ok);
+    assert_eq!(mac.state.rendezvous_servers, default_rendezvous_servers());
+    assert!(
+        mac.state
+            .host_settings
+            .invite_link
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("https://47.93.41.226:8443/piulink/join#")
+    );
+
+    // iOS controller: save & reset rendezvous servers
+    let mut ios = AppleAppController::new(true);
+    let ios_save = ios.dispatch_ios_command(
+        "saveRendezvousServers",
+        &json!({ "servers": ["https://ios-relay.example.com:8443"] }),
+    );
+    assert!(ios_save.ok);
+    assert_eq!(
+        ios.state.rendezvous_servers,
+        vec!["https://ios-relay.example.com:8443/piulink/".to_owned()]
+    );
+    let ios_reset = ios.dispatch_ios_command("resetRendezvousServers", &json!({}));
+    assert!(ios_reset.ok);
+    assert_eq!(ios.state.rendezvous_servers, default_rendezvous_servers());
+
+    // Markup injection check
+    let html = piulink_apple_app::markup::build_macos_matte_html()
+        .expect("build_macos_matte_html should succeed");
+    assert!(html.contains("打洞服务器（支持多个，每行一个，并发优先取最快）"));
+    assert!(html.contains("p-rendezvous-servers-input"));
+    assert!(html.contains("saveRendezvousServers"));
+    assert!(html.contains("resetRendezvousServers"));
+}

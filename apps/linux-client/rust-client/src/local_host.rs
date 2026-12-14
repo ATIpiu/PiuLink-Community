@@ -282,6 +282,8 @@ pub fn local_host_invite_action(action: &str, arg: Option<&str>) -> Result<serde
         ("enable", _) => run_host_cli(&["invite", "enable"]),
         ("rotate", _) => run_host_cli(&["invite", "rotate"]),
         ("disable", _) => run_host_cli(&["invite", "disable"]),
+        ("service", None) => run_host_cli(&["invite", "service"]),
+        ("service", Some(val)) => run_host_cli(&["invite", "service", val]),
         ("public-direct", Some(val)) => run_host_cli(&["invite", "public-direct", val]),
         _ => bail!("unsupported local host invite action: {action}"),
     }

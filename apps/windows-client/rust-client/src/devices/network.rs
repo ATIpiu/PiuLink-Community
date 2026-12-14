@@ -447,44 +447,131 @@ impl<'a> Invite<'a> {
             addresses: Vec<String>,
         }
 
-        let directory: Agent = Agent::config_builder()
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(6)))
-            .build()
-            .into();
-        let service = format!("{}v1/resolve", self.service_base());
-        let authorization = Zeroizing::new(format!("Bearer {}", self.room));
-        let mut header = ureq::http::HeaderValue::from_str(&authorization)
-            .map_err(|_| Invalid("邀请凭据无效。".into()))?;
-        header.set_sensitive(true);
-        let response = directory
-            .post(service)
-            .header("Authorization", header)
-            .send_empty();
-        check_cancelled(cancelled).map_err(Invalid)?;
-        let response = match response {
-            Err(ureq::Error::StatusCode(404)) => {
-                return Err(Invalid(
-                    "邀请已关闭或主机离线。请在被控端检查邀请状态。".into(),
-                ))
-            }
-            Err(ureq::Error::StatusCode(408 | 502 | 503 | 504)) => return Err(Unavailable),
-            Err(error) if !matches!(error, ureq::Error::StatusCode(_)) => return Err(Unavailable),
-            Ok(response) if response.status().is_success() => response,
-            _ => return Err(Invalid("暂时无法访问邀请服务。请检查网络连接。".into())),
-        };
-        let presence: Presence = response
-            .into_body()
-            .into_with_config()
-            .limit(4096)
-            .read_json()
-            .map_err(|_| Invalid("邀请服务返回了无效的主机信息。".into()))?;
-        if presence.host_id.parse::<Uuid>().ok() != Some(self.host_id)
-            || !(1..=13).contains(&presence.addresses.len())
-        {
-            return Err(Invalid("邀请与服务返回的主机信息不符。".into()));
+        enum ResolveOutcome {
+            Ok(Vec<String>),
+            NotFound,
+            Unavailable,
+            Invalid(String),
         }
-        let addresses = presence.addresses.iter().filter_map(|address| {
+
+        let candidates = crate::devices::candidate_rendezvous_servers(&self.service_base());
+        let (tx, rx) = mpsc::channel::<ResolveOutcome>();
+        let expected_host_id = self.host_id;
+        let room = Zeroizing::new(self.room.to_owned());
+        let total = candidates.len();
+
+        for base in candidates {
+            let tx = tx.clone();
+            let room = room.clone();
+            thread::spawn(move || {
+                let directory: Agent = Agent::config_builder()
+                    .max_redirects(0)
+                    .timeout_global(Some(Duration::from_secs(6)))
+                    .build()
+                    .into();
+                let service = format!("{base}v1/resolve");
+                let authorization = Zeroizing::new(format!("Bearer {}", room.as_str()));
+                let Ok(mut header) = ureq::http::HeaderValue::from_str(&authorization) else {
+                    let _ = tx.send(ResolveOutcome::Invalid("邀请凭据无效。".into()));
+                    return;
+                };
+                header.set_sensitive(true);
+                let response = directory
+                    .post(service)
+                    .header("Authorization", header)
+                    .send_empty();
+                let response = match response {
+                    Err(ureq::Error::StatusCode(404)) => {
+                        let _ = tx.send(ResolveOutcome::NotFound);
+                        return;
+                    }
+                    Err(ureq::Error::StatusCode(408 | 502 | 503 | 504)) => {
+                        let _ = tx.send(ResolveOutcome::Unavailable);
+                        return;
+                    }
+                    Err(error) if !matches!(error, ureq::Error::StatusCode(_)) => {
+                        let _ = tx.send(ResolveOutcome::Unavailable);
+                        return;
+                    }
+                    Ok(response) if response.status().is_success() => response,
+                    _ => {
+                        let _ = tx.send(ResolveOutcome::Invalid(
+                            "暂时无法访问邀请服务。请检查网络连接。".into(),
+                        ));
+                        return;
+                    }
+                };
+                let presence: Presence = match response
+                    .into_body()
+                    .into_with_config()
+                    .limit(4096)
+                    .read_json()
+                {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let _ = tx.send(ResolveOutcome::Invalid(
+                            "邀请服务返回了无效的主机信息。".into(),
+                        ));
+                        return;
+                    }
+                };
+                if presence.host_id.parse::<Uuid>().ok() != Some(expected_host_id)
+                    || !(1..=13).contains(&presence.addresses.len())
+                {
+                    let _ = tx.send(ResolveOutcome::Invalid(
+                        "邀请与服务返回的主机信息不符。".into(),
+                    ));
+                    return;
+                }
+                let _ = tx.send(ResolveOutcome::Ok(presence.addresses));
+            });
+        }
+        drop(tx);
+
+        let mut remaining = total;
+        let mut not_found_count = 0usize;
+        let mut saw_unavailable = false;
+        let mut first_invalid: Option<String> = None;
+        let resolved_addresses = loop {
+            check_cancelled(cancelled).map_err(Invalid)?;
+            if remaining == 0 {
+                if not_found_count == total && total > 0 {
+                    return Err(Invalid(
+                        "邀请已关闭或主机离线。请在被控端检查邀请状态。".into(),
+                    ));
+                }
+                if saw_unavailable || not_found_count > 0 {
+                    return Err(Unavailable);
+                }
+                return Err(Invalid(
+                    first_invalid
+                        .unwrap_or_else(|| "暂时无法访问邀请服务。请检查网络连接。".into()),
+                ));
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(ResolveOutcome::Ok(addresses)) => break addresses,
+                Ok(ResolveOutcome::NotFound) => {
+                    not_found_count += 1;
+                    remaining -= 1;
+                }
+                Ok(ResolveOutcome::Unavailable) => {
+                    saw_unavailable = true;
+                    remaining -= 1;
+                }
+                Ok(ResolveOutcome::Invalid(msg)) => {
+                    if first_invalid.is_none() {
+                        first_invalid = Some(msg);
+                    }
+                    remaining -= 1;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    remaining = 0;
+                }
+            }
+        };
+
+        let addresses = resolved_addresses.iter().filter_map(|address| {
             address
                 .parse::<IpAddr>()
                 .ok()

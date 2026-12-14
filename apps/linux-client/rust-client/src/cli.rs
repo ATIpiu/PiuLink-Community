@@ -699,10 +699,16 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
             let dev_key = crate::device_access::DeviceKey::load_or_create(&paths.identity_dir())?;
 
-            let tunnel = crate::p2p_tunnel::connect_p2p_invite(&parsed, &identity)?;
+            let configured_servers = crate::load_rendezvous_servers(&paths);
+            let tunnel = crate::p2p_tunnel::connect_p2p_invite_with_servers(
+                &parsed,
+                &identity,
+                &configured_servers,
+            )?;
             let addr = tunnel.local_address.to_string();
             eprintln!(
-                "P2P tunnel established: local={addr} lease={} alive={}",
+                "P2P tunnel established via {}: local={addr} lease={} alive={}",
+                tunnel.service_base,
                 tunnel.lease_id,
                 tunnel.session.alive()
             );

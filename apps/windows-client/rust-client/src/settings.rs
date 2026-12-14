@@ -185,6 +185,8 @@ pub(crate) struct LocalHostSummary {
     pub companion_listening: bool,
     pub file_transfer_listening: bool,
     pub file_inbox: String,
+    #[allow(dead_code)]
+    pub rendezvous_servers: Vec<String>,
 }
 
 impl LocalHostSummary {
@@ -230,6 +232,7 @@ impl LocalHostSummary {
             companion_listening: state.companion_listening,
             file_transfer_listening: state.file_transfer_listening,
             file_inbox: state.file_inbox,
+            rendezvous_servers: state.rendezvous_servers,
         }
     }
 }
@@ -324,6 +327,19 @@ pub(crate) fn rotate_local_invite(
     stop: &AtomicBool,
 ) -> Result<LocalHostSummary, String> {
     issue_and_poll_invite(executable, access::Command::Rotate, stop)
+}
+
+pub(crate) fn set_local_rendezvous_servers(
+    executable: &Path,
+    servers: Vec<String>,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    target
+        .request(access::Command::SetRendezvousServers(servers), stop)
+        .map(LocalHostSummary::from_state)
 }
 
 pub(crate) fn approve_local_request(

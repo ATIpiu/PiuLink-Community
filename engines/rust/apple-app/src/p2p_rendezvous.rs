@@ -28,41 +28,51 @@ struct PunchOffer {
 }
 
 pub struct P2pRendezvousRunner {
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    stops: Vec<Arc<AtomicBool>>,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl P2pRendezvousRunner {
     pub fn start(
-        service_base: String,
+        service_bases: Vec<String>,
         host_id: String,
         owner: String,
         profile_dir: PathBuf,
         direct_bin: Option<PathBuf>,
     ) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            run_loop(
-                stop_bg,
-                service_base,
-                host_id,
-                owner,
-                profile_dir,
-                direct_bin,
-            );
-        });
-        Self {
-            stop,
-            handle: Some(handle),
+        let bases = crate::state::normalize_rendezvous_server_list(&service_bases);
+        let mut stops = Vec::with_capacity(bases.len());
+        let mut handles = Vec::with_capacity(bases.len());
+        for service_base in bases {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let host_id_bg = host_id.clone();
+            let owner_bg = owner.clone();
+            let profile_dir_bg = profile_dir.clone();
+            let direct_bin_bg = direct_bin.clone();
+            let handle = thread::spawn(move || {
+                run_loop(
+                    stop_bg,
+                    service_base,
+                    host_id_bg,
+                    owner_bg,
+                    profile_dir_bg,
+                    direct_bin_bg,
+                );
+            });
+            stops.push(stop);
+            handles.push(handle);
         }
+        Self { stops, handles }
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        for flag in &self.stops {
+            flag.store(true, Ordering::Relaxed);
+        }
         // Never block the macOS UI thread waiting for an in-flight curl request;
-        // detach the background thread so it exits promptly when its current call finishes.
-        let _ = self.handle.take();
+        // detach the background threads so they exit promptly when their current calls finish.
+        self.handles.clear();
     }
 }
 
@@ -397,7 +407,7 @@ fn run_loop(
     let mut active_children: Vec<(Child, Option<ChildStdin>)> = Vec::new();
     let mut seen_offers: Vec<String> = Vec::new();
     p2p_log(&format!(
-        "runner started host_id={host_id} direct_bin={}",
+        "runner started server={base} host_id={host_id} direct_bin={}",
         direct_bin.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "NONE".into())
     ));
 
@@ -411,10 +421,10 @@ fn run_loop(
                     last_publish = Instant::now();
                 }
                 Some((code, resp)) => {
-                    p2p_log(&format!("publish failed HTTP {code}: {}", resp.trim()));
+                    p2p_log(&format!("publish failed server={base} HTTP {code}: {}", resp.trim()));
                 }
                 None => {
-                    p2p_log("publish failed (curl error/timeout)");
+                    p2p_log(&format!("publish failed server={base} (curl error/timeout)"));
                 }
             }
         }
@@ -448,7 +458,7 @@ fn run_loop(
                         seen_offers.remove(0);
                     }
                     seen_offers.push(job.offer.id.clone());
-                    p2p_log(&format!("received punch offer id={}", job.offer.id));
+                    p2p_log(&format!("received punch offer id={} server={base}", job.offer.id));
                     match (direct_bin.as_ref(), decrypt_offer_secret(&profile_dir, &job.offer.wrapped)) {
                         (Some(bin), Some(secret)) => {
                             let cfg = json!({
@@ -491,7 +501,7 @@ fn run_loop(
                                             }
                                         });
                                     }
-                                    p2p_log(&format!("spawned piulink-direct pid={} for offer {}", child.id(), job.offer.id));
+                                    p2p_log(&format!("spawned piulink-direct pid={} for offer {} server={base}", child.id(), job.offer.id));
                                     active_children.push((child, stdin_keep));
                                 }
                                 Err(e) => {
@@ -514,5 +524,5 @@ fn run_loop(
         let _ = child.kill();
         let _ = child.wait();
     }
-    p2p_log("runner stopped");
+    p2p_log(&format!("runner stopped server={base}"));
 }

@@ -166,7 +166,7 @@ mod tests {
         assert!(!auth.verify_password("wrong"));
 
         let link = auth.enable_invite().unwrap();
-        assert!(link.starts_with("https://atipiu.org:8443/piulink/join#"));
+        assert!(link.starts_with(&format!("{}join#", access_authority::INVITE_SERVICE_BASE)));
         assert!(auth.invite_enabled());
 
         let fp = "AB".repeat(32);
@@ -331,7 +331,7 @@ mod tests {
             .link
             .as_deref()
             .unwrap()
-            .starts_with("https://atipiu.org:8443/piulink/join#"));
+            .starts_with(&format!("{}join#", access_authority::INVITE_SERVICE_BASE)));
 
         let mut pref_ok = local_access::WireRequest::simple("setHostPref");
         pref_ok.pref_name = Some("autoStart".into());

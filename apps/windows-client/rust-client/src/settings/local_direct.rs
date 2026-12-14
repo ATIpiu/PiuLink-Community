@@ -203,6 +203,17 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
             Ok(build_state())
         }
         Command::SetPassword { .. } => Ok(build_state()),
+        Command::SetRendezvousServers(servers) => {
+            let auth_arc = shared_authority()?;
+            let mut auth = auth_arc
+                .lock()
+                .map_err(|_| "本机邀请状态锁已损坏。".to_string())?;
+            auth.reload_from_disk();
+            auth.set_rendezvous_servers(servers.clone())
+                .map_err(|e| format!("保存打洞服务器失败：{e}"))?;
+            publish_authority_invite(&auth);
+            Ok(build_state())
+        }
     }
 }
 
@@ -311,6 +322,15 @@ fn build_state() -> State {
     }
     let host_prefs = HostConfig::default().load_preferences();
     state.public_enabled = host_prefs.public_enabled;
+    state.rendezvous_servers = shared_authority()
+        .ok()
+        .and_then(|arc| {
+            arc.lock().ok().map(|mut guard| {
+                guard.reload_from_disk();
+                guard.rendezvous_servers()
+            })
+        })
+        .unwrap_or_else(piulink_host_core::access_authority::default_rendezvous_servers);
     state
 }
 

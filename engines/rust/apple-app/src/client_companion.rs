@@ -8,7 +8,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use uuid::Uuid;
@@ -191,38 +191,187 @@ pub fn fetch_applist_via_stream(stream_bin: &Path, target: &str) -> Result<Vec<S
     Ok(apps)
 }
 
+#[derive(Clone, Debug)]
+pub struct ResolvedP2pInvite {
+    pub service_base: String,
+    pub addresses: Vec<String>,
+}
+
+fn curl_post_json_status(url: &str, body: &str, max_time_secs: u64) -> Result<(u16, String), String> {
+    let out = Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "--http1.1",
+            "--connect-timeout",
+            "4",
+            "--max-time",
+            &max_time_secs.to_string(),
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "-w",
+            "\n__STATUS:%{http_code}",
+            "-d",
+            body,
+            url,
+        ])
+        .output()
+        .map_err(|e| format!("请求 {url} 失败：{e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(format!("请求 {url} 失败：{err}"));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (body_part, status_part) = text
+        .rsplit_once("\n__STATUS:")
+        .ok_or_else(|| format!("解析 {url} 响应状态失败"))?;
+    let code = status_part
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| format!("解析 {url} HTTP 状态码失败"))?;
+    Ok((code, body_part.to_owned()))
+}
+
+/// Concurrently races `v1/resolve` across all candidate rendezvous servers using
+/// `std::thread` + `std::sync::mpsc::channel` and returns the first server that succeeds.
 pub fn resolve_p2p_invite_client(
     direct_bin: &Path,
-    service_base: &str,
+    candidate_servers: Vec<String>,
     room: &str,
     host_id: &str,
-) -> Result<Vec<String>, String> {
-    let base = if service_base.ends_with('/') {
-        service_base.to_owned()
-    } else {
-        format!("{service_base}/")
-    };
-    let url = format!("{base}v1/resolve");
-    let body = json!({ "room": room, "hostId": host_id }).to_string();
-    let out = Command::new("/usr/bin/curl")
-        .args(["-sS", "--max-time", "5", "-X", "POST", "-H", "Content-Type: application/json", "-d", &body, &url])
-        .output()
-        .map_err(|e| format!("解析 P2P 邀请失败：{e}"))?;
-    if !out.status.success() || !direct_bin.exists() {
-        return Ok(Vec::new());
+) -> Result<ResolvedP2pInvite, String> {
+    let servers = crate::state::normalize_rendezvous_server_list(&candidate_servers);
+    if !direct_bin.exists() {
+        return Ok(ResolvedP2pInvite {
+            service_base: servers[0].clone(),
+            addresses: Vec::new(),
+        });
     }
-    let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    let addrs = val
-        .get("addresses")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(addrs)
+    let body = json!({ "room": room, "hostId": host_id }).to_string();
+    let (tx, rx) = mpsc::channel::<Result<ResolvedP2pInvite, String>>();
+    let total = servers.len();
+
+    for base in servers {
+        let tx_clone = tx.clone();
+        let body_clone = body.clone();
+        thread::spawn(move || {
+            let url = format!("{base}v1/resolve");
+            let res = match curl_post_json_status(&url, &body_clone, 5) {
+                Ok((code, resp)) if (200..300).contains(&code) => {
+                    let val: Value = serde_json::from_str(&resp).unwrap_or(Value::Null);
+                    let addrs = val
+                        .get("addresses")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Ok(ResolvedP2pInvite {
+                        service_base: base,
+                        addresses: addrs,
+                    })
+                }
+                Ok((code, resp)) => Err(format!("解析 P2P 邀请失败 ({url}) HTTP {code}: {}", resp.trim())),
+                Err(e) => Err(e),
+            };
+            let _ = tx_clone.send(res);
+        });
+    }
+    drop(tx);
+
+    let mut fallback_ok: Option<ResolvedP2pInvite> = None;
+    let mut last_err = String::from("所有打洞服务器均未响应。");
+    for _ in 0..total {
+        match rx.recv() {
+            Ok(Ok(resolved)) => {
+                if !resolved.addresses.is_empty() {
+                    return Ok(resolved);
+                }
+                if fallback_ok.is_none() {
+                    fallback_ok = Some(resolved);
+                }
+            }
+            Ok(Err(err)) => {
+                last_err = err;
+            }
+            Err(_) => break,
+        }
+    }
+    if let Some(ok) = fallback_ok {
+        Ok(ok)
+    } else {
+        Err(last_err)
+    }
+}
+
+/// Concurrently races `v2/open` across all candidate rendezvous servers and returns the
+/// first `(service_base, response_json)` that succeeds immediately.
+pub fn race_p2p_open_client(
+    candidate_servers: Vec<String>,
+    open_payload: &Value,
+) -> Result<(String, Value), String> {
+    let servers = crate::state::normalize_rendezvous_server_list(&candidate_servers);
+    let body = serde_json::to_string(open_payload)
+        .map_err(|e| format!("序列化 P2P open 请求失败：{e}"))?;
+    let (tx, rx) = mpsc::channel::<Result<(String, Value), String>>();
+    let total = servers.len();
+
+    for base in servers {
+        let tx_clone = tx.clone();
+        let body_clone = body.clone();
+        thread::spawn(move || {
+            let url = format!("{base}v2/open");
+            let res = match curl_post_json_status(&url, &body_clone, 8) {
+                Ok((code, resp)) if (200..300).contains(&code) => {
+                    match serde_json::from_str::<Value>(&resp) {
+                        Ok(val) => Ok((base, val)),
+                        Err(e) => Err(format!("解析 P2P open 响应失败 ({url})：{e}")),
+                    }
+                }
+                Ok((code, resp)) => Err(format!("P2P open 失败 ({url}) HTTP {code}: {}", resp.trim())),
+                Err(e) => Err(e),
+            };
+            let _ = tx_clone.send(res);
+        });
+    }
+    drop(tx);
+
+    let mut last_err = String::from("所有打洞服务器 v2/open 均失败。");
+    for _ in 0..total {
+        match rx.recv() {
+            Ok(Ok(winner)) => return Ok(winner),
+            Ok(Err(err)) => last_err = err,
+            Err(_) => break,
+        }
+    }
+    Err(last_err)
+}
+
+/// Races `v2/open` across all candidate servers and spawns `piulink-direct` against
+/// whichever server succeeds first.
+pub fn spawn_p2p_client_tunnel_race(
+    direct_bin: &Path,
+    candidate_servers: Vec<String>,
+    open_payload: &Value,
+    transport_key: &str,
+) -> Result<(String, Child, u16), String> {
+    let (winning_base, resp) = race_p2p_open_client(candidate_servers, open_payload)?;
+    let lease_id = resp
+        .get("leaseId")
+        .or_else(|| resp.get("id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "打洞响应缺少 leaseId。".to_owned())?;
+    let ticket = resp
+        .get("ticket")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "打洞响应缺少 ticket。".to_owned())?;
+    let (child, local_port) =
+        spawn_p2p_client_tunnel(direct_bin, &winning_base, lease_id, ticket, transport_key)?;
+    Ok((winning_base, child, local_port))
 }
 
 pub fn spawn_p2p_client_tunnel(

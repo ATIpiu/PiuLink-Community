@@ -1,7 +1,10 @@
 package com.limelight.computers;
 
+import android.content.Context;
+import android.preference.PreferenceManager;
 import android.system.Os;
 import android.system.OsConstants;
+import com.limelight.LimeLog;
 import com.limelight.nvstream.http.ComputerDetails.AddressTuple;
 import com.limelight.nvstream.http.NvHTTP;
 import org.json.JSONArray;
@@ -11,17 +14,28 @@ import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class HostInvite {
+    public static final String PREF_RENDEZVOUS_SERVERS = "rendezvous_servers";
+    public static final String DEFAULT_RENDEZVOUS_SERVERS =
+            "https://47.93.41.226:8443/piulink/\nhttps://atipiu.org:8443/piulink/";
     static final String BASE = "https://47.93.41.226:8443/piulink/";
     private static final Pattern FRAGMENT = Pattern.compile("([a-f0-9]{64})\\.([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})");
     private static final Pattern ACCESS = Pattern.compile("\\.([A-F0-9]{64})\\.([A-F0-9]{64})\\.([0-9a-fA-F:.~\\[\\]]{0,192})");
@@ -152,12 +166,159 @@ public final class HostInvite {
         return result;
     }
 
+    public static String normalizeServerBase(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return null;
+        try {
+            URI uri = URI.create(trimmed);
+            if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null ||
+                    uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null) {
+                return null;
+            }
+            String path = uri.getRawPath();
+            if (path != null && !path.isEmpty() && !"/".equals(path) &&
+                    !"/piulink".equals(path) && !"/piulink/".equals(path)) {
+                return null;
+            }
+            return "https://" + uri.getRawAuthority() + "/piulink/";
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    public static List<String> parseServerListStrict(String raw) {
+        LinkedHashSet<String> servers = new LinkedHashSet<>();
+        if (raw != null && !raw.trim().isEmpty()) {
+            String[] parts = raw.split("[\\r\\n,;]+");
+            for (String part : parts) {
+                String normalized = normalizeServerBase(part);
+                if (normalized != null) {
+                    servers.add(normalized);
+                }
+            }
+        }
+        return new ArrayList<>(servers);
+    }
+
+    public static List<String> parseServerList(String raw) {
+        List<String> parsed = parseServerListStrict(raw);
+        if (!parsed.isEmpty()) {
+            return parsed;
+        }
+        return parseServerListStrict(DEFAULT_RENDEZVOUS_SERVERS);
+    }
+
+    public static List<String> getConfiguredServers(Context ctx) {
+        if (ctx == null) {
+            return parseServerList(DEFAULT_RENDEZVOUS_SERVERS);
+        }
+        String raw = PreferenceManager.getDefaultSharedPreferences(ctx)
+                .getString(PREF_RENDEZVOUS_SERVERS, null);
+        return parseServerList(raw);
+    }
+
+    List<String> candidateServers(List<String> extraServers) {
+        LinkedHashSet<String> candidates = new LinkedHashSet<>();
+        String primary = normalizeServerBase(serviceBase);
+        if (primary != null) {
+            candidates.add(primary);
+        } else if (serviceBase != null && !serviceBase.isEmpty()) {
+            candidates.add(serviceBase);
+        }
+        List<String> extras = extraServers != null ? extraServers : parseServerList(DEFAULT_RENDEZVOUS_SERVERS);
+        for (String extra : extras) {
+            String normalized = normalizeServerBase(extra);
+            if (normalized != null) {
+                candidates.add(normalized);
+            }
+        }
+        if (candidates.isEmpty()) {
+            candidates.addAll(parseServerList(DEFAULT_RENDEZVOUS_SERVERS));
+        }
+        return new ArrayList<>(candidates);
+    }
+
     List<AddressTuple> resolve() throws IOException {
         return resolve(NvHTTP.DEFAULT_HTTP_PORT);
     }
 
     List<AddressTuple> resolve(int defaultPort) throws IOException {
-        HttpURLConnection connection = (HttpURLConnection)new URL(serviceBase + "v1/resolve").openConnection();
+        return resolveAllConcurrent(defaultPort, parseServerList(DEFAULT_RENDEZVOUS_SERVERS));
+    }
+
+    List<AddressTuple> resolve(Context ctx) throws IOException {
+        return resolve(ctx, NvHTTP.DEFAULT_HTTP_PORT);
+    }
+
+    List<AddressTuple> resolve(Context ctx, int defaultPort) throws IOException {
+        return resolveAllConcurrent(defaultPort, getConfiguredServers(ctx));
+    }
+
+    List<AddressTuple> resolveAllConcurrent(List<String> extraServers) throws IOException {
+        return resolveAllConcurrent(NvHTTP.DEFAULT_HTTP_PORT, extraServers);
+    }
+
+    List<AddressTuple> resolveAllConcurrent(int defaultPort, List<String> extraServers) throws IOException {
+        List<String> servers = candidateServers(extraServers);
+        if (servers.size() == 1) {
+            return resolveFromServer(servers.get(0), defaultPort);
+        }
+        ExecutorService pool = Executors.newFixedThreadPool(servers.size(), runnable -> {
+            Thread thread = new Thread(runnable, "PiuLink-ResolveRace");
+            thread.setDaemon(true);
+            return thread;
+        });
+        ExecutorCompletionService<List<AddressTuple>> ecs = new ExecutorCompletionService<>(pool);
+        List<Future<List<AddressTuple>>> futures = new ArrayList<>(servers.size());
+        for (String server : servers) {
+            futures.add(ecs.submit(() -> {
+                List<AddressTuple> result = resolveFromServer(server, defaultPort);
+                if (!result.isEmpty()) {
+                    LimeLog.info("PiuLink v1/resolve won by " + server + " (" + result.size() + " addresses)");
+                }
+                return result;
+            }));
+        }
+        IOException firstFailure = null;
+        IOException transientFailure = null;
+        List<AddressTuple> emptyResult = null;
+        try {
+            for (int i = 0; i < servers.size(); i++) {
+                Future<List<AddressTuple>> done = ecs.take();
+                try {
+                    List<AddressTuple> result = done.get();
+                    if (result != null && !result.isEmpty()) {
+                        return result;
+                    }
+                    emptyResult = result != null ? result : Collections.emptyList();
+                } catch (ExecutionException failed) {
+                    Throwable cause = failed.getCause();
+                    IOException io = cause instanceof IOException
+                            ? (IOException) cause
+                            : new IOException("Directory lookup failed", cause);
+                    if (firstFailure == null) firstFailure = io;
+                    if (transientFailure == null && isTransient(io)) transientFailure = io;
+                }
+            }
+            if (emptyResult != null) {
+                return emptyResult;
+            }
+            throw transientFailure != null ? transientFailure
+                    : (firstFailure != null ? firstFailure : new IOException("Directory unavailable"));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("Interrupted while resolving invitation");
+        } finally {
+            for (Future<List<AddressTuple>> future : futures) {
+                future.cancel(true);
+            }
+            pool.shutdownNow();
+        }
+    }
+
+    List<AddressTuple> resolveFromServer(String serverBase, int defaultPort) throws IOException {
+        HttpURLConnection connection = (HttpURLConnection)new URL(serverBase + "v1/resolve").openConnection();
         try {
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);

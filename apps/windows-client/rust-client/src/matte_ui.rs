@@ -728,6 +728,9 @@ struct MatteUiState {
     custom_port_enabled: bool,
     custom_port_input: String,
     custom_port_error: String,
+    rendezvous_servers_input: String,
+    rendezvous_servers_feedback: String,
+    rendezvous_servers_error: String,
     matte_theme: settings::MatteTheme,
     transparent: bool,
     reduced_motion: bool,
@@ -894,6 +897,9 @@ impl MatteUiState {
             custom_port_enabled: crate::devices::custom_port().is_some(),
             custom_port_input: crate::devices::configured_default_port().to_string(),
             custom_port_error: String::new(),
+            rendezvous_servers_input: crate::devices::load_rendezvous_servers().join("\n"),
+            rendezvous_servers_feedback: String::new(),
+            rendezvous_servers_error: String::new(),
             matte_theme: settings::load_matte_theme(),
             transparent: true,
             reduced_motion: false,
@@ -8395,6 +8401,7 @@ fn render_client_settings_only(mut state: Signal<MatteUiState>) -> Element {
                             p { class: "p-form-error", "{custom_port_error}" }
                         }
                     }
+                    { render_rendezvous_servers_section(state) }
                 },
                 SettingsTab::Appearance => rsx! {
                     section { class: "p-modal-group",
@@ -9705,6 +9712,8 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                     }
                 }
 
+                { render_rendezvous_servers_section(state) }
+
                 section { class: "p-modal-group",
                     div { class: "p-modal-group-title", "引擎传输调优" }
                     p { class: "p-note", style: "margin-top: 0;",
@@ -10386,6 +10395,7 @@ mod tests {
             companion_listening: true,
             file_transfer_listening: true,
             file_inbox: r"C:\Users\Public\Downloads".to_string(),
+            rendezvous_servers: piulink_host_core::access_authority::default_rendezvous_servers(),
         };
         s.auth_devices = vec![
             AuthorizedDeviceSummary {
@@ -12265,6 +12275,136 @@ mod tests {
             "Hero Bento must only appear on Tab 1 (概览与安全), not duplicated on Tab 2"
         );
         assert!(c2.has_data_act("host-engine-encoder"));
+    }
+}
+
+fn render_rendezvous_servers_section(mut state: Signal<MatteUiState>) -> Element {
+    let (servers_input, feedback, err_text, exe_path, host_installed, tx) = {
+        let s = state.read();
+        (
+            s.rendezvous_servers_input.clone(),
+            s.rendezvous_servers_feedback.clone(),
+            s.rendezvous_servers_error.clone(),
+            s.exe_path.clone(),
+            s.local_host.installed,
+            s.tx.clone(),
+        )
+    };
+    let exe_save = exe_path.clone();
+    let tx_save = tx.clone();
+    let exe_reset = exe_path;
+    let tx_reset = tx;
+
+    rsx! {
+        section { class: "p-modal-group",
+            div { class: "p-modal-group-title", "打洞服务器（支持多个，每行一个，并发优先取最快）" }
+            p { class: "p-note", style: "margin-top: 0;",
+                "输入 https://主机[:端口] 或 https://主机[:端口]/piulink/（每行一个）。主控与被控端共享此列表，连接时并发测速，谁先通就用谁。"
+            }
+            textarea {
+                class: "p-field",
+                rows: "3",
+                style: "width: 100%; min-height: 76px; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 12.5px; line-height: 1.5; resize: vertical; box-sizing: border-box;",
+                placeholder: "https://47.93.41.226:8443/piulink/\nhttps://atipiu.org:8443/piulink/",
+                value: "{servers_input}",
+                oninput: move |e| {
+                    let mut st = state.write();
+                    st.rendezvous_servers_input = e.value();
+                    st.rendezvous_servers_error.clear();
+                    st.rendezvous_servers_feedback.clear();
+                },
+            }
+            div {
+                style: "display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap;",
+                button {
+                    r#type: "button",
+                    class: "p-btn p-secondary",
+                    "data-act": "save-rendezvous-servers",
+                    onclick: move |_| {
+                        let raw = state.read().rendezvous_servers_input.clone();
+                        let parsed = piulink_host_core::access_authority::parse_rendezvous_servers(&raw);
+                        match crate::devices::save_rendezvous_servers(&parsed) {
+                            Ok(saved) => {
+                                let msg = format!("已保存 {} 个打洞服务器，主控与被控端并发优先生效。", saved.len());
+                                {
+                                    let mut st = state.write();
+                                    st.rendezvous_servers_input = saved.join("\n");
+                                    st.rendezvous_servers_error.clear();
+                                    st.rendezvous_servers_feedback = msg.clone();
+                                }
+                                announce(state, msg);
+                                if host_installed {
+                                    let exe = exe_save.clone();
+                                    let tx = tx_save.clone();
+                                    std::thread::spawn(move || {
+                                        let stop = AtomicBool::new(false);
+                                        let result = settings::set_local_rendezvous_servers(&exe, saved, &stop);
+                                        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                            kind: HostUpdateKind::General,
+                                            result,
+                                            notice: "打洞服务器列表已同步到本机被控服务",
+                                            clear_passwords: false,
+                                        });
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                let mut st = state.write();
+                                st.rendezvous_servers_feedback.clear();
+                                st.rendezvous_servers_error = err;
+                            }
+                        }
+                    },
+                    "保存"
+                }
+                button {
+                    r#type: "button",
+                    class: "p-btn p-ghost",
+                    "data-act": "reset-rendezvous-servers",
+                    onclick: move |_| {
+                        let defaults = piulink_host_core::access_authority::default_rendezvous_servers();
+                        match crate::devices::save_rendezvous_servers(&defaults) {
+                            Ok(saved) => {
+                                let msg = format!("已恢复默认打洞服务器（共 {} 个节点）。", saved.len());
+                                {
+                                    let mut st = state.write();
+                                    st.rendezvous_servers_input = saved.join("\n");
+                                    st.rendezvous_servers_error.clear();
+                                    st.rendezvous_servers_feedback = msg.clone();
+                                }
+                                announce(state, msg);
+                                if host_installed {
+                                    let exe = exe_reset.clone();
+                                    let tx = tx_reset.clone();
+                                    std::thread::spawn(move || {
+                                        let stop = AtomicBool::new(false);
+                                        let result = settings::set_local_rendezvous_servers(&exe, saved, &stop);
+                                        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                            kind: HostUpdateKind::General,
+                                            result,
+                                            notice: "已恢复默认打洞服务器并同步到本机被控服务",
+                                            clear_passwords: false,
+                                        });
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                let mut st = state.write();
+                                st.rendezvous_servers_feedback.clear();
+                                st.rendezvous_servers_error = err;
+                            }
+                        }
+                    },
+                    "恢复默认"
+                }
+            }
+            if !feedback.is_empty() {
+                p { class: "p-note", style: "margin-top: 6px; margin-bottom: 0;", "{feedback}" }
+            }
+            if !err_text.is_empty() {
+                p { class: "p-form-error", "{err_text}" }
+            }
+        }
     }
 }
 

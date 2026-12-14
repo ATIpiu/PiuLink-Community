@@ -798,6 +798,15 @@ pub const PLAN_B_IDE_GLASS_CSS: &str = r#"
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
+#piulink-demo .p-rendezvous-textarea {
+  width: 100%;
+  min-height: 76px;
+  padding: 10px 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+}
 "#;
 
 pub fn build_canonical_icons() -> BTreeMap<String, String> {
@@ -819,6 +828,62 @@ pub fn build_canonical_theme() -> Result<String, &'static str> {
     Ok(css)
 }
 
+fn inject_rendezvous_servers_ui(html: String) -> Result<String, &'static str> {
+    let anchors: &[(&str, &str)] = &[
+        (
+            "let liveResDraft = '', liveFpsDraft = '', trustPwdTargetId = '', trustPwdDraft = '';",
+            "let liveResDraft = '', liveFpsDraft = '', trustPwdTargetId = '', trustPwdDraft = '';\n\
+let rendezvousDraft = '', rendezvousDraftDirty = false;\n\
+function renderRendezvousServersFields() {\n\
+  const currentText = rendezvousDraftDirty\n\
+    ? rendezvousDraft\n\
+    : ((state.rendezvousServers || ['https://47.93.41.226:8443/piulink/', 'https://atipiu.org:8443/piulink/']).join('\\n'));\n\
+  return '<p class=\"p-note\" style=\"margin-top:0\">打洞服务器（支持多个，每行一个，并发优先取最快）。第一行主服务器同时用于生成本机邀请链接与二维码。</p>' +\n\
+    '<textarea id=\"p-rendezvous-servers-input\" class=\"p-field p-rendezvous-textarea\" rows=\"3\" spellcheck=\"false\" autocomplete=\"off\" placeholder=\"https://47.93.41.226:8443/piulink/&#10;https://atipiu.org:8443/piulink/\">' + esc(currentText) + '</textarea>' +\n\
+    '<div class=\"p-inline-actions\" style=\"margin-top:6px\">' +\n\
+      '<button type=\"button\" class=\"p-btn p-primary p-compact-pill\" data-action=\"saveRendezvousServers\">保存</button>' +\n\
+      '<button type=\"button\" class=\"p-btn p-ghost p-compact-pill\" data-action=\"resetRendezvousServers\">恢复默认</button>' +\n\
+    '</div>';\n\
+}",
+        ),
+        (
+            "const rightCol = '<div class=\"p-bento-col\">' + rightTopCard + rightBottomCard + '</div>';",
+            "const rendezvousCard = '<section class=\"p-bento-card\" aria-label=\"打洞服务器\">' +\n\
+    '<div class=\"p-bento-card-head\">' +\n\
+      '<span class=\"p-bento-card-head-title\">' + glyph('Globe', 16) + '<span>打洞服务器</span></span>' +\n\
+    '</div>' +\n\
+    renderRendezvousServersFields() +\n\
+  '</section>';\n\
+  const rightCol = '<div class=\"p-bento-col\">' + rightTopCard + rightBottomCard + rendezvousCard + '</div>';",
+        ),
+        (
+            "body = group('画面与码率',",
+            "body = group('打洞服务器（支持多个，每行一个，并发优先取最快）', renderRendezvousServersFields()) +\n      group('画面与码率',",
+        ),
+        (
+            "hostPortCustom=!!next.hostSettings?.customPortEnabled; hostPortDraft=String(next.hostSettings?.customPort||next.defaultPort||48989); }",
+            "hostPortCustom=!!next.hostSettings?.customPortEnabled; hostPortDraft=String(next.hostSettings?.customPort||next.defaultPort||48989); rendezvousDraft=(next.rendezvousServers||[]).join('\\n'); rendezvousDraftDirty=false; }",
+        ),
+        (
+            "if(action==='save-custom-port') { msg(action,{enabled:customPortEnabled,port:customPortDraft});return; }",
+            "if(action==='saveRendezvousServers') { const el=$('#p-rendezvous-servers-input'); const raw=el?el.value:rendezvousDraft; rendezvousDraft=raw; rendezvousDraftDirty=false; seen.delete($('#p-home-content')); msg('saveRendezvousServers',{servers:raw}); return; }\n  if(action==='resetRendezvousServers') { rendezvousDraftDirty=false; seen.delete($('#p-home-content')); msg('resetRendezvousServers',{}); return; }\n  if(action==='save-custom-port') { msg(action,{enabled:customPortEnabled,port:customPortDraft});return; }",
+        ),
+        (
+            "if(event.target.id==='p-host-port-input') hostPortDraft=event.target.value;",
+            "if(event.target.id==='p-host-port-input') hostPortDraft=event.target.value;\n  if(event.target.id==='p-rendezvous-servers-input') { rendezvousDraft=event.target.value; rendezvousDraftDirty=true; }",
+        ),
+    ];
+
+    let mut out = html;
+    for (needle, replacement) in anchors {
+        if !out.contains(needle) {
+            return Err("failed to locate rendezvous servers UI anchor in MatteWorkspace.html");
+        }
+        out = out.replacen(needle, replacement, 1);
+    }
+    Ok(out)
+}
+
 /// Builds the complete macOS Matte Glass HTML document purely in Rust (zero C#).
 pub fn build_macos_matte_html() -> Result<String, &'static str> {
     let theme = build_canonical_theme()?;
@@ -827,7 +892,8 @@ pub fn build_macos_matte_html() -> Result<String, &'static str> {
         return Err("failed to extract canonical Matte Glass icons");
     }
     let icons_json = serde_json::to_string(&icons).map_err(|_| "failed to serialize icons")?;
-    Ok(MATTE_WORKSPACE_HTML
+    let html = MATTE_WORKSPACE_HTML
         .replace("/* PIULINK_CANONICAL_THEME */", &theme)
-        .replace("/* PIULINK_CANONICAL_ICONS */", &icons_json))
+        .replace("/* PIULINK_CANONICAL_ICONS */", &icons_json);
+    inject_rendezvous_servers_ui(html)
 }

@@ -11,7 +11,18 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const OFFICIAL_INVITE_SERVICE: &str = "https://47.93.41.226:8443/piulink/";
+pub const DEFAULT_INVITE_SERVICES: &[&str] = &[
+    "https://47.93.41.226:8443/piulink/",
+    "https://atipiu.org:8443/piulink/",
+];
 pub const INVITE_TTL_SECS: u64 = 90;
+
+pub fn default_invite_services() -> Vec<String> {
+    DEFAULT_INVITE_SERVICES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +44,8 @@ pub struct InviteStatusReport {
     pub enabled: bool,
     pub allow_public_direct: bool,
     pub service_url: String,
+    #[serde(default)]
+    pub service_urls: Vec<String>,
     pub link: Option<String>,
     pub http_port: u16,
     #[serde(default)]
@@ -71,6 +84,80 @@ pub fn normalize_service_url(raw: &str) -> Result<String> {
         bail!("Invalid invite service URL path (expected / or /piulink/): {trimmed}");
     }
     Ok(format!("https://{authority}/piulink/"))
+}
+
+/// Parses and normalizes one or more rendezvous service URLs separated by newlines,
+/// commas, or semicolons. Empty input or `"official"` expands to `DEFAULT_INVITE_SERVICES`.
+pub fn normalize_service_urls(raw: &str) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |url: String| {
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&url)) {
+            out.push(url);
+        }
+    };
+
+    for token in raw.split(|c| matches!(c, '\n' | '\r' | ',' | ';')) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("official") || trimmed.eq_ignore_ascii_case("default") {
+            for def in DEFAULT_INVITE_SERVICES {
+                push_unique((*def).to_string());
+            }
+        } else {
+            let norm = normalize_service_url(trimmed)?;
+            push_unique(norm);
+        }
+    }
+
+    if out.is_empty() {
+        return Ok(default_invite_services());
+    }
+    Ok(out)
+}
+
+/// Normalizes a persisted `service_urls` list with backward-compatible fallback to `service_url`.
+pub fn normalize_service_url_list(list: &[String], fallback_single: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |url: String| {
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&url)) {
+            out.push(url);
+        }
+    };
+
+    for item in list {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("https://invite.piulink.app/") {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("official") || trimmed.eq_ignore_ascii_case("default") {
+            for def in DEFAULT_INVITE_SERVICES {
+                push_unique((*def).to_string());
+            }
+        } else if let Ok(norm) = normalize_service_url(trimmed) {
+            push_unique(norm);
+        }
+    }
+
+    if !out.is_empty() {
+        return out;
+    }
+
+    let fb = fallback_single.trim();
+    if fb.is_empty()
+        || fb.eq_ignore_ascii_case("official")
+        || fb.eq_ignore_ascii_case("default")
+        || fb.eq_ignore_ascii_case("https://invite.piulink.app/")
+        || fb.eq_ignore_ascii_case(OFFICIAL_INVITE_SERVICE)
+    {
+        return default_invite_services();
+    }
+
+    match normalize_service_url(fb) {
+        Ok(norm) => vec![norm],
+        Err(_) => default_invite_services(),
+    }
 }
 
 pub fn generate_owner_token() -> String {
@@ -200,10 +287,16 @@ impl InviteManager {
             && data.allow_public_direct
             && data.invite.enabled
             && data.invite.owner_token.is_some();
+        let service_urls = data.invite.effective_service_urls();
+        let service_url = service_urls
+            .first()
+            .cloned()
+            .unwrap_or_else(|| data.invite.service_url.clone());
         InviteStatusReport {
             enabled: active,
             allow_public_direct: has_password && data.allow_public_direct,
-            service_url: data.invite.service_url.clone(),
+            service_url,
+            service_urls,
             link: if active {
                 data.invite.last_link.clone()
             } else {
@@ -214,14 +307,32 @@ impl InviteManager {
         }
     }
 
-    pub fn set_service(store: &mut HostStateStore, service: &str) -> Result<String> {
-        if store.data().invite.enabled {
-            bail!("Stop the active invitation before changing its service.");
+    pub fn set_services(store: &mut HostStateStore, raw: &str) -> Result<Vec<String>> {
+        let normalized = normalize_service_urls(raw)?;
+        let primary = normalized[0].clone();
+        let host_id = store.host_id().to_string();
+        let regenerated_link = if store.data().invite.enabled {
+            if let Some(ref owner_token) = store.data().invite.owner_token {
+                Some(format_invite_link(&host_id, owner_token, &primary)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let inv = &mut store.data_mut().invite;
+        inv.service_urls = normalized.clone();
+        inv.service_url = primary;
+        if let Some(link) = regenerated_link {
+            inv.last_link = Some(link);
         }
-        let normalized = normalize_service_url(service)?;
-        store.data_mut().invite.service_url = normalized.clone();
         store.save()?;
         Ok(normalized)
+    }
+
+    pub fn set_service(store: &mut HostStateStore, service: &str) -> Result<String> {
+        let urls = Self::set_services(store, service)?;
+        Ok(urls[0].clone())
     }
 
     pub fn enable(store: &mut HostStateStore) -> Result<(String, RendezvousRegistrationPayload)> {
@@ -238,7 +349,8 @@ impl InviteManager {
             .clone()
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(generate_owner_token);
-        let service_url = normalize_service_url(&store.data().invite.service_url)?;
+        let service_urls = store.data().invite.effective_service_urls();
+        let service_url = service_urls[0].clone();
         let http_port = store.data().configured_http_port();
         let custom_port = store.data().custom_port;
         let fp = store.host_fingerprint().to_string();
@@ -247,6 +359,7 @@ impl InviteManager {
 
         let inv = &mut store.data_mut().invite;
         inv.enabled = true;
+        inv.service_urls = service_urls;
         inv.service_url = service_url.clone();
         inv.owner_token = Some(owner_token.clone());
         inv.last_link = Some(link.clone());
@@ -622,5 +735,32 @@ mod tests {
         );
         assert!(!controller.has_pending_renewal());
         assert_eq!(controller.renewal_count(), 0);
+    }
+
+    #[test]
+    fn normalize_service_urls_supports_delimiters_official_and_dedup() {
+        let defs = normalize_service_urls("official").unwrap();
+        assert_eq!(
+            defs,
+            vec![
+                "https://47.93.41.226:8443/piulink/".to_string(),
+                "https://atipiu.org:8443/piulink/".to_string(),
+            ]
+        );
+        let empty = normalize_service_urls("  \n , ; ").unwrap();
+        assert_eq!(empty, defs);
+
+        let mixed = normalize_service_urls(
+            "https://a.example.com:8443/piulink, https://b.example.com:8443;\nhttps://A.EXAMPLE.COM:8443/piulink/",
+        )
+        .unwrap();
+        assert_eq!(
+            mixed,
+            vec![
+                "https://a.example.com:8443/piulink/".to_string(),
+                "https://b.example.com:8443/piulink/".to_string(),
+            ]
+        );
+        assert!(normalize_service_urls("http://insecure.example.com/piulink/").is_err());
     }
 }

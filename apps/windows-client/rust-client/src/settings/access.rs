@@ -134,6 +134,7 @@ pub(super) enum Command {
         action: String,
         password: Option<Zeroizing<String>>,
     },
+    SetRendezvousServers(Vec<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -256,6 +257,7 @@ pub(super) struct State {
     pub companion_listening: bool,
     pub file_transfer_listening: bool,
     pub file_inbox: String,
+    pub rendezvous_servers: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -356,6 +358,8 @@ struct WireState {
     file_transfer_listening: bool,
     #[serde(default, rename = "fileInbox")]
     file_inbox: String,
+    #[serde(default, rename = "rendezvousServers")]
+    rendezvous_servers: Vec<String>,
 }
 
 fn decode(response: &[u8]) -> Result<State, String> {
@@ -455,6 +459,7 @@ fn decode(response: &[u8]) -> Result<State, String> {
         companion_listening: state.companion_listening,
         file_transfer_listening: state.file_transfer_listening,
         file_inbox: state.file_inbox,
+        rendezvous_servers: state.rendezvous_servers,
     })
 }
 
@@ -484,6 +489,8 @@ struct WireRequest<'a> {
     pref_value: Option<bool>,
     #[serde(rename = "actionName", skip_serializing_if = "Option::is_none")]
     action_name: Option<&'a str>,
+    #[serde(rename = "rendezvousServers", skip_serializing_if = "Option::is_none")]
+    rendezvous_servers: Option<&'a [String]>,
 }
 
 fn language_code(code: &str) -> bool {
@@ -508,6 +515,7 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
         pref_name: None,
         pref_value: None,
         action_name: None,
+        rendezvous_servers: None,
     };
     request.command = match command {
         Command::Status => "status",
@@ -558,6 +566,10 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
             request.pref_name = Some(name.as_str());
             request.pref_value = Some(*value);
             "setHostPref"
+        }
+        Command::SetRendezvousServers(servers) => {
+            request.rendezvous_servers = Some(servers.as_slice());
+            "setRendezvousServers"
         }
         Command::HostAction { action, password } => {
             request.action_name = Some(action.as_str());

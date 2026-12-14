@@ -190,6 +190,8 @@ pub struct InviteState {
     pub enabled: bool,
     pub service_url: String,
     #[serde(default)]
+    pub service_urls: Vec<String>,
+    #[serde(default)]
     pub owner_token: Option<String>,
     #[serde(default)]
     pub last_link: Option<String>,
@@ -197,11 +199,23 @@ pub struct InviteState {
     pub warning_dismissed: bool,
 }
 
+impl InviteState {
+    pub fn effective_service_urls(&self) -> Vec<String> {
+        crate::invite::normalize_service_url_list(&self.service_urls, &self.service_url)
+    }
+}
+
 impl Default for InviteState {
     fn default() -> Self {
+        let service_urls = crate::invite::default_invite_services();
+        let service_url = service_urls
+            .first()
+            .cloned()
+            .unwrap_or_else(|| crate::invite::OFFICIAL_INVITE_SERVICE.to_string());
         Self {
             enabled: false,
-            service_url: crate::invite::OFFICIAL_INVITE_SERVICE.to_string(),
+            service_url,
+            service_urls,
             owner_token: None,
             last_link: None,
             warning_dismissed: false,
@@ -510,28 +524,20 @@ impl HostStateStore {
                 .and_then(|raw| serde_json::from_str::<HostStateData>(&raw).ok())
             {
                 Some(mut parsed) => {
-                    if parsed
-                        .invite
-                        .service_url
-                        .trim()
-                        .eq_ignore_ascii_case("https://invite.piulink.app/")
+                    let normalized_urls = crate::invite::normalize_service_url_list(
+                        &parsed.invite.service_urls,
+                        &parsed.invite.service_url,
+                    );
+                    let primary = normalized_urls
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| crate::invite::OFFICIAL_INVITE_SERVICE.to_string());
+                    if parsed.invite.service_urls != normalized_urls
+                        || parsed.invite.service_url != primary
                     {
-                        parsed.invite.service_url =
-                            crate::invite::OFFICIAL_INVITE_SERVICE.to_string();
+                        parsed.invite.service_urls = normalized_urls;
+                        parsed.invite.service_url = primary;
                         needs_save = true;
-                    } else {
-                        match crate::invite::normalize_service_url(&parsed.invite.service_url) {
-                            Ok(norm) if norm != parsed.invite.service_url => {
-                                parsed.invite.service_url = norm;
-                                needs_save = true;
-                            }
-                            Err(_) => {
-                                parsed.invite.service_url =
-                                    crate::invite::OFFICIAL_INVITE_SERVICE.to_string();
-                                needs_save = true;
-                            }
-                            Ok(_) => {}
-                        }
                     }
                     parsed
                 }

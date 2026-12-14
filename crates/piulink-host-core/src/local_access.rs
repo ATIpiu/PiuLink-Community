@@ -97,6 +97,8 @@ pub struct WireRequest {
     pub send_files: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_text_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rendezvous_servers: Option<Vec<String>>,
 }
 
 impl WireRequest {
@@ -170,6 +172,8 @@ pub struct WireState {
     pub companion_listening: bool,
     pub file_transfer_listening: bool,
     pub file_inbox: String,
+    #[serde(default)]
+    pub rendezvous_servers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,6 +415,7 @@ impl HostRuntimeState {
             has_password,
             host_fingerprint,
             authorized_device_count,
+            rendezvous_servers,
         ) = {
             let auth = self.lock_authority();
             let enabled = auth.invite_enabled();
@@ -439,6 +444,7 @@ impl HostRuntimeState {
                 auth.has_password(),
                 Some(auth.host_fingerprint().to_string()),
                 Some(auth.devices().len() as u32),
+                auth.rendezvous_servers(),
             )
         };
         let languages = if include_languages {
@@ -493,6 +499,7 @@ impl HostRuntimeState {
             companion_listening: self.companion_listening,
             file_transfer_listening: self.file_transfer_listening,
             file_inbox: self.preferences.file_inbox.clone(),
+            rendezvous_servers,
         }
     }
 
@@ -733,6 +740,17 @@ impl HostRuntimeState {
                 let res = self.lock_authority().disable_invite();
                 match res {
                     Ok(()) => {
+                        self.sync_invite_bridge();
+                        WireReply::ok(self.snapshot_state(false, false, None, false))
+                    }
+                    Err(err) => WireReply::err(err.to_string()),
+                }
+            }
+            "setRendezvousServers" => {
+                let servers = req.rendezvous_servers.unwrap_or_default();
+                let res = self.lock_authority().set_rendezvous_servers(servers);
+                match res {
+                    Ok(_) => {
                         self.sync_invite_bridge();
                         WireReply::ok(self.snapshot_state(false, false, None, false))
                     }

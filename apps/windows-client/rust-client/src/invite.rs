@@ -18,7 +18,7 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock, TryLockError, Weak,
+        mpsc, Arc, Mutex, OnceLock, TryLockError, Weak,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -184,60 +184,166 @@ struct Opened {
     ticket: String,
 }
 
-fn request<T: DeserializeOwned>(
-    invite: &Invite<'_>,
+fn request_single<T: DeserializeOwned>(
+    service_base: &str,
+    room: &str,
     action: &str,
-    body: Option<&Offer<'_>>,
-    cancelled: &AtomicBool,
-) -> Result<T, String> {
-    check(cancelled)?;
+    body: Option<&serde_json::Value>,
+) -> Result<T, (u8, String)> {
     let client: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_global(Some(DIRECTORY_TIMEOUT))
         .build()
         .into();
-    let header = Zeroizing::new(format!("Bearer {}", invite.room));
+    let header = Zeroizing::new(format!("Bearer {room}"));
     let mut header =
-        ureq::http::HeaderValue::from_str(&header).map_err(|_| "邀请凭据无效。".to_owned())?;
+        ureq::http::HeaderValue::from_str(&header).map_err(|_| (3u8, "邀请凭据无效。".to_owned()))?;
     header.set_sensitive(true);
     let req = client
-        .post(format!("{}v2/{action}", invite.service_base()))
+        .post(format!("{service_base}v2/{action}"))
         .header("Authorization", header);
     let response = if let Some(body) = body {
         req.send_json(body)
     } else {
         req.send_empty()
     };
-    check(cancelled)?;
     let reply = match response {
         Ok(reply) if reply.status().is_success() => reply,
         Err(ureq::Error::StatusCode(403)) => {
-            return Err(
+            return Err((
+                3,
                 "主机的公网入口未开启。请在对方电脑上开启「允许公网直连」，或在同一局域网重试。"
                     .into(),
-            );
+            ));
         }
         Err(ureq::Error::StatusCode(404)) => {
-            return Err("邀请已关闭、已过期或主机离线。请在被控电脑检查邀请状态。".into());
+            return Err((
+                2,
+                "邀请已关闭、已过期或主机离线。请在被控电脑检查邀请状态。".into(),
+            ));
         }
         Err(ureq::Error::StatusCode(429)) => {
-            return Err("主机正在建立其他直连，请稍后重试。".into());
+            return Err((2, "主机正在建立其他直连，请稍后重试。".into()));
         }
         Err(ureq::Error::StatusCode(_)) | Ok(_) => {
-            return Err("邀请服务暂时无法处理这次跨网连接。请稍后再试。".into());
+            return Err((1, "邀请服务暂时无法处理这次跨网连接。请稍后再试。".into()));
         }
-        Err(_) => return Err("暂时无法访问邀请服务。请检查本机网络，然后重试。".into()),
+        Err(_) => {
+            return Err((
+                0,
+                "暂时无法访问邀请服务。请检查本机网络，然后重试。".into(),
+            ))
+        }
     };
     reply
         .into_body()
         .into_with_config()
         .limit(DIRECTORY_LIMIT)
         .read_json()
-        .map_err(|_| "邀请服务返回了无效的直连信息。".into())
+        .map_err(|_| (1, "邀请服务返回了无效的直连信息。".into()))
+}
+
+fn race_identity(
+    candidates: &[String],
+    room: &str,
+    cancelled: &AtomicBool,
+) -> Result<PeerInfo, String> {
+    check(cancelled)?;
+    let (tx, rx) = mpsc::channel::<Result<PeerInfo, (u8, String)>>();
+    let room_owned = Zeroizing::new(room.to_owned());
+    let total = candidates.len();
+    for base in candidates {
+        let tx = tx.clone();
+        let base = base.clone();
+        let room_owned = room_owned.clone();
+        thread::spawn(move || {
+            let res = request_single::<PeerInfo>(&base, room_owned.as_str(), "identity", None);
+            let _ = tx.send(res);
+        });
+    }
+    drop(tx);
+
+    let mut remaining = total;
+    let mut best_err: Option<(u8, String)> = None;
+    loop {
+        check(cancelled)?;
+        if remaining == 0 {
+            return Err(best_err
+                .map(|(_, msg)| msg)
+                .unwrap_or_else(|| "暂时无法访问邀请服务。请检查本机网络，然后重试。".into()));
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(peer)) => return Ok(peer),
+            Ok(Err(err)) => {
+                if best_err.as_ref().is_none_or(|(prio, _)| err.0 > *prio) {
+                    best_err = Some(err);
+                }
+                remaining -= 1;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                remaining = 0;
+            }
+        }
+    }
+}
+
+fn race_open(
+    offers: Vec<(String, String, serde_json::Value)>,
+    room: &str,
+    cancelled: &AtomicBool,
+) -> Result<(String, String, Zeroizing<String>), String> {
+    check(cancelled)?;
+    let (tx, rx) =
+        mpsc::channel::<Result<(String, String, Zeroizing<String>), (u8, String)>>();
+    let room_owned = Zeroizing::new(room.to_owned());
+    let total = offers.len();
+    for (base, offer_id, body) in offers {
+        let tx = tx.clone();
+        let room_owned = room_owned.clone();
+        thread::spawn(move || {
+            let res = request_single::<Opened>(&base, room_owned.as_str(), "open", Some(&body))
+                .and_then(|reply| {
+                    let ticket = Zeroizing::new(reply.ticket);
+                    if ticket.len() != 64 || !ticket.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                        Err((1, "邀请服务返回了无效的直连票据。".into()))
+                    } else {
+                        Ok((base, offer_id, ticket))
+                    }
+                });
+            let _ = tx.send(res);
+        });
+    }
+    drop(tx);
+
+    let mut remaining = total;
+    let mut best_err: Option<(u8, String)> = None;
+    loop {
+        check(cancelled)?;
+        if remaining == 0 {
+            return Err(best_err
+                .map(|(_, msg)| msg)
+                .unwrap_or_else(|| "暂时无法访问邀请服务。请检查本机网络，然后重试。".into()));
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(winner)) => return Ok(winner),
+            Ok(Err(err)) => {
+                if best_err.as_ref().is_none_or(|(prio, _)| err.0 > *prio) {
+                    best_err = Some(err);
+                }
+                remaining -= 1;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                remaining = 0;
+            }
+        }
+    }
 }
 
 fn connect(invite: &Invite<'_>, cancelled: &AtomicBool) -> Result<native::Tunnel, String> {
-    let peer: PeerInfo = request(invite, "identity", None, cancelled)?;
+    let candidates = crate::devices::candidate_rendezvous_servers(&invite.service_base());
+    let peer: PeerInfo = race_identity(&candidates, invite.room, cancelled)?;
     let public_direct = invite.host_key.and(peer.public_direct.as_deref());
     if public_direct == Some("disabled") {
         return Err(
@@ -251,7 +357,6 @@ fn connect(invite: &Invite<'_>, cancelled: &AtomicBool) -> Result<native::Tunnel
         invite.host_key,
         identity.pin.as_ref().map(AsRef::as_ref),
     )?;
-    let id = Uuid::new_v4().simple().to_string();
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "本机时间无效，无法建立邀请连接。".to_owned())?
@@ -260,16 +365,19 @@ fn connect(invite: &Invite<'_>, cancelled: &AtomicBool) -> Result<native::Tunnel
     OsRng
         .try_fill_bytes(secret.as_mut())
         .map_err(|_| "无法生成直连会话密钥。".to_owned())?;
-    let offer = create_offer(invite.room, &id, timestamp, &peer_key, &identity, &secret)?;
-    let reply: Opened = request(invite, "open", Some(&offer), cancelled)?;
-    let ticket = Zeroizing::new(reply.ticket);
-    if ticket.len() != 64 || !ticket.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("邀请服务返回了无效的直连票据。".into());
+    let mut prepared_offers = Vec::with_capacity(candidates.len());
+    for base in candidates {
+        let id = Uuid::new_v4().simple().to_string();
+        let offer = create_offer(invite.room, &id, timestamp, &peer_key, &identity, &secret)?;
+        let body = serde_json::to_value(&offer)
+            .map_err(|_| "无法构造直连邀请请求。".to_owned())?;
+        prepared_offers.push((base, id, body));
     }
+    let (winning_base, winning_id, ticket) = race_open(prepared_offers, invite.room, cancelled)?;
     let address = loopback_for_host(invite.host_id);
     let route = native::Tunnel::start(
-        &invite.service_base(),
-        &id,
+        &winning_base,
+        &winning_id,
         &ticket,
         &secret,
         address,

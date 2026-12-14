@@ -1,6 +1,7 @@
 use crate::state::{
-    AppleAppState, DeviceEntry, HistoryItem, LiveOutput, MenuPosition, RouteEntry,
-    VirtualDisplayEntry,
+    default_rendezvous_servers, invite_join_url, normalize_rendezvous_server_list,
+    parse_rendezvous_servers, AppleAppState, DeviceEntry, HistoryItem, LiveOutput, MenuPosition,
+    RouteEntry, VirtualDisplayEntry,
 };
 use piulink_client_core::Endpoint;
 use serde::{Deserialize, Serialize};
@@ -299,6 +300,74 @@ impl AppleAppController {
             return None;
         }
         Some((w, h, fps))
+    }
+
+    fn extract_rendezvous_servers_payload(payload: &Value) -> Vec<String> {
+        if let Some(val) = payload.get("servers") {
+            if let Some(s) = val.as_str() {
+                return parse_rendezvous_servers(s);
+            }
+            if let Some(arr) = val.as_array() {
+                let items: Vec<String> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect();
+                return normalize_rendezvous_server_list(&items);
+            }
+        }
+        if let Some(s) = payload
+            .get("raw")
+            .or_else(|| payload.get("value"))
+            .and_then(Value::as_str)
+        {
+            return parse_rendezvous_servers(s);
+        }
+        default_rendezvous_servers()
+    }
+
+    fn apply_rendezvous_servers_action(
+        &mut self,
+        action: &str,
+        servers: Vec<String>,
+        reset: bool,
+    ) -> DispatchResult {
+        let normalized = normalize_rendezvous_server_list(&servers);
+        self.state.rendezvous_servers = normalized.clone();
+        #[cfg(target_os = "macos")]
+        if let Some(ref mut rt) = self.mac_rt {
+            if let Err(err) = rt.apply_rendezvous_servers(&mut self.state) {
+                self.state.form_error = Some(err.clone());
+                self.state.toast = Some(err.clone());
+                return DispatchResult::err(action, err);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let handled_by_rt = self.mac_rt.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let handled_by_rt = false;
+        if !handled_by_rt && self.state.host_settings.invite_enabled {
+            if let Some(ref existing) = self.state.host_settings.invite_link {
+                if let Some((_, frag)) = existing.split_once('#') {
+                    self.state.host_settings.invite_link =
+                        Some(invite_join_url(&normalized[0], frag));
+                }
+            }
+        }
+        let msg = if reset {
+            format!(
+                "已恢复默认打洞服务器（共 {} 个，并发优先取最快）。",
+                normalized.len()
+            )
+        } else {
+            format!(
+                "已保存打洞服务器配置（共 {} 个，并发优先取最快）。",
+                normalized.len()
+            )
+        };
+        self.state.status = msg.clone();
+        self.state.toast = Some(msg.clone());
+        DispatchResult::ok(action, msg)
     }
 
     /// Dispatches EVERY macOS MatteWorkspace button/action (`data-action`, `withAction`, `msg`, `data-cmd`, `data-host-toggle`).
@@ -1035,7 +1104,12 @@ impl AppleAppController {
                 };
                 #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
-                    if let Err(err) = rt.launch_stream(&dev_clone, &app_name, &self.state.stream) {
+                    if let Err(err) = rt.launch_stream(
+                        &dev_clone,
+                        &app_name,
+                        &self.state.stream,
+                        &self.state.rendezvous_servers,
+                    ) {
                         self.state.form_error = Some(err.clone());
                         self.state.status = err.clone();
                         return DispatchResult::err(action, err);
@@ -1276,6 +1350,13 @@ impl AppleAppController {
                 }
                 self.state.status = "设置已保存。".into();
                 DispatchResult::ok(action, "设置已保存。")
+            }
+            "saveRendezvousServers" | "save-rendezvous-servers" => {
+                let servers = Self::extract_rendezvous_servers_payload(payload);
+                self.apply_rendezvous_servers_action(action, servers, false)
+            }
+            "resetRendezvousServers" | "reset-rendezvous-servers" => {
+                self.apply_rendezvous_servers_action(action, default_rendezvous_servers(), true)
             }
             "save-custom-port" => {
                 let enabled = payload.get("enabled").and_then(Value::as_bool);
@@ -1699,8 +1780,9 @@ impl AppleAppController {
                 self.state.host_settings.allow_public_direct = true;
                 self.state.host_settings.public_direct = true;
                 if self.state.host_settings.invite_link.is_none() {
+                    let primary = self.state.primary_rendezvous_server();
                     self.state.host_settings.invite_link =
-                        Some(format!("https://atipiu.org:8443/piulink/join#{}", Uuid::new_v4()));
+                        Some(invite_join_url(&primary, &Uuid::new_v4().to_string()));
                 }
                 DispatchResult::ok(action, "已开启主机邀请。")
             }
@@ -1736,8 +1818,9 @@ impl AppleAppController {
                     }
                     return DispatchResult::ok(action, "已刷新主机邀请链接。");
                 }
+                let primary = self.state.primary_rendezvous_server();
                 self.state.host_settings.invite_link =
-                    Some(format!("https://atipiu.org:8443/piulink/join#{}", Uuid::new_v4()));
+                    Some(invite_join_url(&primary, &Uuid::new_v4().to_string()));
                 DispatchResult::ok(action, "已刷新主机邀请链接。")
             }
             "host-disconnect-session" => {
@@ -2115,8 +2198,9 @@ impl AppleAppController {
                 self.state.host_settings.invite_enabled = next;
                 if next {
                     if self.state.host_settings.invite_link.is_none() {
+                        let primary = self.state.primary_rendezvous_server();
                         self.state.host_settings.invite_link =
-                            Some(format!("https://atipiu.org:8443/piulink/join#{}", Uuid::new_v4()));
+                            Some(invite_join_url(&primary, &Uuid::new_v4().to_string()));
                     }
                 } else {
                     self.state.host_settings.invite_link = None;
@@ -2458,6 +2542,13 @@ impl AppleAppController {
                 res.external_url = Some(url.into());
                 res
             }
+            "saveRendezvousServers" | "save-rendezvous-servers" => {
+                let servers = Self::extract_rendezvous_servers_payload(payload);
+                self.apply_rendezvous_servers_action(cmd, servers, false)
+            }
+            "resetRendezvousServers" | "reset-rendezvous-servers" => {
+                self.apply_rendezvous_servers_action(cmd, default_rendezvous_servers(), true)
+            }
             "send-files" => self.dispatch_mac_action("host-send-files", payload),
             _ => DispatchResult::err(cmd, format!("未知子命令: {cmd}")),
         }
@@ -2718,6 +2809,13 @@ impl AppleAppController {
                 let mut res = DispatchResult::ok(command, "已打开外部链接。");
                 res.external_url = Some(url.to_owned());
                 res
+            }
+            "saveRendezvousServers" => {
+                let servers = Self::extract_rendezvous_servers_payload(payload);
+                self.apply_rendezvous_servers_action(command, servers, false)
+            }
+            "resetRendezvousServers" => {
+                self.apply_rendezvous_servers_action(command, default_rendezvous_servers(), true)
             }
             "openAssistant" | "openDeviceRoutes" | "openFullSettings" | "openHistory"
             | "openLogs" | "openSetupWizard" | "openTailscale" | "openUpdates" => {

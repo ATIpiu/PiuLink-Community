@@ -358,6 +358,10 @@
             android:summary="@string/precheck_saved_hosts_summary"
             android:defaultValue="true" />
         <Preference
+            android:key="rendezvous_servers"
+            android:title="@string/title_rendezvous_servers"
+            android:summary="@string/summary_rendezvous_servers" />
+        <Preference
             android:key="auto_unlock_credentials"
             android:title="@string/settings_auto_unlock_title"
             android:summary="@string/settings_auto_unlock_summary_unset" />

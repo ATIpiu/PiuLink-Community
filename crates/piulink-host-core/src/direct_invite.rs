@@ -16,7 +16,7 @@ use rsa::signature::Verifier;
 use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -113,7 +113,8 @@ impl ActivePunch {
     }
 }
 
-/// Background runner polling the PiuLink rendezvous service (`POST {serviceBase}v2/host`)
+/// Background runner managing one concurrent worker thread per configured PiuLink
+/// rendezvous server (`POST {serviceBase}v1/publish` + `POST {serviceBase}v2/host`)
 /// and spawning `piulink-direct.exe` for incoming P2P punch offers.
 pub struct DirectInviteRunner {
     stop: Arc<AtomicBool>,
@@ -129,9 +130,9 @@ impl DirectInviteRunner {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let handle = thread::Builder::new()
-            .name("piulink-direct-invite".to_string())
+            .name("piulink-direct-invite-supervisor".to_string())
             .spawn(move || {
-                run_poll_loop(authority, root_dir, direct_exe, stop_bg);
+                run_supervisor_loop(authority, root_dir, direct_exe, stop_bg);
             })
             .ok();
         Self { stop, handle }
@@ -164,6 +165,19 @@ fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
     let step = Duration::from_millis(200);
     let mut remaining = duration;
     while !remaining.is_zero() && !stop.load(Ordering::Relaxed) {
+        let chunk = remaining.min(step);
+        thread::sleep(chunk);
+        remaining = remaining.saturating_sub(chunk);
+    }
+}
+
+fn sleep_interruptible_dual(duration: Duration, stop_a: &AtomicBool, stop_b: &AtomicBool) {
+    let step = Duration::from_millis(200);
+    let mut remaining = duration;
+    while !remaining.is_zero()
+        && !stop_a.load(Ordering::Relaxed)
+        && !stop_b.load(Ordering::Relaxed)
+    {
         let chunk = remaining.min(step);
         thread::sleep(chunk);
         remaining = remaining.saturating_sub(chunk);
@@ -336,11 +350,133 @@ pub fn publish_presence(
     Ok(())
 }
 
-fn run_poll_loop(
+struct ServerWorker {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+fn reconcile_server_list(
+    current: &mut HashMap<String, ServerWorker>,
+    desired: &[String],
+) -> (Vec<String>, Vec<ServerWorker>) {
+    let desired_set: HashSet<&str> = desired.iter().map(String::as_str).collect();
+    let removed_keys: Vec<String> = current
+        .keys()
+        .filter(|k| !desired_set.contains(k.as_str()))
+        .cloned()
+        .collect();
+    let mut stopped = Vec::with_capacity(removed_keys.len());
+    for key in removed_keys {
+        if let Some(worker) = current.remove(&key) {
+            worker.stop.store(true, Ordering::SeqCst);
+            stopped.push(worker);
+        }
+    }
+    let to_spawn: Vec<String> = desired
+        .iter()
+        .filter(|base| !current.contains_key(*base))
+        .cloned()
+        .collect();
+    (to_spawn, stopped)
+}
+
+fn run_supervisor_loop(
     authority: Arc<Mutex<DeviceAccessAuthority>>,
     root_dir: PathBuf,
     direct_exe: PathBuf,
-    stop: Arc<AtomicBool>,
+    global_stop: Arc<AtomicBool>,
+) {
+    let running: Arc<Mutex<Vec<ActivePunch>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut workers: HashMap<String, ServerWorker> = HashMap::new();
+
+    while !global_stop.load(Ordering::Relaxed) {
+        let (desired_servers, invite_active) = {
+            let mut guard = authority.lock().unwrap_or_else(|e| e.into_inner());
+            guard.reload_from_disk();
+            let active = guard.invite_enabled()
+                && guard.has_password()
+                && guard.invite_owner_token().is_some();
+            (guard.rendezvous_servers(), active)
+        };
+
+        if !invite_active {
+            let mut slots = running.lock().unwrap_or_else(|e| e.into_inner());
+            for slot in slots.iter() {
+                slot.cancel_and_kill();
+            }
+            slots.clear();
+        } else {
+            let mut slots = running.lock().unwrap_or_else(|e| e.into_inner());
+            slots.retain(|slot| !slot.is_done());
+        }
+
+        let (to_spawn, _stopped) = reconcile_server_list(&mut workers, &desired_servers);
+        for service_base in to_spawn {
+            let worker_stop = Arc::new(AtomicBool::new(false));
+            let worker_stop_bg = worker_stop.clone();
+            let global_stop_bg = global_stop.clone();
+            let authority_bg = authority.clone();
+            let root_dir_bg = root_dir.clone();
+            let direct_exe_bg = direct_exe.clone();
+            let running_bg = running.clone();
+            let seen_bg = seen.clone();
+            let base_bg = service_base.clone();
+
+            let handle = thread::Builder::new()
+                .name("piulink-direct-invite-worker".to_string())
+                .spawn(move || {
+                    run_server_worker(
+                        base_bg,
+                        authority_bg,
+                        root_dir_bg,
+                        direct_exe_bg,
+                        running_bg,
+                        seen_bg,
+                        global_stop_bg,
+                        worker_stop_bg,
+                    );
+                })
+                .ok();
+            workers.insert(
+                service_base,
+                ServerWorker {
+                    stop: worker_stop,
+                    handle,
+                },
+            );
+        }
+
+        sleep_interruptible(Duration::from_secs(2), &global_stop);
+    }
+
+    for (_, worker) in &workers {
+        worker.stop.store(true, Ordering::SeqCst);
+    }
+    {
+        let mut slots = running.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in slots.iter() {
+            slot.cancel_and_kill();
+        }
+        slots.clear();
+    }
+    for (_, mut worker) in workers {
+        if let Some(handle) = worker.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_server_worker(
+    service_base: String,
+    authority: Arc<Mutex<DeviceAccessAuthority>>,
+    root_dir: PathBuf,
+    direct_exe: PathBuf,
+    running: Arc<Mutex<Vec<ActivePunch>>>,
+    seen: Arc<Mutex<HashMap<String, i64>>>,
+    global_stop: Arc<AtomicBool>,
+    worker_stop: Arc<AtomicBool>,
 ) {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(12)))
@@ -349,34 +485,23 @@ fn run_poll_loop(
         .build()
         .new_agent();
 
-    let mut running: Vec<ActivePunch> = Vec::new();
-    let mut seen: HashMap<String, i64> = HashMap::new();
     let host_config = HostConfig::new(root_dir.clone());
     let mut last_publish: Option<(Instant, String, uuid::Uuid, Vec<String>)> = None;
 
-    while !stop.load(Ordering::Relaxed) {
-        running.retain(|slot| !slot.is_done());
-
-        let (invite_enabled, has_password, owner_opt, host_id, service_base) = {
-            let mut guard = authority.lock().unwrap_or_else(|e| e.into_inner());
-            guard.reload_from_disk();
+    while !global_stop.load(Ordering::Relaxed) && !worker_stop.load(Ordering::Relaxed) {
+        let (invite_enabled, has_password, owner_opt, host_id) = {
+            let guard = authority.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.invite_enabled(),
                 guard.has_password(),
                 guard.invite_owner_token().map(str::to_string),
                 guard.host_id(),
-                guard.invite_service_base().to_string(),
             )
         };
 
         let Some(owner) = owner_opt.filter(|_| invite_enabled && has_password) else {
-            // Invite disabled, revoked, or no host password configured: cancel any active slots and sleep 1s.
-            for slot in &running {
-                slot.cancel_and_kill();
-            }
-            running.clear();
             last_publish = None;
-            sleep_interruptible(Duration::from_secs(1), &stop);
+            sleep_interruptible_dual(Duration::from_secs(1), &global_stop, &worker_stop);
             continue;
         };
 
@@ -402,12 +527,16 @@ fn run_poll_loop(
         let (cert_b64, private_key) = match load_host_rsa_identity(&root_dir) {
             Ok(id) => id,
             Err(_) => {
-                sleep_interruptible(Duration::from_secs(2), &stop);
+                sleep_interruptible_dual(Duration::from_secs(2), &global_stop, &worker_stop);
                 continue;
             }
         };
 
-        let at_capacity = running.len() >= MAX_CONCURRENT_PUNCHES;
+        let at_capacity = {
+            let mut slots = running.lock().unwrap_or_else(|e| e.into_inner());
+            slots.retain(|slot| !slot.is_done());
+            slots.len() >= MAX_CONCURRENT_PUNCHES
+        };
         let url = format!("{service_base}v2/host");
         let body = serde_json::json!({
             "hostId": host_id.to_string(),
@@ -443,15 +572,21 @@ fn run_poll_loop(
                 if status == 200 && !at_capacity {
                     if let Ok(pending) = response.body_mut().read_json::<PendingOffer>() {
                         let now = unix_now_secs();
-                        if accept_offer_metadata(&pending.offer, now, &mut seen) {
+                        let accepted = {
+                            let mut seen_guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+                            accept_offer_metadata(&pending.offer, now, &mut seen_guard)
+                        };
+                        if accepted {
                             let offer_fp = try_offer_fingerprint(&pending.offer.cert);
+                            let mut slots = running.lock().unwrap_or_else(|e| e.into_inner());
+                            slots.retain(|slot| !slot.is_done());
                             if let Some(ref fp) = offer_fp {
-                                for existing in &running {
+                                for existing in slots.iter() {
                                     if existing
                                         .fingerprint
                                         .as_deref()
                                         .is_some_and(|e| e.eq_ignore_ascii_case(fp))
-                                        && (!existing.is_ready() || running.len() >= 3)
+                                        && (!existing.is_ready() || slots.len() >= 3)
                                     {
                                         existing.cancel_and_kill();
                                     }
@@ -465,7 +600,7 @@ fn run_poll_loop(
                             let slot_child = slot.child.clone();
                             let exe_clone = direct_exe.clone();
                             let service_base_clone = service_base.clone();
-                            let stop_clone = stop.clone();
+                            let stop_clone = global_stop.clone();
 
                             let spawned = thread::Builder::new()
                                 .name("piulink-direct-slot".to_string())
@@ -485,26 +620,26 @@ fn run_poll_loop(
                                     slot_done.store(true, Ordering::Release);
                                 });
                             if spawned.is_ok() {
-                                running.push(slot);
+                                slots.push(slot);
                             }
                         }
                     }
                 } else if !is_success {
-                    sleep_interruptible(Duration::from_millis(2500), &stop);
+                    sleep_interruptible_dual(
+                        Duration::from_millis(2500),
+                        &global_stop,
+                        &worker_stop,
+                    );
                 }
             }
             Err(_) => {
-                sleep_interruptible(Duration::from_millis(2500), &stop);
+                sleep_interruptible_dual(Duration::from_millis(2500), &global_stop, &worker_stop);
             }
         }
 
         if !waited {
-            sleep_interruptible(Duration::from_millis(1400), &stop);
+            sleep_interruptible_dual(Duration::from_millis(1400), &global_stop, &worker_stop);
         }
-    }
-
-    for slot in &running {
-        slot.cancel_and_kill();
     }
 }
 
@@ -760,5 +895,38 @@ mod tests {
         let mut future = expired.clone();
         future.time = now + 46;
         assert!(!accept_offer_metadata(&future, now, &mut seen));
+    }
+
+    #[test]
+    fn reconcile_server_list_stops_removed_and_returns_new_servers() {
+        let mut workers: HashMap<String, ServerWorker> = HashMap::new();
+        let stop_a = Arc::new(AtomicBool::new(false));
+        let stop_b = Arc::new(AtomicBool::new(false));
+        workers.insert(
+            "https://a.example:8443/piulink/".to_string(),
+            ServerWorker {
+                stop: stop_a.clone(),
+                handle: None,
+            },
+        );
+        workers.insert(
+            "https://b.example:8443/piulink/".to_string(),
+            ServerWorker {
+                stop: stop_b.clone(),
+                handle: None,
+            },
+        );
+
+        let desired = vec![
+            "https://b.example:8443/piulink/".to_string(),
+            "https://c.example:8443/piulink/".to_string(),
+        ];
+        let (to_spawn, stopped) = reconcile_server_list(&mut workers, &desired);
+        assert_eq!(to_spawn, vec!["https://c.example:8443/piulink/".to_string()]);
+        assert_eq!(stopped.len(), 1);
+        assert!(stop_a.load(Ordering::SeqCst));
+        assert!(!stop_b.load(Ordering::SeqCst));
+        assert!(workers.contains_key("https://b.example:8443/piulink/"));
+        assert!(!workers.contains_key("https://a.example:8443/piulink/"));
     }
 }

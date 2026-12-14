@@ -7,7 +7,6 @@
 //! `apps/windows-host/src/PiuLink.Host/Services/DirectInviteHost.cs`.
 
 use crate::host_state::{write_atomic_private, HostStateData, XdgPaths};
-use crate::invite::normalize_service_url;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -520,25 +519,162 @@ fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
     }
 }
 
-fn load_invite_snapshot(
-    state_path: &Path,
-) -> Option<(bool, bool, bool, Option<String>, Uuid, String)> {
+fn sleep_interruptible_pair(duration: Duration, stop_a: &AtomicBool, stop_b: &AtomicBool) {
+    let step = Duration::from_millis(200);
+    let mut remaining = duration;
+    while !remaining.is_zero()
+        && !stop_a.load(Ordering::Relaxed)
+        && !stop_b.load(Ordering::Relaxed)
+    {
+        let chunk = remaining.min(step);
+        thread::sleep(chunk);
+        remaining = remaining.saturating_sub(chunk);
+    }
+}
+
+struct InviteSnapshot {
+    has_password: bool,
+    public_enabled: bool,
+    invite_enabled: bool,
+    owner_token: Option<String>,
+    host_id: Uuid,
+    service_urls: Vec<String>,
+}
+
+fn load_invite_snapshot(state_path: &Path) -> Option<InviteSnapshot> {
     let raw = fs::read_to_string(state_path).ok()?;
     let data: HostStateData = serde_json::from_str(&raw).ok()?;
     let host_id = Uuid::parse_str(data.host_id.trim()).ok()?;
-    let service_base = normalize_service_url(&data.invite.service_url).ok()?;
+    let service_urls = data.invite.effective_service_urls();
     let has_password = data.access_password_sha256.is_some();
-    Some((
+    Some(InviteSnapshot {
         has_password,
-        data.allow_public_direct,
-        data.invite.enabled,
-        data.invite.owner_token,
+        public_enabled: data.allow_public_direct,
+        invite_enabled: data.invite.enabled,
+        owner_token: data.invite.owner_token,
         host_id,
-        service_base,
-    ))
+        service_urls,
+    })
 }
 
+struct ServerWorkerHandle {
+    stop: Arc<AtomicBool>,
+    _handle: Option<JoinHandle<()>>,
+}
+
+/// Supervisor loop that dynamically reconciles one concurrent worker thread per
+/// configured rendezvous server in `invite.service_urls`.
 fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
+    let state_file = paths.host_state_file();
+    let shared_running: Arc<Mutex<Vec<ActivePunch>>> = Arc::new(Mutex::new(Vec::new()));
+    let shared_seen: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
+    let shared_identity: Arc<Mutex<Option<(String, RsaPrivateKey)>>> = Arc::new(Mutex::new(None));
+    let mut workers: HashMap<String, ServerWorkerHandle> = HashMap::new();
+
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok(mut running) = shared_running.lock() {
+            running.retain(|slot| !slot.is_done());
+        }
+
+        let desired_urls: Vec<String> = match load_invite_snapshot(&state_file) {
+            Some(snap)
+                if snap.has_password
+                    && snap.public_enabled
+                    && snap.invite_enabled
+                    && snap.owner_token.is_some() =>
+            {
+                snap.service_urls
+            }
+            _ => {
+                // No password configured, invite disabled, or public-direct turned off:
+                // cancel active slots and stop all server workers.
+                if let Ok(mut running) = shared_running.lock() {
+                    for slot in running.iter() {
+                        slot.cancel_and_kill();
+                    }
+                    running.clear();
+                }
+                Vec::new()
+            }
+        };
+
+        let desired_set: HashSet<String> = desired_urls.iter().cloned().collect();
+
+        // Stop and remove workers whose server URL is no longer configured/active.
+        workers.retain(|url, worker| {
+            if desired_set.contains(url) {
+                true
+            } else {
+                worker.stop.store(true, Ordering::SeqCst);
+                false
+            }
+        });
+
+        // Spawn one concurrent worker thread for each newly configured server URL.
+        for service_base in desired_urls {
+            if workers.contains_key(&service_base) {
+                continue;
+            }
+            let worker_stop = Arc::new(AtomicBool::new(false));
+            let w_stop = worker_stop.clone();
+            let g_stop = stop.clone();
+            let w_paths = paths.clone();
+            let w_exe = direct_exe.clone();
+            let w_running = shared_running.clone();
+            let w_seen = shared_seen.clone();
+            let w_identity = shared_identity.clone();
+            let w_url = service_base.clone();
+
+            let handle = thread::Builder::new()
+                .name("piulink-linux-direct-srv".to_string())
+                .spawn(move || {
+                    run_server_worker(
+                        w_url,
+                        w_paths,
+                        w_exe,
+                        g_stop,
+                        w_stop,
+                        w_running,
+                        w_seen,
+                        w_identity,
+                    );
+                })
+                .ok();
+            workers.insert(
+                service_base,
+                ServerWorkerHandle {
+                    stop: worker_stop,
+                    _handle: handle,
+                },
+            );
+        }
+
+        sleep_interruptible(Duration::from_secs(1), &stop);
+    }
+
+    for worker in workers.values() {
+        worker.stop.store(true, Ordering::SeqCst);
+    }
+    workers.clear();
+    if let Ok(mut running) = shared_running.lock() {
+        for slot in running.iter() {
+            slot.cancel_and_kill();
+        }
+        running.clear();
+    };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_server_worker(
+    service_base: String,
+    paths: XdgPaths,
+    direct_exe: PathBuf,
+    global_stop: Arc<AtomicBool>,
+    worker_stop: Arc<AtomicBool>,
+    shared_running: Arc<Mutex<Vec<ActivePunch>>>,
+    shared_seen: Arc<Mutex<HashMap<String, i64>>>,
+    shared_identity: Arc<Mutex<Option<(String, RsaPrivateKey)>>>,
+) {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
         .max_redirects(0)
@@ -547,36 +683,35 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
         .new_agent();
 
     let state_file = paths.host_state_file();
-    let mut running: Vec<ActivePunch> = Vec::new();
-    let mut seen: HashMap<String, i64> = HashMap::new();
-    let mut cached_identity: Option<(String, RsaPrivateKey)> = None;
     let mut last_presence_publish: Option<Instant> = None;
+    let mut last_owner: Option<String> = None;
 
-    while !stop.load(Ordering::Relaxed) {
-        running.retain(|slot| !slot.is_done());
-
-        let snapshot = load_invite_snapshot(&state_file);
-        let Some((has_password, public_enabled, invite_enabled, owner_opt, host_id, service_base)) =
-            snapshot
-        else {
-            sleep_interruptible(Duration::from_secs(1), &stop);
+    while !global_stop.load(Ordering::Relaxed) && !worker_stop.load(Ordering::Relaxed) {
+        let Some(snap) = load_invite_snapshot(&state_file) else {
+            sleep_interruptible_pair(Duration::from_secs(1), &global_stop, &worker_stop);
             continue;
         };
 
-        let Some(owner) = owner_opt.filter(|_| has_password && public_enabled && invite_enabled)
+        if !snap.service_urls.iter().any(|u| u == &service_base) {
+            break;
+        }
+
+        let Some(owner) = snap
+            .owner_token
+            .filter(|_| snap.has_password && snap.public_enabled && snap.invite_enabled)
         else {
-            // No password configured, invite disabled, or public-direct turned off:
-            // cancel active slots and wait without polling Rendezvous.
-            for slot in &running {
-                slot.cancel_and_kill();
-            }
-            running.clear();
+            break;
+        };
+
+        let host_id = snap.host_id;
+        let public_enabled = snap.public_enabled;
+
+        if last_owner.as_deref() != Some(owner.as_str()) {
+            last_owner = Some(owner.clone());
             last_presence_publish = None;
-            sleep_interruptible(Duration::from_secs(1), &stop);
-            continue;
-        };
+        }
 
-        // Periodic v1/publish presence heartbeat (every 30s).
+        // Periodic v1/publish presence heartbeat (every 30s) for this server.
         if last_presence_publish
             .map(|t| t.elapsed() >= PRESENCE_RENEW_INTERVAL)
             .unwrap_or(true)
@@ -584,27 +719,39 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
             let candidates = collect_local_candidate_ips();
             if let Err(err) = publish_presence(&agent, &service_base, &owner, host_id, &candidates)
             {
-                eprintln!("Linux invite presence publish failed: {err}");
+                eprintln!("Linux invite presence publish failed ({service_base}): {err}");
             }
             last_presence_publish = Some(Instant::now());
         }
 
-        let (cert_b64, private_key) = match cached_identity.as_ref() {
-            Some((c, k)) => (c.clone(), k.clone()),
-            None => match load_or_create_direct_rsa_identity(&paths) {
-                Ok(id) => {
-                    cached_identity = Some(id.clone());
-                    id
+        let identity_opt = {
+            let mut guard = shared_identity.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ref c, ref k)) = *guard {
+                Some((c.clone(), k.clone()))
+            } else {
+                match load_or_create_direct_rsa_identity(&paths) {
+                    Ok(id) => {
+                        *guard = Some(id.clone());
+                        Some(id)
+                    }
+                    Err(err) => {
+                        eprintln!("Linux direct invite RSA identity unavailable: {err}");
+                        None
+                    }
                 }
-                Err(err) => {
-                    eprintln!("Linux direct invite RSA identity unavailable: {err}");
-                    sleep_interruptible(Duration::from_secs(2), &stop);
-                    continue;
-                }
-            },
+            }
+        };
+        let Some((cert_b64, private_key)) = identity_opt else {
+            sleep_interruptible_pair(Duration::from_secs(2), &global_stop, &worker_stop);
+            continue;
         };
 
-        let at_capacity = running.len() >= MAX_CONCURRENT_PUNCHES;
+        let at_capacity = {
+            let mut running = shared_running.lock().unwrap_or_else(|e| e.into_inner());
+            running.retain(|slot| !slot.is_done());
+            running.len() >= MAX_CONCURRENT_PUNCHES
+        };
+
         let url = format!("{service_base}v2/host");
         let body = serde_json::json!({
             "hostId": host_id.hyphenated().to_string(),
@@ -644,30 +791,44 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
                 if status == 200 && !at_capacity {
                     if let Ok(pending) = response.body_mut().read_json::<PendingOffer>() {
                         let now = unix_now_secs();
-                        if accept_offer_metadata(&pending.offer, now, &mut seen) {
+                        let accepted = {
+                            let mut seen = shared_seen.lock().unwrap_or_else(|e| e.into_inner());
+                            accept_offer_metadata(&pending.offer, now, &mut seen)
+                        };
+                        if accepted {
                             let offer_fp = try_offer_fingerprint(&pending.offer.cert);
-                            if let Some(ref fp) = offer_fp {
-                                for existing in &running {
-                                    if existing
-                                        .fingerprint
-                                        .as_deref()
-                                        .is_some_and(|e| e.eq_ignore_ascii_case(fp))
-                                        && (!existing.is_ready() || running.len() >= 3)
-                                    {
-                                        existing.cancel_and_kill();
-                                    }
-                                }
-                            }
-                            let room = compute_invite_room(&owner, host_id);
-                            let slot = ActivePunch::new(offer_fp);
+                            let slot = ActivePunch::new(offer_fp.clone());
                             let slot_cancel = slot.cancel.clone();
                             let slot_ready = slot.ready.clone();
                             let slot_done = slot.done.clone();
                             let slot_child = slot.child.clone();
+
+                            {
+                                let mut running =
+                                    shared_running.lock().unwrap_or_else(|e| e.into_inner());
+                                running.retain(|s| !s.is_done());
+                                if let Some(ref fp) = offer_fp {
+                                    let count = running.len();
+                                    for existing in running.iter() {
+                                        if existing
+                                            .fingerprint
+                                            .as_deref()
+                                            .is_some_and(|e| e.eq_ignore_ascii_case(fp))
+                                            && (!existing.is_ready() || count >= 3)
+                                        {
+                                            existing.cancel_and_kill();
+                                        }
+                                    }
+                                }
+                                running.push(slot);
+                            }
+
+                            let room = compute_invite_room(&owner, host_id);
                             let exe_clone = direct_exe.clone();
                             let service_base_clone = service_base.clone();
-                            let stop_clone = stop.clone();
+                            let stop_clone = global_stop.clone();
 
+                            let slot_done_bg = slot_done.clone();
                             let spawned = thread::Builder::new()
                                 .name("piulink-linux-direct-slot".to_string())
                                 .spawn(move || {
@@ -683,29 +844,29 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
                                         &slot_ready,
                                         &slot_child,
                                     );
-                                    slot_done.store(true, Ordering::Release);
+                                    slot_done_bg.store(true, Ordering::Release);
                                 });
-                            if spawned.is_ok() {
-                                running.push(slot);
+                            if spawned.is_err() {
+                                slot_done.store(true, Ordering::Release);
                             }
                         }
                     }
                 } else if !is_success {
-                    sleep_interruptible(Duration::from_millis(2500), &stop);
+                    sleep_interruptible_pair(
+                        Duration::from_millis(2500),
+                        &global_stop,
+                        &worker_stop,
+                    );
                 }
             }
             Err(_) => {
-                sleep_interruptible(Duration::from_millis(2500), &stop);
+                sleep_interruptible_pair(Duration::from_millis(2500), &global_stop, &worker_stop);
             }
         }
 
         if !waited {
-            sleep_interruptible(Duration::from_millis(1400), &stop);
+            sleep_interruptible_pair(Duration::from_millis(1400), &global_stop, &worker_stop);
         }
-    }
-
-    for slot in &running {
-        slot.cancel_and_kill();
     }
 }
 

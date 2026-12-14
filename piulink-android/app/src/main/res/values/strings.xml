@@ -641,5 +641,14 @@
     <string name="microphone_backend_title">Host microphone backend</string>
     <string name="microphone_backend_summary">Use the host default or require a specific virtual microphone backend.</string>
     <string name="mic_destination_backend">Sharing with %1$s (%2$s)</string>
+    <string name="title_rendezvous_servers">Rendezvous servers</string>
+    <string name="summary_rendezvous_servers">Multiple HTTPS rendezvous servers raced concurrently for P2P hole-punching.</string>
+    <string name="summary_rendezvous_servers_count">%1$d servers</string>
+    <string name="summary_rendezvous_servers_detail">%1$d servers · %2$s</string>
+    <string name="dialog_message_rendezvous_servers">Enter one HTTPS rendezvous server per line (e.g. https://host:8443/piulink/). PiuLink races all listed servers concurrently and uses the first one that connects. Clear and save to restore defaults.</string>
+    <string name="button_reset_default">Reset to default</string>
+    <string name="toast_rendezvous_servers_saved">Saved %1$d rendezvous server(s).</string>
+    <string name="toast_rendezvous_servers_reset">Restored default rendezvous servers.</string>
+    <string name="toast_rendezvous_servers_invalid">No valid HTTPS server URLs found. Use https://host[:port]/piulink/</string>
 </resources>
 
