@@ -4077,6 +4077,7 @@ fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Element {
                                 onclick: move |_| {
                                     let mut st = state.write();
                                     st.host_pwd_error.clear();
+                                    st.host_pwd_confirm_disconnect = host.has_password;
                                     st.navigate_to_modal(ModalKind::HostPassword);
                                 },
                                 "修改"
@@ -7383,15 +7384,15 @@ fn render_host_password_modal(mut state: Signal<MatteUiState>) -> Element {
         div { class: "p-modal-body",
             if confirm_disconnect {
                 div { class: "p-banner", style: "margin-top: 0;",
-                    strong { "确定修改本机访问密码？" }
+                    strong { "查看或修改访问密码将立即断开当前连接" }
                     p { class: "p-note", style: "margin: 6px 0 0;",
-                        "确定修改后将立即保存新密码，并断开当前所有远端连接。点击「返回」不会断开当前连接。"
+                        "为防止远端控制者在不知道原密码的情况下查看/重置密码并将自己设为信任，继续操作会先立即断开当前远端连接，再进入密码管理。"
                     }
                 }
             } else {
                 p { class: "p-note", style: "margin-top: 0;",
                     if host.has_password {
-                        "远端设备首次连接本机时需验证此访问密码（8 到 128 个字符）；确定修改后将断开当前远端连接。"
+                        "远端设备首次连接本机时需验证此访问密码（8 到 128 个字符）；本机修改或重置无需旧密码。"
                     } else {
                         "设置本机远程连接访问密码（8 到 128 个字符），设置后可用于远端连接、开启公网邀请与设为信任设备。"
                     }
@@ -7424,36 +7425,21 @@ fn render_host_password_modal(mut state: Signal<MatteUiState>) -> Element {
                     r#type: "button",
                     class: "p-btn p-secondary",
                     onclick: move |_| {
-                        state.write().host_pwd_confirm_disconnect = false;
+                        let mut st = state.write();
+                        clear_host_passwords(&mut st);
+                        st.navigate_to_modal(ModalKind::Settings);
                     },
-                    "返回"
+                    "取消"
                 }
                 button {
                     r#type: "button",
                     class: "p-btn p-primary",
                     disabled: busy,
                     onclick: move |_| {
-                        let next = Zeroizing::new(state.read().host_new_pwd_input.clone());
-                        {
-                            let mut st = state.write();
-                            st.host_pwd_confirm_disconnect = false;
-                            st.local_host_busy = true;
-                        }
-                        let exe = exe_path.clone();
-                        let tx = tx.clone();
-                        std::thread::spawn(move || {
-                            let stop = AtomicBool::new(false);
-                            let result = settings::set_local_password(&exe, None, &next, &stop);
-                            let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                kind: HostUpdateKind::Password,
-                                result,
-                                notice: "本机访问密码已更新，已断开当前远端连接",
-                                clear_passwords: true,
-                            });
-                        });
-                        state.write().navigate_to_modal(ModalKind::Settings);
+                        state.write().host_pwd_confirm_disconnect = false;
+                        spawn_host_action(state, "disconnectStream", "已断开当前远端连接");
                     },
-                    "确定修改并断开连接"
+                    "断开连接并继续"
                 }
             } else {
                 button {
@@ -7480,10 +7466,6 @@ fn render_host_password_modal(mut state: Signal<MatteUiState>) -> Element {
                             state.write().host_pwd_error = "请输入 8 到 128 个字符的访问密码，不能全为空白或包含控制字符。".to_string();
                             return;
                         }
-                        if host.has_password {
-                            state.write().host_pwd_confirm_disconnect = true;
-                            return;
-                        }
                         state.write().local_host_busy = true;
                         let exe = exe_path.clone();
                         let tx = tx.clone();
@@ -7493,7 +7475,7 @@ fn render_host_password_modal(mut state: Signal<MatteUiState>) -> Element {
                             let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
                                 kind: HostUpdateKind::Password,
                                 result,
-                                notice: "本机访问密码已设置",
+                                notice: if host.has_password { "本机访问密码已更新" } else { "本机访问密码已设置" },
                                 clear_passwords: true,
                             });
                         });
