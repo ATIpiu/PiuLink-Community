@@ -978,9 +978,9 @@ function modal() {
   if (state.modal !== 'settings' || scope !== 'host' || hostTab !== 'security') { hostPwdDraft = ''; hostPwdRevealed = false; }
   const mode=state.modal||'';
   const hasPendingHostApproval = !state.appStore && !!(state.hostSummary?.pendingApproval && state.hostSummary?.pendingApprovalId);
-  const overlayMode = mode === 'settings'
-    ? (hasPendingHostApproval ? 'host-approval' : '')
-    : (mode || (hasPendingHostApproval ? 'host-approval' : ''));
+  const overlayMode = hasPendingHostApproval
+    ? 'host-approval'
+    : (mode === 'settings' ? '' : mode);
   const overlayEl = $('#p-overlay');
   overlayEl.hidden = !overlayMode;
   overlayEl.className = overlayMode === 'live-stream' ? 'is-drawer-overlay' : '';

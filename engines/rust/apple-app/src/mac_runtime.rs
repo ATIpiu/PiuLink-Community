@@ -1149,7 +1149,10 @@ impl MacRuntime {
             .collect::<Vec<_>>()
             .join("~");
 
-        let is_p2p = inv.mode.as_deref() == Some("p2p") || state.host_settings.allow_public_direct;
+        let is_p2p = state.host_settings.has_password
+            && (inv.mode.as_deref() == Some("p2p")
+                || inv.mode.as_deref() == Some("direct")
+                || state.host_settings.allow_public_direct);
         let owner_for_p2p = if is_p2p {
             if same_invite {
                 if self.active_p2p_owner.is_none() {
