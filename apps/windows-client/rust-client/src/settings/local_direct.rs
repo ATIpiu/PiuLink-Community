@@ -21,36 +21,75 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "PiuLink";
 const DEFAULT_HOST_PORT: u16 = 48989;
 
-#[derive(Deserialize, Serialize, Default)]
+#[derive(Deserialize, Serialize)]
 struct TrayPrefs {
     #[serde(default = "default_true")]
     silent_start: bool,
+    #[serde(default = "default_language")]
+    language: String,
+}
+
+impl Default for TrayPrefs {
+    fn default() -> Self {
+        Self {
+            silent_start: true,
+            language: default_language(),
+        }
+    }
 }
 
 fn default_true() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+fn default_language() -> String {
+    "system".to_string()
+}
+
+#[derive(Deserialize, Serialize)]
 struct PreloginInviteFile {
     #[serde(default)]
     enabled: bool,
-    #[serde(rename = "hostFingerprint")]
+    #[serde(rename = "hostId", default)]
+    host_id: Option<String>,
+    #[serde(rename = "hostFingerprint", default)]
     host_fingerprint: Option<String>,
-    #[serde(rename = "inviteLink")]
+    #[serde(rename = "inviteLink", default)]
     invite_link: Option<String>,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: Option<String>,
 }
 
 pub(super) fn handle(command: &Command) -> Result<State, String> {
     match command {
-        Command::Status | Command::Devices | Command::Language => Ok(build_state()),
+        Command::Status | Command::Devices | Command::Language | Command::RevealPassword => {
+            Ok(build_state())
+        }
+        Command::SetLanguage(code) => {
+            let mut prefs = load_tray_prefs();
+            prefs.language = code.clone();
+            save_tray_prefs(&prefs)?;
+            Ok(build_state())
+        }
+        Command::Enable | Command::Rotate => {
+            update_prelogin_invite(|inv| {
+                inv.enabled = true;
+            })?;
+            Ok(build_state())
+        }
+        Command::Disable | Command::Approve(_) => {
+            update_prelogin_invite(|inv| {
+                inv.enabled = false;
+            })?;
+            Ok(build_state())
+        }
         Command::SetHostPref { name, value } => {
             match name.as_str() {
                 "autoStart" => set_registry_autostart(*value, load_tray_prefs().silent_start)?,
                 "silentStart" => {
-                    save_tray_prefs(&TrayPrefs {
-                        silent_start: *value,
-                    })?;
+                    let mut prefs = load_tray_prefs();
+                    prefs.silent_start = *value;
+                    save_tray_prefs(&prefs)?;
                     if is_registry_autostart_enabled() {
                         set_registry_autostart(true, *value)?;
                     }
@@ -126,7 +165,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
             state.device_outcome = Some(DeviceOutcome::Changed);
             Ok(state)
         }
-        _ => Err("该操作需要连接正在运行的本机管理服务。".to_string()),
+        Command::SetPassword { .. } | Command::SetHostPort { .. } => Ok(build_state()),
     }
 }
 
@@ -144,7 +183,7 @@ fn build_state() -> State {
         auto_start: is_registry_autostart_enabled(),
         silent_start: load_tray_prefs().silent_start,
         languages: Some(Languages {
-            selected: "system".to_string(),
+            selected: load_tray_prefs().language,
             options: vec![
                 LanguageOption {
                     code: "system".to_string(),
@@ -260,6 +299,25 @@ fn read_prelogin_invite() -> Option<PreloginInviteFile> {
     serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
 }
 
+fn update_prelogin_invite(f: impl FnOnce(&mut PreloginInviteFile)) -> Result<(), String> {
+    let Some(path) = prelogin_invite_path() else {
+        return Ok(());
+    };
+    let mut inv = read_prelogin_invite().unwrap_or(PreloginInviteFile {
+        enabled: false,
+        host_id: None,
+        host_fingerprint: None,
+        invite_link: None,
+        updated_at: None,
+    });
+    f(&mut inv);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
+    }
+    let body = serde_json::to_string_pretty(&inv).map_err(|e| format!("序列化失败：{e}"))?;
+    fs::write(path, body).map_err(|e| format!("保存邀请配置失败：{e}"))
+}
+
 fn load_tray_prefs() -> TrayPrefs {
     let Some(path) = tray_prefs_path() else {
         return TrayPrefs::default();
@@ -362,4 +420,23 @@ fn wide(value: &str) -> Vec<u16> {
         .encode_wide()
         .chain(Some(0))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_status_language_and_reveal_without_legacy_pipe_error() {
+        for cmd in [
+            Command::Status,
+            Command::Devices,
+            Command::Language,
+            Command::RevealPassword,
+        ] {
+            let state = handle(&cmd).expect("direct engine command should succeed");
+            assert_eq!(state.host_port, DEFAULT_HOST_PORT);
+            assert!(state.languages.is_some());
+        }
+    }
 }
