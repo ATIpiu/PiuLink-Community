@@ -2457,10 +2457,7 @@ mod win32_dc {
                 remaining.as_ptr(),
                 0,
                 std::ptr::null(),
-                SDC_USE_SUPPLIED_DISPLAY_CONFIG
-                    | SDC_APPLY
-                    | SDC_ALLOW_CHANGES
-                    | SDC_FORCE_MODE_ENUMERATION,
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_ALLOW_CHANGES,
             )
         };
         if app != 0 {
@@ -2809,8 +2806,7 @@ mod win32_dc {
                     SDC_USE_SUPPLIED_DISPLAY_CONFIG
                         | SDC_APPLY
                         | SDC_NO_OPTIMIZATION
-                        | SDC_ALLOW_CHANGES
-                        | SDC_FORCE_MODE_ENUMERATION,
+                        | SDC_ALLOW_CHANGES,
                 )
             };
             if app == 0 {
