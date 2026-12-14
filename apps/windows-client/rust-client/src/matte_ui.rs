@@ -673,6 +673,7 @@ struct MatteUiState {
     host_port_dirty: bool,
     host_port_error: String,
     host_action_pwd_input: String,
+    trust_pwd_target_fp: Option<String>,
     auth_devices: Vec<AuthorizedDeviceSummary>,
     auth_devices_loading: bool,
     auth_devices_error: String,
@@ -836,6 +837,7 @@ impl MatteUiState {
             host_port_dirty: false,
             host_port_error: String::new(),
             host_action_pwd_input: String::new(),
+            trust_pwd_target_fp: None,
             auth_devices: Vec::new(),
             auth_devices_loading: false,
             auth_devices_error: String::new(),
@@ -1810,6 +1812,7 @@ fn qr_svg_markup_sized(text: &str, px: u32) -> Option<String> {
 fn clear_host_passwords(s: &mut MatteUiState) {
     s.host_new_pwd_input.zeroize();
     s.host_action_pwd_input.zeroize();
+    s.trust_pwd_target_fp = None;
     s.edit_unlock_input.zeroize();
     if let Some(p) = s.pending_prompt.as_mut() {
         p.password_input.zeroize();
@@ -3929,8 +3932,16 @@ fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Element {
                                         "需确认"
                                     };
                                     let btn_label = if is_online { "断开" } else { "移除" };
+                                    let show_trust_prompt = !trusted
+                                        && state.read().trust_pwd_target_fp.as_deref() == Some(dev.fingerprint.as_str());
+                                    let fp_confirm = dev.fingerprint.clone();
+                                    let trust_pwd_val = if show_trust_prompt {
+                                        state.read().host_action_pwd_input.clone()
+                                    } else {
+                                        String::new()
+                                    };
                                     rsx! {
-                                        div { class: "p-bento-device-row",
+                                        div { class: "p-bento-device-row", style: "flex-wrap: wrap;",
                                             div { class: "p-bento-device-info",
                                                 Icon { kind: IconKind::Monitor, size: 15 }
                                                 strong { "{dev.name}" }
@@ -3948,21 +3959,27 @@ fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Element {
                                                             prompt_set_host_password_first(state, true);
                                                             return;
                                                         }
-                                                        let pwd = effective_host_action_password(&state.read());
-                                                        let (cmd, msg) = if trusted {
-                                                            ("revokeDeviceTrust", "已取消自动信任")
-                                                        } else {
-                                                            ("trustDevice", "已设为自动信任")
-                                                        };
+                                                        if !trusted {
+                                                            let mut st = state.write();
+                                                            if st.trust_pwd_target_fp.as_deref() == Some(fp_trust.as_str()) {
+                                                                st.trust_pwd_target_fp = None;
+                                                                st.host_action_pwd_input.zeroize();
+                                                            } else {
+                                                                st.trust_pwd_target_fp = Some(fp_trust.clone());
+                                                                st.host_action_pwd_input.zeroize();
+                                                                st.auth_devices_error.clear();
+                                                            }
+                                                            return;
+                                                        }
                                                         spawn_change_authorized_device(
                                                             state,
                                                             fp_trust.clone(),
-                                                            cmd,
-                                                            if pwd.is_empty() { None } else { Some(pwd) },
-                                                            msg,
+                                                            "revokeDeviceTrust",
+                                                            None,
+                                                            "已取消自动信任",
                                                         );
                                                     },
-                                                    if trusted { "取消信任" } else { "设为信任" }
+                                                    if trusted { "取消信任" } else if show_trust_prompt { "收起" } else { "设为信任" }
                                                 }
                                                 button {
                                                     r#type: "button",
@@ -3973,17 +3990,70 @@ fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Element {
                                                         if is_online {
                                                             spawn_host_action(state, "disconnectStream", "已断开当前远端连接");
                                                         } else {
-                                                            let pwd = effective_host_action_password(&state.read());
                                                             spawn_change_authorized_device(
                                                                 state,
                                                                 fp_act.clone(),
                                                                 "removeDevice",
-                                                                if pwd.is_empty() { None } else { Some(pwd) },
+                                                                None,
                                                                 "已移除该设备授权",
                                                             );
                                                         }
                                                     },
                                                     "{btn_label}"
+                                                }
+                                            }
+                                            if show_trust_prompt {
+                                                div { style: "display: flex; width: 100%; gap: 6px; margin-top: 8px; align-items: center;",
+                                                    input {
+                                                        class: "p-field",
+                                                        style: "flex: 1; min-width: 140px; height: 32px; font-size: 12px;",
+                                                        r#type: "password",
+                                                        placeholder: "输入本机访问密码以确认永久信任",
+                                                        value: "{trust_pwd_val}",
+                                                        oninput: move |e| {
+                                                            let mut st = state.write();
+                                                            st.host_action_pwd_input = e.value();
+                                                            st.auth_devices_error.clear();
+                                                        },
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "p-btn p-primary",
+                                                        style: "height: 32px; padding: 0 12px; font-size: 12px;",
+                                                        disabled: auth_loading,
+                                                        onclick: move |_| {
+                                                            let pwd = effective_host_action_password(&state.read());
+                                                            if pwd.is_empty() {
+                                                                state.write().auth_devices_error = "请输入本机访问密码以确认永久信任。".to_string();
+                                                                return;
+                                                            }
+                                                            {
+                                                                let mut st = state.write();
+                                                                st.trust_pwd_target_fp = None;
+                                                                st.host_action_pwd_input.zeroize();
+                                                            }
+                                                            spawn_change_authorized_device(
+                                                                state,
+                                                                fp_confirm.clone(),
+                                                                "trustDevice",
+                                                                Some(pwd),
+                                                                "已设为自动信任",
+                                                            );
+                                                        },
+                                                        "确认信任"
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "p-btn p-secondary",
+                                                        style: "height: 32px; padding: 0 10px; font-size: 12px;",
+                                                        onclick: move |_| {
+                                                            let mut st = state.write();
+                                                            st.trust_pwd_target_fp = None;
+                                                            st.host_action_pwd_input.zeroize();
+                                                            st.auth_devices_error.clear();
+                                                        },
+                                                        "取消"
+                                                    }
                                                 }
                                             }
                                         }
@@ -7309,7 +7379,7 @@ fn render_host_password_modal(mut state: Signal<MatteUiState>) -> Element {
         div { class: "p-modal-body",
             p { class: "p-note", style: "margin-top: 0;",
                 if host.has_password {
-                    "远端设备首次连接本机时需验证此访问密码（8 到 128 个字符）；在本机修改或重置无需旧密码。"
+                    "远端设备首次连接本机时需验证此访问密码（8 到 128 个字符）；修改或重置密码后会自动断开当前远端连接。"
                 } else {
                     "设置本机远程连接访问密码（8 到 128 个字符），设置后可用于远端连接、开启公网邀请与设为信任设备。"
                 }

@@ -1221,7 +1221,9 @@ document.addEventListener('click', event => {
       paintWorkspace();
       return;
     }
-    msg('host-paired-trust', { id: targetId });
+    trustPwdTargetId = trustPwdTargetId === targetId ? '' : targetId;
+    trustPwdDraft = '';
+    if (state.modal === 'host-trusted') modal(); else paintWorkspace();
     return;
   }
   if(action==='save-wake-mac') { msg(action,{mac:wakeMacDraft});return; }

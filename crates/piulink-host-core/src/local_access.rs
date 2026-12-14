@@ -326,6 +326,21 @@ impl HostRuntimeState {
         }
     }
 
+    /// Requires a host password to be configured AND explicitly supplied and verified.
+    /// Used when granting permanent device trust (`trustDevice`, `registerDevice(trusted=true)`).
+    fn require_verified_password(
+        &self,
+        provided: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        if !self.authority.has_password() {
+            return Err("Host password is required for this operation.".to_string());
+        }
+        let Some(pwd) = provided.filter(|p| !p.is_empty()) else {
+            return Err("Host password is required for this operation.".to_string());
+        };
+        self.authority.verify_password_checked(pwd)
+    }
+
     /// Requires a host password to be configured before exposing the host via
     /// public/P2P invite or granting trust to a device. If a password is supplied
     /// in the request, it is also verified against the configured host password.
@@ -483,7 +498,7 @@ impl HostRuntimeState {
                 let trusted = req.device_trusted.unwrap_or(false);
                 if trusted {
                     if let Err(err) =
-                        self.require_password_for_remote_exposure(req.password.as_deref())
+                        self.require_verified_password(req.password.as_deref())
                     {
                         return WireReply::err(err);
                     }
@@ -501,7 +516,7 @@ impl HostRuntimeState {
             "trustDevice" | "revokeDeviceTrust" | "removeDevice" => {
                 if req.command == "trustDevice" {
                     if let Err(err) =
-                        self.require_password_for_remote_exposure(req.password.as_deref())
+                        self.require_verified_password(req.password.as_deref())
                     {
                         return WireReply::err(err);
                     }
@@ -556,6 +571,12 @@ impl HostRuntimeState {
                 if let Err(err) = res {
                     return WireReply::err(err.to_string());
                 }
+                // Resetting or changing the host password must disconnect any active stream session.
+                if self.allow_shell_launch {
+                    let admin_port = self.config.derived_ports().admin;
+                    let _ = crate::stream_admin::close_active_app(Some(admin_port), None);
+                }
+                self.active_stream_count = 0;
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
             "clearPassword" => {
@@ -2086,9 +2107,25 @@ mod tests {
         pub_on2.public_enabled = Some(true);
         assert!(rt.handle_request(pub_on2).state.unwrap().public_enabled);
 
+        // trustDevice MUST require explicit password verification even after password is set.
+        let mut trust_no_pwd = WireRequest::simple("trustDevice");
+        trust_no_pwd.device_fingerprint = Some(fp.clone());
+        assert_eq!(
+            rt.handle_request(trust_no_pwd).error.as_deref(),
+            Some("Host password is required for this operation.")
+        );
+
         let mut trust_ok = WireRequest::simple("trustDevice");
         trust_ok.device_fingerprint = Some(fp.clone());
+        trust_ok.password = Some("SafeHostPass123!".into());
         assert!(rt.handle_request(trust_ok).error.is_none());
+
+        // Resetting host password clears active stream count (disconnects active sessions).
+        rt.active_stream_count = 1;
+        let mut reset_pwd = WireRequest::simple("setPassword");
+        reset_pwd.new_password = Some("SafeHostPass456!".into());
+        assert!(rt.handle_request(reset_pwd).error.is_none());
+        assert_eq!(rt.active_stream_count, 0);
 
         // Explicitly providing a wrong password still fails.
         let mut bad_pub = WireRequest::simple("setPublic");
