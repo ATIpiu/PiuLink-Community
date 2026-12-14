@@ -60,9 +60,9 @@ impl P2pRendezvousRunner {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        // Never block the macOS UI thread waiting for an in-flight curl request;
+        // detach the background thread so it exits promptly when its current call finishes.
+        let _ = self.handle.take();
     }
 }
 
@@ -96,22 +96,142 @@ fn read_host_cert_base64(profile_dir: &PathBuf) -> Option<String> {
     }
 }
 
-fn curl_post_json(
+struct DirectBypassCache {
+    phys_iface: Option<String>,
+    host: String,
+    port: u16,
+    resolved_ip: Option<String>,
+    resolved_at: Option<Instant>,
+}
+
+impl DirectBypassCache {
+    fn from_base_url(url: &str) -> Self {
+        let (host, port) = parse_https_host_port(url).unwrap_or(("atipiu.org".into(), 8443));
+        Self {
+            phys_iface: detect_physical_default_interface(),
+            host,
+            port,
+            resolved_ip: None,
+            resolved_at: None,
+        }
+    }
+
+    fn resolve_override(&mut self) -> Option<(String, String)> {
+        let iface = self.phys_iface.clone()?;
+        let stale = self
+            .resolved_at
+            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .unwrap_or(true);
+        if stale || self.resolved_ip.is_none() {
+            if let Some(ip) = resolve_ipv4_via_doh(&iface, &self.host) {
+                self.resolved_ip = Some(ip);
+                self.resolved_at = Some(Instant::now());
+            }
+        }
+        let ip = self.resolved_ip.clone()?;
+        Some((iface, format!("{}:{}:{}", self.host, self.port, ip)))
+    }
+
+    fn invalidate(&mut self) {
+        self.resolved_ip = None;
+        self.resolved_at = None;
+        self.phys_iface = detect_physical_default_interface();
+    }
+}
+
+fn parse_https_host_port(url: &str) -> Option<(String, u16)> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split('/').next()?;
+    if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p.parse::<u16>().ok()?;
+        Some((h.to_string(), port))
+    } else {
+        Some((authority.to_string(), 443))
+    }
+}
+
+fn detect_physical_default_interface() -> Option<String> {
+    let out = Command::new("/sbin/route")
+        .args(["-n", "get", "default"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(iface) = trimmed.strip_prefix("interface:") {
+            let name = iface.trim();
+            if !name.is_empty() && !name.starts_with("utun") && !name.starts_with("tun") {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_ipv4_via_doh(iface: &str, host: &str) -> Option<String> {
+    let doh_url = format!("https://223.5.5.5/resolve?name={host}&type=A");
+    let out = Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "--noproxy",
+            "*",
+            "--interface",
+            iface,
+            "--connect-timeout",
+            "4",
+            "--max-time",
+            "5",
+            "-H",
+            "accept: application/dns-json",
+            &doh_url,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let answers = val.get("Answer")?.as_array()?;
+    for ans in answers {
+        if ans.get("type").and_then(|v| v.as_u64()) == Some(1) {
+            if let Some(ip) = ans.get("data").and_then(|v| v.as_str()) {
+                let ip = ip.trim();
+                if !ip.is_empty() && !ip.starts_with("198.18.") && !ip.starts_with("198.19.") {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn curl_post_json_once(
     url: &str,
     owner: &str,
-    body: &Value,
+    payload: &str,
     extra_headers: &[(&str, &str)],
     timeout_secs: u64,
+    bypass: Option<(&str, &str)>,
 ) -> Option<(u16, String)> {
-    let payload = serde_json::to_string(body).ok()?;
     let mut cmd = Command::new("/usr/bin/curl");
     cmd.arg("-sS")
         .arg("--http1.1")
         .arg("--connect-timeout")
         .arg("8")
         .arg("--max-time")
-        .arg(timeout_secs.to_string())
-        .arg("-X")
+        .arg(timeout_secs.to_string());
+    if let Some((iface, resolve_entry)) = bypass {
+        cmd.arg("--noproxy")
+            .arg("*")
+            .arg("--interface")
+            .arg(iface)
+            .arg("--resolve")
+            .arg(resolve_entry);
+    }
+    cmd.arg("-X")
         .arg("POST")
         .arg("-H")
         .arg(format!("Authorization: Bearer {owner}"))
@@ -133,6 +253,31 @@ fn curl_post_json(
     let (body_part, status_part) = text.rsplit_once("\n__STATUS:")?;
     let code = status_part.trim().parse::<u16>().ok()?;
     Some((code, body_part.to_owned()))
+}
+
+fn curl_post_json(
+    url: &str,
+    owner: &str,
+    body: &Value,
+    extra_headers: &[(&str, &str)],
+    timeout_secs: u64,
+    bypass_cache: &mut DirectBypassCache,
+) -> Option<(u16, String)> {
+    let payload = serde_json::to_string(body).ok()?;
+    if let Some((iface, resolve_entry)) = bypass_cache.resolve_override() {
+        if let Some(res) = curl_post_json_once(
+            url,
+            owner,
+            &payload,
+            extra_headers,
+            timeout_secs,
+            Some((&iface, &resolve_entry)),
+        ) {
+            return Some(res);
+        }
+        bypass_cache.invalidate();
+    }
+    curl_post_json_once(url, owner, &payload, extra_headers, timeout_secs, None)
 }
 
 fn b64_decode_bytes(b64: &str) -> Option<Vec<u8>> {
@@ -231,6 +376,7 @@ fn run_loop(
     };
     let publish_url = format!("{base}v1/publish");
     let poll_url = format!("{base}v2/host");
+    let mut bypass_cache = DirectBypassCache::from_base_url(&base);
     let mut last_publish = Instant::now() - Duration::from_secs(60);
     let mut active_children: Vec<(Child, Option<ChildStdin>)> = Vec::new();
     let mut seen_offers: Vec<String> = Vec::new();
@@ -244,7 +390,7 @@ fn run_loop(
 
         if last_publish.elapsed() >= Duration::from_secs(30) {
             let body = json!({ "hostId": host_id, "addresses": [] });
-            match curl_post_json(&publish_url, &owner, &body, &[], 12) {
+            match curl_post_json(&publish_url, &owner, &body, &[], 12, &mut bypass_cache) {
                 Some((code, _)) if (200..300).contains(&code) => {
                     last_publish = Instant::now();
                 }
@@ -266,7 +412,9 @@ fn run_loop(
             ("Prefer", "wait=2"),
             ("X-PiuLink-Public-Direct", "enabled"),
         ];
-        if let Some((200, text)) = curl_post_json(&poll_url, &owner, &poll_body, &headers, 12) {
+        if let Some((200, text)) =
+            curl_post_json(&poll_url, &owner, &poll_body, &headers, 12, &mut bypass_cache)
+        {
             if let Ok(job) = serde_json::from_str::<DirectoryJob>(&text) {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
