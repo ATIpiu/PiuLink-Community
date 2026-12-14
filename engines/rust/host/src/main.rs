@@ -641,8 +641,8 @@ impl Host {
             "/launch" | "/resume" => {
                 let client = owner.context("unpaired launch")?;
                 let resume = path == "/resume";
-                let prepared_display = self.gate.is_some();
-                let start = |output: Option<String>| {
+                let start = |output: Option<String>, shared: bool| {
+                    let prepared_display = self.gate.is_some() && !shared;
                     ensure!(self.identity.authorized(client)?, "pairing revoked");
                     let settings = &self.catalog.video;
                     let output = output.or_else(|| settings.output.as_deref().and_then(|name| {
@@ -678,19 +678,19 @@ impl Host {
                     )
                 };
                 let confirmed = match &self.gate {
-                    Some(gate) => gate.launch_checked(
+                    Some(gate) => gate.launch_checked_with_share(
                         q.get("piulinkprepared"),
                         client,
                         peer,
                         q.get("mode"),
-                        |output| {
-                            start(output).and_then(|pending| {
+                        |output, shared| {
+                            start(output, shared).and_then(|pending| {
                                 pending.map(session::Launch::wait).transpose()
                             })
                         },
                     ),
                     None => Some(
-                        start(None).and_then(|pending| {
+                        start(None, false).and_then(|pending| {
                             pending.map(session::Launch::wait).transpose()
                         }),
                     ),

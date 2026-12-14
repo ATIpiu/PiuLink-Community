@@ -710,6 +710,27 @@ pub fn prepare_display_lease(
     output_name: Option<&str>,
     mode: Option<&str>,
 ) -> Result<()> {
+    let _ = prepare_display_lease_shared(
+        expected_spki_upper,
+        request_id,
+        peer_fp_upper,
+        ready,
+        output_name,
+        mode,
+        false,
+    )?;
+    Ok(())
+}
+
+pub fn prepare_display_lease_shared(
+    expected_spki_upper: Option<&str>,
+    request_id: &str,
+    peer_fp_upper: &str,
+    ready: bool,
+    output_name: Option<&str>,
+    mode: Option<&str>,
+    shared: bool,
+) -> Result<bool> {
     let auth_header = auth_header_from_credentials()?;
     let mut body = serde_json::json!({
         "requestId": request_id.to_ascii_lowercase(),
@@ -717,6 +738,9 @@ pub fn prepare_display_lease(
         "ready": ready,
     });
     if let Some(obj) = body.as_object_mut() {
+        if shared {
+            obj.insert("shared".to_string(), serde_json::json!(true));
+        }
         if let Some(out) = output_name.filter(|s| !s.is_empty()) {
             obj.insert("output".to_string(), serde_json::json!(out));
         }
@@ -724,13 +748,17 @@ pub fn prepare_display_lease(
             obj.insert("mode".to_string(), serde_json::json!(m));
         }
     }
-    post_admin_json(
+    let val = post_admin_json_response(
         STREAM_ADMIN_PORT,
         expected_spki_upper,
         &auth_header,
         "/api/piulink/prepared",
         &body,
-    )
+    )?;
+    Ok(val
+        .get("joinedShared")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false))
 }
 
 #[cfg(test)]

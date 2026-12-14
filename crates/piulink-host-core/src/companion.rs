@@ -1411,28 +1411,61 @@ fn handle_http_request<S: Read + Write>(
 
             let host_fp = Some(ctx.host_fingerprint.as_str());
             if let Some(fp) = peer_fp {
+                let wants_managed_vdd = req.enable_virtual_display.unwrap_or(false)
+                    || req
+                        .display_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID));
+                let allow_shared = !req.exclusive_display.unwrap_or(false) && !wants_managed_vdd;
                 let _ = crate::stream_admin::arm_stream_launch(host_fp, &request_id, fp, peer_ip);
-                if let Err(err) = crate::stream_admin::prepare_display_lease(
+                let mut joined_shared = false;
+                match crate::stream_admin::prepare_display_lease_shared(
                     host_fp,
                     &request_id,
                     fp,
                     false,
                     None,
                     mode_str.as_deref(),
+                    allow_shared,
                 ) {
-                    if err.to_string().contains("409") {
-                        return write_json_response(
-                            reader.into_inner(),
-                            409,
-                            &serde_json::json!({"error": "stream_active", "retrySamePermit": true}),
-                        );
+                    Ok(joined) => {
+                        joined_shared = joined;
+                    }
+                    Err(err) => {
+                        if err.to_string().contains("409") {
+                            return write_json_response(
+                                reader.into_inner(),
+                                409,
+                                &serde_json::json!({"error": "stream_active", "retrySamePermit": true}),
+                            );
+                        }
                     }
                 }
-                let wants_managed_vdd = req.enable_virtual_display.unwrap_or(false)
-                    || req
-                        .display_id
-                        .as_deref()
-                        .is_some_and(|id| id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID));
+                if joined_shared {
+                    let _ = crate::stream_admin::prepare_display_lease_shared(
+                        host_fp,
+                        &request_id,
+                        fp,
+                        true,
+                        None,
+                        mode_str.as_deref(),
+                        true,
+                    );
+                    let selected_display_id = ctx
+                        .selected_display_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_default();
+                    let body = serde_json::json!({
+                        "status": "ready",
+                        "requestId": request_id,
+                        "expiresAt": utc_rfc3339_plus_secs(45),
+                        "selectedDisplayId": selected_display_id,
+                        "joinedShared": true,
+                    });
+                    return write_json_response(reader.into_inner(), 200, &body);
+                }
                 if wants_managed_vdd {
                     let _ = crate::stream_admin::virtual_display_enable(host_fp, &request_id, fp);
                     if !has_available_mttvdd_target() {

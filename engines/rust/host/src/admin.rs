@@ -29,6 +29,7 @@ struct DisplayLease {
     owner: [u8; 32],
     mode: String,
     ready: bool,
+    shared: bool,
     expires: Instant,
 }
 
@@ -128,12 +129,14 @@ impl Gate {
             .as_ref()
             .filter(|_| ready && same_id)
             .map_or(now + Duration::from_secs(45), |l| l.expires);
+        let shared = obj["shared"] == true && output.is_none();
         grants.display = Some(DisplayLease {
             output: output.map(str::to_owned),
             id: id.to_ascii_lowercase(),
             owner,
             mode: mode.into(),
             ready,
+            shared,
             expires,
         });
         Ok(PrepareOutcome::Ready)
@@ -160,7 +163,18 @@ impl Gate {
         mode: Option<&String>,
         start: impl FnOnce(Option<String>) -> std::result::Result<Option<T>, E>,
     ) -> Option<std::result::Result<Option<T>, E>> {
-        let (permit, display, output) = {
+        self.launch_checked_with_share(id, cert, address, mode, |output, _shared| start(output))
+    }
+
+    pub fn launch_checked_with_share<T, E>(
+        &self,
+        id: Option<&String>,
+        cert: &[u8],
+        address: HostAddress,
+        mode: Option<&String>,
+        start: impl FnOnce(Option<String>, bool) -> std::result::Result<Option<T>, E>,
+    ) -> Option<std::result::Result<Option<T>, E>> {
+        let (permit, display, output, shared) = {
             let mut grants = self.0.lock().unwrap();
             let owner = <[u8; 32]>::from(Sha256::digest(cert));
             let now = Instant::now();
@@ -188,9 +202,10 @@ impl Gate {
             let permit = grants.permit.take()?;
             let display = grants.display.take()?;
             let output = display.output.clone();
-            (permit, display, output)
+            let shared = display.shared;
+            (permit, display, output, shared)
         };
-        let outcome = start(output);
+        let outcome = start(output, shared);
         if !matches!(outcome, Ok(Some(_))) {
             let mut grants = self.0.lock().unwrap();
             if grants.permit.is_none() {
@@ -811,16 +826,28 @@ fn handle<R: BufRead>(
                 }),
             )
                 .into());
-        } else if let PrepareOutcome::Conflict(reason) =
-            gate.prepare(&obj, || host.sessions.display_busy(&owner))?
-        {
-            eprintln!("Host admin /api/piulink/prepared returned 409: {reason}");
-            return Ok((409, json!({"status":false,"error":"stream_active","detail":reason})).into());
+        } else {
+            let joined_shared = obj["shared"] == true && host.sessions.can_share_desktop();
+            if let PrepareOutcome::Conflict(reason) = gate.prepare(&obj, || {
+                if joined_shared {
+                    false
+                } else {
+                    host.sessions.display_busy(&owner)
+                }
+            })? {
+                eprintln!("Host admin /api/piulink/prepared returned 409: {reason}");
+                return Ok((409, json!({"status":false,"error":"stream_active","detail":reason})).into());
+            }
+            return Ok((
+                200,
+                json!({
+                    "status": true,
+                    "output": obj["output"].as_str().unwrap_or(""),
+                    "joinedShared": joined_shared,
+                }),
+            )
+                .into());
         }
-        return Ok((
-            200,
-            json!({"status":true,"output":obj["output"].as_str().unwrap_or("")}),
-        ).into());
     }
     match get("action")? {
         "arm" => gate.arm(

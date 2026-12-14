@@ -504,7 +504,7 @@ impl Sessions {
                 return None;
             };
             if prepared_display
-                || launch.is_some()
+                || launch.is_some_and(|app| !app.desktop_only)
                 || retained.as_ref().is_some_and(|app| app.owner != owner)
                 || registry.active().any(|s| {
                     !s.playing.load(Ordering::Acquire) || s.stop.flag().load(Ordering::Acquire)
@@ -988,6 +988,29 @@ impl Sessions {
 
     pub fn is_stopping(&self) -> bool {
         self.registry.lock().unwrap().stopping
+    }
+
+    pub fn can_share_desktop(&self) -> bool {
+        let state = self.registry.lock().unwrap();
+        if state.stopping || state.launching {
+            return false;
+        }
+        let Some(current) = state.active().next() else {
+            return false;
+        };
+        if state
+            .application
+            .as_ref()
+            .is_some_and(|a| !a.done.load(Ordering::Acquire))
+        {
+            return false;
+        }
+        if state.active().any(|s| {
+            !s.playing.load(Ordering::Acquire) || s.stop.flag().load(Ordering::Acquire)
+        }) {
+            return false;
+        }
+        current.desktop.as_ref().and_then(Weak::upgrade).is_some()
     }
 
     pub fn display_busy(&self, owner: &[u8; 32]) -> bool {
