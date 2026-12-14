@@ -941,17 +941,26 @@ impl Capture {
                 DesktopSource::Gdi { .. } => None,
             };
             let has_later_source = source_idx + 1 < sources.len();
-            let max_attempts = if secure_desktop && has_later_source && !matches!(capture_source, DesktopSource::Gdi { .. }) {
-                3
+            let max_attempts = if has_later_source && !matches!(capture_source, DesktopSource::Gdi { .. }) {
+                if secure_desktop || matches!(capture_source, DesktopSource::Native { .. }) {
+                    3
+                } else {
+                    1
+                }
             } else {
                 1
             };
             for attempt in 0..max_attempts {
                 if attempt > 0 {
-                    if deadline.is_some_and(|end| end.saturating_duration_since(Instant::now()) <= Duration::from_millis(2000)) {
+                    let min_remaining = if secure_desktop {
+                        Duration::from_millis(2000)
+                    } else {
+                        Duration::from_millis(1200)
+                    };
+                    if deadline.is_some_and(|end| end.saturating_duration_since(Instant::now()) <= min_remaining) {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(200));
+                    thread::sleep(Duration::from_millis(if secure_desktop { 200 } else { 150 }));
                 }
                 for input in preferred.clone().into_iter().chain([EncoderInput::Standard]) {
                     ensure!(
@@ -1779,6 +1788,11 @@ pub fn stream(
     let mut last = crate::session_timeout::Deadline::at(session_started, ping_timeout);
     let mut received_frame = Instant::now();
     let mut last_desktop_check = Instant::now();
+    let mut gdi_fallback_since: Option<Instant> = None;
+    let mut last_gdi_upgrade_attempt: Option<Instant> = None;
+    let mut gdi_upgrade_attempts: u8 = 0;
+    let mut last_cursor_shape_check = Instant::now();
+    let mut last_sent_cursor_shape: Option<u32> = None;
     let epoch = Instant::now();
     let loop_timer = crate::network_send::Timer::open()?;
     let sender = Sender {
@@ -2042,6 +2056,11 @@ pub fn stream(
                     mode = next_mode;
                     refresh = Refresh::default();
                     *capture = next;
+                    if !matches!(capture.source, DesktopSource::Gdi { .. }) {
+                        gdi_fallback_since = None;
+                        last_gdi_upgrade_attempt = None;
+                        gdi_upgrade_attempts = 0;
+                    }
                     input.select_target(target)?;
                     received_frame = Instant::now();
                     if capture_generation != display_generation {
@@ -2059,7 +2078,56 @@ pub fn stream(
                     crate::display_power::wake();
                     let _ = crate::secure_input_client::wake_display();
                     capture_recovery.schedule(&live, Instant::now() + Duration::from_secs(8), true)?;
+                } else if !now_secure
+                    && first_sent
+                    && capture.output_id.is_some()
+                    && matches!(capture.source, DesktopSource::Gdi { .. })
+                {
+                    let entered = *gdi_fallback_since.get_or_insert_with(Instant::now);
+                    let backoff = match gdi_upgrade_attempts {
+                        0 => Duration::from_millis(1500),
+                        1 => Duration::from_secs(3),
+                        _ => Duration::from_secs(6),
+                    };
+                    if gdi_upgrade_attempts < 3
+                        && entered.elapsed() >= Duration::from_millis(1500)
+                        && last_gdi_upgrade_attempt
+                            .is_none_or(|prev| prev.elapsed() >= backoff)
+                    {
+                        gdi_upgrade_attempts += 1;
+                        last_gdi_upgrade_attempt = Some(Instant::now());
+                        eprintln!(
+                            "Attempting GPU capture upgrade out of GDI fallback (attempt {}/3)",
+                            gdi_upgrade_attempts
+                        );
+                        let _ = capture_recovery.schedule(
+                            &live,
+                            Instant::now() + Duration::from_secs(6),
+                            false,
+                        );
+                    }
+                } else if !matches!(capture.source, DesktopSource::Gdi { .. }) {
+                    gdi_fallback_since = None;
+                    last_gdi_upgrade_attempt = None;
+                    gdi_upgrade_attempts = 0;
                 }
+            }
+            if connected
+                && first_sent
+                && mode.control_v13
+                && !cursor::visible()
+                && last_cursor_shape_check.elapsed() >= Duration::from_millis(33)
+            {
+                last_cursor_shape_check = Instant::now();
+                let shape = cursor::current_shape();
+                if last_sent_cursor_shape != Some(shape) {
+                    if rates.reply(5, shape, &control, key).is_ok() {
+                        control.flush();
+                        last_sent_cursor_shape = Some(shape);
+                    }
+                }
+            } else if cursor::visible() {
+                last_sent_cursor_shape = None;
             }
             if capture_generation != display_generation {
                 capture_recovery.schedule(&live, Instant::now() + Duration::from_secs(8), true)?;

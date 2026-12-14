@@ -12,7 +12,8 @@ use crate::display_topology::{
     capture_desktop_mode, disable_display, ensure_physical_display_not_undersized,
     enter_super_screen_with_preexisting, finalize_physical_return, get_display_scale,
     has_available_mttvdd_target, has_available_virtual_target, prepare_physical_return,
-    resize_display_mode, should_teardown_virtual_on_super_screen_exit, validate_selection_request,
+    resize_display_mode, should_teardown_virtual_on_super_screen_exit,
+    snapshot_physical_recovery_if_missing, validate_selection_request,
     DisplaySelectionRequest, MANAGED_VIRTUAL_DISPLAY_ID,
 };
 use crate::file_transfer::{FileTransferManager, FileTransferPairResponse};
@@ -1940,6 +1941,7 @@ fn handle_http_request<S: Read + Write>(
                     }
                 }
                 "extend-virtual" => {
+                    snapshot_physical_recovery_if_missing(ctx.recovery.as_ref());
                     let vdd = inspect_vdd(None);
                     let via_admin = peer_fp.is_some_and(|fp| {
                         crate::stream_admin::virtual_display_enable(host_fp, &cmd.session_id, fp)

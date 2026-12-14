@@ -128,61 +128,51 @@ impl Inventory {
 
     fn parse(input: &[u8]) -> Result<Self, String> {
         let mut result: Self = parse(input)?;
-        let distinct = |length, count| length == count;
-        if result.displays.is_empty()
-            || !distinct(
-                result.displays.len(),
-                result
-                    .displays
-                    .iter()
-                    .map(|display| display.device_id.to_ascii_lowercase())
-                    .collect::<HashSet<_>>()
-                    .len(),
-            )
-            || !distinct(
-                result.virtual_resolutions.len(),
-                result
-                    .virtual_resolutions
-                    .iter()
-                    .collect::<HashSet<_>>()
-                    .len(),
-            )
-            || !distinct(
-                result.virtual_refresh_rates.len(),
-                result
-                    .virtual_refresh_rates
-                    .iter()
-                    .collect::<HashSet<_>>()
-                    .len(),
-            )
-            || result.displays.iter().any(|display| {
-                display.device_id.trim().is_empty()
-                    || !matches!(
-                        (display.width, display.height),
-                        (None, None) | (Some(100..=99999), Some(100..=99999))
-                    )
-                    || display.scale_percent.is_some_and(|value| !scale(value))
-                    || display.scale_options.as_ref().is_some_and(|values| {
-                        values.iter().any(|value| !scale(*value))
-                            || !distinct(values.len(), values.iter().collect::<HashSet<_>>().len())
-                    })
-                    || display.modes.as_ref().is_some_and(|modes| {
-                        modes.iter().any(|mode| {
-                            mode.width < 100 || mode.height < 100 || !(10..=480).contains(&mode.fps)
-                        })
-                    })
-            })
-            || result.virtual_resolutions.iter().any(|size| {
-                !(100..=99999).contains(&size.width) || !(100..=99999).contains(&size.height)
-            })
-            || result
-                .virtual_refresh_rates
-                .iter()
-                .any(|rate| !(10..=480).contains(rate))
-        {
+        // Deduplicate & sanitize display inventory gracefully so unusual monitor modes
+        // (e.g. 24Hz cinema modes, 540Hz esports panels, custom DPI, or sleeping 0x0 outputs)
+        // never block connection with "Host 屏幕数据格式不受支持".
+        let mut seen_displays = HashSet::new();
+        result.displays.retain(|d| {
+            !d.device_id.trim().is_empty()
+                && seen_displays.insert(d.device_id.to_ascii_lowercase())
+        });
+        if result.displays.is_empty() {
             return Err("Host 屏幕数据格式不受支持，请更新 Host。".into());
         }
+        let mut seen_res = HashSet::new();
+        result.virtual_resolutions.retain(|size| {
+            (100..=99999).contains(&size.width)
+                && (100..=99999).contains(&size.height)
+                && seen_res.insert((size.width, size.height))
+        });
+        let mut seen_rates = HashSet::new();
+        result
+            .virtual_refresh_rates
+            .retain(|rate| (10..=1000).contains(rate) && seen_rates.insert(*rate));
         for display in &mut result.displays {
+            if !matches!(
+                (display.width, display.height),
+                (Some(100..=99999), Some(100..=99999))
+            ) {
+                display.width = None;
+                display.height = None;
+            }
+            if display.scale_percent.is_some_and(|value| !scale(value)) {
+                display.scale_percent = None;
+            }
+            if let Some(values) = display.scale_options.as_mut() {
+                let mut seen_scales = HashSet::new();
+                values.retain(|value| scale(*value) && seen_scales.insert(*value));
+            }
+            if let Some(modes) = display.modes.as_mut() {
+                let mut seen_modes = HashSet::new();
+                modes.retain(|mode| {
+                    mode.width >= 100
+                        && mode.height >= 100
+                        && (10..=1000).contains(&mode.fps)
+                        && seen_modes.insert(*mode)
+                });
+            }
             if display.name.trim().is_empty() {
                 display.name = format!("Display {}", u64::from(display.capture_index) + 1);
             }

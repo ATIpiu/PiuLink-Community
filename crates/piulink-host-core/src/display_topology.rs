@@ -769,7 +769,12 @@ pub fn capture_desktop_mode(windows_name: &str) -> Result<DesktopModeSnapshot> {
         };
 
         let mut mode_set: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
-        mode_set.insert((current.dmPelsWidth, current.dmPelsHeight, cur_fps));
+        if current.dmPelsWidth >= 100
+            && current.dmPelsHeight >= 100
+            && (30..=480).contains(&cur_fps)
+        {
+            mode_set.insert((current.dmPelsWidth, current.dmPelsHeight, cur_fps));
+        }
         let mut idx = 0u32;
         loop {
             let mut cand: DEVMODEW = unsafe { std::mem::zeroed() };
@@ -781,7 +786,7 @@ pub fn capture_desktop_mode(windows_name: &str) -> Result<DesktopModeSnapshot> {
             if cand.dmBitsPerPel >= 32
                 && cand.dmPelsWidth >= 640
                 && cand.dmPelsHeight >= 360
-                && cand.dmDisplayFrequency >= 15
+                && (30..=480).contains(&cand.dmDisplayFrequency)
             {
                 mode_set.insert((cand.dmPelsWidth, cand.dmPelsHeight, cand.dmDisplayFrequency));
             }
@@ -1740,6 +1745,68 @@ pub fn teardown_virtual_display(host_fp: Option<&str>) -> bool {
     }
 }
 
+/// Snapshots the current physical display topology (modes, primary hardware path, DPI scales,
+/// and window placements) into `journal` if no pending recovery entry exists yet.
+/// Used before enabling a virtual extension display (`extend-virtual`) so closing it later
+/// restores exact physical resolutions (e.g. 4K) and DPI scales.
+pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJournal>) {
+    let Some(j) = journal else {
+        return;
+    };
+    if j.load_pending().is_some() {
+        return;
+    }
+    let displays_before = enumerate_displays();
+    let vdd_before = inspect_vdd(None);
+    let mut physical_displays_sorted: Vec<_> = displays_before
+        .iter()
+        .filter(|d| !d.is_virtual)
+        .collect();
+    physical_displays_sorted.sort_by_key(|d| !d.is_primary);
+    let physical: Vec<String> = physical_displays_sorted
+        .iter()
+        .map(|d| d.windows_name.clone())
+        .collect();
+    if physical.is_empty() {
+        return;
+    }
+    let placements = capture_window_placements();
+    let scales: Vec<(String, u32)> = displays_before
+        .iter()
+        .filter(|d| !d.is_virtual && !d.windows_name.is_empty())
+        .filter_map(|d| {
+            get_display_scale(&d.windows_name).map(|s| (d.windows_name.clone(), s.current_percent))
+        })
+        .collect();
+    #[cfg(windows)]
+    let (primary_monitor_path, monitor_scales) = {
+        let primary_win = physical_displays_sorted
+            .iter()
+            .find(|d| d.is_primary)
+            .map(|d| d.windows_name.as_str());
+        win32_dc::capture_hardware_monitor_scales_impl(primary_win)
+    };
+    #[cfg(not(windows))]
+    let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
+        (None, Vec::new());
+    let monitor_modes = capture_physical_monitor_modes(&displays_before);
+    let _ = j.begin_session_with_hardware_details(
+        physical,
+        false,
+        placements,
+        if vdd_before.installed {
+            Some(false)
+        } else {
+            None
+        },
+        scales,
+        true,
+        primary_monitor_path,
+        monitor_scales,
+        monitor_modes,
+    );
+}
+
 /// Step 3 of zero-disconnect physical return (called ONLY AFTER `live_switch_capture` succeeds):
 /// Detaches/disables the virtual display if `teardown_virtual` is true, restores saved primary
 /// monitor + DPI scales + window placements from `pending`, and clears `journal`.
@@ -1751,9 +1818,19 @@ pub fn finalize_physical_return(
 ) {
     if teardown_virtual {
         let _ = teardown_virtual_display(host_fp);
+        // Allow Windows PnP/CCD to finish settling after virtual display removal before
+        // restoring saved physical resolutions, primary monitor, and DPI scales.
+        std::thread::sleep(std::time::Duration::from_millis(350));
     }
     if let Some(entry) = pending {
         let _ = restore_primary_scales_and_windows(entry);
+        // Re-verify saved physical monitor modes once after PnP settle in case Windows
+        // applied a cached lower-resolution CCD mode (e.g. 1920x1080 on a 4K display) late.
+        #[cfg(windows)]
+        if teardown_virtual && !entry.monitor_modes.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let _ = restore_saved_monitor_modes_impl(&entry.monitor_modes);
+        }
         if let Some(j) = journal {
             let _ = j.clear();
         }

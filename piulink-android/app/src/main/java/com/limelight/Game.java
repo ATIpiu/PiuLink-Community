@@ -183,6 +183,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private boolean cursorVisible = false;
     private boolean touchCursorAck, touchCursorActive, touchPointerKnown;
     private float touchPointerX = .5f, touchPointerY = .5f;
+    private int hostCursorShape = 0;
     private android.widget.ImageView touchCursor;
     private final Handler cursorHandler = new Handler(Looper.getMainLooper());
     private int cursorUpdateGeneration;
@@ -2975,9 +2976,144 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     private void drawTouchPointer() {
         if (touchCursor == null || !touchCursorActive || !touchPointerKnown) return;
-        touchCursor.setX(streamView.getX() + streamView.getWidth() * streamView.getScaleX() * touchPointerX);
-        touchCursor.setY(streamView.getY() + streamView.getHeight() * streamView.getScaleY() * touchPointerY);
+        if (hostCursorShape == 13) {
+            touchCursor.setVisibility(View.GONE);
+            return;
+        }
+        float px = streamView.getX() + streamView.getWidth() * streamView.getScaleX() * touchPointerX;
+        float py = streamView.getY() + streamView.getHeight() * streamView.getScaleY() * touchPointerY;
+        if (hostCursorShape != 0 && hostCursorShape != 2) {
+            float sx = touchCursor.getScaleX();
+            float sy = touchCursor.getScaleY();
+            px -= (touchCursor.getWidth() * sx) * 0.5f;
+            py -= (touchCursor.getHeight() * sy) * 0.5f;
+        }
+        touchCursor.setX(px);
+        touchCursor.setY(py);
         touchCursor.setVisibility(View.VISIBLE);
+    }
+
+    private void applyHostCursorShape(int shape) {
+        if (shape < 0) shape = 0;
+        if (shape == hostCursorShape) return;
+        hostCursorShape = shape;
+        if (inputCaptureProvider != null) {
+            inputCaptureProvider.setCursorShape(shape);
+        }
+        if (touchCursor != null) {
+            if (shape == 0) {
+                touchCursor.setImageResource(R.drawable.ic_touchpad_pointer);
+            } else if (shape == 13) {
+                touchCursor.setVisibility(View.GONE);
+                return;
+            } else {
+                touchCursor.setImageDrawable(createTouchCursorDrawable(shape));
+            }
+            if (touchCursorActive && touchPointerKnown) {
+                drawTouchPointer();
+            }
+        }
+    }
+
+    private android.graphics.drawable.Drawable createTouchCursorDrawable(final int shape) {
+        return new android.graphics.drawable.Drawable() {
+            private final android.graphics.Paint outline = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Paint fill = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            {
+                outline.setColor(0xFF101418);
+                outline.setStyle(android.graphics.Paint.Style.STROKE);
+                outline.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                outline.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+                fill.setColor(0xFFFFFFFF);
+                fill.setStyle(android.graphics.Paint.Style.STROKE);
+                fill.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                fill.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+            }
+
+            private void drawDoubleArrow(android.graphics.Canvas c, float cx, float cy, float dx, float dy, float head, android.graphics.Paint p) {
+                float x1 = cx - dx, y1 = cy - dy;
+                float x2 = cx + dx, y2 = cy + dy;
+                c.drawLine(x1, y1, x2, y2, p);
+                float len = (float) Math.hypot(dx, dy);
+                if (len < 1e-3f) return;
+                float ux = dx / len, uy = dy / len;
+                float px = -uy, py = ux;
+                c.drawLine(x1, y1, x1 + (ux + px) * head, y1 + (uy + py) * head, p);
+                c.drawLine(x1, y1, x1 + (ux - px) * head, y1 + (uy - py) * head, p);
+                c.drawLine(x2, y2, x2 - (ux + px) * head, y2 - (uy + py) * head, p);
+                c.drawLine(x2, y2, x2 - (ux - px) * head, y2 - (uy - py) * head, p);
+            }
+
+            private void drawShape(android.graphics.Canvas c, float w, float h, android.graphics.Paint p) {
+                float cx = w * 0.5f, cy = h * 0.5f;
+                float r = Math.min(w, h) * 0.38f;
+                float head = Math.min(w, h) * 0.18f;
+                switch (shape) {
+                    case 1: // I-beam
+                        c.drawLine(cx, cy - r, cx, cy + r, p);
+                        c.drawLine(cx - r * 0.45f, cy - r, cx + r * 0.45f, cy - r, p);
+                        c.drawLine(cx - r * 0.45f, cy + r, cx + r * 0.45f, cy + r, p);
+                        break;
+                    case 2: // Hand pointer
+                        c.drawLine(w * 0.35f, h * 0.14f, w * 0.35f, h * 0.62f, p);
+                        c.drawCircle(w * 0.46f, h * 0.60f, r * 0.55f, p);
+                        break;
+                    case 3: // SizeNS
+                        drawDoubleArrow(c, cx, cy, 0f, r, head, p);
+                        break;
+                    case 4: // SizeWE
+                        drawDoubleArrow(c, cx, cy, r, 0f, head, p);
+                        break;
+                    case 5: // SizeNWSE
+                        drawDoubleArrow(c, cx, cy, r * 0.78f, r * 0.78f, head, p);
+                        break;
+                    case 6: // SizeNESW
+                        drawDoubleArrow(c, cx, cy, -r * 0.78f, r * 0.78f, head, p);
+                        break;
+                    case 7: // SizeAll
+                        drawDoubleArrow(c, cx, cy, 0f, r, head * 0.85f, p);
+                        drawDoubleArrow(c, cx, cy, r, 0f, head * 0.85f, p);
+                        break;
+                    case 8:
+                    case 9: // Wait
+                        c.drawCircle(cx, cy, r * 0.75f, p);
+                        c.drawLine(cx, cy, cx, cy - r * 0.45f, p);
+                        c.drawLine(cx, cy, cx + r * 0.35f, cy + r * 0.15f, p);
+                        break;
+                    case 10: // Crosshair
+                        c.drawLine(cx, cy - r, cx, cy + r, p);
+                        c.drawLine(cx - r, cy, cx + r, cy, p);
+                        break;
+                    case 11: // No / Forbidden
+                        c.drawCircle(cx, cy, r * 0.75f, p);
+                        c.drawLine(cx - r * 0.5f, cy - r * 0.5f, cx + r * 0.5f, cy + r * 0.5f, p);
+                        break;
+                    case 12: // Help
+                        c.drawCircle(cx, cy, r * 0.75f, p);
+                        c.drawLine(cx, cy - r * 0.3f, cx, cy + r * 0.15f, p);
+                        c.drawPoint(cx, cy + r * 0.42f, p);
+                        break;
+                    default:
+                        c.drawLine(cx, cy - r, cx, cy + r, p);
+                        break;
+                }
+            }
+
+            @Override
+            public void draw(android.graphics.Canvas canvas) {
+                android.graphics.Rect b = getBounds();
+                float w = b.width(), h = b.height();
+                float stroke = Math.max(2f, Math.min(w, h) * 0.11f);
+                outline.setStrokeWidth(stroke * 2.1f);
+                fill.setStrokeWidth(stroke);
+                drawShape(canvas, w, h, outline);
+                drawShape(canvas, w, h, fill);
+            }
+
+            @Override public void setAlpha(int alpha) { outline.setAlpha(alpha); fill.setAlpha(alpha); }
+            @Override public void setColorFilter(android.graphics.ColorFilter cf) { outline.setColorFilter(cf); fill.setColorFilter(cf); }
+            @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+        };
     }
 
     private void hideTouchPointer() {
@@ -4984,6 +5120,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         hideTouchPointer();
         updatePointerTracking();
         cursorVisible = false;
+        applyHostCursorShape(0);
         inputCaptureProvider.hideCursor();
         if (!connected || conn == null || !conn.supportsPiuLinkControl()) return;
         if (conn.setHostCursorHidden(enabled)) requestCursorMode(conn, enabled, generation, 0);
@@ -5001,7 +5138,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 touchCursorActive = touchCursorAck;
                 if (touchCursorActive) updatePointerTracking();
                 else inputCaptureProvider.showCursor();
-                cursorHandler.postDelayed(() -> monitorHostCursor(session, generation), 500);
+                applyHostCursorShape(session.getHostCursorShape());
+                cursorHandler.postDelayed(() -> monitorHostCursor(session, generation), 50);
             }
             return;
         }
@@ -5025,10 +5163,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             hideTouchPointer();
             updatePointerTracking();
             cursorVisible = false;
+            applyHostCursorShape(0);
             inputCaptureProvider.hideCursor();
             return;
         }
-        cursorHandler.postDelayed(() -> monitorHostCursor(session, generation), 500);
+        applyHostCursorShape(session.getHostCursorShape());
+        cursorHandler.postDelayed(() -> monitorHostCursor(session, generation), 50);
     }
 
     private void restoreHostCursorCapture() {

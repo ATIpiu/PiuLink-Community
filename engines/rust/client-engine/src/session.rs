@@ -134,7 +134,7 @@ fn wait_until_started(gate: &(std::sync::Mutex<StartState>, std::sync::Condvar))
 struct SharedTelemetry {
     video_progress: Mutex<Option<(u64, u64)>>,
     rtt_packed: AtomicU64,
-    piulink_acks: [AtomicI32; 5],
+    piulink_acks: [AtomicI32; 6],
     video_frames_seen: AtomicU32,
     video_frames_decoded: AtomicU32,
     decode_needs_idr: AtomicBool,
@@ -728,6 +728,7 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
             AtomicI32::new(-1),
             AtomicI32::new(-1),
             AtomicI32::new(-1),
+            AtomicI32::new(0),
         ],
         video_frames_seen: AtomicU32::new(0),
         video_frames_decoded: AtomicU32::new(0),
@@ -1523,7 +1524,7 @@ pub fn send_piulink_control(op: i32, value: i32) -> i32 {
 }
 
 pub fn get_piulink_ack(op: i32) -> i32 {
-    if !(0..=4).contains(&op) {
+    if !(0..=5).contains(&op) {
         return -1;
     }
     with_session(-1, |_, tel| tel.piulink_acks[op as usize].load(Ordering::Acquire))

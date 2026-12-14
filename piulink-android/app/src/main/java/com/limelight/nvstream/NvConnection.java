@@ -88,6 +88,10 @@ public class NvConnection {
         return readControl(2, -1);
     }
 
+    public int getHostCursorShape() {
+        return readControl(5, 0);
+    }
+
     public int getContentAdaptiveState() {
         return readControl(3, -2);
     }

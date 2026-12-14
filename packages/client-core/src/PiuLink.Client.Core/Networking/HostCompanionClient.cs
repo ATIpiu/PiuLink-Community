@@ -48,21 +48,44 @@ public sealed partial class HostCompanionClient : IDisposable
         _ownsClient ? await GameStreamSessionControl.ConnectAsync(endpoint, token).ConfigureAwait(false) : null;
     public static HostDisplayInventory ParseInventory(string json) {
         var value = JsonSerializer.Deserialize<HostDisplayInventory>(json, Json) ?? throw new IOException("Host 屏幕数据为空。");
-        if (value.Displays is null || value.Displays.Length == 0 || value.VirtualResolutions is null || value.VirtualRefreshRates is null ||
-            value.Displays.Any(d => string.IsNullOrWhiteSpace(d.DeviceId) || d.CaptureIndex < 0 || !HasValidOptionalDimensions(d)) ||
-            value.Displays.Select(d => d.DeviceId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != value.Displays.Length ||
-            value.VirtualResolutions.Any(mode => mode.Width is < 100 or > 99999 || mode.Height is < 100 or > 99999) ||
-            value.VirtualResolutions.Select(mode => mode.Id).Distinct(StringComparer.Ordinal).Count() != value.VirtualResolutions.Length ||
-            value.VirtualRefreshRates.Any(rate => rate is < 10 or > 480) ||
-            value.VirtualRefreshRates.Distinct().Count() != value.VirtualRefreshRates.Length ||
-            value.Displays.Any(display => display.ScalePercent.HasValue && !IsWindowsScale(display.ScalePercent.Value)) ||
-            value.Displays.Any(display => (display.ScaleOptions ?? []).Any(option => !IsWindowsScale(option)) ||
-                (display.ScaleOptions ?? []).Distinct().Count() != (display.ScaleOptions ?? []).Length) ||
-            value.Displays.Any(display => (display.Modes ?? []).Any(mode => mode.Width < 100 || mode.Height < 100 || mode.Fps is < 30 or > 480)))
+        if (value.Displays is null || value.Displays.Length == 0)
             throw new IOException("Host 屏幕数据格式不受支持，请更新 Host。");
-        return value with { Displays = value.Displays.Select(d => (string.IsNullOrWhiteSpace(d.Name)
-            ? d with { Name = $"Display {d.CaptureIndex + 1}" } : d) with
-            { ScaleOptions = d.ScaleOptions ?? [], Modes = d.Modes ?? [] }).ToArray() };
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var sanitizedDisplays = value.Displays
+            .Where(d => !string.IsNullOrWhiteSpace(d.DeviceId) && d.CaptureIndex >= 0 && seenIds.Add(d.DeviceId))
+            .Select(d => {
+                var validDims = HasValidOptionalDimensions(d);
+                var validScale = d.ScalePercent.HasValue && IsWindowsScale(d.ScalePercent.Value) ? d.ScalePercent : null;
+                var scaleOpts = (d.ScaleOptions ?? []).Where(IsWindowsScale).Distinct().ToArray();
+                var modes = (d.Modes ?? [])
+                    .Where(mode => mode.Width >= 100 && mode.Height >= 100 && mode.Fps is >= 10 and <= 1000)
+                    .Distinct()
+                    .ToArray();
+                return d with {
+                    Name = string.IsNullOrWhiteSpace(d.Name) ? $"Display {d.CaptureIndex + 1}" : d.Name,
+                    Width = validDims ? d.Width : null,
+                    Height = validDims ? d.Height : null,
+                    ScalePercent = validScale,
+                    ScaleOptions = scaleOpts,
+                    Modes = modes,
+                };
+            })
+            .ToArray();
+        if (sanitizedDisplays.Length == 0)
+            throw new IOException("Host 屏幕数据格式不受支持，请更新 Host。");
+        var seenResIds = new HashSet<string>(StringComparer.Ordinal);
+        var virtualResolutions = (value.VirtualResolutions ?? [])
+            .Where(mode => mode.Width is >= 100 and <= 99999 && mode.Height is >= 100 and <= 99999 && seenResIds.Add(mode.Id))
+            .ToArray();
+        var virtualRefreshRates = (value.VirtualRefreshRates ?? [])
+            .Where(rate => rate is >= 10 and <= 1000)
+            .Distinct()
+            .ToArray();
+        return value with {
+            Displays = sanitizedDisplays,
+            VirtualResolutions = virtualResolutions,
+            VirtualRefreshRates = virtualRefreshRates,
+        };
     }
 
     private static bool IsWindowsScale(int value) => value is

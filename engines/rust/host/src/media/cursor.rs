@@ -69,6 +69,79 @@ pub(super) fn toggle_manually() -> bool {
     state.manual_visible
 }
 
+/// Standard remote cursor shape IDs transmitted to clients over control extension `op = 5`.
+pub(super) const SHAPE_ARROW: u32 = 0;
+pub(super) const SHAPE_IBEAM: u32 = 1;
+pub(super) const SHAPE_HAND: u32 = 2;
+pub(super) const SHAPE_SIZE_NS: u32 = 3;
+pub(super) const SHAPE_SIZE_WE: u32 = 4;
+pub(super) const SHAPE_SIZE_NWSE: u32 = 5;
+pub(super) const SHAPE_SIZE_NESW: u32 = 6;
+pub(super) const SHAPE_SIZE_ALL: u32 = 7;
+pub(super) const SHAPE_WAIT: u32 = 8;
+pub(super) const SHAPE_APP_STARTING: u32 = 9;
+pub(super) const SHAPE_CROSS: u32 = 10;
+pub(super) const SHAPE_NO: u32 = 11;
+pub(super) const SHAPE_HELP: u32 = 12;
+pub(super) const SHAPE_HIDDEN: u32 = 13;
+
+#[cfg(windows)]
+pub(super) fn current_shape() -> u32 {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorInfo, LoadCursorW, CURSORINFO, CURSOR_SHOWING, IDC_APPSTARTING, IDC_ARROW,
+        IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+        IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
+    };
+
+    static STANDARD_CURSORS: OnceLock<[(usize, u32); 13]> = OnceLock::new();
+    let table = STANDARD_CURSORS.get_or_init(|| unsafe {
+        [
+            (LoadCursorW(std::ptr::null_mut(), IDC_ARROW) as usize, SHAPE_ARROW),
+            (LoadCursorW(std::ptr::null_mut(), IDC_IBEAM) as usize, SHAPE_IBEAM),
+            (LoadCursorW(std::ptr::null_mut(), IDC_HAND) as usize, SHAPE_HAND),
+            (LoadCursorW(std::ptr::null_mut(), IDC_SIZENS) as usize, SHAPE_SIZE_NS),
+            (LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE) as usize, SHAPE_SIZE_WE),
+            (LoadCursorW(std::ptr::null_mut(), IDC_SIZENWSE) as usize, SHAPE_SIZE_NWSE),
+            (LoadCursorW(std::ptr::null_mut(), IDC_SIZENESW) as usize, SHAPE_SIZE_NESW),
+            (LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL) as usize, SHAPE_SIZE_ALL),
+            (LoadCursorW(std::ptr::null_mut(), IDC_WAIT) as usize, SHAPE_WAIT),
+            (LoadCursorW(std::ptr::null_mut(), IDC_APPSTARTING) as usize, SHAPE_APP_STARTING),
+            (LoadCursorW(std::ptr::null_mut(), IDC_CROSS) as usize, SHAPE_CROSS),
+            (LoadCursorW(std::ptr::null_mut(), IDC_NO) as usize, SHAPE_NO),
+            (LoadCursorW(std::ptr::null_mut(), IDC_HELP) as usize, SHAPE_HELP),
+        ]
+    });
+
+    let mut info = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        flags: 0,
+        hCursor: std::ptr::null_mut(),
+        ptScreenPos: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
+    };
+    if unsafe { GetCursorInfo(&mut info) } == 0 {
+        return SHAPE_ARROW;
+    }
+    if (info.flags & CURSOR_SHOWING) == 0 {
+        return SHAPE_HIDDEN;
+    }
+    let handle = info.hCursor as usize;
+    if handle == 0 {
+        return SHAPE_ARROW;
+    }
+    for &(std_handle, shape) in table {
+        if std_handle != 0 && std_handle == handle {
+            return shape;
+        }
+    }
+    SHAPE_ARROW
+}
+
+#[cfg(not(windows))]
+pub(super) fn current_shape() -> u32 {
+    SHAPE_ARROW
+}
+
 pub(super) struct Session {
     id: u64,
     hidden_operation: Option<u32>,

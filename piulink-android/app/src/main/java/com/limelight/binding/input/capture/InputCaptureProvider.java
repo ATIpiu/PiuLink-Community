@@ -34,6 +34,8 @@ public abstract class InputCaptureProvider {
         isCursorVisible = false;
     }
 
+    public void setCursorShape(int shape) {}
+
     public boolean eventHasRelativeMouseAxes(MotionEvent event) {
         return false;
     }

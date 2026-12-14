@@ -416,6 +416,7 @@ struct Controls {
     view_only: AtomicBool,
     stats: AtomicBool,
     cursor_hidden: AtomicBool,
+    remote_cursor_shape: std::sync::atomic::AtomicU32,
     fps_milli: AtomicI32,
     focused: AtomicBool,
     microphone: Option<Mutex<MicrophoneStatus>>,
@@ -619,6 +620,22 @@ impl PlaybackHooks for Hooks {
             self.controls
                 .rate_supported
                 .store(value & 1 != 0, Ordering::Release);
+        } else if operation == 5 {
+            let next_shape = value.max(0) as u32;
+            let prev = self
+                .controls
+                .remote_cursor_shape
+                .swap(next_shape, Ordering::AcqRel);
+            if prev != next_shape {
+                unsafe {
+                    PostMessageW(
+                        self.window as HWND,
+                        WM_SETCURSOR,
+                        self.window,
+                        HTCLIENT as isize,
+                    );
+                }
+            }
         }
     }
 
@@ -764,6 +781,7 @@ fn new_state(
         view_only: AtomicBool::new(false),
         stats: AtomicBool::new(config.show_performance_overlay),
         cursor_hidden: AtomicBool::new(false),
+        remote_cursor_shape: std::sync::atomic::AtomicU32::new(0),
         fps_milli: AtomicI32::new(0),
         focused: AtomicBool::new(false),
         microphone: (has_bridge
@@ -1324,13 +1342,40 @@ unsafe fn wndproc_inner(
         }
         WM_SETCURSOR if lparam as u16 == HTCLIENT as u16 => {
             let mut point = POINT::default();
-            if (state.relative_mouse.active()
-                || state.controls.cursor_hidden.load(Ordering::Relaxed))
-                && GetCursorPos(&mut point) != 0
+            if GetCursorPos(&mut point) != 0
                 && ScreenToClient(window, &mut point) != 0
                 && state.video_point(window, (point.x, point.y))
             {
-                SetCursor(null_mut());
+                if state.relative_mouse.active()
+                    || state.controls.cursor_hidden.load(Ordering::Relaxed)
+                {
+                    SetCursor(null_mut());
+                    return 1;
+                }
+                let shape = state
+                    .controls
+                    .remote_cursor_shape
+                    .load(Ordering::Acquire);
+                if shape == 13 {
+                    SetCursor(null_mut());
+                    return 1;
+                }
+                let idc = match shape {
+                    1 => windows_sys::Win32::UI::WindowsAndMessaging::IDC_IBEAM,
+                    2 => windows_sys::Win32::UI::WindowsAndMessaging::IDC_HAND,
+                    3 => windows_sys::Win32::UI::WindowsAndMessaging::IDC_SIZENS,
+                    4 => windows_sys::Win32::UI::WindowsAndMessaging::IDC_SIZEWE,
+                    5 => windows_sys::Win32::UI::WindowsAndMessaging::IDC_SIZENWSE,
+                    6 => windows_sys::Win32::UI::WindowsAndMessaging::IDC_SIZENESW,
+                    7 => windows_sys::Win32::UI::WindowsAndMessaging::IDC_SIZEALL,
+                    8 => windows_sys::Win32::UI::WindowsAndMessaging::IDC_WAIT,
+                    9 => windows_sys::Win32::UI::WindowsAndMessaging::IDC_APPSTARTING,
+                    10 => windows_sys::Win32::UI::WindowsAndMessaging::IDC_CROSS,
+                    11 => windows_sys::Win32::UI::WindowsAndMessaging::IDC_NO,
+                    12 => windows_sys::Win32::UI::WindowsAndMessaging::IDC_HELP,
+                    _ => IDC_ARROW,
+                };
+                SetCursor(LoadCursorW(null_mut(), idc));
                 return 1;
             }
             return DefWindowProcW(window, message, wparam, lparam);
