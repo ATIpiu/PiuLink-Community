@@ -26,11 +26,15 @@ const WEBVIEW2_WOW64_CLIENT_KEY: &str =
 
 /// Ensures Edge WebView2 Runtime is available before launching Dioxus Desktop.
 /// Returns `false` if the runtime is still unavailable and the caller should exit cleanly.
-pub(crate) fn ensure_ready() -> bool {
+pub(crate) fn ensure_ready(silent: bool) -> bool {
     if is_installed() {
         return true;
     }
     crate::settings::record_event("app.webview2_missing");
+    if silent {
+        crate::settings::record_event("app.webview2_missing_silent");
+        return false;
+    }
 
     if is_msix_package() {
         show_error(
@@ -109,11 +113,25 @@ fn registry_pv_present(root: HKEY, subkey: &str) -> bool {
     if status != ERROR_SUCCESS {
         return false;
     }
-    parse_wide_sz(&buf, bytes as usize).is_some_and(|pv| !pv.trim().is_empty())
+    parse_wide_sz(&buf, bytes as usize)
+        .map(|pv| pv.trim().to_owned())
+        .is_some_and(|pv| !pv.is_empty() && pv != "0.0.0.0")
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn download_and_install() -> Result<(), String> {
-    let installer = std::env::temp_dir().join("MicrosoftEdgeWebview2Setup.exe");
+    let installer = std::env::temp_dir().join(format!(
+        "MicrosoftEdgeWebview2Setup-{}.exe",
+        std::process::id()
+    ));
+    let _cleanup = TempFileGuard(installer.clone());
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(90)))
         .build()
@@ -131,7 +149,6 @@ fn download_and_install() -> Result<(), String> {
         .args(["/silent", "/install"])
         .status()
         .map_err(|e| format!("启动安装程序失败: {e}"))?;
-    let _ = std::fs::remove_file(&installer);
     if !status.success() {
         return Err(format!("安装程序退出码 {:?}", status.code()));
     }

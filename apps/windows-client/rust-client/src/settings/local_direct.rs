@@ -1,5 +1,6 @@
 use super::access::{AuthorizedDevice, Command, DeviceAction, DeviceOutcome, LanguageOption, Languages, State};
 use piulink_host_core::access_authority::DeviceAccessAuthority;
+use piulink_host_core::config::HostConfig;
 use piulink_host_core::direct_invite::DirectInviteRunner;
 use piulink_host_core::invite_bridge::PreloginInviteBridge;
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
             let mut prefs = load_tray_prefs();
             prefs.language = code.clone();
             save_tray_prefs(&prefs)?;
+            update_host_prefs(|hp| hp.language = code.clone())?;
             Ok(build_state())
         }
         Command::Enable => {
@@ -83,30 +85,45 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
             ensure_invite_link(true)?;
             Ok(build_state())
         }
-        Command::Disable | Command::Approve(_) => {
+        Command::Disable => {
             disable_invite_link()?;
             Ok(build_state())
         }
+        Command::Approve(_) => Ok(build_state()),
         Command::SetHostPref { name, value } => {
             match name.as_str() {
-                "autoStart" => set_registry_autostart(*value, load_tray_prefs().silent_start)?,
+                "autoStart" => {
+                    let silent = load_tray_prefs().silent_start;
+                    set_registry_autostart(*value, silent)?;
+                    update_host_prefs(|hp| hp.auto_start = *value)?;
+                }
                 "silentStart" => {
                     let mut prefs = load_tray_prefs();
                     prefs.silent_start = *value;
                     save_tray_prefs(&prefs)?;
+                    update_host_prefs(|hp| hp.silent_start = *value)?;
                     if is_registry_autostart_enabled() {
                         set_registry_autostart(true, *value)?;
                     }
                 }
+                "recoverWindows" => update_host_prefs(|hp| hp.recover_windows = *value)?,
+                "sessionGuardian" => update_host_prefs(|hp| hp.session_guardian = *value)?,
+                "exclusiveDisplay" => update_host_prefs(|hp| hp.exclusive_display = *value)?,
+                "smartDisplay" => update_host_prefs(|hp| {
+                    hp.smart_display = *value;
+                    hp.recover_windows = *value;
+                })?,
+                "staticLowHz" => update_host_prefs(|hp| hp.static_low_hz = *value)?,
                 _ => {}
             }
             Ok(build_state())
         }
         Command::HostAction { action, .. } => {
             match action.as_str() {
+                "refreshStatus" => {}
                 "start" => run_sc(&["start", "PiuLinkRustStream"])?,
                 "stop" => run_sc(&["stop", "PiuLinkRustStream"])?,
-                "restart" => {
+                "restart" | "restartEngine" => {
                     let _ = run_sc(&["stop", "PiuLinkRustStream"]);
                     std::thread::sleep(Duration::from_millis(600));
                     run_sc(&["start", "PiuLinkRustStream"])?;
@@ -116,12 +133,13 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
             Ok(build_state())
         }
         Command::SetPublic { enabled, .. } => {
-            update_devices_json(|root| {
+            set_host_public_enabled(*enabled)?;
+            let _ = update_devices_json(|root| {
                 if let Some(obj) = root.as_object_mut() {
                     obj.insert("PublicEnabled".to_string(), Value::Bool(*enabled));
                 }
                 Ok(())
-            })?;
+            });
             Ok(build_state())
         }
         Command::ChangeDevice {
@@ -129,9 +147,10 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
             action,
             ..
         } => {
-            update_devices_json(|root| {
+            let mut changed = false;
+            let _ = update_devices_json(|root| {
                 let Some(devices) = root.get_mut("Devices").and_then(Value::as_array_mut) else {
-                    return Err("未找到已配对设备列表。".to_string());
+                    return Ok(());
                 };
                 match action {
                     DeviceAction::Trust => {
@@ -141,6 +160,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                             {
                                 if let Some(obj) = item.as_object_mut() {
                                     obj.insert("Trusted".to_string(), Value::Bool(true));
+                                    changed = true;
                                 }
                             }
                         }
@@ -152,24 +172,37 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                             {
                                 if let Some(obj) = item.as_object_mut() {
                                     obj.insert("Trusted".to_string(), Value::Bool(false));
+                                    changed = true;
                                 }
                             }
                         }
                     }
                     DeviceAction::Remove => {
+                        let before = devices.len();
                         devices.retain(|item| {
                             item.get("KeyFingerprint").and_then(Value::as_str)
                                 != Some(fingerprint.as_str())
                         });
+                        changed = devices.len() != before;
                     }
                 }
                 Ok(())
-            })?;
+            });
             let mut state = build_state();
-            state.device_outcome = Some(DeviceOutcome::Changed);
+            state.device_outcome = Some(if changed {
+                DeviceOutcome::Changed
+            } else {
+                DeviceOutcome::Declined
+            });
             Ok(state)
         }
-        Command::SetPassword { .. } | Command::SetHostPort { .. } => Ok(build_state()),
+        Command::SetHostPort { port, .. } => {
+            HostConfig::default()
+                .set_configured_http_port(*port)
+                .map_err(|e| format!("保存端口设置失败：{e}"))?;
+            Ok(build_state())
+        }
+        Command::SetPassword { .. } => Ok(build_state()),
     }
 }
 
@@ -179,15 +212,26 @@ pub(super) fn is_stream_host_listening(port: u16) -> bool {
 }
 
 fn build_state() -> State {
-    let ready = is_stream_host_listening(DEFAULT_HOST_PORT);
+    let cfg = HostConfig::default();
+    let host_port = cfg.get_configured_http_port();
+    let host_prefs = cfg.load_preferences();
+    let ready = is_stream_host_listening(host_port);
+    let selected_lang = if host_prefs.language.trim().is_empty() {
+        load_tray_prefs().language
+    } else {
+        host_prefs.language.clone()
+    };
     let mut state = State {
         ready,
-        host_port: DEFAULT_HOST_PORT,
+        host_port,
         companion_listening: ready,
         auto_start: is_registry_autostart_enabled(),
         silent_start: load_tray_prefs().silent_start,
+        recover_windows: host_prefs.recover_windows,
+        session_guardian: host_prefs.session_guardian,
+        file_inbox: host_prefs.file_inbox.clone(),
         languages: Some(Languages {
-            selected: load_tray_prefs().language,
+            selected: selected_lang,
             options: vec![
                 LanguageOption {
                     code: "system".to_string(),
@@ -252,6 +296,11 @@ fn build_state() -> State {
 
     if let Some(invite) = read_prelogin_invite() {
         state.enabled = invite.enabled;
+        if invite.enabled {
+            if let Ok(arc) = shared_authority() {
+                ensure_invite_runner_started(&arc);
+            }
+        }
         if state.host_fingerprint.is_none() {
             state.host_fingerprint = invite.host_fingerprint;
         }
@@ -260,7 +309,8 @@ fn build_state() -> State {
             .filter(|s| !s.trim().is_empty())
             .map(Zeroizing::new);
     }
-
+    let host_prefs = HostConfig::default().load_preferences();
+    state.public_enabled = host_prefs.public_enabled;
     state
 }
 
@@ -343,7 +393,23 @@ fn publish_authority_invite(authority: &DeviceAccessAuthority) {
     );
 }
 
+fn update_host_prefs(
+    f: impl FnOnce(&mut piulink_host_core::config::HostPreferences),
+) -> Result<(), String> {
+    let cfg = HostConfig::default();
+    let mut prefs = cfg.load_preferences();
+    f(&mut prefs);
+    cfg.save_preferences(&prefs)
+        .map_err(|e| format!("保存本机配置失败：{e}"))
+}
+
+fn set_host_public_enabled(enabled: bool) -> Result<(), String> {
+    update_host_prefs(|prefs| prefs.public_enabled = enabled)
+        .map_err(|_| "保存公网直连设置失败。".to_string())
+}
+
 fn ensure_invite_link(rotate: bool) -> Result<(), String> {
+    let _ = set_host_public_enabled(true);
     let arc = shared_authority()?;
     {
         let mut guard = arc.lock().map_err(|_| "邀请状态锁异常。".to_string())?;

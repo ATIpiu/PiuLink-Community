@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 
@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE,
     LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_RBUTTONUP, WNDCLASSW,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 
 const WM_TRAY_ICON: u32 = WM_APP + 42;
@@ -28,6 +28,7 @@ const TRAY_ICON_ID: u32 = 1;
 
 static STARTED: OnceLock<()> = OnceLock::new();
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 pub(crate) fn start() {
     if std::env::var_os("PIULINK_MATTE_SMOKE").is_some() {
@@ -38,6 +39,15 @@ pub(crate) fn start() {
             .name("piulink-tray".into())
             .spawn(run_tray_loop);
     });
+}
+
+pub(crate) fn stop() {
+    let raw = TRAY_HWND.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        unsafe {
+            PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
+        }
+    }
 }
 
 pub(crate) fn exit_requested() -> bool {
@@ -122,6 +132,7 @@ fn run_tray_loop() {
         if hwnd.is_null() {
             return;
         }
+        TRAY_HWND.store(hwnd as isize, Ordering::Release);
 
         let (icon, owned_icon) = load_tray_icon();
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -143,6 +154,7 @@ fn run_tray_loop() {
         }
 
         Shell_NotifyIconW(NIM_DELETE, &nid);
+        TRAY_HWND.store(0, Ordering::Release);
         if owned_icon && !icon.is_null() {
             DestroyIcon(icon);
         }
@@ -210,6 +222,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
         hwnd,
         null(),
     );
+    PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
 }
 

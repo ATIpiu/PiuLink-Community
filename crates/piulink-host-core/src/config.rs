@@ -115,7 +115,7 @@ impl HostConfig {
         };
         let mut last_valid = None;
         for raw in content.lines() {
-            let line = raw.trim();
+            let line = raw.trim().trim_start_matches('\u{feff}');
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }

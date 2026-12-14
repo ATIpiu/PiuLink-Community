@@ -75,7 +75,9 @@ impl Target {
         let deadline = Instant::now() + budget;
         let mut pipe = match connect(deadline, stop) {
             Ok(pipe) => pipe,
-            Err(_) if self.engine_exe.is_file() => return super::local_direct::handle(&command),
+            Err(_) if self.engine_exe.is_file() && !stop.load(Ordering::Relaxed) => {
+                return super::local_direct::handle(&command);
+            }
             Err(err) => return Err(err),
         };
         verify_host(&pipe, &self.host_exe)?;
@@ -146,7 +148,8 @@ impl Target {
             return ConnectFailure::NotRunning;
         }
         if self.use_direct_engine() {
-            return if super::local_direct::is_stream_host_listening(48989) {
+            let port = piulink_host_core::config::HostConfig::default().get_configured_http_port();
+            return if super::local_direct::is_stream_host_listening(port) {
                 ConnectFailure::Other
             } else {
                 ConnectFailure::NotRunning

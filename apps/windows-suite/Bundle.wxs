@@ -2,10 +2,11 @@
      xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
   <Bundle Name="PiuLink Windows" Manufacturer="ATIPiu Labs" Version="$(var.SuiteVersion)"
           UpgradeCode="{F64CE4C2-4931-47CE-91CA-4E3760AA1CA5}"
-          IconSourceFile="../windows-host/src/PiuLink.Host/Assets/PiuLink.ico">
+          IconSourceFile="../../assets/brand/exports/windows/piulink-host.ico">
     <BootstrapperApplication>
       <Payload SourceFile="$(var.ResumeDll)" bal:BAFunctions="yes" />
       <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense"
+          LogoFile="../../assets/brand/exports/windows/desktop.png"
           LocalizationFile="$(var.SuiteLocalization)"
           LicenseUrl="https://github.com/ATIpiu/PiuLink-Community/blob/main/LICENSE.md"
           LaunchTarget="[InstallFolder]\PiuLink Client\PiuLink.Client.Rust.exe" />

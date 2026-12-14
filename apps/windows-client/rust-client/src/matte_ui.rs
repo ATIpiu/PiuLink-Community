@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
+    FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
 };
 
 use crate::commands::{
@@ -1573,7 +1573,7 @@ pub fn run_matte_window() {
             }
             if !existing.is_null() {
                 unsafe {
-                    ShowWindow(existing, SW_SHOWNORMAL);
+                    ShowWindow(existing, SW_SHOW);
                     if IsIconic(existing) != 0 {
                         ShowWindow(existing, SW_RESTORE);
                     }
@@ -1589,7 +1589,8 @@ pub fn run_matte_window() {
         return;
     }
     let _mutex = InstanceMutex(mutex);
-    if !crate::webview2_runtime::ensure_ready() {
+    let silent = std::env::args_os().any(|arg| arg == "--silent");
+    if !crate::webview2_runtime::ensure_ready(silent) {
         return;
     }
     crate::tray::start();
@@ -1607,7 +1608,6 @@ pub fn run_matte_window() {
             }
         }
     };
-    let silent = std::env::args_os().any(|arg| arg == "--silent");
     let mut wb = WindowBuilder::new()
         .with_title("PiuLink")
         .with_decorations(false)
@@ -1636,6 +1636,7 @@ pub fn run_matte_window() {
                 .with_window(wb),
         )
         .launch(App);
+    crate::tray::stop();
 }
 
 fn load_window_icon() -> Option<TaoIcon> {
