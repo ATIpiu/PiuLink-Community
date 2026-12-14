@@ -146,7 +146,7 @@ public final class RemoteMicrophone {
         try {
             recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, MicrophoneWire.SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(minBufferBytes, MicrophoneWire.FRAME_SAMPLES * 6));
-        } catch (IllegalArgumentException | UnsupportedOperationException error) { throw new CaptureFailure(); }
+        } catch (SecurityException | IllegalArgumentException | UnsupportedOperationException error) { throw new CaptureFailure(); }
         AcousticEchoCanceler echo = null;
         synchronized (recorderLock) {
             activeRecorder = recorder;
