@@ -1734,6 +1734,71 @@ impl AppleAppController {
                 self.state.host_settings.authorized_devices.clear();
                 DispatchResult::ok(action, "已清空所有已配对设备。")
             }
+            "host-paired-trust" => {
+                let raw = payload
+                    .get("id")
+                    .or_else(|| payload.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if raw.is_empty() {
+                    return DispatchResult::err(action, "缺少设备标识。");
+                }
+                if !self.state.host_settings.has_password {
+                    let msg = "请先设置主机访问密码，再将已配对设备设为永久信任。";
+                    self.state.form_error = Some(msg.into());
+                    return DispatchResult::err(action, msg);
+                }
+                let verified = payload
+                    .get("passwordVerified")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let supplied_pwd = payload
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                #[cfg(target_os = "macos")]
+                if let (Some(ref rt), Some(pwd)) = (&self.mac_rt, supplied_pwd) {
+                    if let Err(err) = rt.verify_password(pwd) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(action, err);
+                    }
+                } else if !verified {
+                    let mut res =
+                        DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
+                    res.requires_password_verification = true;
+                    self.state.form_error = Some(res.message.clone());
+                    return res;
+                }
+                #[cfg(not(target_os = "macos"))]
+                if !verified && supplied_pwd.is_none() {
+                    let mut res =
+                        DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
+                    res.requires_password_verification = true;
+                    self.state.form_error = Some(res.message.clone());
+                    return res;
+                }
+                let clean = Self::strip_device_prefix(raw);
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    if let Err(err) = rt.grant_device_trust(clean, &mut self.state) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(action, err);
+                    }
+                    self.state.toast = Some("已将该设备设为永久信任".into());
+                    return DispatchResult::ok(action, "已将该设备设为永久信任。");
+                }
+                if let Some(d) = self.state.host_settings.authorized_devices.iter_mut().find(|d| {
+                    (!d.id.is_empty() && d.id == clean)
+                        || (!d.paired_id.is_empty() && d.paired_id == clean)
+                        || (!d.fingerprint.is_empty() && d.fingerprint.eq_ignore_ascii_case(clean))
+                        || (!d.key.is_empty() && d.key == raw)
+                }) {
+                    d.trusted = true;
+                }
+                self.state.toast = Some("已将该设备设为永久信任".into());
+                DispatchResult::ok(action, "已将该设备设为永久信任。")
+            }
             "host-trusted-revoke" => {
                 let raw = payload.get("id").and_then(Value::as_str).unwrap_or("").trim();
                 if raw.is_empty() {

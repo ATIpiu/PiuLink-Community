@@ -59,7 +59,6 @@ const MAX_CLIENTS: usize = 48;
 // One peer may not hold more than a sixth of the shared connection slots.
 const MAX_CLIENTS_PER_PEER: usize = 8;
 const MAX_ACCESS_CLIENTS: usize = 8;
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(25);
 const REQUEST_LIMIT: usize = 24 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const COMPANION_OFFSET: u16 = 22;
@@ -1404,6 +1403,7 @@ impl Host {
                     | "device-access-reveal-password"
                     | "device-access-verify-password"
                     | "device-access-decide"
+                    | "device-access-grant-trust"
                     | "device-access-revoke-trust"),
                 ) => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
@@ -1979,6 +1979,9 @@ impl Host {
                     }
                 }
             }
+            "device-access-grant-trust" => {
+                self.authority.grant_trust(payload)?;
+            }
             "device-access-revoke-trust" => {
                 let owner = self.authority.revoke_trust(payload)?;
                 access.pending_display.take_if(|lease| lease.owner == owner);
@@ -2055,6 +2058,10 @@ impl Host {
                 ensure!(!host_id.is_nil(), "Invalid Host identity");
                 let expires_at_unix_seconds = invitations_expiry()?;
                 let (address, secret) = if payload == "p2p" {
+                    ensure!(
+                        self.authority.has_password(),
+                        "未设置主机连接密码，无法开启公网 P2P 直连。"
+                    );
                     ensure!(
                         self.port == DEFAULT_GAMESTREAM_PORT,
                         "P2P invitations require the standard Host ports"
@@ -2578,7 +2585,13 @@ impl Host {
                 let reply = match outcome {
                     Outcome::Reply(reply) => reply,
                     Outcome::Enrollment(enrollment) => {
-                        let _access = self.access.lock().unwrap();
+                        let mut access = self.access.lock().unwrap();
+                        if let Some(approval) = access.approval.as_mut().filter(|pending| {
+                            pending.owner == channel.owner
+                                || !self.authority.approval_id_pending(pending.id)
+                        }) {
+                            approval.sender.take();
+                        }
                         if !self.authorization_open() {
                             return write_frame(&mut stream, &Reply::new("Unavailable"));
                         }
@@ -2641,12 +2654,8 @@ impl Host {
             println!("Device access approval {event}");
             receiver
         };
-        let deadline = Instant::now() + APPROVAL_TIMEOUT;
         let mut heartbeat = [0];
         let decision = loop {
-            if Instant::now() >= deadline {
-                break Err("ApprovalTimedOut");
-            }
             if self.stopped.load(Ordering::Acquire) {
                 break Err("ApprovalInterrupted");
             }

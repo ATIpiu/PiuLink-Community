@@ -30,7 +30,6 @@ const ATTEMPTS_PER_WINDOW: usize = 12;
 const MAX_CONCURRENT_PASSWORDS: usize = 2;
 const PASSWORD_WINDOW: Duration = Duration::from_secs(60);
 const CHALLENGE_LIFETIME: Duration = Duration::from_secs(30);
-const APPROVAL_LIFETIME: Duration = Duration::from_secs(28);
 const PERMIT_LIFETIME: Duration = Duration::from_secs(45);
 pub(crate) const INVITATION_LIFETIME: Duration = Duration::from_secs(120);
 const ITERATIONS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
@@ -393,7 +392,8 @@ struct State {
 
 impl State {
     fn purge(&mut self, now: Instant) {
-        self.entries.retain(|_, entry| entry.expires > now);
+        self.entries
+            .retain(|_, entry| matches!(entry.stage, Stage::Approval(_)) || entry.expires > now);
         self.permits.retain(|_, permit| permit.expires > now);
         while self
             .failed_passwords
@@ -489,7 +489,12 @@ impl State {
             .retain(|_, permit| permit.channel.owner != owner);
     }
 
-    fn binding_status(&self, device: &Device, allow_rebind: bool) -> Option<&'static str> {
+    fn binding_status(
+        &self,
+        device: &Device,
+        allow_rebind: bool,
+        allow_concurrent_password: bool,
+    ) -> Option<&'static str> {
         let key_mismatch = self
             .settings
             .devices
@@ -504,6 +509,9 @@ impl State {
             return Some("ProofRejected");
         }
         if self.entries.values().any(|entry| {
+            if allow_concurrent_password && matches!(entry.stage, Stage::Approval(_)) {
+                return false;
+            }
             entry.stage.device().is_some_and(|item| {
                 item.key == device.key || item.certificate == device.certificate
             })
@@ -769,6 +777,32 @@ impl Authority {
         devices
     }
 
+    /// Grants permanent passwordless trust to an already-enrolled device.
+    /// Requires a host connection password to be configured.
+    pub fn grant_trust(&self, fingerprint: &str) -> Result<()> {
+        let normalized = fingerprint.trim().to_ascii_uppercase();
+        ensure!(is_token(&normalized), "Invalid device fingerprint");
+        let mut state = self.state.lock().unwrap();
+        ensure!(
+            state.settings.password.is_some(),
+            "未设置连接密码时无法永久信任设备。"
+        );
+        let mut next = state.settings.clone();
+        let device = next
+            .devices
+            .iter_mut()
+            .find(|device| {
+                device.key == normalized || hex::encode_upper(device.certificate) == normalized
+            })
+            .context("Device is not registered")?;
+        if !device.trusted {
+            device.trusted = true;
+            self.save_settings(&next)?;
+            state.settings = next;
+        }
+        Ok(())
+    }
+
     /// Revokes future passwordless grants without changing the stream certificate binding.
     pub fn revoke_trust(&self, fingerprint: &str) -> Result<[u8; 32]> {
         ensure!(is_token(fingerprint), "Invalid trusted device fingerprint");
@@ -820,11 +854,15 @@ impl Authority {
     }
 
     pub fn approval_pending(&self, approval: &Approval) -> bool {
+        self.approval_id_pending(approval.id)
+    }
+
+    pub fn approval_id_pending(&self, id: Uuid) -> bool {
         let mut state = self.state.lock().unwrap();
         state.purge(Instant::now());
         state
             .entries
-            .get(&approval.id)
+            .get(&id)
             .is_some_and(|entry| matches!(entry.stage, Stage::Approval(_)))
     }
 
@@ -902,7 +940,10 @@ impl Authority {
             && !cert_taken_by_other_key
             && (proof.password.is_some() || (proof.request_approval && entry.allow_approval)))
             || (cert_taken_by_other_key && proof.request_approval && entry.allow_approval);
-        if let Some(status) = state.binding_status(&device, allow_rebind) {
+        let allow_concurrent_password = proof.password.is_some();
+        if let Some(status) =
+            state.binding_status(&device, allow_rebind, allow_concurrent_password)
+        {
             return Ok(Outcome::reject(status));
         }
         if (is_new || (!device.trusted && proof.invitation.is_some()))
@@ -921,14 +962,14 @@ impl Authority {
             return Ok(ready(&mut state, challenge.id, entry, device, "trusted"));
         }
         if proof.request_approval
-            && (entry.allow_approval || (proof.password.is_none() && entry.invitation.is_some()))
+            && proof.password.is_none()
+            && (entry.allow_approval || entry.invitation.is_some())
         {
-            entry.expires = Instant::now() + APPROVAL_LIFETIME;
             let approval = Approval {
                 id: challenge.id,
                 name: device.name.clone(),
                 fingerprint: device.key.clone(),
-                can_trust: true,
+                can_trust: false,
             };
             entry.stage = Stage::Approval(device);
             state.entries.insert(challenge.id, entry);
@@ -964,6 +1005,15 @@ impl Authority {
             state.failed_passwords.push_back(now);
             return Ok(Outcome::reject("PasswordRejected"));
         }
+        // Cancel any pending approval for this device so the Host popup dismisses immediately
+        // and ready() sees no conflicting pending entry.
+        state.entries.retain(|_, pending_entry| {
+            !matches!(
+                &pending_entry.stage,
+                Stage::Approval(pending)
+                    if pending.key == device.key || pending.certificate == device.certificate
+            )
+        });
         Ok(ready(&mut state, challenge.id, entry, device, "password"))
     }
 
@@ -971,7 +1021,7 @@ impl Authority {
         let mut state = self.state.lock().unwrap();
         state.purge(Instant::now());
         let Some(entry) = state.entries.get(&approval.id) else {
-            return Ok(Outcome::reject("ApprovalTimedOut"));
+            return Ok(Outcome::reject("ApprovalInterrupted"));
         };
         let Stage::Approval(device) = &entry.stage else {
             return Ok(Outcome::reject("ApprovalInterrupted"));
@@ -981,6 +1031,9 @@ impl Authority {
         let method = match decision {
             Decision::Once => "once",
             Decision::Trust => {
+                if !approval.can_trust || state.settings.password.is_none() {
+                    return Ok(Outcome::reject("Declined"));
+                }
                 device.trusted = true;
                 "trusted"
             }
@@ -1196,12 +1249,13 @@ fn ready(
     if !state.entry_invitation_valid(&entry, Instant::now()) {
         return Outcome::reject("InviteRequired");
     }
-    if let Some(status) = state.binding_status(&device, true) {
+    if let Some(status) = state.binding_status(&device, true, false) {
         return Outcome::reject(status);
     }
     if state.permits.len() >= MAX_PENDING {
         return Outcome::reject("RateLimited");
     }
+    entry.expires = Instant::now() + CHALLENGE_LIFETIME;
     entry.stage = Stage::Enrollment(device, method);
     state.entries.insert(id, entry);
     Outcome::Enrollment(Enrollment { id })

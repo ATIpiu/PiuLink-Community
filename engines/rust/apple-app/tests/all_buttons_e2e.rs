@@ -70,6 +70,7 @@ fn make_payload_for_mac_action(action: &str, dev_id: &str, route_id: &str) -> Va
         "host-save-port" => json!({ "port": 49020 }),
         "host-save-pwd" => json!({ "password": "StrongPassword123!" }),
         "host-approval-trust" => json!({ "passwordVerified": true }),
+        "host-paired-trust" => json!({ "id": "auth-dev-1", "passwordVerified": true }),
         "host-paired-toggle" | "host-paired-revoke" | "host-trusted-revoke" => {
             json!({ "id": "auth-dev-1" })
         }
@@ -177,6 +178,9 @@ fn every_macos_html_button_and_cmd_is_handled_and_succeeds() {
     for action in &actions {
         let mut ctrl = AppleAppController::new(false);
         let (dev_id, route_id) = seed_controller(&mut ctrl);
+        ctrl.state.host_settings.has_password = true;
+        ctrl.state.host_settings.password_enabled = true;
+        ctrl.state.host_settings.password_hash_set = true;
         let payload = make_payload_for_mac_action(action, &dev_id, &route_id);
         let res = ctrl.dispatch_mac_action(action, &payload);
         assert!(

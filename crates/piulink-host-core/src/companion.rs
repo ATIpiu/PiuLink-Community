@@ -829,8 +829,8 @@ fn write_framed_json<W: Write>(writer: &mut W, value: &serde_json::Value) -> std
     writer.flush()
 }
 
-fn handle_device_access_tls<S: Read + Write>(
-    tls: &mut StreamOwned<ServerConnection, S>,
+fn handle_device_access_tls(
+    tls: &mut StreamOwned<ServerConnection, TcpStream>,
     _peer_ip: IpAddr,
     ctx: &CompanionContext,
 ) -> std::io::Result<()> {
@@ -901,6 +901,7 @@ fn handle_device_access_tls<S: Read + Write>(
             if has_password && !password.is_empty() {
                 let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
                 if auth.verify_password(password) {
+                    let _ = auth.clear_pending_approval_for_peer(&peer_fp);
                     match auth.register_device(&peer_fp, device_name, true) {
                         Ok(()) => ("Authorized", "password", Some(permit_hex)),
                         Err(err) => {
@@ -915,58 +916,69 @@ fn handle_device_access_tls<S: Read + Write>(
                 }
             } else if request_approval {
                 if let Some(cb) = &ctx.approval_callback {
-                    let deadline = if !ctx.approval_wait_timeout.is_zero() {
-                        Some(Instant::now() + ctx.approval_wait_timeout)
-                    } else {
-                        None
-                    };
                     let decision = cb(device_name, &peer_fp);
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
-                        // Client approval wait already timed out before the owner clicked:
-                        // do NOT persist permanent trust or issue a permit.
-                        ("ApprovalTimedOut", "approval", None)
-                    } else {
-                        match decision {
-                            ApprovalDecision::Trust => {
-                                let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
-                                match auth.register_device(&peer_fp, device_name, true) {
-                                    Ok(()) => ("Authorized", "approval", Some(permit_hex)),
-                                    Err(err) => {
-                                        eprintln!(
-                                            "[piulink-companion] failed to persist approved device {peer_fp}: {err:#}"
-                                        );
-                                        ("Unavailable", "approval", None)
-                                    }
+                    match decision {
+                        ApprovalDecision::Trust => {
+                            let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            // Never persist permanent trust when no host password is configured.
+                            let persist_trusted = auth.has_password();
+                            match auth.register_device(&peer_fp, device_name, persist_trusted) {
+                                Ok(()) => ("Authorized", "approval", Some(permit_hex)),
+                                Err(err) => {
+                                    eprintln!(
+                                        "[piulink-companion] failed to persist approved device {peer_fp}: {err:#}"
+                                    );
+                                    ("Unavailable", "approval", None)
                                 }
                             }
-                            ApprovalDecision::AllowOnce => {
-                                ("Authorized", "approval", Some(permit_hex))
-                            }
-                            ApprovalDecision::Deny => ("Declined", "approval", None),
                         }
+                        ApprovalDecision::AllowOnce => {
+                            ("Authorized", "approval", Some(permit_hex))
+                        }
+                        ApprovalDecision::Deny => ("Declined", "approval", None),
                     }
                 } else if !ctx.approval_wait_timeout.is_zero() {
                     let short_fp = &peer_fp[..12.min(peer_fp.len())];
                     let req = {
                         let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
-                        auth.set_pending_approval(format!("{device_name} ({short_fp})"))
+                        auth.set_pending_approval_for_peer(
+                            format!("{device_name} ({short_fp})"),
+                            &peer_fp,
+                        )
                     };
-                    let deadline = Instant::now() + ctx.approval_wait_timeout;
+                    let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(100)));
+                    let mut probe = [0u8; 1];
                     let mut decision = None;
-                    while Instant::now() < deadline {
+                    loop {
                         {
                             let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(decided) = auth.take_approval_decision(req.id) {
                                 decision = Some(decided);
                                 break;
                             }
+                            if auth.pending_approval().map(|p| p.id) != Some(req.id) {
+                                // Pending approval was cancelled or replaced (e.g. password verified).
+                                break;
+                            }
                         }
-                        std::thread::sleep(Duration::from_millis(50));
+                        match tls.read(&mut probe) {
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    ErrorKind::WouldBlock
+                                        | ErrorKind::TimedOut
+                                        | ErrorKind::Interrupted
+                                ) => {}
+                            // Client closed socket or cancelled: end pending approval cleanly.
+                            _ => break,
+                        }
                     }
+                    let _ = tls.sock.set_read_timeout(Some(Duration::from_secs(10)));
                     match decision {
                         Some(true) => {
+                            // Approving an incoming request allows once (trusted = false), never direct Trust.
                             let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
-                            match auth.register_device(&peer_fp, device_name, true) {
+                            match auth.register_device(&peer_fp, device_name, false) {
                                 Ok(()) => ("Authorized", "approval", Some(permit_hex)),
                                 Err(err) => {
                                     eprintln!(
@@ -979,9 +991,9 @@ fn handle_device_access_tls<S: Read + Write>(
                         Some(false) => ("Declined", "approval", None),
                         None => {
                             let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = auth.reject_approval(req.id);
+                            let _ = auth.cancel_pending_approval(req.id);
                             let _ = auth.take_approval_decision(req.id);
-                            ("ApprovalTimedOut", "approval", None)
+                            ("ApprovalInterrupted", "approval", None)
                         }
                     }
                 } else {
@@ -991,9 +1003,10 @@ fn handle_device_access_tls<S: Read + Write>(
             } else if has_password {
                 ("PasswordRequired", "password", None)
             } else {
-                // No host password configured and interactive approval not requested: local enrollment.
+                // No host password configured and interactive approval not requested:
+                // allow once without persisting permanent trust (trusted = false).
                 let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
-                match auth.register_device(&peer_fp, device_name, true) {
+                match auth.register_device(&peer_fp, device_name, false) {
                     Ok(()) => ("Authorized", "open", Some(permit_hex)),
                     Err(err) => {
                         eprintln!(
@@ -4247,7 +4260,7 @@ mod tests {
         );
         srv_once.stop();
 
-        // 4. Callback returns Trust -> Authorized & permanently registered.
+        // 4. Callback returns Trust without password -> Authorized, but trusted=false (no auto-trust without password).
         let auth3 = Arc::new(Mutex::new(
             DeviceAccessAuthority::open(dir.join("da3.json")).unwrap(),
         ));
@@ -4272,35 +4285,112 @@ mod tests {
         assert_eq!(resp3["method"], "approval");
         assert!(resp3["launchPermit"].as_str().is_some());
         assert_eq!(auth3.lock().unwrap().devices().len(), 1);
+        assert!(
+            !auth3.lock().unwrap().devices()[0].trusted,
+            "Must not persist trusted=true when no host password is set"
+        );
         srv3.stop();
 
-        // 5. Callback returns Trust AFTER approval_wait_timeout expired -> ApprovalTimedOut & NO trust saved.
-        let auth_timeout = Arc::new(Mutex::new(
-            DeviceAccessAuthority::open(dir.join("da-timeout.json")).unwrap(),
+        // 5. Approval wait has no timeout: slow owner click still succeeds (AllowOnce).
+        let auth_slow = Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(dir.join("da-slow.json")).unwrap(),
         ));
-        let ctx_timeout = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
-            .with_authority(auth_timeout.clone())
+        let ctx_slow = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth_slow.clone())
             .with_tls_identity(&host_id)
             .with_approval_wait_timeout(Duration::from_millis(40))
             .with_approval_callback(|_, _| {
                 std::thread::sleep(Duration::from_millis(90));
-                ApprovalDecision::Trust
+                ApprovalDecision::AllowOnce
             });
-        let mut srv_timeout =
-            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_timeout)
+        let mut srv_slow =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_slow)
                 .unwrap();
-        let resp_timeout = send_device_access_tls_proof(
-            srv_timeout.local_addr(),
+        let resp_slow = send_device_access_tls_proof(
+            srv_slow.local_addr(),
             &client_id,
-            &serde_json::json!({ "name": "Late Phone", "requestApproval": true }),
+            &serde_json::json!({ "name": "Slow Phone", "requestApproval": true }),
         );
-        assert_eq!(resp_timeout["status"], "ApprovalTimedOut");
-        assert!(resp_timeout["launchPermit"].is_null());
+        assert_eq!(resp_slow["status"], "Authorized");
+        assert!(resp_slow["launchPermit"].as_str().is_some());
         assert!(
-            auth_timeout.lock().unwrap().devices().is_empty(),
-            "Late approval after timeout must not persist permanent trust"
+            auth_slow.lock().unwrap().devices().is_empty(),
+            "AllowOnce must not persist permanent trust"
         );
-        srv_timeout.stop();
+        srv_slow.stop();
+
+        // 6. IPC polling approval allows once (trusted = false), and password verification
+        // concurrently cancels any pending approval for the same peer.
+        let mut auth_ipc_inner =
+            DeviceAccessAuthority::open(dir.join("da-ipc.json")).unwrap();
+        auth_ipc_inner.set_password(None, "SecretPass123").unwrap();
+        let auth_ipc = Arc::new(Mutex::new(auth_ipc_inner));
+        let ctx_ipc = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth_ipc.clone())
+            .with_tls_identity(&host_id)
+            .with_approval_wait_timeout(Duration::from_secs(1));
+        let mut srv_ipc =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_ipc)
+                .unwrap();
+        let ipc_addr = srv_ipc.local_addr();
+        let auth_ipc_approver = auth_ipc.clone();
+        let approver = std::thread::spawn(move || {
+            for _ in 0..40 {
+                let pending = auth_ipc_approver.lock().unwrap().pending_approval();
+                if let Some(req) = pending {
+                    assert!(auth_ipc_approver.lock().unwrap().approve(req.id));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("timed out waiting for pending approval");
+        });
+        let resp_ipc = send_device_access_tls_proof(
+            ipc_addr,
+            &client_id,
+            &serde_json::json!({ "name": "IPC Phone", "requestApproval": true }),
+        );
+        approver.join().unwrap();
+        assert_eq!(resp_ipc["status"], "Authorized");
+        assert_eq!(auth_ipc.lock().unwrap().devices().len(), 1);
+        assert!(
+            !auth_ipc.lock().unwrap().devices()[0].trusted,
+            "IPC approval must register with trusted=false"
+        );
+
+        // Now start a pending approval and concurrently authenticate with password -> pending approval dismissed!
+        let client_id2 = Arc::new(HostTlsIdentity::generate().unwrap());
+        let client_id2_clone = client_id2.clone();
+        let wait_handle = std::thread::spawn(move || {
+            send_device_access_tls_proof(
+                ipc_addr,
+                &client_id2_clone,
+                &serde_json::json!({ "name": "Concurrent Phone", "requestApproval": true }),
+            )
+        });
+        let mut saw_pending = false;
+        for _ in 0..40 {
+            if auth_ipc.lock().unwrap().pending_approval().is_some() {
+                saw_pending = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_pending, "expected pending approval to be registered");
+        let resp_pw = send_device_access_tls_proof(
+            ipc_addr,
+            &client_id2,
+            &serde_json::json!({ "name": "Concurrent Phone", "password": "SecretPass123" }),
+        );
+        assert_eq!(resp_pw["status"], "Authorized");
+        assert_eq!(resp_pw["method"], "password");
+        assert!(
+            auth_ipc.lock().unwrap().pending_approval().is_none(),
+            "successful password verification must clear pending approval for the same peer"
+        );
+        let resp_wait = wait_handle.join().unwrap();
+        assert_eq!(resp_wait["status"], "Declined");
+        srv_ipc.stop();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

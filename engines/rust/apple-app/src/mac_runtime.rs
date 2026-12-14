@@ -443,7 +443,7 @@ impl Default for HostShared {
             host_identity: None,
             pending_req: None,
             pending_approval: None,
-            pending_approval_can_trust: true,
+            pending_approval_can_trust: false,
             active_session_peer: None,
             last_error: None,
             logs: Vec::new(),
@@ -802,6 +802,13 @@ impl MacRuntime {
         let fp = fingerprint.to_ascii_uppercase();
         let json_str = self.send_ipc("Device access reply ", |id| {
             format!("device-access-revoke-trust {id} {fp}")
+        })?;
+        self.apply_access_reply(&json_str, state)
+    }
+
+    pub fn grant_device_trust(&self, device_id: &str, state: &mut AppleAppState) -> Result<(), String> {
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("device-access-grant-trust {id} {device_id}")
         })?;
         self.apply_access_reply(&json_str, state)
     }
