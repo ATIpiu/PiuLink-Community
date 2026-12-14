@@ -770,6 +770,9 @@ static void plRevealCursorForChrome();
 @property(nonatomic, retain) NSTextField* preHostLabel;
 @property(nonatomic, retain) PiuLinkLoadingCardView* preLoadingCard;
 @property(nonatomic, retain) NSTimer* preAnimTimer;
+@property(nonatomic, retain) NSTimer* cursorShapeTimer;
+@property(nonatomic, assign) int lastRemoteCursorShape;
+@property(nonatomic, assign) BOOL remoteCursorHiddenByShape;
 @property(nonatomic, assign) BOOL closingPreConnectProgrammatically;
 @property(nonatomic, assign) BOOL hasSavedPreFrame;
 @property(nonatomic, assign) NSRect savedPreFrame;
@@ -1299,6 +1302,13 @@ void ipcLoop() {
 - (void)closePreConnectWindow {
     [self.preAnimTimer invalidate];
     self.preAnimTimer = nil;
+    [self.cursorShapeTimer invalidate];
+    self.cursorShapeTimer = nil;
+    if (self.remoteCursorHiddenByShape) {
+        [NSCursor unhide];
+        self.remoteCursorHiddenByShape = NO;
+    }
+    self.lastRemoteCursorShape = -1;
     self.activePressedButton = nil;
     if (self.preConnectWindow) {
         NSWindow* win = self.preConnectWindow;
@@ -1329,6 +1339,13 @@ void ipcLoop() {
                                                   object:win];
     [self.preAnimTimer invalidate];
     self.preAnimTimer = nil;
+    [self.cursorShapeTimer invalidate];
+    self.cursorShapeTimer = nil;
+    if (self.remoteCursorHiddenByShape) {
+        [NSCursor unhide];
+        self.remoteCursorHiddenByShape = NO;
+    }
+    self.lastRemoteCursorShape = -1;
     self.preConnectWindow = nil;
     self.preHeaderBar = nil;
     self.preHeaderCancelBtn = nil;
@@ -1636,7 +1653,60 @@ void ipcLoop() {
 
     // Seamless single-window transition: close pre-connect window now that stream window is live
     [self closePreConnectWindow];
+    self.lastRemoteCursorShape = -1;
+    self.remoteCursorHiddenByShape = NO;
+    [self.cursorShapeTimer invalidate];
+    self.cursorShapeTimer = [NSTimer timerWithTimeInterval:0.05
+                                                    target:self
+                                                  selector:@selector(onCursorShapeTick:)
+                                                  userInfo:nil
+                                                   repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:self.cursorShapeTimer forMode:NSRunLoopCommonModes];
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PiuLink native AppKit chrome attached to stream window");
+}
+
+- (void)onCursorShapeTick:(NSTimer*)timer {
+    (void)timer;
+    if (!self.attachedWindow || self.cursorRevealedByChrome || !gUiState.localCursor) {
+        if (self.remoteCursorHiddenByShape) {
+            [NSCursor unhide];
+            self.remoteCursorHiddenByShape = NO;
+        }
+        if (self.lastRemoteCursorShape > 0) {
+            [[NSCursor arrowCursor] set];
+            self.lastRemoteCursorShape = 0;
+        }
+        return;
+    }
+    int shape = pl_client_engine_get_piulink_ack(5);
+    if (shape < 0) shape = 0;
+    if (shape == self.lastRemoteCursorShape) return;
+    self.lastRemoteCursorShape = shape;
+    if (shape == 13) {
+        if (!self.remoteCursorHiddenByShape) {
+            [NSCursor hide];
+            self.remoteCursorHiddenByShape = YES;
+        }
+        return;
+    }
+    if (self.remoteCursorHiddenByShape) {
+        [NSCursor unhide];
+        self.remoteCursorHiddenByShape = NO;
+    }
+    NSCursor* cursor = [NSCursor arrowCursor];
+    switch (shape) {
+        case 1:  cursor = [NSCursor IBeamCursor]; break;
+        case 2:  cursor = [NSCursor pointingHandCursor]; break;
+        case 3:  cursor = [NSCursor resizeUpDownCursor]; break;
+        case 4:  cursor = [NSCursor resizeLeftRightCursor]; break;
+        case 5:
+        case 6:  cursor = [NSCursor resizeUpDownCursor]; break;
+        case 7:  cursor = [NSCursor openHandCursor]; break;
+        case 10: cursor = [NSCursor crosshairCursor]; break;
+        case 11: cursor = [NSCursor operationNotAllowedCursor]; break;
+        default: cursor = [NSCursor arrowCursor]; break;
+    }
+    [cursor set];
 }
 
 - (void)detachFromSdlWindow {
@@ -1655,6 +1725,13 @@ void ipcLoop() {
     }
     [self.preAnimTimer invalidate];
     self.preAnimTimer = nil;
+    [self.cursorShapeTimer invalidate];
+    self.cursorShapeTimer = nil;
+    if (self.remoteCursorHiddenByShape) {
+        [NSCursor unhide];
+        self.remoteCursorHiddenByShape = NO;
+    }
+    self.lastRemoteCursorShape = -1;
     [self closePreConnectWindow];
     if (self.chromeRoot) {
         [self.chromeRoot removeFromSuperview];

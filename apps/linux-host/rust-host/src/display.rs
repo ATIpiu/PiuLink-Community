@@ -48,15 +48,24 @@ pub struct LinuxDisplay {
 
 impl LinuxDisplay {
     pub fn to_companion_display(&self, is_selected: bool) -> DisplayInfo {
-        let modes = if self.modes.is_empty() {
-            vec![DisplayMode {
+        let mut modes: Vec<DisplayMode> = self
+            .modes
+            .iter()
+            .cloned()
+            .filter(|m| m.width >= 100 && m.height >= 100 && (30..=480).contains(&m.fps))
+            .collect();
+        if modes.is_empty() && self.width >= 100 && self.height >= 100 {
+            let safe_fps = if (30..=480).contains(&self.refresh_rate) {
+                self.refresh_rate
+            } else {
+                60
+            };
+            modes.push(DisplayMode {
                 width: self.width,
                 height: self.height,
-                fps: self.refresh_rate,
-            }]
-        } else {
-            self.modes.clone()
-        };
+                fps: safe_fps,
+            });
+        }
         DisplayInfo {
             capture_index: self.capture_index,
             device_id: self.device_id.clone(),
@@ -99,7 +108,7 @@ pub fn build_companion_inventory(
         if !virtual_resolutions.contains(&res) {
             virtual_resolutions.push(res);
         }
-        if !virtual_refresh_rates.contains(&d.refresh_rate) {
+        if (30..=480).contains(&d.refresh_rate) && !virtual_refresh_rates.contains(&d.refresh_rate) {
             virtual_refresh_rates.push(d.refresh_rate);
         }
     }
