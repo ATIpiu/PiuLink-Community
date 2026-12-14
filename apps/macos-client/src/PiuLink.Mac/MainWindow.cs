@@ -83,6 +83,7 @@ public sealed partial class MainWindow : Window
     private string? preparedUpdatePath;
     private Button? macWebUpdateBaseButton;
     private Process? activeClientStreamProcess;
+    private readonly List<Process> activeClientStreamProcesses = new();
     private bool userRequestedStreamDisconnect;
     private HostEndpoint? activeStreamEndpoint;
     private GameStreamSessionControl? activeStreamControl;
@@ -1090,7 +1091,7 @@ public sealed partial class MainWindow : Window
             throw new ArgumentException("请选择有效的应用。");
         var receiver = Engine();
         bool mac = OperatingSystem.IsMacOS();
-        using var companion = new HostCompanionClient();
+        var companion = new HostCompanionClient();
         string? permit = await RequestPermit(endpoint, token, host, startupPassword);
         if (hosts.SelectedIndex < 0 || SelectedHost().Id != host.Id) throw new OperationCanceledException();
         bool wantsClipboard = mac && profile.MacClipboardOptIn;
@@ -1098,7 +1099,7 @@ public sealed partial class MainWindow : Window
         bool bundledMac = mac && string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledMacEngine, StringComparison.Ordinal);
         bool bundledLinux = OperatingSystem.IsLinux() && string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledLinuxEngine, StringComparison.Ordinal);
         bool canPrepareLinuxMic = bundledLinux && HostCompanionClient.LinuxMicrophoneCaptureAvailable;
-        using var control = mac && (permit != null || displayId != null)
+        var control = mac && (permit != null || displayId != null)
             ? await GameStreamSessionControl.ConnectAsync(endpoint, token)
             : canUseClipboard || bundledMac || canPrepareLinuxMic ? await MacStreamClipboard.TryConnectAsync(endpoint, token) : null;
         HostDisplay? display = null;
@@ -1113,6 +1114,9 @@ public sealed partial class MainWindow : Window
         bool prepared = permit != null || display != null;
         Guid? scopedRequest = null;
         bool receiverMayBeRunning = false;
+        Process? launched = null;
+        LiveModeSession.PreparedIpcEndpoint? preparedIpc = null;
+        var handedOffToBackground = false;
         try
         {
             string lease = "";
@@ -1133,8 +1137,7 @@ public sealed partial class MainWindow : Window
             bool reportLiveMode = bundledMac && !string.IsNullOrEmpty(lease);
             bool preferSharedRust = mac && profile.MacSharedRustReceiver != false &&
                 string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledMacEngine, StringComparison.Ordinal);
-            using var preparedIpc = reportLiveMode && control is not null ? LiveModeSession.TryPrepareIpcEndpoint() : null;
-            Process launched;
+            preparedIpc = reportLiveMode && control is not null ? LiveModeSession.TryPrepareIpcEndpoint() : null;
             {
                 token.ThrowIfCancellationRequested();
                 if (mac) await GameStreamSessionControl.TriggerSavedMacUnlockAsync(endpoint, host.Id, token);
@@ -1144,10 +1147,14 @@ public sealed partial class MainWindow : Window
                     reportLiveStreamMode: bundledMac, preferSharedRustClient: preferSharedRust,
                     streamIpcPath: preparedIpc?.SocketPath);
             }
-            using var process = launched;
+            var companionLocal = companion;
+            var controlLocal = control;
+            var process = launched!;
+            var preparedIpcLocal = preparedIpc;
+            lock (activeClientStreamProcesses) activeClientStreamProcesses.Add(process);
             activeClientStreamProcess = process;
             activeStreamEndpoint = endpoint;
-            activeStreamControl = control;
+            activeStreamControl = controlLocal;
             activeScopedRequest = scopedRequest;
             var firstFrame = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var diagnosticGate = new object();
@@ -1159,8 +1166,8 @@ public sealed partial class MainWindow : Window
             }
             if (process.StartInfo.RedirectStandardError)
                 _ = LiveModeSession.ObserveErrorOutputAsync(process.StandardError, RecordReceiverDiagnostic, lifetime.Token);
-            using var liveMode = reportLiveMode && control is not null
-                ? new LiveModeSession(this, host.Id, companion, control, lease!, profile.HostMicrophone, process.Id, process.StandardOutput, firstFrame, RecordReceiverDiagnostic, preparedIpc) : null;
+            var liveMode = reportLiveMode && controlLocal is not null
+                ? new LiveModeSession(this, host.Id, companionLocal, controlLocal, lease!, profile.HostMicrophone, process.Id, process.StandardOutput, firstFrame, RecordReceiverDiagnostic, preparedIpc) : null;
             if (bundledMac && liveMode == null)
                 _ = LiveModeSession.ObserveOutputAsync(process.StandardOutput, firstFrame, null, lifetime.Token, RecordReceiverDiagnostic);
             receiverMayBeRunning = true;
@@ -1195,7 +1202,7 @@ public sealed partial class MainWindow : Window
             // A canceled wait can leave the receiver running after the window closes.
             if (!mac || bundledMac) receiverReady?.Invoke();
             status.Text = wantsClipboard && !canUseClipboard
-                ? $"{EngineName} 正在运行。此连接的文字剪贴板同步不可用。" : $"{EngineName} 正在运行。";
+                ? $"{EngineName} 正在运行（可选择其他主机多开窗口）。此连接的文字剪贴板同步不可用。" : $"{EngineName} 正在运行（可选择其他主机多开窗口）。";
             var connectedAt = DateTimeOffset.UtcNow;
             var usedRoute = ActiveRoute(host);
             var routeAddress = ActiveInviteLink(host) != null && IsTunnelEndpoint(endpoint.Host)
@@ -1221,45 +1228,100 @@ public sealed partial class MainWindow : Window
                 status.Text = $"{EngineName} 正在运行。本次串流设置未能保存。";
                 await LocalLog.WriteAsync("Could not save stream preferences: " + error.Message);
             }
-            await using var linuxMic = OperatingSystem.IsLinux() ? new LinuxMicrophoneSession(this, companion, control, lease, bundledLinux, profile.HostMicrophone) : null;
+            var linuxMic = OperatingSystem.IsLinux() ? new LinuxMicrophoneSession(this, companionLocal, controlLocal, lease, bundledLinux, profile.HostMicrophone) : null;
             liveMode?.EnableSaving();
-            if (canUseClipboard && control is not null && !string.IsNullOrEmpty(lease))
-                await WaitForStreamWithClipboardAsync(exit, companion.OpenClipboard(control, lease),
-                    ReadWebStreamExtras(host.Id).ClipboardPrivacyFilter);
-            else await exit;
-            receiverMayBeRunning = false;
-            bool normalExit = process.ExitCode == 0 || userRequestedStreamDisconnect;
-            if (!normalExit)
-            {
-                string? detail;
-                lock (diagnosticGate) detail = lastReceiverError;
-                PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value: process.ExitCode);
-                await LocalLog.WriteAsync($"Stream ended abnormally (exit={process.ExitCode}): {detail ?? "(no diagnostic line)"}");
-                status.Text = string.IsNullOrWhiteSpace(detail)
-                    ? $"串流未正常结束（退出码 {process.ExitCode}），请检查主机和网络后重试。"
-                    : $"串流未正常结束（退出码 {process.ExitCode}）：{detail}";
-            }
-            else status.Text = "串流已结束。";
-        }
-        finally
-        {
-            activeClientStreamProcess = null;
-            activeStreamEndpoint = null;
-            activeStreamControl = null;
-            activeScopedRequest = null;
-            RefreshWebMatte();
-            // Closing the managed window can leave the receiver running. Its live lease must stay with it.
-            if (!receiverMayBeRunning && (control != null || scopedRequest != null))
+            var clipboardPrivacyFilter = ReadWebStreamExtras(host.Id).ClipboardPrivacyFilter;
+            // Hand off exit/clipboard/lease cleanup to a background task so the main window
+            // unlocks immediately and the user can open additional stream windows to other hosts.
+            handedOffToBackground = true;
+            _ = Task.Run(async () =>
             {
                 try
                 {
-                    if (control != null) await companion.AbortAsync(control);
-                    else await companion.AbortAsync(endpoint, scopedRequest!.Value.ToString());
+                    if (canUseClipboard && controlLocal is not null && !string.IsNullOrEmpty(lease))
+                        await WaitForStreamWithClipboardAsync(exit, companionLocal.OpenClipboard(controlLocal, lease), clipboardPrivacyFilter);
+                    else
+                        await exit;
+                    bool normalExit = process.ExitCode == 0 || userRequestedStreamDisconnect;
+                    if (!normalExit)
+                    {
+                        string? detail;
+                        lock (diagnosticGate) detail = lastReceiverError;
+                        PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value: process.ExitCode);
+                        await LocalLog.WriteAsync($"Stream ended abnormally (exit={process.ExitCode}): {detail ?? "(no diagnostic line)"}");
+                    }
                 }
-                catch (Exception error) when (error is IOException or HttpRequestException or OperationCanceledException)
+                catch (OperationCanceledException) { }
+                catch (Exception error)
                 {
-                    await LocalLog.WriteAsync("Could not release prepared display: " + error.Message);
+                    await LocalLog.WriteAsync("Detached stream monitor error: " + error.Message);
                 }
+                finally
+                {
+                    lock (activeClientStreamProcesses) activeClientStreamProcesses.Remove(process);
+                    if (ReferenceEquals(activeClientStreamProcess, process))
+                    {
+                        activeClientStreamProcess = null;
+                        activeStreamEndpoint = null;
+                        activeStreamControl = null;
+                        activeScopedRequest = null;
+                    }
+                    if (linuxMic is not null) await linuxMic.DisposeAsync();
+                    liveMode?.Dispose();
+                    preparedIpcLocal?.Dispose();
+                    if (controlLocal != null || scopedRequest != null)
+                    {
+                        try
+                        {
+                            if (controlLocal != null) await companionLocal.AbortAsync(controlLocal);
+                            else await companionLocal.AbortAsync(endpoint, scopedRequest!.Value.ToString());
+                        }
+                        catch (Exception error) when (error is IOException or HttpRequestException or OperationCanceledException)
+                        {
+                            await LocalLog.WriteAsync("Could not release prepared display: " + error.Message);
+                        }
+                    }
+                    controlLocal?.Dispose();
+                    companionLocal.Dispose();
+                    process.Dispose();
+                    Avalonia.Threading.Dispatcher.UIThread.Post(RefreshWebMatte);
+                }
+            });
+            return;
+        }
+        finally
+        {
+            if (!handedOffToBackground)
+            {
+                if (launched is not null)
+                {
+                    lock (activeClientStreamProcesses) activeClientStreamProcesses.Remove(launched);
+                    if (ReferenceEquals(activeClientStreamProcess, launched))
+                    {
+                        activeClientStreamProcess = null;
+                        activeStreamEndpoint = null;
+                        activeStreamControl = null;
+                        activeScopedRequest = null;
+                    }
+                }
+                RefreshWebMatte();
+                // Closing the managed window can leave the receiver running. Its live lease must stay with it.
+                if (!receiverMayBeRunning && (control != null || scopedRequest != null))
+                {
+                    try
+                    {
+                        if (control != null) await companion.AbortAsync(control);
+                        else await companion.AbortAsync(endpoint, scopedRequest!.Value.ToString());
+                    }
+                    catch (Exception error) when (error is IOException or HttpRequestException or OperationCanceledException)
+                    {
+                        await LocalLog.WriteAsync("Could not release prepared display: " + error.Message);
+                    }
+                }
+                preparedIpc?.Dispose();
+                control?.Dispose();
+                companion.Dispose();
+                launched?.Dispose();
             }
         }
     }
@@ -1300,7 +1362,7 @@ public sealed partial class MainWindow : Window
     {
         var endpoint = await ResolveSelectedAsync();
         status.Text = "正在读取主机屏幕…";
-        using var companion = new HostCompanionClient();
+        var companion = new HostCompanionClient();
         var selected = (hostDisplay.SelectedItem as DisplayChoice)?.Id;
         displayInventory = await companion.GetInventoryAsync(endpoint, lifetime.Token);
         SetDisplayChoices(selected);
@@ -1577,7 +1639,18 @@ public sealed partial class MainWindow : Window
     private bool HasOfferedUpdate => offeredUpdate != null;
     private string? OfferedUpdateVersion => offeredUpdate?.Version;
     private string? PreviousInstallerName => string.IsNullOrEmpty(previousInstaller) ? null : Path.GetFileName(previousInstaller);
-    private bool IsClientStreamActive => activeClientStreamProcess is { HasExited: false } || macStartup != null;
+    private bool IsClientStreamActive
+    {
+        get
+        {
+            if (macStartup != null) return true;
+            lock (activeClientStreamProcesses)
+            {
+                activeClientStreamProcesses.RemoveAll(p => { try { return p.HasExited; } catch { return true; } });
+                return activeClientStreamProcesses.Count > 0;
+            }
+        }
+    }
     private bool IsLiveStreamModeAvailable => liveStreamModeButton.IsVisible;
 
     private async Task ChooseUpdateBaseAsync()
@@ -1727,8 +1800,11 @@ public sealed partial class MainWindow : Window
         userRequestedStreamDisconnect = true;
         macStartup?.Cancel();
         activeLiveMode?.SendDisconnectCommand();
-        if (activeClientStreamProcess is { HasExited: false } proc)
+        List<Process> liveProcs;
+        lock (activeClientStreamProcesses) liveProcs = activeClientStreamProcesses.ToList();
+        foreach (var proc in liveProcs)
         {
+            try { if (proc.HasExited) continue; } catch { continue; }
             _ = Task.Run(async () =>
             {
                 try

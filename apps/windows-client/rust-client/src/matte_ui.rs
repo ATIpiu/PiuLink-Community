@@ -376,6 +376,15 @@ struct ActiveStreamTarget {
     route_id: Option<Uuid>,
 }
 
+#[derive(Clone)]
+struct ConcurrentStream {
+    serial: u64,
+    dest: ActiveStreamTarget,
+    running: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    reconfigure: Arc<ReconfigureControl>,
+}
+
 enum PendingReconfigure {
     Saving {
         target: String,
@@ -605,6 +614,7 @@ struct MatteUiState {
     active_reconfigure: Option<Arc<ReconfigureControl>>,
     active_stream: Option<Arc<AtomicBool>>,
     active_stream_dest: Option<ActiveStreamTarget>,
+    live_streams: Vec<ConcurrentStream>,
     pending_reconfigure: Option<PendingReconfigure>,
     pending_prompt: Option<PendingPrompt>,
     route_op_busy: bool,
@@ -765,6 +775,7 @@ impl MatteUiState {
             active_reconfigure: None,
             active_stream: None,
             active_stream_dest: None,
+            live_streams: Vec::new(),
             pending_reconfigure: None,
             pending_prompt: None,
             route_op_busy: false,
@@ -908,7 +919,12 @@ impl MatteUiState {
 
     fn pending_for_current_work(&self, serial: u64, prompt: Prompt, tx: std_mpsc::Sender<Answer>) -> Option<PendingPrompt> {
         let mut pending = PendingPrompt { prompt, reply: Some(tx), password_input: Zeroizing::default() };
-        if self.busy && serial == self.connect_serial {
+        let matches_connecting = self.busy && serial == self.connect_serial;
+        let matches_live = self
+            .live_streams
+            .iter()
+            .any(|s| s.serial == serial && s.running.load(Ordering::Acquire));
+        if matches_connecting || matches_live {
             return Some(pending);
         }
         pending.prompt.text.zeroize();
@@ -1145,23 +1161,51 @@ impl MatteUiState {
         self.receiver_request.as_ref().is_some_and(|current| Arc::ptr_eq(current, request))
     }
 
+    fn live_stream_for_target(&self, target: &str) -> Option<&ConcurrentStream> {
+        self.live_streams
+            .iter()
+            .rev()
+            .find(|s| s.dest.target == target && s.running.load(Ordering::Acquire))
+    }
+
+    fn is_target_streaming(&self, target: &str) -> bool {
+        self.live_stream_for_target(target).is_some()
+            || (self
+                .active_stream_dest
+                .as_ref()
+                .is_some_and(|dest| dest.target == target)
+                && self.active_reconfigure.is_some())
+    }
+
     fn is_streaming_selected_device(&self) -> bool {
-        let selected = self.selected_device().map(|d| d.target());
-        self.active_stream_dest
-            .as_ref()
-            .is_some_and(|dest| selected == Some(dest.target.as_str()))
-            && self.active_reconfigure.is_some()
+        let Some(selected) = self.selected_device().map(|d| d.target()) else {
+            return false;
+        };
+        self.is_target_streaming(selected)
     }
 
     fn is_active_stream_ready(&self) -> bool {
+        if let Some(selected) = self.selected_device().map(|d| d.target()) {
+            if let Some(entry) = self.live_stream_for_target(selected) {
+                return entry.reconfigure.is_ready();
+            }
+        }
         self.active_reconfigure
             .as_ref()
             .is_some_and(|ctrl| ctrl.is_ready())
     }
 
     fn can_reconfigure_active_stream(&self) -> bool {
+        let Some(selected) = self.selected_device().map(|d| d.target()) else {
+            return false;
+        };
+        if self.pending_reconfigure.is_some() {
+            return false;
+        }
+        if let Some(entry) = self.live_stream_for_target(selected) {
+            return !entry.cancel.load(Ordering::Acquire) && entry.reconfigure.is_ready();
+        }
         self.is_streaming_selected_device()
-            && self.pending_reconfigure.is_none()
             && !self
                 .active_cancel
                 .as_ref()
@@ -1170,29 +1214,47 @@ impl MatteUiState {
     }
 
     fn sync_active_stream_displays(&mut self) -> bool {
-        let Some(displays) = self
-            .active_reconfigure
-            .as_ref()
-            .and_then(|ctrl| ctrl.take_displays())
-        else {
-            return false;
-        };
-        if let Some(target) = self
-            .active_stream_dest
-            .as_ref()
-            .map(|dest| dest.target.clone())
-        {
-            let selected_matches = self
-                .selected_device()
-                .is_some_and(|d| d.target() == target);
+        let mut synced = false;
+        let selected_target = self.selected_device().map(|d| d.target().to_owned());
+        let live_updates: Vec<(String, Vec<Display>)> = self
+            .live_streams
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .reconfigure
+                    .take_displays()
+                    .map(|displays| (entry.dest.target.clone(), displays))
+            })
+            .collect();
+        for (target, displays) in live_updates {
+            let selected_matches = selected_target.as_deref() == Some(target.as_str());
             self.host_displays.insert(target, displays.clone());
             if selected_matches {
                 self.displays = displays;
             }
-        } else {
-            self.displays = displays;
+            synced = true;
         }
-        true
+        if let Some(displays) = self
+            .active_reconfigure
+            .as_ref()
+            .and_then(|ctrl| ctrl.take_displays())
+        {
+            if let Some(target) = self
+                .active_stream_dest
+                .as_ref()
+                .map(|dest| dest.target.clone())
+            {
+                let selected_matches = selected_target.as_deref() == Some(target.as_str());
+                self.host_displays.insert(target, displays.clone());
+                if selected_matches {
+                    self.displays = displays;
+                }
+            } else {
+                self.displays = displays;
+            }
+            synced = true;
+        }
+        synced
     }
 
     fn displays_for_selected(&self) -> &[Display] {
@@ -1214,8 +1276,18 @@ impl MatteUiState {
         if !self.can_reconfigure_active_stream() {
             return None;
         }
-        let target = self.active_stream_dest.as_ref()?.target.clone();
-        let stream = self.active_reconfigure.as_ref()?.clone();
+        let selected = self.selected_device().map(|d| d.target().to_owned());
+        let (target, stream) = if let Some(entry) = selected
+            .as_deref()
+            .and_then(|t| self.live_stream_for_target(t))
+        {
+            (entry.dest.target.clone(), entry.reconfigure.clone())
+        } else {
+            (
+                self.active_stream_dest.as_ref()?.target.clone(),
+                self.active_reconfigure.as_ref()?.clone(),
+            )
+        };
         let settings = self.draft_settings.clone();
         let display = self.draft_display.clone();
         let privacy = self.privacy_target.as_deref() == Some(target.as_str());
@@ -1249,18 +1321,21 @@ impl MatteUiState {
                     *entry = device;
                 }
                 self.sync_draft_from_selected();
+                let live_entry = self.live_stream_for_target(&target);
                 let stream_matches = self
-                    .active_stream_dest
-                    .as_ref()
-                    .is_some_and(|dest| dest.target == target)
-                    && self
-                        .selected_device()
-                        .is_some_and(|d| d.target() == target)
-                    && self
-                        .active_reconfigure
-                        .as_ref()
-                        .is_some_and(|active| Arc::ptr_eq(active, &stream));
+                    .selected_device()
+                    .is_some_and(|d| d.target() == target)
+                    && (live_entry.is_some_and(|e| Arc::ptr_eq(&e.reconfigure, &stream))
+                        || (self
+                            .active_stream_dest
+                            .as_ref()
+                            .is_some_and(|dest| dest.target == target)
+                            && self
+                                .active_reconfigure
+                                .as_ref()
+                                .is_some_and(|active| Arc::ptr_eq(active, &stream))));
                 let not_cancelled = !cancel.load(Ordering::Acquire)
+                    && !live_entry.is_some_and(|e| e.cancel.load(Ordering::Acquire))
                     && !self
                         .active_cancel
                         .as_ref()
@@ -2007,7 +2082,12 @@ fn start_stream_inner(
     reconfigure_from: Option<RecoveryPeer>,
 ) {
     let mut s = state.write();
-    if s.busy || s.active_stream.as_ref().is_some_and(|running| running.load(Ordering::Acquire)) {
+    s.live_streams.retain(|entry| entry.running.load(Ordering::Acquire));
+    if s.busy {
+        return;
+    }
+    if s.live_stream_for_target(&target).is_some() {
+        s.error = "该主机已在串流窗口中运行；可切换到其他主机继续多开窗口。".to_string();
         return;
     }
     let dev = s.devices.iter().find(|d| d.target() == target).cloned();
@@ -2023,10 +2103,7 @@ fn start_stream_inner(
     let reconfigure = Arc::new(ReconfigureControl::default());
     let stream_running = Arc::new(AtomicBool::new(true));
     let is_reconfigure = reconfigure_from.is_some();
-    s.active_cancel = Some(cancel.clone());
-    s.active_reconfigure = Some(reconfigure.clone());
-    s.active_stream = Some(stream_running.clone());
-    s.active_stream_dest = Some(ActiveStreamTarget {
+    let dest = ActiveStreamTarget {
         target: target.clone(),
         app: Application {
             id: app_id,
@@ -2034,11 +2111,23 @@ fn start_stream_inner(
         },
         privacy,
         route_id,
-    });
+    };
+    s.active_cancel = Some(cancel.clone());
+    s.active_reconfigure = Some(reconfigure.clone());
+    s.active_stream = Some(stream_running.clone());
+    s.active_stream_dest = Some(dest.clone());
     s.pending_reconfigure = None;
     s.busy = true;
     s.connecting = true;
     s.connect_serial = s.connect_serial.wrapping_add(1);
+    let serial = s.connect_serial;
+    s.live_streams.push(ConcurrentStream {
+        serial,
+        dest,
+        running: stream_running.clone(),
+        cancel: cancel.clone(),
+        reconfigure: reconfigure.clone(),
+    });
     s.progress = 0.16;
     s.connection_text = if is_reconfigure {
         "正在用新设置重新连接…".to_string()
@@ -2050,7 +2139,6 @@ fn start_stream_inner(
     s.menu_open = false;
 
     let tx = s.tx.clone();
-    let serial = s.connect_serial;
     std::thread::spawn(move || {
         struct StreamGuard(Arc<AtomicBool>);
         impl Drop for StreamGuard {
@@ -2272,11 +2360,22 @@ fn App() -> Element {
                         }
                         UiEvent::Status(serial, msg) => {
                             let mut s = state.write();
+                            s.sync_active_stream_displays();
                             if s.connect_serial == serial && s.connecting {
-                                s.sync_active_stream_displays();
-                                if s.is_active_stream_ready() {
-                                    s.progress = 1.0;
-                                    s.connection_text = msg;
+                                let ready_now = s
+                                    .live_streams
+                                    .iter()
+                                    .find(|e| e.serial == serial)
+                                    .is_some_and(|e| e.reconfigure.is_ready())
+                                    || s.is_active_stream_ready();
+                                if ready_now {
+                                    // Stream window is now live; unlock the main window so the user
+                                    // can immediately connect to additional hosts in parallel windows.
+                                    s.busy = false;
+                                    s.connecting = false;
+                                    s.progress = 0.0;
+                                    s.connection_text.clear();
+                                    s.active_cancel = None;
                                 } else {
                                     s.connection_text = msg;
                                     s.progress = (s.progress + 0.14).min(0.9);
@@ -2286,8 +2385,12 @@ fn App() -> Element {
                         UiEvent::Activity(updated) => {
                             let mut s = state.write();
                             s.sync_active_stream_displays();
-                            if s.is_active_stream_ready() {
-                                s.progress = 1.0;
+                            if s.connecting && s.is_active_stream_ready() {
+                                s.busy = false;
+                                s.connecting = false;
+                                s.progress = 0.0;
+                                s.connection_text.clear();
+                                s.active_cancel = None;
                             }
                             if let Some(id) = updated.id.as_deref() {
                                 if let Some(existing) =
@@ -2306,8 +2409,14 @@ fn App() -> Element {
                             }
                         }
                         UiEvent::StreamFinished { serial, result } => {
-                            let is_current = state.read().connect_serial == serial;
-                            if !is_current {
+                            let (is_current, matched_live) = {
+                                let r = state.read();
+                                (
+                                    r.connect_serial == serial,
+                                    r.live_streams.iter().any(|e| e.serial == serial),
+                                )
+                            };
+                            if !is_current && !matched_live {
                                 continue;
                             }
                             let mut route_retry: Option<(Uuid, String)> = None;
@@ -2315,22 +2424,42 @@ fn App() -> Element {
                             let mut restart: Option<(ActiveStreamTarget, StreamSettings, Option<String>, RecoveryPeer)> = None;
                             {
                                 let mut s = state.write();
-                                let was_cancelled = s
-                                    .active_cancel
+                                let removed = s
+                                    .live_streams
+                                    .iter()
+                                    .position(|e| e.serial == serial)
+                                    .map(|idx| s.live_streams.remove(idx));
+                                let was_cancelled = removed
                                     .as_ref()
-                                    .is_some_and(|flag| flag.load(Ordering::Acquire));
-                                let finished_dest = s.active_stream_dest.take();
-                                s.active_cancel = None;
-                                s.active_reconfigure = None;
-                                s.active_stream = None;
-                                s.pending_prompt = None;
-                                if s.modal == ModalKind::AuthPrompt {
-                                    s.navigate_back_home();
+                                    .is_some_and(|e| e.cancel.load(Ordering::Acquire))
+                                    || (is_current
+                                        && s.active_cancel
+                                            .as_ref()
+                                            .is_some_and(|flag| flag.load(Ordering::Acquire)));
+                                let finished_dest = removed
+                                    .as_ref()
+                                    .map(|e| e.dest.clone())
+                                    .or_else(|| {
+                                        if is_current {
+                                            s.active_stream_dest.take()
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                if is_current {
+                                    s.active_stream_dest = None;
+                                    s.active_cancel = None;
+                                    s.active_reconfigure = None;
+                                    s.active_stream = None;
+                                    s.pending_prompt = None;
+                                    if s.modal == ModalKind::AuthPrompt {
+                                        s.navigate_back_home();
+                                    }
+                                    s.busy = false;
+                                    s.connecting = false;
+                                    s.progress = 0.0;
+                                    s.connection_text.clear();
                                 }
-                                s.busy = false;
-                                s.connecting = false;
-                                s.progress = 0.0;
-                                s.connection_text.clear();
                                 match result {
                                     Ok(Reply::StreamClosed) => {
                                         s.pending_reconfigure = None;
@@ -4053,6 +4182,8 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                 } else {
                                     connection_text.clone()
                                 }
+                            } else if streaming_ready {
+                                "串流中（选其他主机可多开）".to_string()
                             } else if !error.is_empty() {
                                 "重新连接".to_string()
                             } else {
@@ -10551,6 +10682,61 @@ mod tests {
         assert!(dom.has_class("pl-popover"), "missing pl-popover on ContextMenu");
         assert!(dom.has_class("pl-toast"), "missing pl-toast on visible toast");
         assert!(dom.has_class("pl-reduced-motion"), "missing pl-reduced-motion on root");
+    }
+
+    #[test]
+    fn concurrent_multi_host_streams_coexist_and_close_independently() {
+        let (mut s, _rx) = populated_state();
+        let host_a = s.devices[0].target().to_owned();
+        let host_b = s.devices[1].target().to_owned();
+
+        let ctrl_a = Arc::new(ReconfigureControl::default());
+        let run_a = Arc::new(AtomicBool::new(true));
+        let cancel_a = Arc::new(AtomicBool::new(false));
+        ctrl_a.set_ready(true);
+        s.live_streams.push(ConcurrentStream {
+            serial: 1,
+            dest: ActiveStreamTarget {
+                target: host_a.clone(),
+                app: Application { id: Some(1), name: "Desktop".to_string() },
+                privacy: false,
+                route_id: None,
+            },
+            running: run_a.clone(),
+            cancel: cancel_a,
+            reconfigure: ctrl_a.clone(),
+        });
+
+        let ctrl_b = Arc::new(ReconfigureControl::default());
+        let run_b = Arc::new(AtomicBool::new(true));
+        let cancel_b = Arc::new(AtomicBool::new(false));
+        ctrl_b.set_ready(true);
+        s.live_streams.push(ConcurrentStream {
+            serial: 2,
+            dest: ActiveStreamTarget {
+                target: host_b.clone(),
+                app: Application { id: Some(1), name: "Desktop".to_string() },
+                privacy: false,
+                route_id: None,
+            },
+            running: run_b.clone(),
+            cancel: cancel_b,
+            reconfigure: ctrl_b.clone(),
+        });
+
+        assert!(s.is_target_streaming(&host_a));
+        assert!(s.is_target_streaming(&host_b));
+        s.selected_id = host_a.clone();
+        assert!(s.can_reconfigure_active_stream());
+        s.selected_id = host_b.clone();
+        assert!(s.can_reconfigure_active_stream());
+
+        // Closing host A leaves host B streaming undisturbed.
+        run_a.store(false, Ordering::Release);
+        s.live_streams.retain(|e| e.serial != 1);
+        assert!(!s.is_target_streaming(&host_a));
+        assert!(s.is_target_streaming(&host_b));
+        assert!(s.can_reconfigure_active_stream());
     }
 
     #[test]
