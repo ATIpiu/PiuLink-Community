@@ -1189,6 +1189,9 @@ document.addEventListener('click', event => {
       toast('访问密码长度须为 8 到 128 个字符，不能全为空白或包含控制字符');
       return;
     }
+    if (state.hostSettings?.hasPassword && !window.confirm('修改本机访问密码将会断开当前远端连接，确定继续修改吗？')) {
+      return;
+    }
     msg('host-settings-action',{cmd:'set-password',value:pwd});
     hostPwdDraft=''; hostPwdRevealed=false; hostPwdEditing=false;
     seen.delete($('#p-home-content')); paintWorkspace();

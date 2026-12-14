@@ -1975,6 +1975,9 @@ fn handle_http_request<S: TerminalHttpStream>(
                         );
                     };
                     let before = (target.width, target.height, target.refresh_rate);
+                    if !target.is_virtual {
+                        snapshot_physical_recovery_if_missing(ctx.recovery.as_ref());
+                    }
                     let prev_video = peer_fp.and_then(|fp| {
                         crate::stream_admin::live_video_mode(host_fp, &cmd.session_id, fp, None)
                             .ok()

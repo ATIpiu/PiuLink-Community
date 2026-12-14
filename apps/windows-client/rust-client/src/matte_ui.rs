@@ -667,6 +667,7 @@ struct MatteUiState {
     public_toggle_rev: u64,
     host_new_pwd_input: String,
     host_pwd_error: String,
+    host_pwd_confirm_disconnect: bool,
     host_port_custom_enabled: bool,
     host_port_toggle_rev: u64,
     host_port_input: String,
@@ -831,6 +832,7 @@ impl MatteUiState {
             public_toggle_rev: 0,
             host_new_pwd_input: String::new(),
             host_pwd_error: String::new(),
+            host_pwd_confirm_disconnect: false,
             host_port_custom_enabled: false,
             host_port_toggle_rev: 0,
             host_port_input: crate::devices::DEFAULT_PORT.to_string(),
@@ -1811,6 +1813,7 @@ fn qr_svg_markup_sized(text: &str, px: u32) -> Option<String> {
 
 fn clear_host_passwords(s: &mut MatteUiState) {
     s.host_new_pwd_input.zeroize();
+    s.host_pwd_confirm_disconnect = false;
     s.host_action_pwd_input.zeroize();
     s.trust_pwd_target_fp = None;
     s.edit_unlock_input.zeroize();
@@ -7373,79 +7376,131 @@ fn render_host_password_modal(mut state: Signal<MatteUiState>) -> Element {
     let busy = s.local_host_busy;
     let new_pwd = s.host_new_pwd_input.clone();
     let pwd_err = s.host_pwd_error.clone();
+    let confirm_disconnect = s.host_pwd_confirm_disconnect;
     drop(s);
 
     rsx! {
         div { class: "p-modal-body",
-            p { class: "p-note", style: "margin-top: 0;",
-                if host.has_password {
-                    "远端设备首次连接本机时需验证此访问密码（8 到 128 个字符）；修改或重置密码后会自动断开当前远端连接。"
-                } else {
-                    "设置本机远程连接访问密码（8 到 128 个字符），设置后可用于远端连接、开启公网邀请与设为信任设备。"
+            if confirm_disconnect {
+                div { class: "p-banner", style: "margin-top: 0;",
+                    strong { "确定修改本机访问密码？" }
+                    p { class: "p-note", style: "margin: 6px 0 0;",
+                        "确定修改后将立即保存新密码，并断开当前所有远端连接。点击「返回」不会断开当前连接。"
+                    }
                 }
-            }
-            if host.has_password {
-                LocalPasswordField { state }
-            }
-            label { class: "p-form-field",
-                if host.has_password { "设置 / 重置访问密码（无需旧密码）" } else { "设置访问密码" }
-            }
-            input {
-                class: "p-field",
-                r#type: "password",
-                placeholder: "输入新的访问密码（8-128 个字符）",
-                value: "{new_pwd}",
-                oninput: move |e| {
-                    let mut st = state.write();
-                    st.host_new_pwd_input = e.value();
-                    st.host_pwd_error.clear();
-                },
-            }
-            if !pwd_err.is_empty() {
-                p { class: "p-form-error", "{pwd_err}" }
+            } else {
+                p { class: "p-note", style: "margin-top: 0;",
+                    if host.has_password {
+                        "远端设备首次连接本机时需验证此访问密码（8 到 128 个字符）；确定修改后将断开当前远端连接。"
+                    } else {
+                        "设置本机远程连接访问密码（8 到 128 个字符），设置后可用于远端连接、开启公网邀请与设为信任设备。"
+                    }
+                }
+                if host.has_password {
+                    LocalPasswordField { state }
+                }
+                label { class: "p-form-field",
+                    if host.has_password { "设置 / 重置访问密码（无需旧密码）" } else { "设置访问密码" }
+                }
+                input {
+                    class: "p-field",
+                    r#type: "password",
+                    placeholder: "输入新的访问密码（8-128 个字符）",
+                    value: "{new_pwd}",
+                    oninput: move |e| {
+                        let mut st = state.write();
+                        st.host_new_pwd_input = e.value();
+                        st.host_pwd_error.clear();
+                    },
+                }
+                if !pwd_err.is_empty() {
+                    p { class: "p-form-error", "{pwd_err}" }
+                }
             }
         }
         div { class: "p-modal-foot",
-            button {
-                r#type: "button",
-                class: "p-btn p-secondary",
-                onclick: move |_| {
-                    let mut st = state.write();
-                    clear_host_passwords(&mut st);
-                    st.navigate_to_modal(ModalKind::Settings);
-                },
-                "取消"
-            }
-            button {
-                r#type: "button",
-                class: "p-btn p-primary",
-                disabled: busy,
-                onclick: move |_| {
-                    let next = Zeroizing::new(state.read().host_new_pwd_input.clone());
-                    let len = next.chars().count();
-                    if !(8..=128).contains(&len)
-                        || next.chars().all(char::is_whitespace)
-                        || next.chars().any(char::is_control)
-                    {
-                        state.write().host_pwd_error = "请输入 8 到 128 个字符的访问密码，不能全为空白或包含控制字符。".to_string();
-                        return;
-                    }
-                    state.write().local_host_busy = true;
-                    let exe = exe_path.clone();
-                    let tx = tx.clone();
-                    std::thread::spawn(move || {
-                        let stop = AtomicBool::new(false);
-                        let result = settings::set_local_password(&exe, None, &next, &stop);
-                        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                            kind: HostUpdateKind::Password,
-                            result,
-                            notice: "本机访问密码已更新",
-                            clear_passwords: true,
+            if confirm_disconnect {
+                button {
+                    r#type: "button",
+                    class: "p-btn p-secondary",
+                    onclick: move |_| {
+                        state.write().host_pwd_confirm_disconnect = false;
+                    },
+                    "返回"
+                }
+                button {
+                    r#type: "button",
+                    class: "p-btn p-primary",
+                    disabled: busy,
+                    onclick: move |_| {
+                        let next = Zeroizing::new(state.read().host_new_pwd_input.clone());
+                        {
+                            let mut st = state.write();
+                            st.host_pwd_confirm_disconnect = false;
+                            st.local_host_busy = true;
+                        }
+                        let exe = exe_path.clone();
+                        let tx = tx.clone();
+                        std::thread::spawn(move || {
+                            let stop = AtomicBool::new(false);
+                            let result = settings::set_local_password(&exe, None, &next, &stop);
+                            let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                kind: HostUpdateKind::Password,
+                                result,
+                                notice: "本机访问密码已更新，已断开当前远端连接",
+                                clear_passwords: true,
+                            });
                         });
-                    });
-                    state.write().navigate_to_modal(ModalKind::Settings);
-                },
-                "保存"
+                        state.write().navigate_to_modal(ModalKind::Settings);
+                    },
+                    "确定修改并断开连接"
+                }
+            } else {
+                button {
+                    r#type: "button",
+                    class: "p-btn p-secondary",
+                    onclick: move |_| {
+                        let mut st = state.write();
+                        clear_host_passwords(&mut st);
+                        st.navigate_to_modal(ModalKind::Settings);
+                    },
+                    "取消"
+                }
+                button {
+                    r#type: "button",
+                    class: "p-btn p-primary",
+                    disabled: busy,
+                    onclick: move |_| {
+                        let next = Zeroizing::new(state.read().host_new_pwd_input.clone());
+                        let len = next.chars().count();
+                        if !(8..=128).contains(&len)
+                            || next.chars().all(char::is_whitespace)
+                            || next.chars().any(char::is_control)
+                        {
+                            state.write().host_pwd_error = "请输入 8 到 128 个字符的访问密码，不能全为空白或包含控制字符。".to_string();
+                            return;
+                        }
+                        if host.has_password {
+                            state.write().host_pwd_confirm_disconnect = true;
+                            return;
+                        }
+                        state.write().local_host_busy = true;
+                        let exe = exe_path.clone();
+                        let tx = tx.clone();
+                        std::thread::spawn(move || {
+                            let stop = AtomicBool::new(false);
+                            let result = settings::set_local_password(&exe, None, &next, &stop);
+                            let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                kind: HostUpdateKind::Password,
+                                result,
+                                notice: "本机访问密码已设置",
+                                clear_passwords: true,
+                            });
+                        });
+                        state.write().navigate_to_modal(ModalKind::Settings);
+                    },
+                    "保存"
+                }
             }
         }
     }
