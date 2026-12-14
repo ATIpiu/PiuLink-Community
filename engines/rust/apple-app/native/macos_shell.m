@@ -113,6 +113,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 @property(nonatomic, strong) NSPanel *permissionGuidePanel;
 @property(nonatomic, copy) NSString *permissionGuideKind;
 @property(nonatomic, assign) BOOL initialGuideChecked;
+@property(nonatomic, copy) NSString *lastPendingApprovalId;
 @property(nonatomic, strong) NSStatusItem *statusItem;
 @property(nonatomic, strong) NSMenuItem *hostToggleMenuItem;
 - (void)handleScriptMessage:(WKScriptMessage *)message;
@@ -215,6 +216,22 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     if (!json) return;
     NSDictionary *stateDict = [self parseStateDictionaryFromJSON:json];
     [self syncWindowAppearanceFromStateDict:stateDict];
+    if ([stateDict isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *hostSummary = stateDict[@"hostSummary"];
+        NSString *approvalId = ([hostSummary isKindOfClass:[NSDictionary class]] &&
+                                [hostSummary[@"pendingApprovalId"] isKindOfClass:[NSString class]])
+            ? hostSummary[@"pendingApprovalId"]
+            : @"";
+        if (approvalId.length > 0 && ![approvalId isEqualToString:(self.lastPendingApprovalId ?: @"")]) {
+            self.lastPendingApprovalId = approvalId;
+            if (self.window) {
+                [self.window makeKeyAndOrderFront:nil];
+                [NSApp activateIgnoringOtherApps:YES];
+            }
+        } else if (approvalId.length == 0) {
+            self.lastPendingApprovalId = @"";
+        }
+    }
     NSString *js = [NSString stringWithFormat:@"window.PiuLinkRender && window.PiuLinkRender(%@)", json];
     __weak typeof(self) weakSelf = self;
     [self.webView evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
@@ -361,7 +378,7 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     [NSApp activateIgnoringOtherApps:YES];
 
     __weak typeof(self) weakSelf = self;
-    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *timer) {
         (void)timer;
         PLRustMacShell *strong = weakSelf;
         if (!strong || strong.tornDown || !strong.app || !strong.committed) return;

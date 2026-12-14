@@ -102,6 +102,7 @@ struct DirectBypassCache {
     port: u16,
     resolved_ip: Option<String>,
     resolved_at: Option<Instant>,
+    consecutive_failures: u32,
 }
 
 impl DirectBypassCache {
@@ -113,6 +114,7 @@ impl DirectBypassCache {
             port,
             resolved_ip: None,
             resolved_at: None,
+            consecutive_failures: 0,
         }
     }
 
@@ -120,22 +122,31 @@ impl DirectBypassCache {
         let iface = self.phys_iface.clone()?;
         let stale = self
             .resolved_at
-            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .map(|t| t.elapsed() >= Duration::from_secs(300))
             .unwrap_or(true);
         if stale || self.resolved_ip.is_none() {
             if let Some(ip) = resolve_ipv4_via_doh(&iface, &self.host) {
                 self.resolved_ip = Some(ip);
                 self.resolved_at = Some(Instant::now());
+                self.consecutive_failures = 0;
             }
         }
         let ip = self.resolved_ip.clone()?;
         Some((iface, format!("{}:{}:{}", self.host, self.port, ip)))
     }
 
-    fn invalidate(&mut self) {
-        self.resolved_ip = None;
-        self.resolved_at = None;
-        self.phys_iface = detect_physical_default_interface();
+    fn note_success(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    fn note_failure(&mut self) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= 2 {
+            self.resolved_ip = None;
+            self.resolved_at = None;
+            self.phys_iface = detect_physical_default_interface();
+            self.consecutive_failures = 0;
+        }
     }
 }
 
@@ -273,9 +284,10 @@ fn curl_post_json(
             timeout_secs,
             Some((&iface, &resolve_entry)),
         ) {
+            bypass_cache.note_success();
             return Some(res);
         }
-        bypass_cache.invalidate();
+        bypass_cache.note_failure();
     }
     curl_post_json_once(url, owner, &payload, extra_headers, timeout_secs, None)
 }
@@ -388,7 +400,7 @@ fn run_loop(
     while !stop.load(Ordering::Relaxed) {
         active_children.retain_mut(|(child, _)| matches!(child.try_wait(), Ok(None)));
 
-        if last_publish.elapsed() >= Duration::from_secs(30) {
+        if last_publish.elapsed() >= Duration::from_secs(45) {
             let body = json!({ "hostId": host_id, "addresses": [] });
             match curl_post_json(&publish_url, &owner, &body, &[], 12, &mut bypass_cache) {
                 Some((code, _)) if (200..300).contains(&code) => {
@@ -408,12 +420,13 @@ fn run_loop(
             continue;
         };
         let poll_body = json!({ "hostId": host_id, "cert": cert_b64 });
+        // Use 20s long-poll so offers arrive immediately without paying a fresh TLS handshake every 2s.
         let headers = [
-            ("Prefer", "wait=2"),
+            ("Prefer", "wait=20"),
             ("X-PiuLink-Public-Direct", "enabled"),
         ];
         if let Some((200, text)) =
-            curl_post_json(&poll_url, &owner, &poll_body, &headers, 12, &mut bypass_cache)
+            curl_post_json(&poll_url, &owner, &poll_body, &headers, 28, &mut bypass_cache)
         {
             if let Ok(job) = serde_json::from_str::<DirectoryJob>(&text) {
                 let now = SystemTime::now()
