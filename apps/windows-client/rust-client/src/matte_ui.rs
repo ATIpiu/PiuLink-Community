@@ -7309,10 +7309,16 @@ fn render_host_password_modal(mut state: Signal<MatteUiState>) -> Element {
         div { class: "p-modal-body",
             p { class: "p-note", style: "margin-top: 0;",
                 if host.has_password {
-                    "修改本机远程连接访问密码（8 到 128 个字符）。"
+                    "远端设备首次连接本机时需验证此访问密码（8 到 128 个字符）；在本机修改或重置无需旧密码。"
                 } else {
-                    "设置本机远程连接访问密码（8 到 128 个字符）。"
+                    "设置本机远程连接访问密码（8 到 128 个字符），设置后可用于远端连接、开启公网邀请与设为信任设备。"
                 }
+            }
+            if host.has_password {
+                LocalPasswordField { state }
+            }
+            label { class: "p-form-field",
+                if host.has_password { "设置 / 重置访问密码（无需旧密码）" } else { "设置访问密码" }
             }
             input {
                 class: "p-field",
@@ -8631,95 +8637,12 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
             }
         }
 
-        if host.has_password && matches!(host_tab, HostSettingsTab::Security | HostSettingsTab::Network) {
-            div { class: "p-modal-group", style: "padding-top: 10px; padding-bottom: 10px;",
-                label { class: "p-form-field", style: "margin-top: 0;",
-                    "连接密码确认（修改设备信任、公网直连、端口或系统服务前填写，与连接密码相同）"
-                }
-                input {
-                    class: "p-field",
-                    r#type: "password",
-                    placeholder: "输入本机连接密码",
-                    value: "{action_pwd}",
-                    oninput: move |e| {
-                        let mut st = state.write();
-                        st.host_action_pwd_input = e.value();
-                        st.local_host_error.clear();
-                        st.host_port_error.clear();
-                        st.auth_devices_error.clear();
-                    },
-                }
-            }
-        }
-
         div {
             key: "host-tab-{host_tab_gen}",
             class: "pl-tab-panel p-host-bento-grid",
             match host_tab {
             HostSettingsTab::Security => rsx! {
                 { render_host_overview_bento(state) }
-
-                section { class: "p-modal-group",
-                    div { class: "p-modal-group-title", "本机连接密码" }
-                    p { class: "p-note", style: "margin-top: 0;",
-                        if host.has_password {
-                            "所有远端连接与本机敏感操作均使用这一个连接密码；修改或重置密码无需输入旧密码。"
-                        } else {
-                            "尚未设置连接密码。设置后将同时用于远端连接验证与本机敏感操作确认。"
-                        }
-                    }
-                    if host.has_password {
-                        LocalPasswordField { state }
-                    }
-                    label { class: "p-form-field", if host.has_password { "设置 / 重置连接密码（无需旧密码）" } else { "设置连接密码" } }
-                    div { class: "p-inline-actions", style: "margin-top: 0;",
-                        input {
-                            class: "p-field",
-                            style: "flex: 1; min-width: 180px;",
-                            r#type: "password",
-                            placeholder: "8 到 128 个字符",
-                            value: "{new_pwd}",
-                            oninput: move |e| {
-                                let mut st = state.write();
-                                st.host_new_pwd_input = e.value();
-                                st.host_pwd_error.clear();
-                            },
-                        }
-                        button {
-                            r#type: "button",
-                            class: "p-btn p-primary",
-                            disabled: busy,
-                            onclick: move |_| {
-                                let next = Zeroizing::new(state.read().host_new_pwd_input.clone());
-                                let len = next.chars().count();
-                                if !(8..=128).contains(&len)
-                                    || next.chars().all(char::is_whitespace)
-                                    || next.chars().any(char::is_control)
-                                {
-                                    state.write().host_pwd_error = "请输入 8 到 128 个字符的连接密码，不能全为空白或包含控制字符。".to_string();
-                                    return;
-                                }
-                                state.write().local_host_busy = true;
-                                let exe = exe_pwd.clone();
-                                let tx = tx_pwd.clone();
-                                std::thread::spawn(move || {
-                                    let stop = AtomicBool::new(false);
-                                    let result = settings::set_local_password(&exe, None, &next, &stop);
-                                    let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                        kind: HostUpdateKind::Password,
-                                        result,
-                                        notice: "本机连接密码已更新",
-                                        clear_passwords: true,
-                                    });
-                                });
-                            },
-                            if host.has_password { "保存新密码" } else { "设置密码" }
-                        }
-                    }
-                    if !pwd_err.is_empty() {
-                        p { class: "p-form-error", "{pwd_err}" }
-                    }
-                }
 
                 section { class: "p-modal-group",
                     div { class: "p-modal-group-title", "输入权限、UIPI 主动保护与锁屏自解" }
@@ -9421,15 +9344,6 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                             let on = e.checked();
                                             if !on {
                                                 let pwd = effective_host_action_password(&state.read());
-                                                if host.has_password && pwd.is_empty() {
-                                                    let mut st = state.write();
-                                                    st.host_port_error = "恢复默认端口需在上方输入本机连接密码。".to_string();
-                                                    st.local_host_error = st.host_port_error.clone();
-                                                    st.host_port_toggle_rev = st.host_port_toggle_rev.saturating_add(1);
-                                                    drop(st);
-                                                    announce(state, "恢复默认端口需先输入本机连接密码");
-                                                    return;
-                                                }
                                                 {
                                                     let mut st = state.write();
                                                     st.host_port_custom_enabled = false;
@@ -9497,10 +9411,6 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                             crate::devices::MIN_CUSTOM_PORT,
                                             crate::devices::MAX_CUSTOM_PORT
                                         );
-                                        return;
-                                    }
-                                    if host.has_password && pwd.is_empty() {
-                                        state.write().host_port_error = "请先在上方输入本机连接密码。".to_string();
                                         return;
                                     }
                                     state.write().local_host_busy = true;
@@ -9879,29 +9789,18 @@ fn spawn_host_action(
     action: &'static str,
     notice: &'static str,
 ) {
-    let requires_pwd = matches!(
-        action,
-        "enableSsh" | "disableSsh" | "disableVdd" | "wingetVdd" | "openHostConsole"
-    );
-    let (exe, tx, pwd, has_pwd) = {
+    let (exe, tx, pwd) = {
         let s = state.read();
         (
             s.exe_path.clone(),
             s.tx.clone(),
             effective_host_action_password(&s),
-            s.local_host.has_password,
         )
     };
-    if requires_pwd && has_pwd && pwd.is_empty() {
-        let msg = "请先在上方输入本机连接密码。";
-        state.write().local_host_error = msg.to_string();
-        announce(state, msg);
-        return;
-    }
     state.write().local_host_busy = true;
     std::thread::spawn(move || {
         let stop = AtomicBool::new(false);
-        let pwd_opt = (requires_pwd && !pwd.is_empty()).then_some(pwd.as_str());
+        let pwd_opt = (!pwd.is_empty()).then_some(pwd.as_str());
         let result = settings::run_local_host_action(&exe, action, pwd_opt, &stop);
         let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
             kind: HostUpdateKind::General,

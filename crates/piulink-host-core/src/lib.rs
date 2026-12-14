@@ -341,7 +341,7 @@ mod tests {
             .error
             .is_none());
 
-        // Sensitive non-local-pref commands still require password when host password is set
+        // Local same-user commands reject an explicitly supplied wrong password
         for cmd in [
             "addSshKey",
             "removeSshKey",
@@ -351,13 +351,27 @@ mod tests {
             "revealPassword",
             "exit",
         ] {
-            let req = local_access::WireRequest::simple(cmd);
+            let mut req = local_access::WireRequest::simple(cmd);
+            req.password = Some("WrongPassword99".into());
             let rep = local_access::LocalAccessClient::send(&pipe_name, &req, 5000).unwrap();
             assert!(
                 rep.error.is_some(),
-                "command '{cmd}' must require password when host password is set"
+                "command '{cmd}' must reject an explicitly supplied wrong password"
             );
         }
+
+        // Local same-user revealPassword succeeds without re-entering the password
+        let reveal_rep = local_access::LocalAccessClient::send(
+            &pipe_name,
+            &local_access::WireRequest::simple("revealPassword"),
+            5000,
+        )
+        .unwrap();
+        assert!(
+            reveal_rep.error.is_none(),
+            "local revealPassword must succeed without re-entering password: {:?}",
+            reveal_rep.error
+        );
 
         // registerDevice with trusted=true and wrong password must fail
         let mut reg_trusted = local_access::WireRequest::simple("registerDevice");

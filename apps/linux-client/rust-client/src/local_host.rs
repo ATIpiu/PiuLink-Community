@@ -234,8 +234,15 @@ pub fn local_host_invite_action(action: &str, arg: Option<&str>) -> Result<serde
 pub fn local_host_access_password(action: &str, password: Option<&str>) -> Result<serde_json::Value> {
     match (action, password) {
         ("status", _) => run_host_cli(&["access-password", "status"]),
-        ("set", Some(pw)) if !pw.trim().is_empty() => {
-            run_host_cli(&["access-password", "set", pw.trim()])
+        ("set", Some(pw)) => {
+            let len = pw.chars().count();
+            if !(8..=128).contains(&len)
+                || pw.chars().all(char::is_whitespace)
+                || pw.chars().any(char::is_control)
+            {
+                bail!("访问密码长度须为 8 到 128 个字符，且不能全为空白或包含控制字符");
+            }
+            run_host_cli(&["access-password", "set", pw])
         }
         ("clear", _) => run_host_cli(&["access-password", "clear"]),
         _ => bail!("unsupported access-password action: {action}"),

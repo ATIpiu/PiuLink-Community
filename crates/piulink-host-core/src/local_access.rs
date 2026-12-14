@@ -326,16 +326,6 @@ impl HostRuntimeState {
         }
     }
 
-    fn verify_action_password(&self, provided: Option<&str>) -> std::result::Result<(), String> {
-        if !self.authority.has_password() {
-            return Ok(());
-        }
-        let Some(pwd) = provided.filter(|p| !p.is_empty()) else {
-            return Err("Host password is required for this operation.".to_string());
-        };
-        self.authority.verify_password_checked(pwd)
-    }
-
     /// Requires a host password to be configured before exposing the host via
     /// public/P2P invite or granting trust to a device. If a password is supplied
     /// in the request, it is also verified against the configured host password.
@@ -457,7 +447,7 @@ impl HostRuntimeState {
                 if !self.authority.has_password() {
                     return WireReply::err("No host password is configured.");
                 }
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 if self.authority.reveal_password().is_none() {
@@ -679,7 +669,7 @@ impl HostRuntimeState {
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
             "approve" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 let Some(id_str) = req.approval.as_deref() else {
@@ -721,7 +711,7 @@ impl HostRuntimeState {
                 Err(err) => WireReply::err(err.to_string()),
             },
             "addSshKey" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 let Some(key) = req.ssh_key.as_deref() else {
@@ -741,7 +731,7 @@ impl HostRuntimeState {
                 }
             }
             "removeSshKey" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 let Some(key) = req.ssh_key.as_deref() else {
@@ -772,7 +762,7 @@ impl HostRuntimeState {
                 Err(err) => WireReply::err(err.to_string()),
             },
             "setFileInbox" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 let Some(dir) = req.file_inbox.as_deref() else {
@@ -791,7 +781,7 @@ impl HostRuntimeState {
                 }
             }
             "rotateFileToken" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 match self.file_transfer.rotate_token() {
@@ -1273,7 +1263,7 @@ impl HostRuntimeState {
                 }
             }
             "exit" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 self.shutdown_requested.store(true, Ordering::SeqCst);
