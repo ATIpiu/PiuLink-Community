@@ -3597,7 +3597,7 @@ impl Host {
                 let (cancelled, stopping) = {
                     let _access = self.access.lock().unwrap();
                     if self.admitted(cert)? {
-                        match self.sessions.detach_cancel(cert) {
+                        match self.sessions.detach_cancel_any() {
                             Some(stopping) => (true, stopping),
                             None => (false, None),
                         }

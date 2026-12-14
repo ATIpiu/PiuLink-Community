@@ -522,6 +522,10 @@ fn wait_socket_readable(_socket: &UdpSocket, timeout_ms: i32) {
     thread::sleep(Duration::from_millis(timeout_ms.max(0) as u64));
 }
 
+extern "C" {
+    fn pl_macos_current_cursor_shape() -> u32;
+}
+
 fn serve(
     host: &mut Host<PeerSocket>,
     token: u32,
@@ -533,6 +537,8 @@ fn serve(
     let mut selected = None;
     let mut received = Sequences::default();
     let mut next_server_sequence: Option<u32> = Some(0);
+    let mut last_cursor_shape_poll = Instant::now();
+    let mut last_sent_cursor_shape: Option<u32> = None;
     let mut take_server_seq = || -> io::Result<u32> {
         let seq = next_server_sequence
             .ok_or_else(|| io::Error::new(ErrorKind::BrokenPipe, "control sequence exhausted"))?;
@@ -554,6 +560,25 @@ fn serve(
                     host.peer_mut(peer).disconnect_now(0);
                     selected = None;
                 }
+            }
+        } else if let Some((peer, _)) = selected {
+            if signals.cursor_hidden.load(Ordering::Acquire) {
+                if last_cursor_shape_poll.elapsed() >= Duration::from_millis(50) {
+                    last_cursor_shape_poll = Instant::now();
+                    let shape = unsafe { pl_macos_current_cursor_shape() };
+                    if last_sent_cursor_shape != Some(shape) {
+                        if let Ok(seq) = take_server_seq() {
+                            if let Ok(ack) = piulink_ack_record(key, seq, 5, shape) {
+                                if host.peer_mut(peer).send(0, &Packet::reliable(ack.as_slice())).is_ok() {
+                                    host.flush();
+                                    last_sent_cursor_shape = Some(shape);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                last_sent_cursor_shape = None;
             }
         }
         match host.service()?.map(|event| event.no_ref()) {

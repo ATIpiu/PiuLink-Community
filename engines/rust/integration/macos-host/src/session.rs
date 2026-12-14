@@ -989,6 +989,23 @@ impl Sessions {
         }
     }
 
+    /// Cancels any active/resumable session regardless of original owner certificate
+    /// (caller must already verify the requesting client is paired/admitted via mTLS).
+    pub(crate) fn detach_cancel_any(&self) -> Option<Option<StoppingSession>> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        if registry.stopping {
+            return None;
+        }
+        registry.last_launch = None;
+        Some(
+            registry
+                .active
+                .take()
+                .map(|active| StoppingSession(Some(active))),
+        )
+    }
+
     pub(crate) fn cancel(&self, owner: &[u8]) -> bool {
         let Some(stopping) = self.detach_cancel(owner) else {
             return false;
