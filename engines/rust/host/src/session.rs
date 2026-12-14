@@ -884,6 +884,42 @@ impl Sessions {
         }
         CancelOutcome::Finished
     }
+    /// Stops all active sessions and any running application on behalf of any
+    /// mTLS-authenticated paired client (required for cross-device "结束旧会话并连接" takeover).
+    pub(crate) fn cancel_any(&self, timeout: Duration) -> CancelOutcome {
+        let (streams, application) = {
+            let registry = self.registry.lock().unwrap();
+            let application = registry
+                .application
+                .as_ref()
+                .filter(|app| !app.done.load(Ordering::Acquire));
+            let streams = registry
+                .active()
+                .map(|s| {
+                    s.stop.request();
+                    s.done.clone()
+                })
+                .collect::<Vec<_>>();
+            if let Some(app) = application {
+                app.stop.store(true, Ordering::Release);
+            }
+            (streams, application.cloned())
+        };
+        let deadline = Instant::now() + timeout;
+        while streams.iter().any(|done| !done.load(Ordering::Acquire))
+            || application
+                .as_ref()
+                .is_some_and(|app| !app.done.load(Ordering::Acquire))
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return CancelOutcome::StillStopping;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+        CancelOutcome::Finished
+    }
+
     pub fn stop_clients(&self, revoked: impl Fn(&[u8]) -> bool) {
         let mut registry = self.registry.lock().unwrap();
         if registry.launching_owner.as_deref().is_some_and(&revoked) {

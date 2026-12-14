@@ -732,19 +732,22 @@ impl Host {
                     }
                 }
             }
-            "/cancel" => match self.sessions.cancel(
-                owner.context("unpaired cancel")?, Duration::from_secs(4),
-            ) {
-                session::CancelOutcome::Finished => (200, "<cancel>1</cancel>".into()),
-                session::CancelOutcome::StillStopping => {
-                    eprintln!("Host /cancel returned 503: session still stopping ({peer:?})");
-                    (503, "<cancel>0</cancel><cancelpending>1</cancelpending>".into())
-                }
-                session::CancelOutcome::NotOwner => {
-                    eprintln!("Host /cancel rejected with 403: caller is not session owner ({peer:?})");
+            "/cancel" => {
+                let client = owner.context("unpaired cancel")?;
+                if !self.identity.authorized(client)? {
+                    eprintln!("Host /cancel rejected with 403: pairing revoked ({peer:?})");
                     (403, String::new())
+                } else {
+                    match self.sessions.cancel_any(Duration::from_secs(4)) {
+                        session::CancelOutcome::Finished => (200, "<cancel>1</cancel>".into()),
+                        session::CancelOutcome::StillStopping => {
+                            eprintln!("Host /cancel returned 503: session still stopping ({peer:?})");
+                            (503, "<cancel>0</cancel><cancelpending>1</cancelpending>".into())
+                        }
+                        session::CancelOutcome::NotOwner => (403, String::new()),
+                    }
                 }
-            },
+            }
             _ => (404, String::new()),
         };
         let status = status_message.map_or_else(String::new, |message| format!(" status_message=\"{}\"", escape(&message).replace('"', "&quot;")));
