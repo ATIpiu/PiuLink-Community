@@ -19,9 +19,14 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
-use windows_sys::Win32::System::Console::{
-    GetConsoleMode, GetStdHandle, SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT,
-    STD_INPUT_HANDLE,
+use windows_sys::Win32::{
+    Foundation::INVALID_HANDLE_VALUE,
+    Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN},
+    System::Console::{
+        AttachConsole, GetConsoleMode, GetStdHandle, SetConsoleCtrlHandler, SetStdHandle,
+        ATTACH_PARENT_PROCESS, CTRL_BREAK_EVENT, CTRL_C_EVENT, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE,
+    },
 };
 use zeroize::Zeroizing;
 
@@ -87,10 +92,33 @@ unsafe extern "system" fn console_event(event: u32) -> i32 {
     }
 }
 
+pub(crate) fn attach_parent_console_preserving_stdio() {
+    let std_ids = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+    let saved: [_; 3] = std_ids.map(|id| {
+        let handle = unsafe { GetStdHandle(id) };
+        let valid = !handle.is_null() && handle != INVALID_HANDLE_VALUE;
+        let redirected = valid && unsafe { GetFileType(handle) } != FILE_TYPE_UNKNOWN;
+        (id, handle, redirected)
+    });
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0 {
+        for (id, handle, redirected) in saved {
+            if redirected {
+                unsafe {
+                    SetStdHandle(id, handle);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn run() -> ExitCode {
+    run_with_skip(1)
+}
+
+pub(crate) fn run_with_skip(skip: usize) -> ExitCode {
     unsafe { SetConsoleCtrlHandler(Some(console_event), 1) };
     let args = std::env::args_os()
-        .skip(1)
+        .skip(skip)
         .map(|arg| arg.into_string().map_err(|_| Error::Usage(USAGE.into())))
         .collect::<Result<Vec<_>, _>>();
     let json_output = args

@@ -28,12 +28,13 @@ exclude = [
     "piulink-android/rust/*",
 ]
 
-# Unwind-safe release profile for Windows host/client binaries.
+# Size-optimized release profile for host/client binaries.
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
 
 # Size/JNI-optimized release profile for Android native libraries (libmoonlight-core.so).
 [profile.release-android]

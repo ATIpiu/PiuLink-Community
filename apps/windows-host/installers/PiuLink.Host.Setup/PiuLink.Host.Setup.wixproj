@@ -87,11 +87,9 @@
     <ItemGroup Condition="'$(PiuLinkPureRust)' == '1' And '$(PiuLinkRustEngineDirectory)' != '' And Exists('$(PiuLinkRustEngineDirectory)\codecs')">
       <_PureRustEngineCodecFiles Include="$(PiuLinkRustEngineDirectory)\codecs\**\*" Exclude="$(PiuLinkRustEngineDirectory)\codecs\**\*-source.tar.*" />
       <_PureRustEngineLicenseFiles Include="$(PiuLinkRustEngineDirectory)\licenses\**\*" />
-      <_PureRustEngineCrtFiles Include="$(PiuLinkRustEngineDirectory)\vcruntime140*.dll;$(PiuLinkRustEngineDirectory)\msvcp140*.dll" />
     </ItemGroup>
     <Copy Condition="'$(PiuLinkPureRust)' == '1' And '$(PiuLinkRustEngineDirectory)' != '' And Exists('$(PiuLinkRustEngineDirectory)\codecs')" SourceFiles="@(_PureRustEngineCodecFiles)" DestinationFiles="@(_PureRustEngineCodecFiles->'$(PublishDirectory)\engine\codecs\%(RecursiveDir)%(Filename)%(Extension)')" />
     <Copy Condition="'$(PiuLinkPureRust)' == '1' And '$(PiuLinkRustEngineDirectory)' != '' And Exists('$(PiuLinkRustEngineDirectory)\licenses')" SourceFiles="@(_PureRustEngineLicenseFiles)" DestinationFiles="@(_PureRustEngineLicenseFiles->'$(PublishDirectory)\engine\licenses\%(RecursiveDir)%(Filename)%(Extension)')" />
-    <Copy Condition="'$(PiuLinkPureRust)' == '1' And '@(_PureRustEngineCrtFiles)' != ''" SourceFiles="@(_PureRustEngineCrtFiles)" DestinationFolder="$(PublishDirectory)\engine" />
     <Copy Condition="'$(PiuLinkPureRust)' == '1' And '$(PiuLinkRustEngineDirectory)' != '' And Exists('$(PiuLinkRustEngineDirectory)\VCRUNTIME140.dll')" SourceFiles="$(PiuLinkRustEngineDirectory)\VCRUNTIME140.dll" DestinationFolder="$(PublishDirectory)\engine" />
     <Copy Condition="'$(PiuLinkPureRust)' == '1' And '$(PiuLinkRustEngineDirectory)' != '' And Exists('$(PiuLinkRustEngineDirectory)\piulink_usb_devices.dll')" SourceFiles="$(PiuLinkRustEngineDirectory)\piulink_usb_devices.dll" DestinationFolder="$(PublishDirectory)\engine" />
     <Move Condition="'$(PiuLinkPureRust)' == '1'" SourceFiles="$(PublishDirectory)\piulink-stream-service.exe;$(PublishDirectory)\piulink-stream-host.exe" DestinationFolder="$(PublishDirectory)\engine" />

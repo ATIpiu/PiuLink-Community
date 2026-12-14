@@ -1,6 +1,7 @@
 //! Pure-Rust `PiuLink.Host.exe` daemon & MSI/CLI action handler.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod cli;
 mod tray;
 
 use anyhow::{bail, Result};
@@ -590,6 +591,16 @@ fn prompt_windows_owner_approval(device_name: &str, device_fp: &str) -> Approval
 }
 
 fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("--cli") {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+        return ExitCode::from(cli::run_cli(&raw_args[1..]));
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

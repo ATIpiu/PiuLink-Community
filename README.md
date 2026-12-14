@@ -18,14 +18,14 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.304](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.304) |
+| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.305](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.305) |
 | Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.391](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.391) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.20](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.20) |
 | 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.22](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.22) |
-| macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.34](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.34) |
+| macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.35](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.35) |
 | Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [ARM64 客户端 0.1.32](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-client-0.1.32) / [整合版 0.2.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-suite-0.2.0) |
 
-**2026-12-14 里程碑更新**：全端纯 Rust 主线正式取代旧 `main` 分支，三端纯 Rust 正式包同步上线——**Windows 整合版 `0.2.304`**（`29.42 MiB`，较旧版 83.68 MiB 瘦身 65%，零 .NET 依赖）、**macOS `0.1.34`**（Apple Silicon ZIP `35.92 MiB` / DMG `29.38 MiB`，较旧版 71.66 MiB 腰斩）、**Linux 唯一整合版 `0.2.0`**（`piulink-suite_0.2.0_amd64.deb`，`4.42 MiB`，零 .NET / Qt 依赖），并完成 Windows RTX 5090 与 Linux 双向（局域网多档画质 + 跨网 P2P）实机验证。Android `0.3.391`、iOS `0.1.20` 同步运行在统一纯 Rust 核心上。
+**2026-12-14 里程碑更新**：全端纯 Rust 主线正式取代旧 `main` 分支，三端 100% 纯 Rust 深度瘦身版同步上线——**Windows 整合版 `0.2.305`**（`18.21 MiB`，较旧版 83.68 MiB 瘦身 78%，零 .NET 依赖，后台常驻仅 ~12 MB）、**macOS `0.1.35`**（Apple Silicon ZIP `7.15 MiB` / DMG `5.54 MiB`，较旧版 71.66 MiB 瘦身 90%，彻底移除 Qt6/SDL2/FFmpeg 换装原生 VideoToolbox 播放器）、**Linux 唯一整合版 `0.2.0`**（`piulink-suite_0.2.0_amd64.deb`，`4.42 MiB`，零 .NET / Qt 依赖），并完成 Windows RTX 5090 与 Linux 双向（局域网多档画质 + 跨网 P2P）实机验证。Android `0.3.391`、iOS `0.1.20` 同步运行在统一纯 Rust 核心上。
 
 1. Windows 安装整合版后打开 PiuLink。要连接别人，在首页输入邀请链接或电脑地址。要让别人连接自己，在首页分享邀请，再核对连接请求中的设备标识。Android 手机、平板和电视可选通用版。
 2. 第一次连接建议让两台设备使用同一局域网。在客户端发现或手动添加电脑，按提示在 Host 确认配对。
@@ -44,7 +44,7 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 | Windows Client | 管理主机、启动桌面与游戏、设置串流画质，提供图形界面和命令行。 |
 | Android 手机、平板、电视 | 桌面和游戏串流、键鼠、触控、手柄。手机和平板另有桌面快捷栏、文件互传、麦克风回传和 SSH 终端。 |
 | Linux 整合版 | 0.2.0 全面纯 Rust 化（唯一整合端 DEB，仅 4.42 MiB），零 .NET / Qt 依赖。单包内置原生 GTK3 + WebKit2GTK Matte Glass 控制端、AV1/HEVC/H.264 播放器、纯 Rust 被控端与 P2P 隧道，已完成与 Windows 整合端双向局域网与 P2P 实机验证。 |
-| macOS | 0.1.34 全面纯 Rust 化（Apple Silicon ZIP 35.92 MiB / DMG 29.38 MiB，Intel ZIP 40.68 MiB / DMG 34.67 MiB），内置串流接收引擎和直连工具。应用未签名、未公证。 |
+| macOS | 0.1.35 全面 100% 纯 Rust 化（Apple Silicon ZIP 7.15 MiB / DMG 5.54 MiB，Intel ZIP 8.84 MiB / DMG 7.22 MiB），内置原生 VideoToolbox/CoreAudio/Cocoa 播放器与直连工具，零 Qt/SDL2/FFmpeg 依赖。应用未签名、未公证。 |
 | iOS / iPadOS | 0.1.20 提供 ARM64 未签名 IPA，支持 iOS / iPadOS 15 及以上。iPhone 模拟器完成桌面影音和输入验证；真机安装前需自行签名。 |
 | HarmonyOS NEXT | 原生客户端 0.1.22 提供 ARM64 / x86_64 未签名 HAP。API 24 模拟器已安装并发现局域网主机。 |
 

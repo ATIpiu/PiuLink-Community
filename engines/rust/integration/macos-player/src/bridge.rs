@@ -1,0 +1,282 @@
+use crate::native::{CoreAudioOutput, VtDecoder};
+use piulink_client_engine::{
+    net_utils::stage_name,
+    platform::{AudioSink, ClientPlatformBridge, VideoSink},
+    receive::{BUFFER_TYPE_PICDATA, BUFFER_TYPE_PPS, BUFFER_TYPE_SPS, BUFFER_TYPE_VPS},
+};
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStats {
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub video_units_submitted: u64,
+    pub frames_decoded: u64,
+    pub audio_packets_played: u64,
+    pub connection_started: bool,
+    pub terminated_code: Option<i32>,
+    pub last_stage: String,
+    pub last_stage_error: Option<i32>,
+    pub rtt_ms: i32,
+}
+
+pub struct MacPlatformBridge {
+    headless: bool,
+    window_handle: usize,
+    video_format: AtomicI32,
+    width: AtomicU32,
+    height: AtomicU32,
+    audio_sample_rate: AtomicU32,
+    audio_channels: AtomicU32,
+    video_units_submitted: Arc<AtomicU64>,
+    frames_decoded: Arc<AtomicU64>,
+    audio_packets_played: Arc<AtomicU64>,
+    connection_started: AtomicBool,
+    terminated: AtomicBool,
+    terminated_code: AtomicI32,
+    last_stage: AtomicI32,
+    last_stage_error: AtomicI32,
+    has_stage_error: AtomicBool,
+    codec_name: Mutex<String>,
+}
+
+impl MacPlatformBridge {
+    pub fn new(headless: bool, window_handle: usize) -> Self {
+        Self {
+            headless,
+            window_handle,
+            video_format: AtomicI32::new(0x0001),
+            width: AtomicU32::new(0),
+            height: AtomicU32::new(0),
+            audio_sample_rate: AtomicU32::new(48_000),
+            audio_channels: AtomicU32::new(2),
+            video_units_submitted: Arc::new(AtomicU64::new(0)),
+            frames_decoded: Arc::new(AtomicU64::new(0)),
+            audio_packets_played: Arc::new(AtomicU64::new(0)),
+            connection_started: AtomicBool::new(false),
+            terminated: AtomicBool::new(false),
+            terminated_code: AtomicI32::new(0),
+            last_stage: AtomicI32::new(0),
+            last_stage_error: AtomicI32::new(0),
+            has_stage_error: AtomicBool::new(false),
+            codec_name: Mutex::new("unknown".to_string()),
+        }
+    }
+
+    pub fn frames_decoded(&self) -> u64 {
+        self.frames_decoded.load(Ordering::Acquire)
+    }
+
+    pub fn audio_packets_played(&self) -> u64 {
+        self.audio_packets_played.load(Ordering::Acquire)
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (
+            self.width.load(Ordering::Relaxed),
+            self.height.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn terminated_code(&self) -> Option<i32> {
+        if self.terminated.load(Ordering::Acquire) {
+            Some(self.terminated_code.load(Ordering::Acquire))
+        } else {
+            None
+        }
+    }
+
+    pub fn snapshot(&self, rtt_ms: i32) -> SessionStats {
+        let codec = self
+            .codec_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "unknown".to_string());
+        SessionStats {
+            codec,
+            width: self.width.load(Ordering::Relaxed),
+            height: self.height.load(Ordering::Relaxed),
+            video_units_submitted: self.video_units_submitted.load(Ordering::Relaxed),
+            frames_decoded: self.frames_decoded.load(Ordering::Relaxed),
+            audio_packets_played: self.audio_packets_played.load(Ordering::Relaxed),
+            connection_started: self.connection_started.load(Ordering::Relaxed),
+            terminated_code: self.terminated_code(),
+            last_stage: stage_name(self.last_stage.load(Ordering::Relaxed)).to_string(),
+            last_stage_error: self
+                .has_stage_error
+                .load(Ordering::Relaxed)
+                .then(|| self.last_stage_error.load(Ordering::Relaxed)),
+            rtt_ms,
+        }
+    }
+}
+
+struct MacVideoSink {
+    decoder: VtDecoder,
+    units_submitted: Arc<AtomicU64>,
+    frames_decoded: Arc<AtomicU64>,
+}
+
+impl VideoSink for MacVideoSink {
+    fn submit_decode_unit(
+        &mut self,
+        data: &[u8],
+        unit_type: i32,
+        _frame_number: i32,
+        _frame_type: i32,
+        _host_latency_100us: u16,
+        _receive_time_ms: i64,
+        _enqueue_time_ms: i64,
+    ) -> i32 {
+        self.units_submitted.fetch_add(1, Ordering::Relaxed);
+        match unit_type {
+            BUFFER_TYPE_VPS => {
+                self.decoder.push_param_set(1, data);
+                0
+            }
+            BUFFER_TYPE_SPS => {
+                self.decoder.push_param_set(2, data);
+                0
+            }
+            BUFFER_TYPE_PPS => {
+                self.decoder.push_param_set(3, data);
+                0
+            }
+            BUFFER_TYPE_PICDATA => match self.decoder.decode_picture(data) {
+                Ok(total) => {
+                    self.frames_decoded.store(total, Ordering::Release);
+                    0
+                }
+                Err(code) => {
+                    eprintln!("PiuLinkStream: VideoToolbox decode error {code}, requesting IDR");
+                    self.decoder.flush();
+                    -1
+                }
+            },
+            _ => 0,
+        }
+    }
+}
+
+struct MacAudioSink {
+    output: Option<CoreAudioOutput>,
+    packets_played: Arc<AtomicU64>,
+}
+
+impl AudioSink for MacAudioSink {
+    fn play_sample(&mut self, pcm: &[i16]) {
+        if let Some(ref mut out) = self.output {
+            out.play_pcm(pcm);
+        }
+        self.packets_played.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl ClientPlatformBridge for MacPlatformBridge {
+    fn cl_stage_starting(&self, stage: i32) {
+        self.last_stage.store(stage, Ordering::Release);
+    }
+
+    fn cl_stage_complete(&self, stage: i32) {
+        self.last_stage.store(stage, Ordering::Release);
+    }
+
+    fn cl_stage_failed(&self, stage: i32, error_code: i32) {
+        self.last_stage.store(stage, Ordering::Release);
+        self.last_stage_error.store(error_code, Ordering::Release);
+        self.has_stage_error.store(true, Ordering::Release);
+        eprintln!(
+            "PiuLinkStream: stage '{}' failed with code {error_code}",
+            stage_name(stage)
+        );
+    }
+
+    fn cl_connection_started(&self) {
+        self.connection_started.store(true, Ordering::Release);
+    }
+
+    fn cl_connection_terminated_async(&self, error_code: i32) {
+        self.terminated_code.store(error_code, Ordering::Release);
+        self.terminated.store(true, Ordering::Release);
+    }
+
+    fn cl_rumble(&self, _controller: u16, _low_freq: u16, _high_freq: u16) {}
+    fn cl_connection_status_update(&self, _status: i32) {}
+    fn cl_set_hdr_mode(&self, _enabled: bool, _metadata_le_bytes: Option<&[u8]>) {}
+    fn cl_rumble_triggers(&self, _controller: u16, _left: u16, _right: u16) {}
+    fn cl_set_motion_event_state(&self, _controller: u16, _motion_type: u8, _report_rate_hz: u16) {}
+    fn cl_set_controller_led(&self, _controller: u16, _r: u8, _g: u8, _b: u8) {}
+
+    fn dr_setup(&self, video_format: i32, width: i32, height: i32, _redraw_rate: i32) -> i32 {
+        self.video_format.store(video_format, Ordering::Release);
+        self.width.store(width.max(0) as u32, Ordering::Release);
+        self.height.store(height.max(0) as u32, Ordering::Release);
+        0
+    }
+
+    fn dr_start(&self) {}
+    fn dr_stop(&self) {}
+    fn dr_cleanup(&self) {}
+
+    fn open_video_sink(&self) -> Option<Box<dyn VideoSink>> {
+        let fmt = self.video_format.load(Ordering::Acquire);
+        let w = self.width.load(Ordering::Acquire) as i32;
+        let h = self.height.load(Ordering::Acquire) as i32;
+        match VtDecoder::open(fmt, w, h, self.window_handle) {
+            Ok(decoder) => {
+                if let Ok(mut name) = self.codec_name.lock() {
+                    *name = decoder.codec_name().to_string();
+                }
+                Some(Box::new(MacVideoSink {
+                    decoder,
+                    units_submitted: Arc::clone(&self.video_units_submitted),
+                    frames_decoded: Arc::clone(&self.frames_decoded),
+                }))
+            }
+            Err(err) => {
+                eprintln!("PiuLinkStream: failed to open VideoToolbox decoder: {err}");
+                None
+            }
+        }
+    }
+
+    fn ar_init(&self, audio_config: i32, sample_rate: i32, _samples_per_frame: i32) -> i32 {
+        let channels = ((audio_config >> 8) & 0xFF).clamp(1, 8) as u32;
+        self.audio_sample_rate
+            .store(sample_rate.max(8000) as u32, Ordering::Release);
+        self.audio_channels.store(channels, Ordering::Release);
+        0
+    }
+
+    fn ar_start(&self) {}
+    fn ar_stop(&self) {}
+    fn ar_cleanup(&self) {}
+
+    fn open_audio_sink(&self, _default_pcm_len: usize) -> Option<Box<dyn AudioSink>> {
+        let output = if self.headless {
+            None
+        } else {
+            let rate = self.audio_sample_rate.load(Ordering::Acquire);
+            let channels = self.audio_channels.load(Ordering::Acquire);
+            match CoreAudioOutput::open(rate, channels) {
+                Ok(out) => Some(out),
+                Err(err) => {
+                    eprintln!("PiuLinkStream: CoreAudio unavailable ({err}), using silent sink");
+                    None
+                }
+            }
+        };
+        Some(Box::new(MacAudioSink {
+            output,
+            packets_played: Arc::clone(&self.audio_packets_played),
+        }))
+    }
+}
+
+pub fn is_retryable_error(code: i32) -> bool {
+    matches!(code, -100 | -101 | -408 | -410 | -411 | -500 | -501 | -508)
+}

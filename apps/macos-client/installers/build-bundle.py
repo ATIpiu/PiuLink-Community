@@ -20,6 +20,7 @@ from mac_app_icon import ICON_NAME, build_app_icon
 INSTALLERS = Path(__file__).resolve().parent
 ROOT = INSTALLERS.parents[2]
 HOST = ROOT / "engines/rust/integration/macos-host"
+PLAYER = ROOT / "engines/rust/integration/macos-player"
 PROJECT = INSTALLERS.parent / "src/PiuLink.Mac/PiuLink.Mac.csproj"
 RUNTIMES = {"osx-arm64": "arm64", "osx-x64": "x86_64"}
 HOST_ID = "labs.atipiu.piulink.mac.host"
@@ -195,6 +196,53 @@ def check_receiver(bundle, architectures):
             raise RuntimeError(f"Rust receiver symbols missing from {arch}: {executable}")
     if platform.machine() in architectures:
         run(executable, "--help")
+
+
+def build_pure_rust_receiver(bundle, version, arch, bundle_id, cargo_output, identity, child_entitlements=None, hardened_runtime=False):
+    """Build the pure-Rust PiuLinkStream.app using VideoToolbox + CoreAudio + Cocoa (zero Qt/SDL2/OpenSSL/FFmpeg)."""
+    rust_target = "aarch64-apple-darwin" if arch == "arm64" else "x86_64-apple-darwin"
+    binaries = bundle / "Contents/MacOS"
+    binaries.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "cargo", "build",
+        "--manifest-path", PLAYER / "Cargo.toml",
+        "--release",
+        "--target", rust_target,
+        "--target-dir", cargo_output,
+        "--bin", "PiuLinkStream",
+    ]
+    if (PLAYER / "Cargo.lock").is_file():
+        cmd.append("--locked")
+    run(*cmd)
+    executable = binaries / "PiuLinkStream"
+    shutil.copy2(cargo_output / rust_target / "release/PiuLinkStream", executable)
+    run("xcrun", "lipo", executable, "-verify_arch", arch)
+    strip_macho_debug(executable)
+    app_info(
+        bundle,
+        "PiuLinkStream",
+        f"{bundle_id}.stream",
+        "PiuLink Stream",
+        version,
+        "12.0",
+    )
+    linked = subprocess.check_output(["otool", "-L", str(executable)], text=True)
+    for forbidden in ("Qt", "SDL2", "libssl", "libcrypto", "libavcodec", "libavutil"):
+        if forbidden in linked:
+            raise RuntimeError(f"Unexpected legacy library '{forbidden}' linked in pure-Rust PiuLinkStream:\n{linked}")
+    if child_entitlements is not None or hardened_runtime:
+        sign_bundle_inside_out(
+            bundle,
+            identity,
+            bundle_entitlements=child_entitlements,
+            hardened_runtime=hardened_runtime,
+        )
+    else:
+        sign(bundle, identity, "--deep")
+    run("codesign", "--verify", "--strict", bundle)
+    if platform.machine() == arch:
+        run(executable, "--help")
+        run(executable, "--probe-codecs")
 
 
 def give_apphost_build_uuid(executable):
@@ -402,15 +450,17 @@ def main():
     if not version:
         raise RuntimeError(f"Missing app version in {PROJECT}")
     opus_archive = args.opus_archive.resolve(strict=True) if args.opus_archive is not None else None
+    receiver = None
     if args.receiver_bundle:
         receiver = args.receiver_bundle.resolve()
-    else:
+        check_receiver(receiver, [RUNTIMES[rid] for rid in runtimes])
+    elif not args.pure_rust:
         native = output / "native"
         run("python3", INSTALLERS / "build-engine.py", native)
         receiver = native / "PiuLinkStream.app"
         if opus_archive is None:
             opus_archive = native / "source/libs/mac/lib/libopus.a"
-    check_receiver(receiver, [RUNTIMES[rid] for rid in runtimes])
+        check_receiver(receiver, [RUNTIMES[rid] for rid in runtimes])
     for rid in runtimes:
         arch = RUNTIMES[rid]
         hardened_runtime = args.hardened_runtime or (args.sign_identity != "-" and not args.app_store)
@@ -533,20 +583,32 @@ def main():
             if privacy_manifest.is_file():
                 shutil.copy2(privacy_manifest, resources / "PrivacyInfo.xcprivacy")
             receiver_copy = helpers / "PiuLinkStream.app"
-            run("ditto", receiver, receiver_copy)
-            receiver_info_path = receiver_copy / "Contents/Info.plist"
-            if receiver_info_path.is_file():
-                receiver_info = plistlib.loads(receiver_info_path.read_bytes())
-                receiver_info["CFBundleIdentifier"] = f"{bundle_id}.stream"
-                receiver_info_path.write_bytes(plistlib.dumps(receiver_info, sort_keys=False))
-            prune_qt_bloat(receiver_copy)
-            thin_and_strip_macho(receiver_copy, arch)
-            if args.app_store or hardened_runtime:
-                sign_bundle_inside_out(receiver_copy, args.sign_identity,
-                                       bundle_entitlements=child_entitlements,
-                                       hardened_runtime=hardened_runtime)
+            if args.pure_rust and receiver is None:
+                build_pure_rust_receiver(
+                    receiver_copy,
+                    version,
+                    arch,
+                    bundle_id,
+                    output / "rust-target",
+                    args.sign_identity,
+                    child_entitlements=child_entitlements,
+                    hardened_runtime=hardened_runtime,
+                )
             else:
-                sign(receiver_copy, args.sign_identity, "--deep")
+                run("ditto", receiver, receiver_copy)
+                receiver_info_path = receiver_copy / "Contents/Info.plist"
+                if receiver_info_path.is_file():
+                    receiver_info = plistlib.loads(receiver_info_path.read_bytes())
+                    receiver_info["CFBundleIdentifier"] = f"{bundle_id}.stream"
+                    receiver_info_path.write_bytes(plistlib.dumps(receiver_info, sort_keys=False))
+                prune_qt_bloat(receiver_copy)
+                thin_and_strip_macho(receiver_copy, arch)
+                if args.app_store or hardened_runtime:
+                    sign_bundle_inside_out(receiver_copy, args.sign_identity,
+                                           bundle_entitlements=child_entitlements,
+                                           hardened_runtime=hardened_runtime)
+                else:
+                    sign(receiver_copy, args.sign_identity, "--deep")
             capture = helpers / "PiuLinkMicrophoneCapture"
             run("xcrun", "swiftc", "-swift-version", "5", "-target", f"{arch}-apple-macosx12.0",
                 "-parse-as-library", "-O", INSTALLERS / "MicrophoneCapture.swift", "-o", capture)

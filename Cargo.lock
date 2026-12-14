@@ -5083,7 +5083,7 @@ dependencies = [
 
 [[package]]
 name = "piulink-windows-host"
-version = "0.2.304"
+version = "0.2.305"
 dependencies = [
  "anyhow",
  "piulink-host-core",

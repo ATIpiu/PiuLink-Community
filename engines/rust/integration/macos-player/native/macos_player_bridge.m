@@ -1,0 +1,954 @@
+#import <AudioToolbox/AudioToolbox.h>
+#import <Cocoa/Cocoa.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <GameController/GameController.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#import <QuartzCore/QuartzCore.h>
+#import <VideoToolbox/VideoToolbox.h>
+
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+// -----------------------------------------------------------------------------
+// Shared Event & Gamepad FFI Structs (must match src/native.rs)
+// -----------------------------------------------------------------------------
+
+typedef enum {
+    PL_EV_NONE = 0,
+    PL_EV_CLOSE = 1,
+    PL_EV_KEY = 2,
+    PL_EV_MOUSE_BUTTON = 3,
+    PL_EV_MOUSE_ABS = 4,
+    PL_EV_MOUSE_REL = 5,
+    PL_EV_SCROLL = 6,
+    PL_EV_RESIZED = 7,
+} PLWindowEventKind;
+
+typedef struct {
+    int32_t kind;
+    int32_t a;
+    int32_t b;
+    int32_t c;
+    int32_t d;
+} PLWindowEvent;
+
+typedef struct {
+    int16_t slot;
+    int16_t active_mask;
+    int32_t button_flags;
+    uint8_t lt;
+    uint8_t rt;
+    int16_t lx;
+    int16_t ly;
+    int16_t rx;
+    int16_t ry;
+} PLGamepadState;
+
+// Codec IDs matching Rust side
+enum {
+    PL_CODEC_H264 = 1,
+    PL_CODEC_HEVC = 2,
+    PL_CODEC_AV1 = 3,
+};
+
+// -----------------------------------------------------------------------------
+// Window / Cocoa / IOSurface Presentation / Input Ring Buffer
+// -----------------------------------------------------------------------------
+
+#define PL_EVENT_CAP 512
+
+typedef struct PLWindowHandle PLWindowHandle;
+
+@interface PLPlayerView : NSView
+@property (nonatomic, assign) PLWindowHandle *owner;
+@property (nonatomic, strong) CATextLayer *hudLayer;
+@property (nonatomic, assign) BOOL mouseCaptured;
+@end
+
+@interface PLWindowDelegate : NSObject <NSWindowDelegate>
+@property (nonatomic, assign) PLWindowHandle *owner;
+@end
+
+struct PLWindowHandle {
+    NSWindow *window;
+    PLPlayerView *view;
+    PLWindowDelegate *delegate;
+    pthread_mutex_t lock;
+    PLWindowEvent events[PL_EVENT_CAP];
+    int32_t ev_head;
+    int32_t ev_tail;
+    int32_t width;
+    int32_t height;
+    bool mouse_captured;
+    bool fullscreen;
+    uint32_t last_flags;
+    IOPMAssertionID sleep_assertion;
+    bool has_sleep_assertion;
+};
+
+static void pl_push_event(PLWindowHandle *h, PLWindowEvent ev) {
+    if (!h) return;
+    pthread_mutex_lock(&h->lock);
+    int32_t next = (h->ev_tail + 1) % PL_EVENT_CAP;
+    if (next != h->ev_head) {
+        h->events[h->ev_tail] = ev;
+        h->ev_tail = next;
+    }
+    pthread_mutex_unlock(&h->lock);
+}
+
+static int32_t pl_modifiers_from_flags(NSEventModifierFlags flags) {
+    int32_t mods = 0;
+    if (flags & NSEventModifierFlagShift) mods |= 0x01;
+    if (flags & NSEventModifierFlagControl) mods |= 0x02;
+    if (flags & NSEventModifierFlagOption) mods |= 0x04;
+    if (flags & NSEventModifierFlagCommand) mods |= 0x08;
+    return mods;
+}
+
+@implementation PLWindowDelegate
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    (void)sender;
+    PLWindowEvent ev = { PL_EV_CLOSE, 0, 0, 0, 0 };
+    pl_push_event(self.owner, ev);
+    return NO;
+}
+
+- (void)windowDidResize:(NSNotification *)notification {
+    (void)notification;
+    if (!self.owner || !self.owner->view) return;
+    NSRect bounds = self.owner->view.bounds;
+    self.owner->width = (int32_t)bounds.size.width;
+    self.owner->height = (int32_t)bounds.size.height;
+    if (self.owner->view.hudLayer) {
+        self.owner->view.hudLayer.frame = CGRectMake(12, bounds.size.height - 34, 480, 24);
+    }
+    PLWindowEvent ev = { PL_EV_RESIZED, self.owner->width, self.owner->height, 0, 0 };
+    pl_push_event(self.owner, ev);
+}
+@end
+
+@implementation PLPlayerView
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)canBecomeKeyView { return YES; }
+
+- (void)keyDown:(NSEvent *)event {
+    PLWindowEvent ev = {
+        PL_EV_KEY,
+        (int32_t)event.keyCode,
+        1,
+        pl_modifiers_from_flags(event.modifierFlags),
+        0
+    };
+    pl_push_event(self.owner, ev);
+}
+
+- (void)keyUp:(NSEvent *)event {
+    PLWindowEvent ev = {
+        PL_EV_KEY,
+        (int32_t)event.keyCode,
+        0,
+        pl_modifiers_from_flags(event.modifierFlags),
+        0
+    };
+    pl_push_event(self.owner, ev);
+}
+
+- (void)flagsChanged:(NSEvent *)event {
+    if (!self.owner) return;
+    uint32_t cur = (uint32_t)event.modifierFlags;
+    uint32_t prev = self.owner->last_flags;
+    self.owner->last_flags = cur;
+    // Determine if this modifier key was pressed or released
+    int32_t down = (cur > prev) ? 1 : 0;
+    PLWindowEvent ev = {
+        PL_EV_KEY,
+        (int32_t)event.keyCode,
+        down,
+        pl_modifiers_from_flags(event.modifierFlags),
+        0
+    };
+    pl_push_event(self.owner, ev);
+}
+
+- (void)emitMouseMove:(NSEvent *)event {
+    if (!self.owner) return;
+    if (self.mouseCaptured) {
+        PLWindowEvent ev = { PL_EV_MOUSE_REL, (int32_t)event.deltaX, (int32_t)event.deltaY, 0, 0 };
+        pl_push_event(self.owner, ev);
+    } else {
+        NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
+        NSRect b = self.bounds;
+        int32_t w = (int32_t)(b.size.width > 1.0 ? b.size.width : 1.0);
+        int32_t h = (int32_t)(b.size.height > 1.0 ? b.size.height : 1.0);
+        int32_t x = (int32_t)loc.x;
+        int32_t y = h - (int32_t)loc.y;
+        if (x < 0) x = 0;
+        if (x >= w) x = w - 1;
+        if (y < 0) y = 0;
+        if (y >= h) y = h - 1;
+        PLWindowEvent ev = { PL_EV_MOUSE_ABS, x, y, w, h };
+        pl_push_event(self.owner, ev);
+    }
+}
+
+- (void)mouseMoved:(NSEvent *)event { [self emitMouseMove:event]; }
+- (void)mouseDragged:(NSEvent *)event { [self emitMouseMove:event]; }
+- (void)rightMouseDragged:(NSEvent *)event { [self emitMouseMove:event]; }
+- (void)otherMouseDragged:(NSEvent *)event { [self emitMouseMove:event]; }
+
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, 1, 1, 0, 0 };
+    pl_push_event(self.owner, ev);
+}
+- (void)mouseUp:(NSEvent *)event {
+    (void)event;
+    PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, 1, 0, 0, 0 };
+    pl_push_event(self.owner, ev);
+}
+- (void)rightMouseDown:(NSEvent *)event {
+    (void)event;
+    PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, 3, 1, 0, 0 };
+    pl_push_event(self.owner, ev);
+}
+- (void)rightMouseUp:(NSEvent *)event {
+    (void)event;
+    PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, 3, 0, 0, 0 };
+    pl_push_event(self.owner, ev);
+}
+- (void)otherMouseDown:(NSEvent *)event {
+    int32_t btn = (event.buttonNumber == 2) ? 2 : (event.buttonNumber == 3 ? 4 : 5);
+    PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, btn, 1, 0, 0 };
+    pl_push_event(self.owner, ev);
+}
+- (void)otherMouseUp:(NSEvent *)event {
+    int32_t btn = (event.buttonNumber == 2) ? 2 : (event.buttonNumber == 3 ? 4 : 5);
+    PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, btn, 0, 0, 0 };
+    pl_push_event(self.owner, ev);
+}
+
+- (void)scrollWheel:(NSEvent *)event {
+    double mult = event.hasPreciseScrollingDeltas ? 4.0 : 120.0;
+    int32_t dy = (int32_t)(event.scrollingDeltaY * mult);
+    int32_t dx = (int32_t)(event.scrollingDeltaX * mult);
+    if (dy != 0 || dx != 0) {
+        PLWindowEvent ev = { PL_EV_SCROLL, dx, dy, 0, 0 };
+        pl_push_event(self.owner, ev);
+    }
+}
+@end
+
+PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t height, bool fullscreen, bool desktop_mouse, bool keep_awake) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [NSApp finishLaunching];
+
+        PLWindowHandle *h = (PLWindowHandle *)calloc(1, sizeof(PLWindowHandle));
+        if (!h) return NULL;
+        pthread_mutex_init(&h->lock, NULL);
+        h->width = width > 0 ? width : 1280;
+        h->height = height > 0 ? height : 720;
+        h->mouse_captured = !desktop_mouse;
+        h->fullscreen = fullscreen;
+
+        NSRect frame = NSMakeRect(0, 0, h->width, h->height);
+        NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                  NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+        NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
+                                                    styleMask:style
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+        NSString *title = title_utf8 ? [NSString stringWithUTF8String:title_utf8] : @"PiuLink";
+        [win setTitle:title];
+        [win setAcceptsMouseMovedEvents:YES];
+        [win setBackgroundColor:[NSColor blackColor]];
+        [win center];
+
+        PLPlayerView *view = [[PLPlayerView alloc] initWithFrame:frame];
+        view.owner = h;
+        view.mouseCaptured = h->mouse_captured;
+        [view setWantsLayer:YES];
+        view.layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+        view.layer.contentsGravity = kCAGravityResizeAspect;
+
+        CATextLayer *hud = [CATextLayer layer];
+        hud.frame = CGRectMake(12, h->height - 34, 480, 24);
+        hud.fontSize = 14.0;
+        hud.foregroundColor = CGColorGetConstantColor(kCGColorWhite);
+        hud.backgroundColor = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 0.55);
+        hud.cornerRadius = 4.0;
+        hud.hidden = YES;
+        hud.contentsScale = win.backingScaleFactor > 0 ? win.backingScaleFactor : 2.0;
+        [view.layer addSublayer:hud];
+        view.hudLayer = hud;
+
+        PLWindowDelegate *del = [[PLWindowDelegate alloc] init];
+        del.owner = h;
+        [win setDelegate:del];
+        [win setContentView:view];
+        [win makeFirstResponder:view];
+        [win makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+
+        if (fullscreen) {
+            [win toggleFullScreen:nil];
+        }
+        if (h->mouse_captured) {
+            CGAssociateMouseAndMouseCursorPosition(false);
+            [NSCursor hide];
+        }
+        if (keep_awake) {
+            IOReturn rc = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep,
+                kIOPMAssertionLevelOn,
+                CFSTR("PiuLink active streaming session"),
+                &h->sleep_assertion);
+            h->has_sleep_assertion = (rc == kIOReturnSuccess);
+        }
+
+        h->window = win;
+        h->view = view;
+        h->delegate = del;
+        return h;
+    }
+}
+
+int32_t pl_window_poll_events(PLWindowHandle *h, PLWindowEvent *out_buf, int32_t max_count) {
+    if (!h || !out_buf || max_count <= 0) return 0;
+    @autoreleasepool {
+        NSEvent *ev = nil;
+        while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                        untilDate:[NSDate distantPast]
+                                           inMode:NSDefaultRunLoopMode
+                                          dequeue:YES]) != nil) {
+            [NSApp sendEvent:ev];
+        }
+        [NSApp updateWindows];
+    }
+
+    int32_t count = 0;
+    pthread_mutex_lock(&h->lock);
+    while (count < max_count && h->ev_head != h->ev_tail) {
+        out_buf[count++] = h->events[h->ev_head];
+        h->ev_head = (h->ev_head + 1) % PL_EVENT_CAP;
+    }
+    pthread_mutex_unlock(&h->lock);
+    return count;
+}
+
+void pl_window_present_pixelbuffer(PLWindowHandle *h, CVPixelBufferRef pb) {
+    if (!h || !h->view || !pb) return;
+    CVPixelBufferRetain(pb);
+    PLPlayerView *view = h->view;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            IOSurfaceRef surface = CVPixelBufferGetIOSurface(pb);
+            if (surface) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                view.layer.contents = (__bridge id)surface;
+                [CATransaction commit];
+            }
+            CVPixelBufferRelease(pb);
+        }
+    });
+}
+
+void pl_window_set_hud(PLWindowHandle *h, const char *text_utf8) {
+    if (!h || !h->view || !h->view.hudLayer) return;
+    NSString *str = text_utf8 ? [NSString stringWithUTF8String:text_utf8] : nil;
+    CATextLayer *hud = h->view.hudLayer;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (str && str.length > 0) {
+            hud.string = str;
+            hud.hidden = NO;
+        } else {
+            hud.hidden = YES;
+        }
+        [CATransaction commit];
+    });
+}
+
+void pl_window_toggle_fullscreen(PLWindowHandle *h) {
+    if (!h || !h->window) return;
+    h->fullscreen = !h->fullscreen;
+    [h->window toggleFullScreen:nil];
+}
+
+void pl_window_toggle_mouse_capture(PLWindowHandle *h) {
+    if (!h || !h->view) return;
+    h->mouse_captured = !h->mouse_captured;
+    h->view.mouseCaptured = h->mouse_captured;
+    if (h->mouse_captured) {
+        CGAssociateMouseAndMouseCursorPosition(false);
+        [NSCursor hide];
+    } else {
+        CGAssociateMouseAndMouseCursorPosition(true);
+        [NSCursor unhide];
+    }
+}
+
+void pl_window_destroy(PLWindowHandle *h) {
+    if (!h) return;
+    @autoreleasepool {
+        if (h->mouse_captured) {
+            CGAssociateMouseAndMouseCursorPosition(true);
+            [NSCursor unhide];
+        }
+        if (h->has_sleep_assertion) {
+            IOPMAssertionRelease(h->sleep_assertion);
+            h->has_sleep_assertion = false;
+        }
+        if (h->window) {
+            [h->window setDelegate:nil];
+            [h->window close];
+            h->window = nil;
+        }
+        h->view = nil;
+        h->delegate = nil;
+        pthread_mutex_destroy(&h->lock);
+        free(h);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// GameController Polling
+// -----------------------------------------------------------------------------
+
+static int16_t pl_float_to_i16(float v) {
+    if (v > 1.0f) v = 1.0f;
+    if (v < -1.0f) v = -1.0f;
+    return (int16_t)(v * 32767.0f);
+}
+
+static uint8_t pl_float_to_u8(float v) {
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    return (uint8_t)(v * 255.0f);
+}
+
+int32_t pl_gamepads_poll(PLGamepadState *out_buf, int32_t max_count, bool swap_face_buttons) {
+    if (!out_buf || max_count <= 0) return 0;
+    @autoreleasepool {
+        NSArray<GCController *> *controllers = [GCController controllers];
+        int32_t count = 0;
+        int16_t active_mask = 0;
+        NSUInteger total = controllers.count;
+        if (total > (NSUInteger)max_count) total = (NSUInteger)max_count;
+        if (total > 4) total = 4;
+        for (NSUInteger i = 0; i < total; i++) {
+            if (controllers[i].extendedGamepad != nil) {
+                active_mask |= (int16_t)(1 << i);
+            }
+        }
+        for (NSUInteger i = 0; i < total; i++) {
+            GCExtendedGamepad *gp = controllers[i].extendedGamepad;
+            if (!gp) continue;
+            int32_t flags = 0;
+            if (gp.dpad.up.pressed) flags |= 0x0001;
+            if (gp.dpad.down.pressed) flags |= 0x0002;
+            if (gp.dpad.left.pressed) flags |= 0x0004;
+            if (gp.dpad.right.pressed) flags |= 0x0008;
+            if (gp.buttonMenu.pressed) flags |= 0x0010;
+            if (gp.buttonOptions.pressed) flags |= 0x0020;
+            if (gp.leftThumbstickButton.pressed) flags |= 0x0040;
+            if (gp.rightThumbstickButton.pressed) flags |= 0x0080;
+            if (gp.leftShoulder.pressed) flags |= 0x0100;
+            if (gp.rightShoulder.pressed) flags |= 0x0200;
+            if (gp.buttonHome.pressed) flags |= 0x0400;
+            bool a = gp.buttonA.pressed;
+            bool b = gp.buttonB.pressed;
+            bool x = gp.buttonX.pressed;
+            bool y = gp.buttonY.pressed;
+            if (swap_face_buttons) {
+                bool tmp = a; a = b; b = tmp;
+                tmp = x; x = y; y = tmp;
+            }
+            if (a) flags |= 0x1000;
+            if (b) flags |= 0x2000;
+            if (x) flags |= 0x4000;
+            if (y) flags |= 0x8000;
+
+            PLGamepadState st;
+            st.slot = (int16_t)i;
+            st.active_mask = active_mask;
+            st.button_flags = flags;
+            st.lt = pl_float_to_u8(gp.leftTrigger.value);
+            st.rt = pl_float_to_u8(gp.rightTrigger.value);
+            st.lx = pl_float_to_i16(gp.leftThumbstick.xAxis.value);
+            st.ly = pl_float_to_i16(gp.leftThumbstick.yAxis.value);
+            st.rx = pl_float_to_i16(gp.rightThumbstick.xAxis.value);
+            st.ry = pl_float_to_i16(gp.rightThumbstick.yAxis.value);
+            out_buf[count++] = st;
+        }
+        return count;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// CoreAudio AudioQueue Low-Latency PCM Playout
+// -----------------------------------------------------------------------------
+
+#define PL_AUDIO_BUFFERS 8
+#define PL_AUDIO_BUF_BYTES 8192
+
+typedef struct PLAudioHandle {
+    AudioQueueRef queue;
+    AudioQueueBufferRef buffers[PL_AUDIO_BUFFERS];
+    bool in_use[PL_AUDIO_BUFFERS];
+    pthread_mutex_t lock;
+    bool started;
+} PLAudioHandle;
+
+static void pl_audio_callback(void *inUserData, AudioQueueRef inAQ, AudioQueueBufferRef inBuffer) {
+    (void)inAQ;
+    PLAudioHandle *h = (PLAudioHandle *)inUserData;
+    if (!h) return;
+    pthread_mutex_lock(&h->lock);
+    for (int i = 0; i < PL_AUDIO_BUFFERS; i++) {
+        if (h->buffers[i] == inBuffer) {
+            h->in_use[i] = false;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&h->lock);
+}
+
+PLAudioHandle *pl_audio_create(uint32_t sample_rate, uint32_t channels) {
+    if (sample_rate == 0) sample_rate = 48000;
+    if (channels == 0 || channels > 8) channels = 2;
+
+    PLAudioHandle *h = (PLAudioHandle *)calloc(1, sizeof(PLAudioHandle));
+    if (!h) return NULL;
+    pthread_mutex_init(&h->lock, NULL);
+
+    AudioStreamBasicDescription fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.mSampleRate = (Float64)sample_rate;
+    fmt.mFormatID = kAudioFormatLinearPCM;
+    fmt.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+    fmt.mFramesPerPacket = 1;
+    fmt.mChannelsPerFrame = channels;
+    fmt.mBitsPerChannel = 16;
+    fmt.mBytesPerFrame = channels * 2;
+    fmt.mBytesPerPacket = fmt.mBytesPerFrame;
+
+    OSStatus st = AudioQueueNewOutput(&fmt, pl_audio_callback, h, NULL, NULL, 0, &h->queue);
+    if (st != noErr || !h->queue) {
+        pthread_mutex_destroy(&h->lock);
+        free(h);
+        return NULL;
+    }
+
+    for (int i = 0; i < PL_AUDIO_BUFFERS; i++) {
+        if (AudioQueueAllocateBuffer(h->queue, PL_AUDIO_BUF_BYTES, &h->buffers[i]) != noErr) {
+            AudioQueueDispose(h->queue, true);
+            pthread_mutex_destroy(&h->lock);
+            free(h);
+            return NULL;
+        }
+        h->in_use[i] = false;
+    }
+
+    AudioQueueStart(h->queue, NULL);
+    h->started = true;
+    return h;
+}
+
+int32_t pl_audio_play_pcm(PLAudioHandle *h, const int16_t *pcm, uint32_t sample_count) {
+    if (!h || !h->queue || !pcm || sample_count == 0) return 0;
+    uint32_t byte_len = sample_count * 2;
+    if (byte_len > PL_AUDIO_BUF_BYTES) {
+        byte_len = PL_AUDIO_BUF_BYTES;
+    }
+
+    pthread_mutex_lock(&h->lock);
+    int slot = -1;
+    for (int i = 0; i < PL_AUDIO_BUFFERS; i++) {
+        if (!h->in_use[i]) {
+            slot = i;
+            h->in_use[i] = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&h->lock);
+
+    if (slot < 0) {
+        // Queue momentarily full; drop packet to keep latency low
+        return 0;
+    }
+
+    AudioQueueBufferRef buf = h->buffers[slot];
+    memcpy(buf->mAudioData, pcm, byte_len);
+    buf->mAudioDataByteSize = byte_len;
+    OSStatus st = AudioQueueEnqueueBuffer(h->queue, buf, 0, NULL);
+    if (st != noErr) {
+        pthread_mutex_lock(&h->lock);
+        h->in_use[slot] = false;
+        pthread_mutex_unlock(&h->lock);
+        return -1;
+    }
+    return 0;
+}
+
+void pl_audio_destroy(PLAudioHandle *h) {
+    if (!h) return;
+    if (h->queue) {
+        AudioQueueStop(h->queue, true);
+        AudioQueueDispose(h->queue, true);
+        h->queue = NULL;
+    }
+    pthread_mutex_destroy(&h->lock);
+    free(h);
+}
+
+// -----------------------------------------------------------------------------
+// VideoToolbox Hardware Video Decoder (H.264 / HEVC / AV1)
+// -----------------------------------------------------------------------------
+
+typedef struct PLVtDecoder {
+    int32_t codec;
+    int32_t width;
+    int32_t height;
+    PLWindowHandle *window;
+    CMVideoFormatDescriptionRef fmt_desc;
+    VTDecompressionSessionRef session;
+    uint8_t *vps;
+    size_t vps_len;
+    uint8_t *sps;
+    size_t sps_len;
+    uint8_t *pps;
+    size_t pps_len;
+    uint64_t decoded_frames;
+    bool last_decode_ok;
+} PLVtDecoder;
+
+static void pl_vt_output_cb(
+    void *decompressionOutputRefCon,
+    void *sourceFrameRefCon,
+    OSStatus status,
+    VTDecodeInfoFlags infoFlags,
+    CVImageBufferRef imageBuffer,
+    CMTime presentationTimeStamp,
+    CMTime presentationDuration)
+{
+    (void)sourceFrameRefCon;
+    (void)infoFlags;
+    (void)presentationTimeStamp;
+    (void)presentationDuration;
+    PLVtDecoder *dec = (PLVtDecoder *)decompressionOutputRefCon;
+    if (!dec) return;
+    if (status == noErr && imageBuffer != NULL) {
+        dec->decoded_frames++;
+        dec->last_decode_ok = true;
+        if (dec->window) {
+            pl_window_present_pixelbuffer(dec->window, (CVPixelBufferRef)imageBuffer);
+        }
+    }
+}
+
+void pl_vt_probe(bool *out_h264, bool *out_hevc, bool *out_av1) {
+    if (out_h264) *out_h264 = VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
+    if (out_hevc) *out_hevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
+    if (out_av1) *out_av1 = VTIsHardwareDecodeSupported((CMVideoCodecType)0x61763031);
+}
+
+PLVtDecoder *pl_vt_create(int32_t codec, int32_t width, int32_t height, PLWindowHandle *window) {
+    PLVtDecoder *dec = (PLVtDecoder *)calloc(1, sizeof(PLVtDecoder));
+    if (!dec) return NULL;
+    dec->codec = codec;
+    dec->width = width > 0 ? width : 1280;
+    dec->height = height > 0 ? height : 720;
+    dec->window = window;
+    return dec;
+}
+
+static void pl_vt_reset_session(PLVtDecoder *dec) {
+    if (dec->session) {
+        VTDecompressionSessionWaitForAsynchronousFrames(dec->session);
+        VTDecompressionSessionInvalidate(dec->session);
+        CFRelease(dec->session);
+        dec->session = NULL;
+    }
+    if (dec->fmt_desc) {
+        CFRelease(dec->fmt_desc);
+        dec->fmt_desc = NULL;
+    }
+}
+
+static bool pl_vt_ensure_session(PLVtDecoder *dec) {
+    if (dec->session && dec->fmt_desc) return true;
+
+    CMVideoFormatDescriptionRef desc = NULL;
+    OSStatus st = -1;
+
+    if (dec->codec == PL_CODEC_H264) {
+        if (!dec->sps || !dec->pps) return false;
+        const uint8_t *ps[2] = { dec->sps, dec->pps };
+        size_t sizes[2] = { dec->sps_len, dec->pps_len };
+        st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+            kCFAllocatorDefault, 2, ps, sizes, 4, &desc);
+    } else if (dec->codec == PL_CODEC_HEVC) {
+        if (!dec->vps || !dec->sps || !dec->pps) return false;
+        const uint8_t *ps[3] = { dec->vps, dec->sps, dec->pps };
+        size_t sizes[3] = { dec->vps_len, dec->sps_len, dec->pps_len };
+        st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+            kCFAllocatorDefault, 3, ps, sizes, 4, NULL, &desc);
+    } else if (dec->codec == PL_CODEC_AV1) {
+        // Minimal av1C box: marker=1, version=1 (0x81), seq_profile=0, seq_level_idx_0=8, flags=0
+        const uint8_t av1c[4] = { 0x81, 0x08, 0x00, 0x00 };
+        CFDataRef av1c_data = CFDataCreate(kCFAllocatorDefault, av1c, sizeof(av1c));
+        NSDictionary *atoms = @{ @"av1C": (__bridge NSData *)av1c_data };
+        NSDictionary *ext = @{
+            (__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: atoms,
+        };
+        st = CMVideoFormatDescriptionCreate(
+            kCFAllocatorDefault,
+            kCMVideoCodecType_AV1,
+            dec->width,
+            dec->height,
+            (__bridge CFDictionaryRef)ext,
+            &desc);
+        CFRelease(av1c_data);
+    }
+
+    if (st != noErr || !desc) {
+        return false;
+    }
+
+    NSDictionary *decoder_spec = @{
+        (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES,
+    };
+    NSDictionary *dst_attrs = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+    };
+
+    VTDecompressionOutputCallbackRecord cb;
+    cb.decompressionOutputCallback = pl_vt_output_cb;
+    cb.decompressionOutputRefCon = dec;
+
+    VTDecompressionSessionRef sess = NULL;
+    st = VTDecompressionSessionCreate(
+        kCFAllocatorDefault,
+        desc,
+        (__bridge CFDictionaryRef)decoder_spec,
+        (__bridge CFDictionaryRef)dst_attrs,
+        &cb,
+        &sess);
+    if (st != noErr || !sess) {
+        CFRelease(desc);
+        return false;
+    }
+
+    VTSessionSetProperty(sess, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+    dec->fmt_desc = desc;
+    dec->session = sess;
+    return true;
+}
+
+static void pl_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *src, size_t len) {
+    free(*dst);
+    *dst = (uint8_t *)malloc(len);
+    if (*dst) {
+        memcpy(*dst, src, len);
+        *dst_len = len;
+    } else {
+        *dst_len = 0;
+    }
+}
+
+// Strip Annex-B start code (00 00 01 or 00 00 00 01) if present
+static const uint8_t *pl_strip_start_code(const uint8_t *data, size_t len, size_t *out_len) {
+    if (len >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1) {
+        *out_len = len - 4;
+        return data + 4;
+    }
+    if (len >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1) {
+        *out_len = len - 3;
+        return data + 3;
+    }
+    *out_len = len;
+    return data;
+}
+
+void pl_vt_push_param_set(PLVtDecoder *dec, int32_t kind, const uint8_t *data, size_t len) {
+    if (!dec || !data || len == 0) return;
+    size_t stripped_len = 0;
+    const uint8_t *stripped = pl_strip_start_code(data, len, &stripped_len);
+    if (stripped_len == 0) return;
+    // kind: 1=VPS, 2=SPS, 3=PPS
+    if (kind == 1) {
+        pl_replace_buf(&dec->vps, &dec->vps_len, stripped, stripped_len);
+        pl_vt_reset_session(dec);
+    } else if (kind == 2) {
+        pl_replace_buf(&dec->sps, &dec->sps_len, stripped, stripped_len);
+        pl_vt_reset_session(dec);
+    } else if (kind == 3) {
+        pl_replace_buf(&dec->pps, &dec->pps_len, stripped, stripped_len);
+        pl_vt_reset_session(dec);
+    }
+}
+
+static size_t pl_find_start_code(const uint8_t *buf, size_t len, size_t start, size_t *sc_len) {
+    for (size_t i = start; i + 3 <= len; i++) {
+        if (buf[i] == 0 && buf[i + 1] == 0) {
+            if (buf[i + 2] == 1) {
+                *sc_len = 3;
+                return i;
+            }
+            if (i + 4 <= len && buf[i + 2] == 0 && buf[i + 3] == 1) {
+                *sc_len = 4;
+                return i;
+            }
+        }
+    }
+    *sc_len = 0;
+    return len;
+}
+
+int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, uint64_t *out_decoded_total) {
+    if (!dec || !data || len == 0) return 0;
+
+    uint8_t *avcc_buf = NULL;
+    size_t avcc_len = 0;
+
+    if (dec->codec == PL_CODEC_AV1) {
+        avcc_buf = (uint8_t *)malloc(len);
+        if (!avcc_buf) return -1;
+        memcpy(avcc_buf, data, len);
+        avcc_len = len;
+    } else {
+        // Parse Annex-B NALUs; update parameter sets if in-band, convert slice NALUs to 4-byte length-prefixed
+        size_t cap = len + 64;
+        avcc_buf = (uint8_t *)malloc(cap);
+        if (!avcc_buf) return -1;
+
+        size_t pos = 0;
+        size_t sc_len = 0;
+        size_t first = pl_find_start_code(data, len, 0, &sc_len);
+        if (first < len) {
+            pos = first + sc_len;
+            while (pos < len) {
+                size_t next_sc_len = 0;
+                size_t next = pl_find_start_code(data, len, pos, &next_sc_len);
+                size_t nalu_len = next - pos;
+                if (nalu_len > 0) {
+                    const uint8_t *nalu = data + pos;
+                    bool is_ps = false;
+                    if (dec->codec == PL_CODEC_H264) {
+                        uint8_t ntype = nalu[0] & 0x1F;
+                        if (ntype == 7) { pl_replace_buf(&dec->sps, &dec->sps_len, nalu, nalu_len); pl_vt_reset_session(dec); is_ps = true; }
+                        else if (ntype == 8) { pl_replace_buf(&dec->pps, &dec->pps_len, nalu, nalu_len); pl_vt_reset_session(dec); is_ps = true; }
+                    } else if (dec->codec == PL_CODEC_HEVC) {
+                        uint8_t ntype = (nalu[0] >> 1) & 0x3F;
+                        if (ntype == 32) { pl_replace_buf(&dec->vps, &dec->vps_len, nalu, nalu_len); pl_vt_reset_session(dec); is_ps = true; }
+                        else if (ntype == 33) { pl_replace_buf(&dec->sps, &dec->sps_len, nalu, nalu_len); pl_vt_reset_session(dec); is_ps = true; }
+                        else if (ntype == 34) { pl_replace_buf(&dec->pps, &dec->pps_len, nalu, nalu_len); pl_vt_reset_session(dec); is_ps = true; }
+                    }
+                    if (!is_ps) {
+                        if (avcc_len + 4 + nalu_len > cap) {
+                            cap = (avcc_len + 4 + nalu_len) * 2;
+                            uint8_t *grown = (uint8_t *)realloc(avcc_buf, cap);
+                            if (!grown) { free(avcc_buf); return -1; }
+                            avcc_buf = grown;
+                        }
+                        uint32_t be_len = CFSwapInt32HostToBig((uint32_t)nalu_len);
+                        memcpy(avcc_buf + avcc_len, &be_len, 4);
+                        memcpy(avcc_buf + avcc_len + 4, nalu, nalu_len);
+                        avcc_len += 4 + nalu_len;
+                    }
+                }
+                if (next >= len) break;
+                pos = next + next_sc_len;
+            }
+        } else {
+            // No start code: treat as single NALU
+            uint32_t be_len = CFSwapInt32HostToBig((uint32_t)len);
+            memcpy(avcc_buf, &be_len, 4);
+            memcpy(avcc_buf + 4, data, len);
+            avcc_len = 4 + len;
+        }
+    }
+
+    if (avcc_len == 0) {
+        free(avcc_buf);
+        if (out_decoded_total) *out_decoded_total = dec->decoded_frames;
+        return 0;
+    }
+
+    if (!pl_vt_ensure_session(dec)) {
+        free(avcc_buf);
+        return -1;
+    }
+
+    CMBlockBufferRef block_buf = NULL;
+    OSStatus st = CMBlockBufferCreateWithMemoryBlock(
+        kCFAllocatorDefault,
+        avcc_buf,
+        avcc_len,
+        kCFAllocatorMalloc,
+        NULL,
+        0,
+        avcc_len,
+        0,
+        &block_buf);
+    if (st != noErr || !block_buf) {
+        free(avcc_buf);
+        return -1;
+    }
+
+    CMSampleBufferRef sample_buf = NULL;
+    const size_t sample_sizes[1] = { avcc_len };
+    st = CMSampleBufferCreateReady(
+        kCFAllocatorDefault,
+        block_buf,
+        dec->fmt_desc,
+        1,
+        0,
+        NULL,
+        1,
+        sample_sizes,
+        &sample_buf);
+    CFRelease(block_buf);
+    if (st != noErr || !sample_buf) {
+        return -1;
+    }
+
+    dec->last_decode_ok = false;
+    VTDecodeInfoFlags flags_out = 0;
+    st = VTDecompressionSessionDecodeFrame(dec->session, sample_buf, 0, NULL, &flags_out);
+    CFRelease(sample_buf);
+    if (st != noErr) {
+        return -1;
+    }
+
+    if (out_decoded_total) *out_decoded_total = dec->decoded_frames;
+    return 0;
+}
+
+void pl_vt_flush(PLVtDecoder *dec) {
+    if (!dec) return;
+    if (dec->session) {
+        VTDecompressionSessionWaitForAsynchronousFrames(dec->session);
+    }
+}
+
+void pl_vt_destroy(PLVtDecoder *dec) {
+    if (!dec) return;
+    pl_vt_reset_session(dec);
+    free(dec->vps);
+    free(dec->sps);
+    free(dec->pps);
+    free(dec);
+}

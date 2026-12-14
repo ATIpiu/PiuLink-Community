@@ -4,24 +4,21 @@
     "tag": "windows-0.2.305",
     "name": "PiuLink-Windows-0.2.305-win-x64.exe",
     "bytes": 19094277,
-    "sha256": "92f48336302f2395bd6a0c6742fb118a2ca239175b1baa29ef8452fe690abc59",
-    "mapSha256": "defc7206f8b84e78554bed21abebc8dcf8864ca673e9512661889982c37a3c48"
+    "sha256": "92f48336302f2395bd6a0c6742fb118a2ca239175b1baa29ef8452fe690abc59"
   },
   "win-client": {
     "version": "0.2.305",
     "tag": "windows-0.2.305",
     "name": "PiuLink-Windows-0.2.305-win-x64.exe",
     "bytes": 19094277,
-    "sha256": "92f48336302f2395bd6a0c6742fb118a2ca239175b1baa29ef8452fe690abc59",
-    "mapSha256": "defc7206f8b84e78554bed21abebc8dcf8864ca673e9512661889982c37a3c48"
+    "sha256": "92f48336302f2395bd6a0c6742fb118a2ca239175b1baa29ef8452fe690abc59"
   },
   "win-host": {
     "version": "0.2.305",
     "tag": "windows-0.2.305",
     "name": "PiuLink-Windows-0.2.305-win-x64.exe",
     "bytes": 19094277,
-    "sha256": "92f48336302f2395bd6a0c6742fb118a2ca239175b1baa29ef8452fe690abc59",
-    "mapSha256": "defc7206f8b84e78554bed21abebc8dcf8864ca673e9512661889982c37a3c48"
+    "sha256": "92f48336302f2395bd6a0c6742fb118a2ca239175b1baa29ef8452fe690abc59"
   },
   "android-client": {
     "version": "0.3.391",
@@ -40,18 +37,18 @@
     "mapSha256": "efb805806631943b35a50096aea791ff50a0acd607b0ee0b468ee95d6b37e805"
   },
   "mac-arm64": {
-    "version": "0.1.34",
-    "tag": "macos-0.1.34",
-    "name": "PiuLink-Mac-0.1.34-osx-arm64-unsigned.zip",
-    "bytes": 37663262,
-    "sha256": "4026467ce83a64311a404648e5e6b72392ba86469cbd6962effeb2c429104f99"
+    "version": "0.1.35",
+    "tag": "macos-0.1.35",
+    "name": "PiuLink-Mac-0.1.35-osx-arm64-unsigned.zip",
+    "bytes": 7492916,
+    "sha256": "da7f8d9b7cb000a376eca177cec4f74bf0e64a51eabb1db3372d8144da13524d"
   },
   "mac-x64": {
-    "version": "0.1.34",
-    "tag": "macos-0.1.34",
-    "name": "PiuLink-Mac-0.1.34-osx-x64-unsigned.zip",
-    "bytes": 42652008,
-    "sha256": "39fe4b56f8d8d9fb31eeaa0e3f3729f3f37ce2de72097a56604ae8d246050305"
+    "version": "0.1.35",
+    "tag": "macos-0.1.35",
+    "name": "PiuLink-Mac-0.1.35-osx-x64-unsigned.zip",
+    "bytes": 9269294,
+    "sha256": "8243d0d51d02a27fc2687fbe4527b7a0a90a9651c8f7a9373a90301a47bc027c"
   },
   "mac-universal": {
     "version": "0.1.19",

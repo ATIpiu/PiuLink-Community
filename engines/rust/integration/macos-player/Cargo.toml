@@ -1,0 +1,45 @@
+[workspace]
+
+[package]
+name = "piulink-macos-player"
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+name = "piulink_macos_player"
+path = "src/lib.rs"
+
+[[bin]]
+name = "PiuLinkStream"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+piulink-client-core = { path = "../../client-core" }
+piulink-client-engine = { path = "../../client-engine" }
+rand = "0.8"
+ring = "0.17"
+roxmltree = { version = "0.21", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

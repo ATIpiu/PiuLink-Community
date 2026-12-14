@@ -29,3 +29,8 @@ pub fn run_window() {
 pub fn run_cli() -> std::process::ExitCode {
     cli::run()
 }
+
+pub fn run_cli_from_gui_host() -> std::process::ExitCode {
+    cli::attach_parent_console_preserving_stdio();
+    cli::run_with_skip(2)
+}

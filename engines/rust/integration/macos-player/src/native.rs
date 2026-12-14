@@ -1,0 +1,432 @@
+//! Safe Rust FFI wrappers around `native/macos_player_bridge.m`
+//! (VideoToolbox + CoreAudio AudioQueue + Cocoa/IOSurface + GameController + IOKit).
+
+use serde::Serialize;
+use std::ffi::CString;
+
+pub const CODEC_H264: i32 = 1;
+pub const CODEC_HEVC: i32 = 2;
+pub const CODEC_AV1: i32 = 3;
+
+pub const EV_CLOSE: i32 = 1;
+pub const EV_KEY: i32 = 2;
+pub const EV_MOUSE_BUTTON: i32 = 3;
+pub const EV_MOUSE_ABS: i32 = 4;
+pub const EV_MOUSE_REL: i32 = 5;
+pub const EV_SCROLL: i32 = 6;
+pub const EV_RESIZED: i32 = 7;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawWindowEvent {
+    pub kind: i32,
+    pub a: i32,
+    pub b: i32,
+    pub c: i32,
+    pub d: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawGamepadState {
+    pub slot: i16,
+    pub active_mask: i16,
+    pub button_flags: i32,
+    pub lt: u8,
+    pub rt: u8,
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodecProbeReport {
+    pub backend: &'static str,
+    pub h264_hw: bool,
+    pub hevc_hw: bool,
+    pub av1_hw: bool,
+    pub core_audio: bool,
+    pub cocoa_iosurface: bool,
+    pub game_controller: bool,
+}
+
+#[cfg(target_os = "macos")]
+mod ffi {
+    use super::{RawGamepadState, RawWindowEvent};
+    use std::ffi::c_void;
+    use std::os::raw::c_char;
+
+    extern "C" {
+        pub fn pl_vt_probe(out_h264: *mut bool, out_hevc: *mut bool, out_av1: *mut bool);
+        pub fn pl_vt_create(
+            codec: i32,
+            width: i32,
+            height: i32,
+            window: *mut c_void,
+        ) -> *mut c_void;
+        pub fn pl_vt_push_param_set(
+            dec: *mut c_void,
+            kind: i32,
+            data: *const u8,
+            len: usize,
+        );
+        pub fn pl_vt_decode_picture(
+            dec: *mut c_void,
+            data: *const u8,
+            len: usize,
+            out_decoded_total: *mut u64,
+        ) -> i32;
+        pub fn pl_vt_flush(dec: *mut c_void);
+        pub fn pl_vt_destroy(dec: *mut c_void);
+
+        pub fn pl_audio_create(sample_rate: u32, channels: u32) -> *mut c_void;
+        pub fn pl_audio_play_pcm(
+            audio: *mut c_void,
+            pcm: *const i16,
+            sample_count: u32,
+        ) -> i32;
+        pub fn pl_audio_destroy(audio: *mut c_void);
+
+        pub fn pl_window_create(
+            title_utf8: *const c_char,
+            width: i32,
+            height: i32,
+            fullscreen: bool,
+            desktop_mouse: bool,
+            keep_awake: bool,
+        ) -> *mut c_void;
+        pub fn pl_window_poll_events(
+            win: *mut c_void,
+            out_buf: *mut RawWindowEvent,
+            max_count: i32,
+        ) -> i32;
+        pub fn pl_window_set_hud(win: *mut c_void, text_utf8: *const c_char);
+        pub fn pl_window_toggle_fullscreen(win: *mut c_void);
+        pub fn pl_window_toggle_mouse_capture(win: *mut c_void);
+        pub fn pl_window_destroy(win: *mut c_void);
+
+        pub fn pl_gamepads_poll(
+            out_buf: *mut RawGamepadState,
+            max_count: i32,
+            swap_face_buttons: bool,
+        ) -> i32;
+    }
+}
+
+pub fn probe_native_capabilities() -> CodecProbeReport {
+    #[cfg(target_os = "macos")]
+    {
+        let (mut h264, mut hevc, mut av1) = (false, false, false);
+        unsafe {
+            ffi::pl_vt_probe(&mut h264, &mut hevc, &mut av1);
+        }
+        CodecProbeReport {
+            backend: "VideoToolbox + CoreAudio + Cocoa/IOSurface",
+            h264_hw: h264,
+            hevc_hw: hevc,
+            av1_hw: av1,
+            core_audio: true,
+            cocoa_iosurface: true,
+            game_controller: true,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        CodecProbeReport {
+            backend: "stub (non-macOS)",
+            h264_hw: false,
+            hevc_hw: false,
+            av1_hw: false,
+            core_audio: false,
+            cocoa_iosurface: false,
+            game_controller: false,
+        }
+    }
+}
+
+/// Opaque handle to a native Cocoa player window.
+pub struct NativeWindow {
+    raw: usize,
+}
+
+unsafe impl Send for NativeWindow {}
+unsafe impl Sync for NativeWindow {}
+
+impl NativeWindow {
+    pub fn open(
+        title: &str,
+        width: u32,
+        height: u32,
+        fullscreen: bool,
+        desktop_mouse: bool,
+        keep_awake: bool,
+    ) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let c_title = CString::new(title).unwrap_or_else(|_| CString::new("PiuLink").unwrap());
+            let ptr = unsafe {
+                ffi::pl_window_create(
+                    c_title.as_ptr(),
+                    width as i32,
+                    height as i32,
+                    fullscreen,
+                    desktop_mouse,
+                    keep_awake,
+                )
+            };
+            if ptr.is_null() {
+                return Err("failed to create macOS Cocoa player window".into());
+            }
+            Ok(Self { raw: ptr as usize })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (title, width, height, fullscreen, desktop_mouse, keep_awake);
+            Err("Cocoa window is only supported on macOS".into())
+        }
+    }
+
+    pub fn raw_handle(&self) -> usize {
+        self.raw
+    }
+
+    pub fn poll_events(&self) -> Vec<RawWindowEvent> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut buf = [RawWindowEvent::default(); 64];
+            let n = unsafe {
+                ffi::pl_window_poll_events(self.raw as *mut std::ffi::c_void, buf.as_mut_ptr(), 64)
+            };
+            buf[..(n.max(0) as usize)].to_vec()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Vec::new()
+        }
+    }
+
+    pub fn set_hud(&self, text: Option<&str>) {
+        #[cfg(target_os = "macos")]
+        {
+            let ptr = self.raw as *mut std::ffi::c_void;
+            match text {
+                Some(t) => {
+                    if let Ok(c) = CString::new(t) {
+                        unsafe { ffi::pl_window_set_hud(ptr, c.as_ptr()) };
+                    }
+                }
+                None => unsafe { ffi::pl_window_set_hud(ptr, std::ptr::null()) },
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = text;
+        }
+    }
+
+    pub fn toggle_fullscreen(&self) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::pl_window_toggle_fullscreen(self.raw as *mut std::ffi::c_void);
+        }
+    }
+
+    pub fn toggle_mouse_capture(&self) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::pl_window_toggle_mouse_capture(self.raw as *mut std::ffi::c_void);
+        }
+    }
+}
+
+impl Drop for NativeWindow {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.raw != 0 {
+            unsafe {
+                ffi::pl_window_destroy(self.raw as *mut std::ffi::c_void);
+            }
+            self.raw = 0;
+        }
+    }
+}
+
+pub fn poll_gamepads(swap_face_buttons: bool) -> Vec<RawGamepadState> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [RawGamepadState::default(); 4];
+        let n = unsafe { ffi::pl_gamepads_poll(buf.as_mut_ptr(), 4, swap_face_buttons) };
+        buf[..(n.max(0) as usize)].to_vec()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = swap_face_buttons;
+        Vec::new()
+    }
+}
+
+pub struct VtDecoder {
+    raw: usize,
+    codec_name: &'static str,
+}
+
+unsafe impl Send for VtDecoder {}
+
+impl VtDecoder {
+    pub fn open(video_format: i32, width: i32, height: i32, window_handle: usize) -> Result<Self, String> {
+        let (codec, name) = if (video_format & 0xF000) != 0 {
+            (CODEC_AV1, "av1-videotoolbox")
+        } else if (video_format & 0x0F00) != 0 {
+            (CODEC_HEVC, "hevc-videotoolbox")
+        } else {
+            (CODEC_H264, "h264-videotoolbox")
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let ptr = unsafe {
+                ffi::pl_vt_create(codec, width, height, window_handle as *mut std::ffi::c_void)
+            };
+            if ptr.is_null() {
+                return Err(format!("failed to create VideoToolbox decoder for {name}"));
+            }
+            Ok(Self {
+                raw: ptr as usize,
+                codec_name: name,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (codec, width, height, window_handle);
+            Ok(Self {
+                raw: 0,
+                codec_name: name,
+            })
+        }
+    }
+
+    pub fn codec_name(&self) -> &'static str {
+        self.codec_name
+    }
+
+    pub fn push_param_set(&mut self, kind: i32, data: &[u8]) {
+        #[cfg(target_os = "macos")]
+        if self.raw != 0 {
+            unsafe {
+                ffi::pl_vt_push_param_set(
+                    self.raw as *mut std::ffi::c_void,
+                    kind,
+                    data.as_ptr(),
+                    data.len(),
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (kind, data);
+        }
+    }
+
+    pub fn decode_picture(&mut self, data: &[u8]) -> Result<u64, i32> {
+        #[cfg(target_os = "macos")]
+        {
+            if self.raw == 0 {
+                return Err(-1);
+            }
+            let mut total = 0u64;
+            let rc = unsafe {
+                ffi::pl_vt_decode_picture(
+                    self.raw as *mut std::ffi::c_void,
+                    data.as_ptr(),
+                    data.len(),
+                    &mut total,
+                )
+            };
+            if rc == 0 {
+                Ok(total)
+            } else {
+                Err(rc)
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = data;
+            Ok(0)
+        }
+    }
+
+    pub fn flush(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.raw != 0 {
+            unsafe {
+                ffi::pl_vt_flush(self.raw as *mut std::ffi::c_void);
+            }
+        }
+    }
+}
+
+impl Drop for VtDecoder {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.raw != 0 {
+            unsafe {
+                ffi::pl_vt_destroy(self.raw as *mut std::ffi::c_void);
+            }
+            self.raw = 0;
+        }
+    }
+}
+
+pub struct CoreAudioOutput {
+    raw: usize,
+}
+
+unsafe impl Send for CoreAudioOutput {}
+
+impl CoreAudioOutput {
+    pub fn open(sample_rate: u32, channels: u32) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let ptr = unsafe { ffi::pl_audio_create(sample_rate, channels) };
+            if ptr.is_null() {
+                return Err("failed to create CoreAudio AudioQueue".into());
+            }
+            Ok(Self { raw: ptr as usize })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (sample_rate, channels);
+            Err("CoreAudio is only supported on macOS".into())
+        }
+    }
+
+    pub fn play_pcm(&mut self, pcm: &[i16]) {
+        #[cfg(target_os = "macos")]
+        if self.raw != 0 && !pcm.is_empty() {
+            unsafe {
+                ffi::pl_audio_play_pcm(
+                    self.raw as *mut std::ffi::c_void,
+                    pcm.as_ptr(),
+                    pcm.len() as u32,
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = pcm;
+        }
+    }
+}
+
+impl Drop for CoreAudioOutput {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.raw != 0 {
+            unsafe {
+                ffi::pl_audio_destroy(self.raw as *mut std::ffi::c_void);
+            }
+            self.raw = 0;
+        }
+    }
+}
