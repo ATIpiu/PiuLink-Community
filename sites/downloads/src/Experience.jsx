@@ -510,8 +510,8 @@ const updates = [
     tag: "linux-suite-0.2.0",
     date: "2026-12-14",
     changes: [
-      "全端纯 Rust 主线正式全面取代旧版 main 分支：Windows、macOS、iOS、Android 与 Linux 全部收敛到统一厚 Rust 核心（piulink-stream-host / piulink-client-engine / piulink-tunnel），彻底淘汰旧版 .NET / Qt / Sunshine C++ 补丁线。",
-      "Linux 全新推出唯一纯 Rust 整合版 0.2.0（piulink-suite_0.2.0_amd64.deb，仅 4.42 MiB，较旧版 65.17 MiB 瘦身 93%）：单包内置原生 GTK3 + WebKit2GTK 4.1 Matte Glass 整合端桌面界面、纯 Rust 串流播放器（piulink-linux-player，支持 AV1/HEVC/H.264 与 PulseAudio/PipeWire）、被控端管理与统一串流引擎，零 .NET、零 Qt、零 Sunshine。",
+      "全端纯 Rust 主线正式全面取代旧版 main 分支：Windows、macOS、iOS、Android 与 Linux 全部收敛到统一厚 Rust 核心（piulink-stream-host / piulink-client-engine / piulink-tunnel），彻底淘汰旧版 .NET / Qt / 历史 C++ 补丁线。",
+      "Linux 全新推出唯一纯 Rust 整合版 0.2.0（piulink-suite_0.2.0_amd64.deb，仅 4.42 MiB，较旧版 65.17 MiB 瘦身 93%）：单包内置原生 GTK3 + WebKit2GTK 4.1 Matte Glass 整合端桌面界面、纯 Rust 串流播放器（piulink-linux-player，支持 AV1/HEVC/H.264 与 PulseAudio/PipeWire）、被控端管理与统一串流引擎，零 .NET、零 Qt 依赖。",
       "Linux 连接授权逻辑全面对齐 Windows 与 Android：停用 4 位 PIN，改为 TCP 48011 Marker 0x01（piulink-device-access-v1）ECDSA P-256 设备证书 + 连接访问密码 / 邀请密钥授权，并内置 piulink-tunnel 跨网 P2P 打洞；已在 Ubuntu 26.10 x64 与 Windows RTX 5090 实机完成双向多档画质（H.264 720p@30 / HEVC 1080p@60 5.1 / AV1 1440p@120 HDR）及跨网 P2P 串流验证。",
     ],
   },
@@ -970,7 +970,7 @@ const updates = [
     title: "Windows 整合版 0.2.188",
     tag: "windows-0.2.188",
     date: "2026-11-29",
-    changes: ["首页保留两个连接入口，拉开本机信息、邀请和设置项的间距。", "Windows 主机使用基于 Sunshine 的串流引擎，安装包自带 x64 VC++ 运行库，修复部分电脑缺少 DLL 时无法接收连接的问题。"],
+    changes: ["首页保留两个连接入口，拉开本机信息、邀请和设置项的间距。", "Windows 主机自带 x64 VC++ 运行库，修复部分电脑缺少 DLL 时无法接收连接的问题。"],
   },
   {
     title: "Android 0.3.296",
@@ -1076,7 +1076,7 @@ const updates = [
     tag: "linux-suite-0.1.0",
     date: "2026-11-27",
     changes: [
-      "Ubuntu 26.04 x64 可以只安装一个 DEB，同时获得控制端和被控端。首次打开组件设置时会校验下载的 Moonlight 和 Sunshine。",
+      "Ubuntu 26.04 x64 可以只安装一个 DEB，同时获得控制端和被控端。首次打开组件设置时会校验下载对应运行组件。",
       "整合版有独立的增量更新通道。升级时会显示实际下载量，已安装的单独版可通过 apt 切换到整合版。",
     ],
   },
@@ -1280,7 +1280,7 @@ function Community() {
 function AboutProduct() {
   return <section className="wrap product-about" aria-labelledby="about-title">
     <h2 id="about-title">关于 PiuLink</h2>
-    <p>PiuLink 是兼容 Moonlight 的跨平台远程桌面与游戏串流工具。Windows 被控端使用独立的 Rust 串流引擎。用手机、平板、电视或另一台电脑连接自己的电脑，访问桌面和应用，并使用键鼠、触控或手柄。</p>
+    <p>PiuLink 是基于纯 Rust 串流引擎的跨平台远程桌面与游戏串流工具。用手机、平板、电视或另一台电脑连接自己的电脑，访问桌面和应用，并使用键鼠、触控或手柄。</p>
     <p>Windows 整合版包含控制端和被控端，其他平台的功能、安装和测试范围见各平台下载说明。建议先在同一局域网完成配对；异地直连取决于网络，邀请功能属于实验功能，PiuLink 不提供音视频中转。</p>
     <p><a href={base + "help/beginners.html"}>中文安装指南</a> · <a href={base + "help/beginners-en.html"}>English installation guide</a> · <a href={base + "help/about-en.html"}>About PiuLink in English</a></p>
   </section>;

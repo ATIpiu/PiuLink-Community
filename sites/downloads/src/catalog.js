@@ -121,7 +121,7 @@ export const platforms = [
         id: "linux-suite",
         title: "纯 Rust 整合版（推荐 · 唯一整合端）",
         role: "linux",
-        description: "纯 Rust 统一整合端（x64，4.42 MiB）。单包内置控制端 GUI、串流播放器、被控端与 P2P 隧道，零 .NET / Qt / Sunshine 依赖。",
+        description: "纯 Rust 统一整合端（x64，4.42 MiB）。单包内置控制端 GUI、串流播放器、被控端与 P2P 隧道，零 .NET / Qt 依赖。",
         version: "0.2.0",
         arch: "Linux x64",
         format: "DEB",

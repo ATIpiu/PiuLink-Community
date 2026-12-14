@@ -1,6 +1,6 @@
 # PiuLink
 
-PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑，远程使用桌面和应用，也可以用手柄玩游戏。串流兼容 Moonlight 客户端。分辨率、画面比例和帧率取决于显示器、编解码硬件和网络条件。
+PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑，远程使用桌面和应用，也可以用手柄玩游戏。分辨率、画面比例和帧率取决于显示器、编解码硬件和网络条件。
 
 [![播放 PiuLink 产品短片《让你的电脑，随时回到身边》，时长 1 分 03 秒](sites/downloads/static/media/film-banner.jpg)](https://blog.atipiu.org/piulink/#film)
 
@@ -8,7 +8,7 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 ## 全端纯 Rust 主线正式上线（重大更新）
 
-本仓库 `main` 已全面切换为**全端统一纯 Rust 主线**（Windows / macOS / iOS / Android / Linux 共用统一 `piulink-stream-host`、`piulink-client-engine` 与 `piulink-tunnel` 核心，彻底移除旧版 .NET / Qt / Sunshine 补丁线）。Linux 同步收敛为**唯一纯 Rust 整合端 `0.2.0`**（仅 4.42 MiB，较旧版 65.17 MiB 瘦身 93%），连接授权协议与 Windows / Android 全面对齐（停用 4 位 PIN，统一采用 TCP 48011 Marker `0x01` 设备证书 + 访问密码 / 邀请密钥授权，支持局域网与 P2P 打洞直连）。各端构建入口见[贡献说明](CONTRIBUTING.md)。
+本仓库 `main` 已全面切换为**全端统一纯 Rust 主线**（Windows / macOS / iOS / Android / Linux 共用统一 `piulink-stream-host`、`piulink-client-engine` 与 `piulink-tunnel` 核心，彻底移除旧版 .NET / Qt / 历史 C++ 补丁线）。Linux 同步收敛为**唯一纯 Rust 整合端 `0.2.0`**（仅 4.42 MiB，较旧版 65.17 MiB 瘦身 93%），连接授权协议与 Windows / Android 全面对齐（停用 4 位 PIN，统一采用 TCP 48011 Marker `0x01` 设备证书 + 访问密码 / 邀请密钥授权，支持局域网与 P2P 打洞直连）。各端构建入口见[贡献说明](CONTRIBUTING.md)。
 
 [Rust 串流核心](engines/rust/) · [旧主线存档](https://github.com/ATIpiu/PiuLink-Community/tree/history/pre-rust-main-20261127)
 
@@ -25,7 +25,7 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 | macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.33](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.33) |
 | Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [ARM64 客户端 0.1.32](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-client-0.1.32) / [整合版 0.2.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-suite-0.2.0) |
 
-**2026-12-14 里程碑更新**：全端纯 Rust 主线正式取代旧 `main` 分支，**Linux 纯 Rust 整合版 `0.2.0`**（`piulink-suite_0.2.0_amd64.deb`，4.42 MiB）正式发布——零 .NET / Qt / Sunshine，单包集成 Matte Glass 控制端 GUI、纯 Rust 串流播放器（AV1/HEVC/H.264）、纯 Rust 被控端与 P2P 隧道，并完成与 Windows RTX 5090 整合端双向（局域网多档画质 + 跨网 P2P）实机验证。Windows `0.2.303`、Android `0.3.391`、macOS `0.1.33`、iOS `0.1.20` 同步运行在统一纯 Rust 核心上。
+**2026-12-14 里程碑更新**：全端纯 Rust 主线正式取代旧 `main` 分支，**Linux 纯 Rust 整合版 `0.2.0`**（`piulink-suite_0.2.0_amd64.deb`，4.42 MiB）正式发布——零 .NET / Qt 依赖，单包集成 Matte Glass 控制端 GUI、纯 Rust 串流播放器（AV1/HEVC/H.264）、纯 Rust 被控端与 P2P 隧道，并完成与 Windows RTX 5090 整合端双向（局域网多档画质 + 跨网 P2P）实机验证。Windows `0.2.303`、Android `0.3.391`、macOS `0.1.33`、iOS `0.1.20` 同步运行在统一纯 Rust 核心上。
 
 1. Windows 安装整合版后打开 PiuLink。要连接别人，在首页输入邀请链接或电脑地址。要让别人连接自己，在首页分享邀请，再核对连接请求中的设备标识。Android 手机、平板和电视可选通用版。
 2. 第一次连接建议让两台设备使用同一局域网。在客户端发现或手动添加电脑，按提示在 Host 确认配对。
@@ -43,7 +43,7 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 | Windows Host | 捕获桌面和应用、配对客户端、选择实体或虚拟屏、恢复显示布局。支持配对设备传文件和兼容录音设备上的麦克风回传。 |
 | Windows Client | 管理主机、启动桌面与游戏、设置串流画质，提供图形界面和命令行。 |
 | Android 手机、平板、电视 | 桌面和游戏串流、键鼠、触控、手柄。手机和平板另有桌面快捷栏、文件互传、麦克风回传和 SSH 终端。 |
-| Linux 整合版 | 0.2.0 全面纯 Rust 化（唯一整合端 DEB，仅 4.42 MiB），零 .NET / Qt / Sunshine。单包内置原生 GTK3 + WebKit2GTK Matte Glass 控制端、AV1/HEVC/H.264 播放器、纯 Rust 被控端与 P2P 隧道，已完成与 Windows 整合端双向局域网与 P2P 实机验证。 |
+| Linux 整合版 | 0.2.0 全面纯 Rust 化（唯一整合端 DEB，仅 4.42 MiB），零 .NET / Qt 依赖。单包内置原生 GTK3 + WebKit2GTK Matte Glass 控制端、AV1/HEVC/H.264 播放器、纯 Rust 被控端与 P2P 隧道，已完成与 Windows 整合端双向局域网与 P2P 实机验证。 |
 | macOS | 0.1.33 内置串流接收引擎和直连工具。应用未签名、未公证。macOS 构建机已验证解压后的接收器能启动，个人 Mac 的影音串流尚待实测。 |
 | iOS / iPadOS | 0.1.20 提供 ARM64 未签名 IPA，支持 iOS / iPadOS 15 及以上。iPhone 模拟器完成桌面影音和输入验证；真机安装前需自行签名。 |
 | HarmonyOS NEXT | 原生客户端 0.1.22 提供 ARM64 / x86_64 未签名 HAP。API 24 模拟器已安装并发现局域网主机。 |
@@ -73,7 +73,7 @@ pwsh ./tools/Check-Project.ps1 -Build -Tests
 
 ## 许可与发布
 
-PiuLink 自有独立组件按 **PolyForm Noncommercial 1.0.0** 授权，可以按许可进行非商业使用、修改和分享。Moonlight、Sunshine 的衍生程序及其对应源码按 GPLv3 分发，第三方组件沿用各自许可。[各组件的许可范围](LICENSE.md)
+PiuLink 自有独立组件按 **PolyForm Noncommercial 1.0.0** 授权，可以按许可进行非商业使用、修改和分享。GPLv3 组件及其对应源码按 GPLv3 分发，第三方组件沿用各自许可。[各组件的许可范围](LICENSE.md)
 
 在 [GitHub Releases](https://github.com/ATIpiu/PiuLink-Community/releases) 下载版本附件和 `SHA256SUMS`。源码目录、平台版本及发布约定见[源码与 Release 说明](docs/PUBLICATION.md)。
 
