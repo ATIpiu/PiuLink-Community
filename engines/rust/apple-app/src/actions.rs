@@ -1592,6 +1592,16 @@ impl AppleAppController {
                 self.state.host_settings.password_enabled = next_enabled;
                 self.state.host_settings.has_password =
                     self.state.host_settings.password_enabled && self.state.host_settings.password_hash_set;
+                if !self.state.host_settings.has_password {
+                    self.state.host_settings.allow_public_direct = false;
+                    self.state.host_settings.public_direct = false;
+                    #[cfg(target_os = "macos")]
+                    if let Some(ref mut rt) = self.mac_rt {
+                        let _ = rt.revoke_invite(&mut self.state);
+                    }
+                    self.state.host_settings.invite_enabled = false;
+                    self.state.host_settings.invite_link = None;
+                }
                 DispatchResult::ok(action, "已更新主机密码开关。")
             }
             "host-save-pwd" => {
@@ -1618,6 +1628,12 @@ impl AppleAppController {
                 let Some(pending) = self.state.host_settings.pending_approval.clone() else {
                     return DispatchResult::ok(action, "当前无待审批请求。");
                 };
+                if action == "host-approval-trust" && !self.state.host_settings.has_password {
+                    let msg = "未设置连接密码时无法永久信任设备，请先在「安全」页设置连接密码，或选择「仅本次允许」。";
+                    self.state.form_error = Some(msg.into());
+                    self.state.toast = Some(msg.into());
+                    return DispatchResult::err(action, msg);
+                }
                 if action == "host-approval-trust" && self.state.host_settings.has_password {
                     let verified = payload.get("passwordVerified").and_then(Value::as_bool).unwrap_or(false);
                     let supplied_pwd = payload.get("password").and_then(Value::as_str);
@@ -1659,6 +1675,15 @@ impl AppleAppController {
                 DispatchResult::ok(action, format!("已处理「{}」的访问请求。", pending.device_name))
             }
             "host-invite-enable" => {
+                if !self.state.host_settings.has_password {
+                    let msg = "未设置主机连接密码，无法开启公网 P2P 直连，请先在「安全」页设置连接密码。";
+                    self.state.host_settings.allow_public_direct = false;
+                    self.state.host_settings.public_direct = false;
+                    self.state.host_settings.invite_enabled = false;
+                    self.state.form_error = Some(msg.into());
+                    self.state.toast = Some(msg.into());
+                    return DispatchResult::err(action, msg);
+                }
                 #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
                     if let Err(err) = rt.create_invite(&mut self.state) {
@@ -1994,6 +2019,15 @@ impl AppleAppController {
                     .get("flag")
                     .and_then(Value::as_bool)
                     .unwrap_or(!self.state.host_settings.invite_enabled);
+                if next && !self.state.host_settings.has_password {
+                    let msg = "未设置主机连接密码，无法开启公网 P2P 直连，请先在「安全」页设置连接密码。";
+                    self.state.host_settings.allow_public_direct = false;
+                    self.state.host_settings.public_direct = false;
+                    self.state.host_settings.invite_enabled = false;
+                    self.state.form_error = Some(msg.into());
+                    self.state.toast = Some(msg.into());
+                    return DispatchResult::err(cmd, msg);
+                }
                 self.state.host_settings.allow_public_direct = next;
                 self.state.host_settings.public_direct = next;
                 #[cfg(target_os = "macos")]

@@ -495,7 +495,8 @@ impl MacRuntime {
             state.host_summary.error = None;
         }
         state.host_settings.pending_approval = g.pending_approval.clone();
-        state.host_summary.pending_approval_can_trust = g.pending_approval_can_trust;
+        state.host_summary.pending_approval_can_trust =
+            state.host_settings.has_password && g.pending_approval_can_trust;
         if g.ready {
             if let Some(ref peer) = g.active_session_peer {
                 state.host_settings.active_session_peer = Some(peer.clone());

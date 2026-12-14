@@ -177,6 +177,9 @@ fn every_macos_html_button_and_cmd_is_handled_and_succeeds() {
     for action in &actions {
         let mut ctrl = AppleAppController::new(false);
         let (dev_id, route_id) = seed_controller(&mut ctrl);
+        ctrl.state.host_settings.has_password = true;
+        ctrl.state.host_settings.password_enabled = true;
+        ctrl.state.host_settings.password_hash_set = true;
         let payload = make_payload_for_mac_action(action, &dev_id, &route_id);
         let res = ctrl.dispatch_mac_action(action, &payload);
         assert!(
@@ -189,6 +192,9 @@ fn every_macos_html_button_and_cmd_is_handled_and_succeeds() {
     for cmd in &cmds {
         let mut ctrl = AppleAppController::new(false);
         seed_controller(&mut ctrl);
+        ctrl.state.host_settings.has_password = true;
+        ctrl.state.host_settings.password_enabled = true;
+        ctrl.state.host_settings.password_hash_set = true;
         let payload = make_payload_for_cmd(cmd);
         let res = ctrl.dispatch_live_or_host_cmd(cmd, &payload);
         assert!(
@@ -292,6 +298,12 @@ fn c_abi_roundtrips_all_mac_and_ios_actions_and_state_json() {
 fn security_and_regression_invariants_hold() {
     let mut ctrl = AppleAppController::new(false);
     let (_, _) = seed_controller(&mut ctrl);
+
+    // 0. Without a password, trust and P2P public direct must be rejected.
+    ctrl.state.host_settings.has_password = false;
+    assert!(!ctrl.dispatch_mac_action("host-approval-trust", &json!({ "passwordVerified": true })).ok);
+    assert!(!ctrl.dispatch_mac_action("host-invite-enable", &json!({})).ok);
+    assert!(!ctrl.dispatch_live_or_host_cmd("toggle-public-direct", &json!({ "flag": true })).ok);
 
     // 1. Trust approval must require password verification when host has a password.
     assert!(ctrl.dispatch_mac_action("host-save-pwd", &json!({ "password": "Password123" })).ok);

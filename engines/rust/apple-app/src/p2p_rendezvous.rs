@@ -106,6 +106,9 @@ fn curl_post_json(
     let payload = serde_json::to_string(body).ok()?;
     let mut cmd = Command::new("/usr/bin/curl");
     cmd.arg("-sS")
+        .arg("--http1.1")
+        .arg("--connect-timeout")
+        .arg("8")
         .arg("--max-time")
         .arg(timeout_secs.to_string())
         .arg("-X")
@@ -122,6 +125,8 @@ fn curl_post_json(
     cmd.arg("-d").arg(payload).arg(url);
     let out = cmd.output().ok()?;
     if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        p2p_log(&format!("curl failed ({url}): {}", err.trim()));
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
@@ -239,7 +244,7 @@ fn run_loop(
 
         if last_publish.elapsed() >= Duration::from_secs(30) {
             let body = json!({ "hostId": host_id, "addresses": [] });
-            match curl_post_json(&publish_url, &owner, &body, &[], 5) {
+            match curl_post_json(&publish_url, &owner, &body, &[], 12) {
                 Some((code, _)) if (200..300).contains(&code) => {
                     last_publish = Instant::now();
                 }
@@ -261,7 +266,7 @@ fn run_loop(
             ("Prefer", "wait=2"),
             ("X-PiuLink-Public-Direct", "enabled"),
         ];
-        if let Some((200, text)) = curl_post_json(&poll_url, &owner, &poll_body, &headers, 6) {
+        if let Some((200, text)) = curl_post_json(&poll_url, &owner, &poll_body, &headers, 12) {
             if let Ok(job) = serde_json::from_str::<DirectoryJob>(&text) {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
