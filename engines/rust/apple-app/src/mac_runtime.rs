@@ -701,7 +701,10 @@ impl MacRuntime {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&profile, fs::Permissions::from_mode(0o700));
         }
-        let _ = fs::create_dir_all(&inbox);
+        let inbox_bg = inbox.clone();
+        thread::spawn(move || {
+            let _ = fs::create_dir_all(&inbox_bg);
+        });
         append_disk_log("host.log", &format!("starting PiuLinkHost on port {port}"));
 
         let cleaned: String = machine_name
@@ -825,14 +828,20 @@ impl MacRuntime {
             }
             thread::sleep(Duration::from_millis(40));
         }
-        let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if g.ready {
+        let (is_ready, err_msg) = {
+            let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                g.ready,
+                g.last_error
+                    .clone()
+                    .unwrap_or_else(|| "PiuLinkHost 启动超时，未收到就绪信号。".into()),
+            )
+        };
+        if is_ready {
             Ok(())
         } else {
-            Err(g
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "PiuLinkHost 启动超时，未收到就绪信号。".into()))
+            self.stop_host();
+            Err(err_msg)
         }
     }
 

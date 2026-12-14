@@ -971,7 +971,10 @@ struct FileTransfers {
 
 impl FileTransfers {
     fn open(profile: &Path, port: u16, inbox: PathBuf) -> Result<Self> {
-        transfer::sweep_stale_temps(&inbox);
+        let sweep_inbox = inbox.clone();
+        let _ = thread::Builder::new()
+            .name("piulink-sweep-inbox".into())
+            .spawn(move || transfer::sweep_stale_temps(&sweep_inbox));
         Ok(Self {
             identity: TransferIdentity::load(profile)?,
             peers: TransferPeers::open(profile)?,
