@@ -59,6 +59,7 @@ public final class FileTransferClient implements AutoCloseable {
     }
 
     public static void refreshKnownPairings(Context context, boolean networkChanged) {
+        if (com.limelight.Game.activeInstance != null) return;
         Context application = context.getApplicationContext();
         long now = android.os.SystemClock.elapsedRealtime();
         if ((!networkChanged && lastPairingRefreshMs != 0 && now - lastPairingRefreshMs < 15000) ||

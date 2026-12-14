@@ -1572,6 +1572,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         if (activeInstance == this) {
             activeInstance = null;
+            com.limelight.computers.ComputerManagerService.notifyStreamStateChanged();
         }
         if (!attemptedConnection && conn != null) {
             final NvConnection prelaunched = conn;
@@ -1626,6 +1627,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         startGrantedMicrophone();
         updateMicControls();
         activeInstance = this;
+        com.limelight.computers.ComputerManagerService.notifyStreamStateChanged();
         backgroundTransitionRequested = false;
         streamPageStopped = false;
         stopBackgroundStreamService();
@@ -1654,6 +1656,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (isFinishing()) {
             if (activeInstance == this) {
                 activeInstance = null;
+                com.limelight.computers.ComputerManagerService.notifyStreamStateChanged();
             }
 
             // Stop any further input device notifications before we lose focus (and pointer capture)

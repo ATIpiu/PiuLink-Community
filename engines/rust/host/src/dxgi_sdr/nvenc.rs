@@ -103,6 +103,48 @@ impl Drop for Encoder {
     }
 }
 
+const SPATIAL_AQ_STRENGTH: u32 = 8;
+
+fn max_qp_for_codec(codec: u32) -> NV_ENC_QP {
+    if codec == 2 {
+        // AV1 uses a 0..=255 quantizer scale.
+        NV_ENC_QP {
+            qpInterP: 190,
+            qpInterB: 190,
+            qpIntra: 180,
+        }
+    } else {
+        // H.264 / HEVC use a 0..=51 QP scale; cap maxQP so CBR throttling
+        // never collapses small desktop text into QP 40-51 blur.
+        NV_ENC_QP {
+            qpInterP: 38,
+            qpInterB: 38,
+            qpIntra: 36,
+        }
+    }
+}
+
+fn adaptive_target_kbps(proposed_kbps: u32, ceiling_kbps: u32, width: u32, height: u32) -> u32 {
+    if ceiling_kbps == 0 {
+        return proposed_kbps;
+    }
+    if proposed_kbps >= ceiling_kbps {
+        return ceiling_kbps;
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    let resolution_floor = if pixels > 2560 * 1440 {
+        8_000
+    } else if pixels > 1920 * 1080 {
+        6_000
+    } else {
+        4_000
+    };
+    let floor = (ceiling_kbps.saturating_mul(75) / 100)
+        .max(resolution_floor)
+        .min(ceiling_kbps);
+    proposed_kbps.clamp(floor, ceiling_kbps)
+}
+
 fn configure(
     config: &mut NV_ENC_CONFIG,
     settings: &Settings,
@@ -149,6 +191,15 @@ fn configure(
     config.rcParams.vbvBufferSize = frame_budget.max(refresh_budget) as u32;
     config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
     config.rcParams.set_zeroReorderDelay(1);
+    config.rcParams.set_enableLookahead(0);
+    config.rcParams.lookaheadDepth = 0;
+    config.rcParams.set_enableTemporalAQ(0);
+    // Intra-frame Spatial AQ shifts bits from flat desktop backgrounds to
+    // high-contrast small text and UI edges with zero lookahead/latency penalty.
+    config.rcParams.set_enableAQ(1);
+    config.rcParams.set_aqStrength(SPATIAL_AQ_STRENGTH);
+    config.rcParams.set_enableMaxQP(1);
+    config.rcParams.maxQP = max_qp_for_codec(settings.codec);
     if let Some(pass) = settings.options.multipass {
         config.rcParams.multiPass = pass;
     }
@@ -470,7 +521,16 @@ impl Encoder {
 
     pub fn observe(&mut self, bytes: usize, qp: u32, idr: bool) -> Option<u32> {
         let target = self.controller.observe(bytes as u64, qp, idr)?;
-        self.set_rate(RateChange::Adaptive(target))
+        let clamped = adaptive_target_kbps(
+            target,
+            self.controller.ceiling_kbps(),
+            self.init.encodeWidth,
+            self.init.encodeHeight,
+        );
+        if clamped == self.target_kbps() {
+            return None;
+        }
+        self.set_rate(RateChange::Adaptive(clamped))
             .then(|| self.target_kbps())
     }
 
@@ -643,5 +703,55 @@ mod tuning_tests {
         assert_eq!(config.rcParams.maxBitRate, 10_000_000);
         assert_eq!(config.rcParams.vbvBufferSize, 250_000);
         assert_eq!(config.rcParams.vbvInitialDelay, 250_000);
+    }
+
+    #[test]
+    fn desktop_sharpness_enables_spatial_aq_caps_max_qp_and_keeps_zero_latency() {
+        for (codec, expected_i, expected_p) in [(0, 36, 38), (1, 36, 38), (2, 180, 190)] {
+            let settings = Settings {
+                codec,
+                width: 2560,
+                height: 1440,
+                numerator: 120,
+                denominator: 1,
+                kbps: 10_188,
+                refs: 5,
+                color: CodecColor {
+                    primaries: 1,
+                    transfer: 13,
+                    matrix: 1,
+                    range: 1,
+                    swscale: 0,
+                },
+                options: Tuning::default(),
+            };
+            let mut config: NV_ENC_CONFIG = unsafe { std::mem::zeroed() };
+            configure(&mut config, &settings, settings.refs, false, false);
+            assert_eq!(config.frameIntervalP, 1);
+            assert_eq!(config.rcParams.zeroReorderDelay(), 1);
+            assert_eq!(config.rcParams.enableLookahead(), 0);
+            assert_eq!(config.rcParams.lookaheadDepth, 0);
+            assert_eq!(config.rcParams.enableTemporalAQ(), 0);
+            assert_eq!(config.rcParams.enableAQ(), 1);
+            assert_eq!(config.rcParams.aqStrength(), SPATIAL_AQ_STRENGTH);
+            assert_eq!(config.rcParams.enableMaxQP(), 1);
+            assert_eq!(config.rcParams.maxQP.qpIntra, expected_i);
+            assert_eq!(config.rcParams.maxQP.qpInterP, expected_p);
+            assert_eq!(config.rcParams.maxQP.qpInterB, expected_p);
+        }
+    }
+
+    #[test]
+    fn adaptive_bitrate_floor_preserves_desktop_text_readability() {
+        // 1080p: 75% of 10_188 = 7_641 (> 4_000 floor)
+        assert_eq!(adaptive_target_kbps(6_112, 10_188, 1920, 1080), 7_641);
+        // 1440p at 7_000 ceiling: 75% = 5_250, raised to 6_000 resolution floor
+        assert_eq!(adaptive_target_kbps(4_200, 7_000, 2560, 1440), 6_000);
+        // 4K at 10_188 ceiling: 75% = 7_641, raised to 8_000 resolution floor
+        assert_eq!(adaptive_target_kbps(6_112, 10_188, 3840, 2160), 8_000);
+        // Never exceeds the configured ceiling
+        assert_eq!(adaptive_target_kbps(3_000, 5_000, 3840, 2160), 5_000);
+        // Recovery back to ceiling passes through immediately
+        assert_eq!(adaptive_target_kbps(10_188, 10_188, 3840, 2160), 10_188);
     }
 }

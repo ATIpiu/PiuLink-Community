@@ -113,6 +113,7 @@ public class ComputerManagerService extends Service {
     private volatile boolean pollingActive = false;
     private volatile boolean precheckSavedHosts;
     private volatile boolean homeInBackground;
+    private static volatile ComputerManagerService activeService;
     private final Object pollDelay = new Object();
     private final android.os.Handler lifecycleHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     private final ServiceConnection backgroundBinding = new ServiceConnection() {
@@ -123,6 +124,14 @@ public class ComputerManagerService extends Service {
     private final Runnable expireBackgroundPolling = () -> {
         if (homeInBackground) stopHomePolling();
     };
+
+    public static void notifyStreamStateChanged() {
+        ComputerManagerService service = activeService;
+        if (service == null) return;
+        synchronized (service.pollDelay) {
+            service.pollDelay.notifyAll();
+        }
+    }
 
     private void releaseBackgroundBinding() {
         lifecycleHandler.removeCallbacks(expireBackgroundPolling);
@@ -271,6 +280,14 @@ public class ComputerManagerService extends Service {
 
                 while (!isInterrupted() && pollingActive && tuple.thread == this) {
                     try {
+                        if (com.limelight.Game.activeInstance != null) {
+                            synchronized (pollDelay) {
+                                if (pollingActive && tuple.thread == this && com.limelight.Game.activeInstance != null) {
+                                    pollDelay.wait(BACKGROUND_POLL_MS);
+                                }
+                            }
+                            continue;
+                        }
                         boolean background = homeInBackground;
                         if (background) {
                             // Keep only an already verified route warm. Never start discovery or ICE here.
@@ -1636,6 +1653,7 @@ public class ComputerManagerService extends Service {
 
     @Override
     public void onCreate() {
+        activeService = this;
         // Bind to the discovery service
         bindService(new Intent(this, DiscoveryService.class),
                 discoveryServiceConnection, Service.BIND_AUTO_CREATE);
@@ -1713,6 +1731,7 @@ public class ComputerManagerService extends Service {
 
     @Override
     public void onDestroy() {
+        if (activeService == this) activeService = null;
         stopHomePolling();
         appStatusWorker.shutdownNow();
         desktopCatalogWorker.shutdownNow();

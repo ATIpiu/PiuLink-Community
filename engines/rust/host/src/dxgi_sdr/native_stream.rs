@@ -664,6 +664,8 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
         (80 * u64::from(settings.numerator)).div_ceil(1000 * u64::from(settings.denominator));
     let mut pending_idr = false;
     let mut recovered = false;
+    let mut last_frame_fresh = true;
+    let mut settle_refinements = 0u8;
     loop {
         if !unsafe { output.factory.IsCurrent().as_bool() } {
             let (is_local_dup, expected_size) = match &stream_input {
@@ -749,6 +751,12 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
         if key {
             pending_idr = false;
         }
+        settle_refinements = next_settle_refinements(
+            last_frame_fresh,
+            settle_refinements,
+            qp,
+            settings.codec,
+        );
         if let Some(target) = encoder.observe(data.len(), qp, key) {
             eprintln!("PLAUTORATE {target}");
         }
@@ -771,10 +779,16 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
         frame = frame.checked_add(1).context("frame sequence exhausted")?;
         // Acquire and convert while waiting for the next encode deadline. Sleeping
         // first adds the capture and GPU copy time to every frame interval.
-        // Send changed desktop images immediately at the negotiated rate; when the
-        // image is stationary, throttle keepalive repeats to ~10 Hz to avoid high
-        // idle GPU utilization at 120/144/240 FPS.
-        let keepalive_ticks = static_keepalive_skip_limit(period);
+        // Send changed desktop images immediately at the negotiated rate. When
+        // motion settles, encode a short burst of crisp refinement frames before
+        // throttling static keepalive repeats to ~10 Hz so text sharpens quickly
+        // without raising idle GPU utilization at 120/144/240 FPS.
+        let keepalive_ticks = if settle_refinements > 0 {
+            1
+        } else {
+            static_keepalive_skip_limit(period)
+        };
+        last_frame_fresh = false;
         for _ in 0..keepalive_ticks {
             due += period;
             let fresh = match &mut stream_input {
@@ -879,10 +893,29 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                 due = now;
             }
             timer.wait_until(due)?;
+            if fresh {
+                last_frame_fresh = true;
+            }
             if fresh || late || pending_idr || wake_for_command {
                 break;
             }
         }
+    }
+}
+
+const MAX_SETTLE_REFINEMENTS: u8 = 3;
+
+fn next_settle_refinements(fresh: bool, remaining: u8, last_qp: u32, codec: u32) -> u8 {
+    // Allow up to 3 rapid refinement frames after desktop motion stops whenever
+    // the previous frame's QP is still above the crisp-text threshold.
+    let crisp_qp = if codec == 2 { 110 } else { 26 };
+    let needs_refinement = last_qp == 0 || last_qp > crisp_qp;
+    if !needs_refinement {
+        0
+    } else if fresh {
+        MAX_SETTLE_REFINEMENTS
+    } else {
+        remaining.saturating_sub(1)
     }
 }
 
@@ -897,8 +930,8 @@ fn static_keepalive_skip_limit(period: Duration) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_invalidation_result, desktop_codec_color, sample_shared_frame,
-        static_keepalive_skip_limit, Colorspace,
+        apply_invalidation_result, desktop_codec_color, next_settle_refinements,
+        sample_shared_frame, static_keepalive_skip_limit, Colorspace, MAX_SETTLE_REFINEMENTS,
     };
     use std::time::{Duration, Instant};
 
@@ -908,6 +941,23 @@ mod tests {
         assert_eq!(static_keepalive_skip_limit(Duration::from_secs_f64(1.0 / 60.0)), 6);
         assert_eq!(static_keepalive_skip_limit(Duration::from_secs_f64(1.0 / 120.0)), 12);
         assert_eq!(static_keepalive_skip_limit(Duration::from_secs_f64(1.0 / 240.0)), 24);
+    }
+
+    #[test]
+    fn settle_refinement_sharpens_blurry_frames_then_drops_to_idle_keepalive() {
+        // High-QP active HEVC frame arms the full refinement burst.
+        let r1 = next_settle_refinements(true, 0, 34, 1);
+        assert_eq!(r1, MAX_SETTLE_REFINEMENTS);
+        // Static refinement frames count down while QP stays above crisp threshold.
+        let r2 = next_settle_refinements(false, r1, 30, 1);
+        assert_eq!(r2, MAX_SETTLE_REFINEMENTS - 1);
+        // Once QP converges to crisp text (<= 26), stop immediately for idle power savings.
+        assert_eq!(next_settle_refinements(false, r2, 24, 1), 0);
+        // Already-crisp active frame needs no extra settle frames.
+        assert_eq!(next_settle_refinements(true, 0, 22, 1), 0);
+        // AV1 uses 0..=255 scale (threshold 110).
+        assert_eq!(next_settle_refinements(true, 0, 150, 2), MAX_SETTLE_REFINEMENTS);
+        assert_eq!(next_settle_refinements(false, 2, 100, 2), 0);
     }
 
     #[test]

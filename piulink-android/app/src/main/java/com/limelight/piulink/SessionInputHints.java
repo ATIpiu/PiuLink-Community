@@ -27,6 +27,53 @@ public final class SessionInputHints {
     private long clickedAt;
     private boolean trackCaret, trackPointer, geometryUnsupported;
     private int geometryGeneration;
+    private float lastGeometryX = Float.NaN, lastGeometryY = Float.NaN;
+    private int geometryIdleCount, geometryErrorCount;
+
+    static final long GEOMETRY_POLL_ACTIVE_LAN_MS = 250;
+    static final long GEOMETRY_POLL_IDLE_LAN_MS = 500;
+    static final long GEOMETRY_POLL_DEEP_IDLE_LAN_MS = 1000;
+    static final long GEOMETRY_POLL_ACTIVE_P2P_MS = 750;
+    static final long GEOMETRY_POLL_IDLE_P2P_MS = 1500;
+    static final long GEOMETRY_POLL_DEEP_IDLE_P2P_MS = 2500;
+    static final long MIC_POLL_LAN_MS = 4000;
+    static final long MIC_POLL_LAN_ERROR_MS = 8000;
+    static final long MIC_POLL_P2P_MS = 10000;
+    static final long MIC_POLL_P2P_ERROR_MS = 15000;
+
+    private boolean isP2pRoute() {
+        return com.limelight.computers.DirectInviteTunnel.isEndpoint(host) ||
+                (host != null && host.startsWith("127."));
+    }
+
+    static long geometryPollDelayMs(boolean p2p, boolean changed, boolean failed, int consecutiveCount) {
+        if (failed) {
+            int shift = Math.min(Math.max(consecutiveCount - 1, 0), 2);
+            return p2p ? Math.min(5000L, 1500L << shift) : Math.min(4000L, 1000L << shift);
+        }
+        if (changed) {
+            return p2p ? GEOMETRY_POLL_ACTIVE_P2P_MS : GEOMETRY_POLL_ACTIVE_LAN_MS;
+        }
+        if (consecutiveCount >= 2) {
+            return p2p ? GEOMETRY_POLL_DEEP_IDLE_P2P_MS : GEOMETRY_POLL_DEEP_IDLE_LAN_MS;
+        }
+        return p2p ? GEOMETRY_POLL_IDLE_P2P_MS : GEOMETRY_POLL_IDLE_LAN_MS;
+    }
+
+    static boolean shouldContinueMicrophonePoll(boolean pollUnsupported, org.json.JSONObject status,
+            Boolean supported, String requestedBackend) {
+        if (pollUnsupported) return false;
+        if (status != null) {
+            if (Boolean.FALSE.equals(supported)) return false;
+            if ("usbip".equals(requestedBackend)) return false;
+        }
+        return true;
+    }
+
+    static long microphonePollDelayMs(boolean p2p, boolean statusReceived) {
+        if (p2p) return statusReceived ? MIC_POLL_P2P_MS : MIC_POLL_P2P_ERROR_MS;
+        return statusReceived ? MIC_POLL_LAN_MS : MIC_POLL_LAN_ERROR_MS;
+    }
 
     public SessionInputHints(Context context, String host, String session, String hostId, java.security.cert.X509Certificate certificate, String requestedMicrophoneBackend, Listener listener) {
         this.context = context.getApplicationContext();
@@ -81,6 +128,10 @@ public final class SessionInputHints {
 
     public void resetViewportPoll() {
         geometryGeneration++;
+        lastGeometryX = Float.NaN;
+        lastGeometryY = Float.NaN;
+        geometryIdleCount = 0;
+        geometryErrorCount = 0;
         ui.removeCallbacks(geometryPoll);
         if (running && !geometryUnsupported && (trackCaret || trackPointer)) ui.post(geometryPoll);
     }
@@ -106,7 +157,28 @@ public final class SessionInputHints {
                     if (epoch != geometryGeneration || !running) return;
                     listener.viewportPosition(x, y, caret, requestedAt);
                     geometryUnsupported = unavailable;
-                    if (!unavailable) ui.postDelayed(this, 160);
+                    if (!unavailable && (trackCaret || trackPointer)) {
+                        boolean valid = Float.isFinite(x) && Float.isFinite(y);
+                        boolean changed = valid && (!Float.isFinite(lastGeometryX) ||
+                                Math.abs(x - lastGeometryX) > 1e-4f || Math.abs(y - lastGeometryY) > 1e-4f);
+                        int count;
+                        if (!valid) {
+                            geometryErrorCount++;
+                            geometryIdleCount = 0;
+                            count = geometryErrorCount;
+                        } else if (changed) {
+                            lastGeometryX = x;
+                            lastGeometryY = y;
+                            geometryIdleCount = 0;
+                            geometryErrorCount = 0;
+                            count = 0;
+                        } else {
+                            geometryIdleCount++;
+                            geometryErrorCount = 0;
+                            count = geometryIdleCount;
+                        }
+                        ui.postDelayed(this, geometryPollDelayMs(isP2pRoute(), changed, !valid, count));
+                    }
                 });
             });
         }
@@ -179,7 +251,9 @@ public final class SessionInputHints {
                 ui.post(() -> {
                     if (!running || generation != epoch) return;
                     listener.microphoneUse(microphoneDemand(status, requestedMicrophoneBackend), supported, true);
-                    if (!microphonePollUnsupported) ui.postDelayed(this, status == null ? 3000 : 1200);
+                    if (shouldContinueMicrophonePoll(microphonePollUnsupported, status, supported, requestedMicrophoneBackend)) {
+                        ui.postDelayed(this, microphonePollDelayMs(isP2pRoute(), status != null));
+                    }
                 });
             });
         }
