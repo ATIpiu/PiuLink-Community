@@ -632,6 +632,7 @@ public class AddComputerManually extends ThemedActivity {
         super.onStart();
         visible = true;
         startSavedRoute();
+        startPendingAdd();
         if (serviceBound && autoAddHost != null && !autoAddHost.isEmpty()) {
             String initial = autoAddHost;
             autoAddHost = null;
