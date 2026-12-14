@@ -447,11 +447,9 @@ fn run() -> Result<()> {
         });
     #[cfg(windows)]
     if real_host_mode {
-        companion_ctx = companion_ctx
-            .with_approval_wait_timeout(std::time::Duration::from_secs(60))
-            .with_approval_callback(|device_name, device_id| {
-                prompt_windows_owner_approval(device_name, device_id)
-            });
+        companion_ctx = companion_ctx.with_approval_callback(|device_name, device_id| {
+            prompt_windows_owner_approval(device_name, device_id)
+        });
     }
     if let Some(id) = &tls_identity {
         companion_ctx = companion_ctx.with_tls_identity(id);
@@ -556,21 +554,19 @@ fn run() -> Result<()> {
 
 #[cfg(windows)]
 fn prompt_windows_owner_approval(device_name: &str, device_fp: &str) -> ApprovalDecision {
-    const MB_YESNOCANCEL: u32 = 0x0000_0003;
+    const MB_OKCANCEL: u32 = 0x0000_0001;
     const MB_ICONQUESTION: u32 = 0x0000_0020;
     const MB_TOPMOST: u32 = 0x0004_0000;
     const MB_SETFOREGROUND: u32 = 0x0001_0000;
-    const IDYES: i32 = 6;
-    const IDNO: i32 = 7;
+    const IDOK: i32 = 1;
     extern "system" {
         fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
     }
     let short_fp = &device_fp[..12.min(device_fp.len())];
     let text = format!(
-        "设备「{device_name}」({short_fp}) 请求连接本机。\n\n\
-         是(Y)：允许并永久信任此设备\n\
-         否(N)：仅允许本次连接（不保存信任）\n\
-         取消：拒绝连接\0"
+        "设备「{device_name}」({short_fp}) 请求连接本机。\n\
+         点击「确定」仅允许本次连接，点击「取消」拒绝。\n\
+         如需永久信任该设备，请在「安全与已配对设备」中手动开启。\0"
     );
     let caption = "PiuLink 连接审批\0";
     let text_w: Vec<u16> = text.encode_utf16().collect();
@@ -580,12 +576,11 @@ fn prompt_windows_owner_approval(device_name: &str, device_fp: &str) -> Approval
             core::ptr::null_mut(),
             text_w.as_ptr(),
             caption_w.as_ptr(),
-            MB_YESNOCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+            MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
         )
     };
     match rc {
-        IDYES => ApprovalDecision::Trust,
-        IDNO => ApprovalDecision::AllowOnce,
+        IDOK => ApprovalDecision::AllowOnce,
         _ => ApprovalDecision::Deny,
     }
 }

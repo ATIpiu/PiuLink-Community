@@ -443,7 +443,7 @@ impl Default for HostShared {
             host_identity: None,
             pending_req: None,
             pending_approval: None,
-            pending_approval_can_trust: true,
+            pending_approval_can_trust: false,
             active_session_peer: None,
             last_error: None,
             logs: Vec::new(),
@@ -457,6 +457,7 @@ pub struct MacRuntime {
     shared: Arc<Mutex<HostShared>>,
     active_invitation_id: Option<String>,
     active_invite_secret: Option<String>,
+    active_p2p_owner: Option<String>,
     p2p_runner: Option<P2pRendezvousRunner>,
     live_ipc: Option<LiveStreamIpc>,
     p2p_client_child: Option<Child>,
@@ -470,6 +471,7 @@ impl MacRuntime {
             shared: Arc::new(Mutex::new(HostShared::default())),
             active_invitation_id: None,
             active_invite_secret: None,
+            active_p2p_owner: None,
             p2p_runner: None,
             live_ipc: None,
             p2p_client_child: None,
@@ -489,12 +491,20 @@ impl MacRuntime {
         state.host_settings.running = g.ready;
         if let Some(ref err) = g.last_error {
             state.host_summary.error = Some(err.clone());
+        } else if g.ready {
+            state.host_summary.error = None;
         }
         state.host_settings.pending_approval = g.pending_approval.clone();
-        state.host_summary.pending_approval_can_trust = g.pending_approval_can_trust;
-        if let Some(ref peer) = g.active_session_peer {
-            state.host_settings.active_session_peer = Some(peer.clone());
-            state.host_settings.active_stream_count = 1;
+        state.host_summary.pending_approval_can_trust =
+            state.host_settings.has_password && g.pending_approval_can_trust;
+        if g.ready {
+            if let Some(ref peer) = g.active_session_peer {
+                state.host_settings.active_session_peer = Some(peer.clone());
+                state.host_settings.active_stream_count = 1;
+            }
+        } else {
+            state.host_settings.active_session_peer = None;
+            state.host_settings.active_stream_count = 0;
         }
         if !g.logs.is_empty() {
             state.logs_text = g.logs.join("\n") + "\n";
@@ -543,20 +553,114 @@ impl MacRuntime {
         }
     }
 
-    pub fn probe_helpers(&self, state: &mut AppleAppState) {
-        if let Ok(out) = run_bounded_cmd(&self.paths.capture_bin, &["--list-displays"], Duration::from_secs(4)) {
-            if let Ok(displays) = serde_json::from_str::<Vec<CaptureDisplayJson>>(out.trim()) {
-                if !displays.is_empty() {
-                    state.host_settings.screen_access_allowed = true;
-                    state.host_settings.screen_access_status = format!("已授权（{} 个显示器）", displays.len());
+    pub fn check_screen_access(&self, prompt: bool, state: &mut AppleAppState) -> bool {
+        let arg = if prompt { "--screen-access-request" } else { "--screen-access" };
+        let allowed = run_bounded_cmd(&self.paths.capture_bin, &[arg], Duration::from_secs(4))
+            .map(|out| out.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        state.host_settings.screen_access_allowed = allowed;
+        state.host_settings.screen_access_status = if allowed {
+            "已授权".into()
+        } else {
+            "未授权".into()
+        };
+        allowed
+    }
+
+    pub fn check_input_access(&mut self, prompt: bool, state: &mut AppleAppState) -> bool {
+        let was_allowed = state.host_settings.input_access_allowed;
+        // Always probe via a fresh PiuLinkHost subprocess so macOS SkyLight does not return
+        // a stale in-process cached `false` from CGPreflightPostEventAccess() after the user
+        // grants Accessibility permission while PiuLinkHost is already running.
+        let allowed = self.probe_input_access_cli(prompt);
+        state.host_settings.input_access_allowed = allowed;
+        state.host_settings.input_access_status = if allowed {
+            "已授权".into()
+        } else {
+            "未授权（仅可观看）".into()
+        };
+        if allowed && !was_allowed {
+            let running = self
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ready;
+            if running {
+                let port = state.host_settings.port;
+                let machine_name = state.machine_name.clone();
+                self.stop_host();
+                if self.start_host(port, &machine_name).is_ok() {
+                    state.host_settings.running = true;
+                    state.host_summary.error = None;
                 }
             }
         }
-        if let Ok(out) = run_bounded_cmd(&self.paths.capture_bin, &["--screen-access"], Duration::from_secs(3)) {
-            let allowed = out.trim().eq_ignore_ascii_case("true");
-            state.host_settings.screen_access_allowed = allowed;
-            state.host_settings.screen_access_status = if allowed { "已授权".into() } else { "未授权".into() };
+        allowed
+    }
+
+    fn probe_input_access_cli(&self, prompt: bool) -> bool {
+        let arg = if prompt { "--input-access-request" } else { "--input-access" };
+        run_bounded_cmd(&self.paths.host_bin, &[arg], Duration::from_secs(4))
+            .map(|out| out.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }
+
+    pub fn refresh_diagnostics_summary(&self, state: &mut AppleAppState) {
+        let host_state = if state.host_settings.running {
+            format!("运行中 (端口 {})", state.host_settings.port)
+        } else if let Some(ref err) = state.host_summary.error {
+            format!("未运行 ({err})")
+        } else {
+            "未运行".into()
+        };
+        let screen = if state.host_settings.screen_access_allowed { "已授权" } else { "未授权" };
+        let input = if state.host_settings.input_access_allowed { "已授权" } else { "未授权" };
+        state.diagnostics_summary = format!(
+            "macOS 主机：{host_state} · 录屏权限：{screen} · 辅助功能：{input}"
+        );
+    }
+
+    pub fn ensure_host_log_file(&self) -> PathBuf {
+        let dir = home_dir().join("Library/Logs/PiuLink");
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("host.log");
+        if !file.exists() {
+            let _ = fs::write(&file, "");
         }
+        file
+    }
+
+    pub fn export_diagnostics_report(&self, state: &AppleAppState) -> Result<PathBuf, String> {
+        let out_dir = home_dir().join("Downloads");
+        let _ = fs::create_dir_all(&out_dir);
+        let out_path = out_dir.join("PiuLink-Diagnostics-Skill.md");
+        let logs = self.read_recent_logs();
+        let report = format!(
+            "# PiuLink macOS 脱敏诊断摘要\n\n             - 机器名称：{}\n             - 主机状态：{}\n             - 监听端口：{}\n             - 录屏权限：{}\n             - 辅助功能：{}\n             - 最近错误：{}\n\n             ## 最近日志\n\n```text\n{}\n```\n",
+            state.machine_name,
+            if state.host_settings.running { "运行中" } else { "未运行" },
+            state.host_settings.port,
+            state.host_settings.screen_access_status,
+            state.host_settings.input_access_status,
+            state.host_summary.error.as_deref().unwrap_or("无"),
+            if logs.trim().is_empty() { "（暂无日志）" } else { logs.trim() },
+        );
+        fs::write(&out_path, report).map_err(|e| format!("导出诊断报告失败：{e}"))?;
+        Ok(out_path)
+    }
+
+    pub fn probe_helpers(&mut self, state: &mut AppleAppState) {
+        let screen_allowed = self.check_screen_access(false, state);
+        if screen_allowed {
+            if let Ok(out) = run_bounded_cmd(&self.paths.capture_bin, &["--list-displays"], Duration::from_secs(4)) {
+                if let Ok(displays) = serde_json::from_str::<Vec<CaptureDisplayJson>>(out.trim()) {
+                    if !displays.is_empty() {
+                        state.host_settings.screen_access_status = format!("已授权（{} 个显示器）", displays.len());
+                    }
+                }
+            }
+        }
+        let _ = self.check_input_access(false, state);
         if let Ok(out) = run_bounded_cmd(&self.paths.virtual_display_bin, &["--check"], Duration::from_secs(3)) {
             let available = !out.contains("\"available\":false");
             state.host_settings.can_create_virtual_display = available;
@@ -574,6 +678,7 @@ impl MacRuntime {
                 out.trim().to_owned()
             };
         }
+        self.refresh_diagnostics_summary(state);
     }
 
     pub fn start_host(&mut self, port: u16, machine_name: &str) -> Result<(), String> {
@@ -591,9 +696,29 @@ impl MacRuntime {
         let profile = host_profile_dir();
         let inbox = file_inbox_dir();
         let _ = fs::create_dir_all(&profile);
-        let _ = fs::create_dir_all(&inbox);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&profile, fs::Permissions::from_mode(0o700));
+        }
+        let inbox_bg = inbox.clone();
+        thread::spawn(move || {
+            let _ = fs::create_dir_all(&inbox_bg);
+        });
+        append_disk_log("host.log", &format!("starting PiuLinkHost on port {port}"));
 
-        let host_name: String = machine_name.trim().chars().take(63).collect();
+        let cleaned: String = machine_name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let mut host_name = String::new();
+        for ch in cleaned.chars() {
+            if host_name.len() + ch.len_utf8() > 63 {
+                break;
+            }
+            host_name.push(ch);
+        }
         let host_name = if host_name.is_empty() { "Mac".to_owned() } else { host_name };
 
         let mut child = Command::new(&self.paths.host_bin)
@@ -644,10 +769,17 @@ impl MacRuntime {
             thread::spawn(move || {
                 let reader = BufReader::new(out);
                 for line in reader.lines().map_while(Result::ok) {
+                    append_disk_log("host.log", &line);
                     handle_host_stdout_line(&shared, &line);
                 }
                 let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
                 g.ready = false;
+                g.active_session_peer = None;
+                if g.last_error.is_none() {
+                    if let Some(err_line) = g.logs.iter().rev().find(|l| l.starts_with("Error:")).cloned() {
+                        g.last_error = Some(err_line);
+                    }
+                }
                 g.dirty = true;
             });
         }
@@ -656,7 +788,11 @@ impl MacRuntime {
             thread::spawn(move || {
                 let reader = BufReader::new(err);
                 for line in reader.lines().map_while(Result::ok) {
+                    append_disk_log("host.log", &format!("[stderr] {line}"));
                     let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if line.starts_with("Error:") {
+                        g.last_error = Some(line.clone());
+                    }
                     if g.logs.len() >= 400 {
                         g.logs.remove(0);
                     }
@@ -670,17 +806,43 @@ impl MacRuntime {
         let deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < deadline {
             {
-                let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                 if g.ready {
                     return Ok(());
                 }
                 if let Some(ref err) = g.last_error {
                     return Err(err.clone());
                 }
+                if let Some(ref mut child) = g.child {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        let msg = g
+                            .last_error
+                            .clone()
+                            .unwrap_or_else(|| format!("PiuLinkHost 启动后立即退出（{status}）。"));
+                        g.last_error = Some(msg.clone());
+                        g.ready = false;
+                        g.dirty = true;
+                        return Err(msg);
+                    }
+                }
             }
             thread::sleep(Duration::from_millis(40));
         }
-        Ok(())
+        let (is_ready, err_msg) = {
+            let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                g.ready,
+                g.last_error
+                    .clone()
+                    .unwrap_or_else(|| "PiuLinkHost 启动超时，未收到就绪信号。".into()),
+            )
+        };
+        if is_ready {
+            Ok(())
+        } else {
+            self.stop_host();
+            Err(err_msg)
+        }
     }
 
     pub fn stop_host(&mut self) {
@@ -806,6 +968,13 @@ impl MacRuntime {
         self.apply_access_reply(&json_str, state)
     }
 
+    pub fn grant_device_trust(&self, device_id: &str, state: &mut AppleAppState) -> Result<(), String> {
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("device-access-grant-trust {id} {device_id}")
+        })?;
+        self.apply_access_reply(&json_str, state)
+    }
+
     fn apply_access_reply(&self, json_str: &str, state: &mut AppleAppState) -> Result<(), String> {
         let reply: AccessReplyJson =
             serde_json::from_str(json_str).map_err(|e| format!("解析设备授权响应失败：{e}"))?;
@@ -912,6 +1081,7 @@ impl MacRuntime {
         }
         self.active_invitation_id = None;
         self.active_invite_secret = None;
+        self.active_p2p_owner = None;
         state.host_settings.invite_enabled = false;
         state.host_settings.invite_link = None;
         state.host_summary.invite_qr_size = 0;
@@ -937,8 +1107,12 @@ impl MacRuntime {
                 .collect();
         }
         let Some(inv) = reply.invitation else {
+            if let Some(mut p2p) = self.p2p_runner.take() {
+                p2p.stop();
+            }
             self.active_invitation_id = None;
             self.active_invite_secret = None;
+            self.active_p2p_owner = None;
             state.host_settings.invite_enabled = false;
             state.host_settings.invite_link = None;
             state.host_summary.invite_qr_size = 0;
@@ -946,6 +1120,7 @@ impl MacRuntime {
             return Ok(());
         };
 
+        let same_invite = self.active_invitation_id.as_deref() == Some(inv.id.as_str());
         self.active_invitation_id = Some(inv.id);
         if let Some(sec) = inv.secret.clone() {
             self.active_invite_secret = Some(sec);
@@ -975,7 +1150,22 @@ impl MacRuntime {
             .join("~");
 
         let is_p2p = inv.mode.as_deref() == Some("p2p") || state.host_settings.allow_public_direct;
-        let owner_for_p2p = if is_p2p { Some(random_hex_32()) } else { None };
+        let owner_for_p2p = if is_p2p {
+            if same_invite {
+                if self.active_p2p_owner.is_none() {
+                    self.active_p2p_owner = Some(random_hex_32());
+                }
+            } else {
+                self.active_p2p_owner = Some(random_hex_32());
+            }
+            self.active_p2p_owner.clone()
+        } else {
+            self.active_p2p_owner = None;
+            if let Some(mut old) = self.p2p_runner.take() {
+                old.stop();
+            }
+            None
+        };
         let room = if let Some(ref owner) = owner_for_p2p {
             sha256_hex(format!("{owner}\n{}", inv.host_id).as_bytes()).unwrap_or_else(random_hex_32)
         } else {
@@ -986,16 +1176,18 @@ impl MacRuntime {
             inv.host_id, inv.host_fingerprint, secret, local_hints
         );
         if let Some(owner) = owner_for_p2p {
-            if let Some(mut old) = self.p2p_runner.take() {
-                old.stop();
+            if !same_invite || self.p2p_runner.is_none() {
+                if let Some(mut old) = self.p2p_runner.take() {
+                    old.stop();
+                }
+                self.p2p_runner = Some(P2pRendezvousRunner::start(
+                    "https://atipiu.org:8443/piulink/".into(),
+                    inv.host_id.clone(),
+                    owner,
+                    host_profile_dir(),
+                    self.paths.direct_bin.clone(),
+                ));
             }
-            self.p2p_runner = Some(P2pRendezvousRunner::start(
-                "https://atipiu.org:8443/piulink/".into(),
-                inv.host_id.clone(),
-                owner,
-                host_profile_dir(),
-                self.paths.direct_bin.clone(),
-            ));
         }
         state.host_settings.invite_enabled = true;
         state.host_settings.invite_link = Some(link.clone());
@@ -1261,30 +1453,39 @@ impl MacRuntime {
 
     pub fn read_recent_logs(&self) -> String {
         let log_dir = home_dir().join("Library/Logs/PiuLink");
-        let Ok(entries) = fs::read_dir(&log_dir) else {
-            return String::new();
-        };
-        let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let path = e.path();
-                if !path.is_file() {
-                    return None;
+        let host_log = log_dir.join("host.log");
+        if let Ok(content) = fs::read_to_string(&host_log) {
+            if !content.trim().is_empty() {
+                let lines: Vec<&str> = content.lines().collect();
+                let start = lines.len().saturating_sub(200);
+                return lines[start..].join("\n");
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&log_dir) {
+            let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let path = e.path();
+                    if !path.is_file() {
+                        return None;
+                    }
+                    let modified = e.metadata().ok()?.modified().ok()?;
+                    Some((modified, path))
+                })
+                .collect();
+            files.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some((_, newest)) = files.first() {
+                if let Ok(content) = fs::read_to_string(newest) {
+                    if !content.trim().is_empty() {
+                        let lines: Vec<&str> = content.lines().collect();
+                        let start = lines.len().saturating_sub(200);
+                        return lines[start..].join("\n");
+                    }
                 }
-                let modified = e.metadata().ok()?.modified().ok()?;
-                Some((modified, path))
-            })
-            .collect();
-        files.sort_by(|a, b| b.0.cmp(&a.0));
-        let Some((_, newest)) = files.first() else {
-            return String::new();
-        };
-        let Ok(content) = fs::read_to_string(newest) else {
-            return String::new();
-        };
-        let lines: Vec<&str> = content.lines().collect();
-        let start = lines.len().saturating_sub(200);
-        lines[start..].join("\n")
+            }
+        }
+        let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.logs.join("\n")
     }
 
     pub fn set_auto_start(&self, enabled: bool) -> Result<(), String> {
@@ -1453,6 +1654,20 @@ impl Drop for MacRuntime {
     fn drop(&mut self) {
         self.stop_stream();
         self.stop_host();
+    }
+}
+
+fn append_disk_log(file_name: &str, line: &str) {
+    let dir = home_dir().join("Library/Logs/PiuLink");
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join(file_name);
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > 2 * 1024 * 1024 {
+            let _ = fs::write(&path, "");
+        }
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{line}");
     }
 }
 

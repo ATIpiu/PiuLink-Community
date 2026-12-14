@@ -77,6 +77,19 @@
 .p-host-stat strong { display: block; font-size: 11.5px; font-weight: 600; color: var(--ink); margin-top: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .p-social-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 6px; }
 .p-log-box { min-height: 110px; max-height: 220px; }
+.p-approval-card { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; padding: 8px 4px 4px; }
+.p-approval-icon { width: 48px; height: 48px; border-radius: 16px; display: inline-flex; align-items: center; justify-content: center; background: var(--piu-glass-soft); border: 1px solid var(--piu-glass-edge); color: var(--piu-primary); }
+.p-approval-device { display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border-radius: 999px; background: var(--piu-glass-soft); border: 1px solid var(--piu-glass-edge); font-size: 14px; font-weight: 600; color: var(--ink); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.p-approval-sub { margin: 2px 0 0; font-size: 12.5px; line-height: 1.55; color: var(--muted); max-width: 340px; }
+.p-auth-card { display: flex; flex-direction: column; gap: 12px; }
+.p-auth-status-pill { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 9px 14px; border-radius: 12px; background: var(--piu-glass-soft); border: 1px solid var(--piu-glass-edge); font-size: 13px; font-weight: 500; color: var(--ink); }
+.p-auth-host-badge { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 12px; background: var(--piu-input-bg); border: 1px solid var(--line); }
+.p-auth-host-badge > span { min-width: 0; flex: 1; }
+.p-auth-host-badge strong { display: block; font-size: 13.5px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.p-auth-host-badge small { display: block; font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+.p-auth-pwd-row { display: flex; flex-direction: column; gap: 8px; }
+.p-trust-pwd-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 6px; padding: 8px 10px; border-radius: 10px; background: var(--piu-input-bg); border: 1px solid var(--line); }
+.p-trust-pwd-row .p-field { flex: 1; min-width: 160px; }
 </style>
 </head>
 <body>
@@ -153,7 +166,7 @@ let streamDraft, newName = '', newAddress = '', newPort = '', newMode = 'invite'
 let routeAddress = '', routeName = '', routeTunnel = false, renameRouteId = '', renameRouteValue = '';
 let remarkDraft = '', addressDraft = '', wakeMacDraft = '', hostPwdDraft = '', hostPortDraft = '48989', opener = '', lastMenu = false;
 let customPortEnabled = false, customPortDraft = '48989', hostPwdRevealed = false, hostPwdEditing = false, hostPortCustom = false, inviteCopied = false;
-let liveResDraft = '', liveFpsDraft = '';
+let liveResDraft = '', liveFpsDraft = '', trustPwdTargetId = '', trustPwdDraft = '';
 function hostHomeCard() {
   const hs = state.hostSummary || {};
   const available = state.isMac && hs.available !== false;
@@ -206,16 +219,7 @@ function hostHomeCard() {
       '<span><strong>正在被远程连接</strong>' + (typeof hs.activeSessionPeer === 'string' && hs.activeSessionPeer !== 'true' ? ' · ' + esc(hs.activeSessionPeer) : '') + '</span>' +
       '<div class="p-banner-actions">' + withAction('host-disconnect-session', '断开串流', null, 'p-btn p-danger p-compact-pill') + '</div></div>'
     : '';
-  const approvalAttrs = 'data-id="' + esc(hs.pendingApprovalId || '') + '"';
-  const approvalHtml = hs.pendingApproval && hs.pendingApprovalId
-    ? '<div class="p-banner is-warning" role="alert" style="margin:8px 0 0">' +
-      '<span><strong>收到远程配对请求</strong>' + (typeof hs.pendingApproval === 'string' && hs.pendingApproval !== 'true' ? '<small> · ' + esc(hs.pendingApproval) + '</small>' : '') + '</span>' +
-      '<div class="p-banner-actions">' +
-      withAction('host-approval-allow', '允许本次', null, 'p-btn p-primary p-compact-pill', approvalAttrs) +
-      (hs.pendingApprovalCanTrust !== false ? withAction('host-approval-trust', '信任', null, 'p-btn p-secondary p-compact-pill', approvalAttrs) : '') +
-      withAction('host-approval-ignore', '忽略', null, 'p-btn p-ghost p-compact-pill', approvalAttrs) +
-      '</div></div>'
-    : '';
+  const approvalHtml = '';
   const qrSize = Number(hs.inviteQrSize || 0);
   const qrPath = typeof hs.inviteQrPath === 'string' && /^[MmHhVvZz0-9.,\s-]+$/.test(hs.inviteQrPath) ? hs.inviteQrPath : '';
   const inlineInviteHtml = (running && (inviteActive || inviteLink))
@@ -243,6 +247,25 @@ function hostHomeCard() {
     hostErrHtml + permBannerHtml + switchRowHtml + inlineInviteHtml + activeSessionHtml + approvalHtml +
     '</div>' +
     '<div class="p-host-footer-rows">' + footerRows + '</div></aside>';
+}
+function hostApprovalModal() {
+  const hs = state.hostSummary || {};
+  const approvalId = hs.pendingApprovalId || '';
+  const deviceName = (typeof hs.pendingApproval === 'string' && hs.pendingApproval && hs.pendingApproval !== 'true')
+    ? hs.pendingApproval
+    : '未知远程设备';
+  const attrs = 'data-id="' + esc(approvalId) + '"';
+  return '<div class="p-modal-body">' +
+    '<div class="p-approval-card">' +
+      '<span class="p-approval-icon">' + glyph('Shield', 24) + '</span>' +
+      '<div class="p-approval-device">' + glyph('Monitor', 15) + '<span>' + esc(deviceName) + '</span></div>' +
+      '<p class="p-approval-sub">该设备正在请求连接你的 Mac，确认后仅允许本次连接；如需永久信任请在「已配对设备」中开启</p>' +
+    '</div>' +
+  '</div>' +
+  foot(
+    withAction('host-approval-ignore', '拒绝', null, 'p-btn p-ghost', attrs) +
+    withAction('host-approval-allow', '允许本次', null, 'p-btn p-primary', attrs)
+  );
 }
 function hostInviteModal() {
   const hs = state.hostSummary || {};
@@ -497,14 +520,21 @@ function renderHostSettingsBody() {
   const deviceRows = devices.length
     ? devices.map(d => {
         const isOnline = !!d.enabled && (hs.activeSessionPeer === d.name || d.trusted);
-        return '<div class="p-device-status-row">' +
+        const trustId = d.pairedId || d.id || d.key;
+        const revokeId = d.fingerprint || d.id || d.key;
+        const showTrustPrompt = !d.trusted && trustPwdTargetId && trustPwdTargetId === trustId;
+        return '<div class="p-device-status-row" style="flex-wrap:wrap">' +
           '<span class="p-device-status-info">' +
-            glyph(d.kind === 'trusted' ? 'Monitor' : 'Shield', 15) +
+            glyph(d.trusted ? 'Shield' : 'Monitor', 15) +
             '<span>' + esc(d.name || '已配对设备') + '</span>' +
+            (d.trusted ? '<span class="p-badge">已信任</span>' : '') +
             '<small>· ' + (isOnline ? '在线' : '离线') + '</small>' +
             '<span class="p-host-dot ' + (isOnline ? 'is-running' : '') + '"></span>' +
           '</span>' +
           '<div class="p-inline-actions" style="margin-top:0">' +
+            (d.trusted
+              ? '<button type="button" class="p-btn p-danger p-compact-pill" data-action="host-trusted-revoke" data-id="' + esc(revokeId) + '">撤销信任</button>'
+              : '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-paired-trust" data-id="' + esc(trustId) + '">设为信任</button>') +
             (streamCount > 0 && hs.activeSessionPeer === d.name
               ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="disconnect-stream">断开</button>'
               : (d.kind === 'paired'
@@ -512,6 +542,13 @@ function renderHostSettingsBody() {
                 : '')) +
             '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-device-cmd" data-cmd="remove-device" data-val="' + esc(d.kind === 'paired' ? (d.pairedId || d.key) : (d.fingerprint || d.key)) + '">移除</button>' +
           '</div>' +
+          (showTrustPrompt
+            ? '<div class="p-trust-pwd-row" style="width:100%">' +
+                '<input class="p-field" id="p-trust-pwd-input" type="password" placeholder="输入主机访问密码以确认永久信任" value="' + esc(trustPwdDraft) + '" maxlength="128" autocomplete="off">' +
+                '<button type="button" class="p-btn p-primary p-compact-pill" data-trust-ui="confirm">确认信任</button>' +
+                '<button type="button" class="p-btn p-ghost p-compact-pill" data-trust-ui="cancel">取消</button>' +
+              '</div>'
+            : '') +
         '</div>';
       }).join('')
     : '<p class="p-note" style="margin:2px 0 4px">暂无已配对设备，可通过上方二维码或邀请链接添加。</p>';
@@ -857,12 +894,27 @@ function hostTrustedModal() {
       : '<p class="p-note" style="margin-top:0">暂无已记住的受控端信任设备。</p>');
   const pairedHtml = group('已配对设备',
     paired.length
-      ? paired.map(item => '<div class="p-setting-row"><span><strong>' + esc(item.name || '已配对设备') + '</strong>' +
-          '<small>' + (item.enabled ? '允许连接' : '已禁用') + '</small></span>' +
-          '<div class="p-inline-actions">' +
-          '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-paired-toggle" data-id="' + esc(item.id || '') + '" data-enabled="' + (item.enabled ? '0' : '1') + '" ' + disabled(state.busy) + '>' + (item.enabled ? '禁用' : '启用') + '</button>' +
-          '<button type="button" class="p-btn p-danger p-compact-pill" data-action="host-paired-revoke" data-id="' + esc(item.id || '') + '" ' + disabled(state.busy) + '>移除配对</button>' +
-          '</div></div>').join('') +
+      ? paired.map(item => {
+          const itemId = item.id || '';
+          const showTrustPrompt = !item.trusted && trustPwdTargetId && trustPwdTargetId === itemId;
+          return '<div class="p-setting-row" style="flex-wrap:wrap"><span><strong>' + esc(item.name || '已配对设备') + (item.trusted ? ' <span class="p-badge">已信任</span>' : '') + '</strong>' +
+            '<small>' + (item.enabled ? '允许连接' : '已禁用') + '</small></span>' +
+            '<div class="p-inline-actions">' +
+            (item.trusted
+              ? '<button type="button" class="p-btn p-danger p-compact-pill" data-action="host-trusted-revoke" data-id="' + esc(itemId) + '" ' + disabled(state.busy) + '>撤销信任</button>'
+              : '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-paired-trust" data-id="' + esc(itemId) + '" ' + disabled(state.busy) + '>设为信任</button>') +
+            '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-paired-toggle" data-id="' + esc(itemId) + '" data-enabled="' + (item.enabled ? '0' : '1') + '" ' + disabled(state.busy) + '>' + (item.enabled ? '禁用' : '启用') + '</button>' +
+            '<button type="button" class="p-btn p-danger p-compact-pill" data-action="host-paired-revoke" data-id="' + esc(itemId) + '" ' + disabled(state.busy) + '>移除配对</button>' +
+            '</div>' +
+            (showTrustPrompt
+              ? '<div class="p-trust-pwd-row" style="width:100%">' +
+                  '<input class="p-field" id="p-trust-pwd-input" type="password" placeholder="输入主机访问密码以确认永久信任" value="' + esc(trustPwdDraft) + '" maxlength="128" autocomplete="off">' +
+                  '<button type="button" class="p-btn p-primary p-compact-pill" data-trust-ui="confirm">确认信任</button>' +
+                  '<button type="button" class="p-btn p-ghost p-compact-pill" data-trust-ui="cancel">取消</button>' +
+                '</div>'
+              : '') +
+          '</div>';
+        }).join('') +
         '<div class="p-inline-actions" style="margin-top:10px">' +
         '<button type="button" class="p-btn p-danger p-compact-pill" data-action="host-paired-revoke-all" ' + disabled(state.busy) + '>全部撤销</button>' +
         '</div>'
@@ -875,18 +927,36 @@ function hostTrustedModal() {
 function prompt() {
   const info = state.prompt || {};
   const auth = state.modal === 'authorization';
-  if (auth && info.waiting) {
-    return '<div class="p-modal-body">' +
-      '<div class="p-banner">' + glyph('LoaderCircle', 17, 'p-spinner') +
-      '<span><strong>' + esc(info.host) + '</strong><small> · 指纹 ' + esc(info.fingerprint) + '…</small></span></div>' +
-      '<p>' + esc(info.message).replace(/\n/g, '<br>') + '</p></div>' +
-      foot(withAction('cancel-startup', '取消等待', null, 'p-btn p-ghost'));
+  if (auth) {
+    const fpShort = String(info.fingerprint || '').slice(0, 24);
+    const errText = (info.remainingAttempts != null && info.remainingAttempts > 0)
+      ? ('密码错误，还可重试 ' + info.remainingAttempts + ' 次')
+      : (info.error || state.formError || '');
+    const cancelAct = info.waiting ? 'cancel-startup' : 'answer-cancel';
+    return '<div class="p-modal-body"><div class="p-auth-card">' +
+      '<div class="p-auth-status-pill" role="status">' +
+        glyph('LoaderCircle', 16, 'p-spinner') +
+        '<span>正在等待主机确认…</span>' +
+      '</div>' +
+      '<div class="p-auth-host-badge">' +
+        glyph('Shield', 18) +
+        '<span><strong>' + esc(info.host || '目标主机') + '</strong>' +
+        (fpShort ? '<small>指纹 ' + esc(fpShort) + '…</small>' : '') +
+        '</span>' +
+      '</div>' +
+      '<div class="p-divider-label"><span>或输入主机连接密码直接进入</span></div>' +
+      '<form id="p-auth-form" class="p-auth-pwd-row">' +
+        '<input class="p-field" id="p-auth-password" name="password" maxlength="128" type="password" placeholder="输入主机连接密码" autocomplete="off" required>' +
+        (errText ? '<p class="p-form-error" role="alert" style="margin:0">' + esc(errText) + '</p>' : '') +
+        '<button type="submit" data-action="answer-password" class="p-btn p-primary p-wide">使用密码直接进入</button>' +
+      '</form>' +
+    '</div></div>' +
+    foot(withAction(cancelAct, '取消连接', null, 'p-btn p-ghost'));
   }
-  return '<div class="p-modal-body">'+(auth?'<div class="p-banner">'+glyph('Shield')+'<span><strong>'+esc(info.host)+'</strong><small> · 指纹 '+esc(info.fingerprint)+'…</small></span></div>':'')+
-    '<p>'+esc(info.message).replace(/\n/g,'<br>')+'</p>' + (auth?
-      '<form id="p-auth-form"><label class="p-form-field" for="p-auth-password">连接密码</label><input class="p-field" id="p-auth-password" name="password" maxlength="128" type="password" autocomplete="off" required></form>' : '')+'</div>'+
-    foot(withAction('answer-cancel','取消',null,'p-btn p-ghost')+(auth && info.canRequestOwner?withAction('answer-once','请求 Host 端点击确认'):'' )+
-      (auth?'<button type="submit" form="p-auth-form" data-action="answer-password" class="p-btn p-primary">使用密码连接</button>':withAction('answer-confirm',info.confirm||'确认',null,'p-btn p-primary')));
+  return '<div class="p-modal-body">' +
+    '<p>' + esc(info.message).replace(/\n/g, '<br>') + '</p></div>' +
+    foot(withAction('answer-cancel', '取消', null, 'p-btn p-ghost') +
+      withAction('answer-confirm', info.confirm || '确认', null, 'p-btn p-primary'));
 }
 function paintWorkspace() {
   paint('#p-home-content', state.modal === 'settings' ? settings() : home());
@@ -894,7 +964,10 @@ function paintWorkspace() {
 function modal() {
   if (state.modal !== 'settings' || scope !== 'host' || hostTab !== 'security') { hostPwdDraft = ''; hostPwdRevealed = false; }
   const mode=state.modal||'';
-  const overlayMode = mode === 'settings' ? '' : mode;
+  const hasPendingHostApproval = !state.appStore && !!(state.hostSummary?.pendingApproval && state.hostSummary?.pendingApprovalId);
+  const overlayMode = mode === 'settings'
+    ? (hasPendingHostApproval ? 'host-approval' : '')
+    : (mode || (hasPendingHostApproval ? 'host-approval' : ''));
   const overlayEl = $('#p-overlay');
   overlayEl.hidden = !overlayMode;
   overlayEl.className = overlayMode === 'live-stream' ? 'is-drawer-overlay' : '';
@@ -905,13 +978,15 @@ function modal() {
     renaming:'重命名线路',remark:'编辑设备备注','edit-address':'编辑默认地址',
     'live-stream':'串流控制 · '+(state.selected?.name||'远程桌面'),
     'host-trusted':'受控端信任设备',
+    'host-approval':'收到远程连接请求',
     authorization:'连接授权',confirm:state.prompt?.title,displays:(state.selected?.name||'电脑')+' · 显示器'}[overlayMode]||'PiuLink';
-  $('#p-modal').className=overlayMode==='live-stream'?'p-modal-drawer':overlayMode==='host-invite'?'p-modal-qr':['confirm','authorization'].includes(overlayMode)?'p-modal-confirm':['about','apps','routes','host-trusted'].includes(overlayMode)?'p-modal-wide':'';
+  $('#p-modal').className=overlayMode==='live-stream'?'p-modal-drawer':overlayMode==='host-invite'?'p-modal-qr':['confirm','authorization','host-approval'].includes(overlayMode)?'p-modal-confirm':['about','apps','routes','host-trusted'].includes(overlayMode)?'p-modal-wide':'';
   $('#p-modal').setAttribute('aria-label',title);
   let body;
   if (overlayMode==='new') body=inputNew();
   else if (overlayMode==='about') body=about();
   else if (overlayMode==='host-invite') body=hostInviteModal();
+  else if (overlayMode==='host-approval') body=hostApprovalModal();
   else if (overlayMode==='host-guide') body='<div class="p-modal-body">'+group('让电脑接收来自此客户端的连接',
     '<p class="p-note" style="margin-top:0">1. 在被控端电脑（Windows / macOS）打开 PiuLink，进入「让此电脑被连接」。<br>2. 默认通信端口为 '+esc(state.defaultPort||48989)+'；若主机启用了自定义端口，请在「客户端设置 → 默认与发现端口」同步开启并填写相同端口。<br>3. 生成邀请链接或二维码后，在左侧「新建连接」导入或扫描即可建立直连。</p>')+'</div>'+foot(close());
   else if (overlayMode==='live-stream') body=liveStreamModal();
@@ -942,8 +1017,8 @@ function modal() {
     '<div class="p-empty-state">'+glyph('History',28)+'<p>暂无历史连接线路</p></div>')+formError()+'</div>'+foot(close());
   else return;
   const closeAction = (overlayMode === 'authorization' && state.prompt?.waiting) ? 'cancel-startup' : 'close';
-  paint('#p-modal-content','<div class="p-modal-head"><h2>'+esc(title)+'</h2>'+
-    withAction(closeAction,'','X','p-icon-button','aria-label="关闭面板"')+'</div>'+body);
+  const headCloseBtn = overlayMode === 'host-approval' ? '' : withAction(closeAction,'','X','p-icon-button','aria-label="关闭面板"');
+  paint('#p-modal-content','<div class="p-modal-head"><h2>'+esc(title)+'</h2>'+headCloseBtn+'</div>'+body);
 }
 function context() {
   const context=$('#p-context');
@@ -1011,9 +1086,9 @@ window.PiuLinkRender = next => {
   const demo = $('#piulink-demo');
   demo.dataset.piuTheme = state.theme || 'dark';
   demo.className=(state.transparent===false?'p-solid ':'')+(state.reducedMotion?'p-reduced-motion':'');
-  const approvalPending = !state.appStore && !!state.hostSummary?.pendingApproval;
+  const approvalPending = !state.appStore && !!(state.hostSummary?.pendingApproval && state.hostSummary?.pendingApprovalId);
   const inSettingsView = nextMode === 'settings';
-  const hasOverlayModal = !!nextMode && !inSettingsView;
+  const hasOverlayModal = (!!nextMode && !inSettingsView) || approvalPending;
   paint('#p-titlebar',
     '<div class="p-brand-wrap"><button type="button" class="p-brand-btn" data-action="about" aria-label="关于 PiuLink · 开源与交流">' +
       '<span class="p-brand-icon">' + mark(17) + '</span><span>PiuLink</span><span class="p-brand-tag">开源 · 关于</span>' +
@@ -1073,8 +1148,28 @@ window.PiuLinkRender = next => {
   }
 };
 document.addEventListener('click', event => {
+  const trustUiBtn = event.target.closest('button[data-trust-ui]');
+  if (trustUiBtn) {
+    if (trustUiBtn.dataset.trustUi === 'confirm') {
+      const id = trustPwdTargetId, pwd = trustPwdDraft;
+      trustPwdTargetId = ''; trustPwdDraft = '';
+      msg('host-paired-trust', { id, password: pwd });
+    } else {
+      trustPwdTargetId = ''; trustPwdDraft = '';
+    }
+    if (state.modal === 'host-trusted') modal(); else paintWorkspace();
+    return;
+  }
   const button=event.target.closest('button[data-action]');
-  if(!button) { if(event.target.id==='p-overlay'||state.menu&&!event.target.closest('#p-context')) { const act=(state.modal==='authorization'&&state.prompt?.waiting)?'cancel-startup':'close'; msg(act); } return; }
+  if(!button) {
+    if(event.target.id==='p-overlay'||state.menu&&!event.target.closest('#p-context')) {
+      const pendingApprovalOnly = (!state.modal || state.modal === 'settings') && !state.appStore && !!(state.hostSummary?.pendingApproval && state.hostSummary?.pendingApprovalId);
+      if (pendingApprovalOnly) return;
+      const act=(state.modal==='authorization'&&state.prompt?.waiting)?'cancel-startup':'close';
+      msg(act);
+    }
+    return;
+  }
   const action=button.dataset.action;
   if(action==='menu') {
     const rect=button.getBoundingClientRect();
@@ -1105,6 +1200,17 @@ document.addEventListener('click', event => {
   if(action==='live-cmd') { msg('live-command',{cmd:button.dataset.cmd,value:button.dataset.val});return; }
   if(action==='live-apply-mode') { const res=$('#p-live-res')?.value||'1920x1080'; const fps=$('#p-live-fps')?.value||'60'; liveResDraft=''; liveFpsDraft=''; msg('live-command',{cmd:'set-mode',value:res+'@'+fps,fps:Number(fps)});return; }
   if(action==='host-paired-toggle') { msg(action,{id:button.dataset.id,enabled:button.dataset.enabled==='1'});return; }
+  if(action==='host-paired-trust') {
+    const targetId = button.dataset.id || '';
+    if (state.hostSettings?.hasPassword) {
+      trustPwdTargetId = trustPwdTargetId === targetId ? '' : targetId;
+      trustPwdDraft = '';
+      if (state.modal === 'host-trusted') modal(); else paintWorkspace();
+    } else {
+      msg('host-paired-trust', { id: targetId });
+    }
+    return;
+  }
   if(action==='save-wake-mac') { msg(action,{mac:wakeMacDraft});return; }
   if(action==='save-custom-port') { msg(action,{enabled:customPortEnabled,port:customPortDraft});return; }
   if(action==='rename-route') { const route=(state.routes||[]).find(item=>item.id===button.dataset.id); if(route) { renameRouteId=route.id; renameRouteValue=route.label; msg(action); } return; }
@@ -1187,6 +1293,7 @@ document.addEventListener('input', event => {
   if(event.target.id==='p-custom-port-value') customPortDraft=event.target.value;
   if(event.target.id==='p-remark-value') remarkDraft=event.target.value;
   if(event.target.id==='p-host-pwd-input') hostPwdDraft=event.target.value;
+  if(event.target.id==='p-trust-pwd-input') trustPwdDraft=event.target.value;
   if(event.target.id==='p-host-port-input') hostPortDraft=event.target.value;
   if(event.target.id==='p-wake-mac') wakeMacDraft=event.target.value;
   if(event.target.id==='p-engine-path' && streamDraft) streamDraft.enginePath=event.target.value;

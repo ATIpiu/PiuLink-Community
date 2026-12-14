@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public final class DeviceAccessFlow {
     public static final int DEFAULT_PORT = 48011;
+    public static final int MAX_PASSWORD_ATTEMPTS = 3;
     private static final ConcurrentHashMap<String, Integer> discoveredPorts = new ConcurrentHashMap<>();
     private static final String PREFS = "piulink_access_hosts";
     private static final ConcurrentHashMap<String, SavedPermit> permits = new ConcurrentHashMap<>();
@@ -88,6 +89,22 @@ public final class DeviceAccessFlow {
             case "ApprovalInterrupted": return R.string.device_approval_no_reply;
             default: return 0;
         }
+    }
+
+    public static boolean isDeclined(String status) {
+        return "Declined".equals(status) || "ApprovalDenied".equals(status);
+    }
+
+    public static String shortFingerprint(String fingerprint) {
+        if (fingerprint == null) return "";
+        String clean = fingerprint.trim().toUpperCase(Locale.ROOT);
+        if (clean.length() <= 16) return clean;
+        return clean.substring(0, 8) + " · " + clean.substring(8, 16);
+    }
+
+    public static void cachePermit(String hostId, String address, String permit) {
+        if (hostId == null || address == null || permit == null || permit.isEmpty()) return;
+        permits.put(key(hostId), new SavedPermit(address, permit));
     }
 
     private static final ConcurrentHashMap<String, String> sessionMethods = new ConcurrentHashMap<>();
@@ -187,7 +204,10 @@ public final class DeviceAccessFlow {
                 }
                 DeviceAccessClient.Result result = DeviceAccessClient.authorize(socket, pin, PlatformBinding.getCryptoProvider(context),
                         identity, android.os.Build.MODEL, password, invitation, askOwner, directAddress);
-                if (!"Authorized".equals(result.status)) throw new AuthRequired(result.status);
+                if (!"Authorized".equals(result.status)) {
+                    if (cancellation != null && cancellation.isCanceled()) throw new InterruptedException();
+                    throw new AuthRequired(result.status);
+                }
                 return result;
             } finally {
                 if (cancellation != null) cancellation.setOnCancelListener(null);
@@ -273,6 +293,11 @@ public final class DeviceAccessFlow {
     }
 
     public static String launchPermit(Context context, String hostId, String address, String password, boolean askOwner) throws Exception {
+        return launchPermit(context, hostId, address, password, askOwner, null);
+    }
+
+    public static String launchPermit(Context context, String hostId, String address, String password,
+                                      boolean askOwner, android.os.CancellationSignal cancellation) throws Exception {
         String pin = pinnedKey(context, hostId);
         if (pin == null) return null;
         String normalized = key(hostId);
@@ -296,7 +321,7 @@ public final class DeviceAccessFlow {
             }
         }
         DeviceAccessClient.Result result = authorize(context, address, companionPort(context, hostId, address), pin,
-                password, null, askOwner, false, null);
+                password, null, askOwner, false, cancellation);
         sessionMethods.put(normalized, result.method);
         return result.launchPermit;
     }

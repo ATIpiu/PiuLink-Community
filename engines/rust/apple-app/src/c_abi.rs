@@ -55,6 +55,7 @@ pub unsafe extern "C" fn pl_apple_app_dispatch_mac_json(
                 requires_password_verification: false,
                 ssh_url: None,
                 external_url: None,
+                permission_guide: None,
             });
         };
         let raw = if message_json.is_null() {
@@ -87,6 +88,7 @@ pub unsafe extern "C" fn pl_apple_app_dispatch_ios_json(
                 requires_password_verification: false,
                 ssh_url: None,
                 external_url: None,
+                permission_guide: None,
             });
         };
         let raw = if command_json.is_null() {

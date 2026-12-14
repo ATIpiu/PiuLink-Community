@@ -83,7 +83,8 @@ public final class DeviceAccessClient {
             if (directAddress) proof.put("directAddress", true);
             write(output, proof);
 
-            if (askOwner) tls.setSoTimeout(OWNER_APPROVAL_RESPONSE_TIMEOUT_MS);
+            // No client-side timeout while waiting for Host confirmation; cancellation closes the socket.
+            if (askOwner) tls.setSoTimeout(0);
             long waitStarted = SystemClock.elapsedRealtime();
             JSONObject reply;
             try {

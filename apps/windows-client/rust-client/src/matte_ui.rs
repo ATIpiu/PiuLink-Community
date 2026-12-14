@@ -40,7 +40,19 @@ use crate::devices::routes::{self, HistoryEntry, RouteInfo, RouteKind};
 use crate::matte_icons::{Icon, IconKind, PiuLinkMark};
 use crate::matte_theme::{full_theme_css, MotionPreset, NavDirection};
 
-static FULL_MATTE_CSS: std::sync::LazyLock<String> = std::sync::LazyLock::new(full_theme_css);
+static FULL_MATTE_CSS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let mut css = full_theme_css();
+    css.push_str(
+        "\n.p-auth-card{display:flex;flex-direction:column;gap:12px}\
+         .p-auth-status-pill{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:9px 14px;border-radius:12px;background:var(--piu-glass-soft);border:1px solid var(--piu-glass-edge);font-size:13px;font-weight:500;color:var(--ink)}\
+         .p-auth-host-badge{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:12px;background:var(--piu-input-bg);border:1px solid var(--line)}\
+         .p-auth-host-badge>span{min-width:0;flex:1}\
+         .p-auth-host-badge strong{display:block;font-size:13.5px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\
+         .p-auth-host-badge small{display:block;font-size:11.5px;color:var(--muted);margin-top:2px}\
+         .p-auth-pwd-row{display:flex;flex-direction:column;gap:8px}\n",
+    );
+    css
+});
 use crate::native_files::{FileReceiver, FileSession};
 use crate::settings::{self, AuthorizedDeviceSummary, LocalHostPoll, LocalHostSummary, UpdateRelease};
 use crate::ssh::{self, HostKeyPin, Profile as SshProfile, Session as SshSession, Store as SshStore};
@@ -2221,13 +2233,18 @@ fn spawn_action(mut state: Signal<MatteUiState>, action: Action, status_msg: &st
     });
 }
 
-fn prompt_status_text(status: &str) -> &'static str {
+fn prompt_status_text(status: &str) -> String {
+    if let Some(rest) = status.strip_prefix("PasswordRejected:") {
+        if let Ok(n) = rest.trim().parse::<u8>() {
+            return format!("密码错误，还可重试 {n} 次");
+        }
+    }
     match status {
-        "PasswordRejected" => "远控密码不正确，请重试或请求主机端点击批准。",
-        "ApprovalTimedOut" => "等待主机端批准超时，可重试或使用远控密码。",
-        "ApprovalInterrupted" => "授权连接已中断，可重试或使用远控密码。",
-        "Declined" => "主机端未批准本次连接，可重试或使用远控密码。",
-        _ => "输入 Host 安全密码，或请求主机端点击确认本次连接。",
+        "PasswordRejected" => "密码错误，请重试。".to_string(),
+        "ApprovalTimedOut" => "等待主机确认超时，可输入主机连接密码直接进入。".to_string(),
+        "ApprovalInterrupted" => "授权连接已中断，可输入主机连接密码直接进入。".to_string(),
+        "Declined" => "主机已拒绝本次连接".to_string(),
+        _ => "正在等待主机确认…".to_string(),
     }
 }
 
@@ -2385,8 +2402,17 @@ fn App() -> Element {
                                     s.connection_text.clear();
                                     s.active_cancel = None;
                                 } else {
-                                    s.connection_text = msg;
+                                    s.connection_text = msg.clone();
                                     s.progress = (s.progress + 0.14).min(0.9);
+                                    if s.modal == ModalKind::AuthPrompt
+                                        && s.pending_prompt
+                                            .as_ref()
+                                            .is_some_and(|p| p.prompt.kind == "authorize")
+                                        && msg != "正在等待主机确认…"
+                                    {
+                                        s.pending_prompt = None;
+                                        s.modal = ModalKind::None;
+                                    }
                                 }
                             }
                         }
@@ -6037,6 +6063,29 @@ fn send_prompt_decision(
     password: Option<Zeroizing<String>>,
 ) {
     let mut st = state.write();
+    let keep_auth_open = decision == "password"
+        && st
+            .pending_prompt
+            .as_ref()
+            .is_some_and(|p| p.prompt.kind == "authorize");
+    if keep_auth_open {
+        if let Some(p) = st.pending_prompt.as_mut() {
+            p.password_input.zeroize();
+            if let Some(tx) = p.reply.take() {
+                let _ = tx.send(Answer {
+                    id: p.prompt.id,
+                    decision,
+                    password: password.map(|s| s.to_string()),
+                    sequence: None,
+                    text: None,
+                    applied: false,
+                });
+            }
+        }
+        clear_host_passwords(&mut st);
+        return;
+    }
+    let mut should_cancel_active = false;
     if let Some(mut p) = st.pending_prompt.take() {
         p.password_input.zeroize();
         if let Some(tx) = p.reply.take() {
@@ -6048,6 +6097,13 @@ fn send_prompt_decision(
                 text: None,
                 applied: false,
             });
+        } else if decision == "cancel" {
+            should_cancel_active = true;
+        }
+    }
+    if should_cancel_active {
+        if let Some(flag) = st.active_cancel.as_ref() {
+            flag.store(true, Ordering::Release);
         }
     }
     clear_host_passwords(&mut st);
@@ -6064,66 +6120,91 @@ fn render_auth_prompt_modal(mut state: Signal<MatteUiState>) -> Element {
     let fp = pending.prompt.fingerprint.clone();
     let status = pending.prompt.status.clone();
     let pwd = pending.password_input.clone();
+    let verifying = pending.reply.is_none();
     drop(s);
 
     if kind == "authorize" {
-        let msg = prompt_status_text(&status);
         let fp_short: String = fp.chars().take(24).collect();
+        let pwd_error = if status.starts_with("PasswordRejected") {
+            Some(prompt_status_text(&status))
+        } else {
+            None
+        };
+        let submit_disabled = verifying || pwd.is_empty();
         rsx! {
             div { class: "p-modal-body",
-                div { class: "p-banner",
-                    Icon { kind: IconKind::Shield, size: 17 }
-                    span {
-                        strong { "{host}" }
-                        if !fp_short.is_empty() {
-                            small { " · 指纹 {fp_short}…" }
+                div { class: "p-auth-card",
+                    div { class: "p-auth-status-pill", role: "status",
+                        Icon { kind: IconKind::LoaderCircle, size: 16, class: "p-spinner" }
+                        span { "正在等待主机确认…" }
+                    }
+                    div { class: "p-auth-host-badge",
+                        Icon { kind: IconKind::Shield, size: 18 }
+                        span {
+                            strong { "{host}" }
+                            if !fp_short.is_empty() {
+                                small { "指纹 {fp_short}…" }
+                            }
+                        }
+                    }
+                    div { class: "p-divider-label",
+                        span { "或输入主机连接密码直接进入" }
+                    }
+                    div { class: "p-auth-pwd-row",
+                        input {
+                            id: "p-auth-pwd",
+                            class: "p-field",
+                            r#type: "password",
+                            autocomplete: "off",
+                            placeholder: "输入主机连接密码",
+                            disabled: verifying,
+                            value: "{pwd.as_str()}",
+                            oninput: move |e| {
+                                if let Some(p) = state.write().pending_prompt.as_mut() {
+                                    p.password_input = Zeroizing::new(e.value());
+                                }
+                            },
+                            onkeydown: move |e| {
+                                if e.key() == Key::Enter {
+                                    let p = state
+                                        .read()
+                                        .pending_prompt
+                                        .as_ref()
+                                        .filter(|x| x.reply.is_some() && !x.password_input.is_empty())
+                                        .map(|x| x.password_input.clone());
+                                    if let Some(pwd_val) = p {
+                                        send_prompt_decision(state, "password", Some(pwd_val));
+                                    }
+                                }
+                            },
+                        }
+                        if let Some(err_text) = pwd_error {
+                            p { class: "p-form-error", role: "alert", style: "margin:0", "{err_text}" }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-primary p-wide",
+                            disabled: submit_disabled,
+                            onclick: move |_| {
+                                let p = state
+                                    .read()
+                                    .pending_prompt
+                                    .as_ref()
+                                    .map(|x| x.password_input.clone())
+                                    .unwrap_or_default();
+                                send_prompt_decision(state, "password", Some(p));
+                            },
+                            if verifying { "正在验证密码…" } else { "使用密码直接进入" }
                         }
                     }
                 }
-                p { "{msg}" }
-                label { class: "p-form-field", r#for: "p-auth-pwd", "Host 安全密码" }
-                input {
-                    id: "p-auth-pwd",
-                    class: "p-field",
-                    r#type: "password",
-                    autocomplete: "off",
-                    placeholder: "输入 Host 安全密码",
-                    value: "{pwd.as_str()}",
-                    oninput: move |e| {
-                        if let Some(p) = state.write().pending_prompt.as_mut() {
-                            p.password_input = Zeroizing::new(e.value());
-                        }
-                    },
-                }
-                p { class: "p-note", "也可直接点击下方「请求 Host 端点击确认」，在对方电脑上批准本次连接。" }
             }
             div { class: "p-modal-foot",
                 button {
                     r#type: "button",
                     class: "p-btn p-ghost",
                     onclick: move |_| send_prompt_decision(state, "cancel", None),
-                    "取消"
-                }
-                button {
-                    r#type: "button",
-                    class: "p-btn p-secondary",
-                    onclick: move |_| send_prompt_decision(state, "once", None),
-                    "请求 Host 端点击确认"
-                }
-                button {
-                    r#type: "button",
-                    class: "p-btn p-primary",
-                    disabled: pwd.is_empty(),
-                    onclick: move |_| {
-                        let p = state
-                            .read()
-                            .pending_prompt
-                            .as_ref()
-                            .map(|x| x.password_input.clone())
-                            .unwrap_or_default();
-                        send_prompt_decision(state, "password", Some(p));
-                    },
-                    "使用密码连接"
+                    "取消连接"
                 }
             }
         }

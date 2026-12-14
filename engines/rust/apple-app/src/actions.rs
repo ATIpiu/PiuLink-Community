@@ -17,6 +17,8 @@ pub struct DispatchResult {
     pub requires_password_verification: bool,
     pub ssh_url: Option<String>,
     pub external_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_guide: Option<String>,
 }
 
 impl DispatchResult {
@@ -28,6 +30,7 @@ impl DispatchResult {
             requires_password_verification: false,
             ssh_url: None,
             external_url: None,
+            permission_guide: None,
         }
     }
 
@@ -39,6 +42,7 @@ impl DispatchResult {
             requires_password_verification: false,
             ssh_url: None,
             external_url: None,
+            permission_guide: None,
         }
     }
 }
@@ -421,9 +425,28 @@ impl AppleAppController {
             | "native-settings" | "live-stream-mode" => {
                 let mut res = DispatchResult::ok(action, format!("已执行 {action}。"));
                 if action == "diagnostics" || action == "logs" {
+                    let already_diag = self.state.modal.as_deref() == Some("settings")
+                        && self.state.settings_scope == "client"
+                        && self.state.settings_tab == "diagnostics";
                     self.state.modal = Some("settings".into());
                     self.state.settings_scope = "client".into();
                     self.state.settings_tab = "diagnostics".into();
+                    #[cfg(target_os = "macos")]
+                    if let Some(rt) = self.mac_rt.as_mut() {
+                        rt.refresh_diagnostics_summary(&mut self.state);
+                        self.state.logs_text = rt.read_recent_logs();
+                        if action == "logs" && already_diag {
+                            let log_file = rt.ensure_host_log_file();
+                            res.external_url = Some(format!("file://{}", log_file.display()));
+                            self.state.toast = Some("已在系统默认应用中打开主机日志文件。".into());
+                        } else if action == "diagnostics" && already_diag {
+                            let report = rt.export_diagnostics_report(&self.state);
+                            if let Ok(path) = report {
+                                res.external_url = Some(format!("file://{}", path.display()));
+                                self.state.toast = Some(format!("已生成脱敏诊断摘要：{}", path.display()));
+                            }
+                        }
+                    }
                 } else if action == "updates" {
                     self.state.modal = Some("settings".into());
                     self.state.settings_scope = "client".into();
@@ -1422,11 +1445,28 @@ impl AppleAppController {
                     }
                 } else if action == "open-log-dir" {
                     #[cfg(target_os = "macos")]
-                    if self.mac_rt.is_some() {
+                    if let Some(rt) = self.mac_rt.as_ref() {
+                        let _ = rt.ensure_host_log_file();
                         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-                        let log_dir = std::path::PathBuf::from(&home).join("Library/Logs/PiuLink");
-                        let _ = std::fs::create_dir_all(&log_dir);
                         res.external_url = Some(format!("file://{home}/Library/Logs/PiuLink"));
+                    }
+                } else if action == "export-skill" {
+                    #[cfg(target_os = "macos")]
+                    if let Some(rt) = self.mac_rt.as_ref() {
+                        match rt.export_diagnostics_report(&self.state) {
+                            Ok(path) => {
+                                let msg = format!("已导出 AI 诊断报告：{}", path.display());
+                                self.state.toast = Some(msg.clone());
+                                res.message = msg;
+                                if let Some(parent) = path.parent() {
+                                    res.external_url = Some(format!("file://{}", parent.display()));
+                                }
+                            }
+                            Err(err) => {
+                                self.state.toast = Some(err.clone());
+                                return DispatchResult::err(action, err);
+                            }
+                        }
                     }
                 } else if action == "open-website" {
                     let url = "https://blog.atipiu.org/piulink/";
@@ -1552,6 +1592,16 @@ impl AppleAppController {
                 self.state.host_settings.password_enabled = next_enabled;
                 self.state.host_settings.has_password =
                     self.state.host_settings.password_enabled && self.state.host_settings.password_hash_set;
+                if !self.state.host_settings.has_password {
+                    self.state.host_settings.allow_public_direct = false;
+                    self.state.host_settings.public_direct = false;
+                    #[cfg(target_os = "macos")]
+                    if let Some(ref mut rt) = self.mac_rt {
+                        let _ = rt.revoke_invite(&mut self.state);
+                    }
+                    self.state.host_settings.invite_enabled = false;
+                    self.state.host_settings.invite_link = None;
+                }
                 DispatchResult::ok(action, "已更新主机密码开关。")
             }
             "host-save-pwd" => {
@@ -1578,6 +1628,12 @@ impl AppleAppController {
                 let Some(pending) = self.state.host_settings.pending_approval.clone() else {
                     return DispatchResult::ok(action, "当前无待审批请求。");
                 };
+                if action == "host-approval-trust" && !self.state.host_settings.has_password {
+                    let msg = "未设置连接密码时无法永久信任设备，请先在「安全」页设置连接密码，或选择「仅本次允许」。";
+                    self.state.form_error = Some(msg.into());
+                    self.state.toast = Some(msg.into());
+                    return DispatchResult::err(action, msg);
+                }
                 if action == "host-approval-trust" && self.state.host_settings.has_password {
                     let verified = payload.get("passwordVerified").and_then(Value::as_bool).unwrap_or(false);
                     let supplied_pwd = payload.get("password").and_then(Value::as_str);
@@ -1619,6 +1675,15 @@ impl AppleAppController {
                 DispatchResult::ok(action, format!("已处理「{}」的访问请求。", pending.device_name))
             }
             "host-invite-enable" => {
+                if !self.state.host_settings.has_password {
+                    let msg = "未设置主机连接密码，无法开启公网 P2P 直连，请先在「安全」页设置连接密码。";
+                    self.state.host_settings.allow_public_direct = false;
+                    self.state.host_settings.public_direct = false;
+                    self.state.host_settings.invite_enabled = false;
+                    self.state.form_error = Some(msg.into());
+                    self.state.toast = Some(msg.into());
+                    return DispatchResult::err(action, msg);
+                }
                 #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
                     if let Err(err) = rt.create_invite(&mut self.state) {
@@ -1733,6 +1798,71 @@ impl AppleAppController {
                 }
                 self.state.host_settings.authorized_devices.clear();
                 DispatchResult::ok(action, "已清空所有已配对设备。")
+            }
+            "host-paired-trust" => {
+                let raw = payload
+                    .get("id")
+                    .or_else(|| payload.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if raw.is_empty() {
+                    return DispatchResult::err(action, "缺少设备标识。");
+                }
+                if !self.state.host_settings.has_password {
+                    let msg = "请先设置主机访问密码，再将已配对设备设为永久信任。";
+                    self.state.form_error = Some(msg.into());
+                    return DispatchResult::err(action, msg);
+                }
+                let verified = payload
+                    .get("passwordVerified")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let supplied_pwd = payload
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                #[cfg(target_os = "macos")]
+                if let (Some(ref rt), Some(pwd)) = (&self.mac_rt, supplied_pwd) {
+                    if let Err(err) = rt.verify_password(pwd) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(action, err);
+                    }
+                } else if !verified {
+                    let mut res =
+                        DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
+                    res.requires_password_verification = true;
+                    self.state.form_error = Some(res.message.clone());
+                    return res;
+                }
+                #[cfg(not(target_os = "macos"))]
+                if !verified && supplied_pwd.is_none() {
+                    let mut res =
+                        DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
+                    res.requires_password_verification = true;
+                    self.state.form_error = Some(res.message.clone());
+                    return res;
+                }
+                let clean = Self::strip_device_prefix(raw);
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    if let Err(err) = rt.grant_device_trust(clean, &mut self.state) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(action, err);
+                    }
+                    self.state.toast = Some("已将该设备设为永久信任".into());
+                    return DispatchResult::ok(action, "已将该设备设为永久信任。");
+                }
+                if let Some(d) = self.state.host_settings.authorized_devices.iter_mut().find(|d| {
+                    (!d.id.is_empty() && d.id == clean)
+                        || (!d.paired_id.is_empty() && d.paired_id == clean)
+                        || (!d.fingerprint.is_empty() && d.fingerprint.eq_ignore_ascii_case(clean))
+                        || (!d.key.is_empty() && d.key == raw)
+                }) {
+                    d.trusted = true;
+                }
+                self.state.toast = Some("已将该设备设为永久信任".into());
+                DispatchResult::ok(action, "已将该设备设为永久信任。")
             }
             "host-trusted-revoke" => {
                 let raw = payload.get("id").and_then(Value::as_str).unwrap_or("").trim();
@@ -1954,6 +2084,15 @@ impl AppleAppController {
                     .get("flag")
                     .and_then(Value::as_bool)
                     .unwrap_or(!self.state.host_settings.invite_enabled);
+                if next && !self.state.host_settings.has_password {
+                    let msg = "未设置主机连接密码，无法开启公网 P2P 直连，请先在「安全」页设置连接密码。";
+                    self.state.host_settings.allow_public_direct = false;
+                    self.state.host_settings.public_direct = false;
+                    self.state.host_settings.invite_enabled = false;
+                    self.state.form_error = Some(msg.into());
+                    self.state.toast = Some(msg.into());
+                    return DispatchResult::err(cmd, msg);
+                }
                 self.state.host_settings.allow_public_direct = next;
                 self.state.host_settings.public_direct = next;
                 #[cfg(target_os = "macos")]
@@ -2270,17 +2409,45 @@ impl AppleAppController {
                 res
             }
             "open-screen-access" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    let allowed = rt.check_screen_access(true, &mut self.state);
+                    if allowed {
+                        let mut res = DispatchResult::ok(cmd, "屏幕录制权限已授权。");
+                        res.permission_guide = Some("close".into());
+                        self.state.toast = Some("屏幕录制权限已授权。".into());
+                        return res;
+                    }
+                }
                 let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
                 self.state.last_external_url = Some(url.into());
-                let mut res = DispatchResult::ok(cmd, "已打开屏幕录制权限设置。");
+                let mut res = DispatchResult::ok(
+                    cmd,
+                    "已打开录屏设置与拖拽引导窗，请将 PiuLink 拖入列表并开启开关。",
+                );
                 res.external_url = Some(url.into());
+                res.permission_guide = Some("screen".into());
                 res
             }
             "request-input-access" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    let allowed = rt.check_input_access(true, &mut self.state);
+                    if allowed {
+                        let mut res = DispatchResult::ok(cmd, "辅助功能权限已授权。");
+                        res.permission_guide = Some("close".into());
+                        self.state.toast = Some("辅助功能权限已授权。".into());
+                        return res;
+                    }
+                }
                 let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
                 self.state.last_external_url = Some(url.into());
-                let mut res = DispatchResult::ok(cmd, "已打开辅助功能输入权限设置。");
+                let mut res = DispatchResult::ok(
+                    cmd,
+                    "已打开辅助功能设置与拖拽引导窗，请将 PiuLink 拖入列表并开启开关。",
+                );
                 res.external_url = Some(url.into());
+                res.permission_guide = Some("accessibility".into());
                 res
             }
             "mic-settings" => {

@@ -148,8 +148,12 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     private String pendingSendFileUuid;
     private ComputerDetails pendingAccessPc;
     private String confirmedAccessPin;
-    private Thread accessAuthThread;
-    private android.os.CancellationSignal accessAuthCancellation;
+    private int accessSessionId;
+    private int wrongPasswordAttempts;
+    private Thread approvalAuthThread;
+    private android.os.CancellationSignal approvalAuthCancellation;
+    private Thread passwordAuthThread;
+    private android.os.CancellationSignal passwordAuthCancellation;
     private volatile boolean pairingCancelled;
     private boolean freezeUpdates, runningPolling, inForeground, completeOnCreateCalled;
     private final java.util.Map<String, String> warmedDisplayRoutes = new java.util.HashMap<>();
@@ -1802,15 +1806,13 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
             @Override
             public void submitAccessPassword(String password) {
-                if (pendingAccessPc != null) {
-                    attemptMatteDeviceAccess(pendingAccessPc, password, false);
-                }
+                submitMatteAccessPassword(password);
             }
 
             @Override
             public void requestOwnerApproval() {
-                if (pendingAccessPc != null) {
-                    attemptMatteDeviceAccess(pendingAccessPc, null, true);
+                if (pendingAccessPc != null && approvalAuthThread == null) {
+                    startMatteOwnerApproval(pendingAccessPc, accessSessionId, confirmedAccessPin);
                 }
             }
 
@@ -1844,12 +1846,6 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     }
 
     private void startMatteDeviceAccess(ComputerDetails pc) {
-        pendingAccessPc = pc;
-        confirmedAccessPin = com.limelight.piulink.access.DeviceAccessFlow.pinnedKey(this, pc.uuid);
-        attemptMatteDeviceAccess(pc, null, false);
-    }
-
-    private void attemptMatteDeviceAccess(ComputerDetails pc, String password, boolean askOwner) {
         if (managerBinder == null) {
             Toast.makeText(this, R.string.error_manager_not_running, Toast.LENGTH_LONG).show();
             return;
@@ -1859,126 +1855,230 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             return;
         }
         cancelMatteDeviceAccess();
+        final int sessionId = ++accessSessionId;
         pendingAccessPc = pc;
-        final ComputerManagerService.ComputerManagerBinder binder = managerBinder;
-        final String pin = confirmedAccessPin;
-        final android.os.CancellationSignal cancellation = new android.os.CancellationSignal();
-        accessAuthCancellation = cancellation;
-        if (matteHome != null) {
+        wrongPasswordAttempts = 0;
+        confirmedAccessPin = com.limelight.piulink.access.DeviceAccessFlow.pinnedKey(this, pc.uuid);
+        if (confirmedAccessPin != null && matteHome != null && matteHome.isPageLoaded()) {
+            showMatteApprovalModal(pc, confirmedAccessPin, "", false, false);
+        } else if (matteHome != null) {
             matteHome.setConnectingState(true, getString(R.string.pairing), pc.uuid);
         }
+        startMatteOwnerApproval(pc, sessionId, confirmedAccessPin);
+    }
+
+    private void showMatteApprovalModal(ComputerDetails pc, String pin, String error,
+                                        boolean passwordBusy, boolean clearPassword) {
+        if (matteHome == null || !matteHome.isPageLoaded() || pc == null) return;
+        String displayName = com.limelight.piulink.DeviceRemarks.displayName(this, pc);
+        String shortFp = com.limelight.piulink.access.DeviceAccessFlow.shortFingerprint(pin);
+        matteHome.showAccessPrompt(displayName, shortFp, error, pc.uuid, true, passwordBusy, clearPassword);
+    }
+
+    private void startMatteOwnerApproval(ComputerDetails pc, int sessionId, String pin) {
+        if (managerBinder == null || pc == null || pc.activeAddress == null) return;
+        cancelMatteApprovalWaitOnly();
+        final ComputerManagerService.ComputerManagerBinder binder = managerBinder;
+        final android.os.CancellationSignal cancellation = new android.os.CancellationSignal();
+        approvalAuthCancellation = cancellation;
         Thread thread = new Thread(() -> {
             Thread current = Thread.currentThread();
             try {
-                String connectedId = binder.addDirect(pc.activeAddress, pc.uuid, pin, password, askOwner, cancellation);
+                String connectedId = binder.addDirect(pc.activeAddress, pc.uuid, pin, null, true, cancellation);
                 runOnUiThread(() -> {
-                    if (accessAuthThread != current || isFinishing() || isDestroyed()) return;
-                    accessAuthThread = null;
-                    accessAuthCancellation = null;
-                    if (matteHome != null) {
-                        matteHome.setConnectingState(false, "", "");
-                        matteHome.dismissPairing();
-                    }
-                    pendingAccessPc = null;
-                    confirmedAccessPin = null;
-                    if (connectedId != null) {
-                        ComputerDetails peer = managerBinder != null ? managerBinder.getComputer(connectedId) : pc;
-                        if (peer != null && peer.serverCert != null) {
-                            doAppList(peer, true, false, true);
-                        } else {
-                            startComputerUpdates();
-                        }
-                    } else {
-                        if (matteHome != null) matteHome.showToast(getString(R.string.addpc_fail));
-                        startComputerUpdates();
-                    }
+                    if (sessionId != accessSessionId || approvalAuthThread != current || isFinishing() || isDestroyed()) return;
+                    completeMatteDeviceAccessSuccess(pc, connectedId);
                 });
             } catch (com.limelight.piulink.access.DeviceAccessFlow.ConfirmHost first) {
                 runOnUiThread(() -> {
-                    if (accessAuthThread != current || isFinishing() || isDestroyed()) return;
-                    accessAuthThread = null;
-                    accessAuthCancellation = null;
+                    if (sessionId != accessSessionId || approvalAuthThread != current || isFinishing() || isDestroyed()) return;
+                    approvalAuthThread = null;
+                    approvalAuthCancellation = null;
                     if (matteHome != null) matteHome.setConnectingState(false, "", "");
                     new TouchDialog(PcView.this)
                             .setTitle(R.string.device_host_identity)
                             .setMessage(getString(R.string.device_verify_host,
                                     first.fingerprint.substring(0, Math.min(16, first.fingerprint.length()))))
                             .setNegativeButton(android.R.string.cancel, (d, w) -> {
-                                pendingAccessPc = null;
+                                if (sessionId != accessSessionId) return;
+                                cancelMatteDeviceAccess();
+                                if (matteHome != null) matteHome.dismissPairing();
+                            })
+                            .setOnCancelListener(d -> {
+                                if (sessionId != accessSessionId) return;
+                                cancelMatteDeviceAccess();
                                 if (matteHome != null) matteHome.dismissPairing();
                             })
                             .setPositiveButton(R.string.device_match, (d, w) -> {
+                                if (sessionId != accessSessionId || isFinishing() || isDestroyed()) return;
                                 confirmedAccessPin = first.fingerprint;
-                                attemptMatteDeviceAccess(pc, password, askOwner);
+                                showMatteApprovalModal(pc, confirmedAccessPin, "", false, false);
+                                startMatteOwnerApproval(pc, sessionId, confirmedAccessPin);
                             })
                             .show();
                 });
             } catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired auth) {
                 runOnUiThread(() -> {
-                    if (accessAuthThread != current || isFinishing() || isDestroyed()) return;
-                    accessAuthThread = null;
-                    accessAuthCancellation = null;
+                    if (sessionId != accessSessionId || approvalAuthThread != current || isFinishing() || isDestroyed()) return;
+                    approvalAuthThread = null;
+                    approvalAuthCancellation = null;
                     if (matteHome != null) matteHome.setConnectingState(false, "", "");
-                    int prompt = com.limelight.piulink.access.DeviceAccessFlow.passwordPrompt(auth.status);
-                    if (prompt != 0 && matteHome != null && matteHome.isPageLoaded()) {
-                        String err = "PasswordRequired".equals(auth.status) ? "" : getString(prompt);
-                        matteHome.showAccessPrompt(
-                                getString(R.string.device_host_identity),
-                                getString(R.string.device_access_password),
-                                err,
-                                pc.uuid,
-                                false);
+                    if (com.limelight.piulink.access.DeviceAccessFlow.isDeclined(auth.status)) {
+                        abortMatteDeviceAccess(getString(R.string.device_owner_declined));
+                    } else if ("ApprovalTimedOut".equals(auth.status) || "ApprovalInterrupted".equals(auth.status)) {
+                        // Keep the unified modal open so the user can still enter the password.
+                        showMatteApprovalModal(pc, confirmedAccessPin, "", passwordAuthThread != null, false);
                     } else {
-                        pendingAccessPc = null;
-                        if (matteHome != null) {
-                            matteHome.dismissPairing();
-                            matteHome.showToast(getString(matteAccessMessage(auth.status)));
-                        }
+                        abortMatteDeviceAccess(getString(matteAccessMessage(auth.status)));
                     }
                 });
             } catch (InterruptedException ignored) {
             } catch (IOException | RuntimeException error) {
                 runOnUiThread(() -> {
-                    if (accessAuthThread != current || isFinishing() || isDestroyed()) return;
-                    accessAuthThread = null;
-                    accessAuthCancellation = null;
+                    if (sessionId != accessSessionId || approvalAuthThread != current || isFinishing() || isDestroyed()) return;
+                    approvalAuthThread = null;
+                    approvalAuthCancellation = null;
                     if (matteHome != null) matteHome.setConnectingState(false, "", "");
                     if (!cancellation.isCanceled()) {
-                        pendingAccessPc = null;
-                        if (matteHome != null) {
-                            matteHome.dismissPairing();
-                            matteHome.showToast(getString(R.string.direct_host_unavailable));
-                        }
-                        startComputerUpdates();
+                        abortMatteDeviceAccess(getString(R.string.direct_host_unavailable));
                     }
                 });
             }
-        }, "PiuLink Matte access");
-        accessAuthThread = thread;
+        }, "PiuLink Matte approval");
+        approvalAuthThread = thread;
         thread.start();
     }
 
+    private void submitMatteAccessPassword(String password) {
+        final ComputerDetails pc = pendingAccessPc;
+        final ComputerManagerService.ComputerManagerBinder binder = managerBinder;
+        if (pc == null || pc.activeAddress == null || binder == null || password == null || password.isEmpty()) return;
+        // Keep approvalAuthThread running in parallel while verifying the password!
+        cancelMattePasswordAttemptOnly();
+        final int sessionId = accessSessionId;
+        final String pin = confirmedAccessPin;
+        final android.os.CancellationSignal cancellation = new android.os.CancellationSignal();
+        passwordAuthCancellation = cancellation;
+        showMatteApprovalModal(pc, pin, "", true, false);
+        Thread thread = new Thread(() -> {
+            Thread current = Thread.currentThread();
+            try {
+                String connectedId = binder.addDirect(pc.activeAddress, pc.uuid, pin, password, false, cancellation);
+                runOnUiThread(() -> {
+                    if (sessionId != accessSessionId || passwordAuthThread != current || isFinishing() || isDestroyed()) return;
+                    completeMatteDeviceAccessSuccess(pc, connectedId);
+                });
+            } catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired auth) {
+                runOnUiThread(() -> {
+                    if (sessionId != accessSessionId || passwordAuthThread != current || isFinishing() || isDestroyed()) return;
+                    passwordAuthThread = null;
+                    passwordAuthCancellation = null;
+                    if ("PasswordRejected".equals(auth.status)) {
+                        wrongPasswordAttempts++;
+                        if (wrongPasswordAttempts >= com.limelight.piulink.access.DeviceAccessFlow.MAX_PASSWORD_ATTEMPTS) {
+                            abortMatteDeviceAccess(getString(R.string.device_approval_password_exhausted));
+                        } else {
+                            int remaining = com.limelight.piulink.access.DeviceAccessFlow.MAX_PASSWORD_ATTEMPTS - wrongPasswordAttempts;
+                            showMatteApprovalModal(pc, pin,
+                                    getString(R.string.device_approval_password_retry, remaining),
+                                    false, true);
+                        }
+                    } else if (com.limelight.piulink.access.DeviceAccessFlow.isDeclined(auth.status)) {
+                        abortMatteDeviceAccess(getString(R.string.device_owner_declined));
+                    } else {
+                        abortMatteDeviceAccess(getString(matteAccessMessage(auth.status)));
+                    }
+                });
+            } catch (InterruptedException ignored) {
+            } catch (IOException | RuntimeException error) {
+                runOnUiThread(() -> {
+                    if (sessionId != accessSessionId || passwordAuthThread != current || isFinishing() || isDestroyed()) return;
+                    passwordAuthThread = null;
+                    passwordAuthCancellation = null;
+                    if (!cancellation.isCanceled()) {
+                        showMatteApprovalModal(pc, pin, getString(R.string.direct_host_unavailable), false, false);
+                    }
+                });
+            }
+        }, "PiuLink Matte password");
+        passwordAuthThread = thread;
+        thread.start();
+    }
+
+    private void completeMatteDeviceAccessSuccess(ComputerDetails pc, String connectedId) {
+        cancelMatteDeviceAccess();
+        if (matteHome != null) {
+            matteHome.dismissPairing();
+        }
+        if (connectedId != null) {
+            ComputerDetails peer = managerBinder != null ? managerBinder.getComputer(connectedId) : pc;
+            if (peer != null && peer.serverCert != null) {
+                doAppList(peer, true, false, true);
+            } else {
+                startComputerUpdates();
+            }
+        } else {
+            if (matteHome != null) matteHome.showToast(getString(R.string.addpc_fail));
+            startComputerUpdates();
+        }
+    }
+
+    private void abortMatteDeviceAccess(String toastMessage) {
+        cancelMatteDeviceAccess();
+        if (matteHome != null) {
+            matteHome.dismissPairing();
+            if (toastMessage != null && !toastMessage.isEmpty()) {
+                matteHome.showToast(toastMessage);
+            }
+        } else if (toastMessage != null && !toastMessage.isEmpty()) {
+            Toast.makeText(this, toastMessage, Toast.LENGTH_LONG).show();
+        }
+        startComputerUpdates();
+    }
+
+    private void cancelMatteApprovalWaitOnly() {
+        if (approvalAuthThread != null) {
+            approvalAuthThread.interrupt();
+            approvalAuthThread = null;
+        }
+        if (approvalAuthCancellation != null) {
+            approvalAuthCancellation.cancel();
+            approvalAuthCancellation = null;
+        }
+    }
+
+    private void cancelMattePasswordAttemptOnly() {
+        if (passwordAuthThread != null) {
+            passwordAuthThread.interrupt();
+            passwordAuthThread = null;
+        }
+        if (passwordAuthCancellation != null) {
+            passwordAuthCancellation.cancel();
+            passwordAuthCancellation = null;
+        }
+    }
+
     private void cancelMatteDeviceAccess() {
-        if (accessAuthThread != null) {
-            accessAuthThread.interrupt();
-            accessAuthThread = null;
-        }
-        if (accessAuthCancellation != null) {
-            accessAuthCancellation.cancel();
-            accessAuthCancellation = null;
-        }
+        accessSessionId++;
+        cancelMatteApprovalWaitOnly();
+        cancelMattePasswordAttemptOnly();
+        pendingAccessPc = null;
+        confirmedAccessPin = null;
+        wrongPasswordAttempts = 0;
         if (matteHome != null) {
             matteHome.setConnectingState(false, "", "");
         }
     }
 
     private static int matteAccessMessage(String status) {
+        if (com.limelight.piulink.access.DeviceAccessFlow.isDeclined(status)) {
+            return R.string.device_owner_declined;
+        }
         int prompt = com.limelight.piulink.access.DeviceAccessFlow.passwordPrompt(status);
         if (prompt != 0) return prompt;
         switch (status) {
             case "InviteRequired": return R.string.device_access_invite_first;
             case "RateLimited": return R.string.device_access_rate_limited;
-            case "Declined": return R.string.device_owner_declined;
             case "RouteDisabled": return R.string.invite_public_entry_closed;
             default: return R.string.device_access_unavailable;
         }

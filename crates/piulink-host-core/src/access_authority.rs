@@ -75,6 +75,7 @@ pub struct DeviceAccessAuthority {
     session_password: Option<Zeroizing<String>>,
     failed_attempts: Mutex<VecDeque<Instant>>,
     pending_approval: Option<ApprovalRequest>,
+    pending_approval_fingerprint: Option<String>,
     last_approval_decision: Option<(Uuid, bool)>,
 }
 
@@ -111,6 +112,7 @@ impl DeviceAccessAuthority {
             session_password: None,
             failed_attempts: Mutex::new(VecDeque::new()),
             pending_approval: None,
+            pending_approval_fingerprint: None,
             last_approval_decision: None,
         };
         let _ = authority.sync_runtime_host_identity();
@@ -427,7 +429,55 @@ impl DeviceAccessAuthority {
             label: label.into(),
         };
         self.pending_approval = Some(req.clone());
+        self.pending_approval_fingerprint = None;
         req
+    }
+
+    pub fn set_pending_approval_for_peer(
+        &mut self,
+        label: impl Into<String>,
+        fingerprint: impl Into<String>,
+    ) -> ApprovalRequest {
+        let req = self.set_pending_approval(label);
+        self.pending_approval_fingerprint = Some(fingerprint.into().trim().to_ascii_uppercase());
+        req
+    }
+
+    /// Clears any active pending approval belonging to `fingerprint` (e.g., when the peer
+    /// successfully authenticates with the host password concurrently) so the host approval
+    /// prompt dismisses immediately.
+    pub fn clear_pending_approval_for_peer(&mut self, fingerprint: &str) -> Option<Uuid> {
+        let pending = self.pending_approval.as_ref()?;
+        let fp_upper = fingerprint.trim().to_ascii_uppercase();
+        let short_fp = &fp_upper[..12.min(fp_upper.len())];
+        let matches = self
+            .pending_approval_fingerprint
+            .as_deref()
+            .is_some_and(|pfp| pfp.eq_ignore_ascii_case(&fp_upper))
+            || (!short_fp.is_empty() && pending.label.to_ascii_uppercase().contains(short_fp));
+        if matches {
+            let id = pending.id;
+            self.pending_approval = None;
+            self.pending_approval_fingerprint = None;
+            self.last_approval_decision = Some((id, false));
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    pub fn cancel_pending_approval(&mut self, id: Uuid) -> bool {
+        if self
+            .pending_approval
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+        {
+            self.pending_approval = None;
+            self.pending_approval_fingerprint = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn approve(&mut self, id: Uuid) -> bool {
@@ -437,6 +487,7 @@ impl DeviceAccessAuthority {
             .is_some_and(|pending| pending.id == id)
         {
             self.pending_approval = None;
+            self.pending_approval_fingerprint = None;
             self.last_approval_decision = Some((id, true));
             true
         } else {
@@ -451,6 +502,7 @@ impl DeviceAccessAuthority {
             .is_some_and(|pending| pending.id == id)
         {
             self.pending_approval = None;
+            self.pending_approval_fingerprint = None;
             self.last_approval_decision = Some((id, false));
             true
         } else {
