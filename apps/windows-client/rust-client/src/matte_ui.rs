@@ -182,6 +182,9 @@ fn prompt_set_host_password_first(mut state: Signal<MatteUiState>, for_device_tr
             st.auth_devices_error = msg.clone();
         }
         st.host_pwd_error.clear();
+        st.host_pwd_confirm_disconnect = st.local_host.has_password
+            || st.local_host.active_stream_count > 0
+            || !st.local_host.ready;
         st.public_toggle_rev = st.public_toggle_rev.saturating_add(1);
         st.navigate_to_modal(ModalKind::HostPassword);
         msg
@@ -4084,7 +4087,9 @@ fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Element {
                                 onclick: move |_| {
                                     let mut st = state.write();
                                     st.host_pwd_error.clear();
-                                    st.host_pwd_confirm_disconnect = host.has_password;
+                                    st.host_pwd_confirm_disconnect = st.local_host.has_password
+                                        || st.local_host.active_stream_count > 0
+                                        || !st.local_host.ready;
                                     st.navigate_to_modal(ModalKind::HostPassword);
                                 },
                                 "修改"

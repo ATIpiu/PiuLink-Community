@@ -383,6 +383,7 @@ pub struct CompanionContext {
     microphone_active: Arc<AtomicBool>,
     microphone_backends: Option<Vec<String>>,
     microphone_selected_backend: Arc<Mutex<Option<String>>>,
+    authorized_peers: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl CompanionContext {
@@ -418,6 +419,7 @@ impl CompanionContext {
             microphone_active: Arc::new(AtomicBool::new(false)),
             microphone_backends: None,
             microphone_selected_backend: Arc::new(Mutex::new(None)),
+            authorized_peers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -588,6 +590,7 @@ impl CompanionContext {
     }
 
     fn is_paired_peer(&self, fingerprint: &str) -> bool {
+        let mut present_in_authority = false;
         if let Some(auth) = &self.authority {
             let mut guard = auth.lock().unwrap_or_else(|e| e.into_inner());
             guard.reload_from_disk();
@@ -596,9 +599,26 @@ impl CompanionContext {
                 .iter()
                 .find(|d| d.fingerprint.eq_ignore_ascii_case(fingerprint))
             {
+                present_in_authority = true;
                 if existing.trusted {
                     return true;
                 }
+            }
+        }
+        // Devices that just passed password auth or AllowOnce approval in this Host process
+        // (trusted = false) are authorized for companion display/session APIs until removed
+        // from DeviceAccessAuthority or expired.
+        if present_in_authority {
+            let key = fingerprint.to_ascii_uppercase();
+            let mut grants = self
+                .authorized_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&granted_at) = grants.get(&key) {
+                if granted_at.elapsed() < Duration::from_secs(7200) {
+                    return true;
+                }
+                grants.remove(&key);
             }
         }
         // Devices approved once (trusted = false) are still enrolled in state.json for the
@@ -1058,6 +1078,14 @@ fn handle_device_access_tls(
             peer_cert.as_ref(),
             &peer_fp,
         );
+    }
+
+    if status == "Authorized" {
+        let mut grants = ctx
+            .authorized_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        grants.insert(peer_fp.to_ascii_uppercase(), Instant::now());
     }
 
     write_framed_json(
