@@ -850,7 +850,7 @@ impl Sessions {
             .media
             .subscribe(local_address(9), client, cookie, true)?;
         let video_sock = socket2::SockRef::from(video.socket());
-        for size in [2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+        for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
             if video_sock.set_send_buffer_size(size).is_ok() {
                 break;
             }
@@ -1506,7 +1506,12 @@ impl Session {
             offer.codec,
         )?;
         crate::promote_realtime_thread();
-        let _ = socket2::SockRef::from(self.video.socket()).set_send_buffer_size(2 * 1024 * 1024);
+        let video_sock_ref = socket2::SockRef::from(self.video.socket());
+        for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+            if video_sock_ref.set_send_buffer_size(size).is_ok() {
+                break;
+            }
+        }
         let _streaming_scope = StreamingScope(&self.capture_state);
         let epoch = Instant::now();
         let mut first_frame = true;
