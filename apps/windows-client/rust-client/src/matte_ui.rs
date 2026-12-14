@@ -3936,6 +3936,18 @@ fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
                         }
                     }
                 }
+
+                // Full Host & Stream Engine Settings (5-tab 2-column Plan B Bento Grid)
+                section {
+                    class: "p-bento-card",
+                    style: "margin-top: 14px; padding: 18px 20px;",
+                    "aria-label": "全部被控端与引擎设置",
+                    div { class: "p-bento-head", style: "margin-bottom: 12px;",
+                        span { "全部被控端与引擎设置" }
+                        span { class: "p-note", style: "margin: 0;", "安全授权 · 视频编码 · 显示音频 · 网络传输 · 文件服务" }
+                    }
+                    { render_host_settings_body(state) }
+                }
                 }
             }
         }
