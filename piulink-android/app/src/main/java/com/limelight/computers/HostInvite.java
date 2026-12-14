@@ -22,7 +22,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class HostInvite {
-    static final String BASE = "https://atipiu.org:8443/piulink/";
+    static final String BASE = "https://47.93.41.226:8443/piulink/";
     private static final Pattern FRAGMENT = Pattern.compile("([a-f0-9]{64})\\.([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})");
     private static final Pattern ACCESS = Pattern.compile("\\.([A-F0-9]{64})\\.([A-F0-9]{64})\\.([0-9a-fA-F:.~\\[\\]]{0,192})");
     final String room, uuid, serviceBase;

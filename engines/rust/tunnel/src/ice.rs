@@ -36,7 +36,7 @@ use zeroize::Zeroize;
 
 const MAX_CANDIDATES: usize = 24;
 const MAX_SIGNAL_BODY: u64 = 8192;
-pub const DEFAULT_SERVICE: &str = "https://atipiu.org:8443/piulink/";
+pub const DEFAULT_SERVICE: &str = "https://47.93.41.226:8443/piulink/";
 const STUN_PROBE_DELAYS_MS: &[u64] = &[350, 500, 700, 900];
 
 fn ice_debug_enabled() -> bool {

@@ -15,7 +15,7 @@ namespace PiuLink.Rendezvous;
 public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = HostInvite.Base,
     string? HostKey = null, string? AccessSecret = null, string? LocalHints = null)
 {
-    public const string Base = "https://atipiu.org:8443/piulink/";
+    public const string Base = "https://47.93.41.226:8443/piulink/";
     public string Link => $"{ServiceBase}join#{Room}.{HostId:D}" +
         (HostKey is null ? "" : $".{HostKey}.{AccessSecret}.{LocalHints}");
     public bool IsDirectOnly => LocalHints?.Split('~').Any(hint => ParseHint(hint) is { Port: > 0 }) == true;

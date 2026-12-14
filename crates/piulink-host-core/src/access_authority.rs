@@ -25,7 +25,7 @@ pub const PBKDF2_ITERATIONS: u32 = 100_000;
 const PASSWORD_RATE_LIMIT_MAX_FAILURES: usize = 12;
 const PASSWORD_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 /// Official PiuLink rendezvous service base (`HostInvite.Base`).
-pub const INVITE_SERVICE_BASE: &str = "https://atipiu.org:8443/piulink/";
+pub const INVITE_SERVICE_BASE: &str = "https://47.93.41.226:8443/piulink/";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -896,10 +896,10 @@ mod tests {
         assert!(owner
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-        assert_eq!(auth.invite_service_base(), "https://atipiu.org:8443/piulink/");
+        assert_eq!(auth.invite_service_base(), "https://47.93.41.226:8443/piulink/");
 
         let fragment = link
-            .strip_prefix("https://atipiu.org:8443/piulink/join#")
+            .strip_prefix("https://47.93.41.226:8443/piulink/join#")
             .expect("invite link must use official HostInvite.Base URL");
         let parts: Vec<&str> = fragment.splitn(5, '.').collect();
         assert_eq!(parts.len(), 5);

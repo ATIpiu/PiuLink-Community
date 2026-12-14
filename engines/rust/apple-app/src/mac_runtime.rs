@@ -1175,7 +1175,7 @@ impl MacRuntime {
             random_hex_32()
         };
         let link = format!(
-            "https://atipiu.org:8443/piulink/join#{room}.{}.{}.{}.{}",
+            "https://47.93.41.226:8443/piulink/join#{room}.{}.{}.{}.{}",
             inv.host_id, inv.host_fingerprint, secret, local_hints
         );
         if let Some(owner) = owner_for_p2p {
@@ -1184,7 +1184,7 @@ impl MacRuntime {
                     old.stop();
                 }
                 self.p2p_runner = Some(P2pRendezvousRunner::start(
-                    "https://atipiu.org:8443/piulink/".into(),
+                    "https://47.93.41.226:8443/piulink/".into(),
                     inv.host_id.clone(),
                     owner,
                     host_profile_dir(),
@@ -1567,7 +1567,7 @@ impl MacRuntime {
             if let (Some(frag), Some(direct)) = (raw_target.split('#').nth(1), self.paths.direct_bin.as_ref()) {
                 let parts: Vec<&str> = frag.split('.').collect();
                 if parts.len() >= 2 {
-                    let addrs = resolve_p2p_invite_client(direct, "https://atipiu.org:8443/piulink/", parts[0], parts[1])
+                    let addrs = resolve_p2p_invite_client(direct, "https://47.93.41.226:8443/piulink/", parts[0], parts[1])
                         .unwrap_or_default();
                     if let Some(first) = addrs.first() {
                         target = first.clone();

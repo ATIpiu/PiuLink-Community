@@ -118,8 +118,11 @@ impl DirectBypassCache {
         }
     }
 
-    fn resolve_override(&mut self) -> Option<(String, String)> {
+    fn resolve_override(&mut self) -> Option<(String, Option<String>)> {
         let iface = self.phys_iface.clone()?;
+        if self.host.parse::<std::net::Ipv4Addr>().is_ok() {
+            return Some((iface, None));
+        }
         let stale = self
             .resolved_at
             .map(|t| t.elapsed() >= Duration::from_secs(300))
@@ -132,7 +135,7 @@ impl DirectBypassCache {
             }
         }
         let ip = self.resolved_ip.clone()?;
-        Some((iface, format!("{}:{}:{}", self.host, self.port, ip)))
+        Some((iface, Some(format!("{}:{}:{}", self.host, self.port, ip))))
     }
 
     fn note_success(&mut self) {
@@ -225,7 +228,7 @@ fn curl_post_json_once(
     payload: &str,
     extra_headers: &[(&str, &str)],
     timeout_secs: u64,
-    bypass: Option<(&str, &str)>,
+    bypass: Option<(&str, Option<&str>)>,
 ) -> Option<(u16, String)> {
     let mut cmd = Command::new("/usr/bin/curl");
     cmd.arg("-sS")
@@ -238,9 +241,10 @@ fn curl_post_json_once(
         cmd.arg("--noproxy")
             .arg("*")
             .arg("--interface")
-            .arg(iface)
-            .arg("--resolve")
-            .arg(resolve_entry);
+            .arg(iface);
+        if let Some(entry) = resolve_entry {
+            cmd.arg("--resolve").arg(entry);
+        }
     }
     cmd.arg("-X")
         .arg("POST")
@@ -282,7 +286,7 @@ fn curl_post_json(
             &payload,
             extra_headers,
             timeout_secs,
-            Some((&iface, &resolve_entry)),
+            Some((&iface, resolve_entry.as_deref())),
         ) {
             bypass_cache.note_success();
             return Some(res);

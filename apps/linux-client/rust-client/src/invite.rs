@@ -4,7 +4,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
-pub const OFFICIAL_RENDEZVOUS_BASE: &str = "https://atipiu.org:8443/piulink/";
+pub const OFFICIAL_RENDEZVOUS_BASE: &str = "https://47.93.41.226:8443/piulink/";
 
 /// Returns `true` if `ip` is in the Clash / Mihomo / Surge TUN fake-IP range `198.18.0.0/15`.
 pub fn is_clash_fake_ip(ip: IpAddr) -> bool {

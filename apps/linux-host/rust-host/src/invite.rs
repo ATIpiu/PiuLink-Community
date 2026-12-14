@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub const OFFICIAL_INVITE_SERVICE: &str = "https://atipiu.org:8443/piulink/";
+pub const OFFICIAL_INVITE_SERVICE: &str = "https://47.93.41.226:8443/piulink/";
 pub const INVITE_TTL_SECS: u64 = 90;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

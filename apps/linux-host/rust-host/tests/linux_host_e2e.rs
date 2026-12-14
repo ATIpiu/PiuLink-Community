@@ -379,7 +379,7 @@ fn invite_lifecycle_enable_rotate_disable_and_service_validation() {
     let root = temp_root("invite");
     let mut store = HostStateStore::open(XdgPaths::from_root(root.clone())).unwrap();
 
-    assert_eq!(OFFICIAL_INVITE_SERVICE, "https://atipiu.org:8443/piulink/");
+    assert_eq!(OFFICIAL_INVITE_SERVICE, "https://47.93.41.226:8443/piulink/");
     assert_eq!(
         normalize_service_url("official").unwrap(),
         OFFICIAL_INVITE_SERVICE
@@ -403,7 +403,7 @@ fn invite_lifecycle_enable_rotate_disable_and_service_validation() {
     // https://atipiu.org:8443/piulink/join#<64-lower-hex>.<uuid-D>
     let (official_link, _) = InviteManager::enable(&mut store).unwrap();
     let official_frag = official_link
-        .strip_prefix("https://atipiu.org:8443/piulink/join#")
+        .strip_prefix("https://47.93.41.226:8443/piulink/join#")
         .expect("official invite link must start with official /piulink/join#");
     let (room_hex, id_str) = official_frag
         .split_once('.')
