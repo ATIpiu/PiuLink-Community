@@ -14,6 +14,7 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
   - 扫码或连接未信任主机时，**Host 端与 Client 端同步弹窗**：Host 端仅提供「允许本次 / 拒绝」（无超时倒计时），Client 端在等待 Host 确认的同时可直接输入主机连接密码（输入正确自动取消 Host 等待弹窗；连续输错 3 次自动退出本次连接；Host 拒绝立即关闭弹窗）。
   - **永久信任**仅允许在 Host 端「安全与已配对设备」列表中手动开启，且**未设置主机连接密码时禁止开启公网 P2P 直连与永久信任**。
 - **零配置持久化远程终端（`piulink-terminal-v1`）**：内置原生 ConPTY / PTY 远程终端，支持断线恢复与跨端连接。
+- **多打洞服务器并发竞速与局域网超低延迟**：全端 App 设置页支持自定义多打洞服务器列表（并发竞速优先取最快节点），并深度优化 Windows 采编零冗余等待、UDP Pacing、NVENC 单遍编码、Android MediaCodec 低延迟工作频率与 macOS VideoToolbox 会话复用。
 
 [Rust 核心架构](engines/rust/) · [贡献与构建说明](CONTRIBUTING.md) · [旧主线存档](https://github.com/ATIpiu/PiuLink-Community/tree/history/pre-rust-main-20261127)
 
@@ -23,10 +24,10 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.307](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.307) |
-| macOS | [Apple Silicon / Intel DMG](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.36](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.36) |
+| Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.308](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.308) |
+| macOS | [Apple Silicon / Intel DMG](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.37](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.37) |
 | Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.2.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-suite-0.2.0) |
-| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.392](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.392) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.393](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.393) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.20](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.20) |
 
 1. **安装与首次使用**：Windows 直接安装单一整合版 `PiuLink-Windows-*-win-x64.exe`（缺失 WebView2 时自动引导安装，内置系统托盘与开机自启）；macOS 推荐打开 `.dmg` 拖入「应用程序」，首次授权支持置顶拖拽引导窗直接拖入系统设置；Linux 安装单包 `piulink-suite_*_amd64.deb`。
