@@ -254,9 +254,19 @@ final class DisplayInventoryClient {
         connection.setRequestProperty("Accept", "application/json");
         try {
             int status = connection.getResponseCode();
-            if (status == HttpURLConnection.HTTP_FORBIDDEN) throw new IOException("Host 拒绝了设备身份，请检查配对记录。");
-            if (status == HttpURLConnection.HTTP_UNAVAILABLE) throw new IOException("Host 串流服务暂不可用，请在电脑上检查引擎状态。");
-            if (status != HttpURLConnection.HTTP_OK) throw new IOException("Host 请求失败（HTTP " + status + "）。");
+            if (status != HttpURLConnection.HTTP_OK) {
+                String serverCode = readServerErrorCode(connection);
+                String codeTag = serverCode.isEmpty()
+                        ? "HTTP_" + status
+                        : "HTTP_" + status + " / " + serverCode;
+                if (status == HttpURLConnection.HTTP_FORBIDDEN) {
+                    throw new IOException("[" + codeTag + "] Host 拒绝了设备身份，请检查配对记录。");
+                }
+                if (status == HttpURLConnection.HTTP_UNAVAILABLE) {
+                    throw new IOException("[" + codeTag + "] Host 串流服务暂不可用，请在电脑上检查引擎状态。");
+                }
+                throw new IOException("[" + codeTag + "] Host 请求失败（HTTP " + status + "）。");
+            }
             byte[] payload;
             try (BufferedInputStream input = new BufferedInputStream(connection.getInputStream());
                  ByteArrayOutputStream output = new ByteArrayOutputStream()) {
@@ -275,6 +285,31 @@ final class DisplayInventoryClient {
         } finally {
             connection.disconnect();
         }
+    }
+
+    private static String readServerErrorCode(HttpURLConnection connection) {
+        try {
+            java.io.InputStream err = connection.getErrorStream();
+            if (err == null) return "";
+            try (BufferedInputStream input = new BufferedInputStream(err);
+                 ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[1024];
+                int total = 0;
+                int read;
+                while ((read = input.read(buffer)) != -1 && total < 4096) {
+                    output.write(buffer, 0, read);
+                    total += read;
+                }
+                String body = new String(output.toByteArray(), StandardCharsets.UTF_8).trim();
+                if (body.startsWith("{")) {
+                    JSONObject obj = new JSONObject(body);
+                    String code = obj.optString("error", "").trim();
+                    if (!code.isEmpty()) return code;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
     }
 
     static Inventory parseInventory(String json) throws Exception {
