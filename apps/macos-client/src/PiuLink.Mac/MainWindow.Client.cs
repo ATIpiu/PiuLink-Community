@@ -572,7 +572,7 @@ public sealed partial class MainWindow
             _ = Run(RefreshDisplays, "host");
         });
         Item("连接线路管理", () => _ = Run(ShowMacRoutesAsync));
-        Item("SSH 终端", () => _ = Run(OpenMacSshAsync));
+        Item("远程终端", () => _ = Run(OpenMacSshAsync));
         Item("发送文件", () => _ = Run(() => OpenClientFileSender()));
         Item("发送唤醒包", () => _ = Run(WakeSelectedHostAsync));
         Item("连接历史", () => ShowMacClientHistoryForDevice(hostId));

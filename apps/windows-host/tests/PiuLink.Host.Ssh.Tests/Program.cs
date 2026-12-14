@@ -96,6 +96,7 @@ if (args is ["--transfer-pair-self-test"])
     return;
 }
 await RemoteMicrophoneTests.Run(args.Contains("--microphone-device-test"));
+await RemoteTerminalTests.Run();
 SessionInputStatusTests.Run();
 var repository = new DirectoryInfo(AppContext.BaseDirectory);
 while (repository != null && !File.Exists(Path.Combine(repository.FullName, "PiuLink.sln"))) repository = repository.Parent;

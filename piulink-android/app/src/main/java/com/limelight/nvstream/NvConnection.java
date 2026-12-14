@@ -100,6 +100,14 @@ public class NvConnection {
         return sendControl(3, enabled ? 1 : 0);
     }
 
+    public boolean setHostScreenOff(boolean off) {
+        return sendControl(6, off ? 1 : 0);
+    }
+
+    public int getHostScreenOffState() {
+        return readControl(6, -1);
+    }
+
     private ConnectionContext context;
     private static Semaphore connectionAllowed = new Semaphore(1);
     private static final ReentrantLock sessionControl = new ReentrantLock();

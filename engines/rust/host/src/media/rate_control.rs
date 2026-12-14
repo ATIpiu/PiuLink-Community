@@ -15,6 +15,7 @@ pub(super) struct RateControl {
     bitrate_requested: bool,
     pending: VecDeque<RateRequest>,
     applying: Option<(u32, mpsc::Receiver<u32>)>,
+    screen_blanker: crate::display_power::HostScreenBlanker,
 }
 
 impl RateControl {
@@ -33,6 +34,16 @@ impl RateControl {
                 let ack = cursor.request(operation, hidden);
                 self.reply(operation, ack, endpoint, key)?;
                 eprintln!("Local cursor request: hidden={hidden}, acknowledgement={ack}");
+            }
+            Some(Extension::HostScreenOff(off)) => {
+                let ok = self.screen_blanker.set_enabled(off);
+                let ack = if ok {
+                    if off { 2 } else { 1 }
+                } else {
+                    0
+                };
+                self.reply(operation, ack, endpoint, key)?;
+                eprintln!("Host screen off request: off={off}, acknowledgement={ack}");
             }
             Some(Extension::CurrentBitrate) => self.bitrate_requested = true,
             Some(Extension::Change(request)) => {

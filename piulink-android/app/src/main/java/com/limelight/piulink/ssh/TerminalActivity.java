@@ -16,11 +16,28 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public final class TerminalActivity extends Activity {
+    public static final String EXTRA_COMPANION_HOST = "companion_host";
+    public static final String EXTRA_COMPANION_UNIQUE_ID = "companion_unique_id";
+    public static final String EXTRA_COMPANION_SESSION_ID = "companion_session_id";
+    public static final String EXTRA_COMPANION_SESSION_SHORT_ID = "companion_session_short_id";
+    public static final String EXTRA_COMPANION_SESSION_MODE = "companion_session_mode";
+    public static final String EXTRA_COMPANION_SESSION_TITLE = "companion_session_title";
+
     private final ExecutorService work = Executors.newSingleThreadExecutor();
     private final BoundedTaskQueue writes = new BoundedTaskQueue(32);
     private WebView web;
     private TextView status;
+    private TextView companionBadge;
     private SshProfile profile;
+    private boolean companionMode;
+    private String companionHost;
+    private String companionUniqueId;
+    private String companionSessionId;
+    private String companionShortId;
+    private String companionModeName;
+    private String companionTitle;
+    private boolean companionSessionExited;
+    private boolean leaveNoticeShown;
     private volatile TerminalTransport connection;
     private volatile java.net.HttpURLConnection activeHttp;
     private final TerminalOutputGate outputGate = new TerminalOutputGate();
@@ -37,14 +54,42 @@ public final class TerminalActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        profile = new SshProfile(getIntent().getStringExtra("host"), getIntent().getStringExtra("user"), getIntent().getIntExtra("port", 22));
+        companionSessionId = getIntent().getStringExtra(EXTRA_COMPANION_SESSION_ID);
+        companionMode = companionSessionId != null && !companionSessionId.isEmpty();
+        if (companionMode) {
+            companionHost = getIntent().getStringExtra(EXTRA_COMPANION_HOST);
+            companionUniqueId = getIntent().getStringExtra(EXTRA_COMPANION_UNIQUE_ID);
+            companionShortId = getIntent().getStringExtra(EXTRA_COMPANION_SESSION_SHORT_ID);
+            if (companionShortId == null || companionShortId.isEmpty()) {
+                companionShortId = companionSessionId.length() > 6 ? companionSessionId.substring(0, 6) : companionSessionId;
+            }
+            companionModeName = getIntent().getStringExtra(EXTRA_COMPANION_SESSION_MODE);
+            if (companionModeName == null || companionModeName.isEmpty()) companionModeName = "standard";
+            companionTitle = getIntent().getStringExtra(EXTRA_COMPANION_SESSION_TITLE);
+            if (companionTitle == null) companionTitle = "";
+        } else {
+            profile = new SshProfile(getIntent().getStringExtra("host"), getIntent().getStringExtra("user"), getIntent().getIntExtra("port", 22));
+        }
         LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setFitsSystemWindows(true);
         LinearLayout toolbar = new LinearLayout(this);
-        button(toolbar, getString(R.string.ssh_leave), this::finish);
+        toolbar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        button(toolbar, getString(R.string.ssh_leave), this::leaveTerminal);
         button(toolbar, getString(R.string.ssh_reconnect), this::login);
-        button(toolbar, "修复连接", () -> { authorizationAttempted = false; repairAuthorization(); });
+        if (companionMode) {
+            button(toolbar, "远端窗口", this::openCompanionLocalWindow);
+            companionBadge = new TextView(this);
+            companionBadge.setPadding(16, 6, 16, 6);
+            companionBadge.setTextSize(13);
+            companionBadge.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
+            updateCompanionBadge();
+            toolbar.addView(companionBadge);
+        } else {
+            button(toolbar, "修复连接", () -> { authorizationAttempted = false; repairAuthorization(); });
+        }
         root.addView(toolbar);
-        status = new TextView(this); status.setPadding(12, 8, 12, 8); status.setText(profile.label()); root.addView(status);
+        status = new TextView(this); status.setPadding(12, 8, 12, 8);
+        status.setText(companionMode ? companionStatusLabel("正在准备连接…") : profile.label());
+        root.addView(status);
         web = new WebView(this);
         web.setBackgroundColor(0xff101113);
         WebSettings settings = web.getSettings();
@@ -79,6 +124,55 @@ public final class TerminalActivity extends Activity {
         Button button = new Button(this); button.setText(label); button.setMinWidth(0);
         button.setOnClickListener(v -> action.run()); parent.addView(button);
     }
+    @Override public void onBackPressed() {
+        leaveTerminal();
+    }
+    private void leaveTerminal() {
+        if (companionMode && !companionSessionExited && !leaveNoticeShown) {
+            leaveNoticeShown = true;
+            Toast.makeText(this, "会话保持在远端后台运行，可随时继续", Toast.LENGTH_SHORT).show();
+        }
+        finish();
+    }
+    private boolean isCompanionAdmin() {
+        return "admin".equalsIgnoreCase(companionModeName);
+    }
+    private String companionBadgeText() {
+        return "#" + companionShortId + " [" + (isCompanionAdmin() ? "管理员" : "标准") + "]";
+    }
+    private String companionStatusLabel(String stateText) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(companionBadgeText());
+        if (companionTitle != null && !companionTitle.isEmpty()) sb.append(" · ").append(companionTitle);
+        else if (companionHost != null && !companionHost.isEmpty()) sb.append(" · ").append(companionHost);
+        if (stateText != null && !stateText.isEmpty()) sb.append(" · ").append(stateText);
+        return sb.toString();
+    }
+    private void updateCompanionBadge() {
+        if (companionBadge == null) return;
+        companionBadge.setText(companionBadgeText());
+        companionBadge.setTextColor(isCompanionAdmin() ? 0xFFF59E0B : 0xFF60A5FA);
+    }
+    private void openCompanionLocalWindow() {
+        if (!companionMode) return;
+        Toast.makeText(this, "正在打开远端终端窗口…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                CompanionTerminalClient.openLocalWindow(this, companionHost, companionUniqueId, null, companionSessionId);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(this, "已在远端电脑打开终端窗口 #" + companionShortId, Toast.LENGTH_SHORT).show();
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(this, "打开远端窗口失败：" + (e.getMessage() != null ? e.getMessage() : "请重试"), Toast.LENGTH_LONG).show();
+                    }
+                });
+            }
+        }, "companion-term-window").start();
+    }
     @Override protected void onStart() {
         super.onStart(); active = true;
         if (ready) web.post(this::login);
@@ -86,7 +180,7 @@ public final class TerminalActivity extends Activity {
     @Override protected void onStop() {
         active = false; disconnect();
         if (dialog != null) dialog.dismiss();
-        status.setText(R.string.ssh_detached);
+        status.setText(companionMode ? companionStatusLabel("已断开（远端会话保持运行）") : getString(R.string.ssh_detached));
         super.onStop();
     }
     @Override protected void onDestroy() {
@@ -117,6 +211,10 @@ public final class TerminalActivity extends Activity {
         disconnect();
         if (dialog != null) dialog.dismiss();
         final int token = generation;
+        if (companionMode) {
+            connectCompanion(token);
+            return;
+        }
         status.setText("正在使用设备密钥连接…");
         work.execute(() -> {
             try (DeviceSshIdentity identity = DeviceSshIdentity.load(this)) {
@@ -184,6 +282,52 @@ public final class TerminalActivity extends Activity {
             finally { activeHttp = null; if (request != null) request.disconnect(); }
         });
     }
+    private void connectCompanion(int token) {
+        companionSessionExited = false;
+        CompanionTerminalTransport transport = new CompanionTerminalTransport(
+                this, companionHost, companionUniqueId, companionSessionId,
+                new CompanionTerminalTransport.MetaListener() {
+                    @Override public void onMeta(CompanionTerminalProtocol.SessionInfo info) {
+                        later(token, () -> {
+                            if (info.shortId != null && !info.shortId.isEmpty()) companionShortId = info.shortId;
+                            if (info.mode != null && !info.mode.isEmpty()) companionModeName = info.mode;
+                            String display = info.displayTitle();
+                            if (display != null && !display.isEmpty()) companionTitle = display;
+                            updateCompanionBadge();
+                            if (!companionSessionExited) {
+                                status.setText(companionStatusLabel(getString(R.string.ssh_connected)));
+                            }
+                        });
+                    }
+                    @Override public void onExit(int exitCode) {
+                        later(token, () -> {
+                            companionSessionExited = true;
+                            status.setText(companionStatusLabel("会话已结束 (退出码 " + exitCode + ")"));
+                        });
+                    }
+                });
+        connection = transport;
+        transport.resize(terminalColumns, terminalRows);
+        status.setText(companionStatusLabel(getString(R.string.ssh_connecting)));
+        work.execute(() -> {
+            try {
+                transport.connect();
+                openShell(transport, token);
+            } catch (Exception e) {
+                transport.close();
+                later(token, () -> {
+                    if (connection == transport) connection = null;
+                    showCompanionError(e);
+                });
+            }
+        });
+    }
+    private void showCompanionError(Exception e) {
+        String detail = e.getMessage() != null && !e.getMessage().isEmpty()
+                ? e.getMessage()
+                : e.getClass().getSimpleName();
+        status.setText(companionStatusLabel("连接失败：" + detail));
+    }
     private void connect(byte[] key) {
         final int token = generation;
         TerminalTransport ssh;
@@ -236,11 +380,13 @@ public final class TerminalActivity extends Activity {
         final int streamToken = ++terminalGeneration;
         outputGate.reset(streamToken);
         if (terminalGeneration != streamToken || connection != ssh) return;
-        InputStream stream = ssh.openShell(getIntent().getBooleanExtra("windows_account", getSharedPreferences("ssh_platform", 0).getBoolean(profile.host, false)));
+        InputStream stream = ssh.openShell(!companionMode && getIntent().getBooleanExtra("windows_account", getSharedPreferences("ssh_platform", 0).getBoolean(profile.host, false)));
         later(token, () -> {
             if (terminalGeneration == streamToken) {
                 web.evaluateJavascript("resetTerminal()", null);
-                status.setText(profile.label() + " · " + getString(R.string.ssh_connected));
+                status.setText(companionMode
+                        ? companionStatusLabel(getString(R.string.ssh_connected))
+                        : profile.label() + " · " + getString(R.string.ssh_connected));
             }
         });
         new Thread(() -> {
@@ -257,11 +403,22 @@ public final class TerminalActivity extends Activity {
                     if (!frame.rendered.await(10, TimeUnit.SECONDS)) throw new IOException("Terminal rendering timed out");
                 }
                 later(token, () -> { if (terminalGeneration == streamToken) {
-                    if (ssh.sessionEnded()) status.setText("PowerShell 会话已结束。点击重连将打开新会话。");
+                    if (companionMode) {
+                        if (ssh.sessionEnded()) {
+                            companionSessionExited = true;
+                            Integer code = ssh instanceof CompanionTerminalTransport ? ((CompanionTerminalTransport) ssh).getExitCode() : null;
+                            status.setText(companionStatusLabel(code != null ? "会话已结束 (退出码 " + code + ")" : "会话已结束"));
+                        } else {
+                            status.setText(companionStatusLabel("已断开（远端会话保持运行）"));
+                        }
+                    } else if (ssh.sessionEnded()) status.setText("PowerShell 会话已结束。点击重连将打开新会话。");
                     else status.setText(R.string.ssh_detached);
                 }});
             } catch (Exception e) {
-                later(token, () -> { if (terminalGeneration == streamToken) showError(e); });
+                later(token, () -> { if (terminalGeneration == streamToken) {
+                    if (companionMode) showCompanionError(e);
+                    else showError(e);
+                }});
             }
             finally {
                 ssh.close();
@@ -283,7 +440,10 @@ public final class TerminalActivity extends Activity {
                 if (binary) ssh.sendBytes(destination, data.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
                 else ssh.send(destination, data);
             } catch (IOException e) { later(token, () -> {
-                if (terminalGeneration == streamToken) showError(e);
+                if (terminalGeneration == streamToken) {
+                    if (companionMode) showCompanionError(e);
+                    else showError(e);
+                }
             }); }
         })) status.setText(R.string.ssh_input_busy);
     }

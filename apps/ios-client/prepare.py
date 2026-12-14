@@ -258,6 +258,7 @@ def main():
         apply_patch("host-devices")
         apply_patch("apple-audit-fixes")
         apply_patch("stream-connecting-matte")
+        apply_patch("plan1-landscape-screen-off")
         if not args.sources_only:
             if sys.platform != "darwin":
                 parser.error("Building the iOS transport requires Xcode. Use --sources-only to inspect the sources.")

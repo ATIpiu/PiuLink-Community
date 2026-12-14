@@ -323,6 +323,37 @@ public sealed partial class MainWindow
         var host = SelectedHost();
         var target = ParseSshInitialTarget(host, out bool inviteRoute);
 
+        if (!inviteRoute)
+        {
+            status.Text = "正在读取主机的远程终端会话…";
+            try
+            {
+                var resolved = await ResolveHostAsync(host, lifetime.Token);
+                using var terminalClient = new HostTerminalClient();
+                var sessionList = await terminalClient.ListSessionsAsync(resolved, lifetime.Token);
+                if (closed) return;
+                terminalWindow?.Close();
+                terminalWindow = new TerminalSessionWindow(host, resolved, sessionList);
+                terminalWindow.Closed += (_, _) => terminalWindow = null;
+                terminalWindow.Show(this);
+                status.Text = $"已打开 {host.DisplayName} 的远程终端会话列表。";
+                return;
+            }
+            catch (HostTerminalException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+            {
+                await LocalLog.WriteAsync($"Host {host.DisplayName} does not expose /v1/terminal/sessions (404); falling back to legacy OpenSSH.");
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException or TimeoutException or HostTerminalException)
+            {
+                await LocalLog.WriteAsync($"Remote terminal probe failed ({ex.Message}); falling back to legacy OpenSSH dialog.");
+            }
+            status.Text = MacClientIdleStatus();
+        }
+
         var dialog = CreateRouteDialog($"{host.DisplayName} · SSH 终端");
         var hostField = new TextBox { Text = IsTunnelEndpoint(target.Host) && inviteRoute ? null : target.Host, MaxLength = 253 };
         var user = new TextBox { MaxLength = 64 };

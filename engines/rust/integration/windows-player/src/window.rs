@@ -406,6 +406,7 @@ struct Controls {
     requested_bitrate: AtomicI32,
     applied_bitrate: AtomicI32,
     rate_supported: AtomicBool,
+    host_screen_off: AtomicBool,
     can_restore_auto: bool,
     auto_active: AtomicBool,
     painting: AtomicBool,
@@ -636,6 +637,17 @@ impl PlaybackHooks for Hooks {
                     );
                 }
             }
+        } else if operation == 6 {
+            if value == 2 {
+                self.controls.host_screen_off.store(true, Ordering::Release);
+                stream_bar::push_hot_apply_toast("被控端息屏 · 已开启");
+            } else if value == 1 {
+                self.controls.host_screen_off.store(false, Ordering::Release);
+                stream_bar::push_hot_apply_toast("被控端息屏 · 已关闭");
+            } else {
+                self.controls.host_screen_off.store(false, Ordering::Release);
+                stream_bar::push_hot_apply_toast("当前主机暂不支持被控端息屏");
+            }
         }
     }
 
@@ -771,6 +783,7 @@ fn new_state(
         requested_bitrate: AtomicI32::new(0),
         applied_bitrate: AtomicI32::new(0),
         rate_supported: AtomicBool::new(false),
+        host_screen_off: AtomicBool::new(false),
         can_restore_auto: config.auto_bitrate,
         auto_active: AtomicBool::new(config.auto_bitrate),
         painting: AtomicBool::new(true),
@@ -1735,8 +1748,17 @@ impl State {
             });
         let compact = Some(self.compact.get().is_some());
         let view_only = Some(self.view_only());
+        let host_screen_off = Some(controls.host_screen_off.load(Ordering::Acquire));
         self.menu_open.set(true);
-        let action = stream_bar::native_menu(window, &state, anchor, microphone, compact, view_only);
+        let action = stream_bar::native_menu(
+            window,
+            &state,
+            anchor,
+            microphone,
+            compact,
+            view_only,
+            host_screen_off,
+        );
         self.menu_open.set(false);
         self.pointer_lock_suspended.set(false);
         if self.pending_close.replace(false) {
@@ -1784,6 +1806,13 @@ impl State {
             }
             stream_bar::TOGGLE_COMPACT => self.toggle_compact(window),
             stream_bar::TOGGLE_VIEW_ONLY => self.toggle_view_only(window),
+            stream_bar::TOGGLE_HOST_SCREEN_OFF => {
+                let next = !controls.host_screen_off.load(Ordering::Acquire);
+                self.enqueue(Input::Extension {
+                    operation: 6,
+                    value: u32::from(next),
+                });
+            }
             _ => {}
         }
         self.update_pointer_lock(window);

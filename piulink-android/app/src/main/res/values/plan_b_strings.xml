@@ -45,4 +45,8 @@
     <string name="stream_section_network">Network &amp; Diagnostics</string>
     <string name="stream_section_bitrate">Bitrate &amp; Advanced</string>
     <string name="stream_section_session_pip">PiP &amp; Background</string>
+    <string name="stream_host_screen_off">Turn off host screen</string>
+    <string name="stream_toast_host_screen_off">Host screen · Off</string>
+    <string name="stream_toast_host_screen_on">Host screen · Restored</string>
+    <string name="stream_toast_host_screen_off_unsupported">Host screen off is not supported by this host</string>
 </resources>

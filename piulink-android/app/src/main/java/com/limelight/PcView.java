@@ -1628,6 +1628,10 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         ComputerDetails.AddressTuple address = computer.activeAddress != null ? computer.activeAddress :
             computer.manualAddress != null ? computer.manualAddress : computer.localAddress != null ?
             computer.localAddress : computer.remoteAddress;
+        if (computer.pairState == PairState.PAIRED && computer.serverCert != null && address != null) {
+            com.limelight.piulink.ssh.ComputerSsh.openSsh(this, computer, false);
+            return;
+        }
         Intent intent = new Intent(this, com.limelight.piulink.ssh.TerminalHub.class);
         if (address != null) intent.putExtra("host", address.address);
         startActivity(intent);

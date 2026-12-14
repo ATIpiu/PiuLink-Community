@@ -25,5 +25,8 @@
     <Compile Include="../../src/PiuLink.Host/Services/SshDefaults.cs" Link="SshDefaults.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/SshTerminalSetup.cs" Link="SshTerminalSetup.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/SshKeyAuthorization.cs" Link="SshKeyAuthorization.cs" />
+    <Compile Include="../../src/PiuLink.Host/Services/TerminalProtocol.cs" Link="TerminalProtocol.cs" />
+    <Compile Include="../../src/PiuLink.Host/Services/ConPtyProcess.cs" Link="ConPtyProcess.cs" />
+    <Compile Include="../../src/PiuLink.Host/Services/RemoteTerminalManager.cs" Link="RemoteTerminalManager.cs" />
   </ItemGroup>
 </Project>

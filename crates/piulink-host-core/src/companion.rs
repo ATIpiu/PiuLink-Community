@@ -332,6 +332,27 @@ pub enum ApprovalDecision {
     Deny,
 }
 
+/// Bidirectional stream passed to `/v1/terminal/*` handlers.
+pub trait TerminalHttpStream: Read + Write {
+    /// Configure the underlying socket for full-duplex low-latency binary framing.
+    fn set_terminal_streaming_mode(&mut self) -> std::io::Result<()>;
+}
+
+/// Parsed HTTP request forwarded to the `/v1/terminal/*` handler.
+pub struct TerminalHttpRequest<'a> {
+    pub method: &'a str,
+    pub raw_target: &'a str,
+    pub headers: &'a HashMap<String, String>,
+    pub body: Vec<u8>,
+    pub initial_stream_bytes: Vec<u8>,
+}
+
+pub type TerminalRouteHandler = Arc<
+    dyn Fn(TerminalHttpRequest<'_>, &mut dyn TerminalHttpStream) -> std::io::Result<()>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub struct CompanionContext {
     pub host_fingerprint: String,
@@ -348,6 +369,7 @@ pub struct CompanionContext {
     clipboard_state: Arc<Mutex<ClipboardSnapshotState>>,
     display_enumerator: Option<Arc<dyn Fn() -> Vec<CompanionDisplay> + Send + Sync>>,
     display_disabler: Option<Arc<dyn Fn(&str) -> anyhow::Result<bool> + Send + Sync>>,
+    terminal_handler: Option<TerminalRouteHandler>,
     pub approval_callback: Option<Arc<dyn Fn(&str, &str) -> ApprovalDecision + Send + Sync>>,
     pub approval_wait_timeout: Duration,
     pub last_input_status: Arc<Mutex<Option<serde_json::Value>>>,
@@ -382,6 +404,7 @@ impl CompanionContext {
             clipboard_state: Arc::new(Mutex::new(ClipboardSnapshotState::default())),
             display_enumerator: None,
             display_disabler: None,
+            terminal_handler: None,
             approval_callback: None,
             approval_wait_timeout: Duration::ZERO,
             last_input_status: Arc::new(Mutex::new(None)),
@@ -432,6 +455,17 @@ impl CompanionContext {
         F: Fn(&str) -> anyhow::Result<bool> + Send + Sync + 'static,
     {
         self.display_disabler = Some(Arc::new(disabler));
+        self
+    }
+
+    pub fn with_terminal_handler<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(TerminalHttpRequest<'_>, &mut dyn TerminalHttpStream) -> std::io::Result<()>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.terminal_handler = Some(Arc::new(handler));
         self
     }
 
@@ -679,6 +713,21 @@ impl Write for PrefixedStream {
     }
 }
 
+impl TerminalHttpStream for PrefixedStream {
+    fn set_terminal_streaming_mode(&mut self) -> std::io::Result<()> {
+        let _ = self.inner.set_nodelay(true);
+        self.inner.set_read_timeout(Some(Duration::from_millis(15)))?;
+        self.inner.set_write_timeout(Some(Duration::from_secs(10)))?;
+        Ok(())
+    }
+}
+
+impl TerminalHttpStream for StreamOwned<ServerConnection, PrefixedStream> {
+    fn set_terminal_streaming_mode(&mut self) -> std::io::Result<()> {
+        self.sock.set_terminal_streaming_mode()
+    }
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     peer_ip: IpAddr,
@@ -744,7 +793,7 @@ fn handle_connection(
             let paired = peer_fp.as_deref().is_some_and(|fp| ctx.is_paired_peer(fp));
             handle_http_request(&mut tls_stream, peer_ip, peer_fp.as_deref(), paired, ctx)?;
         }
-        b'G' | b'P' => {
+        b'G' | b'P' | b'D' => {
             stream.set_read_timeout(Some(Duration::from_secs(10)))?;
             stream.set_write_timeout(Some(Duration::from_secs(10)))?;
             let mut prefixed = PrefixedStream {
@@ -1260,7 +1309,7 @@ fn write_json_response<W: Write>(
     writer.flush()
 }
 
-fn handle_http_request<S: Read + Write>(
+fn handle_http_request<S: TerminalHttpStream>(
     stream: &mut S,
     peer_ip: IpAddr,
     peer_fp: Option<&str>,
@@ -1300,8 +1349,8 @@ fn handle_http_request<S: Read + Write>(
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
 
-    // /v1/displays* requires paired mTLS.
-    if path.starts_with("/v1/displays") && !paired_tls {
+    // /v1/displays* and /v1/terminal* require paired mTLS.
+    if (path.starts_with("/v1/displays") || path.starts_with("/v1/terminal")) && !paired_tls {
         if content_length > 0 && content_length <= MAX_HTTP_BODY_BYTES {
             let mut drain = vec![0u8; content_length];
             let _ = reader.read_exact(&mut drain);
@@ -1311,6 +1360,36 @@ fn handle_http_request<S: Read + Write>(
             403,
             &serde_json::json!({"error": "paired_tls_required"}),
         );
+    }
+
+    if path.starts_with("/v1/terminal") {
+        let Some(handler) = &ctx.terminal_handler else {
+            return write_json_response(
+                reader.into_inner(),
+                404,
+                &serde_json::json!({"error": "terminal_unavailable"}),
+            );
+        };
+        if content_length > MAX_HTTP_BODY_BYTES {
+            return write_json_response(
+                reader.into_inner(),
+                400,
+                &serde_json::json!({"error": "invalid_request", "message": "Request body too large."}),
+            );
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body)?;
+        }
+        let initial_stream_bytes = reader.buffer().to_vec();
+        let req = TerminalHttpRequest {
+            method,
+            raw_target: path,
+            headers: &headers,
+            body,
+            initial_stream_bytes,
+        };
+        return handler(req, reader.into_inner());
     }
 
     match (method, path) {

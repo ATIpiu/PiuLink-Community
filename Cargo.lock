@@ -5086,10 +5086,14 @@ name = "piulink-windows-host"
 version = "0.2.306"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "piulink-host-core",
  "piulink-matte-ui",
+ "rand 0.8.8",
  "serde",
  "serde_json",
+ "subtle",
+ "time",
  "uuid",
  "windows-sys 0.61.2",
 ]

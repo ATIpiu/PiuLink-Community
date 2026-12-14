@@ -133,6 +133,7 @@ public sealed class DisplayCompanionServer : IDisposable
     internal Func<string, SessionDisplayCommand, CancellationToken, Task<SessionDisplayState>>? SessionDisplays { get; set; }
     internal Func<string, string, uint?, string?, CancellationToken, Task<PiuLink.Desktop.DesktopClipboard.Snapshot?>>? SessionClipboard { get; set; }
     public Func<string, string, string, CancellationToken, Task<bool>>? UpdateLease { get; set; }
+    public RemoteTerminalManager? TerminalManager { get; set; }
     internal Func<IPEndPoint, IPEndPoint, string?>? DiscoverDeviceKey { get; set; }
     internal Func<Stream, IPEndPoint, IPEndPoint, CancellationToken, Task>? AuthenticateDevice { get; set; }
     internal Func<string?, string, string, IPEndPoint, IPEndPoint, Func<Task<bool>>, CancellationToken, Task<bool>>? PrepareAuthorizedDevice { get; set; }
@@ -337,6 +338,20 @@ public sealed class DisplayCompanionServer : IDisposable
             }
             DisplayRequestContext.Owner.Value = tls?.RemoteCertificate is { } peerCertificate
                 ? Convert.ToHexString(SHA256.HashData(peerCertificate.GetRawCertData())) : null;
+
+            if (TryParseRequestLine(requestLine, out var reqMethod, out var reqTarget) &&
+                reqTarget.StartsWith("/v1/terminal", StringComparison.Ordinal))
+            {
+                if (tls?.RemoteCertificate is null || !AuthenticatePeer(tls.RemoteCertificate))
+                {
+                    if (TryReadContentLength(headers, 1, 8192, out var termDenyLen))
+                        await stream.ReadExactlyAsync(new byte[termDenyLen], readTimeout.Token);
+                    await WriteResponseAsync(stream, 403, new { error = "paired_tls_required" }, cancellationToken);
+                    return;
+                }
+                await HandleTerminalRequestAsync(client, stream, reqMethod, reqTarget, headers, readTimeout.Token, cancellationToken, shutdown);
+                return;
+            }
 
             if (requestLine == "GET /v1/microphone HTTP/1.1")
             {
@@ -1056,6 +1071,213 @@ public sealed class DisplayCompanionServer : IDisposable
         }
     }
 
+    private static bool TryParseRequestLine(string? requestLine, out string method, out string target)
+    {
+        method = "";
+        target = "";
+        if (string.IsNullOrWhiteSpace(requestLine)) return false;
+        var parts = requestLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2) return false;
+        method = parts[0];
+        target = parts[1];
+        return true;
+    }
+
+    private static Dictionary<string, string> ParseQueryString(string? query)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(query)) return result;
+        foreach (var pair in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var idx = pair.IndexOf('=');
+            if (idx > 0)
+            {
+                result[Uri.UnescapeDataString(pair[..idx])] = Uri.UnescapeDataString(pair[(idx + 1)..]);
+            }
+            else
+            {
+                result[Uri.UnescapeDataString(pair)] = "";
+            }
+        }
+        return result;
+    }
+
+    private static bool IsValidTerminalSessionId(string id) =>
+        id.Length is >= 1 and <= 64 && id.All(ch => char.IsLetterOrDigit(ch) || ch is '-' or '_');
+
+    private async Task HandleTerminalRequestAsync(
+        TcpClient client,
+        Stream stream,
+        string method,
+        string rawTarget,
+        Dictionary<string, string> headers,
+        CancellationToken readToken,
+        CancellationToken cancellationToken,
+        CancellationToken shutdown)
+    {
+        var manager = TerminalManager;
+        if (manager is null)
+        {
+            await WriteResponseAsync(stream, 404, new { error = "terminal_unavailable" }, cancellationToken);
+            return;
+        }
+
+        var queryIndex = rawTarget.IndexOf('?');
+        var path = queryIndex >= 0 ? rawTarget[..queryIndex] : rawTarget;
+        var query = queryIndex >= 0 ? ParseQueryString(rawTarget[queryIndex..]) : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (method == "GET" && path == "/v1/terminal/sessions")
+        {
+            await WriteResponseAsync(stream, 200, manager.GetSessionsResponse(), cancellationToken);
+            return;
+        }
+
+        if (method == "POST" && path == "/v1/terminal/sessions")
+        {
+            CreateTerminalSessionRequest? createReq = null;
+            if (headers.TryGetValue("Content-Length", out var lenText) && int.TryParse(lenText, out var len) && len > 0)
+            {
+                if (len > 8192)
+                {
+                    await WriteResponseAsync(stream, 400, new { error = "invalid_request", message = "Request body too large." }, cancellationToken);
+                    return;
+                }
+                var body = new byte[len];
+                await stream.ReadExactlyAsync(body, readToken);
+                try
+                {
+                    createReq = JsonSerializer.Deserialize<CreateTerminalSessionRequest>(body, TerminalProtocol.JsonOptions);
+                }
+                catch (JsonException)
+                {
+                    await WriteResponseAsync(stream, 400, new { error = "invalid_json", message = "Invalid JSON request body." }, cancellationToken);
+                    return;
+                }
+            }
+
+            try
+            {
+                var info = await manager.CreateSessionAsync(createReq, cancellationToken);
+                await WriteResponseAsync(stream, 201, info, cancellationToken);
+            }
+            catch (AdminElevationDeniedException ex)
+            {
+                await WriteResponseAsync(stream, 403, new { error = "admin_elevation_denied", message = ex.Message }, cancellationToken);
+            }
+            catch (ArgumentException ex)
+            {
+                await WriteResponseAsync(stream, 400, new { error = "invalid_request", message = ex.Message }, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                await WriteResponseAsync(stream, 503, new { error = "terminal_start_failed", message = ex.Message }, cancellationToken);
+            }
+            return;
+        }
+
+        const string sessionPrefix = "/v1/terminal/sessions/";
+        if (path.StartsWith(sessionPrefix, StringComparison.Ordinal))
+        {
+            var rest = path[sessionPrefix.Length..];
+            var segments = rest.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length >= 1)
+            {
+                var sessionId = Uri.UnescapeDataString(segments[0]);
+                if (!IsValidTerminalSessionId(sessionId))
+                {
+                    await WriteResponseAsync(stream, 400, new { error = "invalid_session_id" }, cancellationToken);
+                    return;
+                }
+
+                if (segments.Length == 1 && method == "DELETE")
+                {
+                    var removeHistory = query.TryGetValue("removeHistory", out var rh) &&
+                        (rh.Equals("true", StringComparison.OrdinalIgnoreCase) || rh == "1");
+                    var deleted = manager.DeleteSession(sessionId, removeHistory);
+                    if (!deleted)
+                    {
+                        await WriteResponseAsync(stream, 404, new { error = "session_not_found" }, cancellationToken);
+                        return;
+                    }
+                    await WriteResponseAsync(stream, 200, new { ok = true }, cancellationToken);
+                    return;
+                }
+
+                if (segments.Length == 2 && segments[1] == "transcript" && method == "GET")
+                {
+                    var transcript = manager.GetTranscript(sessionId);
+                    if (transcript is null)
+                    {
+                        await WriteResponseAsync(stream, 404, new { error = "session_not_found" }, cancellationToken);
+                        return;
+                    }
+                    await WriteResponseAsync(stream, 200, transcript, cancellationToken);
+                    return;
+                }
+
+                if (segments.Length == 2 && segments[1] == "window" && method == "POST")
+                {
+                    if (headers.TryGetValue("Content-Length", out var winLenText) &&
+                        int.TryParse(winLenText, out var winLen) && winLen is > 0 and <= 4096)
+                    {
+                        await stream.ReadExactlyAsync(new byte[winLen], readToken);
+                    }
+                    var (found, isLive, localWindowOpen) = manager.OpenLocalWindow(sessionId);
+                    if (!found)
+                    {
+                        await WriteResponseAsync(stream, 404, new { error = "session_not_found" }, cancellationToken);
+                        return;
+                    }
+                    if (!isLive)
+                    {
+                        await WriteResponseAsync(stream, 409, new { error = "session_exited" }, cancellationToken);
+                        return;
+                    }
+                    await WriteResponseAsync(stream, 200, new { ok = true, localWindowOpen }, cancellationToken);
+                    return;
+                }
+
+                if (segments.Length == 2 && segments[1] == "attach" && method == "GET")
+                {
+                    if (!headers.TryGetValue("Upgrade", out var upgrade) ||
+                        !upgrade.Equals(TerminalProtocol.UpgradeProtocol, StringComparison.OrdinalIgnoreCase) ||
+                        !headers.TryGetValue("Connection", out var conn) ||
+                        !conn.Contains("Upgrade", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await WriteResponseAsync(stream, 400, new { error = "invalid_terminal_upgrade" }, cancellationToken);
+                        return;
+                    }
+
+                    if (manager.GetSessionInfo(sessionId) is null)
+                    {
+                        await WriteResponseAsync(stream, 404, new { error = "session_not_found" }, cancellationToken);
+                        return;
+                    }
+
+                    int? cols = query.TryGetValue("cols", out var colsText) && int.TryParse(colsText, out var c) ? c : null;
+                    int? rows = query.TryGetValue("rows", out var rowsText) && int.TryParse(rowsText, out var r) ? r : null;
+
+                    client.NoDelay = true;
+                    client.ReceiveTimeout = 0;
+                    client.SendTimeout = 0;
+
+                    var switching = Encoding.ASCII.GetBytes(
+                        "HTTP/1.1 101 Switching Protocols\r\n" +
+                        "Connection: Upgrade\r\n" +
+                        $"Upgrade: {TerminalProtocol.UpgradeProtocol}\r\n\r\n");
+                    await stream.WriteAsync(switching, readToken);
+                    await stream.FlushAsync(readToken);
+
+                    // Bypass the 130s request deadline by using shutdown token directly.
+                    await manager.AttachClientAsync(sessionId, stream, cols, rows, shutdown);
+                    return;
+                }
+            }
+        }
+
+        await WriteResponseAsync(stream, 404, new { error = "not_found" }, cancellationToken);
+    }
+
     private static async Task WriteResponseAsync(
         Stream stream,
         int statusCode,
@@ -1069,6 +1291,7 @@ public sealed class DisplayCompanionServer : IDisposable
         var reason = statusCode switch
         {
             200 => "OK",
+            201 => "Created",
             400 => "Bad Request",
             403 => "Forbidden",
             404 => "Not Found",

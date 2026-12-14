@@ -19,6 +19,8 @@ PiuLink Host CLI for Windows (Pure Rust)
   piulink-host end-stream [--pipe-name <name>]
   piulink-host repair-desktop [--pipe-name <name>]
   piulink-host probe <host[:port]> [--json]
+  piulink-host terminal-helper --pipe <name> --token <hex> [--shell <name>] [--cols N] [--rows M]
+  piulink-host terminal-attach <id> --pipe <name> --token <hex>
 ";
 
 fn extract_flag_value(args: &mut Vec<String>, flag: &str) -> Result<Option<String>> {
@@ -249,6 +251,8 @@ fn run_inner(raw_args: &[String]) -> Result<u8> {
             }
             Ok(if report.tcp_reachable { 0 } else { 1 })
         }
+        "terminal-helper" => crate::terminal::run_terminal_helper(&args[1..]),
+        "terminal-attach" => crate::terminal::run_terminal_attach(&args[1..]),
         other => {
             if as_json {
                 println!(

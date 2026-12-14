@@ -43,6 +43,7 @@ public partial class MainWindow : Window
     private readonly SunshineApiClient _sunshineApi = SunshineApiClient.CreateForLoopback();
     private bool _virtualApplicationsRegistered;
     private readonly DisplayCompanionServer _displayCompanion;
+    private readonly RemoteTerminalManager _remoteTerminal = new();
     private readonly FileTransferPairingStore _fileTransferPairings = new();
     private readonly FileTransferServer _fileTransferServer;
     private readonly SemaphoreSlim _remoteDisplayApplyGate = new(1, 1);
@@ -134,6 +135,8 @@ public partial class MainWindow : Window
             using (var preferences = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\ATIPiu Labs\PiuLink Host"))
                 preferences.DeleteValue("NativeTerminalEnabled", throwOnMissingValue: false);
             Loaded += async (_, _) => await RefreshSshTerminalStatusAsync();
+            Loaded += (_, _) => RefreshRemoteTerminalSessionsUi();
+            _remoteTerminal.SessionsChanged += () => _ = Dispatcher.BeginInvoke(RefreshRemoteTerminalSessionsUi);
             _ = VirtualDisplayControlService.EnsureCuratedSettingsAsync();
         }
 
@@ -188,6 +191,7 @@ public partial class MainWindow : Window
         _displayCompanion.MicrophoneInUse = DisplayRecoveryJournal.ProbeVirtualMicrophone;
         _displayCompanion.EnsureMicrophone = DisplayRecoveryJournal.EnsureSessionMicrophone;
         _displayCompanion.SessionDisplays = HandleSessionDisplaysAsync;
+        _displayCompanion.TerminalManager = _remoteTerminal;
         _displayCompanion.ManagedVirtualDisplay = GetManagedVirtualDisplayInventoryAsync;
         _displayCompanion.SessionClipboard = async (owner, sessionId, sequence, text, token) =>
         {
@@ -323,6 +327,7 @@ public partial class MainWindow : Window
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
             _displayCompanion.Dispose();
+            _remoteTerminal.Dispose();
             _fileTransferServer.Dispose();
             _remoteDisplayApplyGate.Dispose();
             _sunshineApi.Dispose();
@@ -4422,6 +4427,80 @@ public partial class MainWindow : Window
         {
             _sunshineConfigurationBusy = false;
             SetSunshineControlsBusy(isBusy: false);
+        }
+    }
+
+    private sealed record RemoteTerminalSessionRow(
+        string Id,
+        string ShortIdLabel,
+        string Title,
+        string ModeLabel,
+        string StatusLabel,
+        string MetaSummary,
+        string Preview,
+        Visibility PreviewVisibility,
+        Visibility OpenWindowVisibility,
+        Visibility TerminateVisibility,
+        Visibility RemoveHistoryVisibility);
+
+    private void RefreshRemoteTerminalSessionsUi()
+    {
+        if (Dispatcher.HasShutdownStarted) return;
+        var sessions = _remoteTerminal.ListSessions();
+        var liveCount = sessions.Count(s => s.Status == "live");
+        var historyCount = sessions.Length - liveCount;
+        RemoteTerminalSummaryText.Text = $"运行中 {liveCount} 个 · 历史记录 {historyCount} 条 · 默认 Shell：{RemoteTerminalManager.DetectDefaultShell()}";
+        RemoteTerminalEmptyText.Visibility = sessions.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        RemoteTerminalSessionsList.ItemsSource = sessions.Select(s =>
+        {
+            var isLive = s.Status == "live";
+            var modeLabel = s.Mode == "admin" ? "管理员" : "标准";
+            var statusLabel = isLive ? "运行中" : $"已结束 (退出码 {s.ExitCode ?? 0})";
+            var timeText = s.LastActiveAtUtc.ToLocalTime().ToString("MM-dd HH:mm:ss");
+            var meta = isLive
+                ? $"{s.Shell} · {s.Cols}×{s.Rows} · 远端连接 {s.AttachedClients} · {(s.LocalWindowOpen ? "本机窗口已打开" : "后台运行")} · {timeText}"
+                : $"{s.Shell} · {s.Cols}×{s.Rows} · 最后活跃 {timeText}";
+            return new RemoteTerminalSessionRow(
+                Id: s.Id,
+                ShortIdLabel: $"#{s.ShortId}",
+                Title: s.Title,
+                ModeLabel: modeLabel,
+                StatusLabel: statusLabel,
+                MetaSummary: meta,
+                Preview: s.Preview,
+                PreviewVisibility: string.IsNullOrWhiteSpace(s.Preview) ? Visibility.Collapsed : Visibility.Visible,
+                OpenWindowVisibility: isLive ? Visibility.Visible : Visibility.Collapsed,
+                TerminateVisibility: isLive ? Visibility.Visible : Visibility.Collapsed,
+                RemoveHistoryVisibility: isLive ? Visibility.Collapsed : Visibility.Visible);
+        }).ToArray();
+    }
+
+    private void RefreshTerminalSessions_Click(object sender, RoutedEventArgs e) => RefreshRemoteTerminalSessionsUi();
+
+    private void OpenTerminalWindow_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string id })
+        {
+            _remoteTerminal.OpenLocalWindow(id);
+            RefreshRemoteTerminalSessionsUi();
+        }
+    }
+
+    private void TerminateTerminalSession_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string id })
+        {
+            _remoteTerminal.DeleteSession(id, removeHistory: false);
+            RefreshRemoteTerminalSessionsUi();
+        }
+    }
+
+    private void RemoveTerminalHistory_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string id })
+        {
+            _remoteTerminal.DeleteSession(id, removeHistory: true);
+            RefreshRemoteTerminalSessionsUi();
         }
     }
 

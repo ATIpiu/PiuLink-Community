@@ -85,6 +85,7 @@ struct MacStreamUiState {
     std::string micDetail;
     bool hud = false;
     bool localCursor = true;
+    bool hostScreenOff = false;
     bool compact = false;
     bool fullscreen = false;
     bool autoBitrate = true;
@@ -2447,6 +2448,16 @@ void ipcLoop() {
     sendActionJson("toggle-cursor", nil);
 }
 
+- (void)onToggleHostScreenOff:(id)sender {
+    (void)sender;
+    bool nextOff = false;
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        nextOff = !gUiState.hostScreenOff;
+    }
+    piulinkSendPiuLinkControl(6, nextOff ? 1 : 0);
+}
+
 - (void)onToggleCompact:(id)sender {
     (void)sender;
     bool nextCompact = false;
@@ -2646,6 +2657,13 @@ void ipcLoop() {
         [menu addItem:brParent];
         [menu setSubmenu:brMenu forItem:brParent];
     }
+
+    NSMenuItem* screenOffItem = [[[NSMenuItem alloc] initWithTitle:@"被控端息屏"
+                                                            action:@selector(onToggleHostScreenOff:)
+                                                     keyEquivalent:@""] autorelease];
+    screenOffItem.target = self;
+    screenOffItem.state = snapshot.hostScreenOff ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:screenOffItem];
 
     NSMenuItem* refreshItem = [[[NSMenuItem alloc] initWithTitle:@"刷新远端屏幕列表"
                                                           action:@selector(onRefreshDisplays:)
@@ -2883,6 +2901,12 @@ void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double rec
                 targetKbps = gUiState.autoBitrate ? gUiState.ceilingKbps : gUiState.bitrateKbps;
                 bitrateAck = 0;
             }
+        }
+        const int ack6 = piulinkGetPiuLinkControlAck(6);
+        if (ack6 == 2) {
+            gUiState.hostScreenOff = true;
+        } else if (ack6 == 1 || ack6 == 0) {
+            gUiState.hostScreenOff = false;
         }
         gTelemetry = {
             fps, renderedFps, receivedMbps, lossPercent, rttMs,

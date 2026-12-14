@@ -77,6 +77,7 @@ public sealed partial class MainWindow : Window
     private bool busy;
     private bool closed;
     private LinuxFileSendWindow? fileWindow;
+    private TerminalSessionWindow? terminalWindow;
     private HostDisplayInventory? displayInventory;
     private PiuLink.Updates.UpdateInfo? offeredUpdate;
     private string? previousInstaller;

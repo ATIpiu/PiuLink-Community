@@ -116,7 +116,56 @@ public final class ComputerSsh {
         return new String(bytes.toByteArray(), StandardCharsets.UTF_8);
     }
 
+    private static String resolveHostAddress(ComputerDetails computer) {
+        if (computer == null) return null;
+        ComputerDetails.AddressTuple tuple = computer.activeAddress != null ? computer.activeAddress :
+                computer.manualAddress != null ? computer.manualAddress :
+                computer.localAddress != null ? computer.localAddress : computer.remoteAddress;
+        return tuple == null ? null : tuple.address;
+    }
+
     public static void openSsh(Activity activity, ComputerDetails computer, boolean configure) {
+        String address = resolveHostAddress(computer);
+        if (computer == null || address == null || address.isEmpty()) {
+            android.widget.Toast.makeText(activity, R.string.pair_pc_offline, android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        com.limelight.utils.ReminderNotifications.Progress loading =
+                com.limelight.utils.ReminderNotifications.progress(activity, R.string.ssh_reading_host,
+                        activity.getText(R.string.ssh_title), activity.getText(R.string.ssh_reading_host),
+                        () -> cancelled.set(true));
+        new Thread(() -> {
+            CompanionTerminalProtocol.SessionListResponse sessions = null;
+            boolean fallbackToLegacy = false;
+            try {
+                sessions = CompanionTerminalClient.listSessions(activity, address, computer);
+            } catch (CompanionTerminalClient.CompanionHttpException httpError) {
+                if (httpError.statusCode == 404) {
+                    fallbackToLegacy = true;
+                } else {
+                    com.limelight.LimeLog.warning("Companion terminal probe returned HTTP " + httpError.statusCode);
+                    fallbackToLegacy = true;
+                }
+            } catch (Exception error) {
+                com.limelight.LimeLog.warning("Companion terminal probe failed: " + error.getClass().getSimpleName());
+                fallbackToLegacy = true;
+            }
+            final CompanionTerminalProtocol.SessionListResponse readySessions = sessions;
+            final boolean useLegacy = fallbackToLegacy;
+            activity.runOnUiThread(() -> {
+                loading.dismiss();
+                if (cancelled.get() || activity.isFinishing() || activity.isDestroyed()) return;
+                if (readySessions != null) {
+                    CompanionTerminalSessionDialog.show(activity, computer, address, readySessions);
+                } else if (useLegacy) {
+                    openLegacySsh(activity, computer, configure);
+                }
+            });
+        }, "PiuLink Terminal probe").start();
+    }
+
+    private static void openLegacySsh(Activity activity, ComputerDetails computer, boolean configure) {
         if (configure) {
             com.limelight.utils.ReminderPreferences.confirm(activity, R.string.ssh_computer_setup_hint,
                     activity.getText(R.string.ssh_title), activity.getText(R.string.ssh_computer_setup_hint),
@@ -124,11 +173,11 @@ public final class ComputerSsh {
         } else { fetchDefaults(activity, computer); }
     }
     private static void fetchDefaults(Activity activity, ComputerDetails computer) {
-        if (computer == null || computer.activeAddress == null) {
+        String address = resolveHostAddress(computer);
+        if (computer == null || address == null || address.isEmpty()) {
             android.widget.Toast.makeText(activity, R.string.pair_pc_offline, android.widget.Toast.LENGTH_SHORT).show();
             return;
         }
-        String address = computer.activeAddress.address;
         java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
         com.limelight.utils.ReminderNotifications.Progress loading =
                 com.limelight.utils.ReminderNotifications.progress(activity, R.string.ssh_reading_host,

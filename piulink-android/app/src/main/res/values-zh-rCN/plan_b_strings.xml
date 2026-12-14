@@ -45,4 +45,8 @@
     <string name="stream_section_network">网络与监控</string>
     <string name="stream_section_bitrate">码率与高级</string>
     <string name="stream_section_session_pip">画中画与后台</string>
+    <string name="stream_host_screen_off">被控端息屏</string>
+    <string name="stream_toast_host_screen_off">被控端息屏 · 已开启</string>
+    <string name="stream_toast_host_screen_on">被控端息屏 · 已关闭</string>
+    <string name="stream_toast_host_screen_off_unsupported">当前主机暂不支持被控端息屏</string>
 </resources>

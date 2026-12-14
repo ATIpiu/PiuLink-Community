@@ -276,10 +276,16 @@ void PLUpdateRustFrameRate(int fps) {
 }
 
 extern int32_t pl_client_engine_send_piulink_control(int32_t op, int32_t value);
+extern int32_t pl_client_engine_get_piulink_ack(int32_t op);
 
 void PLSendPiuLinkControl(int op, int value) {
     if (!PLRustSessionActive()) return;
     pl_client_engine_send_piulink_control(op, value);
+}
+
+int PLGetPiuLinkControlAck(int op) {
+    if (!PLRustSessionActive()) return -1;
+    return pl_client_engine_get_piulink_ack(op);
 }
 
 void PLStopRustSession(void) {

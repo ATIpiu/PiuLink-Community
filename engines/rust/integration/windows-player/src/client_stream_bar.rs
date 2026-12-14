@@ -212,6 +212,8 @@ pub(crate) const TOGGLE_COMPACT: i32 = 10;
 const COMPACT_MENU_ITEM: usize = 43;
 pub(crate) const TOGGLE_VIEW_ONLY: i32 = 11;
 const VIEW_ONLY_MENU_ITEM: usize = 44;
+pub(crate) const TOGGLE_HOST_SCREEN_OFF: i32 = 12;
+const HOST_SCREEN_OFF_MENU_ITEM: usize = 45;
 
 const DISPLAY_PENDING: i32 = 1;
 const DISPLAY_APPLIED: i32 = 2;
@@ -451,6 +453,7 @@ fn menu_action(id: usize) -> MenuAction {
         42 => (DISPLAY_MODE, REFRESH_DISPLAY_MENU),
         COMPACT_MENU_ITEM => (TOGGLE_COMPACT, 0),
         VIEW_ONLY_MENU_ITEM => (TOGGLE_VIEW_ONLY, 0),
+        HOST_SCREEN_OFF_MENU_ITEM => (TOGGLE_HOST_SCREEN_OFF, 0),
         id if (FIRST_DISPLAY_TOKEN as usize..=i32::MAX as usize).contains(&id) => {
             (DISPLAY_MODE, id as i32)
         }
@@ -545,7 +548,7 @@ pub unsafe extern "C" fn pl_client_stream_menu_show(
 ) -> MenuAction {
     #[cfg(target_os = "windows")]
     {
-        show_menu(window, state, tick, context, None, None, None, None)
+        show_menu(window, state, tick, context, None, None, None, None, None)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -569,6 +572,7 @@ pub(crate) unsafe fn native_menu(
     microphone: Option<MicrophoneMenu<'_>>,
     compact: Option<bool>,
     view_only: Option<bool>,
+    host_screen_off: Option<bool>,
 ) -> MenuAction {
     show_menu(
         window,
@@ -579,6 +583,7 @@ pub(crate) unsafe fn native_menu(
         microphone,
         compact,
         view_only,
+        host_screen_off,
     )
 }
 
@@ -592,6 +597,7 @@ unsafe fn show_menu(
     microphone: Option<MicrophoneMenu<'_>>,
     compact: Option<bool>,
     view_only: Option<bool>,
+    host_screen_off: Option<bool>,
 ) -> MenuAction {
     let (Some(state), Some(menu)) = (state.as_ref(), Menu::new()) else {
         return MenuAction::default();
@@ -669,6 +675,13 @@ unsafe fn show_menu(
         if !status.is_empty() {
             menu.append(DISABLED, 0, status);
         }
+    }
+    if let Some(screen_off) = host_screen_off {
+        menu.append(
+            checked(screen_off),
+            HOST_SCREEN_OFF_MENU_ITEM,
+            local("Turn off host screen", "被控端息屏"),
+        );
     }
     menu.append(
         0,

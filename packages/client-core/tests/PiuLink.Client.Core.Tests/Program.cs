@@ -124,6 +124,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ,("Parses Host Wake-on-LAN and PiuLink capabilities", ParseHostCapabilities)
     ,("Builds a valid Wake-on-LAN magic packet", WakeOnLanPacket)
     ,("Stores and removes per-host auto-unlock credentials safely", UnlockCredentialStoreRoundTrip)
+    ,("Encodes and decodes piulink-terminal-v1 binary frames", TerminalTests.RunFrameCodecTests)
+    ,("Calls HostTerminalClient REST routes and parses errors", TerminalTests.RunRestClientTests)
+    ,("Upgrades piulink-terminal-v1 stream and handles ping/pong/exit", TerminalTests.RunAttachUpgradeAndStreamTests)
 };
 
 var failures = 0;

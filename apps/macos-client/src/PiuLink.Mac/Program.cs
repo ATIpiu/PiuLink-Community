@@ -1,9 +1,12 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Dialogs;
 using Avalonia.Markup.Xaml;
+using PiuLink.Client.Core.Networking;
 
 namespace PiuLink.Mac;
 
@@ -13,6 +16,10 @@ internal static class Program
     public static int Main(string[] args)
     {
         ConfigureLinuxOpenSsl();
+        if (args.Length > 0 && string.Equals(args[0], "--terminal-attach", StringComparison.Ordinal))
+        {
+            return RunTerminalAttach(args);
+        }
         PiuLink.Diagnostics.DiagnosticUpload.Initialize(
             DesktopPlatform.Logs,
             OperatingSystem.IsMacOS() ? "macos-client" : "linux-client");
@@ -53,6 +60,126 @@ internal static class Program
 
     [DllImport("libc", SetLastError = true)]
     private static extern int setenv(string name, string value, int overwrite);
+
+    private static int RunTerminalAttach(string[] args)
+    {
+        string? host = null;
+        int port = HostEndpoint.DefaultSunshineHttpPort;
+        string? sessionId = null;
+        string? title = null;
+
+        for (var i = 1; i < args.Length; i++)
+        {
+            var flag = args[i];
+            if (i + 1 >= args.Length) break;
+            switch (flag)
+            {
+                case "--host":
+                    host = args[++i];
+                    break;
+                case "--port":
+                    if (!int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out port) || port is <= 0 or > 65535)
+                    {
+                        Console.Error.WriteLine("[PiuLink] 无效的端口号。");
+                        return 2;
+                    }
+                    break;
+                case "--session":
+                    sessionId = args[++i];
+                    break;
+                case "--title":
+                    title = args[++i];
+                    break;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(sessionId))
+        {
+            Console.Error.WriteLine("用法: --terminal-attach --host <host> --port <port> --session <id> [--title <title>]");
+            return 2;
+        }
+
+        var endpoint = new HostEndpoint(host.Trim(), port);
+        var shortId = sessionId.Length > 8 ? sessionId[..8] : sessionId;
+        var displayName = string.IsNullOrWhiteSpace(title) ? endpoint.Host : title.Trim();
+
+        try
+        {
+            Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        }
+        catch (IOException)
+        {
+        }
+
+        SetTerminalTitle($"PiuLink 终端 · #{shortId} · {displayName}");
+        Console.WriteLine("────────────────────────────────────────────────────────────");
+        Console.WriteLine($"  PiuLink 远程终端 · #{shortId} · {displayName}");
+        Console.WriteLine("  关闭此窗口仅断开本机连接，远端会话仍保持运行");
+        Console.WriteLine("────────────────────────────────────────────────────────────");
+
+        using var cts = new CancellationTokenSource();
+        using var sigTerm = !OperatingSystem.IsWindows()
+            ? PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx => { ctx.Cancel = true; cts.Cancel(); })
+            : null;
+        using var sigHup = !OperatingSystem.IsWindows()
+            ? PosixSignalRegistration.Create(PosixSignal.SIGHUP, ctx => { ctx.Cancel = true; cts.Cancel(); })
+            : null;
+
+        try
+        {
+            return LocalConsoleTerminalBridge.RunAsync(
+                endpoint,
+                sessionId,
+                meta =>
+                {
+                    var metaShort = string.IsNullOrWhiteSpace(meta.ShortId) ? shortId : meta.ShortId;
+                    var metaTitle = string.IsNullOrWhiteSpace(meta.Title) ? displayName : meta.Title;
+                    var modeTag = meta.IsAdmin ? " [管理员]" : "";
+                    SetTerminalTitle($"PiuLink 终端 · #{metaShort} · {metaTitle}{modeTag}");
+                },
+                cts.Token).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            return 0;
+        }
+        catch (HostTerminalException ex)
+        {
+            Console.Error.WriteLine();
+            Console.Error.WriteLine($"[PiuLink] 远程终端连接失败：{ex.Message}");
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine();
+            Console.Error.WriteLine($"[PiuLink] 远程终端异常中断：{ex.Message}");
+            return 1;
+        }
+    }
+
+    private static void SetTerminalTitle(string title)
+    {
+        try
+        {
+            var clean = SanitizeOscTitle(title);
+            Console.Write($"\x1b]0;{clean}\x07");
+            Console.Out.Flush();
+        }
+        catch (IOException)
+        {
+        }
+    }
+
+    private static string SanitizeOscTitle(string value)
+    {
+        var sb = new StringBuilder(value.Length);
+        foreach (var ch in value)
+        {
+            if (ch >= 0x20 && ch != 0x7f)
+                sb.Append(ch);
+        }
+        return sb.ToString();
+    }
 }
 
 public sealed partial class App : Application

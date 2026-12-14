@@ -2,6 +2,8 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod cli;
+mod terminal;
+mod tray;
 
 use anyhow::{bail, Result};
 use piulink_host_core::access_authority::DeviceAccessAuthority;
@@ -425,13 +427,25 @@ fn run() -> Result<()> {
         [0, 0, 0, 0]
     };
     let bind_addr: SocketAddr = (bind_ip, companion_port).into();
+    let terminal_history_dir = if real_host_mode {
+        terminal::default_history_directory()
+    } else {
+        config.root_dir.join("TerminalHistory")
+    };
+    let terminal_mgr =
+        terminal::RemoteTerminalManager::new(terminal_history_dir, real_host_mode);
+
     let mut companion_ctx = CompanionContext::new(host_fingerprint.clone())
         .with_authority(shared_authority.clone())
         .with_paired_state_path(config.root_dir.join("state.json"))
         .with_recovery(recovery.clone())
         .with_file_transfer(ft_mgr.clone())
         .with_ssh(ssh_mgr)
-        .with_os_clipboard(real_host_mode);
+        .with_os_clipboard(real_host_mode)
+        .with_terminal_handler({
+            let mgr = terminal_mgr.clone();
+            move |req, stream| terminal::handle_terminal_http(&mgr, req, stream)
+        });
     #[cfg(windows)]
     if real_host_mode {
         companion_ctx = companion_ctx
@@ -537,6 +551,7 @@ fn run() -> Result<()> {
     drop(direct_invite_runner);
     drop(ft_server);
     drop(companion);
+    terminal_mgr.shutdown();
     Ok(())
 }
 

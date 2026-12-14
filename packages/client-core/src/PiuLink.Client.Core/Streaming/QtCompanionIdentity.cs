@@ -1,4 +1,6 @@
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Win32;
@@ -68,6 +70,68 @@ internal static class QtCompanionIdentity
     }
 
     internal static HttpClient CreateClient(string hostId) => CreateClient(hostId, out _);
+
+    public static async Task<HttpClient> CreateClientAsync(Networking.HostEndpoint endpoint, CancellationToken token)
+    {
+        var hostId = await ReadHostIdAsync(endpoint, token).ConfigureAwait(false);
+        return CreateClient(hostId);
+    }
+
+    public static async Task<PairedSslConnection> ConnectCompanionSslAsync(
+        Networking.HostEndpoint endpoint,
+        CancellationToken token,
+        int companionPort = 48011)
+    {
+        var hostId = await ReadHostIdAsync(endpoint, token).ConfigureAwait(false);
+        var (certificate, pin) = ReadIdentity(hostId, true);
+        TcpClient? tcp = null;
+        SslStream? ssl = null;
+        try
+        {
+            tcp = new TcpClient { NoDelay = true };
+            await tcp.ConnectAsync(endpoint.Host, companionPort, token).ConfigureAwait(false);
+            ssl = new SslStream(
+                tcp.GetStream(),
+                leaveInnerStreamOpen: false,
+                (_, peer, _, _) => peer != null && pin != null &&
+                    CryptographicOperations.FixedTimeEquals(peer.GetRawCertData(), pin));
+            var options = new SslClientAuthenticationOptions
+            {
+                TargetHost = endpoint.Host,
+                ClientCertificates = new X509CertificateCollection { certificate },
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+            };
+            await ssl.AuthenticateAsClientAsync(options, token).ConfigureAwait(false);
+            return new PairedSslConnection(tcp, ssl, certificate);
+        }
+        catch
+        {
+            ssl?.Dispose();
+            tcp?.Dispose();
+            certificate.Dispose();
+            throw;
+        }
+    }
+
+    internal sealed class PairedSslConnection(TcpClient tcp, SslStream stream, X509Certificate2 certificate) : IDisposable, IAsyncDisposable
+    {
+        public SslStream Stream { get; } = stream;
+
+        public void Dispose()
+        {
+            Stream.Dispose();
+            tcp.Dispose();
+            certificate.Dispose();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await Stream.DisposeAsync().ConfigureAwait(false);
+            tcp.Dispose();
+            certificate.Dispose();
+        }
+    }
 
     internal static HttpClient CreateClient(string hostId, out string? fingerprint)
     {

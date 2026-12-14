@@ -1772,24 +1772,71 @@
                 </StackPanel>
               </Border>
 
-              <!-- Right Bento: OpenSSH PowerShell 远端终端 -->
+              <!-- Right Bento: 零配置远程终端 + OpenSSH 兼容设置 -->
               <Border Style="{StaticResource InsetGroupCardStyle}" Padding="16,14">
                 <StackPanel>
                   <DockPanel>
-                    <WrapPanel DockPanel.Dock="Right" VerticalAlignment="Center">
-                      <Button Content="启用" Style="{StaticResource CompactPillButtonStyle}" Click="EnableOpenSsh_Click" Margin="0,0,6,0" />
-                      <Button Content="停止" Style="{StaticResource CompactPillButtonStyle}" Click="DisableOpenSsh_Click" />
-                    </WrapPanel>
-                    <TextBlock Text="OpenSSH 远端终端" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    <Button DockPanel.Dock="Right" Content="刷新" Style="{StaticResource CompactPillButtonStyle}" Click="RefreshTerminalSessions_Click" Margin="8,0,0,0" />
+                    <TextBlock Text="远程终端会话" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
                   </DockPanel>
-                  <TextBlock x:Name="SshTerminalStatusText" Text="Checking the Windows terminal service…" Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,11" />
-                  <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,0,0,11" />
-                  <TextBlock Text="默认登录账户与端口" FontSize="12" Foreground="{DynamicResource SubtleBrush}" Margin="0,0,0,6" />
-                  <WrapPanel VerticalAlignment="Center">
-                    <TextBox x:Name="SshUsernameBox" Width="136" MinHeight="31" Padding="10,4" Margin="0,0,6,4" ToolTip="Windows SSH 账户名" />
-                    <TextBox x:Name="SshPortBox" Width="64" MinHeight="31" Padding="10,4" Margin="0,0,8,4" FontFamily="Cascadia Mono, Consolas" ToolTip="SSH 端口" />
-                    <Button Content="保存" Style="{StaticResource PrimaryCompactPillStyle}" Click="SaveSshDefaults_Click" Margin="0,0,0,4" />
-                  </WrapPanel>
+                  <TextBlock Text="已配对客户端可直接开启零配置远程终端（支持标准与管理员模式），并支持在本机同步打开终端窗口。关闭本机窗口仅断开查看，不会中断远端会话。"
+                             Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,6" />
+                  <TextBlock x:Name="RemoteTerminalSummaryText" Text="正在读取远程终端会话…" Foreground="{DynamicResource SubtleBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,8" />
+                  <TextBlock x:Name="RemoteTerminalEmptyText"
+                             Text="当前没有远程终端会话。从已配对客户端进入远程终端后，运行中与历史会话会显示在这里。"
+                             Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,8" />
+                  <ItemsControl x:Name="RemoteTerminalSessionsList" Margin="0,0,0,8">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate>
+                        <Border Background="#CCFFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="10,8" Margin="0,0,0,6">
+                          <Grid>
+                            <Grid.ColumnDefinitions>
+                              <ColumnDefinition Width="*" />
+                              <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Margin="0,0,10,0">
+                              <WrapPanel VerticalAlignment="Center">
+                                <TextBlock Text="{Binding ShortIdLabel}" FontWeight="SemiBold" Margin="0,0,6,0" />
+                                <TextBlock Text="{Binding Title}" FontWeight="SemiBold" Margin="0,0,6,0" />
+                                <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="6" Padding="5,1" Margin="0,0,4,0">
+                                  <TextBlock Text="{Binding ModeLabel}" FontSize="11" />
+                                </Border>
+                                <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="6" Padding="5,1">
+                                  <TextBlock Text="{Binding StatusLabel}" FontSize="11" />
+                                </Border>
+                              </WrapPanel>
+                              <TextBlock Text="{Binding MetaSummary}" Foreground="{DynamicResource MutedBrush}" FontSize="11.5" Margin="0,3,0,0" TextWrapping="Wrap" />
+                              <TextBlock Text="{Binding Preview}" Visibility="{Binding PreviewVisibility}" Foreground="{DynamicResource MutedBrush}" FontFamily="Cascadia Mono, Consolas" FontSize="11" Margin="0,3,0,0" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                            <WrapPanel Grid.Column="1" VerticalAlignment="Center">
+                              <Button Content="打开窗口" Tag="{Binding Id}" Visibility="{Binding OpenWindowVisibility}" Style="{StaticResource CompactPillButtonStyle}" Click="OpenTerminalWindow_Click" Margin="0,0,6,0" />
+                              <Button Content="结束" Tag="{Binding Id}" Visibility="{Binding TerminateVisibility}" Style="{StaticResource CompactPillButtonStyle}" Click="TerminateTerminalSession_Click" />
+                              <Button Content="删除记录" Tag="{Binding Id}" Visibility="{Binding RemoveHistoryVisibility}" Style="{StaticResource CompactPillButtonStyle}" Click="RemoveTerminalHistory_Click" />
+                            </WrapPanel>
+                          </Grid>
+                        </Border>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                  <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,4,0,8" />
+                  <Expander Header="传统 OpenSSH 兼容设置（可选）" IsExpanded="False">
+                    <StackPanel Margin="0,8,0,0">
+                      <DockPanel>
+                        <WrapPanel DockPanel.Dock="Right" VerticalAlignment="Center">
+                          <Button Content="启用" Style="{StaticResource CompactPillButtonStyle}" Click="EnableOpenSsh_Click" Margin="0,0,6,0" />
+                          <Button Content="停止" Style="{StaticResource CompactPillButtonStyle}" Click="DisableOpenSsh_Click" />
+                        </WrapPanel>
+                        <TextBlock Text="OpenSSH 远端终端" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+                      </DockPanel>
+                      <TextBlock x:Name="SshTerminalStatusText" Text="Checking the Windows terminal service…" Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,8" />
+                      <TextBlock Text="默认登录账户与端口" FontSize="12" Foreground="{DynamicResource SubtleBrush}" Margin="0,0,0,6" />
+                      <WrapPanel VerticalAlignment="Center">
+                        <TextBox x:Name="SshUsernameBox" Width="136" MinHeight="31" Padding="10,4" Margin="0,0,6,4" ToolTip="Windows SSH 账户名" />
+                        <TextBox x:Name="SshPortBox" Width="64" MinHeight="31" Padding="10,4" Margin="0,0,8,4" FontFamily="Cascadia Mono, Consolas" ToolTip="SSH 端口" />
+                        <Button Content="保存" Style="{StaticResource PrimaryCompactPillStyle}" Click="SaveSshDefaults_Click" Margin="0,0,0,4" />
+                      </WrapPanel>
+                    </StackPanel>
+                  </Expander>
                 </StackPanel>
               </Border>
             </art:ResponsiveColumns>

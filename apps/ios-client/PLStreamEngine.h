@@ -37,6 +37,7 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
 void PLStopRustSession(void);
 void PLUpdateRustFrameRate(int fps);
 void PLSendPiuLinkControl(int op, int value);
+int PLGetPiuLinkControlAck(int op);
 void PLInterruptRustSession(void);
 bool PLPollRustVideoFrame(VIDEO_FRAME_HANDLE *handle, PDECODE_UNIT *unit);
 void PLCompleteRustVideoFrame(VIDEO_FRAME_HANDLE handle, int status);

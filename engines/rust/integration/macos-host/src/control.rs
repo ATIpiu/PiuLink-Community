@@ -653,6 +653,14 @@ fn serve(
                                         .map_err(io::Error::other)?;
                                     host.flush();
                                 }
+                                (6, 0 | 1) => {
+                                    let seq = take_server_seq()?;
+                                    let ack = piulink_ack_record(key, seq, 6, 0)?;
+                                    host.peer_mut(peer)
+                                        .send(0, &Packet::reliable(ack.as_slice()))
+                                        .map_err(io::Error::other)?;
+                                    host.flush();
+                                }
                                 _ => {}
                             }
                         }

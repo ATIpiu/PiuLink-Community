@@ -50,6 +50,10 @@ try
     }
     switch (args)
     {
+        case ["terminal-helper", ..]:
+            return await TerminalCliCommands.RunHelperAsync(args, token);
+        case ["terminal-attach", ..]:
+            return await TerminalCliCommands.RunAttachAsync(args, token);
         case ["-h" or "--help" or "help"]:
             Console.WriteLine(help);
             return 0;
