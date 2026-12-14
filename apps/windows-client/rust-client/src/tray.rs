@@ -13,11 +13,11 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW, IsIconic, LoadIconW,
-    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow,
-    TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE,
-    LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION,
+    IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 
 const WM_TRAY_ICON: u32 = WM_APP + 42;
@@ -29,6 +29,7 @@ const TRAY_ICON_ID: u32 = 1;
 static STARTED: OnceLock<()> = OnceLock::new();
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub(crate) fn start() {
     if std::env::var_os("PIULINK_MATTE_SMOKE").is_some() {
@@ -79,20 +80,17 @@ pub(crate) fn show_main_window(open_host: bool) {
 
 fn close_main_window() {
     EXIT_REQUESTED.store(true, Ordering::Release);
-    let mut target: HWND = null_mut();
-    unsafe {
-        EnumWindows(
-            Some(find_main_window),
-            (&mut target as *mut HWND) as isize,
-        );
-    }
-    if !target.is_null() {
+    let raw = TRAY_HWND.swap(0, Ordering::AcqRel);
+    if raw != 0 {
         unsafe {
-            PostMessageW(target, WM_CLOSE, 0, 0);
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = raw as HWND;
+            nid.uID = TRAY_ICON_ID;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
         }
-    } else {
-        std::process::exit(0);
     }
+    std::process::exit(0);
 }
 
 fn run_tray_loop() {
@@ -133,19 +131,17 @@ fn run_tray_loop() {
             return;
         }
         TRAY_HWND.store(hwnd as isize, Ordering::Release);
+        let tb_msg = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
+        TASKBAR_CREATED_MSG.store(tb_msg, Ordering::Release);
 
         let (icon, owned_icon) = load_tray_icon();
-        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = TRAY_ICON_ID;
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAY_ICON;
-        nid.hIcon = icon;
-        let tip = to_wide("PiuLink");
-        let copy_len = tip.len().min(nid.szTip.len());
-        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
-        Shell_NotifyIconW(NIM_ADD, &nid);
+        let nid = build_notify_data(hwnd, icon);
+        for _ in 0..5 {
+            if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -167,6 +163,16 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+    if tb_msg != 0 && msg == tb_msg {
+        let (icon, owned) = load_tray_icon();
+        let nid = build_notify_data(hwnd, icon);
+        Shell_NotifyIconW(NIM_ADD, &nid);
+        if owned && !icon.is_null() {
+            DestroyIcon(icon);
+        }
+        return 0;
+    }
     match msg {
         WM_TRAY_ICON => {
             let event = (lparam as u32) & 0xFFFF;
@@ -224,6 +230,20 @@ unsafe fn show_context_menu(hwnd: HWND) {
     );
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+}
+
+unsafe fn build_notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_ID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY_ICON;
+    nid.hIcon = icon;
+    let tip = to_wide("PiuLink");
+    let copy_len = tip.len().min(nid.szTip.len());
+    nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+    nid
 }
 
 unsafe fn load_tray_icon() -> (HICON, bool) {

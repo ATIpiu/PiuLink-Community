@@ -25,7 +25,7 @@
  
 @@ -540,6 +548,30 @@
      tabs.layer.borderWidth = 1;
-     tabs.layer.borderColor = PLStreamColor(0x455D64, 1).CGColor;
+     tabs.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
  
 +    _streamMenuCompactExit = [self streamMenuButton:@"" symbol:@"rectangle.portrait.and.arrow.right"
 +                                             action:@selector(endStreamFromMenu)];

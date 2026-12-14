@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use dioxus::desktop::tao::platform::windows::WindowExtWindows;
 use dioxus::desktop::tao::window::{Icon as TaoIcon, Theme};
-use dioxus::desktop::{window, Config, LogicalSize, WindowBuilder};
+use dioxus::desktop::{window, Config, LogicalSize, WindowBuilder, WindowCloseBehaviour};
 use dioxus::prelude::*;
 use tokio::sync::mpsc as tokio_mpsc;
 use zeroize::{Zeroize, Zeroizing};
@@ -1640,13 +1640,16 @@ pub fn run_matte_window() {
         .join("WebView2");
     let _ = std::fs::create_dir_all(&data_dir);
 
+    let mut cfg = Config::new()
+        .with_data_directory(data_dir)
+        .with_menu(None)
+        .with_window(wb);
+    if std::env::var_os("PIULINK_MATTE_SMOKE").is_none() {
+        cfg = cfg.with_close_behaviour(WindowCloseBehaviour::LastWindowHides);
+    }
+
     dioxus::LaunchBuilder::desktop()
-        .with_cfg(
-            Config::new()
-                .with_data_directory(data_dir)
-                .with_menu(None)
-                .with_window(wb),
-        )
+        .with_cfg(cfg)
         .launch(App);
     crate::tray::stop();
 }
@@ -3384,8 +3387,7 @@ fn App() -> Element {
                                     class: "p-icon-button",
                                     "aria-label": "关闭",
                                     onclick: move |_| {
-                                        let hide_to_tray = state.read().local_host.silent_start
-                                            && std::env::var_os("PIULINK_MATTE_SMOKE").is_none()
+                                        let hide_to_tray = std::env::var_os("PIULINK_MATTE_SMOKE").is_none()
                                             && !crate::tray::exit_requested();
                                         if hide_to_tray {
                                             unsafe {
