@@ -483,7 +483,7 @@ fn enroll_device_access(
         serde_json::from_str(&prompt["Device access approval ".len()..]).unwrap();
     let approval_id = approval["id"].as_str().unwrap();
     let req = Uuid::new_v4();
-    host.send(&format!("device-access-decide {req} {approval_id} trust"));
+    host.send(&format!("device-access-decide {req} {approval_id} once"));
     let reply_prefix = format!("Device access reply {req} ");
     let cmd_reply: Value =
         serde_json::from_str(&host.line(&reply_prefix)[reply_prefix.len()..]).unwrap();
@@ -491,7 +491,7 @@ fn enroll_device_access(
 
     let reply = read_access_frame(&mut tls_stream);
     assert_eq!(reply["status"], "Authorized");
-    assert_eq!(reply["method"], "trusted");
+    assert_eq!(reply["method"], "once");
     let permit = reply["launchPermit"].as_str().unwrap().to_owned();
     let host_cert = capture.0.lock().unwrap().take().unwrap();
     (host_cert, permit)

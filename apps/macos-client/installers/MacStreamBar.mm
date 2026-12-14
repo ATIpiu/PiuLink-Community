@@ -813,7 +813,6 @@ static void plRevealCursorForChrome();
 @property(nonatomic, assign) BOOL fullscreenTransitionInFlight;
 @property(nonatomic, assign) CFAbsoluteTime fullscreenTransitionDeadline;
 @property(nonatomic, assign) BOOL menuCurrentlyOpen;
-@property(nonatomic, assign) BOOL fullscreenTransitionInFlight;
 @property(nonatomic, assign) BOOL pendingCompactAfterExitFullscreen;
 @property(nonatomic, assign) BOOL chromeCursorOverride;
 @property(nonatomic, assign) CFAbsoluteTime capsuleRevealUntil;

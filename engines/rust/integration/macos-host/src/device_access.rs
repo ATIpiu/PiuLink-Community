@@ -1575,38 +1575,42 @@ mod tests {
         };
 
         let pending = request();
-        assert!(pending.can_trust);
+        assert!(!pending.can_trust);
         assert_eq!(pending.name, "Mac 客户端");
         assert!(is_token(&pending.fingerprint));
+        let fingerprint = pending.fingerprint.clone();
         let grant = enrollment(host.decide(pending, Decision::Once).unwrap());
         let once = host.enroll(grant, |_| Ok(())).unwrap();
         assert_eq!(once.method, Some("once"));
 
         rejected(host.decide(request(), Decision::Deny).unwrap(), "Declined");
-        let expired = request();
+        rejected(host.decide(request(), Decision::Trust).unwrap(), "Declined");
+        let persistent = request();
         host.state
             .lock()
             .unwrap()
             .entries
-            .get_mut(&expired.id)
+            .get_mut(&persistent.id)
             .unwrap()
             .expires = Instant::now();
+        assert!(host.approval_pending(&persistent));
+        host.clear_pending();
         rejected(
-            host.decide(expired, Decision::Trust).unwrap(),
-            "ApprovalTimedOut",
+            host.decide(persistent, Decision::Once).unwrap(),
+            "ApprovalInterrupted",
         );
 
-        let grant = enrollment(host.decide(request(), Decision::Trust).unwrap());
-        let trusted = host.enroll(grant, |_| Ok(())).unwrap();
-        assert_eq!(trusted.method, Some("trusted"));
+        host.configure(true, Some("TrustPass-1")).unwrap();
+        let grant = enrollment(host.decide(request(), Decision::Once).unwrap());
+        let enrolled = host.enroll(grant, |_| Ok(())).unwrap();
+        assert_eq!(enrolled.method, Some("once"));
+        host.grant_trust(&fingerprint).unwrap();
         let reloaded = Authority::open(profile.path(), b"owner host").unwrap();
         let challenge = reloaded.begin(client, true).unwrap();
         let proof = key.proof(&reloaded, &challenge, client, None, false);
         let grant = enrollment(reloaded.evaluate(&challenge, proof).unwrap());
-        assert_eq!(
-            reloaded.enroll(grant, |_| Ok(())).unwrap().method,
-            Some("trusted")
-        );
+        let trusted = reloaded.enroll(grant, |_| Ok(())).unwrap();
+        assert_eq!(trusted.method, Some("trusted"));
         drop(reloaded);
 
         host.revoke(client.owner).unwrap();
@@ -1628,7 +1632,7 @@ mod tests {
     fn revoking_remembered_trust_clears_grants_without_erasing_the_certificate_binding() {
         let profile = tempfile::tempdir().unwrap();
         let host = Authority::open(profile.path(), b"trust fixture").unwrap();
-        host.configure(true, None).unwrap();
+        host.configure(true, Some("TrustPass-1")).unwrap();
         let client = channel(6, "192.168.1.10");
         let other = channel(7, "192.168.1.11");
         let key = Signer::new();
@@ -1638,9 +1642,10 @@ mod tests {
             let proof = signer.proof(&host, &request, channel, None, true);
             let allow = approval(host.evaluate(&request, proof).unwrap());
             let fingerprint = allow.fingerprint.clone();
-            let enrolled = enrollment(host.decide(allow, Decision::Trust).unwrap());
+            let enrolled = enrollment(host.decide(allow, Decision::Once).unwrap());
             let reply = host.enroll(enrolled, |_| Ok(())).unwrap();
-            assert_eq!(reply.method, Some("trusted"));
+            assert_eq!(reply.method, Some("once"));
+            host.grant_trust(&fingerprint).unwrap();
             (fingerprint, reply.launch_permit.unwrap())
         };
         let (fingerprint, permit) = remember(client, &key);
@@ -1717,8 +1722,11 @@ mod tests {
             approval(host.evaluate(&challenge, proof).unwrap())
         };
 
-        let grant = enrollment(host.decide(request(client, &key), Decision::Trust).unwrap());
+        let allow = request(client, &key);
+        let fingerprint = allow.fingerprint.clone();
+        let grant = enrollment(host.decide(allow, Decision::Once).unwrap());
         let enrolled = host.enroll(grant, |_| Ok(())).unwrap();
+        host.grant_trust(&fingerprint).unwrap();
         let permit = enrolled.launch_permit.unwrap();
         let lease = Uuid::new_v4();
         assert!(host.reserve(&permit, client, lease));
@@ -1789,7 +1797,7 @@ mod tests {
                     )
                     .unwrap(),
                 ),
-                Decision::Trust,
+                Decision::Once,
             )
             .unwrap(),
         );
@@ -1827,7 +1835,7 @@ mod tests {
         host.configure(true, Some("second-pass")).unwrap();
         rejected(
             host.decide(request, Decision::Once).unwrap(),
-            "ApprovalTimedOut",
+            "ApprovalInterrupted",
         );
 
         let now = Instant::now();
@@ -1863,7 +1871,7 @@ mod tests {
             host.evaluate(&challenge, key.proof(&host, &challenge, client, None, true))
                 .unwrap(),
         );
-        let grant = enrollment(host.decide(request, Decision::Trust).unwrap());
+        let grant = enrollment(host.decide(request, Decision::Once).unwrap());
         assert!(host
             .enroll(grant, |_| anyhow::bail!("fixture registration failed"))
             .is_err());
@@ -2077,8 +2085,10 @@ mod tests {
                 )
                 .unwrap(),
         );
-        let grant = enrollment(reopened.decide(allow, Decision::Trust).unwrap());
-        assert_eq!(reopened.enroll(grant, |_| Ok(())).unwrap().method, Some("trusted"));
+        let fingerprint = allow.fingerprint.clone();
+        let grant = enrollment(reopened.decide(allow, Decision::Once).unwrap());
+        assert_eq!(reopened.enroll(grant, |_| Ok(())).unwrap().method, Some("once"));
+        reopened.grant_trust(&fingerprint).unwrap();
 
         // Same key with rotated TLS cert must reject passwordless connect, then rebind with password.
         let drift = reopened.begin(second, true).unwrap();
