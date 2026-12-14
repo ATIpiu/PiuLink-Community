@@ -1140,6 +1140,9 @@ tokio::task::yield_now().await;
                     Some(PeerSignalEvent::Hello(h)) => {
                         let first_hello = remote_hello.is_none();
                         for c in &h.candidates {
+                            if !crate::net_iface::usable(c.addr.ip()) {
+                                continue;
+                            }
                             remote_cand_kinds.insert(c.addr, c.kind);
                             remote_cands.push(c.clone());
                             if c.kind != CandidateKind::LanV4
@@ -1200,6 +1203,9 @@ tokio::task::yield_now().await;
                     }
                     Some(PeerSignalEvent::Candidates(cands)) => {
                         for c in cands.candidates {
+                            if !crate::net_iface::usable(c.addr.ip()) {
+                                continue;
+                            }
                             remote_cand_kinds.insert(c.addr, c.kind);
                             remote_cands.push(c.clone());
                             if c.kind != CandidateKind::LanV4

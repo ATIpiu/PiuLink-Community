@@ -1372,6 +1372,7 @@ internal sealed class MacHostRuntime : IDisposable
                         or NetworkInterfaceType.GigabitEthernet or NetworkInterfaceType.FastEthernetT
                         or NetworkInterfaceType.FastEthernetFx)))
                 .Where(entry => !IPAddress.IsLoopback(entry.Address) &&
+                    !IsClashTunIPv4(entry.Address) &&
                     (entry.Address.AddressFamily == AddressFamily.InterNetwork ||
                      entry.Address.AddressFamily == AddressFamily.InterNetworkV6 &&
                      !entry.Address.IsIPv6LinkLocal && !entry.Address.IsIPv6Multicast))
@@ -1394,6 +1395,13 @@ internal sealed class MacHostRuntime : IDisposable
                 all.Except(preferred).Select(address => address.ToString()).ToArray());
         }
         catch (NetworkInformationException) { return ([], []); }
+    }
+
+    private static bool IsClashTunIPv4(IPAddress address)
+    {
+        if (address.AddressFamily != AddressFamily.InterNetwork) return false;
+        var bytes = address.GetAddressBytes();
+        return bytes[0] == 198 && (bytes[1] & 0xFE) == 18;
     }
 
     private static string TruncateHostName(string raw)

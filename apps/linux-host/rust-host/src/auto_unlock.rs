@@ -277,3 +277,128 @@ pub fn detect_graphical_session_id() -> Option<String> {
         .map(|s| s.trim().to_string())
         .filter(|id| is_valid_session_id(id))
 }
+
+fn run_short_command(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut pipe) = stdout {
+            let _ = pipe.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = reader.join().unwrap_or_default();
+                return if status.success() { Some(out) } else { None };
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+}
+
+/// Probes the live Linux session lock state via `loginctl show-session -p LockedHint`
+/// and falls back to D-Bus screensaver `GetActive` probes (`gdbus`).
+/// Mirrors `LinuxAutoUnlock.cs:IsScreenLocked`.
+pub fn is_screen_locked() -> bool {
+    if let Some(session_id) = detect_graphical_session_id() {
+        if let Ok(plan) = plan_loginctl_lock_query(&session_id) {
+            let arg_refs: Vec<&str> = plan.args.iter().map(String::as_str).collect();
+            if let Some(out) = run_short_command(&plan.program, &arg_refs, Duration::from_secs(1)) {
+                if let Some(locked) = parse_locked_hint(&out) {
+                    return locked;
+                }
+            }
+        }
+    }
+
+    const SCREENSAVERS: &[(&str, &str)] = &[
+        ("org.freedesktop.ScreenSaver", "/ScreenSaver"),
+        ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"),
+        ("org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver"),
+        ("org.mate.ScreenSaver", "/org/mate/ScreenSaver"),
+        ("org.xfce.ScreenSaver", "/org/xfce/ScreenSaver"),
+    ];
+    for (dest, path) in SCREENSAVERS {
+        let method = format!("{dest}.GetActive");
+        let args = [
+            "call",
+            "--session",
+            "--dest",
+            dest,
+            "--object-path",
+            path,
+            "--method",
+            &method,
+        ];
+        if let Some(out) = run_short_command("gdbus", &args, Duration::from_secs(1)) {
+            if parse_gdbus_screensaver_active(&out) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Triggers an asynchronous session unlock attempt guarded by `AutoUnlockController`
+/// (10-second cooldown, credential validation, zeroized credential memory).
+pub fn trigger_unlock(
+    controller: &std::sync::Arc<std::sync::Mutex<AutoUnlockController>>,
+    credential: &str,
+    locked_override: Option<bool>,
+) -> UnlockTriggerStatus {
+    let locked = locked_override.unwrap_or_else(is_screen_locked);
+    let session_id = detect_graphical_session_id();
+    let reauth_available = session_id.is_some();
+
+    let status = {
+        let mut guard = controller.lock().unwrap_or_else(|e| e.into_inner());
+        guard.evaluate_trigger(credential, locked, reauth_available, Instant::now())
+    };
+    if status != UnlockTriggerStatus::Started {
+        return status;
+    }
+
+    let secret = zeroize::Zeroizing::new(credential.as_bytes().to_vec());
+    let ctrl_ref = controller.clone();
+    let target_session = session_id.unwrap_or_default();
+    let spawned = std::thread::Builder::new()
+        .name("piulink-linux-auto-unlock".to_string())
+        .spawn(move || {
+            let _secret = secret;
+            if let Ok(plan) = plan_loginctl_unlock(&target_session) {
+                let arg_refs: Vec<&str> = plan.args.iter().map(String::as_str).collect();
+                let _ = run_short_command(&plan.program, &arg_refs, Duration::from_secs(3));
+            }
+            if let Ok(mut guard) = ctrl_ref.lock() {
+                guard.finish_attempt();
+            }
+        });
+
+    if spawned.is_err() {
+        if let Ok(mut guard) = controller.lock() {
+            guard.finish_attempt();
+        }
+        return UnlockTriggerStatus::Unavailable;
+    }
+    UnlockTriggerStatus::Started
+}

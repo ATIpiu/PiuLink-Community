@@ -28,6 +28,8 @@ pub struct HostPreferences {
     pub exclusive_display: bool,
     #[serde(default = "default_true")]
     pub smart_display: bool,
+    #[serde(default)]
+    pub static_low_hz: bool,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default)]
@@ -53,6 +55,7 @@ impl Default for HostPreferences {
             session_guardian: true,
             exclusive_display: false,
             smart_display: true,
+            static_low_hz: false,
             language: default_language(),
             public_enabled: false,
             file_inbox: default_file_inbox(),

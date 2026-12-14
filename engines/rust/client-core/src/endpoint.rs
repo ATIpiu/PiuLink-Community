@@ -76,18 +76,16 @@ impl Endpoint {
 }
 
 fn normalize_ipv6_scope(input: &str) -> String {
+    #[cfg(unix)]
     if let Some((ip, scope)) = input.split_once('%') {
         if !scope.bytes().all(|b| b.is_ascii_digit()) {
-            #[cfg(unix)]
-            {
-                if resolve_unix_ifname(scope).is_none() {
-                    if let Some(decoded) = scope.strip_prefix("25") {
-                        if !decoded.is_empty()
-                            && !decoded.bytes().all(|b| b.is_ascii_digit())
-                            && resolve_unix_ifname(decoded).is_some()
-                        {
-                            return format!("{ip}%{decoded}");
-                        }
+            if resolve_unix_ifname(scope).is_none() {
+                if let Some(decoded) = scope.strip_prefix("25") {
+                    if !decoded.is_empty()
+                        && !decoded.bytes().all(|b| b.is_ascii_digit())
+                        && resolve_unix_ifname(decoded).is_some()
+                    {
+                        return format!("{ip}%{decoded}");
                     }
                 }
             }

@@ -9,7 +9,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{
-        ring::default_provider, verify_tls12_signature, verify_tls13_signature,
+        verify_tls12_signature, verify_tls13_signature,
         WebPkiSupportedAlgorithms,
     },
     pki_types::{CertificateDer, ServerName, UnixTime},
@@ -193,7 +193,8 @@ impl AuthClient {
         let key = rustls_pemfile::private_key(&mut credentials.private_key.as_slice())
             .map_err(|_| "本机串流密钥无效。")?
             .ok_or("本机串流密钥缺失。")?;
-        let provider = Arc::new(default_provider());
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let peer = Arc::new(KeyPin {
             pin: pin.clone(),
             algorithms: provider.signature_verification_algorithms,
@@ -493,7 +494,8 @@ mod tests {
         assert!(certificate_key(&malformed).is_err());
         let verifier = KeyPin {
             pin: expected,
-            algorithms: default_provider().signature_verification_algorithms,
+            #[allow(deprecated)]
+            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
         };
         let dns = ServerName::try_from("localhost").unwrap();
         let now = UnixTime::now();
@@ -549,7 +551,8 @@ mod tests {
         let private = rustls_pemfile::private_key(&mut host.signing_key.serialize_pem().as_bytes())
             .unwrap()
             .unwrap();
-        let server = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        #[allow(deprecated)]
+        let server = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
@@ -590,7 +593,8 @@ mod tests {
                 assert_eq!(public.len(), 91);
                 let point = &public[public.len() - 65..];
                 assert_eq!(point[0], 4);
-                let algorithms = default_provider().signature_verification_algorithms;
+                #[allow(deprecated)]
+        let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
                 let (_, verification) = algorithms
                     .mapping
                     .iter()

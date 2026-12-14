@@ -22,10 +22,16 @@ internal static class MacNetworkWake
         .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses
             .Select(address => new { adapter.Name, address.Address, Mac = NormalizeAddress(adapter.GetPhysicalAddress().ToString()) }))
         .Where(row => row.Address.AddressFamily == AddressFamily.InterNetwork &&
-            !IPAddress.IsLoopback(row.Address) && row.Mac != null)
+            !IPAddress.IsLoopback(row.Address) && !IsNonRoutableVirtualIPv4(row.Address) && row.Mac != null)
         .Select(row => new Adapter(row.Name, row.Address, row.Mac!))
         .Distinct()
         .ToArray();
+
+    private static bool IsNonRoutableVirtualIPv4(IPAddress address)
+    {
+        var bytes = address.GetAddressBytes();
+        return (bytes[0] == 169 && bytes[1] == 254) || (bytes[0] == 198 && (bytes[1] & 0xFE) == 18);
+    }
 
     internal static bool? ParseActiveSetting(string output)
     {

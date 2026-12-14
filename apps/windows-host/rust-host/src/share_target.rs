@@ -64,7 +64,21 @@ fn run() -> Result<()> {
             std::io::stdin().read_to_string(&mut text)?;
             let id = shared_text::create_shared_text(&text)?;
             let path = shared_text::path_for(id);
-            println!("{} {}", id, path.display());
+            if stage_only {
+                println!("{} {}", id, path.display());
+                return Ok(());
+            }
+            if let Some(host) = host_executable_beside() {
+                let status = Command::new(host)
+                    .args(["--send-shared-text", &id.to_string()])
+                    .status()?;
+                if !status.success() {
+                    shared_text::delete_shared_text(id);
+                    bail!("PiuLink.Host.exe failed to accept shared text");
+                }
+            } else {
+                println!("{} {}", id, path.display());
+            }
         }
         "--file" => {
             let files: Vec<&String> = args.iter().skip(1).filter(|a| *a != "--stage-only").collect();

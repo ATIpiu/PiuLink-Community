@@ -4809,8 +4809,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "hmac 0.12.1",
  "rand 0.8.8",
  "rcgen 0.14.12",
+ "rsa 0.9.10",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
@@ -4819,6 +4821,7 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "time",
+ "ureq",
  "uuid",
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -4849,14 +4852,17 @@ dependencies = [
  "piulink-client-app",
  "rand 0.8.8",
  "rcgen 0.14.12",
+ "rsa 0.9.10",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "ureq",
  "uuid",
  "x509-parser 0.18.1",
+ "zeroize",
 ]
 
 [[package]]

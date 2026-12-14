@@ -38,6 +38,7 @@ $hostBinaryMap = @(
     [ordered]@{ Source = 'piulink-stream-service.exe'; Staged = 'piulink-stream-service.exe'; Role = 'stream-service' }
     [ordered]@{ Source = 'piulink-dxgi-sdr.exe';       Staged = 'piulink-dxgi-sdr.exe';       Role = 'dxgi-sdr' }
     [ordered]@{ Source = 'piulink-web-host.exe';       Staged = 'piulink-web-host.exe';       Role = 'web-host' }
+    [ordered]@{ Source = 'piulink-direct.exe';         Staged = 'piulink-direct.exe';         Role = 'direct-tunnel' }
 )
 
 function Get-NormalizedRelativePath {
@@ -115,8 +116,10 @@ function Verify-StageManifest {
 
 if (-not $SkipBuild) {
     $cargoArgs = @('build', '-p', 'piulink-windows-host', '-p', 'piulink-stream-host', '-p', 'piulink-web-host')
+    $directCargoArgs = @('build', '-p', 'piulink-tunnel', '--bin', 'piulink-direct')
     if ($Profile -eq 'release') {
         $cargoArgs += '--release'
+        $directCargoArgs += '--release'
     }
     Write-Host "Building pure-Rust Windows Host packages ($Profile): cargo $($cargoArgs -join ' ')"
     Push-Location -LiteralPath $repoRoot
@@ -124,6 +127,11 @@ if (-not $SkipBuild) {
         & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE."
+        }
+        Write-Host "Building piulink-direct sidecar ($Profile): cargo $($directCargoArgs -join ' ')"
+        & cargo @directCargoArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build piulink-direct failed with exit code $LASTEXITCODE."
         }
     } finally {
         Pop-Location
@@ -185,6 +193,19 @@ $vcRuntimeItem = Get-Item -LiteralPath $vcRuntimeDest
 $vcRuntimeHash = (Get-FileHash -LiteralPath $vcRuntimeDest -Algorithm SHA256).Hash.ToLowerInvariant()
 $allFiles.Add([ordered]@{
     relativePath = 'VCRUNTIME140.dll'
+    sizeBytes    = [int64]$vcRuntimeItem.Length
+    sha256       = $vcRuntimeHash
+})
+
+# Also stage VCRUNTIME140.dll into engine/ so Test-HostInstaller.ps1 and engine binaries find it.
+$engineDir = Join-Path $OutputDir 'engine'
+if (-not (Test-Path -LiteralPath $engineDir -PathType Container)) {
+    $null = New-Item -ItemType Directory -Path $engineDir -Force
+}
+$engineVcRuntimeDest = Join-Path $engineDir 'VCRUNTIME140.dll'
+Copy-Item -LiteralPath $vcRuntimeSource -Destination $engineVcRuntimeDest -Force
+$allFiles.Add([ordered]@{
+    relativePath = 'engine/VCRUNTIME140.dll'
     sizeBytes    = [int64]$vcRuntimeItem.Length
     sha256       = $vcRuntimeHash
 })

@@ -16,15 +16,25 @@
 //!   - `POST /v1/displays/lease` -> requires paired TLS (or `--allow-insecure-loopback` on loopback)
 //!   - `GET /v1/lock-state` -> requires paired TLS (or `--allow-insecure-loopback` on loopback)
 
+use crate::auto_unlock::{
+    is_screen_locked, is_valid_credential, trigger_unlock, AutoUnlockController,
+};
+use crate::direct_invite::is_clash_fake_ipv4;
 use crate::display::{
     build_companion_inventory, validate_selection, DisplayRestoreJournal, LinuxDisplay,
 };
 use crate::host_state::{
     compute_cert_sha256_fingerprint, compute_spki_sha256_fingerprint, generate_host_tls_identity,
+    HostStateData, PairedDevice, FILE_TRANSFER_PORT,
 };
+use crate::microphone::MicrophoneManager;
 use crate::ssh_approval::{compute_openssh_fingerprint, SshApprovalManager};
 use anyhow::{anyhow, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use piulink_client_app::DisplaySelectionRequest;
+use rand::RngCore;
+use zeroize::Zeroize;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::CryptoProvider;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -203,11 +213,16 @@ pub struct CompanionServerConfig {
     pub display_journal_path: Option<PathBuf>,
     pub ssh_pending_path: Option<PathBuf>,
     pub ssh_authorized_keys_path: Option<PathBuf>,
+    pub microphone_state_path: Option<PathBuf>,
+    pub host_state_path: Option<PathBuf>,
 }
 
 type LeaseCell = Arc<Mutex<Option<ActiveDisplayLease>>>;
 type DisplayRefresher = Arc<dyn Fn() -> Vec<LinuxDisplay> + Send + Sync>;
 type DisplayRefresherCell = Arc<RwLock<Option<DisplayRefresher>>>;
+type LockStateProbe = Arc<dyn Fn() -> bool + Send + Sync>;
+type LockStateProbeCell = Arc<RwLock<Option<LockStateProbe>>>;
+type UnlockControllerCell = Arc<Mutex<AutoUnlockController>>;
 
 /// Custom `rustls` client certificate verifier that requests an optional client
 /// certificate, verifies that any presented certificate is valid X.509 DER and
@@ -516,6 +531,7 @@ pub struct CompanionServer {
     active_connections: Arc<AtomicUsize>,
     state: Arc<RwLock<CompanionServerConfig>>,
     display_refresher: DisplayRefresherCell,
+    lock_state_probe: LockStateProbeCell,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -694,6 +710,10 @@ impl CompanionServer {
         let state_ref = state.clone();
         let display_refresher: DisplayRefresherCell = Arc::new(RwLock::new(None));
         let refresher_ref = display_refresher.clone();
+        let lock_state_probe: LockStateProbeCell = Arc::new(RwLock::new(None));
+        let lock_probe_ref = lock_state_probe.clone();
+        let unlock_controller: UnlockControllerCell =
+            Arc::new(Mutex::new(AutoUnlockController::default()));
 
         let thread = thread::spawn(move || {
             let _alive_guard = AliveGuard { alive: alive_flag };
@@ -715,13 +735,23 @@ impl CompanionServer {
                         let tls = tls_config.clone();
                         let leases = lease_cell.clone();
                         let refresher = refresher_ref.clone();
+                        let lock_probe = lock_probe_ref.clone();
+                        let unlock_ctrl = unlock_controller.clone();
                         if thread::Builder::new()
                             .name("companion-conn".to_string())
                             .spawn(move || {
                                 let _peer_guard = peer_guard;
                                 let _guard = conn_guard;
-                                let _ =
-                                    handle_connection(stream, peer, &st, &leases, &tls, &refresher);
+                                let _ = handle_connection(
+                                    stream,
+                                    peer,
+                                    &st,
+                                    &leases,
+                                    &tls,
+                                    &refresher,
+                                    &lock_probe,
+                                    &unlock_ctrl,
+                                );
                             })
                             .is_err()
                         {
@@ -753,6 +783,7 @@ impl CompanionServer {
             active_connections,
             state,
             display_refresher,
+            lock_state_probe,
             thread: Some(thread),
         })
     }
@@ -781,6 +812,12 @@ impl CompanionServer {
     ) {
         if let Ok(mut guard) = self.display_refresher.write() {
             *guard = Some(Arc::new(refresher));
+        }
+    }
+
+    pub fn set_lock_state_probe(&self, probe: impl Fn() -> bool + Send + Sync + 'static) {
+        if let Ok(mut guard) = self.lock_state_probe.write() {
+            *guard = Some(Arc::new(probe));
         }
     }
 
@@ -839,6 +876,9 @@ pub fn is_local(peer: SocketAddr) -> bool {
 }
 
 fn is_local_v4(v4: Ipv4Addr) -> bool {
+    if is_clash_fake_ipv4(v4) {
+        return false;
+    }
     let octets = v4.octets();
     v4.is_loopback()
         || v4.is_private()
@@ -884,7 +924,10 @@ fn authorize_http_route_with_transport(
         ("GET", "/v1/displays")
         | ("POST", "/v1/displays/select")
         | ("POST", "/v1/displays/lease")
+        | ("POST", "/v1/displays/input-status")
+        | ("POST", "/v1/transfer/pair")
         | ("GET", "/v1/lock-state")
+        | ("POST", "/piulink/auto-unlock")
         | ("POST", "/v1/ssh/authorize") => {
             if authenticated_tls || (!is_tls && is_paired_or_dev_loopback(peer, false, snapshot)) {
                 Ok(())
@@ -930,6 +973,7 @@ fn refresh_displays_if_configured(
     fresh
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
     peer: SocketAddr,
@@ -937,6 +981,8 @@ fn handle_connection(
     leases: &LeaseCell,
     tls_config: &Arc<ServerConfig>,
     refresher: &DisplayRefresherCell,
+    lock_probe: &LockStateProbeCell,
+    unlock_ctrl: &UnlockControllerCell,
 ) -> std::io::Result<()> {
     let now = Instant::now();
     let deadline = now + REQUEST_DEADLINE;
@@ -991,6 +1037,8 @@ fn handle_connection(
                 leases,
                 tls_config,
                 refresher,
+                lock_probe,
+                unlock_ctrl,
                 preamble_deadline,
                 deadline,
             )?;
@@ -1005,6 +1053,8 @@ fn handle_connection(
                 state,
                 leases,
                 refresher,
+                lock_probe,
+                unlock_ctrl,
                 preamble_deadline,
                 deadline,
             )?;
@@ -1014,6 +1064,7 @@ fn handle_connection(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_tls_connection(
     stream: TcpStream,
     first_byte: u8,
@@ -1022,6 +1073,8 @@ fn handle_tls_connection(
     leases: &LeaseCell,
     tls_config: &Arc<ServerConfig>,
     refresher: &DisplayRefresherCell,
+    lock_probe: &LockStateProbeCell,
+    unlock_ctrl: &UnlockControllerCell,
     preamble_deadline: Instant,
     deadline: Instant,
 ) -> std::io::Result<()> {
@@ -1095,6 +1148,8 @@ fn handle_tls_connection(
                 state,
                 leases,
                 refresher,
+                lock_probe,
+                unlock_ctrl,
                 preamble_deadline,
                 deadline,
             )?;
@@ -1221,6 +1276,9 @@ pub fn handle_http_request(
     };
     let leases: LeaseCell = Arc::new(Mutex::new(None));
     let refresher: DisplayRefresherCell = Arc::new(RwLock::new(None));
+    let lock_probe: LockStateProbeCell = Arc::new(RwLock::new(None));
+    let unlock_ctrl: UnlockControllerCell =
+        Arc::new(Mutex::new(AutoUnlockController::default()));
     handle_http_request_io(
         stream,
         first_byte,
@@ -1230,11 +1288,14 @@ pub fn handle_http_request(
         &state,
         &leases,
         &refresher,
+        &lock_probe,
+        &unlock_ctrl,
         deadline,
         deadline,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_http_request_io<S: CompanionIo>(
     stream: &mut S,
     first_byte: u8,
@@ -1244,6 +1305,8 @@ fn handle_http_request_io<S: CompanionIo>(
     state: &Arc<RwLock<CompanionServerConfig>>,
     leases: &LeaseCell,
     refresher: &DisplayRefresherCell,
+    lock_probe: &LockStateProbeCell,
+    unlock_ctrl: &UnlockControllerCell,
     header_deadline: Instant,
     deadline: Instant,
 ) -> std::io::Result<()> {
@@ -1584,8 +1647,165 @@ fn handle_http_request_io<S: CompanionIo>(
             write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
         }
         ("GET", "/v1/lock-state") => {
-            let resp = serde_json::json!({ "locked": false });
+            let locked = probe_lock_state(lock_probe);
+            let resp = serde_json::json!({ "locked": locked });
             write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+        }
+        ("POST", "/piulink/auto-unlock") => {
+            const MAX_UNLOCK_BODY: usize = 1024;
+            let mut body_copy = body;
+            if body_copy.is_empty() || body_copy.len() > MAX_UNLOCK_BODY {
+                body_copy.zeroize();
+                let resp = serde_json::json!({ "status": "invalid" });
+                write_http_json(stream, 400, "Bad Request", &serde_json::to_vec(&resp).unwrap())?;
+            } else {
+                let credential = serde_json::from_slice::<serde_json::Value>(&body_copy)
+                    .ok()
+                    .and_then(|v| v.get("credential").and_then(|c| c.as_str()).map(str::to_string));
+                body_copy.zeroize();
+                match credential {
+                    Some(mut cred) if is_valid_credential(&cred) => {
+                        let locked = probe_lock_state(lock_probe);
+                        let status = trigger_unlock(unlock_ctrl, &cred, Some(locked));
+                        cred.zeroize();
+                        let resp = serde_json::json!({ "status": status.as_str() });
+                        write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+                    }
+                    other => {
+                        if let Some(mut cred) = other {
+                            cred.zeroize();
+                        }
+                        let resp = serde_json::json!({ "status": "invalid" });
+                        write_http_json(
+                            stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )?;
+                    }
+                }
+            }
+        }
+        ("POST", "/v1/transfer/pair") => {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body);
+            match parsed {
+                Ok(val) => {
+                    let transport = val.get("transport").and_then(|v| v.as_str()).unwrap_or("");
+                    if transport != "tls-v2" {
+                        let resp = serde_json::json!({ "error": "transfer_update_required" });
+                        write_http_json(
+                            stream,
+                            409,
+                            "Conflict",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )?;
+                    } else {
+                        let device_id =
+                            val.get("deviceId").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let device_name = val
+                            .get("deviceName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        let valid_id = (8..=128).contains(&device_id.len())
+                            && device_id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+                        let valid_name = (1..=80).contains(&device_name.len())
+                            && !device_name.chars().any(|c| c.is_control());
+                        if !valid_id || !valid_name {
+                            let resp = serde_json::json!({ "error": "invalid_request" });
+                            write_http_json(
+                                stream,
+                                400,
+                                "Bad Request",
+                                &serde_json::to_vec(&resp).unwrap(),
+                            )?;
+                        } else {
+                            let token = pair_transfer_peer(
+                                snapshot.host_state_path.as_deref(),
+                                owner.unwrap_or(device_id),
+                                device_id,
+                                device_name,
+                                canonical_peer_ip(peer.ip()),
+                            );
+                            let resp = serde_json::json!({
+                                "status": "ready",
+                                "token": token,
+                                "port": FILE_TRANSFER_PORT,
+                            });
+                            write_http_json(
+                                stream,
+                                200,
+                                "OK",
+                                &serde_json::to_vec(&resp).unwrap(),
+                            )?;
+                        }
+                    }
+                }
+                Err(_) => {
+                    let resp = serde_json::json!({ "error": "invalid_request" });
+                    write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+            }
+        }
+        ("POST", "/v1/displays/input-status") => {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body);
+            match parsed {
+                Ok(val)
+                    if val.get("action").and_then(|v| v.as_str())
+                        == Some("virtualMicrophoneUse")
+                        && val
+                            .get("sessionId")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| Uuid::parse_str(s).ok())
+                            .is_some() =>
+                {
+                    let status = snapshot
+                        .microphone_state_path
+                        .as_ref()
+                        .and_then(|p| MicrophoneManager::open(p.clone()).ok())
+                        .map(|mgr| mgr.query_live_status())
+                        .unwrap_or_else(|| {
+                            MicrophoneManager::open(PathBuf::from("microphone-state.json"))
+                                .map(|mgr| mgr.query_live_status())
+                                .unwrap_or(crate::microphone::MicrophoneStatus {
+                                    supported: false,
+                                    in_use: false,
+                                    sink: crate::microphone::DEFAULT_MIC_SINK.to_string(),
+                                    source: crate::microphone::DEFAULT_MIC_SOURCE.to_string(),
+                                })
+                        });
+                    let resp = serde_json::json!({
+                        "supported": status.supported,
+                        "active": status.in_use,
+                    });
+                    write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+                }
+                Ok(_) => {
+                    let resp = serde_json::json!({ "error": "feature_unavailable" });
+                    write_http_json(
+                        stream,
+                        501,
+                        "Not Implemented",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+                Err(_) => {
+                    let resp = serde_json::json!({ "error": "invalid_request" });
+                    write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+            }
         }
         ("GET", "/v1/ssh") => {
             let resp = serde_json::json!({
@@ -1692,6 +1912,72 @@ fn handle_http_request_io<S: CompanionIo>(
     Ok(())
 }
 
+fn probe_lock_state(lock_probe: &LockStateProbeCell) -> bool {
+    if let Some(cb) = lock_probe.read().ok().and_then(|g| g.clone()) {
+        return cb();
+    }
+    is_screen_locked()
+}
+
+fn pair_transfer_peer(
+    host_state_path: Option<&std::path::Path>,
+    owner_fingerprint: &str,
+    device_id: &str,
+    device_name: &str,
+    peer_ip: IpAddr,
+) -> String {
+    let mut raw_token = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut raw_token);
+    let fresh_token = BASE64_STANDARD.encode(raw_token);
+    let peer_addr = peer_ip.to_string();
+
+    let Some(path) = host_state_path else {
+        return fresh_token;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return fresh_token;
+    };
+    let Ok(mut data) = serde_json::from_str::<HostStateData>(&raw) else {
+        return fresh_token;
+    };
+
+    let fp_upper = owner_fingerprint.trim().to_ascii_uppercase();
+    let token = if let Some(existing) = data
+        .devices
+        .iter_mut()
+        .find(|d| d.fingerprint.eq_ignore_ascii_case(&fp_upper))
+    {
+        let tok = existing
+            .transfer_token
+            .clone()
+            .filter(|t| t.len() >= 32)
+            .unwrap_or_else(|| fresh_token.clone());
+        existing.uuid = device_id.to_string();
+        existing.name = device_name.to_string();
+        existing.transfer_token = Some(tok.clone());
+        if !existing.addresses.iter().any(|a| a == &peer_addr) {
+            existing.addresses.insert(0, peer_addr);
+            existing.addresses.truncate(8);
+        }
+        tok
+    } else {
+        data.devices.push(PairedDevice {
+            uuid: device_id.to_string(),
+            name: device_name.to_string(),
+            fingerprint: fp_upper,
+            trusted: true,
+            addresses: vec![peer_addr],
+            transfer_token: Some(fresh_token.clone()),
+        });
+        fresh_token
+    };
+
+    if let Ok(bytes) = serde_json::to_vec_pretty(&data) {
+        let _ = crate::host_state::write_atomic_private(path, &bytes);
+    }
+    token
+}
+
 fn write_http_json<W: Write>(
     stream: &mut W,
     status: u16,
@@ -1742,6 +2028,9 @@ mod tests {
         let state = Arc::new(RwLock::new(CompanionServerConfig::default()));
         let leases: LeaseCell = Arc::new(Mutex::new(None));
         let refresher: DisplayRefresherCell = Arc::new(RwLock::new(None));
+        let lock_probe: LockStateProbeCell = Arc::new(RwLock::new(None));
+        let unlock_ctrl: UnlockControllerCell =
+            Arc::new(Mutex::new(AutoUnlockController::default()));
         let started = Instant::now();
         let preamble_deadline = started + Duration::from_millis(350);
         let req_deadline = started + Duration::from_secs(5);
@@ -1754,6 +2043,8 @@ mod tests {
             &leases,
             &tls_config,
             &refresher,
+            &lock_probe,
+            &unlock_ctrl,
             preamble_deadline,
             req_deadline,
         )
@@ -2066,5 +2357,137 @@ mod tests {
         ));
         assert_eq!(leases.lock().unwrap().as_ref().unwrap().lease_id, lease2.lease_id);
         assert_eq!(leases.lock().unwrap().as_ref().unwrap().expires_at, lease2.expires_at);
+    }
+
+    #[test]
+    fn lock_state_auto_unlock_transfer_pair_input_status_and_clash_filter() {
+        assert!(!is_local("198.18.0.1:48011".parse().unwrap()));
+        assert!(!is_local("198.19.255.254:48011".parse().unwrap()));
+        assert!(!is_local("[::ffff:198.18.1.5]:48011".parse().unwrap()));
+
+        let dir = std::env::temp_dir().join(format!("piulink-companion-routes-{}", Uuid::new_v4()));
+        let paths = crate::host_state::XdgPaths::from_root(dir.clone());
+        let _store = crate::host_state::HostStateStore::open(paths.clone()).unwrap();
+
+        let mut server = CompanionServer::start(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            CompanionServerConfig {
+                host_fingerprint: "C".repeat(64),
+                ssh_port: 22,
+                username: "tester".to_string(),
+                allow_insecure_loopback: true,
+                host_state_path: Some(paths.host_state_file()),
+                microphone_state_path: Some(paths.microphone_state_file()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let locked_flag = Arc::new(AtomicBool::new(true));
+        let flag_ref = locked_flag.clone();
+        server.set_lock_state_probe(move || flag_ref.load(Ordering::Acquire));
+
+        let send_req = |addr: SocketAddr, req: &str| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // GET /v1/lock-state reflects live probe (true -> false)
+        let r1 = send_req(
+            server.local_addr(),
+            "GET /v1/lock-state HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(r1.starts_with("HTTP/1.1 200 OK"), "r1={r1}");
+        assert!(r1.contains("\"locked\":true"), "r1={r1}");
+
+        locked_flag.store(false, Ordering::Release);
+        let r2 = send_req(
+            server.local_addr(),
+            "GET /v1/lock-state HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(r2.contains("\"locked\":false"), "r2={r2}");
+
+        // POST /piulink/auto-unlock -> already_unlocked when unlocked, invalid on empty credential
+        let unlock_body = r#"{"credential":"secret-pass"}"#;
+        let r3 = send_req(
+            server.local_addr(),
+            &format!(
+                "POST /piulink/auto-unlock HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                unlock_body.len(),
+                unlock_body
+            ),
+        );
+        assert!(r3.starts_with("HTTP/1.1 200 OK"), "r3={r3}");
+        assert!(r3.contains("\"status\":\"already_unlocked\""), "r3={r3}");
+
+        let bad_unlock = r#"{"credential":""}"#;
+        let r4 = send_req(
+            server.local_addr(),
+            &format!(
+                "POST /piulink/auto-unlock HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                bad_unlock.len(),
+                bad_unlock
+            ),
+        );
+        assert!(r4.starts_with("HTTP/1.1 400 Bad Request"), "r4={r4}");
+
+        // POST /v1/transfer/pair rejects non-tls-v2 with 409, accepts tls-v2 and returns stable token
+        let old_tp = r#"{"transport":"plain","deviceId":"device-12345678","deviceName":"Tab"}"#;
+        let r5 = send_req(
+            server.local_addr(),
+            &format!(
+                "POST /v1/transfer/pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                old_tp.len(),
+                old_tp
+            ),
+        );
+        assert!(r5.starts_with("HTTP/1.1 409 Conflict"), "r5={r5}");
+
+        let good_tp = r#"{"transport":"tls-v2","deviceId":"device-12345678","deviceName":"Tab"}"#;
+        let r6 = send_req(
+            server.local_addr(),
+            &format!(
+                "POST /v1/transfer/pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                good_tp.len(),
+                good_tp
+            ),
+        );
+        assert!(r6.starts_with("HTTP/1.1 200 OK"), "r6={r6}");
+        assert!(r6.contains("\"status\":\"ready\""), "r6={r6}");
+        assert!(r6.contains("\"port\":48012"), "r6={r6}");
+
+        // POST /v1/displays/input-status -> 200 for virtualMicrophoneUse, 501 for unknown action
+        let mic_body = format!(
+            r#"{{"action":"virtualMicrophoneUse","sessionId":"{}"}}"#,
+            Uuid::new_v4()
+        );
+        let r7 = send_req(
+            server.local_addr(),
+            &format!(
+                "POST /v1/displays/input-status HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                mic_body.len(),
+                mic_body
+            ),
+        );
+        assert!(r7.starts_with("HTTP/1.1 200 OK"), "r7={r7}");
+        assert!(r7.contains("\"supported\":"), "r7={r7}");
+
+        let unknown_in = r#"{"action":"other"}"#;
+        let r8 = send_req(
+            server.local_addr(),
+            &format!(
+                "POST /v1/displays/input-status HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                unknown_in.len(),
+                unknown_in
+            ),
+        );
+        assert!(r8.starts_with("HTTP/1.1 501 Not Implemented"), "r8={r8}");
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

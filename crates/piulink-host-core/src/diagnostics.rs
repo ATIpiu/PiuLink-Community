@@ -296,19 +296,130 @@ fn detect_gpus() -> Vec<GpuInfo> {
         .collect()
 }
 
+/// Returns `true` if `ip` is a valid local/LAN/Tailscale IPv4 hint address,
+/// filtering out loopback, link-local (`169.254.0.0/16`), multicast/reserved,
+/// and Clash/TUN fake-IP benchmark range (`198.18.0.0/15`).
+pub fn is_local_hint_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    if a == 0 || a == 127 || a >= 224 {
+        return false;
+    }
+    if a == 169 && b == 254 {
+        return false;
+    }
+    // Reject RFC 2544 benchmark range 198.18.0.0/15 (Clash / Mihomo / Surge TUN fake-IP)
+    if a == 198 && (b == 18 || b == 19) {
+        return false;
+    }
+    // RFC 1918 private LAN + CGNAT/Tailscale (100.64.0.0/10) — matches HostInvite.IsLocalHint
+    a == 10
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_rfc1918_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+#[cfg(windows)]
+fn enumerate_windows_ipv4_addrs() -> Vec<std::net::Ipv4Addr> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibIpAddrRow {
+        dw_addr: u32,
+        dw_index: u32,
+        dw_mask: u32,
+        dw_bcast_addr: u32,
+        dw_reasm_size: u32,
+        unused1: u16,
+        w_type: u16,
+    }
+    #[repr(C)]
+    struct MibIpAddrTable {
+        dw_num_entries: u32,
+        table: [MibIpAddrRow; 1],
+    }
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetIpAddrTable(
+            p_ip_addr_table: *mut MibIpAddrTable,
+            pdw_size: *mut u32,
+            b_order: i32,
+        ) -> u32;
+    }
+
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const MIB_IPADDR_DISCONNECTED: u16 = 0x0008;
+    const MIB_IPADDR_DELETED: u16 = 0x0040;
+    const MIB_IPADDR_TRANSIENT: u16 = 0x0080;
+
+    let mut size: u32 = 0;
+    let first = unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut size, 0) };
+    if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; size as usize];
+    let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr() as *mut MibIpAddrTable, &mut size, 0) };
+    if rc != 0 {
+        return Vec::new();
+    }
+    let table_ptr = buf.as_ptr() as *const MibIpAddrTable;
+    let count = unsafe { (*table_ptr).dw_num_entries } as usize;
+    let rows_ptr = unsafe { std::ptr::addr_of!((*table_ptr).table) as *const MibIpAddrRow };
+    let max_possible = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
+        / std::mem::size_of::<MibIpAddrRow>();
+    let count = count.min(max_possible);
+    let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
+    let mut out = Vec::new();
+    for row in rows {
+        if (row.w_type & (MIB_IPADDR_DISCONNECTED | MIB_IPADDR_DELETED | MIB_IPADDR_TRANSIENT)) != 0
+        {
+            continue;
+        }
+        let ip = std::net::Ipv4Addr::from(row.dw_addr.to_ne_bytes());
+        out.push(ip);
+    }
+    out
+}
+
+pub fn filter_lan_ipv4_candidates(candidates: impl IntoIterator<Item = std::net::Ipv4Addr>) -> Vec<String> {
+    let mut rfc1918 = Vec::new();
+    let mut cgnat = Vec::new();
+    for ip in candidates {
+        if !is_local_hint_ipv4(ip) {
+            continue;
+        }
+        let s = ip.to_string();
+        if is_rfc1918_ipv4(ip) {
+            if !rfc1918.contains(&s) {
+                rfc1918.push(s);
+            }
+        } else if !cgnat.contains(&s) {
+            cgnat.push(s);
+        }
+    }
+    rfc1918.extend(cgnat);
+    rfc1918
+}
+
 pub fn detect_lan_ipv4() -> Vec<String> {
-    let mut ips = Vec::new();
+    let mut candidates = Vec::new();
     if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("8.8.8.8:80").is_ok() {
             if let Ok(local) = sock.local_addr() {
-                let ip = local.ip().to_string();
-                if !ip.starts_with("127.") {
-                    ips.push(ip);
+                if let std::net::IpAddr::V4(v4) = local.ip() {
+                    candidates.push(v4);
                 }
             }
         }
     }
-    ips
+    #[cfg(windows)]
+    {
+        candidates.extend(enumerate_windows_ipv4_addrs());
+    }
+    filter_lan_ipv4_candidates(candidates)
 }
 
 pub(crate) fn probe_tailscale() -> (ComponentHealth, Option<String>) {
@@ -648,5 +759,31 @@ mod tests {
                 vec!["Block Rule".to_string()]
             )
         );
+    }
+
+    #[test]
+    fn lan_ipv4_filter_excludes_clash_tun_and_preserves_lan_and_tailscale() {
+        use std::net::Ipv4Addr;
+        assert!(!is_local_hint_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(!is_local_hint_ipv4(Ipv4Addr::new(198, 19, 255, 254)));
+        assert!(!is_local_hint_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!is_local_hint_ipv4(Ipv4Addr::new(169, 254, 1, 2)));
+        assert!(!is_local_hint_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
+
+        assert!(is_local_hint_ipv4(Ipv4Addr::new(192, 168, 1, 42)));
+        assert!(is_local_hint_ipv4(Ipv4Addr::new(10, 0, 0, 5)));
+        assert!(is_local_hint_ipv4(Ipv4Addr::new(172, 16, 10, 2)));
+        assert!(is_local_hint_ipv4(Ipv4Addr::new(100, 101, 2, 3)));
+
+        let filtered = filter_lan_ipv4_candidates([
+            Ipv4Addr::new(198, 18, 0, 1),
+            Ipv4Addr::new(100, 64, 1, 9),
+            Ipv4Addr::new(192, 168, 1, 42),
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(192, 168, 1, 42),
+            Ipv4Addr::new(169, 254, 12, 34),
+            Ipv4Addr::new(10, 0, 0, 8),
+        ]);
+        assert_eq!(filtered, vec!["192.168.1.42", "10.0.0.8", "100.64.1.9"]);
     }
 }

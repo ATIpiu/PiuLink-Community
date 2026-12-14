@@ -2,8 +2,10 @@
 //! owner approvals, and authorized client registry.
 
 use crate::config::atomic_write;
+use crate::diagnostics::detect_lan_ipv4;
 use crate::shared_text::local_data_dir;
 use anyhow::{bail, Result};
+use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,7 +24,8 @@ pub const MAX_AUTHORIZED_DEVICES: usize = 128;
 pub const PBKDF2_ITERATIONS: u32 = 100_000;
 const PASSWORD_RATE_LIMIT_MAX_FAILURES: usize = 12;
 const PASSWORD_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
-const INVITE_URL_BASE: &str = "https://blog.atipiu.org/piulink/join";
+/// Official PiuLink rendezvous service base (`HostInvite.Base`).
+pub const INVITE_SERVICE_BASE: &str = "https://atipiu.org:8443/piulink/";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +61,8 @@ struct PersistedAuthorityState {
     invite_enabled: bool,
     #[serde(default)]
     invite_link: Option<String>,
+    #[serde(default)]
+    owner_token: Option<String>,
     #[serde(default)]
     invitation_presentations: u64,
     #[serde(default)]
@@ -121,6 +126,7 @@ impl DeviceAccessAuthority {
             password_hash: None,
             invite_enabled: false,
             invite_link: None,
+            owner_token: None,
             invitation_presentations: 0,
             devices: Vec::new(),
         }
@@ -300,31 +306,51 @@ impl DeviceAccessAuthority {
         }
     }
 
+    pub fn invite_owner_token(&self) -> Option<&str> {
+        if self.state.invite_enabled {
+            self.state.owner_token.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn invite_service_base(&self) -> &str {
+        INVITE_SERVICE_BASE
+    }
+
     pub fn invitation_presentations(&self) -> u64 {
         self.state.invitation_presentations
     }
 
     pub fn enable_invite(&mut self) -> Result<String> {
-        if !self.state.invite_enabled || self.state.invite_link.is_none() {
+        let needs_rotate = !self.state.invite_enabled
+            || self.state.invite_link.is_none()
+            || self.state.owner_token.is_none()
+            || !self
+                .state
+                .invite_link
+                .as_deref()
+                .is_some_and(|l| l.starts_with(&format!("{INVITE_SERVICE_BASE}join#")));
+        if needs_rotate {
             self.rotate_invite()?;
         }
         Ok(self.state.invite_link.clone().unwrap_or_default())
     }
 
     pub fn rotate_invite(&mut self) -> Result<String> {
-        let mut room_bytes = [0u8; 32];
-        let mut secret_bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut room_bytes);
-        rand::thread_rng().fill_bytes(&mut secret_bytes);
-        let room_hex = hex_lower(&room_bytes);
-        let secret_hex = hex_upper(&secret_bytes);
-        // Canonical format matching `apps/windows-client/rust-client/src/devices/network.rs` `Invite::parse`:
-        // `https://blog.atipiu.org/piulink/join#<64-lower-hex-room>.<uuid>.<64-upper-hex-fp>.<64-upper-hex-secret>.`
-        let link = format!(
-            "{INVITE_URL_BASE}#{room_hex}.{}.{}.{secret_hex}.",
-            self.state.host_id, self.state.host_fingerprint
-        );
+        let mut owner_bytes = Zeroizing::new([0u8; 32]);
+        rand::thread_rng().fill_bytes(&mut *owner_bytes);
+        let owner_hex = hex_upper(&*owner_bytes);
+        let hints = detect_lan_ipv4();
+        let link = build_invite_link(
+            INVITE_SERVICE_BASE,
+            &owner_hex,
+            self.state.host_id,
+            &self.state.host_fingerprint,
+            &hints,
+        )?;
         self.state.invite_enabled = true;
+        self.state.owner_token = Some(owner_hex);
         self.state.invite_link = Some(link.clone());
         self.state.invitation_presentations = self.state.invitation_presentations.saturating_add(1);
         self.persist()?;
@@ -334,6 +360,7 @@ impl DeviceAccessAuthority {
     pub fn disable_invite(&mut self) -> Result<()> {
         self.state.invite_enabled = false;
         self.state.invite_link = None;
+        self.state.owner_token = None;
         self.persist()
     }
 
@@ -457,6 +484,78 @@ pub fn is_valid_fingerprint(fp: &str) -> bool {
         && fp
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
+}
+
+/// Computes `room = sha256_lower_hex("{owner}\n{host_id:D}")`, matching `HostInvite.FromOwner`.
+pub fn compute_invite_room(owner: &str, host_id: Uuid) -> String {
+    let payload = format!("{owner}\n{host_id}");
+    hex_lower(&Sha256::digest(payload.as_bytes()))
+}
+
+/// Computes `access_secret = hmac_sha256_upper_hex(hex_decode(owner), "piulink-device-invite-v1\n{host_id:D}")`,
+/// matching `HostInvite.WithDeviceAccess`.
+pub fn compute_invite_access_secret(owner: &str, host_id: Uuid) -> Result<String> {
+    let key = Zeroizing::new(hex_decode(owner)?);
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key)
+        .map_err(|e| anyhow::anyhow!("Invalid HMAC key: {e}"))?;
+    let msg = format!("piulink-device-invite-v1\n{host_id}");
+    mac.update(msg.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    Ok(hex_upper(&tag))
+}
+
+/// Formats a canonical `HostInvite` join link matching `packages/rendezvous/HostInvite.cs`:
+/// `{service_base}join#{room}.{host_id:D}.{host_key}.{access_secret}.{local_hints}`
+pub fn build_invite_link(
+    service_base: &str,
+    owner: &str,
+    host_id: Uuid,
+    host_fingerprint: &str,
+    local_hints: &[String],
+) -> Result<String> {
+    let room = compute_invite_room(owner, host_id);
+    let access_secret = compute_invite_access_secret(owner, host_id)?;
+    let mut hints = Vec::new();
+    for h in local_hints {
+        if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+            if crate::diagnostics::is_local_hint_ipv4(ip) {
+                let s = ip.to_string();
+                if !hints.contains(&s) {
+                    hints.push(s);
+                    if hints.len() == 4 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let hints_str = hints.join("~");
+    Ok(format!(
+        "{service_base}join#{room}.{host_id}.{host_fingerprint}.{access_secret}.{hints_str}"
+    ))
+}
+
+pub fn hex_decode(hex: &str) -> Result<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        bail!("Invalid hex string length.");
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let hi = from_hex_nibble(pair[0])?;
+        let lo = from_hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn from_hex_nibble(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => bail!("Invalid hex character."),
+    }
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -603,18 +702,76 @@ mod tests {
         let path = temp_path("invite");
         let mut auth = DeviceAccessAuthority::open(path.clone()).unwrap();
         let link = auth.enable_invite().unwrap();
+        let owner = auth
+            .invite_owner_token()
+            .expect("owner token must be persisted when invite is enabled")
+            .to_string();
+        assert_eq!(owner.len(), 64);
+        assert!(owner
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)));
+        assert_eq!(auth.invite_service_base(), "https://atipiu.org:8443/piulink/");
+
         let fragment = link
-            .strip_prefix("https://blog.atipiu.org/piulink/join#")
-            .expect("invite link must use canonical join URL");
+            .strip_prefix("https://atipiu.org:8443/piulink/join#")
+            .expect("invite link must use official HostInvite.Base URL");
         let parts: Vec<&str> = fragment.splitn(5, '.').collect();
         assert_eq!(parts.len(), 5);
-        assert_eq!(parts[0].len(), 64);
-        assert!(parts[0].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(parts[0], compute_invite_room(&owner, auth.host_id()));
         assert_eq!(parts[1], auth.host_id().to_string());
         assert_eq!(parts[2], auth.host_fingerprint());
-        assert_eq!(parts[3].len(), 64);
-        assert!(parts[3].bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)));
-        assert_eq!(parts[4], "");
+        assert_eq!(
+            parts[3],
+            compute_invite_access_secret(&owner, auth.host_id()).unwrap()
+        );
+        if !parts[4].is_empty() {
+            for hint in parts[4].split('~') {
+                let ip: std::net::Ipv4Addr = hint.parse().expect("valid IPv4 hint");
+                assert!(crate::diagnostics::is_local_hint_ipv4(ip));
+                assert!(!(ip.octets()[0] == 198 && (ip.octets()[1] == 18 || ip.octets()[1] == 19)));
+            }
+        }
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn invite_room_and_hmac_access_secret_match_host_invite_cs_spec() {
+        // Fixed vector matching HostInvite.FromOwner & HostInvite.WithDeviceAccess:
+        // owner = 32 bytes of 0x42 ("42" * 32)
+        // hostId = 11111111-2222-3333-4444-555555555555
+        let owner = "42".repeat(32);
+        let host_id = Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+        let room = compute_invite_room(&owner, host_id);
+        let expected_room = hex_lower(&Sha256::digest(
+            format!("{owner}\n11111111-2222-3333-4444-555555555555").as_bytes(),
+        ));
+        assert_eq!(room, expected_room);
+
+        let secret = compute_invite_access_secret(&owner, host_id).unwrap();
+        let expected_secret = hex_upper(&hmac_sha256(
+            &[0x42u8; 32],
+            b"piulink-device-invite-v1\n11111111-2222-3333-4444-555555555555",
+        ));
+        assert_eq!(secret, expected_secret);
+
+        let link = build_invite_link(
+            INVITE_SERVICE_BASE,
+            &owner,
+            host_id,
+            &"AB".repeat(32),
+            &[
+                "198.18.0.1".to_string(),
+                "192.168.1.50".to_string(),
+                "100.80.1.2".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            link,
+            format!(
+                "https://atipiu.org:8443/piulink/join#{expected_room}.11111111-2222-3333-4444-555555555555.{}.{expected_secret}.192.168.1.50~100.80.1.2",
+                "AB".repeat(32)
+            )
+        );
     }
 }

@@ -16,6 +16,7 @@ use crate::file_transfer::{
     send_file_to_paired_peers, send_text_to_paired_peers, FileTransferConfig, FileTransferManager,
     StagedFileEntry,
 };
+use crate::invite_bridge::PreloginInviteBridge;
 use crate::models::{ComponentState, HostSnapshot};
 use crate::official_links::VIRTUAL_DISPLAY_DRIVER_RELEASES;
 use crate::recovery::DisplayRecoveryJournal;
@@ -237,6 +238,7 @@ pub struct HostRuntimeState {
     pub virtual_devices: VirtualDeviceManager,
     pub ssh: SshManager,
     pub file_transfer: FileTransferManager,
+    pub invite_bridge: Option<PreloginInviteBridge>,
     pub cached_vdev: VirtualDeviceStatus,
     pub cached_ssh: SshServerStatus,
     pub cached_tailscale_ready: bool,
@@ -284,6 +286,7 @@ impl HostRuntimeState {
             virtual_devices,
             ssh,
             file_transfer,
+            invite_bridge: None,
             cached_vdev,
             cached_ssh,
             cached_tailscale_ready,
@@ -305,6 +308,22 @@ impl HostRuntimeState {
         let (ts_health, ts_ip) = probe_tailscale();
         self.cached_tailscale_ready = ts_health.state == ComponentState::Ready;
         self.cached_tailscale_ip = ts_ip;
+        if self.allow_shell_launch {
+            let admin_port = self.config.derived_ports().admin;
+            if let Ok(st) = crate::stream_admin::get_stream_state_on_port(admin_port, None) {
+                self.active_stream_count = st.active_streams;
+            }
+        }
+    }
+
+    fn sync_invite_bridge(&self) {
+        if let Some(bridge) = &self.invite_bridge {
+            let _ = bridge.publish(
+                &self.authority.host_id().to_string(),
+                self.authority.host_fingerprint(),
+                self.authority.invite_link(),
+            );
+        }
     }
 
     fn verify_action_password(&self, provided: Option<&str>) -> std::result::Result<(), String> {
@@ -430,6 +449,7 @@ impl HostRuntimeState {
         if req.version != 1 {
             return WireReply::err("Unsupported LocalAccess protocol version.");
         }
+        self.authority.reload_from_disk();
 
         match req.command.as_str() {
             "status" => WireReply::ok(self.snapshot_state(false, false, None, false)),
@@ -596,7 +616,7 @@ impl HostRuntimeState {
                         self.preferences.recover_windows = value;
                     }
                     "staticLowHz" => {
-                        // Acknowledged local display power-saving preference.
+                        self.preferences.static_low_hz = value;
                     }
                     other => return WireReply::err(format!("Unknown preference: {other}")),
                 }
@@ -612,7 +632,10 @@ impl HostRuntimeState {
                     return WireReply::err(err);
                 }
                 match self.authority.enable_invite() {
-                    Ok(_) => WireReply::ok(self.snapshot_state(false, false, None, false)),
+                    Ok(_) => {
+                        self.sync_invite_bridge();
+                        WireReply::ok(self.snapshot_state(false, false, None, false))
+                    }
                     Err(err) => WireReply::err(err.to_string()),
                 }
             }
@@ -623,12 +646,18 @@ impl HostRuntimeState {
                     return WireReply::err(err);
                 }
                 match self.authority.rotate_invite() {
-                    Ok(_) => WireReply::ok(self.snapshot_state(false, false, None, false)),
+                    Ok(_) => {
+                        self.sync_invite_bridge();
+                        WireReply::ok(self.snapshot_state(false, false, None, false))
+                    }
                     Err(err) => WireReply::err(err.to_string()),
                 }
             }
             "disableInvite" => match self.authority.disable_invite() {
-                Ok(()) => WireReply::ok(self.snapshot_state(false, false, None, false)),
+                Ok(()) => {
+                    self.sync_invite_bridge();
+                    WireReply::ok(self.snapshot_state(false, false, None, false))
+                }
                 Err(err) => WireReply::err(err.to_string()),
             },
             "createApproval" => {
@@ -881,9 +910,15 @@ impl HostRuntimeState {
                         Err(err) => WireReply::err(err.to_string()),
                     },
                     "recoverWindows" => {
-                        let msg = match self.recovery.repair_desktop() {
-                            Ok(report) => report.message,
+                        let report = match self.recovery.repair_desktop() {
+                            Ok(report) => report,
                             Err(err) => return WireReply::err(err.to_string()),
+                        };
+                        let msg = if self.allow_shell_launch && !report.had_pending_journal {
+                            let moved = crate::display_topology::gather_windows_to_primary();
+                            format!("Recovered {moved} window(s) onto the primary display.")
+                        } else {
+                            report.message
                         };
                         WireReply::ok_with_message(
                             self.snapshot_state(false, false, None, false),
@@ -891,53 +926,146 @@ impl HostRuntimeState {
                         )
                     }
                     "endStream" | "disconnectStream" => {
-                        self.active_stream_count = 0;
-                        WireReply::ok_with_message(
-                            self.snapshot_state(false, false, None, false),
-                            "Streaming session disconnected.",
-                        )
-                    }
-                    "createVdd" => {
-                        self.cached_vdev = self.virtual_devices.probe();
-                        self.preferences.exclusive_display = true;
-                        let _ = self.config.save_preferences(&self.preferences);
-                        let msg = if self.cached_vdev.vdd_installed {
-                            format!(
-                                "Virtual display driver detected; toggling active state requires elevated driver control (live status: {}).",
-                                self.cached_vdev.vdd_status
-                            )
+                        let msg = if self.allow_shell_launch {
+                            let admin_port = self.config.derived_ports().admin;
+                            match crate::stream_admin::close_active_app(Some(admin_port), None) {
+                                Ok(_) => {
+                                    self.active_stream_count = 0;
+                                    "Streaming session disconnected.".to_string()
+                                }
+                                Err(err) => {
+                                    self.active_stream_count =
+                                        crate::stream_admin::get_stream_state_on_port(
+                                            admin_port, None,
+                                        )
+                                        .map(|s| s.active_streams)
+                                        .unwrap_or(0);
+                                    if self.active_stream_count == 0 {
+                                        "No active streaming session to disconnect.".to_string()
+                                    } else {
+                                        return WireReply::err(format!(
+                                            "Failed to disconnect streaming session: {err}"
+                                        ));
+                                    }
+                                }
+                            }
                         } else {
-                            format!(
-                                "Virtual display driver is not installed; install MttVDD first (live status: {}).",
-                                self.cached_vdev.vdd_status
-                            )
+                            self.active_stream_count = 0;
+                            "Streaming session disconnected.".to_string()
                         };
                         WireReply::ok_with_message(
                             self.snapshot_state(false, false, None, false),
                             msg,
                         )
                     }
+                    "createVdd" => {
+                        self.preferences.exclusive_display = true;
+                        let _ = self.config.save_preferences(&self.preferences);
+                        if self.allow_shell_launch {
+                            let req_id = Uuid::new_v4().to_string();
+                            let owner = self.authority.host_fingerprint().to_string();
+                            let enabled_via_service =
+                                crate::stream_admin::virtual_display_enable(None, &req_id, &owner)
+                                    .is_ok_and(|s| s.enabled);
+                            if !enabled_via_service {
+                                if let Err(err) =
+                                    crate::virtual_devices::set_vdd_enabled_elevated(true)
+                                {
+                                    self.cached_vdev = self.virtual_devices.probe();
+                                    return WireReply::err(format!(
+                                        "Failed to enable virtual display: {err}"
+                                    ));
+                                }
+                            }
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "Virtual display enabled (live status: {}).",
+                                    self.cached_vdev.vdd_status
+                                ),
+                            )
+                        } else {
+                            self.cached_vdev = self.virtual_devices.probe();
+                            let msg = if self.cached_vdev.vdd_installed {
+                                format!(
+                                    "Virtual display driver detected; toggling active state requires elevated driver control (live status: {}).",
+                                    self.cached_vdev.vdd_status
+                                )
+                            } else {
+                                format!(
+                                    "Virtual display driver is not installed; install MttVDD first (live status: {}).",
+                                    self.cached_vdev.vdd_status
+                                )
+                            };
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                msg,
+                            )
+                        }
+                    }
                     "disableVdd" => {
-                        self.cached_vdev = self.virtual_devices.probe();
                         self.preferences.exclusive_display = false;
                         let _ = self.config.save_preferences(&self.preferences);
-                        WireReply::ok_with_message(
-                            self.snapshot_state(false, false, None, false),
-                            format!(
-                                "Virtual display preference disabled (live status: {}).",
-                                self.cached_vdev.vdd_status
-                            ),
-                        )
+                        if self.allow_shell_launch {
+                            let disabled_via_service =
+                                crate::stream_admin::virtual_display_disable(None)
+                                    .is_ok_and(|s| !s.enabled);
+                            if !disabled_via_service {
+                                if let Err(err) =
+                                    crate::virtual_devices::set_vdd_enabled_elevated(false)
+                                {
+                                    self.cached_vdev = self.virtual_devices.probe();
+                                    return WireReply::err(format!(
+                                        "Failed to disable virtual display: {err}"
+                                    ));
+                                }
+                            }
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "Virtual display disabled (live status: {}).",
+                                    self.cached_vdev.vdd_status
+                                ),
+                            )
+                        } else {
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "Virtual display preference disabled (live status: {}).",
+                                    self.cached_vdev.vdd_status
+                                ),
+                            )
+                        }
                     }
                     "wingetVdd" => {
-                        self.cached_vdev = self.virtual_devices.probe();
-                        WireReply::ok_with_message(
-                            self.snapshot_state(false, false, None, false),
-                            format!(
-                                "winget install MikeTheTech.VirtualDisplayDriver (live status: {})",
-                                self.cached_vdev.vdd_status
-                            ),
-                        )
+                        if self.allow_shell_launch {
+                            if let Err(err) = crate::virtual_devices::install_vdd_from_winget() {
+                                self.cached_vdev = self.virtual_devices.probe();
+                                return WireReply::err(format!(
+                                    "WinGet virtual display install failed: {err}"
+                                ));
+                            }
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "Virtual display driver installed via WinGet (live status: {}).",
+                                    self.cached_vdev.vdd_status
+                                ),
+                            )
+                        } else {
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "winget install MikeTheTech.VirtualDisplayDriver (live status: {})",
+                                    self.cached_vdev.vdd_status
+                                ),
+                            )
+                        }
                     }
                     "openVddReleases" => {
                         if self.allow_shell_launch {
@@ -953,17 +1081,48 @@ impl HostRuntimeState {
                         )
                     }
                     "installMic" => {
-                        let _ = self
-                            .virtual_devices
-                            .dispatch_flag("--msi-install-microphone");
-                        self.cached_vdev = self.virtual_devices.probe();
-                        WireReply::ok_with_message(
-                            self.snapshot_state(false, false, None, false),
-                            format!(
-                                "Virtual microphone setup requires elevated driver installation (live status: {}).",
-                                self.cached_vdev.mic_status
-                            ),
-                        )
+                        if self.allow_shell_launch {
+                            let direct = self
+                                .virtual_devices
+                                .dispatch_flag_with_os("--msi-install-microphone", true);
+                            if let Err(first_err) = direct {
+                                let elevated = std::env::current_exe().ok().and_then(|exe| {
+                                    crate::virtual_devices::run_elevated_executable(
+                                        &exe,
+                                        "--msi-install-microphone",
+                                        exe.parent(),
+                                        true,
+                                    )
+                                    .ok()
+                                });
+                                if elevated != Some(0) {
+                                    self.cached_vdev = self.virtual_devices.probe();
+                                    return WireReply::err(format!(
+                                        "Virtual microphone installation failed: {first_err}"
+                                    ));
+                                }
+                            }
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "Virtual microphone setup completed (live status: {}).",
+                                    self.cached_vdev.mic_status
+                                ),
+                            )
+                        } else {
+                            let _ = self
+                                .virtual_devices
+                                .dispatch_flag("--msi-install-microphone");
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "Virtual microphone setup requires elevated driver installation (live status: {}).",
+                                    self.cached_vdev.mic_status
+                                ),
+                            )
+                        }
                     }
                     "openSoundSettings" => {
                         if self.allow_shell_launch {
@@ -979,24 +1138,52 @@ impl HostRuntimeState {
                         )
                     }
                     "enableSsh" => {
-                        self.cached_ssh = self.ssh.probe_status();
-                        WireReply::ok_with_message(
-                            self.snapshot_state(false, false, None, false),
-                            format!(
-                                "OpenSSH service control requires elevated SCM privileges (live status: {}).",
-                                self.cached_ssh.status
-                            ),
-                        )
+                        if self.allow_shell_launch {
+                            if let Err(err) = crate::ssh::set_openssh_enabled(true) {
+                                self.cached_ssh = self.ssh.probe_status();
+                                return WireReply::err(format!(
+                                    "Failed to enable OpenSSH Server: {err}"
+                                ));
+                            }
+                            self.cached_ssh = self.ssh.probe_status();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!("OpenSSH Server enabled (live status: {}).", self.cached_ssh.status),
+                            )
+                        } else {
+                            self.cached_ssh = self.ssh.probe_status();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "OpenSSH service control requires elevated SCM privileges (live status: {}).",
+                                    self.cached_ssh.status
+                                ),
+                            )
+                        }
                     }
                     "disableSsh" => {
-                        self.cached_ssh = self.ssh.probe_status();
-                        WireReply::ok_with_message(
-                            self.snapshot_state(false, false, None, false),
-                            format!(
-                                "OpenSSH service control requires elevated SCM privileges (live status: {}).",
-                                self.cached_ssh.status
-                            ),
-                        )
+                        if self.allow_shell_launch {
+                            if let Err(err) = crate::ssh::set_openssh_enabled(false) {
+                                self.cached_ssh = self.ssh.probe_status();
+                                return WireReply::err(format!(
+                                    "Failed to disable OpenSSH Server: {err}"
+                                ));
+                            }
+                            self.cached_ssh = self.ssh.probe_status();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!("OpenSSH Server disabled (live status: {}).", self.cached_ssh.status),
+                            )
+                        } else {
+                            self.cached_ssh = self.ssh.probe_status();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "OpenSSH service control requires elevated SCM privileges (live status: {}).",
+                                    self.cached_ssh.status
+                                ),
+                            )
+                        }
                     }
                     "openWebAccess" => {
                         let url = format!(
@@ -1013,10 +1200,29 @@ impl HostRuntimeState {
                             url,
                         )
                     }
-                    "openSendFiles" => WireReply::ok_with_message(
-                        self.snapshot_state(false, false, None, false),
-                        "Send files dialog ready.",
-                    ),
+                    "openSendFiles" => {
+                        if self.allow_shell_launch {
+                            let ft = self.file_transfer.clone();
+                            let root_dir = self.config.root_dir.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("piulink-send-files-dialog".to_string())
+                                .spawn(move || {
+                                    if let Ok(paths) = pick_files_to_send_dialog() {
+                                        for path in paths {
+                                            let (sent, _errs) =
+                                                send_file_to_paired_peers(&ft, &root_dir, &path);
+                                            if sent == 0 {
+                                                let _ = ft.stage_file(&path);
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            "Send files dialog opened.",
+                        )
+                    }
                     "openInbox" => {
                         let inbox = PathBuf::from(&self.preferences.file_inbox);
                         let _ = std::fs::create_dir_all(&inbox);
@@ -1555,6 +1761,126 @@ pub fn launch_shell_target(target: &str) -> Result<()> {
     }
 }
 
+/// Parses the double-NUL-terminated UTF-16 buffer returned by Win32 `GetOpenFileNameW`
+/// (`OFN_ALLOWMULTISELECT | OFN_EXPLORER`).
+/// - Single selection: `["C:\\dir\\file.txt", ""]` -> `[C:\dir\file.txt]`
+/// - Multi selection: `["C:\\dir", "a.txt", "b.txt", ""]` -> `[C:\dir\a.txt, C:\dir\b.txt]`
+pub(crate) fn parse_open_file_name_buffer(buf: &[u16]) -> Vec<PathBuf> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let end = buf[start..]
+            .iter()
+            .position(|&c| c == 0)
+            .map(|rel| start + rel)
+            .unwrap_or(buf.len());
+        if end == start {
+            break;
+        }
+        parts.push(String::from_utf16_lossy(&buf[start..end]));
+        start = end + 1;
+    }
+    match parts.len() {
+        0 => Vec::new(),
+        1 => vec![PathBuf::from(&parts[0])],
+        _ => {
+            let dir = PathBuf::from(&parts[0]);
+            parts[1..].iter().map(|name| dir.join(name)).collect()
+        }
+    }
+}
+
+/// Opens a native Win32 multi-file picker dialog (`GetOpenFileNameW` from `comdlg32.dll`).
+pub fn pick_files_to_send_dialog() -> Result<Vec<PathBuf>> {
+    #[cfg(not(windows))]
+    {
+        bail!("File picker dialog is only supported on Windows.");
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::ptr::{null, null_mut};
+
+        #[repr(C)]
+        struct OpenFileNameW {
+            l_struct_size: u32,
+            hwnd_owner: *mut c_void,
+            h_instance: *mut c_void,
+            lpstr_filter: *const u16,
+            lpstr_custom_filter: *mut u16,
+            n_max_cust_filter: u32,
+            n_filter_index: u32,
+            lpstr_file: *mut u16,
+            n_max_file: u32,
+            lpstr_file_title: *mut u16,
+            n_max_file_title: u32,
+            lpstr_initial_dir: *const u16,
+            lpstr_title: *const u16,
+            flags: u32,
+            n_file_offset: u16,
+            n_file_extension: u16,
+            lpstr_def_ext: *const u16,
+            l_cust_data: isize,
+            lpfn_hook: *const c_void,
+            lp_template_name: *const u16,
+            pv_reserved: *mut c_void,
+            dw_reserved: u32,
+            flags_ex: u32,
+        }
+
+        #[link(name = "comdlg32")]
+        extern "system" {
+            fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        }
+
+        const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
+        const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+        const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+        const OFN_EXPLORER: u32 = 0x0008_0000;
+        const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+        let filter: Vec<u16> = "All Files (*.*)\0*.*\0\0".encode_utf16().collect();
+        let title = wide("Send Files via PiuLink");
+        let mut file_buf = vec![0u16; 32 * 1024];
+
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: null_mut(),
+            h_instance: null_mut(),
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: null(),
+            lpstr_title: title.as_ptr(),
+            flags: OFN_ALLOWMULTISELECT
+                | OFN_EXPLORER
+                | OFN_FILEMUSTEXIST
+                | OFN_PATHMUSTEXIST
+                | OFN_NOCHANGEDIR,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: null(),
+            l_cust_data: 0,
+            lpfn_hook: null(),
+            lp_template_name: null(),
+            pv_reserved: null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(parse_open_file_name_buffer(&file_buf))
+    }
+}
+
 /// Queries whether `value_name` is registered under
 /// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 pub fn query_windows_autostart(value_name: &str) -> Result<bool> {
@@ -1780,6 +2106,41 @@ mod tests {
         bad_pub.password = Some("WrongPassword99".into());
         assert!(rt.handle_request(bad_pub).error.is_some());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_file_name_buffer_parses_single_and_multi_selection_and_static_low_hz_persists() {
+        let single: Vec<u16> = "C:\\Users\\demo\\report.pdf\0\0".encode_utf16().collect();
+        assert_eq!(
+            parse_open_file_name_buffer(&single),
+            vec![PathBuf::from(r"C:\Users\demo\report.pdf")]
+        );
+
+        let multi: Vec<u16> = "C:\\Users\\demo\0a.txt\0b.png\0\0".encode_utf16().collect();
+        assert_eq!(
+            parse_open_file_name_buffer(&multi),
+            vec![
+                PathBuf::from(r"C:\Users\demo\a.txt"),
+                PathBuf::from(r"C:\Users\demo\b.png"),
+            ]
+        );
+
+        let empty: Vec<u16> = vec![0, 0];
+        assert!(parse_open_file_name_buffer(&empty).is_empty());
+
+        // Verify staticLowHz preference persists to disk.
+        let dir = std::env::temp_dir().join(format!("piulink-static-low-hz-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = HostConfig::new(dir.clone());
+        let auth = DeviceAccessAuthority::open(dir.join("device-access.json")).unwrap();
+        let rec = DisplayRecoveryJournal::new(dir.join("recovery.json"));
+        let mut rt = HostRuntimeState::new(cfg.clone(), auth, rec, Arc::new(AtomicBool::new(false)));
+        let mut req = WireRequest::simple("setHostPref");
+        req.pref_name = Some("staticLowHz".into());
+        req.pref_value = Some(true);
+        assert!(rt.handle_request(req).error.is_none());
+        assert!(cfg.load_preferences().static_low_hz);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -573,7 +573,8 @@ fn handle_tls_transfer(
     };
     let peer_fp = compute_cert_sha256_upper(peer_cert);
     let is_paired = {
-        let guard = authority.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = authority.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reload_from_disk();
         guard
             .devices()
             .iter()

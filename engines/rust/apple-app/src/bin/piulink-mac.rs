@@ -3,7 +3,9 @@ use piulink_apple_app::c_abi::{
     pl_apple_app_free_string, pl_apple_app_state_json,
 };
 use piulink_apple_app::markup::build_macos_matte_html;
-use std::ffi::{c_void, CStr, CString};
+#[cfg(target_os = "macos")]
+use std::ffi::c_void;
+use std::ffi::{CStr, CString};
 
 #[cfg(target_os = "macos")]
 extern "C" {

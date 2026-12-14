@@ -945,7 +945,7 @@ public class ComputerManagerService extends Service {
             // Perform the STUN request if we're not on a VPN or if we bound to a network
             if (!activeNetworkIsVpn || boundToNetwork) {
                 String stunResolvedAddress = NvConnection.findExternalAddressForMdns("stun.moonlight-stream.org", 3478);
-                if (stunResolvedAddress != null) {
+                if (stunResolvedAddress != null && !NetHelper.isBenchmarkOrFakeIp(stunResolvedAddress)) {
                     // We don't know for sure what the external port is, so we will have to guess.
                     // When we contact the PC (if we haven't already), it will update the port.
                     details.remoteAddress = new ComputerDetails.AddressTuple(stunResolvedAddress, details.guessExternalPort());
@@ -974,10 +974,10 @@ public class ComputerManagerService extends Service {
                 ComputerDetails details = new ComputerDetails();
 
                 // Populate the computer template with mDNS info
-                if (computer.getLocalAddress() != null) {
+                if (computer.getLocalAddress() != null && !NetHelper.isBenchmarkOrFakeIp(computer.getLocalAddress())) {
                     details.localAddress = new ComputerDetails.AddressTuple(computer.getLocalAddress().getHostAddress(), computer.getPort());
                 }
-                if (computer.getIpv6Address() != null) {
+                if (computer.getIpv6Address() != null && !NetHelper.isBenchmarkOrFakeIp(computer.getIpv6Address())) {
                     details.ipv6Address = new ComputerDetails.AddressTuple(computer.getIpv6Address().getHostAddress(), computer.getPort());
                 }
 

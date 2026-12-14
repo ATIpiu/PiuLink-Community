@@ -417,7 +417,11 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
             }
         } else if (([inAct isEqualToString:@"transfer"] ||
                     [inAct isEqualToString:@"transfer-folder"] ||
-                    [inAct isEqualToString:@"host-send-files"]) &&
+                    [inAct isEqualToString:@"host-send-files"] ||
+                    (([inAct isEqualToString:@"host-settings-cmd"] ||
+                      [inAct isEqualToString:@"host-settings-action"]) &&
+                     [inDict[@"cmd"] isKindOfClass:NSString.class] &&
+                     [(NSString *)inDict[@"cmd"] isEqualToString:@"send-files"])) &&
                    (![inDict[@"path"] isKindOfClass:NSString.class] || ((NSString *)inDict[@"path"]).length == 0)) {
             NSOpenPanel *panel = [NSOpenPanel openPanel];
             BOOL isDir = [inAct isEqualToString:@"transfer-folder"];
@@ -495,7 +499,8 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
                 }
             }
             [self openValidatedURLString:parsed[@"sshUrl"] allowedSchemes:@[@"ssh"]];
-            [self openValidatedURLString:parsed[@"externalUrl"] allowedSchemes:@[@"https", @"http", @"file"]];
+            [self openValidatedURLString:parsed[@"externalUrl"]
+                          allowedSchemes:@[@"https", @"http", @"file", @"x-apple.systempreferences"]];
         }
     }
     [self pushRustState];

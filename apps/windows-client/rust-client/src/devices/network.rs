@@ -114,7 +114,7 @@ pub(super) fn on_link_ipv4(endpoint: &Endpoint) -> bool {
     let Ok(target) = endpoint.host.parse::<Ipv4Addr>() else {
         return false;
     };
-    if target.is_loopback() || target.is_unspecified() {
+    if target.is_loopback() || target.is_unspecified() || is_benchmark_or_tun_fake_ip(target) {
         return false;
     }
     ipv4_interfaces().is_ok_and(|interfaces| {
@@ -534,11 +534,18 @@ impl<'a> Invite<'a> {
     }
 }
 
+fn is_benchmark_or_tun_fake_ip(address: Ipv4Addr) -> bool {
+    matches!(address.octets(), [198, 18..=19, ..])
+}
+
 fn is_candidate(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => {
             let [first, _, _, _] = address.octets();
-            !address.is_loopback() && !address.is_link_local() && (1..224).contains(&first)
+            !address.is_loopback()
+                && !address.is_link_local()
+                && !is_benchmark_or_tun_fake_ip(address)
+                && (1..224).contains(&first)
         }
         IpAddr::V6(address) => address.octets()[0] >> 5 == 1 || address.is_unique_local(),
     }
@@ -1000,5 +1007,14 @@ mod tests {
             "fd12:3456:789a:2::20".parse().unwrap(),
             &interfaces,
         ));
+    }
+
+    #[test]
+    fn direct_candidate_filter_excludes_clash_tun_fake_ip_range() {
+        assert!(!is_candidate(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
+        assert!(!is_candidate(IpAddr::V4(Ipv4Addr::new(198, 19, 255, 254))));
+        assert!(is_candidate(IpAddr::V4(Ipv4Addr::new(198, 17, 0, 1))));
+        assert!(is_candidate(IpAddr::V4(Ipv4Addr::new(198, 20, 0, 1))));
+        assert!(is_candidate(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))));
     }
 }

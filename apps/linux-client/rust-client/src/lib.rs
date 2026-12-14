@@ -249,8 +249,28 @@ pub fn export_ui_bundle(
     </header>
     <section id="first-time-access" style="padding:0 24px 24px;">
       <button type="button" data-act="authorize-and-connect" class="p-btn p-primary">{auth_connect_label}</button>
+      <p id="piulink-auth-status" role="status" aria-live="polite" style="margin-top:12px;opacity:0.8;"></p>
     </section>
   </main>
+  <script>
+    (function () {{
+      var btn = document.querySelector('[data-act="authorize-and-connect"]');
+      var status = document.getElementById('piulink-auth-status');
+      if (!btn) return;
+      btn.addEventListener('click', function () {{
+        var payload = {{ type: 'authorize-and-connect' }};
+        window.dispatchEvent(new CustomEvent('piulink:authorize-and-connect', {{ detail: payload }}));
+        if (window.ipc && typeof window.ipc.postMessage === 'function') {{
+          window.ipc.postMessage(JSON.stringify(payload));
+        }}
+        if (status) {{
+          status.textContent = document.documentElement.lang.indexOf('zh') === 0
+            ? '正在请求设备授权并连接…'
+            : 'Requesting device authorization and connection…';
+        }}
+      }});
+    }})();
+  </script>
 </body>
 </html>
 "#,
@@ -415,6 +435,120 @@ pub fn authorize_and_connect_host(
     })
 }
 
+pub const OFFICIAL_RENDEZVOUS_BASE: &str = "https://atipiu.org:8443/piulink/";
+
+/// Returns `true` if `ip` is in the Clash / Mihomo / Surge TUN fake-IP range `198.18.0.0/15`.
+pub fn is_clash_fake_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let b = v4.octets();
+            b[0] == 198 && (b[1] == 18 || b[1] == 19)
+        }
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| is_clash_fake_ip(std::net::IpAddr::V4(v4))),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedHostInvite {
+    pub service_base: String,
+    pub room: String,
+    pub host_id: String,
+    #[serde(default)]
+    pub host_key: Option<String>,
+    #[serde(default)]
+    pub access_secret: Option<String>,
+    #[serde(default)]
+    pub local_hints: Vec<String>,
+}
+
+/// Parses a PiuLink Host invite link (`https://<authority>/piulink/join#<room>.<hostId>[.<hostKey>.<accessSecret>.<localHints>]`)
+/// matching `packages/rendezvous/HostInvite.cs:Parse`, and filters out Clash/TUN `198.18.0.0/15` hints.
+pub fn parse_invite_link(input: &str) -> Result<ParsedHostInvite> {
+    let trimmed = input.trim();
+    let Some(marker) = trimmed.find("/piulink/join#") else {
+        bail!("invalid PiuLink invite link: missing /piulink/join#");
+    };
+    let authority_part = &trimmed[..marker];
+    if !authority_part.starts_with("https://")
+        || authority_part["https://".len()..].is_empty()
+        || authority_part["https://".len()..].contains('/')
+        || authority_part.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\' | '@'))
+    {
+        bail!("invalid invite service authority: {authority_part}");
+    }
+    let service_base = format!("{authority_part}/piulink/");
+    let fragment = &trimmed[marker + "/piulink/join#".len()..];
+    let parts: Vec<&str> = fragment.splitn(5, '.').collect();
+    if parts.len() != 2 && parts.len() != 5 {
+        bail!("invalid PiuLink invite fragment structure");
+    }
+    let room = parts[0];
+    let host_id = parts[1];
+    if room.len() != 64 || !room.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        bail!("invalid invite room hash");
+    }
+    if host_id.len() != 36
+        || host_id.as_bytes().get(8) != Some(&b'-')
+        || host_id.as_bytes().get(13) != Some(&b'-')
+        || host_id.as_bytes().get(18) != Some(&b'-')
+        || host_id.as_bytes().get(23) != Some(&b'-')
+    {
+        bail!("invalid invite hostId UUID");
+    }
+
+    if parts.len() == 2 {
+        return Ok(ParsedHostInvite {
+            service_base,
+            room: room.to_string(),
+            host_id: host_id.to_string(),
+            host_key: None,
+            access_secret: None,
+            local_hints: Vec::new(),
+        });
+    }
+
+    let host_key = parts[2];
+    let access_secret = parts[3];
+    if host_key.len() != 64
+        || !host_key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
+        || access_secret.len() != 64
+        || !access_secret.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
+    {
+        bail!("invalid invite hostKey or accessSecret");
+    }
+    let raw_hints = parts[4];
+    if raw_hints.len() > 192 {
+        bail!("invite local hints exceed maximum length");
+    }
+    let mut local_hints = Vec::new();
+    if !raw_hints.is_empty() {
+        for hint in raw_hints.split('~').take(4) {
+            let ip_text = if let Some(rest) = hint.strip_prefix('[') {
+                rest.split(']').next().unwrap_or("")
+            } else {
+                hint.split(':').next().unwrap_or(hint)
+            };
+            if let Ok(ip) = ip_text.parse::<std::net::IpAddr>() {
+                if !is_clash_fake_ip(ip) {
+                    local_hints.push(hint.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(ParsedHostInvite {
+        service_base,
+        room: room.to_string(),
+        host_id: host_id.to_string(),
+        host_key: Some(host_key.to_string()),
+        access_secret: Some(access_secret.to_string()),
+        local_hints,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,6 +630,26 @@ mod tests {
         let html = fs::read_to_string(paths.data_dir.join("index.html")).unwrap();
         assert!(html.contains(r#"data-act="authorize-and-connect""#));
         assert!(html.contains("Authorize &amp; Connect"));
+        assert!(html.contains("piulink:authorize-and-connect"));
         let _ = fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn parse_invite_link_decodes_official_and_filters_clash_fake_ip_hints() {
+        let room = "a".repeat(64);
+        let host_id = "11111111-2222-3333-4444-555555555555";
+        let host_key = "B".repeat(64);
+        let secret = "C".repeat(64);
+        let link = format!(
+            "{OFFICIAL_RENDEZVOUS_BASE}join#{room}.{host_id}.{host_key}.{secret}.198.18.0.1~192.168.1.50:49100"
+        );
+        let parsed = parse_invite_link(&link).unwrap();
+        assert_eq!(parsed.service_base, OFFICIAL_RENDEZVOUS_BASE);
+        assert_eq!(parsed.room, room);
+        assert_eq!(parsed.host_id, host_id);
+        assert_eq!(parsed.local_hints, vec!["192.168.1.50:49100".to_string()]);
+        assert!(is_clash_fake_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_clash_fake_ip("198.19.10.2".parse().unwrap()));
+        assert!(!is_clash_fake_ip("192.168.1.50".parse().unwrap()));
     }
 }

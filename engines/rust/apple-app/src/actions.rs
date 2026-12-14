@@ -232,6 +232,42 @@ impl AppleAppController {
             .unwrap_or(raw)
     }
 
+    pub fn parse_mac_bytes(mac: &str) -> Option<[u8; 6]> {
+        let parts: Vec<&str> = mac
+            .trim()
+            .split(|c| c == ':' || c == '-')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() != 6 {
+            return None;
+        }
+        let mut out = [0u8; 6];
+        for (i, part) in parts.iter().enumerate() {
+            out[i] = u8::from_str_radix(part, 16).ok()?;
+        }
+        if out.iter().all(|&b| b == 0) {
+            return None;
+        }
+        Some(out)
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn send_wol_magic_packet(mac: &str) -> Result<(), String> {
+        let bytes = Self::parse_mac_bytes(mac).ok_or_else(|| "MAC 地址格式无效。".to_owned())?;
+        let mut packet = [0u8; 102];
+        packet[..6].fill(0xFF);
+        for i in 0..16 {
+            packet[6 + i * 6..6 + (i + 1) * 6].copy_from_slice(&bytes);
+        }
+        let sock = std::net::UdpSocket::bind("0.0.0.0:0")
+            .map_err(|e| format!("无法创建唤醒套接字：{e}"))?;
+        sock.set_broadcast(true)
+            .map_err(|e| format!("无法启用广播权限：{e}"))?;
+        sock.send_to(&packet, "255.255.255.255:9")
+            .map_err(|e| format!("发送唤醒包失败：{e}"))?;
+        Ok(())
+    }
+
     fn parse_live_mode(spec: &str) -> Option<(u32, u32, Option<u32>)> {
         let mut parts = spec.trim().split(['x', 'X', '@']);
         let w: u32 = parts.next()?.trim().parse().ok()?;
@@ -1247,6 +1283,26 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已保存唤醒 MAC 地址。")
             }
             "read-wake-mac" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let Some(dev) = self.selected_device().cloned() else {
+                        return DispatchResult::err(action, "未选中设备。");
+                    };
+                    match rt.read_device_mac(&dev) {
+                        Ok(mac) => {
+                            if let Some(d) = self.selected_device_mut() {
+                                d.mac_address = Some(mac.clone());
+                            }
+                            let msg = format!("已读取主机 MAC 地址：{mac}");
+                            self.state.status = msg.clone();
+                            return DispatchResult::ok(action, msg);
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(action, err);
+                        }
+                    }
+                }
                 if let Some(dev) = self.selected_device_mut() {
                     if dev.mac_address.is_none() {
                         dev.mac_address = Some("AA:BB:CC:DD:EE:FF".into());
@@ -1257,14 +1313,23 @@ impl AppleAppController {
             }
             "wake" => {
                 self.state.menu = None;
-                let Some(dev) = self.device_by_id_or_selected(payload) else {
+                let Some(dev) = self.device_by_id_or_selected(payload).cloned() else {
                     return DispatchResult::err(action, "未选中设备。");
                 };
-                if dev.mac_address.as_deref().unwrap_or("").is_empty() {
+                let mac = dev.mac_address.as_deref().unwrap_or("").trim();
+                if mac.is_empty() {
                     let msg = "请先保存主机网卡的 MAC 地址。";
                     self.state.status = msg.into();
                     self.state.toast = Some(msg.into());
                     return DispatchResult::err(action, msg);
+                }
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    if let Err(err) = Self::send_wol_magic_packet(mac) {
+                        self.state.status = err.clone();
+                        self.state.toast = Some(err.clone());
+                        return DispatchResult::err(action, err);
+                    }
                 }
                 let msg = format!("已向「{}」发送唤醒包。", dev.name);
                 self.state.status = msg.clone();
@@ -1294,13 +1359,13 @@ impl AppleAppController {
             }
             "transfer" | "transfer-folder" | "host-send-files" => {
                 self.state.menu = None;
-                let path = payload.get("path").and_then(Value::as_str).unwrap_or("");
-                let is_dir = action == "transfer-folder"
+                let _path = payload.get("path").and_then(Value::as_str).unwrap_or("");
+                let _is_dir = action == "transfer-folder"
                     || payload.get("directory").and_then(Value::as_bool) == Some(true);
                 #[cfg(target_os = "macos")]
                 if let Some(rt) = self.mac_rt.as_mut() {
-                    if !path.is_empty() {
-                        match rt.send_host_files(path, is_dir) {
+                    if !_path.is_empty() {
+                        match rt.send_host_files(_path, _is_dir) {
                             Ok(msg) => {
                                 self.state.status = msg.clone();
                                 return DispatchResult::ok(action, msg);
@@ -1343,6 +1408,19 @@ impl AppleAppController {
                                 res.message = err;
                             }
                         }
+                    }
+                } else if action == "refresh-logs" {
+                    #[cfg(target_os = "macos")]
+                    if let Some(rt) = self.mac_rt.as_ref() {
+                        self.state.logs_text = rt.read_recent_logs();
+                    }
+                } else if action == "open-log-dir" {
+                    #[cfg(target_os = "macos")]
+                    if self.mac_rt.is_some() {
+                        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                        let log_dir = std::path::PathBuf::from(&home).join("Library/Logs/PiuLink");
+                        let _ = std::fs::create_dir_all(&log_dir);
+                        res.external_url = Some(format!("file://{home}/Library/Logs/PiuLink"));
                     }
                 } else if action == "open-website" {
                     let url = "https://blog.atipiu.org/piulink/";
@@ -1550,7 +1628,7 @@ impl AppleAppController {
                 self.state.host_settings.public_direct = true;
                 if self.state.host_settings.invite_link.is_none() {
                     self.state.host_settings.invite_link =
-                        Some(format!("https://atipiu.org/piulink/join#{}", Uuid::new_v4()));
+                        Some(format!("https://atipiu.org:8443/piulink/join#{}", Uuid::new_v4()));
                 }
                 DispatchResult::ok(action, "已开启主机邀请。")
             }
@@ -1587,17 +1665,30 @@ impl AppleAppController {
                     return DispatchResult::ok(action, "已刷新主机邀请链接。");
                 }
                 self.state.host_settings.invite_link =
-                    Some(format!("https://atipiu.org/piulink/join#{}", Uuid::new_v4()));
+                    Some(format!("https://atipiu.org:8443/piulink/join#{}", Uuid::new_v4()));
                 DispatchResult::ok(action, "已刷新主机邀请链接。")
             }
             "host-disconnect-session" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    if let Err(err) = rt.disconnect_session() {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(action, err);
+                    }
+                }
                 self.state.host_settings.active_session_peer = None;
                 self.state.host_settings.active_stream_count = 0;
                 DispatchResult::ok(action, "已断开当前串流会话。")
             }
             "host-invite-copy" | "host-console" | "host-trusted-refresh" => {
+                let mut res = DispatchResult::ok(action, format!("已执行 {action}。"));
                 if action == "host-invite-copy" {
                     self.state.toast = Some("已复制邀请链接".into());
+                } else if action == "host-console" {
+                    let https_port = self.state.host_settings.port.saturating_add(1);
+                    let url = format!("https://127.0.0.1:{https_port}/");
+                    self.state.last_external_url = Some(url.clone());
+                    res.external_url = Some(url);
                 }
                 #[cfg(target_os = "macos")]
                 if action == "host-trusted-refresh" {
@@ -1605,18 +1696,18 @@ impl AppleAppController {
                         let _ = rt.refresh_device_access(&mut self.state);
                     }
                 }
-                DispatchResult::ok(action, format!("已执行 {action}。"))
+                res
             }
             "host-paired-toggle" => {
                 let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
-                let mut next_enabled = true;
+                let mut _next_enabled = true;
                 if let Some(d) = self.state.host_settings.authorized_devices.iter_mut().find(|d| d.id == id) {
-                    next_enabled = payload.get("enabled").and_then(Value::as_bool).unwrap_or(!d.enabled);
-                    d.enabled = next_enabled;
+                    _next_enabled = payload.get("enabled").and_then(Value::as_bool).unwrap_or(!d.enabled);
+                    d.enabled = _next_enabled;
                 }
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
-                    let _ = rt.set_device_enabled(id, next_enabled);
+                    let _ = rt.set_device_enabled(id, _next_enabled);
                 }
                 DispatchResult::ok(action, "已切换设备启用状态。")
             }
@@ -1664,6 +1755,13 @@ impl AppleAppController {
             "host-settings-cmd" | "host-settings-action" | "host-device-cmd" => {
                 let cmd = payload.get("cmd").and_then(Value::as_str).unwrap_or("");
                 if cmd == "disconnect-stream" {
+                    #[cfg(target_os = "macos")]
+                    if let Some(ref rt) = self.mac_rt {
+                        if let Err(err) = rt.disconnect_session() {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
+                    }
                     self.state.host_settings.active_session_peer = None;
                     self.state.host_settings.active_stream_count = 0;
                     return DispatchResult::ok(cmd, "已断开当前主机串流会话。");
@@ -1850,13 +1948,29 @@ impl AppleAppController {
                     .get("flag")
                     .and_then(Value::as_bool)
                     .unwrap_or(!self.state.host_settings.invite_enabled);
-                self.state.host_settings.invite_enabled = next;
                 self.state.host_settings.allow_public_direct = next;
                 self.state.host_settings.public_direct = next;
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    let op = if next {
+                        rt.create_invite(&mut self.state)
+                    } else {
+                        rt.revoke_invite(&mut self.state)
+                    };
+                    if let Err(err) = op {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(cmd, err);
+                    }
+                    if !next && self.state.modal.as_deref() == Some("host-invite") {
+                        self.state.modal = None;
+                    }
+                    return DispatchResult::ok(cmd, "已切换跨网 P2P 邀请。");
+                }
+                self.state.host_settings.invite_enabled = next;
                 if next {
                     if self.state.host_settings.invite_link.is_none() {
                         self.state.host_settings.invite_link =
-                            Some(format!("https://atipiu.org/piulink/join#{}", Uuid::new_v4()));
+                            Some(format!("https://atipiu.org:8443/piulink/join#{}", Uuid::new_v4()));
                     }
                 } else {
                     self.state.host_settings.invite_link = None;
@@ -1894,12 +2008,18 @@ impl AppleAppController {
                     return DispatchResult::err(cmd, "缺少设备标识。");
                 }
                 let clean = Self::strip_device_prefix(raw);
+                let mut _next_enabled = true;
                 if let Some(d) = self.state.host_settings.authorized_devices.iter_mut().find(|d| {
                     (!d.id.is_empty() && d.id == clean)
                         || (!d.paired_id.is_empty() && d.paired_id == clean)
                         || (!d.key.is_empty() && d.key == raw)
                 }) {
-                    d.enabled = payload.get("flag").and_then(Value::as_bool).unwrap_or(!d.enabled);
+                    _next_enabled = payload.get("flag").and_then(Value::as_bool).unwrap_or(!d.enabled);
+                    d.enabled = _next_enabled;
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let _ = rt.set_device_enabled(clean, _next_enabled);
                 }
                 DispatchResult::ok(cmd, "已切换设备状态。")
             }
@@ -1914,6 +2034,10 @@ impl AppleAppController {
                     return DispatchResult::err(cmd, "缺少设备标识。");
                 }
                 let clean = Self::strip_device_prefix(raw);
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let _ = rt.unpair_device(clean);
+                }
                 self.state.host_settings.authorized_devices.retain(|d| {
                     !((!d.id.is_empty() && d.id == clean)
                         || (!d.key.is_empty() && d.key == raw)
@@ -1924,6 +2048,21 @@ impl AppleAppController {
             }
             "save-host-port" => {
                 if payload.get("flag").and_then(Value::as_bool) == Some(false) {
+                    #[cfg(target_os = "macos")]
+                    if self.mac_rt.is_some() {
+                        if self.state.host_settings.running {
+                            let msg = "停止主机后才能更改串流端口。";
+                            self.state.form_error = Some(msg.into());
+                            return DispatchResult::err(cmd, msg);
+                        }
+                        if let Err(err) = crate::mac_runtime::write_host_port(
+                            &crate::mac_runtime::host_profile_dir(),
+                            None,
+                        ) {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
+                    }
                     self.state.host_settings.custom_port_enabled = false;
                     self.state.host_settings.custom_port = None;
                     self.state.host_settings.port = 48989;
@@ -1944,9 +2083,25 @@ impl AppleAppController {
                     self.state.form_error = Some(msg.into());
                     return DispatchResult::err(cmd, msg);
                 }
-                self.state.host_settings.port = port as u16;
-                self.state.host_settings.custom_port_enabled = port as u16 != 48989;
-                self.state.host_settings.custom_port = (port as u16 != 48989).then_some(port as u16);
+                let p = port as u16;
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    if self.state.host_settings.running {
+                        let msg = "停止主机后才能更改串流端口。";
+                        self.state.form_error = Some(msg.into());
+                        return DispatchResult::err(cmd, msg);
+                    }
+                    if let Err(err) = crate::mac_runtime::write_host_port(
+                        &crate::mac_runtime::host_profile_dir(),
+                        (p != 48989).then_some(p),
+                    ) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(cmd, err);
+                    }
+                }
+                self.state.host_settings.port = p;
+                self.state.host_settings.custom_port_enabled = p != 48989;
+                self.state.host_settings.custom_port = (p != 48989).then_some(p);
                 DispatchResult::ok(cmd, format!("已应用主机端口 {port}。"))
             }
             "set-password" => {
@@ -2079,6 +2234,7 @@ impl AppleAppController {
                 DispatchResult::ok(cmd, format!("已执行主机命令 {cmd}。"))
             }
             "open-logs" | "open-inbox" => {
+                #[allow(unused_mut)]
                 let mut res = DispatchResult::ok(cmd, format!("已执行主机命令 {cmd}。"));
                 #[cfg(target_os = "macos")]
                 if self.mac_rt.is_some() {
@@ -2092,9 +2248,43 @@ impl AppleAppController {
                 }
                 res
             }
-            "refresh" | "open-console" | "open-screen-access"
-            | "recheck-permissions" | "request-input-access" | "mic-settings" | "send-files"
-            => DispatchResult::ok(cmd, format!("已执行主机命令 {cmd}。")),
+            "refresh" | "recheck-permissions" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    rt.refresh_on_wake(&mut self.state);
+                }
+                DispatchResult::ok(cmd, "已刷新主机状态与系统权限。")
+            }
+            "open-console" => {
+                let https_port = self.state.host_settings.port.saturating_add(1);
+                let url = format!("https://127.0.0.1:{https_port}/");
+                self.state.last_external_url = Some(url.clone());
+                let mut res = DispatchResult::ok(cmd, "已打开本机控制台。");
+                res.external_url = Some(url);
+                res
+            }
+            "open-screen-access" => {
+                let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+                self.state.last_external_url = Some(url.into());
+                let mut res = DispatchResult::ok(cmd, "已打开屏幕录制权限设置。");
+                res.external_url = Some(url.into());
+                res
+            }
+            "request-input-access" => {
+                let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+                self.state.last_external_url = Some(url.into());
+                let mut res = DispatchResult::ok(cmd, "已打开辅助功能输入权限设置。");
+                res.external_url = Some(url.into());
+                res
+            }
+            "mic-settings" => {
+                let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
+                self.state.last_external_url = Some(url.into());
+                let mut res = DispatchResult::ok(cmd, "已打开麦克风权限设置。");
+                res.external_url = Some(url.into());
+                res
+            }
+            "send-files" => self.dispatch_mac_action("host-send-files", payload),
             _ => DispatchResult::err(cmd, format!("未知子命令: {cmd}")),
         }
     }

@@ -144,6 +144,7 @@ impl PairedHost {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn discover(address: &str) -> Result<Self, String> {
         Self::discover_cancellable(address, None)
     }
@@ -251,6 +252,7 @@ impl PairedHost {
         Ok(rustls::StreamOwned::new(connection, socket))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn request(
         &self,
         port: u16,
@@ -272,6 +274,7 @@ impl PairedHost {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub(crate) fn request_until(
         &self,
         port: u16,

@@ -65,8 +65,15 @@ impl Bind {
 
     pub fn upnp_ipv4(self) -> Option<Ipv4Addr> {
         match HostAddress::from(self.address).ip() {
-            IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast() => {
-                Some(ip)
+            IpAddr::V4(ip) => {
+                let [a, b, _, _] = ip.octets();
+                let is_benchmark_or_fake = a == 198 && matches!(b, 18 | 19);
+                (!ip.is_loopback()
+                    && !ip.is_link_local()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast()
+                    && !is_benchmark_or_fake)
+                    .then_some(ip)
             }
             IpAddr::V6(ip) if self.dual_stack && ip.is_unspecified() => Some(Ipv4Addr::UNSPECIFIED),
             _ => None,
@@ -191,6 +198,9 @@ mod tests {
             Some(Ipv4Addr::new(192, 0, 2, 2))
         );
         assert_eq!(Bind::development("127.0.0.1").unwrap().upnp_ipv4(), None);
+        assert_eq!(Bind::development("169.254.1.2").unwrap().upnp_ipv4(), None);
+        assert_eq!(Bind::development("198.18.0.1").unwrap().upnp_ipv4(), None);
+        assert_eq!(Bind::development("198.19.255.254").unwrap().upnp_ipv4(), None);
         assert_eq!(Bind::development("2001:db8::2").unwrap().upnp_ipv4(), None);
     }
 
@@ -207,7 +217,7 @@ mod tests {
             Bind::development("2001:db8::2").unwrap().upnp_ipv6(),
             Some("[2001:db8::2]:0".parse().unwrap())
         );
-        for address in ["::1", "fd00::1", "fe80::1%10", "::ffff:192.0.2.2"] {
+        for address in ["::1", "fd00::1", "fe80::1%10", "::ffff:192.0.2.2", "2001:2::1"] {
             assert!(Bind::development(address).unwrap().upnp_ipv6().is_none());
         }
     }

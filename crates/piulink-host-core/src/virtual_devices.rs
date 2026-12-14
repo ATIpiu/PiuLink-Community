@@ -947,6 +947,180 @@ pub fn set_vdd_enabled(enabled: bool) -> Result<VddDeviceInfo> {
     }
 }
 
+/// Launches an executable elevated via Win32 `ShellExecuteExW("runas")`, waits for completion,
+/// and returns its process exit code.
+#[cfg(windows)]
+pub(crate) fn run_elevated_executable(
+    exe: &Path,
+    args: &str,
+    working_dir: Option<&Path>,
+    hide_window: bool,
+) -> Result<u32> {
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
+
+    let verb_w = wide("runas");
+    let exe_w = wide(&exe.to_string_lossy());
+    let args_w = wide(args);
+    let dir_w = working_dir.map(|d| wide(&d.to_string_lossy()));
+
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = verb_w.as_ptr();
+    sei.lpFile = exe_w.as_ptr();
+    sei.lpParameters = if args.is_empty() {
+        null()
+    } else {
+        args_w.as_ptr()
+    };
+    sei.lpDirectory = match &dir_w {
+        Some(w) => w.as_ptr(),
+        None => null(),
+    };
+    sei.nShow = if hide_window { SW_HIDE } else { SW_SHOWNORMAL };
+
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(1223) {
+            bail!("Elevation was cancelled by the user.");
+        }
+        bail!("ShellExecuteExW(runas) failed for '{}': {err}", exe.display());
+    }
+    if sei.hProcess.is_null() {
+        return Ok(0);
+    }
+    unsafe {
+        WaitForSingleObject(sei.hProcess, INFINITE);
+        let mut exit_code: u32 = 1;
+        let got = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+        CloseHandle(sei.hProcess);
+        if got == 0 {
+            bail!(
+                "GetExitCodeProcess failed for '{}': {}",
+                exe.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(exit_code)
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn run_elevated_executable(
+    _exe: &Path,
+    _args: &str,
+    _working_dir: Option<&Path>,
+    _hide_window: bool,
+) -> Result<u32> {
+    bail!("Elevated execution is only supported on Windows.");
+}
+
+/// Enables or disables the allow-listed MttVDD adapter, falling back to UAC-elevated
+/// `pnputil.exe` when the current process is unelevated (matching `VirtualDisplayControlService.SetEnabledAsync`).
+pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
+    if let Ok(info) = set_vdd_enabled(enabled) {
+        return Ok(info);
+    }
+    #[cfg(not(windows))]
+    {
+        bail!("MttVDD control is only supported on Windows");
+    }
+    #[cfg(windows)]
+    {
+        let before = inspect_vdd(None);
+        if !before.installed || !before.state_known {
+            bail!("Install the supported virtual display driver first.");
+        }
+        let Some(instance_id) = before.instance_id.clone() else {
+            bail!("Virtual display instance ID is unavailable.");
+        };
+        if !is_allowed_vdd_instance_id(&instance_id) {
+            bail!("The installed display device did not match PiuLink's safety allow-list.");
+        }
+        if before.enabled == enabled {
+            return Ok(before);
+        }
+
+        let system32 = std::env::var("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("pnputil.exe"))
+            .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\pnputil.exe"));
+        let pnputil = if system32.is_file() {
+            system32
+        } else {
+            PathBuf::from("pnputil.exe")
+        };
+        let verb = if enabled {
+            "/enable-device"
+        } else {
+            "/disable-device"
+        };
+        let params = format!("{verb} \"{instance_id}\"");
+        let code = run_elevated_executable(&pnputil, &params, pnputil.parent(), true)?;
+        if code != 0 {
+            bail!("Elevated pnputil {verb} failed for {instance_id} (exit {code}).");
+        }
+
+        let mut after = inspect_vdd(Some(&instance_id));
+        for _ in 0..10 {
+            if after.state_known && after.enabled == enabled {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            after = inspect_vdd(Some(&instance_id));
+        }
+        if !after.state_known || after.enabled != enabled {
+            bail!("Windows accepted the request, but the virtual display state did not change.");
+        }
+        Ok(after)
+    }
+}
+
+/// Installs MikeTheTech VirtualDisplayDriver via `winget` (`VirtualDisplayControlService.InstallFromWinGetAsync`).
+pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
+    #[cfg(not(windows))]
+    {
+        bail!("WinGet virtual display installation is only supported on Windows.");
+    }
+    #[cfg(windows)]
+    {
+        use std::process::Command;
+        let args = [
+            "install",
+            "--id",
+            "MikeTheTech.VirtualDisplayDriver",
+            "--exact",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+        ];
+        let out = Command::new("winget").args(args).output();
+        match out {
+            Ok(res) if res.status.success() => Ok(inspect_vdd(None)),
+            Ok(res) => {
+                // Retry elevated if winget failed due to UAC / installer privileges.
+                let code = run_elevated_executable(
+                    Path::new("winget.exe"),
+                    &args.join(" "),
+                    None,
+                    false,
+                )?;
+                if code != 0 {
+                    let stderr = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                    bail!("winget install failed (exit {code}): {stderr}");
+                }
+                Ok(inspect_vdd(None))
+            }
+            Err(err) => bail!("Failed to launch winget: {err}"),
+        }
+    }
+}
+
 /// Returns the MttVDD settings directory (`VDDPATH` registry value or `C:\VirtualDisplayDriver`).
 pub fn get_vdd_settings_dir() -> PathBuf {
     #[cfg(windows)]

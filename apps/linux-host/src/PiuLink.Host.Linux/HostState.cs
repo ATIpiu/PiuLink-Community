@@ -235,8 +235,19 @@ internal sealed class HostState(string directory, string sunshineDirectory)
         {
             name = network.Name,
             mac = network.GetPhysicalAddress().ToString(),
-            addresses = network.GetIPProperties().UnicastAddresses.Select(ip => ip.Address.ToString()).ToArray()
+            addresses = network.GetIPProperties().UnicastAddresses
+                .Select(ip => ip.Address)
+                .Where(ip => !IsClashFakeIp(ip))
+                .Select(ip => ip.ToString())
+                .ToArray()
         }).ToArray();
+
+    private static bool IsClashFakeIp(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        var bytes = address.GetAddressBytes();
+        return bytes.Length == 4 && bytes[0] == 198 && (bytes[1] == 18 || bytes[1] == 19);
+    }
 
     private static bool EqualToken(string first, string second) => CryptographicOperations.FixedTimeEquals(
         SHA256.HashData(Encoding.UTF8.GetBytes(first)), SHA256.HashData(Encoding.UTF8.GetBytes(second)));

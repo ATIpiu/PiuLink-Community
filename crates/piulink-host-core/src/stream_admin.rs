@@ -553,8 +553,48 @@ fn get_stream_state_at(
 
 /// Queries live stream count, capabilities, and display inventory from `piulink-stream-host` (`48990`).
 pub fn get_stream_state(expected_spki_upper: Option<&str>) -> Result<StreamHostState> {
+    get_stream_state_on_port(STREAM_ADMIN_PORT, expected_spki_upper)
+}
+
+/// Queries live stream state from a specific local admin port (`config.derived_ports().admin`).
+pub fn get_stream_state_on_port(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+) -> Result<StreamHostState> {
     let auth_header = auth_header_from_credentials()?;
-    get_stream_state_at(STREAM_ADMIN_PORT, expected_spki_upper, &auth_header)
+    get_stream_state_at(port, expected_spki_upper, &auth_header)
+}
+
+fn close_active_app_at(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+    auth_header: &str,
+) -> Result<bool> {
+    let (status, val) = send_admin_request(
+        port,
+        expected_spki_upper,
+        auth_header,
+        "POST",
+        "/api/apps/close",
+        None,
+    )?;
+    if status != 200 {
+        bail!("Stream admin /api/apps/close failed with HTTP {status}");
+    }
+    Ok(val.get("status").and_then(|v| v.as_bool()).unwrap_or(true))
+}
+
+/// Closes the currently running streaming application / disconnects active session via `POST /api/apps/close`.
+pub fn close_active_app(
+    port: Option<u16>,
+    expected_spki_upper: Option<&str>,
+) -> Result<bool> {
+    let auth_header = auth_header_from_credentials()?;
+    close_active_app_at(
+        port.unwrap_or(STREAM_ADMIN_PORT),
+        expected_spki_upper,
+        &auth_header,
+    )
 }
 
 fn virtual_display_action_at(
@@ -813,5 +853,15 @@ mod tests {
         let (req_line2, _) = handle2.join().unwrap();
         assert_eq!(req_line2, "POST /api/piulink/prepared HTTP/1.1");
         assert!(!active);
+    }
+
+    #[test]
+    fn close_active_app_posts_to_apps_close_endpoint() {
+        let (port, spki, handle) =
+            spawn_mock_admin(200, serde_json::json!({ "status": true }));
+        let closed = close_active_app_at(port, Some(&spki), "Basic dGVzdDp0ZXN0").unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /api/apps/close HTTP/1.1");
+        assert!(closed);
     }
 }

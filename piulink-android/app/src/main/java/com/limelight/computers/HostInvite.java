@@ -190,7 +190,8 @@ public final class HostInvite {
                 String value = ips.getString(i);
                 InetAddress ip = Os.inet_pton(value.contains(":") ? OsConstants.AF_INET6 : OsConstants.AF_INET, value);
                 if (ip != null && !ip.isLoopbackAddress() && !ip.isMulticastAddress() &&
-                        !ip.isLinkLocalAddress() && !ip.isAnyLocalAddress())
+                        !ip.isLinkLocalAddress() && !ip.isAnyLocalAddress() &&
+                        !com.limelight.utils.NetHelper.isBenchmarkOrFakeIp(ip))
                     result.add(new AddressTuple(ip.getHostAddress(), defaultPort));
             }
             return result;

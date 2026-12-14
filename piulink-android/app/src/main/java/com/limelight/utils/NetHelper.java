@@ -62,6 +62,47 @@ public class NetHelper {
         }
         return null;
     }
+    /**
+     * Returns true for RFC 2544 IPv4 benchmarking/Fake-IP (198.18.0.0/15) or
+     * RFC 5180 IPv6 benchmarking/Fake-IP (2001:2::/48) addresses commonly
+     * synthesized by Clash/Mihomo/sing-box TUN proxies.
+     */
+    public static boolean isBenchmarkOrFakeIp(InetAddress address) {
+        if (address == null) {
+            return false;
+        }
+        byte[] bytes = address.getAddress();
+        if (bytes.length == 4) {
+            int first = bytes[0] & 0xff;
+            int second = bytes[1] & 0xff;
+            return first == 198 && (second == 18 || second == 19);
+        }
+        if (bytes.length == 16) {
+            return (bytes[0] & 0xff) == 0x20
+                    && (bytes[1] & 0xff) == 0x01
+                    && (bytes[2] & 0xff) == 0x00
+                    && (bytes[3] & 0xff) == 0x02
+                    && (bytes[4] & 0xff) == 0x00
+                    && (bytes[5] & 0xff) == 0x00;
+        }
+        return false;
+    }
+
+    public static boolean isBenchmarkOrFakeIp(String host) {
+        if (host == null) {
+            return false;
+        }
+        String numericHost = stripIpv6Zone(host);
+        if (numericHost.isEmpty() || (!numericHost.matches("[0-9.]+") && !numericHost.contains(":"))) {
+            return false;
+        }
+        try {
+            return isBenchmarkOrFakeIp(InetAddress.getByName(numericHost));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     public static boolean isPrivateHostAddress(String host) {
         if (host == null || host.trim().isEmpty()) {
             return false;

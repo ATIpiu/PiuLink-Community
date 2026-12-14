@@ -22,8 +22,10 @@ const MULTICAST: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x000c);
 
 pub fn is_global(address: Ipv6Addr) -> bool {
     // One public global address per eligible Windows interface. Do not open a
-    // WAN pinhole for an IPv4-mapped, link-local, ULA or loopback listener.
-    address.segments()[0] & 0xe000 == 0x2000
+    // WAN pinhole for an IPv4-mapped, link-local, ULA, loopback, or RFC 5180
+    // benchmarking/Fake-IP (2001:2::/48) listener.
+    let segs = address.segments();
+    (segs[0] & 0xe000) == 0x2000 && !(segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
 }
 
 #[derive(Clone, Copy)]

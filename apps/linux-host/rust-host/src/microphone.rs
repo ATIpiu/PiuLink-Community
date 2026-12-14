@@ -233,6 +233,57 @@ impl MicrophoneManager {
             source: self.state.source_name.clone(),
         }
     }
+
+    /// Queries the live PulseAudio / PipeWire server via `pactl list short sources`
+    /// with a bounded 2-second timeout.
+    pub fn query_live_status(&self) -> MicrophoneStatus {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let mut cmd = Command::new("pactl");
+        cmd.args(["list", "short", "sources"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            let mut stdout = child.stdout.take();
+            let reader = std::thread::spawn(move || {
+                let mut buf = String::new();
+                if let Some(ref mut pipe) = stdout {
+                    let _ = pipe.read_to_string(&mut buf);
+                }
+                buf
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let out = reader.join().unwrap_or_default();
+                        if status.success() {
+                            return self.status_from_pactl(&out);
+                        }
+                        break;
+                    }
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = reader.join();
+                        break;
+                    }
+                }
+            }
+        }
+        MicrophoneStatus {
+            supported: false,
+            in_use: false,
+            sink: self.state.sink_name.clone(),
+            source: self.state.source_name.clone(),
+        }
+    }
 }
 
 /// Parses `pactl list short sources` output and returns `(supported, in_use)`.

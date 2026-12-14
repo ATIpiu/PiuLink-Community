@@ -17,8 +17,7 @@ const LOG_LIMIT: u64 = 256 * 1024;
 const SEGMENT_LIMIT: u64 = 8 * 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 const DIAGNOSTIC_EVENTS: &str = include_str!("../../../../../services/diagnostics/events.txt");
-const PRIMARY_ENDPOINT: &str = "https://blog.atipiu.org/piulink/v1/diagnostics";
-const FALLBACK_ENDPOINT: &str = "https://atipiu.org:8443/piulink/v1/diagnostics";
+const ENDPOINT: &str = "https://atipiu.org:8443/piulink/v1/diagnostics";
 
 pub(super) fn directory() -> Result<PathBuf, String> {
     Ok(system::local_app_data()?
@@ -526,20 +525,12 @@ pub(super) fn preview_json(version: &str, input: &str) -> Result<String, String>
 
 pub(super) fn upload(version: &str, input: &str) -> Result<String, String> {
     let payload = build_report_value(version, input)?;
-    upload_with_fallback(&payload)
+    upload_value(&payload, ENDPOINT)
 }
 
 pub(super) fn upload_preview(preview: &str) -> Result<String, String> {
     let payload: serde_json::Value = serde_json::from_str(preview).map_err(|_| "诊断预览已失效，请重新预览。")?;
-    upload_with_fallback(&payload)
-}
-
-fn upload_with_fallback(payload: &serde_json::Value) -> Result<String, String> {
-    match upload_value(payload, PRIMARY_ENDPOINT) {
-        Ok(receipt) => Ok(receipt),
-        Err(primary_err) => upload_value(payload, FALLBACK_ENDPOINT)
-            .map_err(|fallback_err| format!("{primary_err}（备用端口：{fallback_err}）")),
-    }
+    upload_value(&payload, ENDPOINT)
 }
 
 fn upload_value(payload: &serde_json::Value, endpoint: &str) -> Result<String, String> {
@@ -649,5 +640,10 @@ mod tests {
         assert!(sanitized.contains("[url]"));
         assert!(sanitized.contains("[path]"));
         assert!(sanitized.contains("[redacted]"));
+    }
+
+    #[test]
+    fn diagnostics_endpoint_uses_canonical_rendezvous_origin() {
+        assert_eq!(ENDPOINT, "https://atipiu.org:8443/piulink/v1/diagnostics");
     }
 }

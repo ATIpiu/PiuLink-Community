@@ -84,7 +84,10 @@ public final class TransferHostResolver implements AutoCloseable {
         throw new IOException("无法通过已保存地址连接这台电脑。请确认 Host 在线、Tailscale 已连接，或在主页刷新地址。", last);
     }
     private static void add(LinkedHashMap<String, ComputerDetails.AddressTuple> candidates, ComputerDetails.AddressTuple address) {
-        if (address != null && address.address != null && !address.address.trim().isEmpty()) candidates.putIfAbsent(address.address, address);
+        if (address != null && address.address != null && !address.address.trim().isEmpty()
+                && !NetHelper.isBenchmarkOrFakeIp(address.address)) {
+            candidates.putIfAbsent(address.address, address);
+        }
     }
     private void ensureOpen() throws InterruptedIOException {
         if (closed || Thread.currentThread().isInterrupted()) throw new InterruptedIOException("连接已取消");

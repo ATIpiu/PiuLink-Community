@@ -7,8 +7,10 @@ license = "MIT"
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+hmac = "0.12"
 rand = "0.8"
 rcgen = "0.14"
+rsa = { version = "0.9", features = ["sha2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 rustls-pki-types = "1"
@@ -17,6 +19,7 @@ serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
+ureq = { version = "3.5", features = ["json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 x509-parser = "0.18"
 zeroize = "1"

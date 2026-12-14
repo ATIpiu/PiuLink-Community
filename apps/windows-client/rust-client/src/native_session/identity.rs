@@ -1,6 +1,6 @@
 use piulink_client_core::{certificates_from_pem as certificates, generate_client_identity, PinVerifier};
 use rustls::{
-    crypto::{ring::default_provider, CryptoProvider},
+    crypto::CryptoProvider,
     pki_types::CertificateDer,
     sign::{CertifiedKey, SingleCertAndKey},
     ClientConfig, ServerConfig,
@@ -34,7 +34,8 @@ impl Identity {
         let private_key = rustls_pemfile::private_key(&mut &secret[..])
             .map_err(|_| "已配对的客户端身份密钥无效。")?
             .ok_or("未找到可用的已配对客户端身份密钥。")?;
-        let provider = Arc::new(default_provider());
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let key = CertifiedKey::from_der(chain, private_key, &provider)
             .map_err(|_| "已配对的客户端证书与身份密钥无法使用。")?;
         Ok(Self {

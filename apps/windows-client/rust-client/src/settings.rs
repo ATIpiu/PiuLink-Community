@@ -160,6 +160,7 @@ pub(crate) struct LocalHostSummary {
     pub public_enabled: bool,
     pub host_port: u16,
     pub addresses: Vec<String>,
+    #[allow(dead_code)]
     pub host_fingerprint: Option<String>,
     pub authorized_device_count: Option<u32>,
     pub auto_start: bool,

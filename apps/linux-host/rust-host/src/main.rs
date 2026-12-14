@@ -6,6 +6,7 @@ use piulink_linux_host::auto_unlock::{
     plan_loginctl_unlock,
 };
 use piulink_linux_host::companion::{CompanionServer, CompanionServerConfig};
+use piulink_linux_host::direct_invite::{resolve_direct_binary, DirectInviteRunner};
 use piulink_linux_host::display::{
     build_companion_inventory, detect_displays_or_fallback, DisplayRestoreJournal,
 };
@@ -229,6 +230,8 @@ fn run() -> Result<()> {
                             display_journal_path: Some(paths.display_journal_file()),
                             ssh_pending_path: Some(paths.ssh_pending_file()),
                             ssh_authorized_keys_path: auth_keys_path.clone(),
+                            microphone_state_path: Some(paths.microphone_state_file()),
+                            host_state_path: Some(paths.host_state_file()),
                         },
                     )
                 },
@@ -238,6 +241,8 @@ fn run() -> Result<()> {
                 StartupRetryOutcome::Exhausted(err) => return Err(err),
             };
             server.set_display_refresher(detect_displays_or_fallback);
+            let direct_exe = resolve_direct_binary(&paths);
+            let mut direct_runner = DirectInviteRunner::spawn(paths.clone(), direct_exe);
             let bound = server.local_addr();
             if opts.json {
                 print_value(&serde_json::json!({
@@ -291,6 +296,7 @@ fn run() -> Result<()> {
                 }
                 std::thread::sleep(sleep_step);
             }
+            direct_runner.stop();
             server.stop();
         }
         ["status"] => {

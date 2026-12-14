@@ -152,9 +152,14 @@ internal static class MacLanDiscovery
         else return null;
 
         if (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) || ip.Equals(IPAddress.Broadcast) ||
-            ip.IsIPv6Multicast || ip.AddressFamily == AddressFamily.InterNetwork &&
-            ip.GetAddressBytes()[0] is >= 224 and <= 239)
+            ip.IsIPv6Multicast)
             return null;
+        if (ip.AddressFamily == AddressFamily.InterNetwork)
+        {
+            var bytes = ip.GetAddressBytes();
+            if (bytes[0] is >= 224 and <= 239 || (bytes[0] == 198 && (bytes[1] & 0xFE) == 18))
+                return null;
+        }
         return ip;
     }
 

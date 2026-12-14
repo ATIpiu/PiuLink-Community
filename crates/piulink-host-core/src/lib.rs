@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod companion;
 pub mod config;
 pub mod diagnostics;
+pub mod direct_invite;
 pub mod display_topology;
 pub mod file_transfer;
 pub mod install;
@@ -165,7 +166,7 @@ mod tests {
         assert!(!auth.verify_password("wrong"));
 
         let link = auth.enable_invite().unwrap();
-        assert!(link.starts_with("https://blog.atipiu.org/piulink/join#"));
+        assert!(link.starts_with("https://atipiu.org:8443/piulink/join#"));
         assert!(auth.invite_enabled());
 
         let fp = "AB".repeat(32);
@@ -330,7 +331,7 @@ mod tests {
             .link
             .as_deref()
             .unwrap()
-            .starts_with("https://blog.atipiu.org/piulink/join#"));
+            .starts_with("https://atipiu.org:8443/piulink/join#"));
 
         let mut pref_ok = local_access::WireRequest::simple("setHostPref");
         pref_ok.pref_name = Some("autoStart".into());

@@ -7,8 +7,9 @@ use piulink_client_app::{
 };
 use piulink_linux_client::{
     authorize_and_connect_host, export_ui_bundle, fetch_companion_displays, host_primary_action,
-    load_prefs, load_registry, probe_companion_fingerprint, run_diagnostics, save_host_record,
-    save_prefs, save_registry, ClientPaths, HostPrimaryAction, DEFAULT_COMPANION_PORT,
+    load_prefs, load_registry, parse_invite_link, probe_companion_fingerprint, run_diagnostics,
+    save_host_record, save_prefs, save_registry, ClientPaths, HostPrimaryAction,
+    DEFAULT_COMPANION_PORT,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -45,6 +46,7 @@ fn print_help() {
            displays <host>           Query Companion TCP Marker 0x03 display inventory ([--port <48011>])\n\
            prefs [show|set|reset]    View or update streaming preferences\n\
            diagnose                  Run Linux client diagnostics\n\
+           parse-invite <url>        Validate and decode a PiuLink Host invite link\n\
            export-ui-bundle <dir>    Export shared Matte Glass HTML/CSS/i18n/SVG UI bundle ([--lang <tag>] [--theme <light|dark>])"
     );
 }
@@ -327,6 +329,10 @@ fn run() -> Result<()> {
         ["diagnose"] => {
             let diag = run_diagnostics(&paths)?;
             print_json(&diag)?;
+        }
+        ["parse-invite", url] => {
+            let parsed = parse_invite_link(url)?;
+            print_json(&parsed)?;
         }
         ["export-ui-bundle", dir, rest @ ..] => {
             let mut lang = "zh-CN".to_string();

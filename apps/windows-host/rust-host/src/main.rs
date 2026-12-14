@@ -7,6 +7,7 @@ use anyhow::{bail, Result};
 use piulink_host_core::access_authority::DeviceAccessAuthority;
 use piulink_host_core::companion::{ApprovalDecision, CompanionContext, DisplayCompanionServer};
 use piulink_host_core::config::{HostConfig, COMPANION_PORT, FILE_TRANSFER_PORT};
+use piulink_host_core::direct_invite::DirectInviteRunner;
 use piulink_host_core::file_transfer::{
     send_file_to_paired_peers, send_text_to_paired_peers, FileTransferManager, FileTransferTlsServer,
 };
@@ -457,16 +458,44 @@ fn run() -> Result<()> {
         FILE_TRANSFER_PORT
     };
     let ft_server = tls_identity.as_ref().and_then(|id| {
-        FileTransferTlsServer::start((bind_ip, ft_port).into(), ft_mgr, shared_authority, id).ok()
+        FileTransferTlsServer::start(
+            (bind_ip, ft_port).into(),
+            ft_mgr,
+            shared_authority.clone(),
+            id,
+        )
+        .ok()
     });
+
+    let direct_invite_runner = if real_host_mode {
+        let direct_exe = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("piulink-direct.exe")))
+            .unwrap_or_else(|| PathBuf::from("piulink-direct.exe"));
+        Some(DirectInviteRunner::spawn(
+            shared_authority.clone(),
+            config.root_dir.clone(),
+            direct_exe,
+        ))
+    } else {
+        None
+    };
 
     let mut runtime = HostRuntimeState::new(config, authority, recovery.clone(), stop.clone());
     runtime.companion_listening = companion.is_some();
     runtime.file_transfer_listening = ft_server.is_some();
     runtime.headless = args.silent;
+    runtime.invite_bridge = Some(invite_bridge);
+    if real_host_mode {
+        runtime.ssh = SshManager::new(default_authorized_keys_path(), default_sshd_config_path());
+        runtime.virtual_devices = vdev_mgr;
+    }
     // Enable real shell launches and HKCU\...\Run startup registration only for non-isolated runs.
     runtime.allow_shell_launch = real_host_mode;
     runtime.allow_registry_autostart = real_host_mode;
+    if real_host_mode {
+        runtime.refresh_probes();
+    }
 
     if real_host_mode {
         let stop_watch = stop.clone();
@@ -518,6 +547,7 @@ fn run() -> Result<()> {
         }
     }
 
+    drop(direct_invite_runner);
     drop(ft_server);
     drop(companion);
     Ok(())

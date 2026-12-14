@@ -9958,7 +9958,7 @@ mod tests {
             installed: true,
             ready: true,
             enabled: true,
-            link: Some(Zeroizing::new("https://blog.atipiu.org/piulink/join#test-token".into())),
+            link: Some(Zeroizing::new("https://atipiu.org:8443/piulink/join#test-token".into())),
             approval_id: Some(Uuid::new_v4()),
             approval_label: Some("iPad Pro".to_string()),
             has_password: true,
@@ -10213,7 +10213,7 @@ mod tests {
         // Device naming & endpoint combination
         assert_eq!(derive_device_name("  客厅  ", "192.168.1.5"), "客厅");
         assert_eq!(
-            derive_device_name("", "https://blog.atipiu.org/piulink/join#abc"),
+            derive_device_name("", "https://atipiu.org:8443/piulink/join#abc"),
             "受邀电脑"
         );
         assert_eq!(derive_device_name("", "192.168.1.5:47989"), "192.168.1.5");
@@ -10255,7 +10255,7 @@ mod tests {
         }
 
         // QR SVG generation
-        let svg = qr_svg_markup_sized("https://blog.atipiu.org/piulink/join#test", 180)
+        let svg = qr_svg_markup_sized("https://atipiu.org:8443/piulink/join#test", 180)
             .expect("qr svg");
         assert!(svg.starts_with("<svg "));
         assert!(svg.contains("width=\"180\""));

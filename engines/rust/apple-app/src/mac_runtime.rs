@@ -1204,6 +1204,89 @@ impl MacRuntime {
         Ok(())
     }
 
+    pub fn read_device_mac(&self, device: &DeviceEntry) -> Result<String, String> {
+        let raw_addr = device
+            .preferred_route_id
+            .as_deref()
+            .and_then(|rid| device.routes.iter().find(|r| r.id == rid))
+            .map(|r| r.address.as_str())
+            .or_else(|| device.routes.iter().find(|r| r.active).map(|r| r.address.as_str()))
+            .unwrap_or(device.address.as_str())
+            .trim();
+        if raw_addr.is_empty() || raw_addr.starts_with("http://") || raw_addr.starts_with("https://") {
+            return Err("当前设备地址不支持自动读取 MAC 地址。".into());
+        }
+        let (host, port) = if let Some(rest) = raw_addr.strip_prefix('[') {
+            if let Some((h, tail)) = rest.split_once(']') {
+                let p = tail
+                    .strip_prefix(':')
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(48989);
+                (h.to_owned(), p)
+            } else {
+                (raw_addr.to_owned(), 48989)
+            }
+        } else if let Some((h, p_str)) = raw_addr.rsplit_once(':') {
+            if let Ok(p) = p_str.parse::<u16>() {
+                (h.to_owned(), p)
+            } else {
+                (raw_addr.to_owned(), 48989)
+            }
+        } else {
+            (raw_addr.to_owned(), 48989)
+        };
+
+        if let Ok(addrs) = (host.as_str(), port).to_socket_addrs() {
+            for sa in addrs {
+                if let Some(info) = fetch_serverinfo(sa.ip(), port) {
+                    if let Some(mac) = info.mac {
+                        return Ok(mac);
+                    }
+                }
+            }
+        }
+
+        if let Ok(out) = Command::new("/usr/sbin/arp").args(["-n", &host]).output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for token in text.split_whitespace() {
+                    if let Some(mac) = normalize_mac_address(token) {
+                        return Ok(mac);
+                    }
+                }
+            }
+        }
+        Err("无法从主机或局域网 ARP 表读取有效 MAC 地址。".into())
+    }
+
+    pub fn read_recent_logs(&self) -> String {
+        let log_dir = home_dir().join("Library/Logs/PiuLink");
+        let Ok(entries) = fs::read_dir(&log_dir) else {
+            return String::new();
+        };
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if !path.is_file() {
+                    return None;
+                }
+                let modified = e.metadata().ok()?.modified().ok()?;
+                Some((modified, path))
+            })
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        let Some((_, newest)) = files.first() else {
+            return String::new();
+        };
+        let Ok(content) = fs::read_to_string(newest) else {
+            return String::new();
+        };
+        let lines: Vec<&str> = content.lines().collect();
+        let start = lines.len().saturating_sub(200);
+        lines[start..].join("\n")
+    }
+
     pub fn set_auto_start(&self, enabled: bool) -> Result<(), String> {
         let plist_dir = home_dir().join("Library/LaunchAgents");
         let _ = fs::create_dir_all(&plist_dir);
@@ -1443,6 +1526,34 @@ pub struct ServerInfo {
     pub external_port: Option<u16>,
     pub companion_port: Option<u16>,
     pub device_access: Option<String>,
+    pub mac: Option<String>,
+}
+
+fn is_clash_tun_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 198 && (b & 0xfe) == 18
+}
+
+fn normalize_mac_address(raw: &str) -> Option<String> {
+    let parts: Vec<&str> = raw
+        .trim()
+        .split(|c| c == ':' || c == '-')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut bytes = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        bytes[i] = u8::from_str_radix(part, 16).ok()?;
+    }
+    if bytes.iter().all(|&b| b == 0) || (bytes[0] & 1) != 0 {
+        return None;
+    }
+    Some(format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+    ))
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
@@ -1466,6 +1577,7 @@ pub fn parse_serverinfo_xml(xml: &str) -> Option<ServerInfo> {
         external_port: extract_xml_tag(xml, "ExternalPort").and_then(|s| s.parse().ok()),
         companion_port: extract_xml_tag(xml, "PiuLinkCompanionPort").and_then(|s| s.parse().ok()),
         device_access: extract_xml_tag(xml, "PiuLinkDeviceAccess"),
+        mac: extract_xml_tag(xml, "mac").and_then(|m| normalize_mac_address(&m)),
     })
 }
 
@@ -1543,7 +1655,9 @@ pub fn discover_lan_hosts() -> Vec<DiscoveredHost> {
                         let mut sorted: Vec<SocketAddr> = addrs.collect();
                         sorted.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
                         for sa in sorted {
-                            if sa.ip().is_loopback() {
+                            if sa.ip().is_loopback()
+                                || matches!(sa.ip(), IpAddr::V4(v4) if is_clash_tun_ipv4(v4))
+                            {
                                 continue;
                             }
                             let ep = match sa.ip() {

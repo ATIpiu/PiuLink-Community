@@ -174,12 +174,182 @@ impl SshManager {
 }
 
 pub fn default_authorized_keys_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if is_current_user_local_administrator() {
+            if let Ok(program_data) = std::env::var("ProgramData") {
+                if !program_data.is_empty() {
+                    return PathBuf::from(program_data)
+                        .join("ssh")
+                        .join("administrators_authorized_keys");
+                }
+            }
+            return PathBuf::from(r"C:\ProgramData\ssh\administrators_authorized_keys");
+        }
+    }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         if !profile.is_empty() {
             return PathBuf::from(profile).join(".ssh").join("authorized_keys");
         }
     }
     PathBuf::from(".ssh").join("authorized_keys")
+}
+
+#[cfg(windows)]
+fn is_current_user_local_administrator() -> bool {
+    use std::ffi::c_void;
+    use std::ptr::null;
+
+    #[repr(C)]
+    struct LocalGroupUsersInfo0 {
+        lgrui0_name: *const u16,
+    }
+
+    #[link(name = "netapi32")]
+    extern "system" {
+        fn NetUserGetLocalGroups(
+            servername: *const u16,
+            username: *const u16,
+            level: u32,
+            flags: u32,
+            bufptr: *mut *mut c_void,
+            prefmaxlen: u32,
+            entriesread: *mut u32,
+            totalentries: *mut u32,
+        ) -> u32;
+        fn NetApiBufferFree(buffer: *mut c_void) -> u32;
+    }
+
+    const LG_INCLUDE_INDIRECT: u32 = 1;
+    const MAX_PREFERRED_LENGTH: u32 = u32::MAX;
+
+    let Ok(username) = std::env::var("USERNAME") else {
+        return false;
+    };
+    let account = username
+        .rsplit('\\')
+        .next()
+        .unwrap_or(&username)
+        .trim();
+    if account.is_empty() {
+        return false;
+    }
+    let wide_user: Vec<u16> = account.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf: *mut c_void = std::ptr::null_mut();
+    let mut entries_read: u32 = 0;
+    let mut total_entries: u32 = 0;
+    let rc = unsafe {
+        NetUserGetLocalGroups(
+            null(),
+            wide_user.as_ptr(),
+            0,
+            LG_INCLUDE_INDIRECT,
+            &mut buf,
+            MAX_PREFERRED_LENGTH,
+            &mut entries_read,
+            &mut total_entries,
+        )
+    };
+    if rc != 0 || buf.is_null() {
+        return false;
+    }
+    let slice = unsafe {
+        std::slice::from_raw_parts(buf as *const LocalGroupUsersInfo0, entries_read as usize)
+    };
+    let mut is_admin = false;
+    for item in slice {
+        if item.lgrui0_name.is_null() {
+            continue;
+        }
+        let mut len = 0usize;
+        while len < 256 && unsafe { *item.lgrui0_name.add(len) } != 0 {
+            len += 1;
+        }
+        let group = String::from_utf16_lossy(unsafe {
+            std::slice::from_raw_parts(item.lgrui0_name, len)
+        });
+        if group.eq_ignore_ascii_case("Administrators")
+            || group.eq_ignore_ascii_case("管理员")
+        {
+            is_admin = true;
+            break;
+        }
+    }
+    unsafe {
+        NetApiBufferFree(buf);
+    }
+    is_admin
+}
+
+const OPENSSH_ENABLE_SCRIPT: &str = "try { $ErrorActionPreference='Stop'; \
+    $capability=Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'; \
+    if ($capability.State -eq 'InstallPending') { exit 10 }; \
+    if ($capability.State -ne 'Installed') { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' | Out-Null; \
+    $capability=Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' }; \
+    if (!(Get-Service sshd -ErrorAction SilentlyContinue)) { \
+    if ($capability.State -eq 'InstallPending') { exit 10 } else { exit 11 } }; \
+    Set-Service sshd -StartupType Automatic; Start-Service sshd; \
+    if (!(Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) { \
+    New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH SSH Server (sshd)' -Direction Inbound -Protocol TCP -LocalPort 22 -Action Allow | Out-Null }; exit 0 \
+    } catch { exit 1 }";
+
+const OPENSSH_DISABLE_SCRIPT: &str = "try { $ErrorActionPreference='Stop'; \
+    if (Get-Service sshd -ErrorAction SilentlyContinue) { Stop-Service sshd -ErrorAction SilentlyContinue; Set-Service sshd -StartupType Disabled }; \
+    exit 0 } catch { exit 1 }";
+
+/// Builds the UTF-16LE Base64 `-EncodedCommand` payload for Windows PowerShell OpenSSH setup.
+pub fn build_openssh_encoded_command(enabled: bool) -> String {
+    use base64::Engine;
+    let script = if enabled {
+        OPENSSH_ENABLE_SCRIPT
+    } else {
+        OPENSSH_DISABLE_SCRIPT
+    };
+    let bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Enables or disables the Windows OpenSSH server (`sshd`), matching `SshTerminalSetup.SetOpenSshAsync`.
+/// First tries direct SCM service control when `sshd` is installed and accessible; otherwise
+/// launches elevated Windows PowerShell (`runas`) to install/start/stop `sshd` and configure firewall.
+pub fn set_openssh_enabled(enabled: bool) -> Result<()> {
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        bail!("OpenSSH service management is only supported on Windows.");
+    }
+    #[cfg(windows)]
+    {
+        if is_sshd_service_registered() {
+            let direct = if enabled {
+                crate::service_control::start_service("sshd")
+            } else {
+                crate::service_control::stop_service("sshd")
+            };
+            if direct.is_ok() {
+                return Ok(());
+            }
+        }
+
+        let ps = crate::install::system_powershell_exe();
+        let encoded = build_openssh_encoded_command(enabled);
+        let args = format!("-NoProfile -NonInteractive -EncodedCommand {encoded}");
+        let code = crate::virtual_devices::run_elevated_executable(
+            &ps,
+            &args,
+            ps.parent(),
+            true,
+        )?;
+        match code {
+            0 => Ok(()),
+            10 => bail!("OpenSSH Server installation is pending a Windows restart."),
+            11 => bail!("Windows reported OpenSSH Server installed, but the sshd service is not registered."),
+            other => bail!("Windows OpenSSH configuration did not complete (exit {other})."),
+        }
+    }
 }
 
 pub fn default_sshd_config_path() -> PathBuf {
@@ -431,5 +601,29 @@ mod tests {
         assert!(final_content.contains("no-port-forwarding,from=\"10.0.0.1\""));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openssh_encoded_command_produces_valid_utf16le_base64() {
+        use base64::Engine;
+        for enabled in [true, false] {
+            let enc = build_openssh_encoded_command(enabled);
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(&enc)
+                .unwrap();
+            assert_eq!(raw.len() % 2, 0);
+            let u16s: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let decoded = String::from_utf16(&u16s).unwrap();
+            assert!(decoded.contains("sshd"));
+            if enabled {
+                assert!(decoded.contains("Start-Service sshd"));
+                assert!(decoded.contains("OpenSSH-Server-In-TCP"));
+            } else {
+                assert!(decoded.contains("Stop-Service sshd"));
+            }
+        }
     }
 }

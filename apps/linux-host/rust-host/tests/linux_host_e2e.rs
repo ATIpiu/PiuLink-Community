@@ -957,6 +957,7 @@ fn companion_mtls_enforces_paired_client_certs_and_updates_display_state() {
             display_journal_path: Some(journal_path.clone()),
             ssh_pending_path: Some(ssh_pending_path.clone()),
             ssh_authorized_keys_path: Some(auth_keys_path.clone()),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1229,6 +1230,7 @@ fn companion_per_peer_limiter_null_exclusive_and_same_owner_lease_supersede() {
             display_journal_path: None,
             ssh_pending_path: None,
             ssh_authorized_keys_path: None,
+            ..Default::default()
         },
     )
     .unwrap();

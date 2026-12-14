@@ -1,0 +1,716 @@
+//! Pure-Rust P2P Direct Invite rendezvous poller and `piulink-direct.exe` spawner.
+//!
+//! Protocol parity with `apps/windows-host/src/PiuLink.Host/Services/DirectInviteHost.cs`
+//! and `packages/rendezvous/HostInvite.cs`.
+
+use crate::access_authority::{compute_invite_room, DeviceAccessAuthority};
+use crate::config::HostConfig;
+use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
+use rsa::pkcs1v15::{Signature as Pkcs1v15Signature, VerifyingKey};
+use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
+use rsa::signature::Verifier;
+use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
+
+const MAX_CONCURRENT_PUNCHES: usize = 4;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Offer {
+    pub id: String,
+    pub time: i64,
+    pub cert: String,
+    pub wrapped: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingOffer {
+    pub offer: Offer,
+    pub ticket: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SidecarEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectSidecarLease {
+    pub service_base: String,
+    pub lease_id: String,
+    pub ticket: String,
+    pub transport_key: String,
+    pub source_client_id: String,
+    pub host_client_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectSidecarStart {
+    pub role: String,
+    pub client_id: String,
+    pub lease: DirectSidecarLease,
+    pub reverse_file_transfer: bool,
+}
+
+struct ActivePunch {
+    fingerprint: Option<String>,
+    cancel: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl ActivePunch {
+    fn new(fingerprint: Option<String>) -> Self {
+        Self {
+            fingerprint,
+            cancel: Arc::new(AtomicBool::new(false)),
+            ready: Arc::new(AtomicBool::new(false)),
+            done: Arc::new(AtomicBool::new(false)),
+            child: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn cancel_and_kill(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(child) = guard.as_mut() {
+                let _ = child.kill();
+            }
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+}
+
+/// Background runner polling the PiuLink rendezvous service (`POST {serviceBase}v2/host`)
+/// and spawning `piulink-direct.exe` for incoming P2P punch offers.
+pub struct DirectInviteRunner {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl DirectInviteRunner {
+    pub fn spawn(
+        authority: Arc<Mutex<DeviceAccessAuthority>>,
+        root_dir: PathBuf,
+        direct_exe: PathBuf,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handle = thread::Builder::new()
+            .name("piulink-direct-invite".to_string())
+            .spawn(move || {
+                run_poll_loop(authority, root_dir, direct_exe, stop_bg);
+            })
+            .ok();
+        Self { stop, handle }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for DirectInviteRunner {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Do not block forever on drop if a long-poll HTTP request is in flight.
+        let _ = self.handle.take();
+    }
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
+    let step = Duration::from_millis(200);
+    let mut remaining = duration;
+    while !remaining.is_zero() && !stop.load(Ordering::Relaxed) {
+        let chunk = remaining.min(step);
+        thread::sleep(chunk);
+        remaining = remaining.saturating_sub(chunk);
+    }
+}
+
+/// Loads `root_dir/host.pem` (DER -> standard base64) and `root_dir/host-key.pem` (RSA private key).
+pub fn load_host_rsa_identity(root_dir: &Path) -> Result<(String, RsaPrivateKey)> {
+    let cert_path = root_dir.join("host.pem");
+    let key_path = root_dir.join("host-key.pem");
+    let cert_pem = fs::read_to_string(&cert_path)
+        .with_context(|| format!("read {}", cert_path.display()))?;
+    let key_pem = fs::read_to_string(&key_path)
+        .with_context(|| format!("read {}", key_path.display()))?;
+
+    let mut reader = std::io::Cursor::new(cert_pem.as_bytes());
+    let cert_der = rustls_pemfile::certs(&mut reader)
+        .next()
+        .ok_or_else(|| anyhow!("No certificate found in {}", cert_path.display()))?
+        .context("parse host.pem certificate")?;
+    let cert_b64 = BASE64_STANDARD.encode(cert_der.as_ref());
+
+    let private_key = RsaPrivateKey::from_pkcs8_pem(&key_pem)
+        .or_else(|_| RsaPrivateKey::from_pkcs1_pem(&key_pem))
+        .with_context(|| format!("parse RSA private key from {}", key_path.display()))?;
+
+    Ok((cert_b64, private_key))
+}
+
+/// Validates offer ID (32 ASCII hex chars), timestamp window (`now - 65..=now + 45`),
+/// and deduplicates against `seen` (pruning entries older than `now - 120`).
+pub fn accept_offer_metadata(
+    offer: &Offer,
+    now: i64,
+    seen: &mut HashMap<String, i64>,
+) -> bool {
+    seen.retain(|_, ts| *ts >= now - 120);
+    if offer.id.len() != 32 || !offer.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if offer.time < now - 65 || offer.time > now + 45 {
+        return false;
+    }
+    if seen.contains_key(&offer.id) {
+        return false;
+    }
+    seen.insert(offer.id.clone(), now);
+    true
+}
+
+fn try_offer_fingerprint(cert_b64: &str) -> Option<String> {
+    let der = BASE64_STANDARD.decode(cert_b64).ok()?;
+    let digest = Sha256::digest(&der);
+    Some(digest.iter().map(|b| format!("{b:02X}")).collect())
+}
+
+/// Verifies the client's RSA-PKCS1v15-SHA256 signature on `offer` (matching `DirectInviteHost.cs`)
+/// and decrypts `offer.wrapped` via RSA-OAEP-SHA256 using the Host's private key.
+pub fn verify_and_unwrap_offer(
+    offer: &Offer,
+    room: &str,
+    host_private_key: &RsaPrivateKey,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let cert_der = BASE64_STANDARD
+        .decode(&offer.cert)
+        .context("decode offer.cert base64")?;
+    let (_, parsed_cert) = x509_parser::parse_x509_certificate(&cert_der)
+        .map_err(|e| anyhow!("parse offer client X.509 certificate: {e}"))?;
+    let spki_raw = parsed_cert.tbs_certificate.subject_pki.raw;
+    let client_pub = RsaPublicKey::from_public_key_der(spki_raw)
+        .or_else(|_| {
+            RsaPublicKey::from_pkcs1_der(
+                parsed_cert
+                    .tbs_certificate
+                    .subject_pki
+                    .subject_public_key
+                    .data
+                    .as_ref(),
+            )
+        })
+        .context("extract client RSA public key from offer.cert")?;
+
+    let signed_payload = format!(
+        "piulink-punch-v2\n{room}\n{}\n{}\n{}",
+        offer.id, offer.time, offer.wrapped
+    );
+    let sig_bytes = BASE64_STANDARD
+        .decode(&offer.signature)
+        .context("decode offer.signature base64")?;
+    let signature =
+        Pkcs1v15Signature::try_from(sig_bytes.as_slice()).context("parse PKCS#1 v1.5 signature")?;
+    let verifying_key = VerifyingKey::<Sha256>::new(client_pub);
+    verifying_key
+        .verify(signed_payload.as_bytes(), &signature)
+        .map_err(|_| anyhow!("offer signature verification failed"))?;
+
+    unwrap_offer_secret(&offer.wrapped, host_private_key)
+}
+
+/// Decrypts `offer.wrapped` (standard base64) using RSA-OAEP-SHA256 and enforces 32-byte length.
+pub fn unwrap_offer_secret(
+    wrapped_b64: &str,
+    host_private_key: &RsaPrivateKey,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let ciphertext = BASE64_STANDARD
+        .decode(wrapped_b64)
+        .context("decode offer.wrapped base64")?;
+    let padding = Oaep::new::<Sha256>();
+    let secret = Zeroizing::new(
+        host_private_key
+            .decrypt(padding, &ciphertext)
+            .context("RSA-OAEP-SHA256 decrypt offer.wrapped")?,
+    );
+    if secret.len() != 32 {
+        bail!("Unwrapped offer secret must be 32 bytes, got {}", secret.len());
+    }
+    Ok(secret)
+}
+
+/// Builds the JSON line written to `piulink-direct.exe` stdin.
+pub fn build_sidecar_start_json(
+    service_base: &str,
+    offer_id: &str,
+    ticket: &str,
+    secret: &[u8],
+) -> Result<String> {
+    if secret.len() != 32 {
+        bail!("Transport secret must be 32 bytes");
+    }
+    let transport_key = URL_SAFE_NO_PAD.encode(secret);
+    let payload = DirectSidecarStart {
+        role: "host".to_string(),
+        client_id: "host".to_string(),
+        lease: DirectSidecarLease {
+            service_base: service_base.to_string(),
+            lease_id: offer_id.to_string(),
+            ticket: ticket.to_string(),
+            transport_key,
+            source_client_id: "source".to_string(),
+            host_client_id: "host".to_string(),
+        },
+        reverse_file_transfer: true,
+    };
+    serde_json::to_string(&payload).context("serialize piulink-direct start payload")
+}
+
+fn run_poll_loop(
+    authority: Arc<Mutex<DeviceAccessAuthority>>,
+    root_dir: PathBuf,
+    direct_exe: PathBuf,
+    stop: Arc<AtomicBool>,
+) {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    let mut running: Vec<ActivePunch> = Vec::new();
+    let mut seen: HashMap<String, i64> = HashMap::new();
+    let host_config = HostConfig::new(root_dir.clone());
+
+    while !stop.load(Ordering::Relaxed) {
+        running.retain(|slot| !slot.is_done());
+
+        let (invite_enabled, owner_opt, host_id, service_base) = {
+            let mut guard = authority.lock().unwrap_or_else(|e| e.into_inner());
+            guard.reload_from_disk();
+            (
+                guard.invite_enabled(),
+                guard.invite_owner_token().map(str::to_string),
+                guard.host_id(),
+                guard.invite_service_base().to_string(),
+            )
+        };
+
+        let Some(owner) = owner_opt.filter(|_| invite_enabled) else {
+            // Invite disabled or revoked: cancel any active slots and sleep 1s.
+            for slot in &running {
+                slot.cancel_and_kill();
+            }
+            running.clear();
+            sleep_interruptible(Duration::from_secs(1), &stop);
+            continue;
+        };
+
+        let public_enabled = host_config.load_preferences().public_enabled;
+
+        let (cert_b64, private_key) = match load_host_rsa_identity(&root_dir) {
+            Ok(id) => id,
+            Err(_) => {
+                sleep_interruptible(Duration::from_secs(2), &stop);
+                continue;
+            }
+        };
+
+        let at_capacity = running.len() >= MAX_CONCURRENT_PUNCHES;
+        let url = format!("{service_base}v2/host");
+        let body = serde_json::json!({
+            "hostId": host_id.to_string(),
+            "cert": cert_b64,
+        });
+
+        let mut req = agent
+            .post(&url)
+            .header("Authorization", &format!("Bearer {owner}"))
+            .header(
+                "X-PiuLink-Public-Direct",
+                if public_enabled { "enabled" } else { "disabled" },
+            );
+        if at_capacity {
+            req = req.header("X-PiuLink-Host-Busy", "1");
+        } else {
+            req = req.header("Prefer", "wait=2");
+        }
+
+        let mut waited = false;
+        match req.send_json(&body) {
+            Ok(mut response) => {
+                let status = response.status().as_u16();
+                let is_success = (200..300).contains(&status);
+                waited = !at_capacity
+                    && is_success
+                    && response
+                        .headers()
+                        .get("Preference-Applied")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.contains("wait=2"));
+
+                if status == 200 && !at_capacity {
+                    if let Ok(pending) = response.body_mut().read_json::<PendingOffer>() {
+                        let now = unix_now_secs();
+                        if accept_offer_metadata(&pending.offer, now, &mut seen) {
+                            let offer_fp = try_offer_fingerprint(&pending.offer.cert);
+                            if let Some(ref fp) = offer_fp {
+                                for existing in &running {
+                                    if existing
+                                        .fingerprint
+                                        .as_deref()
+                                        .is_some_and(|e| e.eq_ignore_ascii_case(fp))
+                                        && (!existing.is_ready() || running.len() >= 3)
+                                    {
+                                        existing.cancel_and_kill();
+                                    }
+                                }
+                            }
+                            let room = compute_invite_room(&owner, host_id);
+                            let slot = ActivePunch::new(offer_fp);
+                            let slot_cancel = slot.cancel.clone();
+                            let slot_ready = slot.ready.clone();
+                            let slot_done = slot.done.clone();
+                            let slot_child = slot.child.clone();
+                            let exe_clone = direct_exe.clone();
+                            let service_base_clone = service_base.clone();
+                            let stop_clone = stop.clone();
+
+                            let spawned = thread::Builder::new()
+                                .name("piulink-direct-slot".to_string())
+                                .spawn(move || {
+                                    serve_offer(
+                                        pending,
+                                        &room,
+                                        &service_base_clone,
+                                        &private_key,
+                                        public_enabled,
+                                        &exe_clone,
+                                        &slot_cancel,
+                                        &stop_clone,
+                                        &slot_ready,
+                                        &slot_child,
+                                    );
+                                    slot_done.store(true, Ordering::Release);
+                                });
+                            if spawned.is_ok() {
+                                running.push(slot);
+                            }
+                        }
+                    }
+                } else if !is_success {
+                    sleep_interruptible(Duration::from_millis(2500), &stop);
+                }
+            }
+            Err(_) => {
+                sleep_interruptible(Duration::from_millis(2500), &stop);
+            }
+        }
+
+        if !waited {
+            sleep_interruptible(Duration::from_millis(1400), &stop);
+        }
+    }
+
+    for slot in &running {
+        slot.cancel_and_kill();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_offer(
+    pending: PendingOffer,
+    room: &str,
+    service_base: &str,
+    host_private_key: &RsaPrivateKey,
+    public_enabled: bool,
+    direct_exe: &Path,
+    slot_cancel: &AtomicBool,
+    global_stop: &AtomicBool,
+    slot_ready: &AtomicBool,
+    slot_child: &Arc<Mutex<Option<Child>>>,
+) {
+    if !public_enabled || slot_cancel.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed)
+    {
+        return;
+    }
+
+    let secret = match verify_and_unwrap_offer(&pending.offer, room, host_private_key) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("P2P offer rejected: {err}");
+            return;
+        }
+    };
+
+    let start_json = match build_sidecar_start_json(
+        service_base,
+        &pending.offer.id,
+        &pending.ticket,
+        &secret,
+    ) {
+        Ok(j) => j,
+        Err(err) => {
+            eprintln!("P2P sidecar payload error: {err}");
+            return;
+        }
+    };
+    drop(secret);
+
+    let mut cmd = Command::new(direct_exe);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("P2P failed to spawn {}: {err}", direct_exe.display());
+            return;
+        }
+    };
+
+    let mut stdin = match child.stdin.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+    };
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+    };
+
+    {
+        let mut guard = slot_child.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(child);
+    }
+
+    if writeln!(stdin, "{start_json}").is_err() || stdin.flush().is_err() {
+        cleanup_child(slot_child, Some(stdin));
+        return;
+    }
+
+    // Keep stdin open while `piulink-direct.exe` runs; closing stdin signals cancellation.
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    while !slot_cancel.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                eprintln!("P2P {trimmed}");
+                if let Ok(ev) = serde_json::from_str::<SidecarEvent>(trimmed) {
+                    if ev.kind == "ready" {
+                        slot_ready.store(true, Ordering::Release);
+                    } else if ev.kind == "error" {
+                        if let Some(reason) = ev.reason {
+                            eprintln!("P2P sidecar error: {reason}");
+                        }
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    cleanup_child(slot_child, Some(stdin));
+}
+
+fn cleanup_child(slot_child: &Arc<Mutex<Option<Child>>>, stdin: Option<std::process::ChildStdin>) {
+    drop(stdin);
+    if let Ok(mut guard) = slot_child.lock() {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsa::pkcs1v15::SigningKey;
+    use rsa::signature::{SignatureEncoding, Signer};
+    use rsa::RsaPublicKey;
+
+    #[test]
+    fn rsa_oaep_offer_unwrap_and_sidecar_json_construction() {
+        let mut rng = rand::thread_rng();
+        let host_priv = RsaPrivateKey::new(&mut rng, 2048).expect("generate host RSA key");
+        let host_pub = RsaPublicKey::from(&host_priv);
+
+        let secret = [0x5Au8; 32];
+        let wrapped = host_pub
+            .encrypt(&mut rng, Oaep::new::<Sha256>(), &secret)
+            .expect("RSA-OAEP-SHA256 encrypt");
+        let wrapped_b64 = BASE64_STANDARD.encode(&wrapped);
+
+        let unwrapped = unwrap_offer_secret(&wrapped_b64, &host_priv).expect("unwrap secret");
+        assert_eq!(&*unwrapped, &secret);
+
+        let json_line = build_sidecar_start_json(
+            "https://atipiu.org:8443/piulink/",
+            "0123456789abcdef0123456789abcdef",
+            "ticket-abc",
+            &unwrapped,
+        )
+        .expect("build sidecar JSON");
+        let parsed: serde_json::Value = serde_json::from_str(&json_line).expect("valid JSON");
+        assert_eq!(parsed["role"], "host");
+        assert_eq!(parsed["clientId"], "host");
+        assert_eq!(parsed["reverseFileTransfer"], true);
+        assert_eq!(
+            parsed["lease"]["serviceBase"],
+            "https://atipiu.org:8443/piulink/"
+        );
+        assert_eq!(
+            parsed["lease"]["leaseId"],
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(parsed["lease"]["ticket"], "ticket-abc");
+        assert_eq!(
+            parsed["lease"]["transportKey"],
+            URL_SAFE_NO_PAD.encode(secret)
+        );
+        assert_eq!(parsed["lease"]["sourceClientId"], "source");
+        assert_eq!(parsed["lease"]["hostClientId"], "host");
+    }
+
+    #[test]
+    fn full_offer_signature_verification_and_unwrap() {
+        let mut rng = rand::thread_rng();
+        let host_priv = RsaPrivateKey::new(&mut rng, 2048).expect("generate host RSA key");
+        let host_pub = RsaPublicKey::from(&host_priv);
+
+        let client_priv = RsaPrivateKey::new(&mut rng, 2048).expect("generate client RSA key");
+        let client_pkcs8_pem = rsa::pkcs8::EncodePrivateKey::to_pkcs8_pem(
+            &client_priv,
+            rsa::pkcs8::LineEnding::LF,
+        )
+        .expect("encode client pkcs8");
+        let rcgen_key = rcgen::KeyPair::from_pem(&client_pkcs8_pem).expect("rcgen keypair");
+        let params = rcgen::CertificateParams::new(vec!["client".to_string()]).unwrap();
+        let client_cert = params.self_signed(&rcgen_key).expect("self-signed client cert");
+
+        let room = "a".repeat(64);
+        let offer_id = "0123456789abcdef0123456789abcdef".to_string();
+        let offer_time = 1_700_000_000i64;
+        let secret = [0xA5u8; 32];
+        let wrapped = host_pub
+            .encrypt(&mut rng, Oaep::new::<Sha256>(), &secret)
+            .expect("encrypt");
+        let wrapped_b64 = BASE64_STANDARD.encode(&wrapped);
+
+        let signed_payload =
+            format!("piulink-punch-v2\n{room}\n{offer_id}\n{offer_time}\n{wrapped_b64}");
+        let signing_key = SigningKey::<Sha256>::new(client_priv);
+        let sig = signing_key.sign(signed_payload.as_bytes());
+        let sig_b64 = BASE64_STANDARD.encode(sig.to_bytes());
+
+        let offer = Offer {
+            id: offer_id,
+            time: offer_time,
+            cert: BASE64_STANDARD.encode(client_cert.der().as_ref()),
+            wrapped: wrapped_b64,
+            signature: sig_b64,
+        };
+
+        let recovered = verify_and_unwrap_offer(&offer, &room, &host_priv).expect("verify & unwrap");
+        assert_eq!(&*recovered, &secret);
+
+        // Tampered room must fail signature check
+        assert!(verify_and_unwrap_offer(&offer, &"b".repeat(64), &host_priv).is_err());
+    }
+
+    #[test]
+    fn offer_metadata_validation_checks_id_window_and_dedup() {
+        let mut seen = HashMap::new();
+        let now = 1_700_000_100;
+        let valid = Offer {
+            id: "0123456789abcdef0123456789ABCDEF".to_string(),
+            time: now,
+            cert: String::new(),
+            wrapped: String::new(),
+            signature: String::new(),
+        };
+        assert!(accept_offer_metadata(&valid, now, &mut seen));
+        // Duplicate rejected
+        assert!(!accept_offer_metadata(&valid, now, &mut seen));
+
+        // Bad ID length
+        let mut bad_id = valid.clone();
+        bad_id.id = "1234".to_string();
+        assert!(!accept_offer_metadata(&bad_id, now, &mut seen));
+
+        // Expired timestamp (< now - 65)
+        let mut expired = valid.clone();
+        expired.id = "fedcba9876543210fedcba9876543210".to_string();
+        expired.time = now - 66;
+        assert!(!accept_offer_metadata(&expired, now, &mut seen));
+
+        // Too far in future (> now + 45)
+        let mut future = expired.clone();
+        future.time = now + 46;
+        assert!(!accept_offer_metadata(&future, now, &mut seen));
+    }
+}

@@ -7,6 +7,7 @@
 
 pub mod auto_unlock;
 pub mod companion;
+pub mod direct_invite;
 pub mod display;
 pub mod host_state;
 pub mod invite;
