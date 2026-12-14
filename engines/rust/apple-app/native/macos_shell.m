@@ -1,6 +1,84 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #include "piulink_apple_app.h"
+
+@interface PLPermissionDragTileView : NSView <NSDraggingSource>
+@property(nonatomic, strong) NSURL *bundleURL;
+@property(nonatomic, assign) NSPoint dragOrigin;
+@property(nonatomic, assign) BOOL trackingDrag;
+- (instancetype)initWithFrame:(NSRect)frame bundleURL:(NSURL *)bundleURL;
+@end
+
+@implementation PLPermissionDragTileView
+
+- (instancetype)initWithFrame:(NSRect)frame bundleURL:(NSURL *)bundleURL {
+    self = [super initWithFrame:frame];
+    if (self) {
+        _bundleURL = bundleURL;
+        self.wantsLayer = YES;
+        self.layer.cornerRadius = 14.0;
+        self.layer.borderWidth = 1.0;
+        self.layer.backgroundColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.92].CGColor;
+        self.layer.borderColor = [NSColor colorWithCalibratedRed:0.14 green:0.29 blue:0.33 alpha:0.22].CGColor;
+
+        NSImageView *iconView = [[NSImageView alloc] initWithFrame:NSMakeRect((frame.size.width - 48.0) / 2.0, 28.0, 48.0, 48.0)];
+        NSImage *appIcon = NSApp.applicationIconImage;
+        if (!appIcon && bundleURL.path.length > 0) {
+            appIcon = [NSWorkspace.sharedWorkspace iconForFile:bundleURL.path];
+        }
+        iconView.image = appIcon;
+        iconView.imageScaling = NSImageScaleProportionallyUpOrDown;
+        [self addSubview:iconView];
+
+        NSTextField *label = [NSTextField labelWithString:@"PiuLink"];
+        label.frame = NSMakeRect(8.0, 6.0, frame.size.width - 16.0, 18.0);
+        label.alignment = NSTextAlignmentCenter;
+        label.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
+        label.textColor = [NSColor colorWithCalibratedRed:0.11 green:0.17 blue:0.20 alpha:1.0];
+        [self addSubview:label];
+    }
+    return self;
+}
+
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    if (self.bundleURL) {
+        [self addCursorRect:self.bounds cursor:NSCursor.openHandCursor];
+    }
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    self.dragOrigin = [self convertPoint:event.locationInWindow fromView:nil];
+    self.trackingDrag = (self.bundleURL != nil);
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    (void)event;
+    self.trackingDrag = NO;
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (!self.trackingDrag || !self.bundleURL) return;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if (fabs(pt.x - self.dragOrigin.x) < 4.0 && fabs(pt.y - self.dragOrigin.y) < 4.0) return;
+    self.trackingDrag = NO;
+
+    NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:self.bundleURL];
+    NSImage *dragImg = NSApp.applicationIconImage ?: [NSWorkspace.sharedWorkspace iconForFile:self.bundleURL.path];
+    NSRect dragRect = NSMakeRect((self.bounds.size.width - 52.0) / 2.0, (self.bounds.size.height - 52.0) / 2.0, 52.0, 52.0);
+    [item setDraggingFrame:dragRect contents:dragImg];
+    [self beginDraggingSessionWithItems:@[item] event:event source:self];
+}
+
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session
+sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)session;
+    (void)context;
+    return NSDragOperationCopy;
+}
+
+@end
 
 @interface PLRustMacWebView : WKWebView
 @end
@@ -31,6 +109,10 @@
 @property(nonatomic, assign) BOOL tornDown;
 @property(nonatomic, assign) NSUInteger recoveryCount;
 @property(nonatomic, strong) NSTimer *pollTimer;
+@property(nonatomic, strong) NSTimer *permissionPollTimer;
+@property(nonatomic, strong) NSPanel *permissionGuidePanel;
+@property(nonatomic, copy) NSString *permissionGuideKind;
+@property(nonatomic, assign) BOOL initialGuideChecked;
 @property(nonatomic, strong) NSStatusItem *statusItem;
 @property(nonatomic, strong) NSMenuItem *hostToggleMenuItem;
 - (void)handleScriptMessage:(WKScriptMessage *)message;
@@ -155,6 +237,8 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     self.tornDown = YES;
     [self.pollTimer invalidate];
     self.pollTimer = nil;
+    [self closePermissionGuide];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
     [self.webView stopLoading];
     [self.webView.configuration.userContentController removeScriptMessageHandlerForName:@"piulink"];
@@ -181,8 +265,33 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     self.currentNavigation = [self.webView loadHTMLString:self.markup baseURL:nil];
 }
 
+- (BOOL)enforceSingleInstance {
+    NSString *bundleId = NSBundle.mainBundle.bundleIdentifier;
+    if (!bundleId.length) return YES;
+    pid_t myPid = NSProcessInfo.processInfo.processIdentifier;
+    NSString *myPath = NSBundle.mainBundle.bundlePath ?: @"";
+    BOOL iAmCanonical = [myPath isEqualToString:@"/Applications/PiuLink.app"];
+    NSArray<NSRunningApplication *> *others =
+        [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleId];
+    for (NSRunningApplication *other in others) {
+        if (other.processIdentifier == myPid || other.terminated) continue;
+        NSString *otherPath = other.bundleURL.path ?: @"";
+        if (iAmCanonical && ![otherPath isEqualToString:@"/Applications/PiuLink.app"]) {
+            [other terminate];
+            continue;
+        }
+        [other activateWithOptions:0];
+        return NO;
+    }
+    return YES;
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
+    if (![self enforceSingleInstance]) {
+        [NSApp terminate:nil];
+        return;
+    }
     [self installMainMenu];
     [self syncSystemAccessibilityToRust];
     [NSWorkspace.sharedWorkspace.notificationCenter
@@ -243,6 +352,10 @@ static PLRustMacShell *gActiveRustMacShell = nil;
                                                      selector:@selector(workspaceDidWake:)
                                                          name:NSWorkspaceSessionDidBecomeActiveNotification
                                                        object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(applicationDidBecomeActiveNotification:)
+                                               name:NSApplicationDidBecomeActiveNotification
+                                             object:NSApp];
 
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
@@ -373,8 +486,159 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     decide(isBlank ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
 
+- (NSURL *)resolvedMacAppBundleURL {
+    NSURL *mainURL = NSBundle.mainBundle.bundleURL;
+    if (mainURL && [mainURL.pathExtension.lowercaseString isEqualToString:@"app"]) {
+        NSString *plist = [mainURL.path stringByAppendingPathComponent:@"Contents/Info.plist"];
+        if ([NSFileManager.defaultManager fileExistsAtPath:plist]) {
+            return mainURL;
+        }
+    }
+    NSString *fallback = @"/Applications/PiuLink.app";
+    if ([NSFileManager.defaultManager fileExistsAtPath:[fallback stringByAppendingPathComponent:@"Contents/Info.plist"]]) {
+        return [NSURL fileURLWithPath:fallback];
+    }
+    return nil;
+}
+
+- (void)closePermissionGuide {
+    [self.permissionPollTimer invalidate];
+    self.permissionPollTimer = nil;
+    if (self.permissionGuidePanel) {
+        [self.permissionGuidePanel orderOut:nil];
+        [self.permissionGuidePanel close];
+        self.permissionGuidePanel = nil;
+    }
+    self.permissionGuideKind = nil;
+}
+
+- (void)closePermissionGuideFromButton:(id)sender {
+    (void)sender;
+    [self closePermissionGuide];
+}
+
+- (void)showPermissionGuideForKind:(NSString *)kind {
+    if (self.tornDown) return;
+    BOOL isScreen = [kind isEqualToString:@"screen"];
+    if (!isScreen && ![kind isEqualToString:@"accessibility"]) return;
+
+    if (!isScreen) {
+        NSDictionary *opts = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
+        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+    }
+
+    [self closePermissionGuide];
+    self.permissionGuideKind = kind;
+
+    NSURL *bundleURL = [self resolvedMacAppBundleURL];
+    NSString *pane = isScreen ? @"录屏与系统录音" : @"辅助功能";
+
+    NSRect panelRect = NSMakeRect(0, 0, 312, 232);
+    NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                              NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskNonactivatingPanel;
+    NSPanel *panel = [[NSPanel alloc] initWithContentRect:panelRect
+                                                styleMask:style
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    panel.title = isScreen ? @"允许录屏" : @"允许远程键鼠";
+    panel.floatingPanel = YES;
+    panel.level = NSFloatingWindowLevel;
+    panel.hidesOnDeactivate = NO;
+    panel.releasedWhenClosed = NO;
+    panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+
+    NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
+    if (screen) {
+        NSRect vis = screen.visibleFrame;
+        NSPoint origin = NSMakePoint(vis.origin.x + 24.0, vis.origin.y + 42.0);
+        [panel setFrameOrigin:origin];
+    }
+
+    NSView *content = [[NSView alloc] initWithFrame:panelRect];
+
+    NSString *promptText = bundleURL
+        ? [NSString stringWithFormat:@"把下面的 PiuLink 拖到「%@」列表，然后打开它的开关。", pane]
+        : [NSString stringWithFormat:@"在「%@」列表点「＋」，选择 PiuLink 并打开开关。", pane];
+    NSTextField *prompt = [NSTextField wrappingLabelWithString:promptText];
+    prompt.frame = NSMakeRect(18.0, 174.0, 276.0, 42.0);
+    prompt.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+    [content addSubview:prompt];
+
+    PLPermissionDragTileView *tile = [[PLPermissionDragTileView alloc] initWithFrame:NSMakeRect(96.0, 82.0, 120.0, 84.0)
+                                                                           bundleURL:bundleURL];
+    [content addSubview:tile];
+
+    NSTextField *fallback = [NSTextField wrappingLabelWithString:@"也可以点列表下方的「＋」选择 /Applications/PiuLink.app。"];
+    fallback.frame = NSMakeRect(18.0, 44.0, 276.0, 30.0);
+    fallback.font = [NSFont systemFontOfSize:11.5];
+    fallback.textColor = NSColor.secondaryLabelColor;
+    [content addSubview:fallback];
+
+    NSButton *closeBtn = [NSButton buttonWithTitle:@"关闭" target:self action:@selector(closePermissionGuideFromButton:)];
+    closeBtn.bezelStyle = NSBezelStyleRounded;
+    closeBtn.frame = NSMakeRect(226.0, 10.0, 68.0, 28.0);
+    [content addSubview:closeBtn];
+
+    panel.contentView = content;
+    self.permissionGuidePanel = panel;
+    [panel orderFrontRegardless];
+
+    __weak typeof(self) weakSelf = self;
+    self.permissionPollTimer = [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        PLRustMacShell *strong = weakSelf;
+        if (!strong || strong.tornDown || !strong.app || !strong.permissionGuidePanel.isVisible) return;
+        char *r = pl_apple_app_dispatch_mac_json(strong.app, "{\"action\":\"host-settings-cmd\",\"cmd\":\"recheck-permissions\"}");
+        if (r) pl_apple_app_free_string(r);
+        [strong checkPermissionGuideCompletion];
+        [strong pushRustState];
+    }];
+}
+
+- (void)checkPermissionGuideCompletion {
+    if (self.tornDown || !self.app || !self.permissionGuidePanel) return;
+    char *stateRaw = pl_apple_app_state_json(self.app);
+    if (!stateRaw) return;
+    NSString *stateStr = [NSString stringWithUTF8String:stateRaw];
+    pl_apple_app_free_string(stateRaw);
+    NSDictionary *st = [self parseStateDictionaryFromJSON:stateStr];
+    NSDictionary *hs = [st[@"hostSettings"] isKindOfClass:NSDictionary.class] ? st[@"hostSettings"] : nil;
+    if (!hs) return;
+    BOOL screenOk = [hs[@"screenAccessAllowed"] boolValue];
+    BOOL inputOk = [hs[@"inputAccessAllowed"] boolValue];
+    if ([self.permissionGuideKind isEqualToString:@"screen"] && screenOk) {
+        if (!inputOk) {
+            [self showPermissionGuideForKind:@"accessibility"];
+            [self openValidatedURLString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+                          allowedSchemes:@[@"x-apple.systempreferences"]];
+        } else {
+            [self closePermissionGuide];
+        }
+    } else if ([self.permissionGuideKind isEqualToString:@"accessibility"] && inputOk) {
+        [self closePermissionGuide];
+    }
+}
+
+- (void)applicationDidBecomeActiveNotification:(NSNotification *)notification {
+    (void)notification;
+    if (self.tornDown || !self.app || !self.committed) return;
+    char *r = pl_apple_app_dispatch_mac_json(self.app, "{\"action\":\"host-refresh\"}");
+    if (r) pl_apple_app_free_string(r);
+    [self checkPermissionGuideCompletion];
+    [self pushRustState];
+}
+
 - (void)openValidatedURLString:(NSString *)urlString allowedSchemes:(NSArray<NSString *> *)schemes {
     if (![urlString isKindOfClass:NSString.class] || urlString.length == 0) return;
+    if ([urlString.lowercaseString hasPrefix:@"file://"] && [schemes containsObject:@"file"]) {
+        NSString *rawPath = [urlString substringFromIndex:7];
+        NSString *decoded = rawPath.stringByRemovingPercentEncoding ?: rawPath;
+        NSURL *fileURL = [NSURL fileURLWithPath:decoded];
+        if (fileURL) {
+            [NSWorkspace.sharedWorkspace openURL:fileURL];
+        }
+        return;
+    }
     NSURL *url = [NSURL URLWithString:urlString];
     if (!url || !url.scheme.length) return;
     NSString *scheme = url.scheme.lowercaseString;
@@ -497,6 +761,12 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
                         if (rr) pl_apple_app_free_string(rr);
                     }
                 }
+            }
+            NSString *guide = [parsed[@"permissionGuide"] isKindOfClass:NSString.class] ? parsed[@"permissionGuide"] : nil;
+            if ([guide isEqualToString:@"close"]) {
+                [self closePermissionGuide];
+            } else if ([guide isEqualToString:@"screen"] || [guide isEqualToString:@"accessibility"]) {
+                [self showPermissionGuideForKind:guide];
             }
             [self openValidatedURLString:parsed[@"sshUrl"] allowedSchemes:@[@"ssh"]];
             [self openValidatedURLString:parsed[@"externalUrl"]

@@ -579,9 +579,15 @@ pub(crate) fn run() -> Result<()> {
                             | io::ErrorKind::ConnectionAborted
                             | io::ErrorKind::ConnectionReset
                             | io::ErrorKind::TimedOut
+                            | io::ErrorKind::InvalidInput
                     ) || matches!(
                         error.raw_os_error(),
-                        Some(libc::EMFILE) | Some(libc::ENFILE)
+                        Some(libc::EMFILE)
+                            | Some(libc::ENFILE)
+                            | Some(libc::EINVAL)
+                            | Some(libc::EPROTO)
+                            | Some(libc::ENOBUFS)
+                            | Some(libc::ENOMEM)
                     ) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -2439,9 +2445,15 @@ impl Host {
                             | io::ErrorKind::ConnectionAborted
                             | io::ErrorKind::ConnectionReset
                             | io::ErrorKind::TimedOut
+                            | io::ErrorKind::InvalidInput
                     ) || matches!(
                         error.raw_os_error(),
-                        Some(libc::EMFILE) | Some(libc::ENFILE)
+                        Some(libc::EMFILE)
+                            | Some(libc::ENFILE)
+                            | Some(libc::EINVAL)
+                            | Some(libc::EPROTO)
+                            | Some(libc::ENOBUFS)
+                            | Some(libc::ENOMEM)
                     ) =>
                 {
                     return Ok(());

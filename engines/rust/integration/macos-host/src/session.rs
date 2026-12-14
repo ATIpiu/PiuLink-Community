@@ -1314,6 +1314,16 @@ impl Session {
                             | io::ErrorKind::Interrupted
                             | io::ErrorKind::ConnectionAborted
                             | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::InvalidInput
+                    ) || matches!(
+                        error.raw_os_error(),
+                        Some(libc::EMFILE)
+                            | Some(libc::ENFILE)
+                            | Some(libc::EINVAL)
+                            | Some(libc::EPROTO)
+                            | Some(libc::ENOBUFS)
+                            | Some(libc::ENOMEM)
                     ) =>
                 {
                     thread::sleep(Duration::from_millis(5));

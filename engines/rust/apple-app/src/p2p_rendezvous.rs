@@ -1,7 +1,8 @@
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -201,6 +202,15 @@ fn decrypt_offer_secret(profile_dir: &PathBuf, wrapped_b64: &str) -> Option<Vec<
     }
 }
 
+fn p2p_log(msg: &str) {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let dir = PathBuf::from(home).join("Library/Logs/PiuLink");
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir.join("host.log")) {
+        let _ = writeln!(f, "[p2p] {msg}");
+    }
+}
+
 fn run_loop(
     stop: Arc<AtomicBool>,
     service_base: String,
@@ -217,17 +227,27 @@ fn run_loop(
     let publish_url = format!("{base}v1/publish");
     let poll_url = format!("{base}v2/host");
     let mut last_publish = Instant::now() - Duration::from_secs(60);
-    let mut active_children: Vec<Child> = Vec::new();
+    let mut active_children: Vec<(Child, Option<ChildStdin>)> = Vec::new();
     let mut seen_offers: Vec<String> = Vec::new();
+    p2p_log(&format!(
+        "runner started host_id={host_id} direct_bin={}",
+        direct_bin.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "NONE".into())
+    ));
 
     while !stop.load(Ordering::Relaxed) {
-        active_children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        active_children.retain_mut(|(child, _)| matches!(child.try_wait(), Ok(None)));
 
         if last_publish.elapsed() >= Duration::from_secs(30) {
             let body = json!({ "hostId": host_id, "addresses": [] });
-            if let Some((code, _)) = curl_post_json(&publish_url, &owner, &body, &[], 5) {
-                if (200..300).contains(&code) {
+            match curl_post_json(&publish_url, &owner, &body, &[], 5) {
+                Some((code, _)) if (200..300).contains(&code) => {
                     last_publish = Instant::now();
+                }
+                Some((code, resp)) => {
+                    p2p_log(&format!("publish failed HTTP {code}: {}", resp.trim()));
+                }
+                None => {
+                    p2p_log("publish failed (curl error/timeout)");
                 }
             }
         }
@@ -258,34 +278,59 @@ fn run_loop(
                         seen_offers.remove(0);
                     }
                     seen_offers.push(job.offer.id.clone());
-                    if let (Some(bin), Some(secret)) =
-                        (direct_bin.as_ref(), decrypt_offer_secret(&profile_dir, &job.offer.wrapped))
-                    {
-                        let cfg = json!({
-                            "role": "host",
-                            "clientId": "host",
-                            "privateCompanion": true,
-                            "tcpPorts": [48984, 48989, 49010, 48011],
-                            "lease": {
-                                "serviceBase": base,
-                                "leaseId": job.offer.id,
-                                "ticket": job.ticket,
-                                "transportKey": b64url_nopad(&secret),
-                                "sourceClientId": "source",
-                                "hostClientId": "host",
+                    p2p_log(&format!("received punch offer id={}", job.offer.id));
+                    match (direct_bin.as_ref(), decrypt_offer_secret(&profile_dir, &job.offer.wrapped)) {
+                        (Some(bin), Some(secret)) => {
+                            let cfg = json!({
+                                "role": "host",
+                                "clientId": "host",
+                                "privateCompanion": true,
+                                "tcpPorts": [48984, 48989, 49010, 48011],
+                                "lease": {
+                                    "serviceBase": base,
+                                    "leaseId": job.offer.id,
+                                    "ticket": job.ticket,
+                                    "transportKey": b64url_nopad(&secret),
+                                    "sourceClientId": "source",
+                                    "hostClientId": "host",
+                                }
+                            });
+                            match Command::new(bin)
+                                .stdin(Stdio::piped())
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::piped())
+                                .spawn()
+                            {
+                                Ok(mut child) => {
+                                    let mut stdin_keep = child.stdin.take();
+                                    if let Some(ref mut stdin) = stdin_keep {
+                                        let _ = writeln!(stdin, "{cfg}");
+                                        let _ = stdin.flush();
+                                    }
+                                    if let Some(out) = child.stdout.take() {
+                                        thread::spawn(move || {
+                                            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                                                p2p_log(&format!("direct[out]: {line}"));
+                                            }
+                                        });
+                                    }
+                                    if let Some(err) = child.stderr.take() {
+                                        thread::spawn(move || {
+                                            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                                                p2p_log(&format!("direct[err]: {line}"));
+                                            }
+                                        });
+                                    }
+                                    p2p_log(&format!("spawned piulink-direct pid={} for offer {}", child.id(), job.offer.id));
+                                    active_children.push((child, stdin_keep));
+                                }
+                                Err(e) => {
+                                    p2p_log(&format!("failed to spawn piulink-direct: {e}"));
+                                }
                             }
-                        });
-                        if let Ok(mut child) = Command::new(bin)
-                            .stdin(Stdio::piped())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                        {
-                            if let Some(mut stdin) = child.stdin.take() {
-                                let _ = writeln!(stdin, "{cfg}");
-                            }
-                            active_children.push(child);
                         }
+                        (None, _) => p2p_log("direct_bin missing; cannot spawn piulink-direct"),
+                        (_, None) => p2p_log(&format!("failed to decrypt offer secret for {}", job.offer.id)),
                     }
                 }
             }
@@ -294,8 +339,10 @@ fn run_loop(
         }
     }
 
-    for mut child in active_children {
+    for (mut child, stdin_keep) in active_children {
+        drop(stdin_keep);
         let _ = child.kill();
         let _ = child.wait();
     }
+    p2p_log("runner stopped");
 }

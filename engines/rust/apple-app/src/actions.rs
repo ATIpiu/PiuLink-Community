@@ -17,6 +17,8 @@ pub struct DispatchResult {
     pub requires_password_verification: bool,
     pub ssh_url: Option<String>,
     pub external_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_guide: Option<String>,
 }
 
 impl DispatchResult {
@@ -28,6 +30,7 @@ impl DispatchResult {
             requires_password_verification: false,
             ssh_url: None,
             external_url: None,
+            permission_guide: None,
         }
     }
 
@@ -39,6 +42,7 @@ impl DispatchResult {
             requires_password_verification: false,
             ssh_url: None,
             external_url: None,
+            permission_guide: None,
         }
     }
 }
@@ -421,9 +425,28 @@ impl AppleAppController {
             | "native-settings" | "live-stream-mode" => {
                 let mut res = DispatchResult::ok(action, format!("已执行 {action}。"));
                 if action == "diagnostics" || action == "logs" {
+                    let already_diag = self.state.modal.as_deref() == Some("settings")
+                        && self.state.settings_scope == "client"
+                        && self.state.settings_tab == "diagnostics";
                     self.state.modal = Some("settings".into());
                     self.state.settings_scope = "client".into();
                     self.state.settings_tab = "diagnostics".into();
+                    #[cfg(target_os = "macos")]
+                    if let Some(rt) = self.mac_rt.as_mut() {
+                        rt.refresh_diagnostics_summary(&mut self.state);
+                        self.state.logs_text = rt.read_recent_logs();
+                        if action == "logs" && already_diag {
+                            let log_file = rt.ensure_host_log_file();
+                            res.external_url = Some(format!("file://{}", log_file.display()));
+                            self.state.toast = Some("已在系统默认应用中打开主机日志文件。".into());
+                        } else if action == "diagnostics" && already_diag {
+                            let report = rt.export_diagnostics_report(&self.state);
+                            if let Ok(path) = report {
+                                res.external_url = Some(format!("file://{}", path.display()));
+                                self.state.toast = Some(format!("已生成脱敏诊断摘要：{}", path.display()));
+                            }
+                        }
+                    }
                 } else if action == "updates" {
                     self.state.modal = Some("settings".into());
                     self.state.settings_scope = "client".into();
@@ -1422,11 +1445,28 @@ impl AppleAppController {
                     }
                 } else if action == "open-log-dir" {
                     #[cfg(target_os = "macos")]
-                    if self.mac_rt.is_some() {
+                    if let Some(rt) = self.mac_rt.as_ref() {
+                        let _ = rt.ensure_host_log_file();
                         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-                        let log_dir = std::path::PathBuf::from(&home).join("Library/Logs/PiuLink");
-                        let _ = std::fs::create_dir_all(&log_dir);
                         res.external_url = Some(format!("file://{home}/Library/Logs/PiuLink"));
+                    }
+                } else if action == "export-skill" {
+                    #[cfg(target_os = "macos")]
+                    if let Some(rt) = self.mac_rt.as_ref() {
+                        match rt.export_diagnostics_report(&self.state) {
+                            Ok(path) => {
+                                let msg = format!("已导出 AI 诊断报告：{}", path.display());
+                                self.state.toast = Some(msg.clone());
+                                res.message = msg;
+                                if let Some(parent) = path.parent() {
+                                    res.external_url = Some(format!("file://{}", parent.display()));
+                                }
+                            }
+                            Err(err) => {
+                                self.state.toast = Some(err.clone());
+                                return DispatchResult::err(action, err);
+                            }
+                        }
                     }
                 } else if action == "open-website" {
                     let url = "https://blog.atipiu.org/piulink/";
@@ -2270,17 +2310,45 @@ impl AppleAppController {
                 res
             }
             "open-screen-access" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    let allowed = rt.check_screen_access(true, &mut self.state);
+                    if allowed {
+                        let mut res = DispatchResult::ok(cmd, "屏幕录制权限已授权。");
+                        res.permission_guide = Some("close".into());
+                        self.state.toast = Some("屏幕录制权限已授权。".into());
+                        return res;
+                    }
+                }
                 let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
                 self.state.last_external_url = Some(url.into());
-                let mut res = DispatchResult::ok(cmd, "已打开屏幕录制权限设置。");
+                let mut res = DispatchResult::ok(
+                    cmd,
+                    "已打开录屏设置与拖拽引导窗，请将 PiuLink 拖入列表并开启开关。",
+                );
                 res.external_url = Some(url.into());
+                res.permission_guide = Some("screen".into());
                 res
             }
             "request-input-access" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    let allowed = rt.check_input_access(true, &mut self.state);
+                    if allowed {
+                        let mut res = DispatchResult::ok(cmd, "辅助功能权限已授权。");
+                        res.permission_guide = Some("close".into());
+                        self.state.toast = Some("辅助功能权限已授权。".into());
+                        return res;
+                    }
+                }
                 let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
                 self.state.last_external_url = Some(url.into());
-                let mut res = DispatchResult::ok(cmd, "已打开辅助功能输入权限设置。");
+                let mut res = DispatchResult::ok(
+                    cmd,
+                    "已打开辅助功能设置与拖拽引导窗，请将 PiuLink 拖入列表并开启开关。",
+                );
                 res.external_url = Some(url.into());
+                res.permission_guide = Some("accessibility".into());
                 res
             }
             "mic-settings" => {
