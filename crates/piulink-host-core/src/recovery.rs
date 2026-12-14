@@ -23,6 +23,16 @@ pub struct WindowPlacementRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SavedMonitorMode {
+    pub monitor_device_path: String,
+    pub windows_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_rate: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DisplayRecoveryEntry {
     pub session_id: Uuid,
     pub started_at: String,
@@ -47,6 +57,10 @@ pub struct DisplayRecoveryEntry {
     /// Per-monitor DPI scales keyed by immutable hardware `monitor_device_path`.
     #[serde(default)]
     pub monitor_scales: Vec<(String, u32)>,
+    /// Original physical monitor desktop modes (resolution + refresh rate) keyed by immutable
+    /// hardware `monitor_device_path` (with `windows_name` fallback) before topology mutations.
+    #[serde(default)]
+    pub monitor_modes: Vec<SavedMonitorMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +132,7 @@ impl DisplayRecoveryJournal {
             super_screen_active,
             None,
             Vec::new(),
+            Vec::new(),
         )
     }
 
@@ -132,6 +147,7 @@ impl DisplayRecoveryJournal {
         super_screen_active: bool,
         primary_monitor_path: Option<String>,
         monitor_scales: Vec<(String, u32)>,
+        monitor_modes: Vec<SavedMonitorMode>,
     ) -> Result<DisplayRecoveryEntry> {
         let entry = DisplayRecoveryEntry {
             session_id: Uuid::new_v4(),
@@ -147,6 +163,7 @@ impl DisplayRecoveryJournal {
             virtual_was_preexisting: vdd_initially_enabled == Some(true),
             primary_monitor_path,
             monitor_scales,
+            monitor_modes,
         };
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
@@ -257,6 +274,7 @@ mod tests {
         assert_eq!(loaded.vdd_initially_enabled, None);
         assert!(loaded.display_scales.is_empty());
         assert!(!loaded.super_screen_active);
+        assert!(loaded.monitor_modes.is_empty());
 
         // Detailed session round-trip + repair_desktop clears journal.
         let entry = journal
@@ -285,6 +303,88 @@ mod tests {
         assert!(report.virtual_display_cleared);
         assert_eq!(report.restored_displays, vec![r"\\.\DISPLAY1".to_string()]);
         assert!(journal.load_pending().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_journal_round_trips_monitor_modes_and_handles_missing_field() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-modes-recovery-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("display-recovery.json");
+        let journal = DisplayRecoveryJournal::new(path.clone());
+
+        // Legacy JSON containing primaryMonitorPath + monitorScales but NO monitorModes.
+        let legacy_json = serde_json::json!({
+            "sessionId": Uuid::new_v4(),
+            "startedAt": "2026-04-01T00:00:00Z",
+            "physicalDisplays": ["\\\\.\\DISPLAY1", "\\\\.\\DISPLAY2"],
+            "virtualDisplayActive": true,
+            "windowPlacements": [],
+            "vddInitiallyEnabled": false,
+            "displayScales": [["\\\\.\\DISPLAY1", 150]],
+            "superScreenActive": true,
+            "virtualWasPreexisting": false,
+            "primaryMonitorPath": "\\\\?\\DISPLAY#DELA1B2#4&1234",
+            "monitorScales": [["\\\\?\\DISPLAY#DELA1B2#4&1234", 150]]
+        });
+        fs::write(&path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let loaded_legacy = journal.load_pending().expect("legacy JSON without monitorModes should deserialize");
+        assert!(loaded_legacy.monitor_modes.is_empty());
+        assert_eq!(
+            loaded_legacy.primary_monitor_path.as_deref(),
+            Some(r"\\?\DISPLAY#DELA1B2#4&1234")
+        );
+
+        // Full hardware details including monitor_modes round-trip cleanly with camelCase JSON.
+        let modes = vec![
+            SavedMonitorMode {
+                monitor_device_path: r"\\?\DISPLAY#DELA1B2#4&1234".to_string(),
+                windows_name: r"\\.\DISPLAY1".to_string(),
+                width: 3840,
+                height: 2160,
+                refresh_rate: 144,
+            },
+            SavedMonitorMode {
+                monitor_device_path: r"\\?\DISPLAY#AOC2701#4&5678".to_string(),
+                windows_name: r"\\.\DISPLAY2".to_string(),
+                width: 2560,
+                height: 1440,
+                refresh_rate: 165,
+            },
+        ];
+        let entry = journal
+            .begin_session_with_hardware_details(
+                vec![r"\\.\DISPLAY1".to_string(), r"\\.\DISPLAY2".to_string()],
+                true,
+                vec![],
+                Some(false),
+                vec![(r"\\.\DISPLAY1".to_string(), 150)],
+                true,
+                Some(r"\\?\DISPLAY#DELA1B2#4&1234".to_string()),
+                vec![
+                    (r"\\?\DISPLAY#DELA1B2#4&1234".to_string(), 150),
+                    (r"\\?\DISPLAY#AOC2701#4&5678".to_string(), 100),
+                ],
+                modes.clone(),
+            )
+            .unwrap();
+        assert_eq!(entry.monitor_modes, modes);
+
+        // Verify camelCase JSON wire format.
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"monitorModes\""));
+        assert!(raw.contains("\"monitorDevicePath\""));
+        assert!(raw.contains("\"windowsName\""));
+        assert!(raw.contains("\"refreshRate\""));
+
+        let reloaded = journal.load_pending().expect("saved entry should reload");
+        assert_eq!(reloaded.monitor_modes, modes);
+        assert_eq!(reloaded.primary_monitor_path, entry.primary_monitor_path);
+        assert_eq!(reloaded.monitor_scales, entry.monitor_scales);
 
         let _ = fs::remove_dir_all(&dir);
     }

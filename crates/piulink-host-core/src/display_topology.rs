@@ -5,7 +5,9 @@
 //! `ChangeDisplaySettingsExW`, `EnumWindows`, `GetWindowRect`, `SetWindowPos`).
 
 use crate::companion::{enumerate_displays, CompanionDisplay};
-use crate::recovery::{DisplayRecoveryEntry, DisplayRecoveryJournal, WindowPlacementRecord};
+use crate::recovery::{
+    DisplayRecoveryEntry, DisplayRecoveryJournal, SavedMonitorMode, WindowPlacementRecord,
+};
 use crate::virtual_devices::{
     ensure_vdd_curated_settings, ensure_vdd_custom_mode, inspect_vdd, set_vdd_enabled,
     set_vdd_monitor_count,
@@ -151,12 +153,257 @@ pub fn select_closest_refresh_mode(
         })
 }
 
-/// Restores saved primary monitor, per-monitor DPI scales, and window placements
-/// from a `DisplayRecoveryEntry` after physical displays are online.
+/// Returns `true` if a display's live `(width, height, fps)` already matches a saved monitor mode
+/// (with 1Hz tolerance for fractional refresh rates like 59/60Hz, and `saved.refresh_rate == 0`
+/// treated as a wildcard).
+pub fn mode_already_matches(
+    current_w: u32,
+    current_h: u32,
+    current_fps: u32,
+    saved: &SavedMonitorMode,
+) -> bool {
+    current_w == saved.width
+        && current_h == saved.height
+        && (saved.refresh_rate == 0
+            || (current_fps as i64 - saved.refresh_rate as i64).abs() <= 1)
+}
+
+/// Captures `(monitor_device_path, windows_name, width, height, refresh_rate)` for all active
+/// physical monitors so they can be restored after topology mutations (e.g. Super Screen exit).
+pub fn capture_physical_monitor_modes(displays: &[CompanionDisplay]) -> Vec<SavedMonitorMode> {
+    #[cfg(windows)]
+    {
+        win32_dc::capture_hardware_monitor_modes_impl(displays)
+    }
+    #[cfg(not(windows))]
+    {
+        displays
+            .iter()
+            .filter(|d| !d.is_virtual && d.width > 0 && d.height > 0 && !d.windows_name.is_empty())
+            .map(|d| SavedMonitorMode {
+                monitor_device_path: String::new(),
+                windows_name: d.windows_name.clone(),
+                width: d.width,
+                height: d.height,
+                refresh_rate: d.refresh_rate,
+            })
+            .collect()
+    }
+}
+
+/// Pure decision helper for upscale-prevention on physical monitors.
+///
+/// If `display` is a physical monitor (`!display.is_virtual`) currently running below
+/// `(requested_w, requested_h)` (`display.width < requested_w || display.height < requested_h`),
+/// picks the best mode `(width, height, fps)` to switch to:
+/// 1. Exact `(requested_w, requested_h)` from `supported_modes` (or `display.modes`), choosing
+///    the closest refresh rate to `requested_fps` (or `display.refresh_rate.max(60)`).
+/// 2. Otherwise, the highest native resolution in `supported_modes` (by pixel area) that is
+///    strictly larger than the display's current `(display.width, display.height)`.
+/// 3. If no mode list is available, returns `(requested_w, requested_h, desired_fps)` so the
+///    caller can attempt an exact switch directly.
+///
+/// Returns `None` if the display is virtual, dimensions are zero, the display is already
+/// `>= requested_w` and `>= requested_h`, or no higher mode exists.
+pub fn plan_undersized_physical_display_mode(
+    display: &CompanionDisplay,
+    requested_w: u32,
+    requested_h: u32,
+    requested_fps: Option<u32>,
+    supported_modes: &[(u32, u32, u32)],
+) -> Option<(u32, u32, u32)> {
+    if display.is_virtual || requested_w == 0 || requested_h == 0 {
+        return None;
+    }
+    if display.width >= requested_w && display.height >= requested_h {
+        return None;
+    }
+
+    let desired_fps = requested_fps.unwrap_or_else(|| display.refresh_rate.max(60));
+    let fallback_modes: Vec<(u32, u32, u32)>;
+    let modes: &[(u32, u32, u32)] = if !supported_modes.is_empty() {
+        supported_modes
+    } else {
+        fallback_modes = display
+            .modes
+            .iter()
+            .map(|m| (m.width, m.height, m.fps))
+            .collect();
+        &fallback_modes
+    };
+
+    if modes.is_empty() {
+        return Some((requested_w, requested_h, desired_fps));
+    }
+
+    // 1. Prefer exact (requested_w, requested_h) if supported.
+    let exact: Vec<(u32, u32, u32)> = modes
+        .iter()
+        .copied()
+        .filter(|&(w, h, _)| w == requested_w && h == requested_h)
+        .collect();
+    if !exact.is_empty() {
+        return select_closest_refresh_mode(&exact, desired_fps);
+    }
+
+    // 2. Otherwise pick the highest native resolution strictly larger than current mode.
+    let (best_w, best_h) = modes
+        .iter()
+        .map(|&(w, h, _)| (w, h))
+        .max_by_key(|&(w, h)| ((w as u64) * (h as u64), w, h))?;
+    if best_w <= display.width && best_h <= display.height {
+        return None;
+    }
+    let highest: Vec<(u32, u32, u32)> = modes
+        .iter()
+        .copied()
+        .filter(|&(w, h, _)| w == best_w && h == best_h)
+        .collect();
+    select_closest_refresh_mode(&highest, desired_fps)
+}
+
+/// Ensures a physical display is not running below `(requested_w, requested_h)` so the Host
+/// never captures a lower-res physical desktop and upscales it (causing blurry text).
+///
+/// If `!display.is_virtual` and `(display.width < requested_w || display.height < requested_h)`,
+/// attempts to switch it to `(requested_w, requested_h, requested_fps)` (or its highest native
+/// resolution if the exact mode isn't supported). Returns `Some((actual_w, actual_h, actual_fps))`
+/// when a mode switch succeeded, or `None` if no switch was needed or possible.
+pub fn ensure_physical_display_not_undersized(
+    display: &CompanionDisplay,
+    requested_w: u32,
+    requested_h: u32,
+    requested_fps: Option<u32>,
+) -> Option<(u32, u32, u32)> {
+    if display.is_virtual
+        || requested_w == 0
+        || requested_h == 0
+        || (display.width >= requested_w && display.height >= requested_h)
+        || display.windows_name.trim().is_empty()
+        || display.device_id == "headless-fallback"
+    {
+        return None;
+    }
+
+    let supported_modes: Vec<(u32, u32, u32)> = capture_desktop_mode(&display.windows_name)
+        .map(|s| s.modes)
+        .unwrap_or_else(|_| {
+            display
+                .modes
+                .iter()
+                .map(|m| (m.width, m.height, m.fps))
+                .collect()
+        });
+
+    let target_mode = plan_undersized_physical_display_mode(
+        display,
+        requested_w,
+        requested_h,
+        requested_fps,
+        &supported_modes,
+    )?;
+
+    if let Ok(applied) = resize_display_mode(
+        &display.windows_name,
+        target_mode.0,
+        target_mode.1,
+        Some(target_mode.2),
+    ) {
+        return Some(applied);
+    }
+
+    // If the exact requested mode failed at the Win32 driver level, fall back to the display's
+    // highest native resolution (excluding the failed exact resolution) if larger than current.
+    if (target_mode.0, target_mode.1) == (requested_w, requested_h) && !supported_modes.is_empty() {
+        let non_exact: Vec<(u32, u32, u32)> = supported_modes
+            .into_iter()
+            .filter(|&(w, h, _)| !(w == requested_w && h == requested_h))
+            .collect();
+        if let Some(native_mode) = plan_undersized_physical_display_mode(
+            display,
+            requested_w,
+            requested_h,
+            requested_fps,
+            &non_exact,
+        ) {
+            if let Ok(applied) = resize_display_mode(
+                &display.windows_name,
+                native_mode.0,
+                native_mode.1,
+                Some(native_mode.2),
+            ) {
+                return Some(applied);
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(windows)]
+fn restore_saved_monitor_modes_impl(monitor_modes: &[SavedMonitorMode]) -> bool {
+    let mut any_changed = false;
+    for saved in monitor_modes {
+        if saved.width == 0 || saved.height == 0 {
+            continue;
+        }
+        let current_win_name = if !saved.monitor_device_path.trim().is_empty() {
+            win32_dc::windows_name_for_monitor_path_impl(&saved.monitor_device_path).or_else(|| {
+                if saved.windows_name.trim().is_empty() {
+                    return None;
+                }
+                // Only fall back to windows_name if that GDI name isn't currently owned by a
+                // different physical monitor (prevents misapplying 4K mode to a 2K monitor).
+                match win32_dc::monitor_path_for_windows_name_impl(&saved.windows_name) {
+                    Some(other_path)
+                        if !other_path.eq_ignore_ascii_case(&saved.monitor_device_path) =>
+                    {
+                        None
+                    }
+                    _ => Some(saved.windows_name.clone()),
+                }
+            })
+        } else if !saved.windows_name.trim().is_empty() {
+            Some(saved.windows_name.clone())
+        } else {
+            None
+        };
+
+        let Some(win_name) = current_win_name else {
+            continue;
+        };
+
+        if let Ok(cur) = capture_desktop_mode(&win_name) {
+            if mode_already_matches(cur.width, cur.height, cur.fps, saved) {
+                continue;
+            }
+        }
+
+        let desired_fps = (saved.refresh_rate > 0).then_some(saved.refresh_rate);
+        if resize_display_mode(&win_name, saved.width, saved.height, desired_fps).is_ok() {
+            any_changed = true;
+        }
+    }
+    if any_changed {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    any_changed
+}
+
+/// Restores saved physical monitor modes (resolution + refresh rate), primary monitor,
+/// per-monitor DPI scales, and window placements from a `DisplayRecoveryEntry` after
+/// physical displays are online.
 /// Returns `(restored_window_count, primary_restored)`.
 pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usize, bool) {
     #[cfg(windows)]
     {
+        // Restore each saved physical monitor's original (width, height, refresh_rate) FIRST,
+        // matching by immutable monitor_device_path before windows_name fallback, BEFORE
+        // restoring primary monitor and DPI scales.
+        if !entry.monitor_modes.is_empty() {
+            let _ = restore_saved_monitor_modes_impl(&entry.monitor_modes);
+        }
+
         let mut primary_restored = false;
         // Restore the exact original primary monitor by immutable hardware monitor_device_path
         // (immune to \\.\DISPLAY1 <-> \\.\DISPLAY2 swaps when a shared 4K monitor switches to Mac/KVM).
@@ -327,6 +574,7 @@ pub fn apply_display_selection(
             #[cfg(not(windows))]
             let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
                 (None, Vec::new());
+            let monitor_modes = capture_physical_monitor_modes(&displays);
             let _ = j.begin_session_with_hardware_details(
                 physical,
                 wants_managed_vdd || req.enable_virtual_display.unwrap_or(false),
@@ -340,6 +588,7 @@ pub fn apply_display_selection(
                 wants_managed_vdd && req.exclusive_display.unwrap_or(false),
                 primary_monitor_path,
                 monitor_scales,
+                monitor_modes,
             );
         }
     }
@@ -1273,6 +1522,7 @@ pub fn enter_super_screen_with_preexisting(
             #[cfg(not(windows))]
             let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
                 (None, Vec::new());
+            let monitor_modes = capture_physical_monitor_modes(&displays_before);
             let _ = j.begin_session_with_hardware_details(
                 physical,
                 true,
@@ -1286,6 +1536,7 @@ pub fn enter_super_screen_with_preexisting(
                 true,
                 primary_monitor_path,
                 monitor_scales,
+                monitor_modes,
             );
         }
     }
@@ -1411,7 +1662,32 @@ pub fn prepare_physical_return(
 
     let (actual_w, actual_h, actual_fps) = if let (Some(w), Some(h)) = (width, height) {
         resize_display_mode(&target.windows_name, w, h, fps)
+            .ok()
+            .or_else(|| ensure_physical_display_not_undersized(&target, w, h, fps))
             .unwrap_or((target.width, target.height, target.refresh_rate))
+    } else if let Some(saved_mode) = pending.as_ref().and_then(|e| {
+        e.monitor_modes.iter().find(|m| {
+            (!m.monitor_device_path.trim().is_empty()
+                && windows_name_for_monitor_path(&m.monitor_device_path)
+                    .is_some_and(|wn| wn.eq_ignore_ascii_case(&target.windows_name)))
+                || (m.monitor_device_path.trim().is_empty()
+                    && m.windows_name.eq_ignore_ascii_case(&target.windows_name))
+        })
+    }) {
+        if !mode_already_matches(target.width, target.height, target.refresh_rate, saved_mode)
+            && saved_mode.width > 0
+            && saved_mode.height > 0
+        {
+            resize_display_mode(
+                &target.windows_name,
+                saved_mode.width,
+                saved_mode.height,
+                (saved_mode.refresh_rate > 0).then_some(saved_mode.refresh_rate),
+            )
+            .unwrap_or((target.width, target.height, target.refresh_rate))
+        } else {
+            (target.width, target.height, target.refresh_rate)
+        }
     } else {
         (target.width, target.height, target.refresh_rate)
     };
@@ -1527,7 +1803,32 @@ pub fn exit_super_screen(
 
     let (actual_w, actual_h, actual_fps) = if let (Some(w), Some(h)) = (width, height) {
         resize_display_mode(&target.windows_name, w, h, fps)
+            .ok()
+            .or_else(|| ensure_physical_display_not_undersized(&target, w, h, fps))
             .unwrap_or((target.width, target.height, target.refresh_rate))
+    } else if let Some(saved_mode) = pending.as_ref().and_then(|e| {
+        e.monitor_modes.iter().find(|m| {
+            (!m.monitor_device_path.trim().is_empty()
+                && windows_name_for_monitor_path(&m.monitor_device_path)
+                    .is_some_and(|wn| wn.eq_ignore_ascii_case(&target.windows_name)))
+                || (m.monitor_device_path.trim().is_empty()
+                    && m.windows_name.eq_ignore_ascii_case(&target.windows_name))
+        })
+    }) {
+        if !mode_already_matches(target.width, target.height, target.refresh_rate, saved_mode)
+            && saved_mode.width > 0
+            && saved_mode.height > 0
+        {
+            resize_display_mode(
+                &target.windows_name,
+                saved_mode.width,
+                saved_mode.height,
+                (saved_mode.refresh_rate > 0).then_some(saved_mode.refresh_rate),
+            )
+            .unwrap_or((target.width, target.height, target.refresh_rate))
+        } else {
+            (target.width, target.height, target.refresh_rate)
+        }
     } else {
         (target.width, target.height, target.refresh_rate)
     };
@@ -1858,6 +2159,70 @@ mod win32_dc {
             }
         }
         (primary_path, scales)
+    }
+
+    pub fn capture_hardware_monitor_modes_impl(
+        displays: &[CompanionDisplay],
+    ) -> Vec<SavedMonitorMode> {
+        let Some((paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+            return Vec::new();
+        };
+        let mut modes: Vec<SavedMonitorMode> = Vec::new();
+        for p in paths {
+            if !is_known_physical_path(&p) {
+                continue;
+            }
+            let win_name = get_source_name(&p);
+            let (_, dev_path) = get_target_names(&p);
+            if win_name.is_empty() || dev_path.is_empty() {
+                continue;
+            }
+            if modes
+                .iter()
+                .any(|existing| existing.monitor_device_path.eq_ignore_ascii_case(&dev_path))
+            {
+                continue;
+            }
+            let resolved = displays
+                .iter()
+                .find(|d| {
+                    !d.is_virtual
+                        && d.windows_name.eq_ignore_ascii_case(&win_name)
+                        && d.width > 0
+                        && d.height > 0
+                })
+                .map(|d| (d.width, d.height, d.refresh_rate))
+                .or_else(|| {
+                    capture_desktop_mode(&win_name)
+                        .ok()
+                        .map(|s| (s.width, s.height, s.fps))
+                });
+            if let Some((width, height, refresh_rate)) = resolved {
+                if width > 0 && height > 0 {
+                    modes.push(SavedMonitorMode {
+                        monitor_device_path: dev_path,
+                        windows_name: win_name,
+                        width,
+                        height,
+                        refresh_rate,
+                    });
+                }
+            }
+        }
+        modes
+    }
+
+    pub fn monitor_path_for_windows_name_impl(windows_name: &str) -> Option<String> {
+        let (paths, _) = read_topology(QDC_ONLY_ACTIVE_PATHS)?;
+        for p in paths {
+            if get_source_name(&p).eq_ignore_ascii_case(windows_name) {
+                let (_, dev_path) = get_target_names(&p);
+                if !dev_path.is_empty() {
+                    return Some(dev_path);
+                }
+            }
+        }
+        None
     }
 
     pub fn windows_name_for_monitor_path_impl(monitor_path: &str) -> Option<String> {
@@ -2670,5 +3035,108 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ignored_virtual.device_id, "phys-4k");
+    }
+
+    #[test]
+    fn undersized_physical_display_detection_prevents_upscaling() {
+        let make_disp = |w: u32, h: u32, hz: u32, is_virtual: bool| CompanionDisplay {
+            capture_index: 0,
+            device_id: "phys-4k".to_string(),
+            name: "4K Monitor".to_string(),
+            windows_name: r"\\.\DISPLAY1".to_string(),
+            session_output_key: None,
+            width: w,
+            height: h,
+            refresh_rate: hz,
+            is_primary: true,
+            is_selected: false,
+            is_virtual,
+            bounds: None,
+            modes: vec![],
+            scale_percent: None,
+            scale_options: vec![],
+        };
+
+        let modes_with_2k_and_4k = vec![
+            (1920, 1080, 60),
+            (2560, 1440, 60),
+            (2560, 1440, 144),
+            (3840, 2160, 60),
+            (3840, 2160, 144),
+        ];
+
+        // 1. Virtual display -> never touched by physical upscale-prevention helper.
+        let virt = make_disp(1920, 1080, 60, true);
+        assert_eq!(
+            plan_undersized_physical_display_mode(&virt, 2560, 1440, Some(60), &modes_with_2k_and_4k),
+            None
+        );
+
+        // 2. Physical 4K monitor already at 3840x2160 -> no resize needed for 2560x1440 stream.
+        let phys_4k = make_disp(3840, 2160, 144, false);
+        assert_eq!(
+            plan_undersized_physical_display_mode(&phys_4k, 2560, 1440, Some(60), &modes_with_2k_and_4k),
+            None
+        );
+
+        // 3. Physical 4K monitor stuck at 1920x1080, client requests 2560x1440@60 -> picks exact 2560x1440@60.
+        let stuck_1080p = make_disp(1920, 1080, 60, false);
+        assert_eq!(
+            plan_undersized_physical_display_mode(
+                &stuck_1080p,
+                2560,
+                1440,
+                Some(60),
+                &modes_with_2k_and_4k
+            ),
+            Some((2560, 1440, 60))
+        );
+
+        // 4. Physical 4K monitor stuck at 1920x1080, EDID lacks exact 2560x1440 -> falls back to highest native 3840x2160.
+        let modes_no_2k = vec![(1920, 1080, 60), (3840, 2160, 60), (3840, 2160, 144)];
+        assert_eq!(
+            plan_undersized_physical_display_mode(&stuck_1080p, 2560, 1440, Some(120), &modes_no_2k),
+            Some((3840, 2160, 144))
+        );
+
+        // 5. Native 1080p monitor already at its max 1920x1080 -> returns None (cannot go higher).
+        let modes_1080p_only = vec![(1280, 720, 60), (1920, 1080, 60)];
+        assert_eq!(
+            plan_undersized_physical_display_mode(
+                &stuck_1080p,
+                2560,
+                1440,
+                Some(60),
+                &modes_1080p_only
+            ),
+            None
+        );
+
+        // 6. Zero dimensions -> None.
+        assert_eq!(
+            plan_undersized_physical_display_mode(&stuck_1080p, 0, 1440, Some(60), &modes_with_2k_and_4k),
+            None
+        );
+    }
+
+    #[test]
+    fn saved_monitor_mode_matching_respects_resolution_and_refresh_tolerance() {
+        let saved = SavedMonitorMode {
+            monitor_device_path: r"\\?\DISPLAY#DELA1B2#4&1234".to_string(),
+            windows_name: r"\\.\DISPLAY1".to_string(),
+            width: 3840,
+            height: 2160,
+            refresh_rate: 60,
+        };
+        assert!(mode_already_matches(3840, 2160, 60, &saved));
+        assert!(mode_already_matches(3840, 2160, 59, &saved));
+        assert!(!mode_already_matches(3840, 2160, 144, &saved));
+        assert!(!mode_already_matches(1920, 1080, 60, &saved));
+
+        let any_hz = SavedMonitorMode {
+            refresh_rate: 0,
+            ..saved
+        };
+        assert!(mode_already_matches(3840, 2160, 144, &any_hz));
     }
 }

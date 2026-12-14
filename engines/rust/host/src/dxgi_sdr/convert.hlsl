@@ -55,8 +55,46 @@ float pack_plane(float v) {
     if (ten_bit) return round(saturate(v)*1023.0)*(64.0/65535.0);
     return v;
 }
+float3 sample_desktop_sharp(float2 uv) {
+    uint tw, th;
+    desktop.GetDimensions(tw, th);
+    float2 tex_size = float2(tw, th);
+    float2 dst_size = (rotation & 1) ? fit.wz : fit.zw;
+    float2 scale = tex_size / max(dst_size, float2(1.0, 1.0));
+    if (abs(scale.x - 1.0) < 0.02 && abs(scale.y - 1.0) < 0.02) {
+        return desktop.SampleLevel(bilinear, uv, 0).rgb;
+    } else {
+        // 5-tap hardware-bilinear Catmull-Rom bicubic reconstruction.
+        float2 inv_tex_size = 1.0 / tex_size;
+        float2 sample_pos = uv * tex_size;
+        float2 tex_pos1 = floor(sample_pos - 0.5) + 0.5;
+        float2 f = sample_pos - tex_pos1;
+
+        float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+        float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+        float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+        float2 w3 = f * f * (-0.5 + 0.5 * f);
+
+        float2 w12 = w1 + w2;
+        float2 offset12 = w2 / w12;
+
+        float2 tex_pos0 = (tex_pos1 - 1.0) * inv_tex_size;
+        float2 tex_pos3 = (tex_pos1 + 2.0) * inv_tex_size;
+        float2 tex_pos12 = (tex_pos1 + offset12) * inv_tex_size;
+
+        float3 result = 0.0;
+        result += desktop.SampleLevel(bilinear, float2(tex_pos12.x, tex_pos0.y), 0).rgb * (w12.x * w0.y);
+        result += desktop.SampleLevel(bilinear, float2(tex_pos0.x, tex_pos12.y), 0).rgb * (w0.x * w12.y);
+        result += desktop.SampleLevel(bilinear, float2(tex_pos12.x, tex_pos12.y), 0).rgb * (w12.x * w12.y);
+        result += desktop.SampleLevel(bilinear, float2(tex_pos3.x, tex_pos12.y), 0).rgb * (w3.x * w12.y);
+        result += desktop.SampleLevel(bilinear, float2(tex_pos12.x, tex_pos3.y), 0).rgb * (w12.x * w3.y);
+
+        float total_weight = w12.x + w12.y - w12.x * w12.y;
+        return max(0.0, result / total_weight);
+    }
+}
 float luma(Vertex v) : SV_Target {
-    float3 rgb=encode_rgb(desktop.Sample(bilinear,v.uv).rgb);
+    float3 rgb=encode_rgb(sample_desktop_sharp(v.uv));
     float y = dot(y_coeff.xyz,rgb)+y_coeff.w;
     return pack_plane(y*ranges.x+ranges.y);
 }
@@ -89,7 +127,7 @@ float3 full_chroma(float2 pixel) {
     if (rotation==1) uv=float2(1-uv.y,uv.x);
     else if (rotation==2) uv=1-uv;
     else if (rotation==3) uv=float2(uv.y,1-uv.x);
-    return encode_rgb(desktop.Sample(bilinear, uv).rgb);
+    return encode_rgb(sample_desktop_sharp(uv));
 }
 uint4 ayuv(Vertex v) : SV_Target {
     float3 rgb = full_chroma(v.position.xy);

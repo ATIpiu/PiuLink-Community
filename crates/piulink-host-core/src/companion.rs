@@ -9,10 +9,10 @@ use crate::access_authority::DeviceAccessAuthority;
 use crate::clipboard::{get_clipboard_text, set_clipboard_text};
 use crate::display_topology::{
     activate_exclusive_display, active_session_output_keys, apply_display_selection,
-    capture_desktop_mode, disable_display, enter_super_screen_with_preexisting,
-    finalize_physical_return, get_display_scale, has_available_mttvdd_target,
-    has_available_virtual_target, prepare_physical_return, resize_display_mode,
-    should_teardown_virtual_on_super_screen_exit, validate_selection_request,
+    capture_desktop_mode, disable_display, ensure_physical_display_not_undersized,
+    enter_super_screen_with_preexisting, finalize_physical_return, get_display_scale,
+    has_available_mttvdd_target, has_available_virtual_target, prepare_physical_return,
+    resize_display_mode, should_teardown_virtual_on_super_screen_exit, validate_selection_request,
     DisplaySelectionRequest, MANAGED_VIRTUAL_DISPLAY_ID,
 };
 use crate::file_transfer::{FileTransferManager, FileTransferPairResponse};
@@ -1447,6 +1447,20 @@ fn handle_http_request<S: Read + Write>(
 
             match apply_display_selection(&req, ctx.recovery.as_ref()) {
                 Ok(outcome) => {
+                    if let (Some(w), Some(h)) = (req.width, req.height) {
+                        if let Some(selected) = outcome
+                            .displays
+                            .iter()
+                            .find(|d| d.device_id == outcome.selected_display_id)
+                        {
+                            let _ = ensure_physical_display_not_undersized(
+                                selected,
+                                w,
+                                h,
+                                req.refresh_rate,
+                            );
+                        }
+                    }
                     *ctx.selected_display_id
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) =
@@ -1789,6 +1803,13 @@ fn handle_http_request<S: Read + Write>(
                             &serde_json::json!({"error": "invalid_request"}),
                         );
                     };
+                    if let Some(target) = active_display.as_ref() {
+                        if let Some(applied) =
+                            ensure_physical_display_not_undersized(target, w, h, Some(f))
+                        {
+                            active_override = Some(applied);
+                        }
+                    }
                     if let Some(fp) = peer_fp {
                         match crate::stream_admin::live_video_mode(
                             host_fp,
@@ -2185,7 +2206,25 @@ fn handle_http_request<S: Read + Write>(
                         cmd.fps,
                         ctx.recovery.as_ref(),
                     ) {
-                        Ok(outcome) => {
+                        Ok(mut outcome) => {
+                            if let (Some(w), Some(h)) = (cmd.width, cmd.height) {
+                                if outcome.width < w || outcome.height < h {
+                                    if let Some(target) = outcome.displays.iter().find(|d| {
+                                        d.device_id == outcome.active_display_id
+                                            || d.windows_name == outcome.windows_name
+                                    }) {
+                                        if let Some((nw, nh, nfps)) =
+                                            ensure_physical_display_not_undersized(
+                                                target, w, h, cmd.fps,
+                                            )
+                                        {
+                                            outcome.width = nw;
+                                            outcome.height = nh;
+                                            outcome.fps = nfps;
+                                        }
+                                    }
+                                }
+                            }
                             // 2. Live hot-switch capture onto the physical display FIRST
                             //    (with brief retry while DXGI enumerates newly woken outputs).
                             if let Some(fp) = peer_fp {
