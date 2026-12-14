@@ -2997,6 +2997,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (shape < 0) shape = 0;
         if (shape == hostCursorShape) return;
         hostCursorShape = shape;
+        LimeLog.info("PiuLink cursor shape changed: " + shape);
         if (inputCaptureProvider != null) {
             inputCaptureProvider.setCursorShape(shape);
         }
@@ -3009,6 +3010,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             } else {
                 touchCursor.setImageDrawable(createTouchCursorDrawable(shape));
             }
+            touchCursor.invalidate();
             if (touchCursorActive && touchPointerKnown) {
                 drawTouchPointer();
             }
@@ -3110,6 +3112,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 drawShape(canvas, w, h, fill);
             }
 
+            @Override public int getIntrinsicWidth() { return Math.round(24f * getResources().getDisplayMetrics().density); }
+            @Override public int getIntrinsicHeight() { return Math.round(24f * getResources().getDisplayMetrics().density); }
             @Override public void setAlpha(int alpha) { outline.setAlpha(alpha); fill.setAlpha(alpha); }
             @Override public void setColorFilter(android.graphics.ColorFilter cf) { outline.setColorFilter(cf); fill.setColorFilter(cf); }
             @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
