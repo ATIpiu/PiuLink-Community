@@ -756,14 +756,17 @@ fn run() -> Result<()> {
             }
         }
         ["access-password", "set", pw] => {
-            let trimmed = pw.trim();
-            if trimmed.is_empty() || trimmed.len() > 128 {
-                bail!("Access password must be 1..=128 characters.");
+            let char_len = pw.chars().count();
+            if !(8..=128).contains(&char_len)
+                || pw.chars().all(char::is_whitespace)
+                || pw.chars().any(char::is_control)
+            {
+                bail!("Access password must be 8..=128 characters, not all whitespace, and contain no control characters.");
             }
-            let hash = piulink_linux_host::host_state::hash_access_password(trimmed);
+            let hash = piulink_linux_host::host_state::hash_access_password(pw);
             store.set_access_password_hash(Some(hash))?;
             if opts.json {
-                print_value(&serde_json::json!({ "configured": true }))?;
+                print_value(&serde_json::json!({ "configured": true, "disconnected": true }))?;
             } else {
                 println!("Host access password updated.");
             }

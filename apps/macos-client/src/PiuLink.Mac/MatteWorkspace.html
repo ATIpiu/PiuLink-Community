@@ -1151,7 +1151,11 @@ document.addEventListener('click', event => {
   const trustUiBtn = event.target.closest('button[data-trust-ui]');
   if (trustUiBtn) {
     if (trustUiBtn.dataset.trustUi === 'confirm') {
-      const id = trustPwdTargetId, pwd = trustPwdDraft;
+      const id = trustPwdTargetId, pwd = trustPwdDraft || '';
+      if (!pwd) {
+        toast('请输入本机访问密码以确认永久信任');
+        return;
+      }
       trustPwdTargetId = ''; trustPwdDraft = '';
       msg('host-paired-trust', { id, password: pwd });
     } else {
