@@ -33,6 +33,19 @@ bool keepInstallFolder = false;
 std::wstring defaultInstallFolder;
 std::wstring savedInstallFolder;
 HWND setupWindow = nullptr;
+HICON setupLargeIcon = nullptr;
+HICON setupSmallIcon = nullptr;
+
+void ApplyBundleWindowIcon(HWND hwnd) {
+    if (!hwnd) return;
+    wchar_t exePath[MAX_PATH]{};
+    if (!GetModuleFileNameW(nullptr, exePath, ARRAYSIZE(exePath))) return;
+    if (!setupLargeIcon && !setupSmallIcon) {
+        ExtractIconExW(exePath, 0, &setupLargeIcon, &setupSmallIcon, 1);
+    }
+    if (setupLargeIcon) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(setupLargeIcon));
+    if (setupSmallIcon) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(setupSmallIcon));
+}
 
 std::wstring RoleFolder(const std::wstring& root, const Role& role) {
     return root + L"\\PiuLink " + role.package;
@@ -318,6 +331,7 @@ void Log(const Role& role, const wchar_t* action, unsigned long value) {
 HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID results, LPVOID) {
     if (message == BA_FUNCTIONS_MESSAGE_ONTHEMELOADED) {
         setupWindow = static_cast<const BA_FUNCTIONS_ONTHEMELOADED_ARGS*>(args)->hWnd;
+        ApplyBundleWindowIcon(setupWindow);
     } else if (message == BA_FUNCTIONS_MESSAGE_ONDETECTCOMPLETE) {
         if (keepInstallFolder) {
             engine->SetVariableString(L"InstallFolder", savedInstallFolder.c_str(), FALSE);
@@ -419,5 +433,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI BAFunctionsCreate(const BA_FUNCT
 }
 
 extern "C" __declspec(dllexport) void WINAPI BAFunctionsDestroy(const BA_FUNCTIONS_DESTROY_ARGS*, BA_FUNCTIONS_DESTROY_RESULTS*) {
+    if (setupLargeIcon) { DestroyIcon(setupLargeIcon); setupLargeIcon = nullptr; }
+    if (setupSmallIcon) { DestroyIcon(setupSmallIcon); setupSmallIcon = nullptr; }
     engine.Reset();
 }

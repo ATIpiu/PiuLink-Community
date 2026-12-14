@@ -15,6 +15,8 @@ mod profile_settings;
 mod settings;
 pub mod ssh;
 mod stream;
+mod tray;
+mod webview2_runtime;
 mod window;
 mod window_style;
 

@@ -6,6 +6,8 @@ mod authorized_devices;
 mod connection_history;
 #[path = "settings/dialog_template.rs"]
 mod dialog_template;
+#[path = "settings/local_direct.rs"]
+mod local_direct;
 #[path = "settings/logs.rs"]
 mod logs;
 #[path = "settings/profile.rs"]

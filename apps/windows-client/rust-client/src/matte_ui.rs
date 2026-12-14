@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
+    FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
 };
 
 use crate::commands::{
@@ -1585,6 +1585,7 @@ pub fn run_matte_window() {
             }
             if !existing.is_null() {
                 unsafe {
+                    ShowWindow(existing, SW_SHOW);
                     if IsIconic(existing) != 0 {
                         ShowWindow(existing, SW_RESTORE);
                     }
@@ -1600,6 +1601,11 @@ pub fn run_matte_window() {
         return;
     }
     let _mutex = InstanceMutex(mutex);
+    let silent = std::env::args_os().any(|arg| arg == "--silent");
+    if !crate::webview2_runtime::ensure_ready(silent) {
+        return;
+    }
+    crate::tray::start();
     std::thread::spawn(|| settings::record_event("app.start"));
 
     let icon = load_window_icon();
@@ -1617,6 +1623,7 @@ pub fn run_matte_window() {
     let mut wb = WindowBuilder::new()
         .with_title("PiuLink")
         .with_decorations(false)
+        .with_visible(!silent)
         .with_inner_size(LogicalSize::new(1120.0, 700.0))
         .with_min_inner_size(LogicalSize::new(880.0, 600.0))
         .with_theme(Some(initial_theme))
@@ -1641,6 +1648,7 @@ pub fn run_matte_window() {
                 .with_window(wb),
         )
         .launch(App);
+    crate::tray::stop();
 }
 
 fn load_window_icon() -> Option<TaoIcon> {
@@ -3375,10 +3383,22 @@ fn App() -> Element {
                                     class: "p-icon-button",
                                     "aria-label": "关闭",
                                     onclick: move |_| {
-                                        state.write().cancel_active_work();
-                                        state.write().stop_receiver();
-                                        state.write().disconnect_ssh();
-                                        window().close();
+                                        let hide_to_tray = state.read().local_host.silent_start
+                                            && std::env::var_os("PIULINK_MATTE_SMOKE").is_none()
+                                            && !crate::tray::exit_requested();
+                                        if hide_to_tray {
+                                            unsafe {
+                                                ShowWindow(
+                                                    window().window.hwnd() as HWND,
+                                                    windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                                                );
+                                            }
+                                        } else {
+                                            state.write().cancel_active_work();
+                                            state.write().stop_receiver();
+                                            state.write().disconnect_ssh();
+                                            window().close();
+                                        }
                                     },
                                     Icon { kind: IconKind::X, size: 16 }
                                 }

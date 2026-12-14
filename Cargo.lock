@@ -5049,6 +5049,7 @@ dependencies = [
  "opus-pure",
  "piulink-client-core",
  "piulink-file-transfer",
+ "piulink-host-core",
  "piulink-matte-ui",
  "piulink-tunnel",
  "qrcode",
@@ -5083,7 +5084,7 @@ dependencies = [
 
 [[package]]
 name = "piulink-windows-host"
-version = "0.2.307"
+version = "0.2.306"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

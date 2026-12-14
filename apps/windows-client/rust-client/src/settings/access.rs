@@ -36,26 +36,35 @@ const DEVICE_LIMIT: usize = 96 * 1024;
 const MAX_DEVICES: usize = 128;
 
 #[derive(Clone)]
-pub(super) struct Target(PathBuf);
+pub(super) struct Target {
+    host_exe: PathBuf,
+    engine_exe: PathBuf,
+}
 
 impl Target {
     pub fn beside(executable: &Path) -> Option<Self> {
-        Some(Self(
-            executable
-                .parent()?
-                .parent()?
-                .join("PiuLink Host")
-                .join("PiuLink.Host.exe"),
-        ))
+        let root = executable.parent()?.parent()?;
+        let host_dir = root.join("PiuLink Host");
+        Some(Self {
+            host_exe: host_dir.join("PiuLink.Host.exe"),
+            engine_exe: host_dir.join("engine").join("piulink-stream-host.exe"),
+        })
     }
 
     pub fn is_installed(&self) -> bool {
-        self.0.is_file()
+        self.host_exe.is_file() || self.engine_exe.is_file()
+    }
+
+    fn use_direct_engine(&self) -> bool {
+        !self.host_exe.is_file() && self.engine_exe.is_file()
     }
 
     pub fn request(&self, command: Command, stop: &AtomicBool) -> Result<State, String> {
-        if !self.0.is_file() {
+        if !self.is_installed() {
             return Err("这台电脑没有安装 PiuLink 本机接收组件。".into());
+        }
+        if self.use_direct_engine() {
+            return super::local_direct::handle(&command);
         }
         let budget = match &command {
             Command::Status | Command::Language => Duration::from_secs(3),
@@ -64,8 +73,14 @@ impl Target {
             _ => Duration::from_secs(12),
         };
         let deadline = Instant::now() + budget;
-        let mut pipe = connect(deadline, stop)?;
-        verify_host(&pipe, &self.0)?;
+        let mut pipe = match connect(deadline, stop) {
+            Ok(pipe) => pipe,
+            Err(_) if self.engine_exe.is_file() && !stop.load(Ordering::Relaxed) => {
+                return super::local_direct::handle(&command);
+            }
+            Err(err) => return Err(err),
+        };
+        verify_host(&pipe, &self.host_exe)?;
         let bytes = encode(&command)?;
         pipe.write_all(&(bytes.len() as u32).to_le_bytes())
             .and_then(|()| pipe.write_all(&bytes))
@@ -129,8 +144,16 @@ pub(super) enum ConnectFailure {
 
 impl Target {
     pub fn check_pipe_state(&self) -> ConnectFailure {
-        if !self.0.is_file() {
+        if !self.is_installed() {
             return ConnectFailure::NotRunning;
+        }
+        if self.use_direct_engine() {
+            let port = piulink_host_core::config::HostConfig::default().get_configured_http_port();
+            return if super::local_direct::is_stream_host_listening(port) {
+                ConnectFailure::Other
+            } else {
+                ConnectFailure::NotRunning
+            };
         }
         match OpenOptions::new()
             .read(true)

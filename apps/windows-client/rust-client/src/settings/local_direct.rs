@@ -1,0 +1,565 @@
+use super::access::{AuthorizedDevice, Command, DeviceAction, DeviceOutcome, LanguageOption, Languages, State};
+use piulink_host_core::access_authority::DeviceAccessAuthority;
+use piulink_host_core::config::HostConfig;
+use piulink_host_core::direct_invite::DirectInviteRunner;
+use piulink_host_core::invite_bridge::PreloginInviteBridge;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::net::{SocketAddr, TcpStream};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command as ProcessCommand;
+use std::ptr::null_mut;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+};
+use zeroize::Zeroizing;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "PiuLink";
+const DEFAULT_HOST_PORT: u16 = 48989;
+
+#[derive(Deserialize, Serialize)]
+struct TrayPrefs {
+    #[serde(default = "default_true")]
+    silent_start: bool,
+    #[serde(default = "default_language")]
+    language: String,
+}
+
+impl Default for TrayPrefs {
+    fn default() -> Self {
+        Self {
+            silent_start: true,
+            language: default_language(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_language() -> String {
+    "system".to_string()
+}
+
+#[derive(Deserialize, Serialize)]
+struct PreloginInviteFile {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(rename = "hostId", default)]
+    host_id: Option<String>,
+    #[serde(rename = "hostFingerprint", default)]
+    host_fingerprint: Option<String>,
+    #[serde(rename = "inviteLink", default)]
+    invite_link: Option<String>,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: Option<String>,
+}
+
+pub(super) fn handle(command: &Command) -> Result<State, String> {
+    match command {
+        Command::Status | Command::Devices | Command::Language | Command::RevealPassword => {
+            Ok(build_state())
+        }
+        Command::SetLanguage(code) => {
+            let mut prefs = load_tray_prefs();
+            prefs.language = code.clone();
+            save_tray_prefs(&prefs)?;
+            update_host_prefs(|hp| hp.language = code.clone())?;
+            Ok(build_state())
+        }
+        Command::Enable => {
+            ensure_invite_link(false)?;
+            Ok(build_state())
+        }
+        Command::Rotate => {
+            ensure_invite_link(true)?;
+            Ok(build_state())
+        }
+        Command::Disable => {
+            disable_invite_link()?;
+            Ok(build_state())
+        }
+        Command::Approve(_) => Ok(build_state()),
+        Command::SetHostPref { name, value } => {
+            match name.as_str() {
+                "autoStart" => {
+                    let silent = load_tray_prefs().silent_start;
+                    set_registry_autostart(*value, silent)?;
+                    update_host_prefs(|hp| hp.auto_start = *value)?;
+                }
+                "silentStart" => {
+                    let mut prefs = load_tray_prefs();
+                    prefs.silent_start = *value;
+                    save_tray_prefs(&prefs)?;
+                    update_host_prefs(|hp| hp.silent_start = *value)?;
+                    if is_registry_autostart_enabled() {
+                        set_registry_autostart(true, *value)?;
+                    }
+                }
+                "recoverWindows" => update_host_prefs(|hp| hp.recover_windows = *value)?,
+                "sessionGuardian" => update_host_prefs(|hp| hp.session_guardian = *value)?,
+                "exclusiveDisplay" => update_host_prefs(|hp| hp.exclusive_display = *value)?,
+                "smartDisplay" => update_host_prefs(|hp| {
+                    hp.smart_display = *value;
+                    hp.recover_windows = *value;
+                })?,
+                "staticLowHz" => update_host_prefs(|hp| hp.static_low_hz = *value)?,
+                _ => {}
+            }
+            Ok(build_state())
+        }
+        Command::HostAction { action, .. } => {
+            match action.as_str() {
+                "refreshStatus" => {}
+                "start" => run_sc(&["start", "PiuLinkRustStream"])?,
+                "stop" => run_sc(&["stop", "PiuLinkRustStream"])?,
+                "restart" | "restartEngine" => {
+                    let _ = run_sc(&["stop", "PiuLinkRustStream"]);
+                    std::thread::sleep(Duration::from_millis(600));
+                    run_sc(&["start", "PiuLinkRustStream"])?;
+                }
+                _ => return Err(format!("不支持的服务操作：{action}")),
+            }
+            Ok(build_state())
+        }
+        Command::SetPublic { enabled, .. } => {
+            set_host_public_enabled(*enabled)?;
+            let _ = update_devices_json(|root| {
+                if let Some(obj) = root.as_object_mut() {
+                    obj.insert("PublicEnabled".to_string(), Value::Bool(*enabled));
+                }
+                Ok(())
+            });
+            Ok(build_state())
+        }
+        Command::ChangeDevice {
+            fingerprint,
+            action,
+            ..
+        } => {
+            let mut changed = false;
+            let _ = update_devices_json(|root| {
+                let Some(devices) = root.get_mut("Devices").and_then(Value::as_array_mut) else {
+                    return Ok(());
+                };
+                match action {
+                    DeviceAction::Trust => {
+                        for item in devices.iter_mut() {
+                            if item.get("KeyFingerprint").and_then(Value::as_str)
+                                == Some(fingerprint.as_str())
+                            {
+                                if let Some(obj) = item.as_object_mut() {
+                                    obj.insert("Trusted".to_string(), Value::Bool(true));
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    DeviceAction::RevokeTrust => {
+                        for item in devices.iter_mut() {
+                            if item.get("KeyFingerprint").and_then(Value::as_str)
+                                == Some(fingerprint.as_str())
+                            {
+                                if let Some(obj) = item.as_object_mut() {
+                                    obj.insert("Trusted".to_string(), Value::Bool(false));
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    DeviceAction::Remove => {
+                        let before = devices.len();
+                        devices.retain(|item| {
+                            item.get("KeyFingerprint").and_then(Value::as_str)
+                                != Some(fingerprint.as_str())
+                        });
+                        changed = devices.len() != before;
+                    }
+                }
+                Ok(())
+            });
+            let mut state = build_state();
+            state.device_outcome = Some(if changed {
+                DeviceOutcome::Changed
+            } else {
+                DeviceOutcome::Declined
+            });
+            Ok(state)
+        }
+        Command::SetHostPort { port, .. } => {
+            HostConfig::default()
+                .set_configured_http_port(*port)
+                .map_err(|e| format!("保存端口设置失败：{e}"))?;
+            Ok(build_state())
+        }
+        Command::SetPassword { .. } => Ok(build_state()),
+    }
+}
+
+pub(super) fn is_stream_host_listening(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(180)).is_ok()
+}
+
+fn build_state() -> State {
+    let cfg = HostConfig::default();
+    let host_port = cfg.get_configured_http_port();
+    let host_prefs = cfg.load_preferences();
+    let ready = is_stream_host_listening(host_port);
+    let selected_lang = if host_prefs.language.trim().is_empty() {
+        load_tray_prefs().language
+    } else {
+        host_prefs.language.clone()
+    };
+    let mut state = State {
+        ready,
+        host_port,
+        companion_listening: ready,
+        auto_start: is_registry_autostart_enabled(),
+        silent_start: load_tray_prefs().silent_start,
+        recover_windows: host_prefs.recover_windows,
+        session_guardian: host_prefs.session_guardian,
+        file_inbox: host_prefs.file_inbox.clone(),
+        languages: Some(Languages {
+            selected: selected_lang,
+            options: vec![
+                LanguageOption {
+                    code: "system".to_string(),
+                    display_name: "跟随系统".to_string(),
+                },
+                LanguageOption {
+                    code: "zh-CN".to_string(),
+                    display_name: "简体中文".to_string(),
+                },
+                LanguageOption {
+                    code: "en-US".to_string(),
+                    display_name: "English".to_string(),
+                },
+            ],
+        }),
+        ..State::default()
+    };
+
+    if let Some(root) = read_devices_json() {
+        state.host_fingerprint = root
+            .get("HostKey")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string());
+        state.has_password = root.get("Password").is_some_and(|v| !v.is_null());
+        state.public_enabled = root
+            .get("PublicEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(arr) = root.get("Devices").and_then(Value::as_array) {
+            let mut parsed = Vec::with_capacity(arr.len());
+            for item in arr {
+                let fp = item
+                    .get("KeyFingerprint")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if fp.len() != 64 {
+                    continue;
+                }
+                parsed.push(AuthorizedDevice {
+                    fingerprint: fp,
+                    name: item
+                        .get("Name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("已配对设备")
+                        .to_string(),
+                    trusted: item
+                        .get("Trusted")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    last_connected: item
+                        .get("LastConnected")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                });
+            }
+            state.authorized_device_count = Some(parsed.len() as u32);
+            state.devices = Some(parsed);
+        }
+    }
+
+    if let Some(invite) = read_prelogin_invite() {
+        state.enabled = invite.enabled;
+        if invite.enabled {
+            if let Ok(arc) = shared_authority() {
+                ensure_invite_runner_started(&arc);
+            }
+        }
+        if state.host_fingerprint.is_none() {
+            state.host_fingerprint = invite.host_fingerprint;
+        }
+        state.link = invite
+            .invite_link
+            .filter(|s| !s.trim().is_empty())
+            .map(Zeroizing::new);
+    }
+    let host_prefs = HostConfig::default().load_preferences();
+    state.public_enabled = host_prefs.public_enabled;
+    state
+}
+
+fn local_piulink_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("PiuLink"))
+}
+
+fn devices_json_path() -> Option<PathBuf> {
+    Some(local_piulink_dir()?.join("Access").join("devices-v1.json"))
+}
+
+fn prelogin_invite_path() -> Option<PathBuf> {
+    Some(local_piulink_dir()?.join("RustHost").join("prelogin-invite.json"))
+}
+
+fn tray_prefs_path() -> Option<PathBuf> {
+    Some(local_piulink_dir()?.join("Client").join("tray-prefs.json"))
+}
+
+fn read_devices_json() -> Option<Value> {
+    let path = devices_json_path()?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+}
+
+fn update_devices_json(f: impl FnOnce(&mut Value) -> Result<(), String>) -> Result<(), String> {
+    let path = devices_json_path().ok_or_else(|| "无法定位设备配置目录。".to_string())?;
+    let raw = fs::read_to_string(&path).map_err(|e| format!("读取设备配置失败：{e}"))?;
+    let mut root: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("解析设备配置失败：{e}"))?;
+    f(&mut root)?;
+    let encoded =
+        serde_json::to_string_pretty(&root).map_err(|e| format!("序列化设备配置失败：{e}"))?;
+    fs::write(&path, encoded).map_err(|e| format!("保存设备配置失败：{e}"))
+}
+
+static AUTHORITY: OnceLock<Arc<Mutex<DeviceAccessAuthority>>> = OnceLock::new();
+static INVITE_RUNNER: OnceLock<Mutex<Option<DirectInviteRunner>>> = OnceLock::new();
+
+fn shared_authority() -> Result<Arc<Mutex<DeviceAccessAuthority>>, String> {
+    if let Some(auth) = AUTHORITY.get() {
+        return Ok(auth.clone());
+    }
+    let loaded = DeviceAccessAuthority::open_default()
+        .map_err(|e| format!("初始化本机邀请凭据失败：{e}"))?;
+    let arc = Arc::new(Mutex::new(loaded));
+    let _ = AUTHORITY.set(arc.clone());
+    Ok(AUTHORITY.get().cloned().unwrap_or(arc))
+}
+
+fn ensure_invite_runner_started(authority: &Arc<Mutex<DeviceAccessAuthority>>) {
+    let runner_lock = INVITE_RUNNER.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = runner_lock.lock() {
+        if guard.is_none() {
+            let Some(root_dir) = local_piulink_dir().map(|d| d.join("RustHost")) else {
+                return;
+            };
+            let direct_exe = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent()?.parent().map(|r| r.join("PiuLink Host").join("piulink-direct.exe")))
+                .unwrap_or_else(|| PathBuf::from("piulink-direct.exe"));
+            *guard = Some(DirectInviteRunner::spawn(
+                authority.clone(),
+                root_dir,
+                direct_exe,
+            ));
+        }
+    }
+}
+
+fn publish_authority_invite(authority: &DeviceAccessAuthority) {
+    let Some(path) = prelogin_invite_path() else {
+        return;
+    };
+    let bridge = PreloginInviteBridge::new(path);
+    let _ = bridge.publish(
+        &authority.host_id().to_string(),
+        authority.host_fingerprint(),
+        authority.invite_link(),
+    );
+}
+
+fn update_host_prefs(
+    f: impl FnOnce(&mut piulink_host_core::config::HostPreferences),
+) -> Result<(), String> {
+    let cfg = HostConfig::default();
+    let mut prefs = cfg.load_preferences();
+    f(&mut prefs);
+    cfg.save_preferences(&prefs)
+        .map_err(|e| format!("保存本机配置失败：{e}"))
+}
+
+fn set_host_public_enabled(enabled: bool) -> Result<(), String> {
+    update_host_prefs(|prefs| prefs.public_enabled = enabled)
+        .map_err(|_| "保存公网直连设置失败。".to_string())
+}
+
+fn ensure_invite_link(rotate: bool) -> Result<(), String> {
+    let _ = set_host_public_enabled(true);
+    let arc = shared_authority()?;
+    {
+        let mut guard = arc.lock().map_err(|_| "邀请状态锁异常。".to_string())?;
+        if rotate {
+            guard.rotate_invite()
+        } else {
+            guard.enable_invite()
+        }
+        .map_err(|e| format!("生成邀请链接失败：{e}"))?;
+        publish_authority_invite(&guard);
+    }
+    ensure_invite_runner_started(&arc);
+    Ok(())
+}
+
+fn disable_invite_link() -> Result<(), String> {
+    let arc = shared_authority()?;
+    let mut guard = arc.lock().map_err(|_| "邀请状态锁异常。".to_string())?;
+    guard
+        .disable_invite()
+        .map_err(|e| format!("关闭邀请失败：{e}"))?;
+    publish_authority_invite(&guard);
+    Ok(())
+}
+
+fn read_prelogin_invite() -> Option<PreloginInviteFile> {
+    let path = prelogin_invite_path()?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+}
+
+fn load_tray_prefs() -> TrayPrefs {
+    let Some(path) = tray_prefs_path() else {
+        return TrayPrefs::default();
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return TrayPrefs::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_tray_prefs(prefs: &TrayPrefs) -> Result<(), String> {
+    let path = tray_prefs_path().ok_or_else(|| "无法定位托盘配置目录。".to_string())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
+    }
+    let body = serde_json::to_string_pretty(prefs).map_err(|e| format!("序列化失败：{e}"))?;
+    fs::write(path, body).map_err(|e| format!("写入托盘配置失败：{e}"))
+}
+
+fn run_sc(args: &[&str]) -> Result<(), String> {
+    let output = ProcessCommand::new("sc.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("无法执行服务控制命令：{e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!("服务操作失败：{} {}", stdout.trim(), stderr.trim()));
+    }
+    Ok(())
+}
+
+fn is_registry_autostart_enabled() -> bool {
+    let subkey = wide(RUN_KEY);
+    let value = wide(RUN_VALUE);
+    let mut buf = [0u16; 512];
+    let mut bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    status == ERROR_SUCCESS
+}
+
+fn set_registry_autostart(enabled: bool, silent: bool) -> Result<(), String> {
+    let subkey = wide(RUN_KEY);
+    let value = wide(RUN_VALUE);
+    let mut hkey: HKEY = null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            null_mut(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            null_mut(),
+            &mut hkey,
+            null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!("打开开机启动注册表失败（{status}）"));
+    }
+    let result = if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("获取程序路径失败：{e}"))?;
+        let cmd = if silent {
+            format!("\"{}\" --silent", exe.display())
+        } else {
+            format!("\"{}\"", exe.display())
+        };
+        let cmd_w = wide(&cmd);
+        let bytes = (cmd_w.len() * std::mem::size_of::<u16>()) as u32;
+        unsafe { RegSetValueExW(hkey, value.as_ptr(), 0, REG_SZ, cmd_w.as_ptr().cast(), bytes) }
+    } else {
+        let rc = unsafe { RegDeleteValueW(hkey, value.as_ptr()) };
+        if rc == 2 {
+            ERROR_SUCCESS
+        } else {
+            rc
+        }
+    };
+    unsafe { RegCloseKey(hkey) };
+    if result != ERROR_SUCCESS {
+        return Err(format!("写入开机启动注册表失败（{result}）"));
+    }
+    Ok(())
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(value)
+        .encode_wide()
+        .chain(Some(0))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_status_language_and_reveal_without_legacy_pipe_error() {
+        for cmd in [
+            Command::Status,
+            Command::Devices,
+            Command::Language,
+            Command::RevealPassword,
+        ] {
+            let state = handle(&cmd).expect("direct engine command should succeed");
+            assert_eq!(state.host_port, DEFAULT_HOST_PORT);
+            assert!(state.languages.is_some());
+        }
+    }
+}

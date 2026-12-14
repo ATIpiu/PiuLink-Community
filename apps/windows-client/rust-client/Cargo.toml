@@ -31,6 +31,7 @@ hmac = "0.12"
 httparse = "1"
 piulink-client-core = { path = "../../../engines/rust/client-core" }
 piulink-file-transfer = { path = "../file-transfer" }
+piulink-host-core = { path = "../../../crates/piulink-host-core" }
 piulink-tunnel = { path = "../../../engines/rust/tunnel" }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 roxmltree = "0.21"

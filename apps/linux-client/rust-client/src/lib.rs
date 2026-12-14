@@ -387,6 +387,15 @@ pub fn launch_gui_with_options(
         smoke_timeout_ms: if verify_all_buttons { 45_000 } else { 15_000 },
     };
 
+    let probe = gtk_webview::probe_runtime();
+    if !probe.gtk_available || !probe.webkit_available {
+        bail!(
+            "Linux desktop GUI requires GTK3 and WebKit2GTK (gtk={}, webkit={}). Install them with: sudo apt install libgtk-3-0 libwebkit2gtk-4.1-0",
+            probe.gtk_available,
+            probe.webkit_available
+        );
+    }
+
     gtk_webview::run_native_window(&opts, if auto_exit { Some(smoke_done) } else { None })?;
 
     let ack = ipc.smoke_ack();
