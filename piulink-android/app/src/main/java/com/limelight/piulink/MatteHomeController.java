@@ -74,7 +74,7 @@ public final class MatteHomeController {
         void openSsh(ComputerDetails pc);
         void sendFile(ComputerDetails pc);
         void openAssistant(ComputerDetails pc);
-        void quitRunningApp(ComputerDetails pc);
+        void quitRunningApp(ComputerDetails pc, int expectedAppId);
         void removeComputer(ComputerDetails pc);
         void openAppList(ComputerDetails pc, boolean showHidden);
         void cancelPairing();
@@ -511,11 +511,11 @@ public final class MatteHomeController {
         }
 
         @JavascriptInterface
-        public void quitRunningApp(String uuid) {
+        public void quitRunningApp(String uuid, int expectedAppId) {
             runOnUi(() -> {
                 ComputerDetails pc = callbacks.findComputer(uuid);
-                if (pc != null && pc.runningGameId != 0) {
-                    callbacks.quitRunningApp(pc);
+                if (pc != null && expectedAppId > 0) {
+                    callbacks.quitRunningApp(pc, expectedAppId);
                 }
             });
         }
@@ -671,6 +671,10 @@ public final class MatteHomeController {
                     return;
                 case "list_resolution":
                 case "list_fps":
+                    editor.putString(key, val);
+                    editor.apply();
+                    PreferenceConfiguration.noteDisplaySettingsChanged(activity);
+                    return;
                 case "video_format":
                     editor.putString(key, val);
                     break;

@@ -799,8 +799,16 @@ public class NvHTTP {
     }
 
     public boolean quitAppIfCurrent(int expectedAppId) throws IOException, XmlPullParserException {
+        return quitAppIfCurrent(expectedAppId, null);
+    }
+
+    public boolean quitAppIfCurrent(int expectedAppId, java.util.function.BooleanSupplier stillCurrent)
+            throws IOException, XmlPullParserException {
         if (expectedAppId <= 0 || serverCert == null) return false;
-        return getPairedCurrentGame() == expectedAppId && quitApp(true);
+        if (stillCurrent != null && !stillCurrent.getAsBoolean()) return false;
+        if (getPairedCurrentGame() != expectedAppId) return false;
+        if (stillCurrent != null && !stillCurrent.getAsBoolean()) return false;
+        return quitApp(true);
     }
 
     public int getPairedCurrentGame() throws IOException, XmlPullParserException {

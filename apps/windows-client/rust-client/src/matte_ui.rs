@@ -578,6 +578,8 @@ struct MatteUiState {
     discovered: Vec<Device>,
     apps: Vec<Application>,
     app_host_id: Option<String>,
+    apps_request_target: Option<String>,
+    apps_target: Option<String>,
     app_filter: AppFilter,
     app_search: String,
     apps_loading: bool,
@@ -726,6 +728,8 @@ impl MatteUiState {
             discovered: Vec::new(),
             apps: Vec::new(),
             app_host_id: None,
+            apps_request_target: None,
+            apps_target: None,
             app_filter: AppFilter::All,
             app_search: String::new(),
             apps_loading: false,
@@ -976,6 +980,43 @@ impl MatteUiState {
 
     fn navigate_back_home(&mut self) {
         self.navigate_to_modal(ModalKind::None);
+    }
+
+    fn apply_apps_reply(
+        &mut self,
+        request_target: Option<String>,
+        host_id: String,
+        items: Vec<Application>,
+    ) -> bool {
+        let resolved_target = request_target
+            .or_else(|| self.apps_request_target.take())
+            .or_else(|| self.selected_device().map(|d| d.target().to_owned()));
+        let Some(origin_target) = resolved_target else {
+            return false;
+        };
+        if self.selected_id != origin_target {
+            return false;
+        }
+        self.apps_target = Some(origin_target);
+        self.app_host_id = Some(host_id);
+        self.apps = items;
+        self.navigate_to_modal(ModalKind::Apps);
+        true
+    }
+
+    fn apps_modal_device(&self) -> Option<&Device> {
+        if let Some(target) = self.apps_target.as_deref() {
+            self.devices.iter().find(|d| d.target() == target)
+        } else {
+            self.selected_device()
+        }
+    }
+
+    fn apps_modal_target(&self) -> String {
+        self.apps_target
+            .clone()
+            .or_else(|| self.selected_device().map(|d| d.target().to_owned()))
+            .unwrap_or_default()
     }
 
     fn set_settings_scope(&mut self, scope: SettingsScope) {
@@ -2035,7 +2076,10 @@ fn spawn_action(mut state: Signal<MatteUiState>, action: Action, status_msg: &st
         if s.busy {
             return;
         }
-        let is_apps = matches!(action, Action::Apps(_));
+        let apps_target = match &action {
+            Action::Apps(target) => Some(target.clone()),
+            _ => None,
+        };
         let displays_target = match &action {
             Action::Displays(target) => Some(target.clone()),
             _ => None,
@@ -2043,7 +2087,8 @@ fn spawn_action(mut state: Signal<MatteUiState>, action: Action, status_msg: &st
         let cancel = Arc::new(AtomicBool::new(false));
         s.active_cancel = Some(cancel.clone());
         s.busy = true;
-        s.apps_loading = is_apps;
+        s.apps_loading = apps_target.is_some();
+        s.apps_request_target = apps_target;
         s.displays_loading = displays_target.is_some();
         s.displays_request_target = displays_target;
         s.error.clear();
@@ -2368,6 +2413,7 @@ fn App() -> Element {
                                 }
                                 s.busy = false;
                                 s.apps_loading = false;
+                                let apps_req_target = s.apps_request_target.take();
                                 s.displays_loading = false;
                                 match res {
                                     Ok(Reply::Devices(devices)) => {
@@ -2424,9 +2470,7 @@ fn App() -> Element {
                                         toast_msg = Some("已移除设备".to_string());
                                     }
                                     Ok(Reply::Apps { host_id, items }) => {
-                                        s.app_host_id = Some(host_id);
-                                        s.apps = items;
-                                        s.navigate_to_modal(ModalKind::Apps);
+                                        s.apply_apps_reply(apps_req_target, host_id, items);
                                     }
                                     Ok(Reply::AppFavoriteSaved { device, favorite }) => {
                                         if let Some(entry) =
@@ -3639,13 +3683,13 @@ fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
                             if !auth_err.is_empty() {
                                 p { class: "p-form-error", style: "margin: 0 0 8px;", "{auth_err}" }
                             }
-                            div { class: "p-bento-device-list",
+                            div { class: "p-bento-device-list", style: "max-height: 220px; overflow-y: auto;",
                                 if auth_loading && auth_devices.is_empty() {
                                     p { class: "p-note", style: "margin: 0;", "正在读取已配对设备…" }
                                 } else if auth_devices.is_empty() {
                                     p { class: "p-note", style: "margin: 0;", "暂无已配对设备 · 扫码或输入连接密码配对后显示" }
                                 } else {
-                                    for dev in auth_devices.iter().take(4).cloned() {
+                                    for dev in auth_devices.iter().cloned() {
                                         {
                                             let fp_act = dev.fingerprint.clone();
                                             let is_online = dev.trusted && host.active_stream_count > 0;
@@ -4717,7 +4761,13 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
         ModalKind::EditDevice => "编辑名称与地址".to_string(),
         ModalKind::UnlockCredential => format!("{dev_name} · 锁屏自动解锁"),
         ModalKind::AuthPrompt => "连接授权".to_string(),
-        ModalKind::Apps => format!("{dev_name} · 应用工作台"),
+        ModalKind::Apps => {
+            let apps_dev_name = s
+                .apps_modal_device()
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| dev_name.clone());
+            format!("{apps_dev_name} · 应用工作台")
+        }
         ModalKind::Displays => format!("{dev_name} · 显示器"),
         ModalKind::Ssh => format!("{dev_name} · SSH 终端"),
         ModalKind::Transfer => format!("文件传输 · {dev_name}"),
@@ -5931,8 +5981,8 @@ fn app_monogram(name: &str) -> String {
 
 fn render_apps_modal(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
-    let dev = s.selected_device().cloned();
-    let target = dev.as_ref().map(|d| d.target().to_owned()).unwrap_or_default();
+    let dev = s.apps_modal_device().cloned();
+    let target = s.apps_modal_target();
     let profile_uuid = dev.as_ref().and_then(|d| d.id.as_deref()).and_then(|id| id.parse::<Uuid>().ok());
     let host_id = s.app_host_id.clone().unwrap_or_default();
     let fav_set: BTreeSet<u32> = dev
@@ -9201,6 +9251,17 @@ fn spawn_load_authorized_devices(mut state: Signal<MatteUiState>) {
     });
 }
 
+fn resolve_authorized_device_change_notice(
+    change: &settings::AuthorizedDeviceChange,
+    success_notice: &'static str,
+) -> &'static str {
+    if change.declined {
+        "已取消本机确认"
+    } else {
+        success_notice
+    }
+}
+
 fn spawn_change_authorized_device(
     mut state: Signal<MatteUiState>,
     fingerprint: String,
@@ -9213,16 +9274,22 @@ fn spawn_change_authorized_device(
     state.write().auth_devices_loading = true;
     std::thread::spawn(move || {
         let stop = AtomicBool::new(false);
-        let result = settings::change_authorized_device(
+        let (result, effective_notice) = match settings::change_authorized_device(
             &exe,
             &fingerprint,
             command,
             password.as_deref().map(|s| s.as_str()),
             &stop,
-        );
+        ) {
+            Ok(change) => {
+                let effective = resolve_authorized_device_change_notice(&change, notice);
+                (Ok(change.devices), Some(effective))
+            }
+            Err(err) => (Err(err), None),
+        };
         let _ = tx.send(UiEvent::AuthorizedDevicesLoaded {
             result,
-            notice: Some(notice),
+            notice: effective_notice,
         });
     });
 }
@@ -10768,6 +10835,131 @@ mod tests {
             assert!(!en.is_empty());
             assert!(en.is_ascii());
         }
+    }
+
+    #[test]
+    fn stale_apps_reply_is_discarded_when_selected_host_changes_in_flight() {
+        let (mut s, _rx) = populated_state();
+        let target_a = s.devices[0].target().to_owned();
+        let target_b = s.devices[1].target().to_owned();
+        s.selected_id = target_a.clone();
+        s.apps.clear();
+        s.app_host_id = None;
+        s.apps_target = None;
+        s.modal = ModalKind::None;
+        s.apps_request_target = Some(target_a.clone());
+
+        // User switches from Host A to Host B while Host A's app list is still in flight.
+        s.selected_id = target_b.clone();
+        let req = s.apps_request_target.take();
+        let applied = s.apply_apps_reply(
+            req,
+            "host-a-id".to_string(),
+            vec![Application {
+                name: "Host A Only App".to_string(),
+                id: Some(99),
+            }],
+        );
+        assert!(
+            !applied,
+            "stale app-list reply for Host A must be discarded after switching to Host B"
+        );
+        assert_eq!(s.modal, ModalKind::None);
+        assert!(s.apps.is_empty());
+        assert_eq!(s.app_host_id, None);
+        assert_eq!(s.apps_target, None);
+
+        // When Host A is still selected, the response applies and binds the modal to Host A.
+        s.selected_id = target_a.clone();
+        let applied_a = s.apply_apps_reply(
+            Some(target_a.clone()),
+            "host-a-id".to_string(),
+            vec![Application {
+                name: "Host A Only App".to_string(),
+                id: Some(99),
+            }],
+        );
+        assert!(applied_a);
+        assert_eq!(s.modal, ModalKind::Apps);
+        assert_eq!(s.apps_target.as_deref(), Some(target_a.as_str()));
+        assert_eq!(s.app_host_id.as_deref(), Some("host-a-id"));
+
+        // Even if selected_id later changes while the Apps modal is open, launch/stop actions
+        // remain bound to Host A rather than silently targeting Host B.
+        s.selected_id = target_b;
+        assert_eq!(s.apps_modal_target(), target_a);
+        assert_eq!(
+            s.apps_modal_device().map(|d| d.name.as_str()),
+            Some("工作站 A")
+        );
+    }
+
+    #[test]
+    fn host_bento_renders_all_authorized_devices_without_four_device_cap() {
+        let (mut s, _rx) = populated_state();
+        s.auth_devices = (1..=6)
+            .map(|i| AuthorizedDeviceSummary {
+                fingerprint: format!("{i:064x}"),
+                name: format!("Paired Device #{i}"),
+                trusted: i % 2 == 0,
+                last_connected: "2026-12-12T10:00:00Z".to_string(),
+            })
+            .collect();
+        s.modal = ModalKind::Settings;
+        s.settings_scope = SettingsScope::Host;
+
+        #[component]
+        fn BentoHarness(props: HarnessProps) -> Element {
+            let state = use_signal(move || {
+                props
+                    .init
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("bento state initialized once")
+            });
+            rsx! {
+                div {
+                    InWindowSettingsCockpit { state }
+                }
+            }
+        }
+
+        let props = HarnessProps {
+            init: Arc::new(Mutex::new(Some(s))),
+            render_menu: false,
+            render_modal: false,
+        };
+        let mut dom = VirtualDom::new_with_props(BentoHarness, props);
+        let mut collector = MutationAttrCollector::default();
+        dom.rebuild(&mut collector);
+
+        let rendered_text = collector.texts.join("\n");
+        for i in 1..=6 {
+            let expected = format!("Paired Device #{i}");
+            assert!(
+                rendered_text.contains(&expected),
+                "host bento must render all authorized devices without 4-device truncation; missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn declined_authorized_device_removal_does_not_report_success_notice() {
+        let declined = settings::AuthorizedDeviceChange {
+            devices: Vec::new(),
+            declined: true,
+        };
+        let notice = resolve_authorized_device_change_notice(&declined, "已移除该设备授权");
+        assert_ne!(notice, "已移除该设备授权");
+        assert_eq!(notice, "已取消本机确认");
+
+        let confirmed = settings::AuthorizedDeviceChange {
+            devices: Vec::new(),
+            declined: false,
+        };
+        let ok_notice = resolve_authorized_device_change_notice(&confirmed, "已移除该设备授权");
+        assert_eq!(ok_notice, "已移除该设备授权");
     }
 }
 

@@ -9,10 +9,10 @@ use crate::access_authority::DeviceAccessAuthority;
 use crate::clipboard::{get_clipboard_text, set_clipboard_text};
 use crate::display_topology::{
     activate_exclusive_display, active_session_output_keys, apply_display_selection,
-    capture_desktop_mode, disable_display, enter_super_screen, exit_super_screen,
+    capture_desktop_mode, disable_display, enter_super_screen_with_preexisting, exit_super_screen,
     get_display_scale, has_available_mttvdd_target, has_available_virtual_target,
-    resize_display_mode, validate_selection_request, DisplaySelectionRequest,
-    MANAGED_VIRTUAL_DISPLAY_ID,
+    resize_display_mode, should_teardown_virtual_on_super_screen_exit, validate_selection_request,
+    DisplaySelectionRequest, MANAGED_VIRTUAL_DISPLAY_ID,
 };
 use crate::file_transfer::{FileTransferManager, FileTransferPairResponse};
 use crate::microphone::{MicrophoneSlotGuard, RemoteMicrophoneOutput, FRAME_BYTES};
@@ -319,6 +319,17 @@ fn is_valid_clipboard_text(text: &str) -> bool {
             <= MAX_CLIPBOARD_UTF16_UNITS
 }
 
+/// Owner's interactive approval decision for an untrusted client connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    /// Allow this connection and persist permanent device trust.
+    Trust,
+    /// Allow this single connection (issue a launch permit) without saving permanent trust.
+    AllowOnce,
+    /// Deny the connection.
+    Deny,
+}
+
 #[derive(Clone)]
 pub struct CompanionContext {
     pub host_fingerprint: String,
@@ -335,7 +346,7 @@ pub struct CompanionContext {
     clipboard_state: Arc<Mutex<ClipboardSnapshotState>>,
     display_enumerator: Option<Arc<dyn Fn() -> Vec<CompanionDisplay> + Send + Sync>>,
     display_disabler: Option<Arc<dyn Fn(&str) -> anyhow::Result<bool> + Send + Sync>>,
-    pub approval_callback: Option<Arc<dyn Fn(&str, &str) -> bool + Send + Sync>>,
+    pub approval_callback: Option<Arc<dyn Fn(&str, &str) -> ApprovalDecision + Send + Sync>>,
     pub approval_wait_timeout: Duration,
     pub last_input_status: Arc<Mutex<Option<serde_json::Value>>>,
     pub last_session_displays: Arc<Mutex<Option<serde_json::Value>>>,
@@ -343,6 +354,7 @@ pub struct CompanionContext {
     selected_display_id: Arc<Mutex<Option<String>>>,
     exclusive_display: Arc<Mutex<bool>>,
     virtual_extension_active: Arc<Mutex<bool>>,
+    super_screen_virtual_preexisting: Arc<Mutex<bool>>,
     session_displays_lock: Arc<Mutex<()>>,
     microphone_active: Arc<AtomicBool>,
     microphone_backends: Option<Vec<String>>,
@@ -376,6 +388,7 @@ impl CompanionContext {
             selected_display_id: Arc::new(Mutex::new(None)),
             exclusive_display: Arc::new(Mutex::new(false)),
             virtual_extension_active: Arc::new(Mutex::new(false)),
+            super_screen_virtual_preexisting: Arc::new(Mutex::new(false)),
             session_displays_lock: Arc::new(Mutex::new(())),
             microphone_active: Arc::new(AtomicBool::new(false)),
             microphone_backends: None,
@@ -463,7 +476,7 @@ impl CompanionContext {
 
     pub fn with_approval_callback<F>(mut self, cb: F) -> Self
     where
-        F: Fn(&str, &str) -> bool + Send + Sync + 'static,
+        F: Fn(&str, &str) -> ApprovalDecision + Send + Sync + 'static,
     {
         self.approval_callback = Some(Arc::new(cb));
         self
@@ -851,19 +864,35 @@ fn handle_device_access_tls<S: Read + Write>(
                 }
             } else if request_approval {
                 if let Some(cb) = &ctx.approval_callback {
-                    if cb(device_name, &peer_fp) {
-                        let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
-                        match auth.register_device(&peer_fp, device_name, true) {
-                            Ok(()) => ("Authorized", "approval", Some(permit_hex)),
-                            Err(err) => {
-                                eprintln!(
-                                    "[piulink-companion] failed to persist approved device {peer_fp}: {err:#}"
-                                );
-                                ("Unavailable", "approval", None)
-                            }
-                        }
+                    let deadline = if !ctx.approval_wait_timeout.is_zero() {
+                        Some(Instant::now() + ctx.approval_wait_timeout)
                     } else {
-                        ("Declined", "approval", None)
+                        None
+                    };
+                    let decision = cb(device_name, &peer_fp);
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        // Client approval wait already timed out before the owner clicked:
+                        // do NOT persist permanent trust or issue a permit.
+                        ("ApprovalTimedOut", "approval", None)
+                    } else {
+                        match decision {
+                            ApprovalDecision::Trust => {
+                                let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                match auth.register_device(&peer_fp, device_name, true) {
+                                    Ok(()) => ("Authorized", "approval", Some(permit_hex)),
+                                    Err(err) => {
+                                        eprintln!(
+                                            "[piulink-companion] failed to persist approved device {peer_fp}: {err:#}"
+                                        );
+                                        ("Unavailable", "approval", None)
+                                    }
+                                }
+                            }
+                            ApprovalDecision::AllowOnce => {
+                                ("Authorized", "approval", Some(permit_hex))
+                            }
+                            ApprovalDecision::Deny => ("Declined", "approval", None),
+                        }
                     }
                 } else if !ctx.approval_wait_timeout.is_zero() {
                     let short_fp = &peer_fp[..12.min(peer_fp.len())];
@@ -1935,6 +1964,19 @@ fn handle_http_request<S: Read + Write>(
                     }
                 }
                 "enter-super-screen" => {
+                    let virtual_was_preexisting = detect_preexisting_virtual_display(
+                        *ctx.virtual_extension_active
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()),
+                        &ctx.current_displays(),
+                        crate::stream_admin::virtual_display_status(host_fp)
+                            .ok()
+                            .is_some_and(|s| s.enabled),
+                        inspect_vdd(None).enabled,
+                    );
+                    *ctx.super_screen_virtual_preexisting
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = virtual_was_preexisting;
                     let admin_enabled = peer_fp.is_some_and(|fp| {
                         crate::stream_admin::virtual_display_enable(
                             host_fp,
@@ -1958,12 +2000,13 @@ fn handle_http_request<S: Read + Write>(
                             }
                         }
                     }
-                    match enter_super_screen(
+                    match enter_super_screen_with_preexisting(
                         cmd.width,
                         cmd.height,
                         cmd.fps,
                         None,
                         ctx.recovery.as_ref(),
+                        Some(virtual_was_preexisting),
                     ) {
                         Ok(outcome) => {
                             *ctx.exclusive_display
@@ -2024,6 +2067,11 @@ fn handle_http_request<S: Read + Write>(
                     }
                 }
                 "exit-super-screen" => {
+                    let pending_before_exit = ctx.recovery.as_ref().and_then(|r| r.load_pending());
+                    let virtual_was_preexisting = *ctx
+                        .super_screen_virtual_preexisting
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     match exit_super_screen(
                         cmd.key.as_deref(),
                         cmd.width,
@@ -2035,13 +2083,21 @@ fn handle_http_request<S: Read + Write>(
                             *ctx.exclusive_display
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner()) = false;
+                            *ctx.super_screen_virtual_preexisting
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = false;
                             *ctx.selected_display_id
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner()) =
                                 Some(outcome.active_display_id.clone());
                             active_override =
                                 Some((outcome.width, outcome.height, outcome.fps));
-                            let _ = crate::stream_admin::virtual_display_disable(host_fp);
+                            if should_teardown_virtual_on_super_screen_exit(
+                                virtual_was_preexisting,
+                                pending_before_exit.as_ref(),
+                            ) {
+                                let _ = crate::stream_admin::virtual_display_disable(host_fp);
+                            }
                             if let Some(fp) = peer_fp {
                                 match crate::stream_admin::live_switch_capture(
                                     host_fp,
@@ -2900,6 +2956,18 @@ fn wide_buf_to_string(buf: &[u16]) -> String {
 }
 
 #[cfg(windows)]
+fn detect_preexisting_virtual_display(
+    virtual_extension_active: bool,
+    displays: &[CompanionDisplay],
+    managed_vdd_active: bool,
+    vdd_enabled: bool,
+) -> bool {
+    virtual_extension_active
+        || managed_vdd_active
+        || vdd_enabled
+        || displays.iter().any(|d| d.is_virtual)
+}
+
 fn is_virtual_display_descriptor(adapter: &str, monitor: &str, device_id: &str) -> bool {
     let combined = format!(
         "{} {} {}",
@@ -3810,14 +3878,14 @@ mod tests {
         assert!(auth1.lock().unwrap().devices().is_empty());
         srv1.stop();
 
-        // 2. Callback returns false -> Declined.
+        // 2. Callback returns Deny -> Declined.
         let auth2 = Arc::new(Mutex::new(
             DeviceAccessAuthority::open(dir.join("da2.json")).unwrap(),
         ));
         let ctx2 = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
             .with_authority(auth2.clone())
             .with_tls_identity(&host_id)
-            .with_approval_callback(|_, _| false);
+            .with_approval_callback(|_, _| ApprovalDecision::Deny);
         let mut srv2 = DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx2)
             .unwrap();
         let resp2 = send_device_access_tls_proof(
@@ -3829,14 +3897,45 @@ mod tests {
         assert!(auth2.lock().unwrap().devices().is_empty());
         srv2.stop();
 
-        // 3. Callback returns true -> Authorized & registered.
+        // 3. Callback returns AllowOnce -> Authorized with permit, NO persistent trust saved.
+        let auth_once = Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(dir.join("da-once.json")).unwrap(),
+        ));
+        let ctx_once = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth_once.clone())
+            .with_tls_identity(&host_id)
+            .with_approval_callback(|_, _| ApprovalDecision::AllowOnce);
+        let mut srv_once =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_once)
+                .unwrap();
+        let resp_once = send_device_access_tls_proof(
+            srv_once.local_addr(),
+            &client_id,
+            &serde_json::json!({ "name": "Guest Phone", "requestApproval": true }),
+        );
+        assert_eq!(resp_once["status"], "Authorized");
+        assert_eq!(resp_once["method"], "approval");
+        assert!(resp_once["launchPermit"].as_str().is_some());
+        assert!(
+            auth_once.lock().unwrap().devices().is_empty(),
+            "AllowOnce must not persist permanent trust"
+        );
+        srv_once.stop();
+
+        // 4. Callback returns Trust -> Authorized & permanently registered.
         let auth3 = Arc::new(Mutex::new(
             DeviceAccessAuthority::open(dir.join("da3.json")).unwrap(),
         ));
         let ctx3 = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
             .with_authority(auth3.clone())
             .with_tls_identity(&host_id)
-            .with_approval_callback(|name, _| name == "Test Phone");
+            .with_approval_callback(|name, _| {
+                if name == "Test Phone" {
+                    ApprovalDecision::Trust
+                } else {
+                    ApprovalDecision::Deny
+                }
+            });
         let mut srv3 = DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx3)
             .unwrap();
         let resp3 = send_device_access_tls_proof(
@@ -3850,7 +3949,103 @@ mod tests {
         assert_eq!(auth3.lock().unwrap().devices().len(), 1);
         srv3.stop();
 
+        // 5. Callback returns Trust AFTER approval_wait_timeout expired -> ApprovalTimedOut & NO trust saved.
+        let auth_timeout = Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(dir.join("da-timeout.json")).unwrap(),
+        ));
+        let ctx_timeout = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth_timeout.clone())
+            .with_tls_identity(&host_id)
+            .with_approval_wait_timeout(Duration::from_millis(40))
+            .with_approval_callback(|_, _| {
+                std::thread::sleep(Duration::from_millis(90));
+                ApprovalDecision::Trust
+            });
+        let mut srv_timeout =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_timeout)
+                .unwrap();
+        let resp_timeout = send_device_access_tls_proof(
+            srv_timeout.local_addr(),
+            &client_id,
+            &serde_json::json!({ "name": "Late Phone", "requestApproval": true }),
+        );
+        assert_eq!(resp_timeout["status"], "ApprovalTimedOut");
+        assert!(resp_timeout["launchPermit"].is_null());
+        assert!(
+            auth_timeout.lock().unwrap().devices().is_empty(),
+            "Late approval after timeout must not persist permanent trust"
+        );
+        srv_timeout.stop();
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_preexisting_virtual_display_checks_all_sources() {
+        let physical = CompanionDisplay {
+            capture_index: 0,
+            device_id: "DISP1".to_string(),
+            windows_name: r"\\.\DISPLAY1".to_string(),
+            session_output_key: None,
+            bounds: None,
+            name: "Main Monitor".to_string(),
+            width: 1920,
+            height: 1080,
+            refresh_rate: 60,
+            is_primary: true,
+            is_virtual: false,
+            scale_percent: None,
+            scale_options: Vec::new(),
+            modes: Vec::new(),
+            is_selected: true,
+        };
+        let virtual_disp = CompanionDisplay {
+            capture_index: 1,
+            device_id: MANAGED_VIRTUAL_DISPLAY_ID.to_string(),
+            windows_name: r"\\.\DISPLAY2".to_string(),
+            session_output_key: None,
+            bounds: None,
+            name: "Virtual Display Driver".to_string(),
+            width: 1920,
+            height: 1080,
+            refresh_rate: 60,
+            is_primary: false,
+            is_virtual: true,
+            scale_percent: None,
+            scale_options: Vec::new(),
+            modes: Vec::new(),
+            is_selected: false,
+        };
+        assert!(!detect_preexisting_virtual_display(
+            false,
+            std::slice::from_ref(&physical),
+            false,
+            false
+        ));
+        assert!(detect_preexisting_virtual_display(
+            true,
+            std::slice::from_ref(&physical),
+            false,
+            false
+        ));
+        assert!(detect_preexisting_virtual_display(
+            false,
+            &[physical.clone(), virtual_disp],
+            false,
+            false
+        ));
+        assert!(detect_preexisting_virtual_display(
+            false,
+            std::slice::from_ref(&physical),
+            true,
+            false
+        ));
+        assert!(detect_preexisting_virtual_display(
+            false,
+            std::slice::from_ref(&physical),
+            false,
+            true
+        ));
     }
 
     #[test]
@@ -3872,7 +4067,7 @@ mod tests {
         let ctx_approval = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
             .with_authority(auth_approval.clone())
             .with_tls_identity(&host_id)
-            .with_approval_callback(|_, _| true);
+            .with_approval_callback(|_, _| ApprovalDecision::Trust);
         let mut srv_approval = DisplayCompanionServer::start_with_context(
             "127.0.0.1:0".parse().unwrap(),
             ctx_approval,

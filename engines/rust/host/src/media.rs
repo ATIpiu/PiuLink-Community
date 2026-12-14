@@ -96,7 +96,12 @@ impl Mode {
                 let mut parts = mode.split('x');
                 match (parts.next(), parts.next(), parts.next(), parts.next()) {
                     (Some(w), Some(h), Some(f), None) => match (w.parse::<u32>(), h.parse::<u32>(), f.parse::<u32>()) {
-                        (Ok(w), Ok(h), Ok(f)) => w == self.width && (h & !1) == self.height && f == self.fps,
+                        (Ok(w), Ok(h), Ok(f)) => {
+                            let fps_matches = self.fps > 0
+                                && self.fps <= f
+                                && f.saturating_sub(self.fps) <= 1;
+                            w == self.width && (h & !1) == self.height && fps_matches
+                        }
                         _ => false,
                     },
                     _ => false,
@@ -2713,6 +2718,39 @@ mod tests {
         );
         assert!(mode.check_launch(Some("1280x720x30")).is_ok());
         assert!(mode.check_launch(Some("1280x720x60")).is_err());
+        for (launch_fps, stream_fps) in [(60, 59), (90, 89), (120, 119)] {
+            let sdp = SDP.replace("maxFPS:30", &format!("maxFPS:{stream_fps}"));
+            let rounded = Mode::from_sdp(&sdp, None, None).unwrap();
+            assert!(
+                rounded
+                    .check_launch(Some(&format!("1280x720x{launch_fps}")))
+                    .is_ok(),
+                "expected {stream_fps} FPS stream to match {launch_fps} FPS launch"
+            );
+            // Must reject >1 FPS delta below launch
+            assert!(
+                rounded
+                    .check_launch(Some(&format!("1280x720x{}", launch_fps + 1)))
+                    .is_err(),
+                "expected {stream_fps} FPS stream to reject {} FPS launch",
+                launch_fps + 1
+            );
+            // Must reject stream FPS exceeding launch FPS
+            assert!(
+                rounded
+                    .check_launch(Some(&format!("1280x720x{}", stream_fps - 1)))
+                    .is_err(),
+                "expected {stream_fps} FPS stream to reject {} FPS launch",
+                stream_fps - 1
+            );
+            // Must still enforce exact width/height security checks
+            assert!(
+                rounded
+                    .check_launch(Some(&format!("1920x1080x{launch_fps}")))
+                    .is_err(),
+                "expected resolution mismatch to be rejected"
+            );
+        }
         assert_eq!(
             (mode.width, mode.height, mode.fps, mode.packet),
             (1280, 720, 30, 1024)

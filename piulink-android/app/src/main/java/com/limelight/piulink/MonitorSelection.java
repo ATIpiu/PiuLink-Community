@@ -335,6 +335,8 @@ public final class MonitorSelection {
         if (savedRevision != null && !revision.equals(savedRevision) && !saved.getBoolean(key + "explicit", false)) {
             return;
         }
+        final PreferenceConfiguration initialPrefs = PreferenceConfiguration.readPreferences(activity);
+        final String initialRevision = revision;
         final int targetWidth = saved.getInt(key + "width", 0);
         final int targetHeight = saved.getInt(key + "height", 0);
         String savedFpsRevision = saved.getString(key + "fps_revision", null);
@@ -347,6 +349,22 @@ public final class MonitorSelection {
                 if (attempt > 0) {
                     try { Thread.sleep(320); } catch (InterruptedException interrupted) { return; }
                 }
+                PreferenceConfiguration currentPrefs = PreferenceConfiguration.readPreferences(activity);
+                String currentRevision = PreferenceConfiguration.displaySettingsRevision(activity);
+                int effectiveWidth = targetWidth;
+                int effectiveHeight = targetHeight;
+                int effectivePreferredFps = preferredFps;
+                if (currentPrefs.width != initialPrefs.width ||
+                        currentPrefs.height != initialPrefs.height ||
+                        currentPrefs.fps != initialPrefs.fps ||
+                        !currentRevision.equals(initialRevision)) {
+                    if (currentPrefs.smartDisplay || currentPrefs.width <= 0 || currentPrefs.height <= 0) {
+                        return;
+                    }
+                    effectiveWidth = currentPrefs.width;
+                    effectiveHeight = currentPrefs.height;
+                    effectivePreferredFps = currentPrefs.fps;
+                }
                 try {
                     org.json.JSONObject state = DisplayInventoryClient.sessionDisplays(
                             activity, address, sessionId, "list", null, -1, true, null);
@@ -354,13 +372,13 @@ public final class MonitorSelection {
                     if (desktop == null) continue;
                     org.json.JSONObject current = desktop.optJSONObject("current");
                     org.json.JSONObject video = state.optJSONObject("encodedVideo");
-                    if (current != null && current.optInt("width") == targetWidth && current.optInt("height") == targetHeight
-                            && (video == null || (video.optInt("width") == targetWidth && video.optInt("height") == targetHeight))) {
+                    if (current != null && current.optInt("width") == effectiveWidth && current.optInt("height") == effectiveHeight
+                            && (video == null || (video.optInt("width") == effectiveWidth && video.optInt("height") == effectiveHeight))) {
                         return;
                     }
                     org.json.JSONArray modes = desktop.optJSONArray("modes");
                     if (modes == null || modes.length() == 0) return;
-                    int desiredFps = preferredFps > 0 ? preferredFps : (current == null ? 60 : Math.max(1, current.optInt("fps", 60)));
+                    int desiredFps = effectivePreferredFps > 0 ? effectivePreferredFps : (current == null ? 60 : Math.max(1, current.optInt("fps", 60)));
                     DisplayInventoryClient.Mode best = null;
                     int bestDelta = Integer.MAX_VALUE;
                     for (int i = 0; i < modes.length(); i++) {
@@ -369,7 +387,7 @@ public final class MonitorSelection {
                         int w = item.optInt("width");
                         int h = item.optInt("height");
                         int f = item.optInt("fps");
-                        if (w != targetWidth || h != targetHeight || f <= 0) continue;
+                        if (w != effectiveWidth || h != effectiveHeight || f <= 0) continue;
                         int delta = Math.abs(f - desiredFps);
                         if (best == null || delta < bestDelta || (delta == bestDelta && f > best.fps)) {
                             best = new DisplayInventoryClient.Mode(w, h, f);
@@ -1410,10 +1428,15 @@ public final class MonitorSelection {
                     () -> cancelReconnect(activity));
         }
         guarded.progress = null;
+        final PreferenceConfiguration initialPrefs = PreferenceConfiguration.readPreferences(activity);
+        final String initialRevision = PreferenceConfiguration.displaySettingsRevision(activity);
         new Thread(() -> {
             long preparationStarted = android.os.SystemClock.elapsedRealtime();
             Exception failure = null;
-            DisplayInventoryClient.Mode startupMode = new DisplayInventoryClient.Mode(width, height, fps);
+            int activeWidth = width;
+            int activeHeight = height;
+            int activeFps = fps;
+            DisplayInventoryClient.Mode startupMode = new DisplayInventoryClient.Mode(activeWidth, activeHeight, activeFps);
             try {
                 if (!isCurrent(activity, selected)) throw new java.io.IOException("Display request cancelled");
                 if (display != null && !display.virtual && !exclusive && desiredGather(activity, hostId, selected) &&
@@ -1425,6 +1448,18 @@ public final class MonitorSelection {
                 long busySince = 0;
                 for (;;) {
                     if (!isCurrent(activity, selected)) throw new java.io.IOException("Display request cancelled");
+                    PreferenceConfiguration currentPrefs = PreferenceConfiguration.readPreferences(activity);
+                    String currentRevision = PreferenceConfiguration.displaySettingsRevision(activity);
+                    if ((currentPrefs.width != initialPrefs.width ||
+                            currentPrefs.height != initialPrefs.height ||
+                            currentPrefs.fps != initialPrefs.fps ||
+                            !currentRevision.equals(initialRevision)) &&
+                            currentPrefs.width > 0 && currentPrefs.height > 0) {
+                        activeWidth = currentPrefs.width;
+                        activeHeight = currentPrefs.height;
+                        activeFps = currentPrefs.fps > 0 ? currentPrefs.fps : activeFps;
+                        startupMode = new DisplayInventoryClient.Mode(activeWidth, activeHeight, activeFps);
+                    }
                     try {
                         // Resolution and FPS always reach the Android stream. Only a virtual
                         // display accepts a Host-side desktop mode; physical displays keep
@@ -1442,10 +1477,10 @@ public final class MonitorSelection {
                         }
                         DisplayInventoryClient.select(activity, uuid, hostAddress,
                                 display == null ? null : display.deviceId, exclusive,
-                                display != null && exclusive ? width : 0,
-                                display != null && exclusive ? height : 0,
+                                display != null && exclusive ? activeWidth : 0,
+                                display != null && exclusive ? activeHeight : 0,
                                 display != null && !display.virtual && !exclusive &&
-                                        desiredGather(activity, hostId, selected), scalePercent, fps, lease.requestId, permit);
+                                        desiredGather(activity, hostId, selected), scalePercent, activeFps, lease.requestId, permit);
                         if (!isCurrent(activity, selected)) {
                             release(activity, lease.hostId, hostAddress, lease.requestId);
                             throw new java.io.IOException("Display request cancelled");
@@ -1483,7 +1518,7 @@ public final class MonitorSelection {
                         Thread.sleep(busy.recovering && waiting < 1_200 ? 150 : 500);
                     }
                 }
-                if (display != null && display.managedVirtual && exclusive && width == 0)
+                if (display != null && display.managedVirtual && exclusive && activeWidth == 0)
                     startupMode = DisplayInventoryClient.preparedManagedMode(activity, uuid, hostAddress, display.deviceId);
                 LimeLog.info("PiuLink display prepared in " +
                         (android.os.SystemClock.elapsedRealtime() - preparationStarted) + " ms");
@@ -1512,9 +1547,9 @@ public final class MonitorSelection {
                     if (prompt != 0) {
                         promptConnectionPassword(activity, prompt,
                                 password -> prepareAndAccept(activity, hostId, hostAddress, selected, display,
-                                        exclusive, width, height, fps, scalePercent, password, false),
+                                        exclusive, preparedMode.width, preparedMode.height, preparedMode.fps, scalePercent, password, false),
                                 () -> prepareAndAccept(activity, hostId, hostAddress, selected, display,
-                                        exclusive, width, height, fps, scalePercent, null, true));
+                                        exclusive, preparedMode.width, preparedMode.height, preparedMode.fps, scalePercent, null, true));
                     } else {
                         int message;
                         switch (status) {
@@ -1538,7 +1573,7 @@ public final class MonitorSelection {
                                 DisplayInventoryClient.invalidate(hostAddress);
                                 if (result instanceof DisplayInventoryClient.StreamActiveException) {
                                     prepareAndAccept(activity, hostId, hostAddress, selected, display, exclusive,
-                                            width, height, fps, scalePercent);
+                                            preparedMode.width, preparedMode.height, preparedMode.fps, scalePercent);
                                 } else {
                                     chooseRequest(activity, hostId, hostAddress, true, selected);
                                 }

@@ -436,8 +436,8 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 +
 +- (void)styleStreamMenuButton:(UIButton *)button selected:(BOOL)selected {
 +    button.selected = selected;
-+    button.backgroundColor = PLStreamColor(selected ? 0x8ec5d0 : 0x1c2a33, selected ? 1 : 0.94);
-+    button.layer.borderColor = PLStreamColor(selected ? 0x8ec5d0 : 0xffffff, selected ? 0.85 : 0.14).CGColor;
++    button.backgroundColor = PLStreamColor(selected ? 0x28453f : 0x262e32, 1);
++    button.layer.borderColor = PLStreamColor(selected ? 0x548c7f : 0x394448, 1).CGColor;
 +    button.layer.borderWidth = 1;
 +    button.layer.cornerRadius = 12;
 +    if (selected) button.accessibilityTraits |= UIAccessibilityTraitSelected;
@@ -448,7 +448,7 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 +    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
 +    UIButtonConfiguration *configuration = [UIButtonConfiguration plainButtonConfiguration];
 +    configuration.title = title;
-+    configuration.baseForegroundColor = PLStreamColor(0xf1f5f9, 1);
++    configuration.baseForegroundColor = UIColor.whiteColor;
 +    configuration.contentInsets = NSDirectionalEdgeInsetsMake(6, 10, 6, 10);
 +    configuration.imagePadding = 10;
 +    if (symbol) {
@@ -467,7 +467,7 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 +- (UILabel *)streamMenuLabel:(NSString *)text {
 +    UILabel *label = [UILabel new];
 +    label.text = text;
-+    label.textColor = PLStreamColor(0xf1f5f9, 1);
++    label.textColor = PLStreamColor(0xe5eff5, 1);
 +    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
 +    label.adjustsFontForContentSizeCategory = YES;
 +    label.numberOfLines = 0;
@@ -481,7 +481,7 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 +    UISwitch *toggle = [UISwitch new];
 +    toggle.accessibilityLabel = title;
 +    toggle.accessibilityIdentifier = identifier;
-+    toggle.onTintColor = PLStreamColor(0x8ec5d0, 1);
++    toggle.onTintColor = PLStreamColor(0x548c7f, 1);
 +    toggle.on = value;
 +    [toggle addTarget:self action:action forControlEvents:UIControlEventValueChanged];
 +    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[label, toggle]];
@@ -499,9 +499,9 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 +    _streamMenuHandle.translatesAutoresizingMaskIntoConstraints = NO;
 +    _streamMenuHandle.accessibilityLabel = @"打开串流菜单";
 +    _streamMenuHandle.accessibilityIdentifier = @"piulink.stream.menu";
-+    _streamMenuHandle.tintColor = PLStreamColor(0x8ec5d0, 1);
-+    _streamMenuHandle.backgroundColor = PLStreamColor(0x16222b, 0.90);
-+    _streamMenuHandle.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
++    _streamMenuHandle.tintColor = UIColor.whiteColor;
++    _streamMenuHandle.backgroundColor = PLStreamColor(0x1c1c1e, 0.85);
++    _streamMenuHandle.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.2].CGColor;
 +    _streamMenuHandle.layer.borderWidth = 1;
 +    _streamMenuHandle.layer.cornerRadius = 16;
 +    // The physical left corners stay square against the device edge.
@@ -522,7 +522,7 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 +    _streamMenuPanel = [UIView new];
 +    _streamMenuPanel.translatesAutoresizingMaskIntoConstraints = NO;
 +    _streamMenuPanel.layer.cornerRadius = 21;
-+    _streamMenuPanel.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
++    _streamMenuPanel.layer.borderColor = PLStreamColor(0x627b78, 0.32).CGColor;
 +    _streamMenuPanel.layer.borderWidth = 1;
 +    _streamMenuPanel.clipsToBounds = YES;
 +    _streamMenuPanel.accessibilityViewIsModal = YES;
@@ -531,15 +531,15 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 +    [self.view addSubview:_streamMenuPanel];
 +
 +    _streamMenuBackground = [CAGradientLayer layer];
-+    _streamMenuBackground.colors = @[(__bridge id)PLStreamColor(0x1c2a33, 0.98).CGColor,
-+                                     (__bridge id)PLStreamColor(0x16222b, 0.98).CGColor,
-+                                     (__bridge id)PLStreamColor(0x0e151b, 0.98).CGColor];
++    _streamMenuBackground.colors = @[(__bridge id)PLStreamColor(0x253c3b, 0.98).CGColor,
++                                     (__bridge id)PLStreamColor(0x192428, 0.98).CGColor,
++                                     (__bridge id)PLStreamColor(0x15191c, 0.98).CGColor];
 +    _streamMenuBackground.startPoint = CGPointMake(0, 0);
 +    _streamMenuBackground.endPoint = CGPointMake(1, 1);
 +    [_streamMenuPanel.layer insertSublayer:_streamMenuBackground atIndex:0];
 +
 +    UILabel *title = [self streamMenuLabel:@"串流菜单"];
-+    title.textColor = PLStreamColor(0xf1f5f9, 1);
++    title.textColor = UIColor.whiteColor;
 +    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
 +    title.accessibilityTraits |= UIAccessibilityTraitHeader;
 +    UIButton *close = [self streamMenuButton:@"×" symbol:nil action:@selector(closeStreamMenu)];
@@ -575,8 +575,8 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 +    UIButton *exit = [self streamMenuButton:@"退出串流" symbol:@"rectangle.portrait.and.arrow.right"
 +                                    action:@selector(endStreamFromMenu)];
 +    UIButtonConfiguration *exitConfiguration = exit.configuration;
-+    exitConfiguration.baseForegroundColor = PLStreamColor(0xf87171, 1);
-+    exit.configuration = exitConfiguration; exit.backgroundColor = PLStreamColor(0xf87171, 0.16); exit.layer.borderColor = PLStreamColor(0xf87171, 0.32).CGColor;
++    exitConfiguration.baseForegroundColor = PLStreamColor(0xf3a19b, 1);
++    exit.configuration = exitConfiguration;
 +    exit.accessibilityIdentifier = @"piulink.stream.exit";
 +
 +    UIStackView *body = [[UIStackView alloc] initWithArrangedSubviews:@[header, tabs, _streamMenuScroll, exit]];
@@ -622,10 +622,10 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 +                               identifier:(NSString *)identifier action:(SEL)action {
 +    UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:choices];
 +    control.selectedSegmentIndex = selection;
-+    control.backgroundColor = PLStreamColor(0x16222b, 1);
-+    control.selectedSegmentTintColor = PLStreamColor(0x8ec5d0, 1);
-+    [control setTitleTextAttributes:@{NSForegroundColorAttributeName: PLStreamColor(0xb8cbd9, 1)} forState:UIControlStateNormal];
-+    [control setTitleTextAttributes:@{NSForegroundColorAttributeName: PLStreamColor(0x0f1c22, 1)} forState:UIControlStateSelected];
++    control.backgroundColor = PLStreamColor(0x262e32, 1);
++    control.selectedSegmentTintColor = PLStreamColor(0x28453f, 1);
++    [control setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.whiteColor}
++                           forState:UIControlStateNormal];
 +    control.accessibilityIdentifier = identifier;
 +    [control.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
 +    [control addTarget:self action:action forControlEvents:UIControlEventValueChanged];
@@ -637,7 +637,7 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 +        BOOL selected = button.tag == _streamMenuTab;
 +        [self styleStreamMenuButton:button selected:selected];
 +        UIButtonConfiguration *configuration = button.configuration;
-+        configuration.baseForegroundColor = selected ? PLStreamColor(0x0f1c22, 1) : PLStreamColor(0xb8cbd9, 1);
++        configuration.baseForegroundColor = selected ? UIColor.whiteColor : PLStreamColor(0xb7cbd1, 1);
 +        button.configuration = configuration;
 +    }
 +    for (UIView *row in _streamMenuContent.arrangedSubviews.copy) [row removeFromSuperview];

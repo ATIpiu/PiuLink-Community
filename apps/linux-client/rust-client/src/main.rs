@@ -6,9 +6,9 @@ use piulink_client_app::{
     DEFAULT_WOL_PORT,
 };
 use piulink_linux_client::{
-    export_ui_bundle, fetch_companion_displays, load_prefs, load_registry,
-    probe_companion_fingerprint, run_diagnostics, save_host_record, save_prefs, save_registry,
-    ClientPaths, DEFAULT_COMPANION_PORT,
+    authorize_and_connect_host, export_ui_bundle, fetch_companion_displays, host_primary_action,
+    load_prefs, load_registry, probe_companion_fingerprint, run_diagnostics, save_host_record,
+    save_prefs, save_registry, ClientPaths, HostPrimaryAction, DEFAULT_COMPANION_PORT,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -38,6 +38,7 @@ fn print_help() {
          Commands:\n\
            hosts                     List saved PiuLink hosts\n\
            save-host                 Save or update a host (--uuid <id> --name <n> --address <ip> [--port <p>] [--mac <m>])\n\
+           authorize-connect <uuid>  Authorize & connect a first-time host before app-list fetch ([--port <48011>])\n\
            remove-host <uuid>        Remove a saved host by UUID\n\
            wake <uuid-or-mac>        Send Wake-on-LAN magic packet ([--address <255.255.255.255>] [--port <9>])\n\
            probe <host>              Query Companion TCP Marker 0x02 host fingerprint ([--port <48011>])\n\
@@ -100,13 +101,18 @@ fn run() -> Result<()> {
                 println!("No saved hosts.");
             } else {
                 for h in list {
+                    let action = match host_primary_action(h) {
+                        HostPrimaryAction::AuthorizeAndConnect => "authorize-connect",
+                        HostPrimaryAction::FetchAppsOrConnect => "ready",
+                    };
                     println!(
-                        "{}  {}  {}:{}  mac={}",
+                        "{}  {}  {}:{}  mac={}  action={}",
                         h.uuid,
                         h.name,
                         h.preferred_address().unwrap_or("-"),
                         h.http_port,
-                        h.mac_address.as_deref().unwrap_or("-")
+                        h.mac_address.as_deref().unwrap_or("-"),
+                        action
                     );
                 }
             }
@@ -153,6 +159,18 @@ fn run() -> Result<()> {
             let address = address.ok_or_else(|| anyhow::anyhow!("save-host requires --address"))?;
             let saved = save_host_record(&paths, &uuid, &name, &address, port, mac)?;
             print_json(&saved)?;
+        }
+        ["authorize-connect", uuid, rest @ ..] => {
+            let port = parse_optional_port(rest, DEFAULT_COMPANION_PORT)?;
+            let res = authorize_and_connect_host(&paths, uuid, port, Duration::from_secs(5))?;
+            if opts.json {
+                print_json(&res)?;
+            } else {
+                println!(
+                    "Authorized {} ({}) at {}:{} fp={} (ready for app list)",
+                    res.name, res.uuid, res.host, res.companion_port, res.fingerprint
+                );
+            }
         }
         ["remove-host", uuid] => {
             let mut reg = load_registry(&paths)?;

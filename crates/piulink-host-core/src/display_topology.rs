@@ -156,7 +156,10 @@ pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> (usize, bool)
     #[cfg(windows)]
     {
         let mut physical_restored = restore_available_physical_displays();
-        if entry.vdd_initially_enabled == Some(false) && has_known_physical_display() {
+        if !entry.virtual_was_preexisting
+            && entry.vdd_initially_enabled == Some(false)
+            && has_known_physical_display()
+        {
             if crate::stream_admin::virtual_display_disable(None).is_err() {
                 let _ = set_vdd_enabled(false);
             }
@@ -1068,6 +1071,24 @@ pub fn activate_exclusive_display(windows_name: &str, virtual_only: bool) -> Res
     }
 }
 
+/// Returns `true` if exiting Super Screen should tear down / disable the virtual display.
+/// If a virtual display was already active before Super Screen was entered (`virtual_was_preexisting`),
+/// it MUST be preserved on exit.
+pub fn should_teardown_virtual_on_super_screen_exit(
+    virtual_was_preexisting: bool,
+    pending_journal: Option<&DisplayRecoveryEntry>,
+) -> bool {
+    if virtual_was_preexisting {
+        return false;
+    }
+    if let Some(entry) = pending_journal {
+        if entry.virtual_was_preexisting || entry.vdd_initially_enabled == Some(true) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Enters Super Screen (exclusive virtual display mode):
 /// 1. Saves baseline desktop topology, window placements, scales & initial MttVDD state to `journal`.
 /// 2. Ensures curated + custom resolution in `vdd_settings.xml` and enables MttVDD if needed.
@@ -1079,6 +1100,19 @@ pub fn enter_super_screen(
     fps: Option<u32>,
     scale_percent: Option<u32>,
     journal: Option<&DisplayRecoveryJournal>,
+) -> Result<SuperScreenOutcome> {
+    enter_super_screen_with_preexisting(width, height, fps, scale_percent, journal, None)
+}
+
+/// Same as [`enter_super_screen`], with an optional pre-captured `virtual_was_preexisting` flag
+/// measured before the caller enabled any virtual display.
+pub fn enter_super_screen_with_preexisting(
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+    scale_percent: Option<u32>,
+    journal: Option<&DisplayRecoveryJournal>,
+    virtual_was_preexisting_override: Option<bool>,
 ) -> Result<SuperScreenOutcome> {
     if let (Some(w), Some(h)) = (width, height) {
         if !(320..=16384).contains(&w) || !(320..=16384).contains(&h) {
@@ -1098,6 +1132,8 @@ pub fn enter_super_screen(
 
     let displays_before = enumerate_displays();
     let vdd_before = inspect_vdd(None);
+    let virtual_was_preexisting = virtual_was_preexisting_override
+        .unwrap_or_else(|| displays_before.iter().any(|d| d.is_virtual) || vdd_before.enabled);
 
     if let Some(j) = journal {
         if j.load_pending().is_none() {
@@ -1116,8 +1152,8 @@ pub fn enter_super_screen(
                 physical,
                 true,
                 placements,
-                if vdd_before.installed {
-                    Some(false)
+                if vdd_before.installed || virtual_was_preexisting {
+                    Some(virtual_was_preexisting)
                 } else {
                     None
                 },
@@ -2141,5 +2177,63 @@ mod tests {
         assert_eq!(modes[0].data[2] >> 32, 0xEEFF_0011);
         assert_eq!(modes[2].data[1] & 0xFFFF_FFFF, 0xAABB_CCDD);
         assert_eq!(modes[2].data[2] >> 32, 0xEEFF_0011);
+    }
+
+    #[test]
+    fn super_screen_exit_preserves_preexisting_virtual_display() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-super-screen-preexisting-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Pre-existing virtual display recorded in journal -> must NOT tear down on exit.
+        let journal_pre = DisplayRecoveryJournal::new(dir.join("preexisting.json"));
+        let entry_pre = journal_pre
+            .begin_session_with_details(
+                vec![r"\\.\DISPLAY1".to_string()],
+                true,
+                vec![],
+                Some(true),
+                vec![],
+                true,
+            )
+            .unwrap();
+        assert!(entry_pre.virtual_was_preexisting);
+        let reloaded_pre = journal_pre.load_pending().unwrap();
+        assert!(reloaded_pre.virtual_was_preexisting);
+        assert!(!should_teardown_virtual_on_super_screen_exit(
+            true,
+            Some(&reloaded_pre),
+        ));
+        // Even if in-memory flag was lost (e.g. host restart), journal preserves it.
+        assert!(!should_teardown_virtual_on_super_screen_exit(
+            false,
+            Some(&reloaded_pre),
+        ));
+
+        // 2. Virtual display was NOT pre-existing -> exit should tear down temporary VDD.
+        let journal_temp = DisplayRecoveryJournal::new(dir.join("temporary.json"));
+        let entry_temp = journal_temp
+            .begin_session_with_details(
+                vec![r"\\.\DISPLAY1".to_string()],
+                true,
+                vec![],
+                Some(false),
+                vec![],
+                true,
+            )
+            .unwrap();
+        assert!(!entry_temp.virtual_was_preexisting);
+        assert!(should_teardown_virtual_on_super_screen_exit(
+            false,
+            Some(&entry_temp),
+        ));
+        // In-memory preexisting flag alone also protects against teardown.
+        assert!(!should_teardown_virtual_on_super_screen_exit(true, None));
+        // No preexisting flag and no journal -> teardown allowed.
+        assert!(should_teardown_virtual_on_super_screen_exit(false, None));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

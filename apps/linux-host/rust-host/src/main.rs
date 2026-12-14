@@ -13,7 +13,9 @@ use piulink_linux_host::host_state::{
     is_valid_custom_port, load_paired_fingerprints_from_file, HostStateStore, XdgPaths,
     COMPANION_PORT, DEFAULT_HTTP_PORT, MAX_CUSTOM_PORT, MIN_CUSTOM_PORT,
 };
-use piulink_linux_host::invite::InviteManager;
+use piulink_linux_host::invite::{
+    run_startup_retry_loop, InviteManager, StartupRetryOutcome,
+};
 use piulink_linux_host::microphone::MicrophoneManager;
 use piulink_linux_host::ssh_approval::SshApprovalManager;
 use piulink_linux_host::sunshine_control::{LifecycleAction, SunshineController};
@@ -207,23 +209,34 @@ fn run() -> Result<()> {
                 .authorized_keys
                 .clone()
                 .or_else(|| SshApprovalManager::default_authorized_keys_path().ok());
-            let mut server = CompanionServer::start(
-                bind_addr,
-                CompanionServerConfig {
-                    host_fingerprint: store.host_fingerprint().to_string(),
-                    ssh_port: store.data().ssh_port,
-                    username: current_username(),
-                    displays,
-                    allow_insecure_loopback: opts.allow_insecure_loopback,
-                    host_cert_pem: Some(store.tls_identity().cert_pem.clone()),
-                    host_key_pem: Some(store.tls_identity().key_pem.clone()),
-                    paired_fingerprints: store.paired_fingerprints(),
-                    selected_display_id: None,
-                    display_journal_path: Some(paths.display_journal_file()),
-                    ssh_pending_path: Some(paths.ssh_pending_file()),
-                    ssh_authorized_keys_path: auth_keys_path,
+            let mut server = match run_startup_retry_loop(
+                &SHUTDOWN_REQUESTED,
+                5,
+                Duration::from_millis(200),
+                |_| {
+                    CompanionServer::start(
+                        bind_addr,
+                        CompanionServerConfig {
+                            host_fingerprint: store.host_fingerprint().to_string(),
+                            ssh_port: store.data().ssh_port,
+                            username: current_username(),
+                            displays: displays.clone(),
+                            allow_insecure_loopback: opts.allow_insecure_loopback,
+                            host_cert_pem: Some(store.tls_identity().cert_pem.clone()),
+                            host_key_pem: Some(store.tls_identity().key_pem.clone()),
+                            paired_fingerprints: store.paired_fingerprints(),
+                            selected_display_id: None,
+                            display_journal_path: Some(paths.display_journal_file()),
+                            ssh_pending_path: Some(paths.ssh_pending_file()),
+                            ssh_authorized_keys_path: auth_keys_path.clone(),
+                        },
+                    )
                 },
-            )?;
+            ) {
+                StartupRetryOutcome::Ready(server) => server,
+                StartupRetryOutcome::Stopped => return Ok(()),
+                StartupRetryOutcome::Exhausted(err) => return Err(err),
+            };
             server.set_display_refresher(detect_displays_or_fallback);
             let bound = server.local_addr();
             if opts.json {

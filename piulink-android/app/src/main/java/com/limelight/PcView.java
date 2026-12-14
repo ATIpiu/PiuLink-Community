@@ -141,6 +141,8 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     private static final int REQUEST_MATTE_PICK_FILES = 4805;
     private static final int REQUEST_MATTE_SEND_FILES = 4806;
     private Thread desktopRouteRequest;
+    private Thread directLaunchRequest;
+    private volatile long directLaunchGeneration;
     private ReminderNotifications.Progress routeProgress;
     private String manualDesktopId;
     private String pendingSendFileUuid;
@@ -413,10 +415,17 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     }
 
     private void cancelRouteRequest() {
+        directLaunchGeneration++;
         if (desktopRouteRequest != null) {
             desktopRouteRequest.interrupt();
             desktopRouteRequest = null;
         }
+        if (directLaunchRequest != null) {
+            directLaunchRequest.interrupt();
+            directLaunchRequest = null;
+        }
+        openingLibrary = false;
+        com.limelight.piulink.MonitorSelection.cancel(this);
         if (routeProgress != null) {
             routeProgress.dismiss();
             routeProgress = null;
@@ -1183,15 +1192,18 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             Toast.makeText(PcView.this, getResources().getString(R.string.error_manager_not_running), Toast.LENGTH_LONG).show();
             return;
         }
+        final long launchGeneration = ++directLaunchGeneration;
         openingLibrary = true;
         if (matteHome != null && matteHome.isPageLoaded()) {
             matteHome.setConnectingState(true, "正在进入桌面…", computer.uuid);
         }
-        new Thread(() -> {
+        Thread request = new Thread(() -> {
+            Thread currentThread = Thread.currentThread();
             com.limelight.nvstream.http.NvApp target = null;
             String errorText = null;
             boolean choosePublishedApp = false;
             try {
+                if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
                 com.limelight.nvstream.http.ComputerDetails.AddressTuple endpoint =
                         ServerHelper.getCurrentAddressFromComputer(computer);
                 if (endpoint != null && endpoint.address != null) {
@@ -1199,6 +1211,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                     com.limelight.piulink.access.DeviceAccessFlow.warmLaunchPermit(
                             PcView.this, computer.uuid, endpoint.address);
                 }
+                if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
                 int runningId = computer.runningGameId;
                 java.util.List<com.limelight.nvstream.http.NvApp> apps = null;
                 try {
@@ -1225,6 +1238,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                     }
                 } catch (Exception ignored) {
                 }
+                if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
                 if (apps == null) {
                     com.limelight.nvstream.http.NvHTTP http = new com.limelight.nvstream.http.NvHTTP(
                             endpoint,
@@ -1241,6 +1255,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                         }
                     }
                 }
+                if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
                 if (runningId != 0 && apps != null) {
                     for (com.limelight.nvstream.http.NvApp app : apps) {
                         if (app.getAppId() == runningId) {
@@ -1257,20 +1272,24 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                     errorText = getString(R.string.pc_desktop_unavailable);
                 }
             } catch (Exception e) {
+                if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
                 LimeLog.warning("launchDesktopDirectly failed: " + e.getMessage());
                 errorText = e.getLocalizedMessage() != null && !e.getLocalizedMessage().isEmpty()
                         ? e.getLocalizedMessage()
                         : getString(R.string.pc_desktop_unavailable);
             }
+            if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
             final com.limelight.nvstream.http.NvApp launchTarget = target;
             final String failure = errorText;
             final boolean showLibrary = choosePublishedApp;
             runOnUiThread(() -> {
+                if (directLaunchGeneration != launchGeneration || directLaunchRequest != currentThread) return;
+                directLaunchRequest = null;
                 openingLibrary = false;
                 if (matteHome != null && matteHome.isPageLoaded()) {
                     matteHome.setConnectingState(false, "", computer.uuid);
                 }
-                if (isFinishing() || isDestroyed()) return;
+                if (!inForeground || isFinishing() || isDestroyed()) return;
                 if (showLibrary) {
                     Toast.makeText(PcView.this, R.string.pc_choose_desktop, Toast.LENGTH_LONG).show();
                     doAppList(computer, false, false);
@@ -1283,11 +1302,21 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 ComputerManagerService.ComputerManagerBinder activeBinder = managerBinder;
                 if (activeBinder == null) return;
                 ServerHelper.doStart(PcView.this, launchTarget, computer, activeBinder, superScreen, 0, intent -> {
+                    if (directLaunchGeneration != launchGeneration || !inForeground || isFinishing() || isDestroyed()) {
+                        String prepId = intent.getStringExtra(Game.EXTRA_DISPLAY_PREPARATION);
+                        String prepHost = intent.getStringExtra(Game.EXTRA_HOST);
+                        if (prepId != null && prepHost != null) {
+                            com.limelight.piulink.MonitorSelection.release(PcView.this, computer.uuid, prepHost, prepId);
+                        }
+                        return;
+                    }
                     stopComputerUpdates(false);
                     startActivity(intent);
                 });
             });
-        }, "PiuLink direct desktop launch").start();
+        }, "PiuLink direct desktop launch");
+        directLaunchRequest = request;
+        request.start();
     }
 
     private boolean handleComputerAction(MenuItem item, ComputerObject computer, int runningId) {
@@ -1728,12 +1757,15 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             }
 
             @Override
-            public void quitRunningApp(ComputerDetails pc) {
+            public void quitRunningApp(ComputerDetails pc, int expectedAppId) {
                 if (managerBinder == null) {
                     Toast.makeText(PcView.this, R.string.error_manager_not_running, Toast.LENGTH_SHORT).show();
                     return;
                 }
-                ServerHelper.doQuit(PcView.this, pc, new NvApp("app", pc.runningGameId, false), managerBinder,
+                if (expectedAppId <= 0) {
+                    return;
+                }
+                ServerHelper.doQuit(PcView.this, pc, new NvApp("app", expectedAppId, false), managerBinder,
                         () -> runOnUiThread(() -> {
                             if (managerBinder != null) {
                                 managerBinder.invalidateStateForComputer(pc.uuid);

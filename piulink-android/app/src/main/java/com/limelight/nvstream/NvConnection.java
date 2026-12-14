@@ -99,10 +99,21 @@ public class NvConnection {
     private ConnectionContext context;
     private static Semaphore connectionAllowed = new Semaphore(1);
     private static final ReentrantLock sessionControl = new ReentrantLock();
+    private static final java.util.concurrent.atomic.AtomicLong hostSessionGenerationCounter =
+            new java.util.concurrent.atomic.AtomicLong();
+    private volatile long hostSessionGeneration;
     private volatile boolean stopRequested;
     private volatile boolean ownsConnectionPermit;
     private boolean ownsHostSession;
     private int selectedHostAppId;
+
+    static long nextSessionGeneration() {
+        return hostSessionGenerationCounter.incrementAndGet();
+    }
+
+    static boolean isSessionGenerationCurrent(long generation) {
+        return generation != 0 && hostSessionGenerationCounter.get() == generation;
+    }
     private final boolean isMonkey;
     private final Context appContext;
     private final AppSwitchConfirmation switchConfirmation;
@@ -205,14 +216,15 @@ public class NvConnection {
                 MoonBridge.setNetworkHandle(0);
                 MoonBridge.cleanupBridge();
             }
-            if (endSession && ownsHostSession) {
+            final long stopGeneration = hostSessionGeneration;
+            if (endSession && ownsHostSession && isSessionGenerationCurrent(stopGeneration)) {
                 try {
                     NvHTTP http = new NvHTTP(context.serverAddress, context.httpsPort,
                             uniqueId, context.serverCert, cryptoProvider);
                     if (directLanNetworkHandle != 0) {
                         NetHelper.bindToDirectLocalNetwork(appContext, http, context.serverAddress.address);
                     }
-                    http.quitAppIfCurrent(selectedHostAppId);
+                    http.quitAppIfCurrent(selectedHostAppId, () -> isSessionGenerationCurrent(stopGeneration));
                 } catch (IOException | XmlPullParserException error) {
                     LimeLog.warning("Stream stopped; Host session cleanup failed: " + error.getMessage());
                 }
@@ -690,6 +702,7 @@ public class NvConnection {
                         return false;
                     }
                     ownsConnectionPermit = true;
+                    hostSessionGeneration = nextSessionGeneration();
                     try {
                         ownsHostSession = startApp();
                         return ownsHostSession;
@@ -762,6 +775,7 @@ public class NvConnection {
                 if (pending == null) {
                     if (stopRequested) { connectionAllowed.release(); return; }
                     ownsConnectionPermit = true;
+                    hostSessionGeneration = nextSessionGeneration();
                 } else if (stopRequested || !ownsConnectionPermit) {
                     return;
                 }
@@ -818,14 +832,20 @@ public class NvConnection {
                             ownsHostSession = false;
                             final int failedAppId = selectedHostAppId;
                             final long failedLanHandle = directLanNetworkHandle;
+                            final long failedGeneration = hostSessionGeneration;
                             new Thread(() -> {
+                                if (!isSessionGenerationCurrent(failedGeneration)) {
+                                    LimeLog.info("Skipping late failed-startup cancel for app " + failedAppId +
+                                            " because a newer session generation is active");
+                                    return;
+                                }
                                 try {
                                     NvHTTP cleanupHttp = new NvHTTP(context.serverAddress, context.httpsPort,
                                             uniqueId, context.serverCert, cryptoProvider);
                                     if (failedLanHandle != 0) {
                                         NetHelper.bindToDirectLocalNetwork(appContext, cleanupHttp, context.serverAddress.address);
                                     }
-                                    cleanupHttp.quitAppIfCurrent(failedAppId);
+                                    cleanupHttp.quitAppIfCurrent(failedAppId, () -> isSessionGenerationCurrent(failedGeneration));
                                 } catch (IOException | XmlPullParserException cleanupError) {
                                     LimeLog.warning("Startup failed; Host session cancel failed: " + cleanupError.getMessage());
                                 }

@@ -35,6 +35,10 @@ pub struct DisplayRecoveryEntry {
     pub display_scales: Vec<(String, u32)>,
     #[serde(default)]
     pub super_screen_active: bool,
+    /// Whether a virtual display was already active before Super Screen was entered.
+    /// When true, exiting Super Screen must preserve the pre-existing virtual display.
+    #[serde(default)]
+    pub virtual_was_preexisting: bool,
     /// Immutable hardware monitor device path (`\\?\DISPLAY#...`) of the physical primary display
     /// before PiuLink mutated topology. Prevents KVM / dual-input monitors (e.g. 4K shared with Mac)
     /// from swapping primary/DPI onto the wrong `\\.\DISPLAYx` number.
@@ -140,6 +144,7 @@ impl DisplayRecoveryJournal {
             vdd_initially_enabled,
             display_scales,
             super_screen_active,
+            virtual_was_preexisting: vdd_initially_enabled == Some(true),
             primary_monitor_path,
             monitor_scales,
         };

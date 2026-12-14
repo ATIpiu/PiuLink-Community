@@ -118,10 +118,19 @@ try {
 
     if (-not $SkipPush) {
         Write-Phase "Committing, Pushing & Verifying Live Sites ($Remote/$Branch)"
-        & git add -- sites/downloads/src/catalog.js sites/downloads/src/device.js sites/downloads/src/Experience.jsx sites/downloads/src/mirrors.jsx sites/downloads/src/release-integrity.json README.md
-        $pending = & git diff --cached --name-only
+        $stagedPaths = @(
+            'sites/downloads/src/catalog.js',
+            'sites/downloads/src/device.js',
+            'sites/downloads/src/Experience.jsx',
+            'sites/downloads/src/mirrors.jsx',
+            'sites/downloads/src/release-integrity.json',
+            'README.md'
+        )
+        & git add -- @stagedPaths
+        if ($LASTEXITCODE -ne 0) { throw 'git add failed.' }
+        $pending = & git diff --cached --name-only -- @stagedPaths
         if ($pending) {
-            & git commit -m "chore(release): sync website and README ($ReleaseSlug)"
+            & git commit -m "chore(release): sync website and README ($ReleaseSlug)" -- @stagedPaths
             if ($LASTEXITCODE -ne 0) { throw 'git commit failed.' }
         }
         & git push $Remote "HEAD:$Branch"

@@ -5,6 +5,7 @@ import java.security.cert.CertificateEncodingException;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.util.Arrays;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
@@ -66,40 +67,124 @@ public class ComputerDatabaseManager {
                 ADDRESSES_COLUMN_NAME, MAC_ADDRESS_COLUMN_NAME, SERVER_CERT_COLUMN_NAME));
 
         // Import the newest source first. Existing pairings always retain their identity.
-        migrate(c, LegacyDatabaseReader3.COMPUTER_DB_NAME, LegacyDatabaseReader3::readLegacy);
-        migrate(c, LegacyDatabaseReader2.COMPUTER_DB_NAME, LegacyDatabaseReader2::readLegacy);
-        migrate(c, LegacyDatabaseReader.COMPUTER_DB_NAME, LegacyDatabaseReader::readLegacy);
+        migrateLegacySources(Arrays.asList(
+                legacySource(c, LegacyDatabaseReader3.COMPUTER_DB_NAME, LegacyDatabaseReader3::readLegacy),
+                legacySource(c, LegacyDatabaseReader2.COMPUTER_DB_NAME, LegacyDatabaseReader2::readLegacy),
+                legacySource(c, LegacyDatabaseReader.COMPUTER_DB_NAME, LegacyDatabaseReader::readLegacy)
+        ), sqliteMigrationStore());
     }
 
-    private void migrate(Context context, String source,
-                         java.util.function.Function<Context, List<ComputerDetails>> read) {
-        if (!context.getDatabasePath(source).isFile()) return;
-        try {
-            computerDb.beginTransaction();
-            try {
-                // Recheck under the database write lock in case another manager finished first.
-                if (!context.getDatabasePath(source).isFile()) return;
-                computerDb.execSQL("CREATE TABLE IF NOT EXISTS ImportedHostDatabases (source TEXT PRIMARY KEY)");
+    interface LegacyMigrationSource {
+        String name();
+        boolean exists();
+        List<ComputerDetails> read();
+        void delete();
+    }
+
+    interface LegacyMigrationStore {
+        void runInTransaction(Runnable work);
+        boolean isImported(String source);
+        boolean hasComputer(String uuid);
+        boolean saveComputer(ComputerDetails computer);
+        void markImported(String source);
+    }
+
+    private LegacyMigrationSource legacySource(
+            Context context, String source,
+            java.util.function.Function<Context, List<ComputerDetails>> read) {
+        return new LegacyMigrationSource() {
+            @Override public String name() { return source; }
+            @Override public boolean exists() { return context.getDatabasePath(source).isFile(); }
+            @Override public List<ComputerDetails> read() { return read.apply(context); }
+            @Override public void delete() { context.deleteDatabase(source); }
+        };
+    }
+
+    private LegacyMigrationStore sqliteMigrationStore() {
+        return new LegacyMigrationStore() {
+            @Override
+            public void runInTransaction(Runnable work) {
+                computerDb.beginTransaction();
+                try {
+                    computerDb.execSQL("CREATE TABLE IF NOT EXISTS ImportedHostDatabases (source TEXT PRIMARY KEY)");
+                    work.run();
+                    computerDb.setTransactionSuccessful();
+                } finally {
+                    computerDb.endTransaction();
+                }
+            }
+
+            @Override
+            public boolean isImported(String source) {
                 try (Cursor previous = computerDb.rawQuery(
                         "SELECT 1 FROM ImportedHostDatabases WHERE source=?", new String[] {source})) {
-                    if (!previous.moveToFirst()) {
-                        for (ComputerDetails computer : read.apply(context)) {
-                            if (getComputerByUUID(computer.uuid) == null && !updateComputer(computer)) {
-                                throw new SQLiteException("Could not import a saved host");
-                            }
-                        }
-                        computerDb.execSQL("INSERT INTO ImportedHostDatabases VALUES (?)", new Object[] {source});
-                    }
+                    return previous.moveToFirst();
                 }
-                computerDb.setTransactionSuccessful();
-            } finally {
-                computerDb.endTransaction();
             }
-            context.deleteDatabase(source);
-        } catch (RuntimeException unavailable) {
-            LimeLog.warning("Keeping " + source + " for another migration attempt: " +
-                    unavailable.getClass().getSimpleName());
+
+            @Override
+            public boolean hasComputer(String uuid) {
+                return getComputerByUUID(uuid) != null;
+            }
+
+            @Override
+            public boolean saveComputer(ComputerDetails computer) {
+                return updateComputer(computer);
+            }
+
+            @Override
+            public void markImported(String source) {
+                computerDb.execSQL("INSERT INTO ImportedHostDatabases VALUES (?)", new Object[] {source});
+            }
+        };
+    }
+
+    static void migrateLegacySources(List<LegacyMigrationSource> sources, LegacyMigrationStore store) {
+        for (LegacyMigrationSource source : sources) {
+            if (!migrateSource(source, store)) {
+                // Stop before older legacy sources so a transient failure reading a newer
+                // source cannot be overwritten or blocked by an older record on a later retry.
+                break;
+            }
         }
+    }
+
+    static boolean migrateSource(LegacyMigrationSource source, LegacyMigrationStore store) {
+        if (!source.exists()) return true;
+        final boolean[] readyToDelete = {false};
+        try {
+            store.runInTransaction(() -> {
+                // Recheck under the database write lock in case another manager finished first.
+                if (!source.exists()) return;
+                if (!store.isImported(source.name())) {
+                    List<ComputerDetails> computers = source.read();
+                    if (computers == null) {
+                        throw new IllegalStateException("Legacy host reader returned null for " + source.name());
+                    }
+                    for (ComputerDetails computer : computers) {
+                        if (computer == null || computer.uuid == null) continue;
+                        if (!store.hasComputer(computer.uuid) && !store.saveComputer(computer)) {
+                            throw new SQLiteException("Could not import a saved host");
+                        }
+                    }
+                    store.markImported(source.name());
+                }
+                readyToDelete[0] = true;
+            });
+        } catch (RuntimeException unavailable) {
+            LimeLog.warning("Keeping " + source.name() + " for another migration attempt: " +
+                    unavailable.getClass().getSimpleName());
+            return false;
+        }
+        if (readyToDelete[0]) {
+            try {
+                source.delete();
+            } catch (RuntimeException deleteFailure) {
+                LimeLog.warning("Imported " + source.name() + " but could not delete legacy file: " +
+                        deleteFailure.getClass().getSimpleName());
+            }
+        }
+        return true;
     }
 
     public void deleteComputer(ComputerDetails details) {

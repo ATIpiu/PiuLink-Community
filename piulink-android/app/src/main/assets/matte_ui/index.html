@@ -1956,7 +1956,7 @@ function matteAppResults() {
         ${runningIdx >= 0
           ? `<button class="p-btn p-primary p-mini-pill" type="button" data-act="launch-app" data-app-idx="${runningIdx}">恢复</button>`
           : `<button class="p-btn p-primary p-mini-pill" type="button" data-act="modal-primary" data-uuid="${esc(state.apps.uuid)}">恢复</button>`}
-        <button class="p-btn p-danger p-mini-pill" type="button" data-act="quit-app" data-uuid="${esc(state.apps.uuid)}">结束</button>
+        <button class="p-btn p-danger p-mini-pill" type="button" data-act="quit-app" data-uuid="${esc(state.apps.uuid)}" data-app-id="${running.id}">结束</button>
       </div>
     </div>` : '';
   const hasDesktop = state.apps.items.some(isDesktopApp);
@@ -2167,7 +2167,7 @@ function renderModal() {
             ${ico('alert', 19)}<span><strong>连接诊断助手</strong><small>排查端口、配对状态或网络连通性</small></span>${ico('chevronRight', 17)}
           </button>
           ${d.runningGameId && d.runningGameId !== 0 ? `
-          <button class="p-list-item" type="button" data-act="quit-app" data-uuid="${esc(d.uuid)}">
+          <button class="p-list-item" type="button" data-act="quit-app" data-uuid="${esc(d.uuid)}" data-app-id="${d.runningGameId}">
             ${ico('power', 19)}<span><strong>退出正在运行的应用</strong><small>结束当前远端挂起会话</small></span>${ico('chevronRight', 17)}
           </button>` : ''}
         </div>
@@ -2529,7 +2529,11 @@ document.addEventListener('click', function (e) {
   else if (act === 'ssh') { closeModal(); if (native()) native().openSsh(uuid); }
   else if (act === 'send-file') { closeModal(); if (native()) native().sendFile(uuid); }
   else if (act === 'assistant') { closeModal(); if (native()) native().openAssistant(uuid); }
-  else if (act === 'quit-app') { closeModal(); if (native()) native().quitRunningApp(uuid); }
+  else if (act === 'quit-app') {
+    const appId = parseInt(el.getAttribute('data-app-id') || '0', 10);
+    closeModal();
+    if (native() && appId > 0) native().quitRunningApp(uuid, appId);
+  }
   else if (act === 'open-confirm-remove') { state.actionUuid = uuid; openModal('confirm_remove'); }
   else if (act === 'confirm-remove') {
     const targetLower = (uuid || '').toLowerCase();

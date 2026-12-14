@@ -1,3 +1,5 @@
+diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/ViewControllers/StreamFrameViewController.m
+index c582a0d..7d99e7a 100644
 --- a/Limelight/ViewControllers/StreamFrameViewController.m
 +++ b/Limelight/ViewControllers/StreamFrameViewController.m
 @@ -59,6 +59,9 @@
@@ -168,7 +170,144 @@
  - (void)insertAbsoluteStreamScrollView {
      _scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
      _scrollView.panGestureRecognizer.minimumNumberOfTouches = 2;
-@@ -1560,10 +1646,6 @@
+@@ -314,8 +400,8 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
+ 
+ - (void)styleStreamMenuButton:(UIButton *)button selected:(BOOL)selected {
+     button.selected = selected;
+-    button.backgroundColor = PLStreamColor(selected ? 0x405D66 : 0x2C3F47, 1);
+-    button.layer.borderColor = PLStreamColor(selected ? 0x72939A : 0x4C6972, 1).CGColor;
++    button.backgroundColor = PLStreamColor(selected ? 0x8ec5d0 : 0x1c2a33, selected ? 1 : 0.94);
++    button.layer.borderColor = PLStreamColor(selected ? 0x8ec5d0 : 0xffffff, selected ? 0.85 : 0.14).CGColor;
+     button.layer.borderWidth = 1;
+     button.layer.cornerRadius = 12;
+     button.layer.cornerCurve = kCACornerCurveContinuous;
+@@ -327,7 +413,7 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
+     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+     UIButtonConfiguration *configuration = [UIButtonConfiguration plainButtonConfiguration];
+     configuration.title = title;
+-    configuration.baseForegroundColor = UIColor.whiteColor;
++    configuration.baseForegroundColor = PLStreamColor(0xf1f5f9, 1);
+     configuration.contentInsets = NSDirectionalEdgeInsetsMake(6, 10, 6, 10);
+     configuration.imagePadding = 10;
+     if (symbol) {
+@@ -346,7 +432,7 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
+ - (UILabel *)streamMenuLabel:(NSString *)text {
+     UILabel *label = [UILabel new];
+     label.text = text;
+-    label.textColor = PLStreamColor(0xf4f4f6, 1);
++    label.textColor = PLStreamColor(0xf1f5f9, 1);
+     label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+     label.adjustsFontForContentSizeCategory = YES;
+     label.numberOfLines = 0;
+@@ -360,7 +446,7 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
+     UISwitch *toggle = [UISwitch new];
+     toggle.accessibilityLabel = title;
+     toggle.accessibilityIdentifier = identifier;
+-    toggle.onTintColor = PLStreamColor(0x6c707b, 1);
++    toggle.onTintColor = PLStreamColor(0x8ec5d0, 1);
+     toggle.on = value;
+     [toggle addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+     UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[label, toggle]];
+@@ -378,9 +464,9 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
+     _streamMenuHandle.translatesAutoresizingMaskIntoConstraints = NO;
+     _streamMenuHandle.accessibilityLabel = @"打开串流菜单";
+     _streamMenuHandle.accessibilityIdentifier = @"piulink.stream.menu";
+-    _streamMenuHandle.tintColor = UIColor.whiteColor;
+-    _streamMenuHandle.backgroundColor = PLStreamColor(0x1c1c1e, 0.85);
+-    _streamMenuHandle.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.2].CGColor;
++    _streamMenuHandle.tintColor = PLStreamColor(0x8ec5d0, 1);
++    _streamMenuHandle.backgroundColor = PLStreamColor(0x16222b, 0.90);
++    _streamMenuHandle.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
+     _streamMenuHandle.layer.borderWidth = 1;
+     _streamMenuHandle.layer.cornerRadius = 16;
+     // The physical left corners stay square against the device edge.
+@@ -402,7 +488,7 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
+     _streamMenuPanel.translatesAutoresizingMaskIntoConstraints = NO;
+     _streamMenuPanel.layer.cornerRadius = 24;
+     _streamMenuPanel.layer.cornerCurve = kCACornerCurveContinuous;
+-    _streamMenuPanel.layer.borderColor = PLStreamColor(0x536F76, 1).CGColor;
++    _streamMenuPanel.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
+     _streamMenuPanel.layer.borderWidth = 1;
+     _streamMenuPanel.clipsToBounds = YES;
+     _streamMenuPanel.accessibilityViewIsModal = YES;
+@@ -411,14 +497,15 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
+     [self.view addSubview:_streamMenuPanel];
+ 
+     _streamMenuBackground = [CAGradientLayer layer];
+-    _streamMenuBackground.colors = @[(__bridge id)PLStreamColor(0x2B4048, 0.98).CGColor,
+-                                     (__bridge id)PLStreamColor(0x192930, 0.98).CGColor];
++    _streamMenuBackground.colors = @[(__bridge id)PLStreamColor(0x1c2a33, 0.98).CGColor,
++                                     (__bridge id)PLStreamColor(0x16222b, 0.98).CGColor,
++                                     (__bridge id)PLStreamColor(0x0e151b, 0.98).CGColor];
+     _streamMenuBackground.startPoint = CGPointMake(0, 0);
+     _streamMenuBackground.endPoint = CGPointMake(1, 1);
+     [_streamMenuPanel.layer insertSublayer:_streamMenuBackground atIndex:0];
+ 
+     UILabel *title = [self streamMenuLabel:PLClientText(@"Stream menu", @"串流菜单")];
+-    title.textColor = UIColor.whiteColor;
++    title.textColor = PLStreamColor(0xf1f5f9, 1);
+     title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
+     title.accessibilityTraits |= UIAccessibilityTraitHeader;
+     UIButton *close = [self streamMenuButton:@"×" symbol:nil action:@selector(closeStreamMenu)];
+@@ -448,11 +535,11 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
+     tabs.distribution = UIStackViewDistributionFillEqually;
+     tabs.layoutMarginsRelativeArrangement = YES;
+     tabs.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(3, 3, 3, 3);
+-    tabs.backgroundColor = PLStreamColor(0x1B2E35, 1);
++    tabs.backgroundColor = PLStreamColor(0x16222b, 1);
+     tabs.layer.cornerRadius = 25;
+     tabs.layer.cornerCurve = kCACornerCurveContinuous;
+     tabs.layer.borderWidth = 1;
+-    tabs.layer.borderColor = PLStreamColor(0x455D64, 1).CGColor;
++    tabs.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
+ 
+     _streamMenuScroll = [UIScrollView new];
+     _streamMenuScroll.alwaysBounceVertical = NO;
+@@ -465,10 +552,10 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
+     UIButton *exit = [self streamMenuButton:PLClientText(@"Disconnect", @"退出串流") symbol:@"rectangle.portrait.and.arrow.right"
+                                     action:@selector(endStreamFromMenu)];
+     UIButtonConfiguration *exitConfiguration = exit.configuration;
+-    exitConfiguration.baseForegroundColor = PLStreamColor(0xf5827c, 1);
++    exitConfiguration.baseForegroundColor = PLStreamColor(0xf87171, 1);
+     exit.configuration = exitConfiguration;
+-    exit.backgroundColor = PLStreamColor(0x281f22, 1);
+-    exit.layer.borderColor = PLStreamColor(0xf5827c, 0.25).CGColor;
++    exit.backgroundColor = PLStreamColor(0xf87171, 0.16);
++    exit.layer.borderColor = PLStreamColor(0xf87171, 0.32).CGColor;
+     exit.accessibilityIdentifier = @"piulink.stream.exit";
+ 
+     _streamApplyVideoMode = [self streamMenuButton:PLClientText(@"Apply", @"应用") symbol:@"checkmark"
+@@ -525,10 +612,12 @@ static UIColor *PLStreamColor(unsigned rgb, CGFloat alpha) {
+                                identifier:(NSString *)identifier action:(SEL)action {
+     UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:choices];
+     control.selectedSegmentIndex = selection;
+-    control.backgroundColor = PLStreamColor(0x2a2c32, 1);
+-    control.selectedSegmentTintColor = PLStreamColor(0x3e4149, 1);
+-    [control setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.whiteColor}
++    control.backgroundColor = PLStreamColor(0x16222b, 1);
++    control.selectedSegmentTintColor = PLStreamColor(0x8ec5d0, 1);
++    [control setTitleTextAttributes:@{NSForegroundColorAttributeName: PLStreamColor(0xb8cbd9, 1)}
+                            forState:UIControlStateNormal];
++    [control setTitleTextAttributes:@{NSForegroundColorAttributeName: PLStreamColor(0x0f1c22, 1)}
++                           forState:UIControlStateSelected];
+     control.accessibilityIdentifier = identifier;
+     [control.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+     [control addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+@@ -1091,11 +1180,11 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+         button.selected = selected;
+         if (selected) button.accessibilityTraits |= UIAccessibilityTraitSelected;
+         else button.accessibilityTraits &= ~UIAccessibilityTraitSelected;
+-        button.backgroundColor = selected ? PLStreamColor(0xf2f3f7, 1) : UIColor.clearColor;
++        button.backgroundColor = selected ? PLStreamColor(0x8ec5d0, 1) : UIColor.clearColor;
+         button.layer.borderWidth = 0;
+         button.layer.cornerRadius = 24;
+         UIButtonConfiguration *configuration = button.configuration;
+-        configuration.baseForegroundColor = selected ? PLStreamColor(0x121316, 1) : PLStreamColor(0x989ca8, 1);
++        configuration.baseForegroundColor = selected ? PLStreamColor(0x0f1c22, 1) : PLStreamColor(0xb8cbd9, 1);
+         button.configuration = configuration;
+     }
+     for (UIView *row in _streamMenuContent.arrangedSubviews.copy) [row removeFromSuperview];
+@@ -1560,10 +1649,6 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
      [self layoutStreamViewport];
      _streamMenuBackground.frame = _streamMenuPanel.bounds;
      CGFloat midX = CGRectGetMidX(self.view.bounds);
@@ -179,7 +318,7 @@
      if (_overlayView && !_overlayView.hidden) {
          _overlayView.center = CGPointMake(midX, _overlayView.frame.size.height / 2);
      }
-@@ -1794,6 +1876,9 @@
+@@ -1794,6 +1879,9 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
          // the first frame of video.
          strongSelf->_stageLabel.hidden = YES;
          strongSelf->_tipLabel.hidden = YES;
@@ -189,7 +328,7 @@
          
  #if !TARGET_OS_TV
          strongSelf->_streamMenuReady = YES;
-@@ -1919,8 +2004,10 @@
+@@ -1919,8 +2007,10 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
          NSString* lowerCase = [NSString stringWithFormat:@"%s in progress...", stageName];
          NSString* titleCase = [[[lowerCase substringToIndex:1] uppercaseString] stringByAppendingString:[lowerCase substringFromIndex:1]];
          [self->_stageLabel setText:titleCase];
@@ -200,7 +339,7 @@
      });
  }
  
-@@ -2096,6 +2183,10 @@
+@@ -2096,6 +2186,10 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
      [self prepareStreamPictureInPicture:NO];
  #endif
      [_spinner stopAnimating];

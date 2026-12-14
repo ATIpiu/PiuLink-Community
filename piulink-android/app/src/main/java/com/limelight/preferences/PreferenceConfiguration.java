@@ -445,7 +445,7 @@ public class PreferenceConfiguration {
         return PreferenceManager.getDefaultSharedPreferences(context).getString(DISPLAY_SETTINGS_REVISION, "");
     }
 
-    static void noteDisplaySettingsChanged(Context context) {
+    public static void noteDisplaySettingsChanged(Context context) {
         PreferenceManager.getDefaultSharedPreferences(context).edit()
                 .putString(DISPLAY_SETTINGS_REVISION, java.util.UUID.randomUUID().toString()).apply();
     }

@@ -383,13 +383,19 @@ pub(crate) fn list_authorized_devices(
         .collect())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AuthorizedDeviceChange {
+    pub devices: Vec<AuthorizedDeviceSummary>,
+    pub declined: bool,
+}
+
 pub(crate) fn change_authorized_device(
     executable: &Path,
     fingerprint: &str,
     command: &str,
     password: Option<&str>,
     stop: &AtomicBool,
-) -> Result<Vec<AuthorizedDeviceSummary>, String> {
+) -> Result<AuthorizedDeviceChange, String> {
     let target = access::Target::beside(executable)
         .filter(|t| t.is_installed())
         .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
@@ -407,12 +413,14 @@ pub(crate) fn change_authorized_device(
         },
         stop,
     )?;
-    Ok(state
+    let declined = matches!(state.device_outcome, Some(access::DeviceOutcome::Declined));
+    let devices = state
         .devices
         .unwrap_or_default()
         .into_iter()
         .map(AuthorizedDeviceSummary::from)
-        .collect())
+        .collect();
+    Ok(AuthorizedDeviceChange { devices, declined })
 }
 
 pub(crate) fn set_local_public(

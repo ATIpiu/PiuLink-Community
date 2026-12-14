@@ -145,6 +145,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private VirtualController virtualController;
 
     private PreferenceConfiguration prefConfig;
+    private int initialPrefWidth;
+    private int initialPrefHeight;
+    private int initialPrefFps;
     private SharedPreferences tombstonePrefs;
 
     private NvConnection conn;
@@ -244,6 +247,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private View streamMenuHandle;
     private View streamOverlayScrim;
     private LinearLayout streamMenuPanel;
+    private View.OnLayoutChangeListener overlayDecorLayoutListener;
+    private int lastResponsiveOverlayWidth;
+    private int lastResponsiveOverlayHeight;
+    private int lastResponsiveOverlaySmallestWidthDp;
     private enum StreamMenuTab {
         SCREEN(R.string.stream_tab_screen, R.id.streamMenuScreenPage),
         INPUT(R.string.stream_tab_input, R.id.streamMenuInputPage),
@@ -497,6 +504,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         // Read the stream preferences
         prefConfig = PreferenceConfiguration.readPreferences(this);
+        initialPrefWidth = prefConfig.width;
+        initialPrefHeight = prefConfig.height;
+        initialPrefFps = prefConfig.fps;
         int streamWidth = getIntent().getIntExtra(EXTRA_STREAM_WIDTH, 0);
         int streamHeight = getIntent().getIntExtra(EXTRA_STREAM_HEIGHT, 0);
         if (streamWidth > 0 && streamHeight > 0) {
@@ -553,7 +563,20 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             addStreamBentoRow(targetCard, R.drawable.ic_shortcut_keys,
                     R.string.shortcut_rail_open, true, view -> shortcutRailTrigger.performClick());
         }
-        getWindow().getDecorView().post(this::applyResponsiveStreamOverlayLayout);
+        View overlayDecor = getWindow().getDecorView();
+        overlayDecorLayoutListener = (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            int newWidth = right - left;
+            int newHeight = bottom - top;
+            int smallestWidthDp = getResources().getConfiguration().smallestScreenWidthDp;
+            if (newWidth > 0 && newHeight > 0 &&
+                    (newWidth != lastResponsiveOverlayWidth ||
+                     newHeight != lastResponsiveOverlayHeight ||
+                     smallestWidthDp != lastResponsiveOverlaySmallestWidthDp)) {
+                v.post(this::applyResponsiveStreamOverlayLayout);
+            }
+        };
+        overlayDecor.addOnLayoutChangeListener(overlayDecorLayoutListener);
+        overlayDecor.post(this::applyResponsiveStreamOverlayLayout);
         streamOverlayScrim = findViewById(R.id.streamOverlayScrim);
         streamOverlayScrim.setOnClickListener(view -> {
             releaseActiveShortcutRailChord();
@@ -978,6 +1001,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         // Set requested orientation for possible new screen size
         setPreferredOrientationForCurrentDisplay();
+
+        // Refresh stream overlay drawer/rail sizing immediately on rotation or fold/unfold.
+        View configDecor = getWindow().getDecorView();
+        if (configDecor.getWidth() > 0 && configDecor.getHeight() > 0) {
+            applyResponsiveStreamOverlayLayout();
+        }
+        configDecor.post(this::applyResponsiveStreamOverlayLayout);
 
         if (virtualController != null) {
             // Refresh layout of OSC for possible new screen size
@@ -1530,6 +1560,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (keyboardLayoutRoot != null && keyboardLayoutListener != null) {
             keyboardLayoutRoot.getViewTreeObserver()
                     .removeOnGlobalLayoutListener(keyboardLayoutListener);
+        }
+        if (overlayDecorLayoutListener != null && getWindow() != null) {
+            getWindow().getDecorView().removeOnLayoutChangeListener(overlayDecorLayoutListener);
+            overlayDecorLayoutListener = null;
         }
 
         if (KeyInterceptorService.instance != null) {
@@ -2738,6 +2772,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         int windowWidth = decor.getWidth();
         int windowHeight = decor.getHeight();
         if (windowWidth <= 0 || windowHeight <= 0) return;
+        lastResponsiveOverlayWidth = windowWidth;
+        lastResponsiveOverlayHeight = windowHeight;
+        lastResponsiveOverlaySmallestWidthDp = getResources().getConfiguration().smallestScreenWidthDp;
         applyTouchLayout(windowWidth, windowHeight);
 
         if (performanceOverlayView != null) {
@@ -4319,6 +4356,19 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void replacePreparedStream(int attempt, int width, int height, int fps, String requestId, boolean superScreen) {
+        if (attempt > 0 && !superScreen) {
+            PreferenceConfiguration currentPrefs = PreferenceConfiguration.readPreferences(this);
+            if ((currentPrefs.width != initialPrefWidth ||
+                    currentPrefs.height != initialPrefHeight ||
+                    currentPrefs.fps != initialPrefFps) &&
+                    currentPrefs.width > 0 && currentPrefs.height > 0) {
+                width = currentPrefs.width;
+                height = currentPrefs.height;
+                if (currentPrefs.fps > 0) {
+                    fps = currentPrefs.fps;
+                }
+            }
+        }
         Intent replacement = new Intent(getIntent()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         replacement.putExtra(EXTRA_SUPER_SCREEN, superScreen);
         replacement.putExtra(EXTRA_STREAM_WIDTH, width);

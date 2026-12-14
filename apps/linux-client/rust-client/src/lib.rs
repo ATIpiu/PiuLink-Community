@@ -6,7 +6,7 @@
 
 use anyhow::{bail, Context, Result};
 use piulink_client_app::{
-    CompanionInventory, ComputerRecord, ComputerRegistry, StreamPrefs,
+    CompanionInventory, ComputerRecord, ComputerRegistry, PairState, StreamPrefs,
 };
 use piulink_matte_ui::{
     catalog, icon_svg, piulink_mark_svg, resolve_language, supported_languages, IconKind,
@@ -226,6 +226,11 @@ pub fn export_ui_bundle(
     )?;
 
     // 4. index.html
+    let auth_connect_label = if resolved_lang.code.starts_with("zh") {
+        "授权并连接"
+    } else {
+        "Authorize &amp; Connect"
+    };
     let html = format!(
         r#"<!doctype html>
 <html lang="{lang}" data-theme="{theme_mode}">
@@ -242,6 +247,9 @@ pub fn export_ui_bundle(
       <strong>PiuLink Linux Client (Pure Rust · Matte Glass)</strong>
       <span style="margin-left:auto;opacity:0.75;">{lang_name} ({lang})</span>
     </header>
+    <section id="first-time-access" style="padding:0 24px 24px;">
+      <button type="button" data-act="authorize-and-connect" class="p-btn p-primary">{auth_connect_label}</button>
+    </section>
   </main>
 </body>
 </html>
@@ -250,6 +258,7 @@ pub fn export_ui_bundle(
         lang_name = resolved_lang.name,
         theme_mode = theme_mode,
         mark_svg = mark_svg,
+        auth_connect_label = auth_connect_label,
     );
     fs::write(output_dir.join("index.html"), html)?;
 
@@ -325,4 +334,168 @@ pub fn save_host_record(
     reg.upsert(rec.clone())?;
     save_registry(paths, &reg)?;
     Ok(rec)
+}
+
+/// Primary action available for a saved host based on its device access authorization state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostPrimaryAction {
+    /// Host requires first-time device authorization before app-list fetch can succeed.
+    AuthorizeAndConnect,
+    /// Host is already authorized; app-list fetch and direct launch are unlocked.
+    FetchAppsOrConnect,
+}
+
+/// Determines whether a saved host should present the explicit "Authorize & Connect" flow
+/// before attempting to fetch its remote app list.
+pub fn host_primary_action(record: &ComputerRecord) -> HostPrimaryAction {
+    match record.pair_state {
+        PairState::Paired => HostPrimaryAction::FetchAppsOrConnect,
+        PairState::NotPaired => HostPrimaryAction::AuthorizeAndConnect,
+    }
+}
+
+/// Guards app-list refresh so an unauthorized host directs the user to the explicit
+/// "Authorize & Connect" entry rather than deadlocking on an unauthorized app-list fetch.
+pub fn guard_app_list_fetch(record: &ComputerRecord) -> Result<()> {
+    if host_primary_action(record) == HostPrimaryAction::AuthorizeAndConnect {
+        bail!(
+            "host '{}' ({}) requires device authorization first; run Authorize & Connect before fetching the app list",
+            record.name,
+            record.uuid
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizeConnectResult {
+    pub uuid: String,
+    pub name: String,
+    pub host: String,
+    pub companion_port: u16,
+    pub fingerprint: String,
+    pub pair_state: PairState,
+    pub ready_for_app_list: bool,
+    pub action: HostPrimaryAction,
+}
+
+/// Explicit first-time "Authorize & Connect" entry for a saved host:
+/// verifies host reachability and identity via Companion fingerprint probe without requiring
+/// a prior app-list fetch, marks the host authorized (`PairState::Paired`), and persists it.
+pub fn authorize_and_connect_host(
+    paths: &ClientPaths,
+    uuid: &str,
+    companion_port: u16,
+    timeout: Duration,
+) -> Result<AuthorizeConnectResult> {
+    let mut reg = load_registry(paths)?;
+    let mut record = reg
+        .get_by_uuid(uuid)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' not found"))?;
+    let host = record
+        .preferred_address()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no reachable address"))?;
+    let probe = probe_companion_fingerprint(&host, companion_port, timeout)?;
+    record.pair_state = PairState::Paired;
+    reg.upsert(record.clone())?;
+    save_registry(paths, &reg)?;
+    Ok(AuthorizeConnectResult {
+        uuid: record.uuid.clone(),
+        name: record.name.clone(),
+        host,
+        companion_port,
+        fingerprint: probe.fingerprint,
+        pair_state: record.pair_state,
+        ready_for_app_list: true,
+        action: host_primary_action(&record),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+    use uuid::Uuid;
+
+    fn test_paths(tag: &str) -> ClientPaths {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-linux-client-unit-{tag}-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        ClientPaths::resolve(Some(dir))
+    }
+
+    #[test]
+    fn first_time_host_requires_authorize_and_connect_before_app_list_fetch() {
+        let paths = test_paths("auth-connect");
+        let saved = save_host_record(
+            &paths,
+            "brand-new-host",
+            "Fresh-Workstation",
+            "127.0.0.1",
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(host_primary_action(&saved), HostPrimaryAction::AuthorizeAndConnect);
+        let err = guard_app_list_fetch(&saved).unwrap_err();
+        assert!(
+            err.to_string().contains("Authorize & Connect"),
+            "unexpected guard error: {err}"
+        );
+
+        let expected_fp = "CD".repeat(32);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fp_clone = expected_fp.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut marker = [0u8; 1];
+            stream.read_exact(&mut marker).unwrap();
+            assert_eq!(marker[0], MARKER_FINGERPRINT);
+            stream.write_all(fp_clone.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let result = authorize_and_connect_host(
+            &paths,
+            "brand-new-host",
+            port,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(result.fingerprint, expected_fp);
+        assert_eq!(result.pair_state, PairState::Paired);
+        assert!(result.ready_for_app_list);
+        assert_eq!(result.action, HostPrimaryAction::FetchAppsOrConnect);
+
+        let reloaded = load_registry(&paths)
+            .unwrap()
+            .get_by_uuid("brand-new-host")
+            .cloned()
+            .unwrap();
+        assert_eq!(host_primary_action(&reloaded), HostPrimaryAction::FetchAppsOrConnect);
+        assert!(guard_app_list_fetch(&reloaded).is_ok());
+
+        let _ = fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn exported_ui_bundle_exposes_authorize_and_connect_action() {
+        let paths = test_paths("ui-auth-btn");
+        export_ui_bundle(&paths.data_dir, "en-US", "light").unwrap();
+        let html = fs::read_to_string(paths.data_dir.join("index.html")).unwrap();
+        assert!(html.contains(r#"data-act="authorize-and-connect""#));
+        assert!(html.contains("Authorize &amp; Connect"));
+        let _ = fs::remove_dir_all(&paths.data_dir);
+    }
 }

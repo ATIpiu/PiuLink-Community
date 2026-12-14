@@ -122,7 +122,11 @@ foreach ($pkg in $chain) {
     Assert-EqualFiles $original $restored "$role installation files"
     $app = Join-Path $work "bundle-$role/PFiles64/ATIPiu Labs/PiuLink $role/PiuLink.$role"
     $appRoot = Split-Path -Parent $app
-    if ($role -eq 'Host' -and [version]$pkg.Version -ge [version]'0.2.239' -and
+    $isPureRustHost = ($role -eq 'Host') -and
+        (Test-Path -LiteralPath (Join-Path $appRoot 'PiuLink.Host.exe') -PathType Leaf) -and
+        !(Test-Path -LiteralPath (Join-Path $appRoot 'coreclr.dll') -PathType Leaf) -and
+        !(Test-Path -LiteralPath (Join-Path $appRoot 'PiuLink.Host.dll') -PathType Leaf)
+    if ($role -eq 'Host' -and !$isPureRustHost -and [version]$pkg.Version -ge [version]'0.2.239' -and
         !(Test-Path -LiteralPath (Join-Path $appRoot 'piulink_file_transfer.dll') -PathType Leaf)) {
         throw 'Missing the native Host directory-transfer component.'
     }
@@ -134,6 +138,15 @@ foreach ($pkg in $chain) {
         }
         foreach ($file in 'PiuLink.Client.exe', 'PiuLink.Client.dll', 'PiuLink.Client.runtimeconfig.json', 'coreclr.dll', 'moonlight-qt') {
             if (Test-Path -LiteralPath (Join-Path $appRoot $file)) { throw "Unexpected legacy client payload: $file" }
+        }
+    } elseif ($isPureRustHost) {
+        foreach ($file in 'PiuLink.Host.exe', 'piulink-host.exe', 'PiuLink.ShareTarget.exe') {
+            if (!(Test-Path -LiteralPath (Join-Path $appRoot $file) -PathType Leaf)) {
+                throw "Missing native Windows host component: $file"
+            }
+        }
+        foreach ($file in 'PiuLink.Host.dll', 'PiuLink.Host.runtimeconfig.json', 'PiuLink.Host.deps.json', 'coreclr.dll') {
+            if (Test-Path -LiteralPath (Join-Path $appRoot $file)) { throw "Unexpected legacy host payload: $file" }
         }
     } else {
         $runtime = (Get-Content -LiteralPath "$app.runtimeconfig.json" -Raw | ConvertFrom-Json).runtimeOptions
