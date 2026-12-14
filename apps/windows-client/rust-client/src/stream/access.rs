@@ -21,7 +21,11 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read, Write},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread,
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -31,8 +35,8 @@ use zeroize::Zeroizing;
 use super::{cancelled, InviteAccess, PromptBridge};
 
 const FRAME_LIMIT: usize = 4096;
-const OWNER_APPROVAL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(70);
-const LEGACY_APPROVAL_CLOSE_THRESHOLD: Duration = Duration::from_secs(24);
+const OWNER_APPROVAL_WAIT_HORIZON: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_PASSWORD_ATTEMPTS: u8 = 3;
 
 pub(crate) fn forget_host(host_id: Option<Uuid>, host_address: Option<&str>) -> Result<(), String> {
     registry::forget(host_id, host_address)
@@ -104,44 +108,23 @@ pub(super) fn authorize(
         cancel,
         progress,
     )?;
-    let mut initial_decline = matches!(reply.status.as_str(), "Declined" | "ProofRejected");
-    while initial_decline
-        || matches!(
-            reply.status.as_str(),
-            "PasswordRequired" | "PasswordRejected" | "ApprovalTimedOut" | "ApprovalInterrupted"
-        )
-    {
-        initial_decline = false;
-        progress("请选择连接授权方式。");
-        let answer = prompts.ask(
-            "authorize",
-            label,
-            &client.pin,
-            &reply.status,
-            None,
-            None,
-            cancel,
-            None,
-        )?;
-        let (password, once) = match answer.decision {
-            "once" => (None, true),
-            "password" => {
-                let value = answer
-                    .password
-                    .as_deref()
-                    .filter(|value| (1..=128).contains(&value.encode_utf16().count()))
-                    .ok_or("授权密码长度无效。")?;
-                (Some(value), false)
-            }
-            _ => return Err("已取消本次主机授权。".into()),
-        };
-        reply = client.exchange(
+    if matches!(
+        reply.status.as_str(),
+        "Declined"
+            | "ProofRejected"
+            | "PasswordRequired"
+            | "PasswordRejected"
+            | "ApprovalTimedOut"
+            | "ApprovalInterrupted"
+    ) {
+        reply = wait_for_unified_authorization(
+            &client,
             host,
             port,
             &key,
-            password,
             secret.as_deref().map(Vec::as_slice),
-            once,
+            label,
+            prompts,
             cancel,
             progress,
         )?;
@@ -164,6 +147,178 @@ pub(super) fn authorize(
         cancel,
     )?;
     Ok(Some(permit))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_for_unified_authorization(
+    client: &AuthClient,
+    host: &StreamAdvertisement,
+    port: u16,
+    key: &key::DeviceKey,
+    secret: Option<&[u8]>,
+    label: &str,
+    prompts: &PromptBridge<'_>,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(&'static str),
+) -> Result<Authorization, String> {
+    enum UnifiedEvent {
+        Approval(Result<Authorization, String>),
+        Prompt(Result<crate::commands::Answer, String>),
+    }
+    struct CancelGuard<'a>(&'a AtomicBool, &'a AtomicBool);
+    impl Drop for CancelGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            self.1.store(true, Ordering::Release);
+        }
+    }
+
+    let approval_cancel = AtomicBool::new(false);
+    let prompt_cancel = AtomicBool::new(false);
+    let approval_done = AtomicBool::new(false);
+    let (event_tx, event_rx) = mpsc::channel::<UnifiedEvent>();
+
+    thread::scope(|scope| {
+        let _guard = CancelGuard(&approval_cancel, &prompt_cancel);
+
+        // Background Host owner approval wait (no 70s hard timeout).
+        let approval_tx = event_tx.clone();
+        let approval_cancel_ref = &approval_cancel;
+        let prompt_cancel_ref = &prompt_cancel;
+        let approval_done_ref = &approval_done;
+        scope.spawn(move || {
+            let res = client.exchange(
+                host,
+                port,
+                key,
+                None,
+                secret,
+                true,
+                approval_cancel_ref,
+                &|_| {},
+            );
+            let is_decisive = matches!(
+                &res,
+                Ok(auth) if matches!(auth.status.as_str(), "Authorized" | "Declined" | "RouteDisabled")
+            );
+            let _ = approval_tx.send(UnifiedEvent::Approval(res));
+            if is_decisive {
+                approval_done_ref.store(true, Ordering::Release);
+                prompt_cancel_ref.store(true, Ordering::Release);
+            }
+        });
+
+        let spawn_prompt = |status: String| {
+            if approval_done.load(Ordering::Acquire) {
+                return;
+            }
+            prompt_cancel.store(false, Ordering::Release);
+            let prompt_tx = event_tx.clone();
+            let prompt_cancel_ref = &prompt_cancel;
+            let pin_ref = &client.pin;
+            scope.spawn(move || {
+                let res = prompts.ask(
+                    "authorize",
+                    label,
+                    pin_ref,
+                    &status,
+                    None,
+                    None,
+                    prompt_cancel_ref,
+                    None,
+                );
+                let _ = prompt_tx.send(UnifiedEvent::Prompt(res));
+            });
+        };
+
+        progress("正在等待主机确认…");
+        spawn_prompt("Waiting".to_owned());
+
+        let mut wrong_passwords: u8 = 0;
+
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(super::CANCELLED.into());
+            }
+            match event_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(UnifiedEvent::Approval(res)) => match res {
+                    Ok(auth) if auth.status == "Authorized" => {
+                        progress("主机已批准连接，正在进入桌面…");
+                        return Ok(auth);
+                    }
+                    Ok(auth) if auth.status == "Declined" => {
+                        return Err("主机已拒绝本次连接".into());
+                    }
+                    Ok(auth) if auth.status == "RouteDisabled" => {
+                        return Err(
+                            "对方主机未开启远程/公网邀请访问，请在对方 PiuLink 中开启后重试。"
+                                .into(),
+                        );
+                    }
+                    _ => {
+                        // Keep the unified modal open so the user can still enter the password.
+                    }
+                },
+                Ok(UnifiedEvent::Prompt(Ok(answer))) => match answer.decision {
+                    "password" => {
+                        let Some(pwd) = answer
+                            .password
+                            .as_deref()
+                            .filter(|v| (1..=128).contains(&v.encode_utf16().count()))
+                        else {
+                            let status = if wrong_passwords > 0 {
+                                format!("PasswordRejected:{}", MAX_PASSWORD_ATTEMPTS - wrong_passwords)
+                            } else {
+                                "Waiting".to_owned()
+                            };
+                            spawn_prompt(status);
+                            continue;
+                        };
+                        let pwd_reply = client.exchange(
+                            host,
+                            port,
+                            key,
+                            Some(pwd),
+                            secret,
+                            false,
+                            cancel,
+                            &|_| {},
+                        )?;
+                        if pwd_reply.status == "Authorized" {
+                            progress("密码验证通过，正在进入桌面…");
+                            return Ok(pwd_reply);
+                        }
+                        if pwd_reply.status == "RouteDisabled" {
+                            return Err(
+                                "对方主机未开启远程/公网邀请访问，请在对方 PiuLink 中开启后重试。"
+                                    .into(),
+                            );
+                        }
+                        wrong_passwords = wrong_passwords.saturating_add(1);
+                        if wrong_passwords >= MAX_PASSWORD_ATTEMPTS {
+                            return Err("密码连续错误 3 次，已退出本次连接".into());
+                        }
+                        let remaining = MAX_PASSWORD_ATTEMPTS - wrong_passwords;
+                        spawn_prompt(format!("PasswordRejected:{remaining}"));
+                    }
+                    _ => return Err("已取消本次主机授权。".into()),
+                },
+                Ok(UnifiedEvent::Prompt(Err(err))) => {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(super::CANCELLED.into());
+                    }
+                    if !prompt_cancel.load(Ordering::Acquire) {
+                        return Err(err);
+                    }
+                    // Prompt was cancelled by the background approval thread; wait for the Approval event.
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("主机授权连接已中断。".into());
+                }
+            }
+        }
+    })
 }
 
 fn advertised_pin(host: &StreamAdvertisement, port: u16) -> Result<String, String> {
@@ -234,12 +389,7 @@ impl AuthClient {
         addr.set_port(port);
         let socket = DeadlineSocket::connect(addr, Instant::now() + Duration::from_secs(5))
             .map_err(|_| "无法连接主机授权服务。请检查对方电脑的 PiuLink 和 TCP 48011。")?;
-        let approval = explicit_approval
-            || (password.is_none()
-                && invite.is_none()
-                && socket.local_addr().ok().is_some_and(|local| {
-                    crate::devices::is_local_approval_route(local.ip(), addr.ip())
-                }));
+        let approval = explicit_approval;
         let deadline = Instant::now() + Duration::from_secs(if approval { 32 } else { 8 });
         let mut socket = socket.with_cancel(Some(cancel));
         socket.set_deadline(deadline);
@@ -296,11 +446,10 @@ impl AuthClient {
             },
         )
         .map_err(|_| "无法发送主机授权证明。")?;
-        let started = Instant::now();
         if approval {
             stream
                 .sock
-                .set_deadline(started + OWNER_APPROVAL_RESPONSE_TIMEOUT);
+                .set_deadline(Instant::now() + OWNER_APPROVAL_WAIT_HORIZON);
         }
         progress(if approval {
             "正在等对方在 PiuLink 中批准连接…"
@@ -316,14 +465,7 @@ impl AuthClient {
         let reply: Reply = match read(&mut stream) {
             Err(error) if approval && error.kind() != io::ErrorKind::InvalidData => {
                 cancelled(cancel)?;
-                let timeout = error.kind() == io::ErrorKind::TimedOut
-                    || error.kind() == io::ErrorKind::WouldBlock
-                    || started.elapsed() >= LEGACY_APPROVAL_CLOSE_THRESHOLD;
-                return Ok(Authorization::without_permit(if timeout {
-                    "ApprovalTimedOut"
-                } else {
-                    "ApprovalInterrupted"
-                }));
+                return Ok(Authorization::without_permit("ApprovalInterrupted"));
             }
             Err(_) => return Err("主机返回了无效的授权响应。".into()),
             Ok(reply) => reply,

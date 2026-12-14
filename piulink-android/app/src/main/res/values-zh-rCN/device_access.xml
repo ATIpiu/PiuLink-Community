@@ -9,7 +9,16 @@
     <string name="device_host_identity">核对主机身份</string>
     <string name="device_verify_host">请与电脑首页的主机标识核对：%1$s。两端一致后再继续。</string>
     <string name="device_match">标识一致</string>
-    <string name="device_owner_declined">主机已拒绝本次连接，或请求已过期。</string>
+    <string name="device_owner_declined">主机已拒绝本次连接</string>
+    <string name="device_approval_waiting">正在等待主机端点击确认…</string>
+    <string name="device_approval_divider">或输入主机连接密码直接连接</string>
+    <string name="device_approval_password_placeholder">输入主机连接密码</string>
+    <string name="device_approval_password_submit">使用密码连接</string>
+    <string name="device_approval_password_verifying">正在验证密码…</string>
+    <string name="device_approval_cancel">取消连接</string>
+    <string name="device_approval_password_retry">密码错误（还可重试 %1$d 次）</string>
+    <string name="device_approval_password_exhausted">密码连续错误 3 次，已退出本次连接</string>
+    <string name="device_approval_fingerprint_badge">标识 %1$s</string>
     <string name="device_connection_warning">远程控制已连接 · 谨防冒充客服，不转账、不展示验证码。</string>
     <string name="device_trusted_session">信任设备免密</string>
     <string name="device_once_session">仅允许本次</string>

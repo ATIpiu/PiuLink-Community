@@ -9,7 +9,16 @@
     <string name="device_host_identity">Host identity</string>
     <string name="device_verify_host">Compare %1$s with the host ID shown on the computer. Continue only if both match.</string>
     <string name="device_match">IDs match</string>
-    <string name="device_owner_declined">The host declined this connection or the request expired.</string>
+    <string name="device_owner_declined">The host declined this connection.</string>
+    <string name="device_approval_waiting">Waiting for host confirmation…</string>
+    <string name="device_approval_divider">Or enter the host connection password</string>
+    <string name="device_approval_password_placeholder">Enter host connection password</string>
+    <string name="device_approval_password_submit">Connect with password</string>
+    <string name="device_approval_password_verifying">Verifying password…</string>
+    <string name="device_approval_cancel">Cancel connection</string>
+    <string name="device_approval_password_retry">Incorrect password (%1$d attempts left)</string>
+    <string name="device_approval_password_exhausted">Incorrect password 3 times. Connection cancelled.</string>
+    <string name="device_approval_fingerprint_badge">ID %1$s</string>
     <string name="device_connection_warning">Remote control is active. Beware of impersonation. Never transfer funds or share verification codes.</string>
     <string name="device_trusted_session">Trusted device</string>
     <string name="device_once_session">Allowed once</string>

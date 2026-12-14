@@ -70,6 +70,7 @@ fn make_payload_for_mac_action(action: &str, dev_id: &str, route_id: &str) -> Va
         "host-save-port" => json!({ "port": 49020 }),
         "host-save-pwd" => json!({ "password": "StrongPassword123!" }),
         "host-approval-trust" => json!({ "passwordVerified": true }),
+        "host-paired-trust" => json!({ "id": "auth-dev-1", "passwordVerified": true }),
         "host-paired-toggle" | "host-paired-revoke" | "host-trusted-revoke" => {
             json!({ "id": "auth-dev-1" })
         }

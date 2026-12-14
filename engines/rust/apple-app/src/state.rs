@@ -69,6 +69,10 @@ pub struct PromptState {
     pub message: String,
     pub can_request_owner: bool,
     pub confirm: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub remaining_attempts: Option<u8>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -261,7 +265,7 @@ impl Default for HostSummaryState {
             active_session_peer: None,
             pending_approval: None,
             pending_approval_id: None,
-            pending_approval_can_trust: true,
+            pending_approval_can_trust: false,
         }
     }
 }
@@ -280,6 +284,8 @@ pub struct PairedDeviceItem {
     pub id: String,
     pub name: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -680,7 +686,7 @@ impl AppleAppState {
         self.host_summary.active_session_peer = self.host_settings.active_session_peer.clone();
         self.host_summary.input_access_allowed = self.host_settings.input_access_allowed;
         self.host_summary.screen_access_allowed = self.host_settings.screen_access_allowed;
-        self.host_summary.pending_approval_can_trust = !self.host_settings.has_password;
+        self.host_summary.pending_approval_can_trust = false;
         if let Some(ref pending) = self.host_settings.pending_approval {
             self.host_summary.pending_approval = Some(pending.device_name.clone());
             self.host_summary.pending_approval_id = Some(pending.id.clone());
@@ -707,6 +713,7 @@ impl AppleAppState {
                 id: d.id.clone(),
                 name: d.name.clone(),
                 enabled: d.enabled,
+                trusted: d.trusted,
             })
             .collect();
     }

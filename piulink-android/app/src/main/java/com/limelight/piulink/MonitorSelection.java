@@ -70,9 +70,12 @@ public final class MonitorSelection {
         }, "PiuLink display prewarm").start();
     }
     private static final java.util.WeakHashMap<Activity, Integer> generations = new java.util.WeakHashMap<>();
+    private static final java.util.WeakHashMap<Activity, Runnable> activeApprovalCancels = new java.util.WeakHashMap<>();
     private static final DisplayPreparationState.Pending<Activity> preparations = new DisplayPreparationState.Pending<>();
     public static synchronized void cancel(Activity activity) {
         generations.put(activity, generation(activity) + 1);
+        Runnable cancelApproval = activeApprovalCancels.remove(activity);
+        if (cancelApproval != null) cancelApproval.run();
         DisplayPreparationState pending = preparations.cancel(activity);
         if (pending != null) release(activity, pending.hostId, pending.host, pending.requestId);
     }
@@ -1544,22 +1547,14 @@ public final class MonitorSelection {
                             preparedMode.width, preparedMode.height, preparedMode.fps, scalePercent);
                 } else if (result instanceof com.limelight.piulink.access.DeviceAccessFlow.AuthRequired) {
                     String status = ((com.limelight.piulink.access.DeviceAccessFlow.AuthRequired) result).status;
-                    int prompt = com.limelight.piulink.access.DeviceAccessFlow.passwordPrompt(status);
-                    if (prompt != 0) {
-                        promptConnectionPassword(activity, prompt,
-                                password -> prepareAndAccept(activity, hostId, hostAddress, selected, display,
-                                        exclusive, preparedMode.width, preparedMode.height, preparedMode.fps, scalePercent, password, false),
-                                () -> prepareAndAccept(activity, hostId, hostAddress, selected, display,
-                                        exclusive, preparedMode.width, preparedMode.height, preparedMode.fps, scalePercent, null, true));
+                    if (com.limelight.piulink.access.DeviceAccessFlow.isDeclined(status)) {
+                        android.widget.Toast.makeText(activity, R.string.device_owner_declined, android.widget.Toast.LENGTH_LONG).show();
+                        cancelReconnect(activity);
+                    } else if (com.limelight.piulink.access.DeviceAccessFlow.passwordPrompt(status) != 0) {
+                        startUnifiedHostApproval(activity, hostId, hostAddress, selected, display,
+                                exclusive, preparedMode.width, preparedMode.height, preparedMode.fps, scalePercent);
                     } else {
-                        int message;
-                        switch (status) {
-                            case "RateLimited": message = R.string.device_access_rate_limited; break;
-                            case "Declined": message = R.string.device_owner_declined; break;
-                            case "RouteDisabled": message = R.string.invite_public_entry_closed; break;
-                            case "InviteRequired": message = R.string.device_access_invite_first; break;
-                            default: message = R.string.device_access_unavailable;
-                        }
+                        int message = accessErrorMessage(status);
                         new TouchDialog(activity).setMessage(message)
                                 .setPositiveButton(android.R.string.ok, (d, which) -> cancelReconnect(activity))
                                 .setOnCancelListener(d -> cancelReconnect(activity))
@@ -1629,31 +1624,200 @@ public final class MonitorSelection {
         activity.runOnUiThread(() -> progress.setMessage(activity.getText(R.string.monitor_preparing)));
     }
 
-    static AlertDialog promptConnectionPassword(Activity activity, int prompt,
-                                                 java.util.function.Consumer<String> submit, Runnable askOwner) {
-        android.widget.EditText input = new android.widget.EditText(activity);
-        input.setSingleLine();
-        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        input.setFilters(new android.text.InputFilter[] { new android.text.InputFilter.LengthFilter(128) });
-        input.setSaveEnabled(false);
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+    private static int accessErrorMessage(String status) {
+        if (com.limelight.piulink.access.DeviceAccessFlow.isDeclined(status)) {
+            return R.string.device_owner_declined;
         }
-        input.setHint(R.string.device_access_password);
-        if (prompt == R.string.device_access_password_wrong) input.setError(activity.getText(prompt));
-        android.app.AlertDialog.Builder dialog = new TouchDialog(activity).setTitle(R.string.device_access_password).setView(input);
-        if (prompt == R.string.device_approval_timeout || prompt == R.string.device_approval_no_reply) {
-            dialog.setMessage(prompt);
+        switch (status) {
+            case "RateLimited": return R.string.device_access_rate_limited;
+            case "RouteDisabled": return R.string.invite_public_entry_closed;
+            case "InviteRequired": return R.string.device_access_invite_first;
+            default: return R.string.device_access_unavailable;
         }
-        return dialog.setNeutralButton(R.string.device_request_owner, (d, which) -> askOwner.run())
-                .setNegativeButton(android.R.string.cancel, (d, which) -> cancelReconnect(activity))
-                .setOnCancelListener(d -> cancelReconnect(activity))
-                .setPositiveButton(android.R.string.ok, (d, which) -> {
-                    String password = input.getText().toString();
-                    input.setText("");
-                    if (!password.isEmpty()) submit.accept(password);
-                    else cancelReconnect(activity);
-                }).show();
+    }
+
+    private static void startUnifiedHostApproval(Activity activity, String hostId, String hostAddress, Selected selected,
+                                                 DisplayInventoryClient.Display display, boolean exclusive,
+                                                 int width, int height, int fps, int scalePercent) {
+        if (activity.isFinishing() || activity.isDestroyed() || !isCurrent(activity, selected)) return;
+        final String uuid = baseDisplayProfile(hostId);
+        final String fingerprint = com.limelight.piulink.access.DeviceAccessFlow.pinnedKey(activity, uuid);
+        String hostName = hostAddress;
+        String remark = DeviceRemarks.get(activity, uuid);
+        if (remark != null && !remark.trim().isEmpty()) {
+            hostName = remark.trim();
+        } else if (activity.getIntent() != null) {
+            String extraName = activity.getIntent().getStringExtra(com.limelight.Game.EXTRA_PC_NAME);
+            if (extraName != null && !extraName.trim().isEmpty()) {
+                hostName = extraName.trim();
+            }
+        }
+
+        final android.os.CancellationSignal approvalCancel = new android.os.CancellationSignal();
+        final android.os.CancellationSignal[] passwordCancelRef = new android.os.CancellationSignal[1];
+        final java.util.concurrent.atomic.AtomicBoolean finished = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final int[] wrongPasswordAttempts = { 0 };
+        final HostApprovalDialog[] dialogRef = new HostApprovalDialog[1];
+
+        final Runnable cleanup = () -> {
+            finished.set(true);
+            approvalCancel.cancel();
+            android.os.CancellationSignal pwdCancel = passwordCancelRef[0];
+            passwordCancelRef[0] = null;
+            if (pwdCancel != null) pwdCancel.cancel();
+            activity.runOnUiThread(() -> {
+                if (dialogRef[0] != null) {
+                    dialogRef[0].dismissSilently();
+                    dialogRef[0] = null;
+                }
+            });
+        };
+        synchronized (MonitorSelection.class) {
+            Runnable prev = activeApprovalCancels.put(activity, cleanup);
+            if (prev != null) prev.run();
+        }
+
+        final HostApprovalDialog dialog = HostApprovalDialog.show(activity, hostName, fingerprint,
+                new HostApprovalDialog.Listener() {
+                    @Override
+                    public void onSubmitPassword(String password) {
+                        if (finished.get() || !isCurrent(activity, selected)) return;
+                        // Keep approvalCancel alive so Host confirmation remains active in parallel.
+                        android.os.CancellationSignal prevPwd = passwordCancelRef[0];
+                        if (prevPwd != null) prevPwd.cancel();
+                        android.os.CancellationSignal pwdCancel = new android.os.CancellationSignal();
+                        passwordCancelRef[0] = pwdCancel;
+                        if (dialogRef[0] != null) dialogRef[0].setPasswordBusy(true);
+                        new Thread(() -> {
+                            try {
+                                String permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(
+                                        activity, uuid, hostAddress, password, false, pwdCancel);
+                                if (permit != null && finished.compareAndSet(false, true)) {
+                                    approvalCancel.cancel();
+                                    com.limelight.piulink.access.DeviceAccessFlow.cachePermit(uuid, hostAddress, permit);
+                                    synchronized (MonitorSelection.class) { activeApprovalCancels.remove(activity, cleanup); }
+                                    activity.runOnUiThread(() -> {
+                                        if (dialogRef[0] != null) dialogRef[0].dismissSilently();
+                                        if (!activity.isFinishing() && !activity.isDestroyed() && isCurrent(activity, selected)) {
+                                            prepareAndAccept(activity, hostId, hostAddress, selected, display,
+                                                    exclusive, width, height, fps, scalePercent);
+                                        }
+                                    });
+                                }
+                            } catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired auth) {
+                                activity.runOnUiThread(() -> {
+                                    if (finished.get() || passwordCancelRef[0] != pwdCancel || activity.isFinishing() || activity.isDestroyed()) return;
+                                    passwordCancelRef[0] = null;
+                                    if ("PasswordRejected".equals(auth.status)) {
+                                        wrongPasswordAttempts[0]++;
+                                        if (wrongPasswordAttempts[0] >= com.limelight.piulink.access.DeviceAccessFlow.MAX_PASSWORD_ATTEMPTS) {
+                                            if (finished.compareAndSet(false, true)) {
+                                                approvalCancel.cancel();
+                                                synchronized (MonitorSelection.class) { activeApprovalCancels.remove(activity, cleanup); }
+                                                if (dialogRef[0] != null) dialogRef[0].dismissSilently();
+                                                android.widget.Toast.makeText(activity, R.string.device_approval_password_exhausted, android.widget.Toast.LENGTH_LONG).show();
+                                                cancelReconnect(activity);
+                                            }
+                                        } else if (dialogRef[0] != null && dialogRef[0].isShowing()) {
+                                            int remaining = com.limelight.piulink.access.DeviceAccessFlow.MAX_PASSWORD_ATTEMPTS - wrongPasswordAttempts[0];
+                                            dialogRef[0].showPasswordError(
+                                                    activity.getString(R.string.device_approval_password_retry, remaining), true);
+                                        }
+                                    } else if (com.limelight.piulink.access.DeviceAccessFlow.isDeclined(auth.status)) {
+                                        if (finished.compareAndSet(false, true)) {
+                                            approvalCancel.cancel();
+                                            synchronized (MonitorSelection.class) { activeApprovalCancels.remove(activity, cleanup); }
+                                            if (dialogRef[0] != null) dialogRef[0].dismissSilently();
+                                            android.widget.Toast.makeText(activity, R.string.device_owner_declined, android.widget.Toast.LENGTH_LONG).show();
+                                            cancelReconnect(activity);
+                                        }
+                                    } else if (dialogRef[0] != null && dialogRef[0].isShowing()) {
+                                        dialogRef[0].showPasswordError(activity.getString(accessErrorMessage(auth.status)), false);
+                                    }
+                                });
+                            } catch (InterruptedException ignored) {
+                            } catch (Exception error) {
+                                activity.runOnUiThread(() -> {
+                                    if (finished.get() || passwordCancelRef[0] != pwdCancel || pwdCancel.isCanceled()) return;
+                                    passwordCancelRef[0] = null;
+                                    if (dialogRef[0] != null && dialogRef[0].isShowing()) {
+                                        dialogRef[0].showPasswordError(activity.getString(R.string.direct_host_unavailable), false);
+                                    }
+                                });
+                            }
+                        }, "PiuLink launch password").start();
+                    }
+
+                    @Override
+                    public void onCancel() {
+                        if (finished.compareAndSet(false, true)) {
+                            approvalCancel.cancel();
+                            android.os.CancellationSignal pwdCancel = passwordCancelRef[0];
+                            passwordCancelRef[0] = null;
+                            if (pwdCancel != null) pwdCancel.cancel();
+                            synchronized (MonitorSelection.class) { activeApprovalCancels.remove(activity, cleanup); }
+                            cancelReconnect(activity);
+                        }
+                    }
+                });
+        dialogRef[0] = dialog;
+
+        // Immediately start the Host approval request (askOwner = true) in the background with no client timeout.
+        new Thread(() -> {
+            try {
+                String permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(
+                        activity, uuid, hostAddress, null, true, approvalCancel);
+                if (permit != null && finished.compareAndSet(false, true)) {
+                    android.os.CancellationSignal pwdCancel = passwordCancelRef[0];
+                    passwordCancelRef[0] = null;
+                    if (pwdCancel != null) pwdCancel.cancel();
+                    com.limelight.piulink.access.DeviceAccessFlow.cachePermit(uuid, hostAddress, permit);
+                    synchronized (MonitorSelection.class) { activeApprovalCancels.remove(activity, cleanup); }
+                    activity.runOnUiThread(() -> {
+                        if (dialogRef[0] != null) dialogRef[0].dismissSilently();
+                        if (!activity.isFinishing() && !activity.isDestroyed() && isCurrent(activity, selected)) {
+                            prepareAndAccept(activity, hostId, hostAddress, selected, display,
+                                    exclusive, width, height, fps, scalePercent);
+                        }
+                    });
+                }
+            } catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired auth) {
+                if (com.limelight.piulink.access.DeviceAccessFlow.isDeclined(auth.status)) {
+                    if (finished.compareAndSet(false, true)) {
+                        android.os.CancellationSignal pwdCancel = passwordCancelRef[0];
+                        passwordCancelRef[0] = null;
+                        if (pwdCancel != null) pwdCancel.cancel();
+                        synchronized (MonitorSelection.class) { activeApprovalCancels.remove(activity, cleanup); }
+                        activity.runOnUiThread(() -> {
+                            if (dialogRef[0] != null) dialogRef[0].dismissSilently();
+                            if (!activity.isFinishing() && !activity.isDestroyed()) {
+                                android.widget.Toast.makeText(activity, R.string.device_owner_declined, android.widget.Toast.LENGTH_LONG).show();
+                            }
+                            cancelReconnect(activity);
+                        });
+                    }
+                } else if (!"ApprovalTimedOut".equals(auth.status) && !"ApprovalInterrupted".equals(auth.status)) {
+                    if (finished.compareAndSet(false, true)) {
+                        android.os.CancellationSignal pwdCancel = passwordCancelRef[0];
+                        passwordCancelRef[0] = null;
+                        if (pwdCancel != null) pwdCancel.cancel();
+                        synchronized (MonitorSelection.class) { activeApprovalCancels.remove(activity, cleanup); }
+                        activity.runOnUiThread(() -> {
+                            if (dialogRef[0] != null) dialogRef[0].dismissSilently();
+                            if (!activity.isFinishing() && !activity.isDestroyed()) {
+                                android.widget.Toast.makeText(activity, accessErrorMessage(auth.status), android.widget.Toast.LENGTH_LONG).show();
+                            }
+                            cancelReconnect(activity);
+                        });
+                    }
+                }
+            } catch (InterruptedException ignored) {
+            } catch (Exception error) {
+                if (!approvalCancel.isCanceled()) {
+                    LimeLog.warning("Background host approval wait ended: " + error.getMessage());
+                }
+            }
+        }, "PiuLink host approval").start();
     }
 
     private static String format(Activity activity, DisplayInventoryClient.Display display) {

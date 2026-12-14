@@ -236,15 +236,18 @@ public final class MatteHomeController {
         return connectingUuid;
     }
 
-    public void showAccessPrompt(String title, String message, String error, String expectedUuid, boolean busy) {
+    public void showAccessPrompt(String hostName, String fingerprint, String error, String expectedUuid,
+                                 boolean waitingHost, boolean passwordBusy, boolean clearPassword) {
         try {
             JSONObject obj = new JSONObject();
             obj.put("mode", "access");
-            obj.put("title", title != null ? title : "");
-            obj.put("message", message != null ? message : "");
+            obj.put("hostName", hostName != null ? hostName : "");
+            obj.put("fingerprint", fingerprint != null ? fingerprint : "");
             obj.put("error", error != null ? error : "");
             obj.put("expectedUuid", expectedUuid != null ? expectedUuid : "");
-            obj.put("busy", busy);
+            obj.put("waitingHost", waitingHost);
+            obj.put("busy", passwordBusy);
+            obj.put("clearPassword", clearPassword);
             activePairingJson = obj.toString();
             pushPairingEvent(activePairingJson);
         } catch (JSONException ignored) {
