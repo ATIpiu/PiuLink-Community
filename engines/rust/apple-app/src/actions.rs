@@ -185,6 +185,12 @@ impl AppleAppController {
         Some(format!("ssh://{bare}"))
     }
 
+    #[allow(dead_code)]
+    fn selected_device(&self) -> Option<&DeviceEntry> {
+        let id = self.state.selected_device_id.as_deref()?;
+        self.state.devices.iter().find(|d| d.id == id)
+    }
+
     fn selected_device_mut(&mut self) -> Option<&mut DeviceEntry> {
         let id = self.state.selected_device_id.clone()?;
         self.state.devices.iter_mut().find(|d| d.id == id)
