@@ -434,6 +434,21 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                 .ok_or_else(|| anyhow::anyhow!("host has no address"))?;
             let prefs = load_prefs(&state.paths)?;
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let prepared_id =
+                crate::device_access::DeviceKey::load_or_create(&state.paths.identity_dir())
+                    .ok()
+                    .and_then(|dev_key| {
+                        companion::prepare_host_display_select(
+                            host,
+                            DEFAULT_COMPANION_PORT,
+                            &identity,
+                            &dev_key,
+                            prefs.preferred_display_id.as_deref(),
+                            Duration::from_secs(10),
+                        )
+                        .ok()
+                        .flatten()
+                    });
             let cfg = gamestream::negotiate_stream_launch(
                 host,
                 rec.http_port,
@@ -443,6 +458,7 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                 &prefs,
                 &identity,
                 None,
+                prepared_id.as_deref(),
                 Duration::from_secs(8),
             )?;
             let session = state.players.launch(&cfg)?;

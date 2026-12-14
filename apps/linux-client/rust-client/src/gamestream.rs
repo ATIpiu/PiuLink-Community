@@ -409,6 +409,7 @@ pub fn negotiate_stream_launch(
     prefs: &StreamPrefs,
     identity: &ClientIdentity,
     pinned_fp: Option<[u8; 32]>,
+    prepared_request_id: Option<&str>,
     timeout: Duration,
 ) -> Result<PlayerLaunchConfig> {
     let info = fetch_server_info(host, http_port, timeout).ok();
@@ -419,7 +420,7 @@ pub fn negotiate_stream_launch(
     let mut key_id_bytes = [0u8; 4];
     OsRng.fill_bytes(ri_key.as_mut());
     OsRng.fill_bytes(&mut key_id_bytes);
-    let ri_key_id = i32::from_be_bytes(key_id_bytes);
+    let ri_key_id = i32::from_be_bytes(key_id_bytes) & 0x7FFF_FFFF;
     let key_hex: String = ri_key.iter().map(|b| format!("{b:02x}")).collect();
 
     let (channels, mask): (u8, u32) = match prefs.audio_config {
@@ -429,9 +430,12 @@ pub fn negotiate_stream_launch(
     };
     let surround = (mask << 16) | u32::from(channels);
     let hdr_q = if prefs.hdr_enabled { "&hdrMode=1" } else { "" };
+    let prepared_q = prepared_request_id
+        .map(|id| format!("&piulinkprepared={id}"))
+        .unwrap_or_default();
 
     let path = format!(
-        "/{verb}?uniqueid={CLIENT_UNIQUE_ID}&uuid={}&appid={app_id}&mode={}x{}x{}&additionalStates=1&sops=1&rikey={key_hex}&rikeyid={ri_key_id}{hdr_q}&localAudioPlayMode=0&continuousAudio=1&surroundAudioInfo={surround}&remoteControllersBitmap=1&gcmap=1&gcpersist=1&corever=1",
+        "/{verb}?uniqueid={CLIENT_UNIQUE_ID}&uuid={}&appid={app_id}&mode={}x{}x{}&additionalStates=1&sops=1&rikey={key_hex}&rikeyid={ri_key_id}{hdr_q}&localAudioPlayMode=0&continuousAudio=1&surroundAudioInfo={surround}&remoteControllersBitmap=1&gcmap=1&gcpersist=1&corever=1{prepared_q}",
         uuid::Uuid::new_v4().simple(),
         prefs.width,
         prefs.height,

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::{
-    authorize_and_connect_host, clipboard, export_ui_bundle, fetch_companion_displays, files,
+    clipboard, export_ui_bundle, fetch_companion_displays, files,
     gamestream, guard_app_list_fetch, host_primary_action, launch_gui, load_prefs, load_registry,
     local_host, parse_invite_link, player::PlayerManager, probe_companion_fingerprint,
     run_diagnostics, save_host_record, save_prefs, save_registry, ssh, ClientPaths,
@@ -62,6 +62,7 @@ pub fn print_help(bin_name: &str) {
                                      Inspect or sync Linux clipboard\n\
            diagnose                  Run Linux client & suite diagnostics\n\
            parse-invite <url>        Validate and decode a PiuLink Host invite link\n\
+           p2p-stream <invite-url>   Force P2P tunnel via invite link and stream ([--port <47989>] [--password <pw>] [--headless-frames <N>])\n\
            export-ui-bundle <dir>    Export Matte Glass HTML/CSS/i18n/SVG UI bundle ([--lang <tag>] [--theme <light|dark>])"
     );
 }
@@ -236,14 +237,49 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             print_json(&saved)?;
         }
         ["authorize-connect", uuid, rest @ ..] | ["pair", uuid, rest @ ..] => {
-            let port = parse_optional_port(rest, DEFAULT_COMPANION_PORT)?;
-            let res = authorize_and_connect_host(&paths, uuid, port, Duration::from_secs(5))?;
+            let mut port = DEFAULT_COMPANION_PORT;
+            let mut password: Option<String> = None;
+            let mut invitation: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--port" => {
+                        i += 1;
+                        port = next_arg(rest, i, "--port")?.parse()?;
+                    }
+                    "--password" => {
+                        i += 1;
+                        password = Some(next_arg(rest, i, "--password")?.to_string());
+                    }
+                    "--invitation" => {
+                        i += 1;
+                        invitation = Some(next_arg(rest, i, "--invitation")?.to_string());
+                    }
+                    flag => bail!("Unknown authorize-connect option: {flag}"),
+                }
+                i += 1;
+            }
+            let res = crate::authorize_and_connect_host_with_options(
+                &paths,
+                uuid,
+                port,
+                password.as_deref(),
+                invitation.as_deref(),
+                password.is_none() && invitation.is_none(),
+                Duration::from_secs(10),
+            )?;
             if opts.json {
                 print_json(&res)?;
             } else {
                 println!(
-                    "Authorized {} ({}) at {}:{} fp={} (ready for app list)",
-                    res.name, res.uuid, res.host, res.companion_port, res.fingerprint
+                    "status={} ready={} {} ({}) at {}:{} fp={}",
+                    res.status,
+                    res.ready_for_app_list,
+                    res.name,
+                    res.uuid,
+                    res.host,
+                    res.companion_port,
+                    res.fingerprint
                 );
             }
         }
@@ -284,12 +320,17 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
         ["launch", uuid, app_id_str, rest @ ..] | ["stream", uuid, app_id_str, rest @ ..] => {
             let app_id: u32 = app_id_str.parse()?;
             let mut title = "Desktop".to_string();
+            let mut headless_frames: Option<u32> = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
                     "--title" => {
                         i += 1;
                         title = next_arg(rest, i, "--title")?.to_string();
+                    }
+                    "--headless-frames" => {
+                        i += 1;
+                        headless_frames = Some(next_arg(rest, i, "--headless-frames")?.parse()?);
                     }
                     flag => bail!("Unknown launch option: {flag}"),
                 }
@@ -304,6 +345,23 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no address"))?;
             let prefs = load_prefs(&paths)?;
             let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
+            let prepared_id = match crate::device_access::DeviceKey::load_or_create(&paths.identity_dir()) {
+                Ok(dev_key) => match crate::companion::prepare_host_display_select(
+                    host,
+                    DEFAULT_COMPANION_PORT,
+                    &identity,
+                    &dev_key,
+                    prefs.preferred_display_id.as_deref(),
+                    Duration::from_secs(10),
+                ) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        eprintln!("warn: prepare_host_display_select failed: {err}");
+                        None
+                    }
+                },
+                Err(_) => None,
+            };
             let cfg = gamestream::negotiate_stream_launch(
                 host,
                 rec.http_port,
@@ -313,13 +371,40 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 &prefs,
                 &identity,
                 None,
+                prepared_id.as_deref(),
                 Duration::from_secs(8),
             )?;
-            let mgr = PlayerManager::new();
-            let session = mgr.launch(&cfg)?;
-            print_json(&session)?;
-            // Detach player process by leaking manager? No, wait if CLI; for now forget so player stays alive.
-            std::mem::forget(mgr);
+            if let Some(frames) = headless_frames {
+                let bin = crate::player::resolve_linux_player_binary()
+                    .ok_or_else(|| anyhow::anyhow!("piulink-linux-player binary not found"))?;
+                let mut child = std::process::Command::new(&bin)
+                    .args([
+                        "--stdin-config",
+                        "--headless",
+                        "--headless-frames",
+                        &frames.to_string(),
+                        "--timeout-secs",
+                        "20",
+                        "--json-stats",
+                    ])
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write as _;
+                    let json = serde_json::to_string(&cfg)?;
+                    stdin.write_all(json.as_bytes())?;
+                    stdin.write_all(b"\n")?;
+                }
+                let status = child.wait()?;
+                if !status.success() {
+                    bail!("piulink-linux-player exited with {status}");
+                }
+            } else {
+                let mgr = PlayerManager::new();
+                let session = mgr.launch(&cfg)?;
+                print_json(&session)?;
+                std::mem::forget(mgr);
+            }
         }
         ["quit", uuid] => {
             let reg = load_registry(&paths)?;
@@ -575,6 +660,171 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
         ["parse-invite", url] => {
             let parsed = parse_invite_link(url)?;
             print_json(&parsed)?;
+        }
+        ["p2p-stream", url, rest @ ..] => {
+            let mut http_port: u16 = 47989;
+            let mut password: Option<String> = None;
+            let mut app_id_override: Option<u32> = None;
+            let mut headless_frames: Option<u32> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--port" => {
+                        i += 1;
+                        http_port = next_arg(rest, i, "--port")?.parse()?;
+                    }
+                    "--password" => {
+                        i += 1;
+                        password = Some(next_arg(rest, i, "--password")?.to_string());
+                    }
+                    "--app-id" => {
+                        i += 1;
+                        app_id_override = Some(next_arg(rest, i, "--app-id")?.parse()?);
+                    }
+                    "--headless-frames" => {
+                        i += 1;
+                        headless_frames = Some(next_arg(rest, i, "--headless-frames")?.parse()?);
+                    }
+                    flag => bail!("Unknown p2p-stream option: {flag}"),
+                }
+                i += 1;
+            }
+            let parsed = parse_invite_link(url)?;
+            if http_port == 47989 {
+                if let Some((_, Some(hint_port))) = crate::invite::best_local_hint(&parsed) {
+                    http_port = hint_port;
+                }
+            }
+            let https_port = http_port.saturating_sub(5);
+            let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
+            let dev_key = crate::device_access::DeviceKey::load_or_create(&paths.identity_dir())?;
+
+            let tunnel = crate::p2p_tunnel::connect_p2p_invite(&parsed, &identity)?;
+            let addr = tunnel.local_address.to_string();
+            eprintln!(
+                "P2P tunnel established: local={addr} lease={} alive={}",
+                tunnel.lease_id,
+                tunnel.session.alive()
+            );
+
+            // 1. Companion 0x02 fingerprint probe over P2P tunnel
+            let probe = probe_companion_fingerprint(&addr, DEFAULT_COMPANION_PORT, Duration::from_secs(8))?;
+            // 2. Marker 0x01 device access over P2P tunnel (password or invite accessSecret)
+            let invite_secret_b64 = parsed.access_secret.as_deref().and_then(|hex| {
+                if hex.len() == 64 {
+                    let bytes: Option<Vec<u8>> = (0..32)
+                        .map(|j| u8::from_str_radix(&hex[j * 2..j * 2 + 2], 16).ok())
+                        .collect();
+                    bytes.map(|b| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b))
+                } else {
+                    None
+                }
+            });
+            let access = crate::device_access::exchange_device_access(
+                &addr,
+                DEFAULT_COMPANION_PORT,
+                &probe.fingerprint,
+                &identity,
+                &dev_key,
+                password.as_deref(),
+                invite_secret_b64.as_deref(),
+                false,
+                Duration::from_secs(10),
+            )?;
+            if !access.authorized {
+                bail!("P2P Marker 0x01 authorization not granted: status={}", access.status);
+            }
+
+            // 3. Fetch displays & app list over P2P tunnel
+            let apps = gamestream::fetch_app_list(
+                &addr,
+                http_port,
+                https_port,
+                &identity,
+                None,
+                Duration::from_secs(8),
+            )?;
+            let chosen_app = app_id_override
+                .and_then(|id| apps.iter().find(|a| a.id == id))
+                .or_else(|| apps.iter().find(|a| a.title.eq_ignore_ascii_case("Desktop")))
+                .or_else(|| apps.first())
+                .ok_or_else(|| anyhow::anyhow!("remote host returned empty app list over P2P"))?;
+
+            let prefs = load_prefs(&paths)?;
+            let prepared_id = crate::companion::prepare_host_display_select(
+                &addr,
+                DEFAULT_COMPANION_PORT,
+                &identity,
+                &dev_key,
+                prefs.preferred_display_id.as_deref(),
+                Duration::from_secs(10),
+            )?;
+
+            let cfg = gamestream::negotiate_stream_launch(
+                &addr,
+                http_port,
+                https_port,
+                chosen_app.id,
+                &chosen_app.title,
+                &prefs,
+                &identity,
+                None,
+                prepared_id.as_deref(),
+                Duration::from_secs(10),
+            )?;
+
+            if let Some(frames) = headless_frames {
+                let bin = crate::player::resolve_linux_player_binary()
+                    .ok_or_else(|| anyhow::anyhow!("piulink-linux-player binary not found"))?;
+                let mut child = std::process::Command::new(&bin)
+                    .args([
+                        "--stdin-config",
+                        "--headless",
+                        "--headless-frames",
+                        &frames.to_string(),
+                        "--timeout-secs",
+                        "25",
+                        "--json-stats",
+                    ])
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write as _;
+                    let json = serde_json::to_string(&cfg)?;
+                    stdin.write_all(json.as_bytes())?;
+                    stdin.write_all(b"\n")?;
+                }
+                let status = child.wait()?;
+                let _ = gamestream::quit_remote_app(
+                    &addr,
+                    http_port,
+                    https_port,
+                    &identity,
+                    None,
+                    Duration::from_secs(5),
+                );
+                if !status.success() {
+                    bail!("piulink-linux-player over P2P exited with {status}");
+                }
+            } else {
+                print_json(&serde_json::json!({
+                    "p2pTunnel": addr,
+                    "leaseId": tunnel.lease_id,
+                    "fingerprint": probe.fingerprint,
+                    "accessStatus": access.status,
+                    "apps": apps,
+                    "rtspUrl": cfg.rtsp_url,
+                }))?;
+                let _ = gamestream::quit_remote_app(
+                    &addr,
+                    http_port,
+                    https_port,
+                    &identity,
+                    None,
+                    Duration::from_secs(5),
+                );
+            }
+            drop(tunnel);
         }
         ["export-ui-bundle", dir, rest @ ..] => {
             let mut lang = "zh-CN".to_string();

@@ -137,3 +137,108 @@ pub fn fetch_companion_displays_mtls(
     let raw = String::from_utf8(body).context("mTLS Companion inventory is not valid UTF-8")?;
     CompanionInventory::from_json(&raw)
 }
+
+/// Calls Companion mTLS `POST /v1/displays/select` with `accessPermit` (aligned with
+/// Windows Client `stream/display.rs`) to prepare the host display and open the stream launch gate.
+pub fn prepare_host_display_select(
+    host: &str,
+    companion_port: u16,
+    identity: &crate::gamestream::ClientIdentity,
+    device_key: &crate::device_access::DeviceKey,
+    preferred_display_id: Option<&str>,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    // 1. Obtain a fresh Marker 0x01 launchPermit (auto-authorized for already-paired certs)
+    let probe = probe_companion_fingerprint(host, companion_port, timeout)?;
+    let access = crate::device_access::exchange_device_access(
+        host,
+        companion_port,
+        &probe.fingerprint,
+        identity,
+        device_key,
+        None,
+        None,
+        false,
+        timeout,
+    )?;
+    if !access.authorized {
+        return Ok(None);
+    }
+    let Some(permit) = access.launch_permit else {
+        return Ok(None);
+    };
+
+    // 2. Pick target display from Companion inventory (mTLS 0x03 -> plaintext 0x03 fallback for Windows Host)
+    let inv = fetch_companion_displays_mtls(host, companion_port, identity, timeout)
+        .or_else(|_| fetch_companion_displays(host, companion_port, timeout))?;
+    let chosen = preferred_display_id
+        .and_then(|id| inv.displays.iter().find(|d| d.device_id == id))
+        .or_else(|| inv.displays.iter().find(|d| d.is_selected && !d.is_virtual))
+        .or_else(|| inv.displays.iter().find(|d| d.is_primary && !d.is_virtual))
+        .or_else(|| inv.displays.iter().find(|d| !d.is_virtual))
+        .or_else(|| inv.displays.first());
+    let Some(disp) = chosen else {
+        return Ok(None);
+    };
+
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "deviceId": disp.device_id,
+        "exclusive": false,
+        "requestId": request_id,
+        "accessPermit": permit,
+    }))?;
+
+    // 3. POST /v1/displays/select over Companion mTLS (48011)
+    let mut tcp = connect_with_timeout(host, companion_port, timeout)?;
+    tcp.set_read_timeout(Some(timeout))?;
+    tcp.set_write_timeout(Some(timeout))?;
+    let tls_cfg = identity.rustls_config(None)?;
+    let server_name = rustls::pki_types::ServerName::try_from("piulink.local")
+        .context("create TLS server name")?;
+    let mut conn = rustls::ClientConnection::new(tls_cfg, server_name)
+        .context("init Companion mTLS display select")?;
+    let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+
+    let req = format!(
+        "POST /v1/displays/select HTTP/1.1\r\nHost: {host}:{companion_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    tls.write_all(req.as_bytes())?;
+    tls.write_all(&body)?;
+    tls.flush()?;
+
+    let mut resp = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tls.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                resp.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header_str = String::from_utf8_lossy(&resp[..pos]);
+                    let content_len = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if resp.len() >= pos + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let head = String::from_utf8_lossy(&resp);
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        let first_line = head.lines().next().unwrap_or("empty response");
+        bail!("Companion /v1/displays/select rejected: {first_line}");
+    }
+    Ok(Some(request_id))
+}

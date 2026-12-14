@@ -4835,18 +4835,25 @@ name = "piulink-linux-client"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "libc",
  "piulink-client-app",
  "piulink-client-core",
  "piulink-matte-ui",
+ "piulink-tunnel",
  "rand 0.8.8",
+ "ring",
  "roxmltree",
+ "rsa 0.9.10",
  "rustls",
  "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
+ "ureq",
  "uuid",
+ "x509-parser 0.18.1",
  "zeroize",
 ]
 
