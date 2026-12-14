@@ -1588,6 +1588,9 @@ pub fn run_matte_window() {
         return;
     }
     let _mutex = InstanceMutex(mutex);
+    if !crate::webview2_runtime::ensure_ready() {
+        return;
+    }
     std::thread::spawn(|| settings::record_event("app.start"));
 
     let icon = load_window_icon();

@@ -53,9 +53,25 @@ impl Target {
         self.0.is_file()
     }
 
+    fn has_stream_engine_only(&self) -> bool {
+        !self.0.is_file()
+            && self
+                .0
+                .parent()
+                .is_some_and(|dir| dir.join("engine").join("piulink-stream-host.exe").is_file())
+    }
+
+    pub fn missing_component_message(&self) -> &'static str {
+        if self.has_stream_engine_only() {
+            "本机仅安装了串流引擎（piulink-stream-host.exe），缺少 PiuLink.Host.exe 本地管理组件，请修复安装 PiuLink Host。"
+        } else {
+            "这台电脑没有安装 PiuLink 本机接收组件。"
+        }
+    }
+
     pub fn request(&self, command: Command, stop: &AtomicBool) -> Result<State, String> {
         if !self.0.is_file() {
-            return Err("这台电脑没有安装 PiuLink 本机接收组件。".into());
+            return Err(self.missing_component_message().into());
         }
         let budget = match &command {
             Command::Status | Command::Language => Duration::from_secs(3),
