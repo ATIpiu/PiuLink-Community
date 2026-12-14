@@ -1,0 +1,103 @@
+//! Companion TCP protocol client (Marker 0x02 fingerprint, Marker 0x03 display inventory).
+
+use anyhow::{bail, Context, Result};
+use piulink_client_app::CompanionInventory;
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+pub const DEFAULT_COMPANION_PORT: u16 = 48011;
+pub const MARKER_FINGERPRINT: u8 = 0x02;
+pub const MARKER_DISPLAY_INVENTORY: u8 = 0x03;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionProbeResult {
+    pub host: String,
+    pub port: u16,
+    pub fingerprint: String,
+}
+
+pub(crate) fn connect_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let addrs: Vec<_> = (unbracketed, port)
+        .to_socket_addrs()
+        .with_context(|| format!("resolve Companion address {host}:{port}"))?
+        .collect();
+    if addrs.is_empty() {
+        bail!("no socket addresses resolved for Companion at {host}:{port}");
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("failed to connect to Companion at {host}:{port}")))
+        .with_context(|| format!("connect to Companion at {host}:{port}"))
+}
+
+/// Connects to a PiuLink Host Companion server via TCP Marker `0x02` and reads
+/// its 64-byte uppercase ASCII SHA-256 fingerprint.
+pub fn probe_companion_fingerprint(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<CompanionProbeResult> {
+    let mut stream = connect_with_timeout(host, port, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(&[MARKER_FINGERPRINT])?;
+    stream.flush()?;
+
+    let mut buf = [0u8; 64];
+    stream
+        .read_exact(&mut buf)
+        .context("read 64-byte Companion host fingerprint")?;
+    let fp = String::from_utf8(buf.to_vec()).context("fingerprint is not valid UTF-8")?;
+    if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid Companion fingerprint returned: {fp}");
+    }
+    Ok(CompanionProbeResult {
+        host: host.to_string(),
+        port,
+        fingerprint: fp,
+    })
+}
+
+/// Connects to a PiuLink Host Companion server via TCP Marker `0x03` and decodes
+/// the 4-byte big-endian length-prefixed `CompanionInventory` JSON.
+pub fn fetch_companion_displays(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<CompanionInventory> {
+    let mut stream = connect_with_timeout(host, port, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(&[MARKER_DISPLAY_INVENTORY])?;
+    stream.flush()?;
+
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .context("read Companion inventory length prefix")?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > 1024 * 1024 {
+        bail!("unexpected Companion inventory payload size: {len}");
+    }
+    let mut body = vec![0u8; len];
+    stream
+        .read_exact(&mut body)
+        .context("read Companion inventory payload")?;
+    let raw = String::from_utf8(body).context("Companion inventory is not valid UTF-8")?;
+    CompanionInventory::from_json(&raw)
+}

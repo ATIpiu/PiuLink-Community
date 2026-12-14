@@ -1,0 +1,312 @@
+use crate::audio::{CountingAudioSink, PulseAudioSink};
+use crate::ffmpeg::{DecodedFrame, FfmpegDecoder};
+use piulink_client_engine::{
+    net_utils::stage_name,
+    platform::{AudioSink, ClientPlatformBridge, VideoSink},
+    receive::{BUFFER_TYPE_PICDATA, BUFFER_TYPE_PPS, BUFFER_TYPE_SPS, BUFFER_TYPE_VPS},
+};
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStats {
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub video_units_submitted: u64,
+    pub frames_decoded: u64,
+    pub audio_packets_played: u64,
+    pub connection_started: bool,
+    pub terminated_code: Option<i32>,
+    pub last_stage: String,
+    pub last_stage_error: Option<i32>,
+    pub rtt_ms: i32,
+}
+
+pub struct LinuxPlatformBridge {
+    headless: bool,
+    frame_tx: Option<mpsc::SyncSender<DecodedFrame>>,
+    video_format: AtomicI32,
+    width: AtomicU32,
+    height: AtomicU32,
+    audio_sample_rate: AtomicU32,
+    audio_channels: AtomicU32,
+    video_units_submitted: Arc<AtomicU64>,
+    frames_decoded: Arc<AtomicU64>,
+    audio_packets_played: Arc<AtomicU64>,
+    connection_started: AtomicBool,
+    terminated: AtomicBool,
+    terminated_code: AtomicI32,
+    last_stage: AtomicI32,
+    last_stage_error: AtomicI32,
+    has_stage_error: AtomicBool,
+    codec_name: Mutex<String>,
+}
+
+impl LinuxPlatformBridge {
+    pub fn new(headless: bool, frame_tx: Option<mpsc::SyncSender<DecodedFrame>>) -> Self {
+        Self {
+            headless,
+            frame_tx,
+            video_format: AtomicI32::new(0x0001),
+            width: AtomicU32::new(0),
+            height: AtomicU32::new(0),
+            audio_sample_rate: AtomicU32::new(48_000),
+            audio_channels: AtomicU32::new(2),
+            video_units_submitted: Arc::new(AtomicU64::new(0)),
+            frames_decoded: Arc::new(AtomicU64::new(0)),
+            audio_packets_played: Arc::new(AtomicU64::new(0)),
+            connection_started: AtomicBool::new(false),
+            terminated: AtomicBool::new(false),
+            terminated_code: AtomicI32::new(0),
+            last_stage: AtomicI32::new(0),
+            last_stage_error: AtomicI32::new(0),
+            has_stage_error: AtomicBool::new(false),
+            codec_name: Mutex::new("unknown".to_string()),
+        }
+    }
+
+    pub fn frames_decoded(&self) -> u64 {
+        self.frames_decoded.load(Ordering::Acquire)
+    }
+
+    pub fn audio_packets_played(&self) -> u64 {
+        self.audio_packets_played.load(Ordering::Acquire)
+    }
+
+    pub fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::Acquire)
+    }
+
+    pub fn terminated_code(&self) -> Option<i32> {
+        if self.is_terminated() {
+            Some(self.terminated_code.load(Ordering::Acquire))
+        } else {
+            None
+        }
+    }
+
+    pub fn snapshot(&self, rtt_ms: i32) -> SessionStats {
+        let codec = self
+            .codec_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "unknown".to_string());
+        SessionStats {
+            codec,
+            width: self.width.load(Ordering::Relaxed),
+            height: self.height.load(Ordering::Relaxed),
+            video_units_submitted: self.video_units_submitted.load(Ordering::Relaxed),
+            frames_decoded: self.frames_decoded.load(Ordering::Relaxed),
+            audio_packets_played: self.audio_packets_played.load(Ordering::Relaxed),
+            connection_started: self.connection_started.load(Ordering::Relaxed),
+            terminated_code: self.terminated_code(),
+            last_stage: stage_name(self.last_stage.load(Ordering::Relaxed)).to_string(),
+            last_stage_error: self
+                .has_stage_error
+                .load(Ordering::Relaxed)
+                .then(|| self.last_stage_error.load(Ordering::Relaxed)),
+            rtt_ms,
+        }
+    }
+}
+
+struct LinuxVideoSink {
+    decoder: FfmpegDecoder,
+    convert_to_bgrx: bool,
+    frame_tx: Option<mpsc::SyncSender<DecodedFrame>>,
+    units_submitted: Arc<AtomicU64>,
+    frames_decoded: Arc<AtomicU64>,
+}
+
+impl VideoSink for LinuxVideoSink {
+    fn submit_decode_unit(
+        &mut self,
+        data: &[u8],
+        unit_type: i32,
+        _frame_number: i32,
+        _frame_type: i32,
+        _host_latency_100us: u16,
+        _receive_time_ms: i64,
+        _enqueue_time_ms: i64,
+    ) -> i32 {
+        self.units_submitted.fetch_add(1, Ordering::Relaxed);
+        match unit_type {
+            BUFFER_TYPE_VPS | BUFFER_TYPE_SPS | BUFFER_TYPE_PPS => {
+                self.decoder.push_csd(data);
+                0
+            }
+            BUFFER_TYPE_PICDATA => {
+                match self.decoder.decode_picture(data, self.convert_to_bgrx) {
+                    Ok(frames) => {
+                        for frame in frames {
+                            self.frames_decoded.fetch_add(1, Ordering::Release);
+                            if let Some(tx) = &self.frame_tx {
+                                // Drop stale frames if display is temporarily behind
+                                let _ = tx.try_send(frame);
+                            }
+                        }
+                        0
+                    }
+                    Err(err) => {
+                        eprintln!("piulink-linux-player: decode error {err}, requesting IDR");
+                        self.decoder.flush();
+                        -1
+                    }
+                }
+            }
+            _ => {
+                self.decoder.push_csd(data);
+                0
+            }
+        }
+    }
+}
+
+impl ClientPlatformBridge for LinuxPlatformBridge {
+    fn cl_stage_starting(&self, stage: i32) {
+        self.last_stage.store(stage, Ordering::Release);
+    }
+
+    fn cl_stage_complete(&self, stage: i32) {
+        self.last_stage.store(stage, Ordering::Release);
+    }
+
+    fn cl_stage_failed(&self, stage: i32, error_code: i32) {
+        self.last_stage.store(stage, Ordering::Release);
+        self.last_stage_error.store(error_code, Ordering::Release);
+        self.has_stage_error.store(true, Ordering::Release);
+        eprintln!(
+            "piulink-linux-player: stage '{}' failed with code {error_code}",
+            stage_name(stage)
+        );
+    }
+
+    fn cl_connection_started(&self) {
+        self.connection_started.store(true, Ordering::Release);
+    }
+
+    fn cl_connection_terminated_async(&self, error_code: i32) {
+        self.terminated_code.store(error_code, Ordering::Release);
+        self.terminated.store(true, Ordering::Release);
+    }
+
+    fn cl_rumble(&self, _controller: u16, _low_freq: u16, _high_freq: u16) {}
+
+    fn cl_connection_status_update(&self, _status: i32) {}
+
+    fn cl_set_hdr_mode(&self, _enabled: bool, _metadata_le_bytes: Option<&[u8]>) {}
+
+    fn cl_rumble_triggers(&self, _controller: u16, _left: u16, _right: u16) {}
+
+    fn cl_set_motion_event_state(&self, _controller: u16, _motion_type: u8, _report_rate_hz: u16) {
+    }
+
+    fn cl_set_controller_led(&self, _controller: u16, _r: u8, _g: u8, _b: u8) {}
+
+    fn dr_setup(&self, video_format: i32, width: i32, height: i32, _redraw_rate: i32) -> i32 {
+        self.video_format.store(video_format, Ordering::Release);
+        self.width.store(width.max(0) as u32, Ordering::Release);
+        self.height.store(height.max(0) as u32, Ordering::Release);
+        0
+    }
+
+    fn dr_start(&self) {}
+
+    fn dr_stop(&self) {}
+
+    fn dr_cleanup(&self) {}
+
+    fn open_video_sink(&self) -> Option<Box<dyn VideoSink>> {
+        let fmt = self.video_format.load(Ordering::Acquire);
+        match FfmpegDecoder::open_for_video_format(fmt) {
+            Ok(decoder) => {
+                if let Ok(mut name) = self.codec_name.lock() {
+                    *name = decoder.codec_name().to_string();
+                }
+                Some(Box::new(LinuxVideoSink {
+                    decoder,
+                    convert_to_bgrx: !self.headless,
+                    frame_tx: self.frame_tx.clone(),
+                    units_submitted: Arc::clone(&self.video_units_submitted),
+                    frames_decoded: Arc::clone(&self.frames_decoded),
+                }))
+            }
+            Err(err) => {
+                eprintln!("piulink-linux-player: failed to open FFmpeg decoder: {err}");
+                None
+            }
+        }
+    }
+
+    fn ar_init(&self, audio_config: i32, sample_rate: i32, _samples_per_frame: i32) -> i32 {
+        let channels = ((audio_config >> 8) & 0xFF).clamp(1, 8) as u32;
+        self.audio_sample_rate
+            .store(sample_rate.max(8000) as u32, Ordering::Release);
+        self.audio_channels.store(channels, Ordering::Release);
+        0
+    }
+
+    fn ar_start(&self) {}
+
+    fn ar_stop(&self) {}
+
+    fn ar_cleanup(&self) {}
+
+    fn open_audio_sink(&self, _default_pcm_len: usize) -> Option<Box<dyn AudioSink>> {
+        if self.headless {
+            return Some(Box::new(CountingAudioSink::new(Arc::clone(
+                &self.audio_packets_played,
+            ))));
+        }
+        let rate = self.audio_sample_rate.load(Ordering::Acquire);
+        let channels = self.audio_channels.load(Ordering::Acquire) as u8;
+        match PulseAudioSink::open(rate, channels, Arc::clone(&self.audio_packets_played)) {
+            Ok(sink) => Some(Box::new(sink)),
+            Err(err) => {
+                eprintln!(
+                    "piulink-linux-player: PulseAudio unavailable ({err}), falling back to silent sink"
+                );
+                Some(Box::new(CountingAudioSink::new(Arc::clone(
+                    &self.audio_packets_played,
+                ))))
+            }
+        }
+    }
+}
+
+/// Classifies whether a session startup or termination code is retryable (exit code 10).
+pub fn is_retryable_error(code: i32) -> bool {
+    matches!(code, -100 | -101 | -408 | -410 | -411 | -500 | -501 | -508)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_retryable_session_errors() {
+        assert!(is_retryable_error(-100));
+        assert!(is_retryable_error(-408));
+        assert!(is_retryable_error(-508));
+        assert!(!is_retryable_error(0));
+        assert!(!is_retryable_error(-401));
+    }
+
+    #[test]
+    fn bridge_records_stages_and_stats() {
+        let bridge = LinuxPlatformBridge::new(true, None);
+        bridge.cl_stage_starting(4);
+        bridge.cl_stage_complete(4);
+        bridge.dr_setup(0x0001, 1920, 1080, 60);
+        bridge.cl_connection_started();
+        let snap = bridge.snapshot(12);
+        assert_eq!(snap.width, 1920);
+        assert_eq!(snap.height, 1080);
+        assert!(snap.connection_started);
+        assert_eq!(snap.rtt_ms, 12);
+        assert!(snap.terminated_code.is_none());
+    }
+}

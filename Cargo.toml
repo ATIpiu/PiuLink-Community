@@ -9,6 +9,7 @@ members = [
     "engines/rust/host",
     "engines/rust/web-session",
     "engines/rust/integration/windows-player",
+    "engines/rust/integration/linux-player",
     "engines/rust/integration/android-core",
     "engines/rust/apple-app",
     "apps/windows-client/file-transfer",

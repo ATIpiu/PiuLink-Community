@@ -4832,14 +4832,22 @@ dependencies = [
 
 [[package]]
 name = "piulink-linux-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "libc",
  "piulink-client-app",
+ "piulink-client-core",
  "piulink-matte-ui",
+ "rand 0.8.8",
+ "roxmltree",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -4862,6 +4870,17 @@ dependencies = [
  "ureq",
  "uuid",
  "x509-parser 0.18.1",
+ "zeroize",
+]
+
+[[package]]
+name = "piulink-linux-player"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "piulink-client-engine",
+ "serde",
+ "serde_json",
  "zeroize",
 ]
 

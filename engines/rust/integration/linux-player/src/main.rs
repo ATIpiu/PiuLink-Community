@@ -1,0 +1,432 @@
+use piulink_client_engine::{
+    platform::register_platform_bridge,
+    session::{self, StartParams},
+};
+use piulink_linux_player::{
+    audio::probe_pulse_audio,
+    bridge::{is_retryable_error, LinuxPlatformBridge},
+    config::{parse_cli_args, CliAction, PlayerConfig},
+    ffmpeg::{probe_ffmpeg, DecodedFrame},
+    ipc::{IpcBridge, IpcCommand, TelemetryMessage},
+    keymap::PlayerHotkey,
+    x11::{probe_x11, WindowEvent, X11Window},
+    yuv::{draw_stats_banner, scale_bgrx_nearest},
+};
+use serde::Serialize;
+use std::process::ExitCode;
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeSummary {
+    version: &'static str,
+    ffmpeg: piulink_linux_player::ffmpeg::CodecProbeReport,
+    audio: piulink_linux_player::audio::AudioProbeReport,
+    x11: piulink_linux_player::x11::X11ProbeReport,
+}
+
+fn print_help() {
+    println!(
+        "PiuLink Linux Streaming Player {VERSION} (Pure Rust · Zero C -dev headers)\n\
+         \n\
+         Usage:\n\
+           piulink-linux-player --endpoint <host[:port]> [OPTIONS]\n\
+           piulink-linux-player --stdin-config [OVERRIDES]\n\
+           piulink-linux-player --probe-codecs\n\
+         \n\
+         Options:\n\
+           --endpoint <host[:port]>   Target host IP/hostname\n\
+           --peer-address <addr>      Verified media peer override\n\
+           --rtsp-url <url>           RTSP session URL (e.g. rtsp://127.0.0.1:48010)\n\
+           --ri-key <32-hex>          16-byte AES key in hex\n\
+           --ri-key-id <u32>          AES key ID\n\
+           --width <px>               Stream width (default: 1280)\n\
+           --height <px>              Stream height (default: 720)\n\
+           --fps <n>                  Target FPS (default: 60)\n\
+           --bitrate <kbps>           Target bitrate in kbps (default: 15000)\n\
+           --codec <auto|h264|hevc|av1> Preferred codec (default: auto)\n\
+           --audio-channels <2|6|8>   Audio channels (default: 2)\n\
+           --app-version <ver>        Host app version string (default: 7.1.431.-1)\n\
+           --display-mode <mode>      windowed | fullscreen | borderless\n\
+           --title <text>             Window title\n\
+           --desktop-mouse            Absolute desktop cursor mode (default)\n\
+           --relative-mouse           Relative captured mouse mode\n\
+           --hdr                      Enable 10-bit HDR codec negotiation\n\
+           --yuv444                   Enable 4:4:4 chroma negotiation\n\
+           --stats-overlay            Show live FPS/RTT HUD overlay\n\
+           --headless                 Run without opening an X11 window\n\
+           --headless-frames <N>      Headless mode: exit 0 after decoding N frames\n\
+           --timeout-secs <S>         Max runtime in headless mode (default: 15)\n\
+           --json-stats               Print structured JSON session stats on exit\n\
+           --ipc-socket <path>        Unix socket for client telemetry/control IPC\n\
+           --stdin-config             Read single-line camelCase JSON config from stdin\n\
+           --probe-codecs             Probe dynamic FFmpeg/PulseAudio/X11 availability\n\
+           -V, --version              Print version\n\
+           -h, --help                 Show this help\n\
+         \n\
+         Hotkeys (GUI mode):\n\
+           Ctrl+Alt+Shift+Q           Quit stream\n\
+           Ctrl+Alt+Shift+S           Toggle stats HUD overlay\n\
+           Ctrl+Alt+Shift+F           Toggle fullscreen\n\
+           Ctrl+Alt+Shift+Z           Toggle relative mouse capture"
+    );
+}
+
+fn current_rtt_ms() -> i32 {
+    let packed = session::estimated_rtt_info();
+    if packed < 0 || packed as u64 == u64::MAX {
+        0
+    } else {
+        ((packed as u64) >> 32) as i32
+    }
+}
+
+fn build_start_params(cfg: &PlayerConfig) -> StartParams {
+    StartParams {
+        address: cfg.target_host(),
+        app_version: cfg
+            .app_version
+            .clone()
+            .unwrap_or_else(|| "7.1.431.-1".to_string()),
+        rtsp_session_url: cfg.rtsp_url.clone(),
+        server_codec_modes: cfg.server_codec_modes.unwrap_or(0),
+        width: cfg.width as i32,
+        height: cfg.height as i32,
+        fps: cfg.fps as i32,
+        bitrate_kbps: cfg.bitrate_kbps as i32,
+        packet_size: cfg.packet_size.unwrap_or(1392),
+        streaming_remotely: cfg.streaming_remotely,
+        audio_configuration: cfg.audio_configuration(),
+        supported_video_formats: cfg.supported_video_formats(),
+        client_refresh_rate_x100: i32::from(cfg.fps) * 100,
+        ri_aes_key: cfg.ri_key,
+        ri_key_id: cfg.ri_key_id,
+        video_capabilities: 0x01, // direct submit
+        color_space: 1,           // Rec.709
+        color_range: 0,           // Limited
+    }
+}
+
+fn run_session(cfg: PlayerConfig) -> ExitCode {
+    let mut ipc = cfg
+        .ipc_socket
+        .as_deref()
+        .and_then(|p| match IpcBridge::connect(p) {
+            Ok(b) => Some(b),
+            Err(err) => {
+                eprintln!(
+                    "piulink-linux-player: warning: failed to connect IPC socket {}: {err}",
+                    p.display()
+                );
+                None
+            }
+        });
+
+    let mut window = if cfg.headless {
+        None
+    } else {
+        match X11Window::open(
+            &cfg.window_title(),
+            cfg.width as usize,
+            cfg.height as usize,
+            cfg.is_fullscreen(),
+            cfg.desktop_mouse_mode,
+        ) {
+            Ok(win) => Some(win),
+            Err(err) => {
+                eprintln!("piulink-linux-player: failed to open X11 window: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    let (frame_tx, frame_rx) = if cfg.headless {
+        (None, None)
+    } else {
+        let (tx, rx) = mpsc::sync_channel::<DecodedFrame>(2);
+        (Some(tx), Some(rx))
+    };
+
+    let bridge = Arc::new(LinuxPlatformBridge::new(cfg.headless, frame_tx));
+    if !register_platform_bridge(Arc::clone(&bridge) as Arc<dyn piulink_client_engine::platform::ClientPlatformBridge>) {
+        eprintln!("piulink-linux-player: failed to register platform bridge");
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(ref mut ipc_bridge) = ipc {
+        ipc_bridge.send_telemetry(&TelemetryMessage {
+            protocol_version: 1,
+            phase: "connecting".to_string(),
+            first_frame: false,
+            fps: 0.0,
+            decoded_frames: 0,
+            audio_packets: 0,
+            rtt_ms: 0,
+        });
+    }
+
+    let start_rc = session::start_connection(build_start_params(&cfg));
+    if start_rc != 0 {
+        let snap = bridge.snapshot(0);
+        if cfg.json_stats {
+            if let Ok(json) = serde_json::to_string_pretty(&snap) {
+                println!("{json}");
+            }
+        }
+        eprintln!(
+            "piulink-linux-player: start_connection failed with code {start_rc} (stage: {})",
+            snap.last_stage
+        );
+        return if is_retryable_error(start_rc) {
+            ExitCode::from(10)
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    let started = Instant::now();
+    let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
+    let mut show_stats = cfg.show_performance_overlay;
+    let mut scaled_buf: Vec<u8> = Vec::new();
+    let mut last_fps_tick = Instant::now();
+    let mut last_fps_frames = 0u64;
+    let mut measured_fps = 0.0f64;
+    let mut first_frame_sent = false;
+    let mut last_ipc_tick = Instant::now();
+    let mut exit_code = ExitCode::SUCCESS;
+
+    loop {
+        // Check remote/engine termination
+        if let Some(code) = bridge.terminated_code() {
+            if code != 0 {
+                eprintln!("piulink-linux-player: session terminated with code {code}");
+                exit_code = if is_retryable_error(code) {
+                    ExitCode::from(10)
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+            break;
+        }
+
+        // Poll IPC control commands
+        if let Some(ref mut ipc_bridge) = ipc {
+            let mut stop_requested = false;
+            for cmd in ipc_bridge.poll_commands() {
+                match cmd {
+                    IpcCommand::SetBitrateKbps(kbps) => {
+                        let _ = session::send_piulink_control(1, kbps);
+                    }
+                    IpcCommand::SetDisplay(idx) => {
+                        let _ = session::send_piulink_control(2, idx);
+                    }
+                    IpcCommand::Stop => stop_requested = true,
+                }
+            }
+            if stop_requested {
+                break;
+            }
+        }
+
+        // Headless frame target & timeout check
+        if cfg.headless {
+            if let Some(target) = cfg.headless_frames {
+                if bridge.frames_decoded() >= target {
+                    break;
+                }
+            }
+            if started.elapsed() >= timeout {
+                if let Some(target) = cfg.headless_frames {
+                    if bridge.frames_decoded() < target {
+                        eprintln!(
+                            "piulink-linux-player: timed out after {}s waiting for {} frames (got {})",
+                            cfg.timeout_secs,
+                            target,
+                            bridge.frames_decoded()
+                        );
+                        exit_code = ExitCode::from(10);
+                    }
+                }
+                break;
+            }
+        }
+
+        // Handle X11 window events
+        if let Some(ref mut win) = window {
+            let mut quit = false;
+            for ev in win.poll_events() {
+                match ev {
+                    WindowEvent::CloseRequested => quit = true,
+                    WindowEvent::Resized { .. } => {}
+                    WindowEvent::Hotkey(hk) => match hk {
+                        PlayerHotkey::Quit => quit = true,
+                        PlayerHotkey::ToggleStats => show_stats = !show_stats,
+                        PlayerHotkey::ToggleFullscreen => win.toggle_fullscreen(),
+                        PlayerHotkey::ToggleMouseCapture => win.toggle_mouse_capture(),
+                    },
+                    WindowEvent::Key {
+                        vk_moonlight,
+                        action,
+                        modifiers,
+                    } => {
+                        session::send_keyboard_input(vk_moonlight, action, modifiers as i8, 0);
+                    }
+                    WindowEvent::MouseButton { button, action } => {
+                        session::send_mouse_button(action, button);
+                    }
+                    WindowEvent::MouseAbsolute { x, y, ref_w, ref_h } => {
+                        session::send_mouse_position(x, y, ref_w, ref_h);
+                    }
+                    WindowEvent::MouseRelative { dx, dy } => {
+                        session::send_mouse_move(dx, dy);
+                    }
+                    WindowEvent::ScrollVertical(delta) => {
+                        session::send_high_res_scroll(delta);
+                    }
+                    WindowEvent::ScrollHorizontal(delta) => {
+                        session::send_high_res_hscroll(delta);
+                    }
+                }
+            }
+            if quit {
+                break;
+            }
+        }
+
+        // Present latest decoded video frame
+        let mut presented = false;
+        if let (Some(ref win), Some(ref rx)) = (&window, &frame_rx) {
+            let mut latest: Option<DecodedFrame> = None;
+            while let Ok(f) = rx.try_recv() {
+                latest = Some(f);
+            }
+            if let Some(mut frame) = latest {
+                presented = true;
+                let (win_w, win_h) = win.size();
+                if frame.width == win_w && frame.height == win_h {
+                    if show_stats {
+                        let hud = format!(
+                            "FPS:{:.0} RTT:{}MS {}X{}",
+                            measured_fps,
+                            current_rtt_ms(),
+                            frame.width,
+                            frame.height
+                        );
+                        draw_stats_banner(&mut frame.bgrx, frame.width, frame.height, &hud);
+                    }
+                    win.present_bgrx(&frame.bgrx, frame.width, frame.height);
+                } else {
+                    scale_bgrx_nearest(
+                        &frame.bgrx,
+                        frame.width,
+                        frame.height,
+                        win_w,
+                        win_h,
+                        &mut scaled_buf,
+                    );
+                    if show_stats {
+                        let hud = format!(
+                            "FPS:{:.0} RTT:{}MS {}X{}",
+                            measured_fps,
+                            current_rtt_ms(),
+                            frame.width,
+                            frame.height
+                        );
+                        draw_stats_banner(&mut scaled_buf, win_w, win_h, &hud);
+                    }
+                    win.present_bgrx(&scaled_buf, win_w, win_h);
+                }
+            }
+        }
+
+        // Update FPS & IPC telemetry
+        let now = Instant::now();
+        let fps_elapsed = now.duration_since(last_fps_tick);
+        if fps_elapsed >= Duration::from_secs(1) {
+            let total = bridge.frames_decoded();
+            let delta = total.saturating_sub(last_fps_frames);
+            measured_fps = delta as f64 / fps_elapsed.as_secs_f64();
+            last_fps_frames = total;
+            last_fps_tick = now;
+        }
+
+        if let Some(ref mut ipc_bridge) = ipc {
+            let decoded = bridge.frames_decoded();
+            let send_first = !first_frame_sent && decoded > 0;
+            if send_first || now.duration_since(last_ipc_tick) >= Duration::from_millis(500) {
+                if send_first {
+                    first_frame_sent = true;
+                }
+                last_ipc_tick = now;
+                ipc_bridge.send_telemetry(&TelemetryMessage {
+                    protocol_version: 1,
+                    phase: if decoded > 0 {
+                        "streaming".to_string()
+                    } else {
+                        "waitingForFirstFrame".to_string()
+                    },
+                    first_frame: send_first,
+                    fps: measured_fps,
+                    decoded_frames: decoded,
+                    audio_packets: bridge.audio_packets_played(),
+                    rtt_ms: current_rtt_ms(),
+                });
+            }
+        }
+
+        if !presented {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    let snap = bridge.snapshot(current_rtt_ms());
+    session::stop_connection();
+
+    if cfg.json_stats {
+        if let Ok(json) = serde_json::to_string_pretty(&snap) {
+            println!("{json}");
+        }
+    }
+    exit_code
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_cli_args(&args) {
+        Ok(CliAction::Help) => {
+            print_help();
+            ExitCode::SUCCESS
+        }
+        Ok(CliAction::Version) => {
+            println!("{VERSION}");
+            ExitCode::SUCCESS
+        }
+        Ok(CliAction::ProbeCodecs) => {
+            let summary = ProbeSummary {
+                version: VERSION,
+                ffmpeg: probe_ffmpeg(),
+                audio: probe_pulse_audio(),
+                x11: probe_x11(),
+            };
+            match serde_json::to_string_pretty(&summary) {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("piulink-linux-player: failed to serialize probe: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Ok(CliAction::Run(cfg)) => run_session(*cfg),
+        Err(err) => {
+            eprintln!("piulink-linux-player: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

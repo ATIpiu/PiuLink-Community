@@ -250,19 +250,212 @@ impl SunshineController {
 
     pub fn plan_stream_host_launch(
         binary: &str,
-        conf_path: &Path,
+        profile_dir: &Path,
         http_port: u16,
+        host_name: &str,
     ) -> ServiceCommandPlan {
         ServiceCommandPlan {
             program: binary.to_string(),
             args: vec![
-                "--config".to_string(),
-                conf_path.display().to_string(),
-                "--port".to_string(),
+                profile_dir.display().to_string(),
                 http_port.to_string(),
+                host_name.to_string(),
             ],
         }
     }
+}
+
+/// Resolves the pure-Rust `piulink-stream-host` binary path.
+pub fn resolve_stream_host_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("PIULINK_STREAM_HOST") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in ["piulink-stream-host", "piulink-stream-host.exe"] {
+                let sibling = dir.join(name);
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let local_bin = PathBuf::from(home).join(".local/bin/piulink-stream-host");
+        if local_bin.is_file() {
+            return Some(local_bin);
+        }
+    }
+    let usr_bin = PathBuf::from("/usr/bin/piulink-stream-host");
+    if usr_bin.is_file() {
+        return Some(usr_bin);
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["piulink-stream-host", "piulink-stream-host.exe"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn find_binary_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn validate_session_mode(mode: &str) -> Result<&'static str> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "desktop" => Ok("desktop"),
+        "niri" => Ok("niri"),
+        "headless" => Ok("headless"),
+        other => bail!("Invalid session mode '{other}'. Expected: desktop, niri, or headless."),
+    }
+}
+
+pub fn read_session_mode(config_dir: &Path) -> String {
+    let path = config_dir.join("session-mode");
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| validate_session_mode(&raw).ok())
+        .unwrap_or("desktop")
+        .to_string()
+}
+
+pub fn write_session_mode(config_dir: &Path, mode: &str) -> Result<String> {
+    let valid = validate_session_mode(mode)?;
+    let path = config_dir.join("session-mode");
+    write_atomic_private(&path, format!("{valid}\n").as_bytes())?;
+    Ok(valid.to_string())
+}
+
+pub fn validate_headless_size(raw: &str) -> Result<(u32, u32)> {
+    let trimmed = raw.trim();
+    let Some((w_str, h_str)) = trimmed.split_once('x') else {
+        bail!("Expected WIDTHxHEIGHT (e.g. 1920x1080).");
+    };
+    let w: u32 = w_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid width in '{trimmed}'."))?;
+    let h: u32 = h_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid height in '{trimmed}'."))?;
+    if !(100..=8192).contains(&w)
+        || !(100..=8192).contains(&h)
+        || u64::from(w) * u64::from(h) > 33_554_432
+    {
+        bail!("Expected WIDTHxHEIGHT between 100 and 8192 per side, up to 32 megapixels.");
+    }
+    Ok((w, h))
+}
+
+pub fn validate_gamepad_mode(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok("auto"),
+        "xone" => Ok("xone"),
+        "ds5" => Ok("ds5"),
+        "switch" => Ok("switch"),
+        "off" => Ok("off"),
+        other => bail!("Invalid gamepad mode '{other}'. Expected auto, xone, ds5, switch, or off."),
+    }
+}
+
+pub fn validate_on_off(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Ok("on"),
+        "off" | "false" | "0" => Ok("off"),
+        other => bail!("Invalid flag '{other}'. Expected on or off."),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostAppEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostAppsCatalog {
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub apps: Vec<HostAppEntry>,
+}
+
+impl Default for HostAppsCatalog {
+    fn default() -> Self {
+        Self {
+            env: BTreeMap::new(),
+            apps: vec![
+                HostAppEntry {
+                    name: "Desktop".to_string(),
+                    cmd: None,
+                },
+                HostAppEntry {
+                    name: "Terminal".to_string(),
+                    cmd: Some("xterm".to_string()),
+                },
+            ],
+        }
+    }
+}
+
+pub fn load_or_default_apps(sunshine_dir: &Path) -> HostAppsCatalog {
+    let path = sunshine_dir.join("apps.json");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(parsed) = serde_json::from_str::<HostAppsCatalog>(&raw) {
+            if !parsed.apps.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    HostAppsCatalog::default()
+}
+
+pub fn ensure_default_apps_file(sunshine_dir: &Path) -> Result<PathBuf> {
+    let path = sunshine_dir.join("apps.json");
+    if !path.exists() {
+        let json = serde_json::to_string_pretty(&HostAppsCatalog::default())?;
+        write_atomic_private(&path, format!("{json}\n").as_bytes())?;
+    }
+    Ok(path)
+}
+
+pub fn render_systemd_user_unit(exec_bin: &Path) -> String {
+    format!(
+        "[Unit]\n\
+         Description=PiuLink Host for Linux (Pure Rust Integrated Suite)\n\
+         After=graphical-session.target pipewire-pulse.service\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={} run\n\
+         Restart=on-failure\n\
+         RestartSec=3\n\
+         TimeoutStopSec=15\n\
+         UMask=0077\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        exec_bin.display()
+    )
 }
 
 #[cfg(test)]

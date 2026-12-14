@@ -1,0 +1,225 @@
+//! Local Host ("本机被控端") controller for the unified Linux Integrated Suite.
+//!
+//! Invokes `piulink-linux-host` CLI (per #11 contract) and `systemctl --user`
+//! so users can inspect local host status, switch desktop/headless mode,
+//! start/stop the host service, manage invite links, and approve PINs/SSH keys
+//! directly from the unified Matte Glass GUI and `piulink-linux` CLI.
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+use crate::companion::{probe_companion_fingerprint, DEFAULT_COMPANION_PORT};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalHostStatus {
+    pub host_binary_found: bool,
+    pub host_binary_path: Option<String>,
+    pub service_active: bool,
+    pub companion_reachable: bool,
+    pub companion_fingerprint: Option<String>,
+    pub raw_status: Option<serde_json::Value>,
+    pub invite_status: Option<serde_json::Value>,
+    pub ssh_pending: Vec<serde_json::Value>,
+    pub error: Option<String>,
+}
+
+/// Locates the `piulink-linux-host` binary in sibling directory, `~/.local/bin`, `/usr/bin`, or `PATH`.
+pub fn resolve_linux_host_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("PIULINK_LINUX_HOST_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name("piulink-linux-host");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let local_bin = home.join(".local/bin/piulink-linux-host");
+        if local_bin.is_file() {
+            return Some(local_bin);
+        }
+    }
+    for sys in ["/usr/bin/piulink-linux-host", "/usr/local/bin/piulink-linux-host"] {
+        let p = PathBuf::from(sys);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    // Check PATH
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("piulink-linux-host");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn run_host_cli(args: &[&str]) -> Result<serde_json::Value> {
+    let Some(bin) = resolve_linux_host_binary() else {
+        bail!("piulink-linux-host binary not found");
+    };
+    let out = Command::new(&bin)
+        .arg("--json")
+        .args(args)
+        .output()
+        .with_context(|| format!("execute {} {:?}", bin.display(), args))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        bail!(
+            "piulink-linux-host {:?} failed ({}): {}",
+            args,
+            out.status,
+            if !stderr.is_empty() { stderr } else { stdout }
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(serde_json::json!({ "ok": true }));
+    }
+    serde_json::from_str(trimmed).or_else(|_| Ok(serde_json::json!({ "output": trimmed })))
+}
+
+fn check_systemd_service_active() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "piulink-host.service"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn inspect_local_host() -> LocalHostStatus {
+    let bin = resolve_linux_host_binary();
+    let host_binary_found = bin.is_some();
+    let host_binary_path = bin.map(|p| p.to_string_lossy().to_string());
+    let service_active = check_systemd_service_active();
+    let companion_probe =
+        probe_companion_fingerprint("127.0.0.1", DEFAULT_COMPANION_PORT, Duration::from_millis(600))
+            .ok();
+    let companion_reachable = companion_probe.is_some();
+    let companion_fingerprint = companion_probe.map(|p| p.fingerprint);
+
+    let mut error = None;
+    let raw_status = if host_binary_found {
+        match run_host_cli(&["status"]) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                error = Some(e.to_string());
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let invite_status = if host_binary_found {
+        run_host_cli(&["invite", "status"]).ok()
+    } else {
+        None
+    };
+
+    let ssh_pending = if host_binary_found {
+        run_host_cli(&["ssh-pending"])
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    LocalHostStatus {
+        host_binary_found,
+        host_binary_path,
+        service_active,
+        companion_reachable,
+        companion_fingerprint,
+        raw_status,
+        invite_status,
+        ssh_pending,
+        error,
+    }
+}
+
+pub fn start_local_host_service() -> Result<serde_json::Value> {
+    let status = Command::new("systemctl")
+        .args(["--user", "start", "piulink-host.service"])
+        .output();
+    if let Ok(out) = status {
+        if out.status.success() {
+            return Ok(serde_json::json!({ "started": true, "method": "systemd-user" }));
+        }
+    }
+    // Fallback: spawn `piulink-linux-host run` detached if systemd unit is not installed
+    let Some(bin) = resolve_linux_host_binary() else {
+        bail!("piulink-linux-host binary not found");
+    };
+    let child = Command::new(&bin)
+        .arg("run")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawn {} run", bin.display()))?;
+    Ok(serde_json::json!({
+        "started": true,
+        "method": "direct-spawn",
+        "pid": child.id(),
+    }))
+}
+
+pub fn stop_local_host_service() -> Result<serde_json::Value> {
+    let out = Command::new("systemctl")
+        .args(["--user", "stop", "piulink-host.service"])
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            return Ok(serde_json::json!({ "stopped": true, "method": "systemd-user" }));
+        }
+    }
+    // Best-effort pkill fallback for direct-spawned host
+    let _ = Command::new("pkill")
+        .args(["-TERM", "-f", "piulink-linux-host run"])
+        .status();
+    Ok(serde_json::json!({ "stopped": true, "method": "signal" }))
+}
+
+pub fn set_local_host_mode(mode: &str) -> Result<serde_json::Value> {
+    if !matches!(mode, "desktop" | "niri" | "headless") {
+        bail!("unsupported local host mode '{mode}' (expected desktop, niri, or headless)");
+    }
+    run_host_cli(&["setup", mode])
+}
+
+pub fn local_host_invite_action(action: &str, arg: Option<&str>) -> Result<serde_json::Value> {
+    match (action, arg) {
+        ("status", _) => run_host_cli(&["invite", "status"]),
+        ("enable", _) => run_host_cli(&["invite", "enable"]),
+        ("rotate", _) => run_host_cli(&["invite", "rotate"]),
+        ("disable", _) => run_host_cli(&["invite", "disable"]),
+        ("public-direct", Some(val)) => run_host_cli(&["invite", "public-direct", val]),
+        _ => bail!("unsupported local host invite action: {action}"),
+    }
+}
+
+pub fn local_host_approve_pin(pin: &str) -> Result<serde_json::Value> {
+    let trimmed = pin.trim();
+    if trimmed.len() != 4 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("PIN must be exactly 4 digits");
+    }
+    run_host_cli(&["pin", trimmed])
+}
+
+pub fn local_host_approve_ssh(request_id: &str, fingerprint: &str) -> Result<serde_json::Value> {
+    run_host_cli(&["ssh-approve", request_id, fingerprint])
+}

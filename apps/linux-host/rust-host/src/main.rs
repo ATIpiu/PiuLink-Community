@@ -1,6 +1,8 @@
 //! Pure-Rust PiuLink Linux Host CLI & Companion Daemon (`piulink-linux-host`).
+//!
+//! Host backend of the single pure-Rust PiuLink Linux Integrated Suite.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use piulink_linux_host::auto_unlock::{
     detect_graphical_session_id, plan_idle_inhibitor, plan_loginctl_lock_query,
     plan_loginctl_unlock,
@@ -11,18 +13,24 @@ use piulink_linux_host::display::{
     build_companion_inventory, detect_displays_or_fallback, DisplayRestoreJournal,
 };
 use piulink_linux_host::host_state::{
-    is_valid_custom_port, load_paired_fingerprints_from_file, HostStateStore, XdgPaths,
-    COMPANION_PORT, DEFAULT_HTTP_PORT, MAX_CUSTOM_PORT, MIN_CUSTOM_PORT,
+    is_valid_custom_port, load_paired_fingerprints_from_file, now_epoch_secs, write_atomic_private,
+    HostStateStore, XdgPaths, COMPANION_PORT, DEFAULT_HTTP_PORT, MAX_CUSTOM_PORT, MIN_CUSTOM_PORT,
 };
+use piulink_linux_host::internal_media;
 use piulink_linux_host::invite::{
     run_startup_retry_loop, InviteManager, StartupRetryOutcome,
 };
 use piulink_linux_host::microphone::MicrophoneManager;
 use piulink_linux_host::ssh_approval::SshApprovalManager;
-use piulink_linux_host::sunshine_control::{LifecycleAction, SunshineController};
+use piulink_linux_host::sunshine_control::{
+    ensure_default_apps_file, find_binary_in_path, load_or_default_apps, read_session_mode,
+    render_systemd_user_unit, resolve_stream_host_binary, validate_gamepad_mode,
+    validate_headless_size, validate_on_off, write_session_mode, LifecycleAction,
+    SunshineController, SYSTEMD_USER_UNIT,
+};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -60,6 +68,7 @@ struct GlobalOpts {
     companion_port: Option<u16>,
     data_dir: Option<PathBuf>,
     authorized_keys: Option<PathBuf>,
+    bin_dir: Option<PathBuf>,
     json: bool,
     bind_loopback: bool,
     allow_insecure_loopback: bool,
@@ -68,7 +77,7 @@ struct GlobalOpts {
 
 fn print_help() {
     println!(
-        "PiuLink Host Linux {VERSION} (Pure Rust)\n\
+        "PiuLink Host Linux {VERSION} (Pure Rust — Integrated Suite Backend)\n\
          \n\
          Usage:\n\
            piulink-linux-host [GLOBAL OPTIONS] <COMMAND> [ARGS]\n\
@@ -77,6 +86,7 @@ fn print_help() {
            --companion-port <port>   Companion TCP port (default: {COMPANION_PORT})\n\
            --data-dir <dir>          Override XDG data/config/state directory\n\
            --authorized-keys <path>  Override OpenSSH authorized_keys path (default: ~/.ssh/authorized_keys)\n\
+           --bin-dir <dir>           Source binary directory for install-user\n\
            --loopback                Bind Companion server to 127.0.0.1 only\n\
            --allow-insecure-loopback Allow unauthenticated loopback access to protected Companion routes (dev/tests only)\n\
            --json                    Force structured JSON output\n\
@@ -84,17 +94,36 @@ fn print_help() {
            --version                 Show version\n\
          \n\
          Commands:\n\
-           serve                     Start TCP Companion server (Marker 0x02/0x03 + HTTP/1.1)\n\
-           status                    Show host identity, ports, invite, display & device status\n\
-           doctor                    Run Linux host environment diagnostics\n\
+           run                       Start pure-Rust piulink-stream-host + Companion server (systemd entrypoint)\n\
+           serve                     Start TCP Companion server (Marker 0x02/0x03 + HTTP/1.1) only\n\
+           setup [desktop|niri|headless]\n\
+                                     Configure session mode and initialize host defaults\n\
+           status                    Show host identity, ports, session mode, invite, display & device status\n\
+           doctor                    Run Linux host environment diagnostics (JSON)\n\
            displays                  Inspect detected X11/Niri displays & Companion inventory\n\
+           apps                      List configured streaming applications\n\
+           peers | clients           List paired client devices\n\
+           pin <CODE|status|clear>   Manage 4-digit pairing PIN authorization\n\
            port                      Show active, configured, and derived streaming ports\n\
-           set-port <default|port>   Persist custom HTTP port ({MIN_CUSTOM_PORT}-{MAX_CUSTOM_PORT}) and update sunshine.conf\n\
+           set-port <default|port>   Persist custom HTTP port ({MIN_CUSTOM_PORT}-{MAX_CUSTOM_PORT}) and update config\n\
            invite [subcommand]       Manage invite link: status | enable | rotate | disable | service [url|official] | public-direct [on|off]\n\
-           repair-desktop            Clear pending display recovery journal and show restore plan\n\
+           invite-off                Disable active invite link (alias for 'invite disable')\n\
+           invite-service [url|official]\n\
+                                     Show or update invite rendezvous service URL\n\
+           public-direct [on|off]    Show or toggle public direct connections\n\
            ssh [subcommand]          Manage OpenSSH approvals: pending | approve <id> <fp> | list | add <key> | remove <fp>\n\
+           ssh-pending               List pending SSH authorization requests\n\
+           ssh-approve <id> <fp>     Approve a pending SSH authorization request\n\
+           headless-size [WxH]       Show or set headless resolution (default 1920x1080)\n\
+           gamepad [mode]            Show or set virtual gamepad mode (auto|xone|ds5|switch|off)\n\
+           microphone [on|off]       Show or toggle virtual microphone bridge\n\
+           capture-output            Print active capture output identifier\n\
+           capture-index             Print active capture display index\n\
+           repair-desktop [--dry-run] Clear pending display recovery journal and show restore plan\n\
            mic [status|plan]         Inspect PipeWire/PulseAudio virtual microphone plan & state\n\
-           unlock [plan <session>]   Show loginctl unlock & systemd-inhibit command plan"
+           unlock [plan <session>]   Show loginctl unlock & systemd-inhibit command plan\n\
+           install-user [--bin-dir <dir>]\n\
+                                     Install systemd user service (piulink-host.service) and binaries"
     );
 }
 
@@ -127,6 +156,13 @@ fn parse_global_and_command(raw_args: &[String]) -> Result<(GlobalOpts, Vec<Stri
                     bail!("--authorized-keys requires a path");
                 };
                 opts.authorized_keys = Some(PathBuf::from(val));
+            }
+            "--bin-dir" => {
+                i += 1;
+                let Some(val) = raw_args.get(i) else {
+                    bail!("--bin-dir requires a directory path");
+                };
+                opts.bin_dir = Some(PathBuf::from(val));
             }
             "--serve-duration-ms" => {
                 i += 1;
@@ -171,8 +207,350 @@ fn print_value<T: serde::Serialize>(value: &T) -> Result<()> {
     Ok(())
 }
 
+fn detect_environment_probes(session_mode: &str) -> serde_json::Value {
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok().filter(|s| !s.is_empty());
+    let x11_display = std::env::var("DISPLAY").ok().filter(|s| !s.is_empty());
+    let niri_socket = std::env::var("NIRI_SOCKET").ok().filter(|s| !s.is_empty());
+    let capture_backend = if session_mode == "headless" {
+        "headless"
+    } else if session_mode == "niri" || niri_socket.is_some() {
+        "niri"
+    } else if wayland_display.is_some() {
+        "wayland-xwayland"
+    } else {
+        "x11"
+    };
+    let uinput_writable = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/uinput")
+        .is_ok();
+    let input_backend = if uinput_writable {
+        "xtest+uinput"
+    } else {
+        "xtest"
+    };
+    let pipewire_available = Path::new("/usr/lib/x86_64-linux-gnu/libpipewire-0.3.so.0").exists()
+        || Path::new("/usr/lib/aarch64-linux-gnu/libpipewire-0.3.so.0").exists()
+        || find_binary_in_path("pw-record").is_some()
+        || find_binary_in_path("pactl").is_some();
+    let vaapi_available = Path::new("/dev/dri/renderD128").exists()
+        && (Path::new("/usr/lib/x86_64-linux-gnu/libva.so.2").exists()
+            || Path::new("/usr/lib/aarch64-linux-gnu/libva.so.2").exists());
+    let stream_host_bin = resolve_stream_host_binary();
+    let ffmpeg_available = find_binary_in_path("ffmpeg").is_some();
+    let gstreamer_available = find_binary_in_path("gst-launch-1.0").is_some();
+
+    serde_json::json!({
+        "sessionMode": session_mode,
+        "captureBackend": capture_backend,
+        "inputBackend": input_backend,
+        "inputDeviceWritable": uinput_writable,
+        "waylandDisplay": wayland_display,
+        "x11Display": x11_display,
+        "pipewireAvailable": pipewire_available,
+        "vaapiAvailable": vaapi_available,
+        "ffmpegAvailable": ffmpeg_available,
+        "gstreamerAvailable": gstreamer_available,
+        "streamHostAvailable": stream_host_bin.is_some(),
+        "streamHostBinary": stream_host_bin,
+    })
+}
+
+fn spawn_stream_host(
+    stream_host_bin: &Path,
+    paths: &XdgPaths,
+    http_port: u16,
+    host_name: &str,
+    session_mode: &str,
+) -> Result<Child> {
+    let profile_dir = paths.sunshine_dir.clone();
+    std::fs::create_dir_all(&profile_dir)
+        .with_context(|| format!("create stream-host profile dir {}", profile_dir.display()))?;
+    let active_port_file = paths.config_dir.join("active-port");
+    let _ = write_atomic_private(&active_port_file, format!("{http_port}\n").as_bytes());
+
+    let mut cmd = Command::new(stream_host_bin);
+    cmd.args([
+        profile_dir.to_string_lossy().as_ref(),
+        &http_port.to_string(),
+        host_name,
+    ]);
+    if session_mode == "headless" {
+        cmd.env("PIULINK_CAPTURE_SOURCE", "testsrc");
+    }
+    // If system `ffmpeg` CLI is not installed, point `PIULINK_FFMPEG` to ourselves
+    // so both video and audio workers inside `piulink-stream-host` run purely via
+    // GStreamer / libpulse-simple.so.0 + libopus.so.0 / pure-Rust H.264 fallback.
+    if std::env::var_os("PIULINK_FFMPEG").is_none() && find_binary_in_path("ffmpeg").is_none() {
+        if let Ok(self_exe) = std::env::current_exe() {
+            cmd.env("PIULINK_FFMPEG", self_exe);
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    cmd.spawn()
+        .with_context(|| format!("spawn {}", stream_host_bin.display()))
+}
+
+fn serve_loop(
+    opts: &GlobalOpts,
+    paths: &XdgPaths,
+    store: &HostStateStore,
+    companion_port: u16,
+    mut stream_host_child: Option<Child>,
+) -> Result<()> {
+    install_shutdown_signal_handlers();
+    let displays = detect_displays_or_fallback();
+    let ip = if opts.bind_loopback {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    let bind_addr = SocketAddr::new(ip, companion_port);
+    let auth_keys_path = opts
+        .authorized_keys
+        .clone()
+        .or_else(|| SshApprovalManager::default_authorized_keys_path().ok());
+    let mut server = match run_startup_retry_loop(
+        &SHUTDOWN_REQUESTED,
+        5,
+        Duration::from_millis(200),
+        |_| {
+            CompanionServer::start(
+                bind_addr,
+                CompanionServerConfig {
+                    host_fingerprint: store.host_fingerprint().to_string(),
+                    ssh_port: store.data().ssh_port,
+                    username: current_username(),
+                    displays: displays.clone(),
+                    allow_insecure_loopback: opts.allow_insecure_loopback,
+                    host_cert_pem: Some(store.tls_identity().cert_pem.clone()),
+                    host_key_pem: Some(store.tls_identity().key_pem.clone()),
+                    paired_fingerprints: store.paired_fingerprints(),
+                    selected_display_id: None,
+                    display_journal_path: Some(paths.display_journal_file()),
+                    ssh_pending_path: Some(paths.ssh_pending_file()),
+                    ssh_authorized_keys_path: auth_keys_path.clone(),
+                    microphone_state_path: Some(paths.microphone_state_file()),
+                    host_state_path: Some(paths.host_state_file()),
+                },
+            )
+        },
+    ) {
+        StartupRetryOutcome::Ready(server) => server,
+        StartupRetryOutcome::Stopped => {
+            if let Some(mut child) = stream_host_child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Ok(());
+        }
+        StartupRetryOutcome::Exhausted(err) => {
+            if let Some(mut child) = stream_host_child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(err);
+        }
+    };
+    server.set_display_refresher(detect_displays_or_fallback);
+    let direct_exe = resolve_direct_binary(paths);
+    let mut direct_runner = DirectInviteRunner::spawn(paths.clone(), direct_exe);
+    let bound = server.local_addr();
+    if opts.json {
+        print_value(&serde_json::json!({
+            "status": "listening",
+            "address": bound.to_string(),
+            "fingerprint": store.host_fingerprint(),
+            "streamHostPid": stream_host_child.as_ref().map(|c| c.id()),
+        }))?;
+    } else {
+        println!(
+            "piulink-linux-host Companion listening on {} (fp={})",
+            bound,
+            store.host_fingerprint()
+        );
+    }
+    let state_file = paths.host_state_file();
+    let mut last_state_mtime = std::fs::metadata(&state_file)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let mut last_reload_check = Instant::now();
+    let deadline = opts
+        .serve_duration_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let sleep_step = if deadline.is_some() {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_millis(250)
+    };
+    let mut exit_err: Option<anyhow::Error> = None;
+    loop {
+        if shutdown_requested() {
+            break;
+        }
+        if let Some(end) = deadline {
+            if Instant::now() >= end {
+                break;
+            }
+        }
+        if !server.is_alive() {
+            exit_err = Some(anyhow::anyhow!(
+                "Companion accept loop terminated unexpectedly."
+            ));
+            break;
+        }
+        if let Some(child) = stream_host_child.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                exit_err = Some(anyhow::anyhow!(
+                    "piulink-stream-host exited unexpectedly with {status}"
+                ));
+                break;
+            }
+        }
+        if last_reload_check.elapsed() >= Duration::from_secs(1) {
+            last_reload_check = Instant::now();
+            let current_mtime = std::fs::metadata(&state_file)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            if current_mtime != last_state_mtime {
+                if let Ok(fps) = load_paired_fingerprints_from_file(&state_file) {
+                    server.set_paired_fingerprints(fps);
+                    last_state_mtime = current_mtime;
+                }
+            }
+        }
+        std::thread::sleep(sleep_step);
+    }
+    direct_runner.stop();
+    server.stop();
+    if let Some(mut child) = stream_host_child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    if let Some(err) = exit_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn handle_pin_command(paths: &XdgPaths, arg: &str, as_json: bool) -> Result<()> {
+    let pin_file = paths.state_dir.join("pending-pin.json");
+    match arg {
+        "status" => {
+            let current = std::fs::read_to_string(&pin_file)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+            print_value(&serde_json::json!({
+                "pending": current.is_some(),
+                "pinState": current,
+            }))?;
+        }
+        "clear" => {
+            if pin_file.exists() {
+                let _ = std::fs::remove_file(&pin_file);
+            }
+            if as_json {
+                print_value(&serde_json::json!({ "cleared": true }))?;
+            } else {
+                println!("Pending pairing PIN cleared.");
+            }
+        }
+        code => {
+            let trimmed = code.trim();
+            if trimmed.len() != 4 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("PIN must be a 4-digit numeric code (e.g. '1234'), or 'status' / 'clear'.");
+            }
+            let now = now_epoch_secs();
+            let payload = serde_json::json!({
+                "pin": trimmed,
+                "status": "authorized",
+                "createdAtEpochSecs": now,
+                "expiresAtEpochSecs": now.saturating_add(120),
+            });
+            write_atomic_private(&pin_file, serde_json::to_string_pretty(&payload)?.as_bytes())?;
+            if as_json {
+                print_value(&payload)?;
+            } else {
+                println!("Pairing PIN {trimmed} authorized (valid for 120s).");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_install_user(bin_dir: Option<&Path>, as_json: bool) -> Result<()> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("HOME environment variable is not set."))?;
+    let local_bin = home.join(".local/bin");
+    let systemd_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("systemd/user");
+    std::fs::create_dir_all(&local_bin)?;
+    std::fs::create_dir_all(&systemd_dir)?;
+
+    let mut installed_bins = Vec::new();
+    if let Some(src_dir) = bin_dir {
+        for name in ["piulink-linux-host", "piulink-stream-host"] {
+            let src = src_dir.join(name);
+            if src.is_file() {
+                let dst = local_bin.join(name);
+                std::fs::copy(&src, &dst).with_context(|| {
+                    format!("copy {} to {}", src.display(), dst.display())
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+                }
+                installed_bins.push(dst);
+            }
+        }
+    }
+
+    let exec_bin = local_bin.join("piulink-linux-host");
+    let unit_path = systemd_dir.join(SYSTEMD_USER_UNIT);
+    let unit_body = render_systemd_user_unit(&exec_bin);
+    std::fs::write(&unit_path, unit_body)?;
+
+    let reloaded = Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let report = serde_json::json!({
+        "unitPath": unit_path,
+        "execBin": exec_bin,
+        "installedBinaries": installed_bins,
+        "systemdReloaded": reloaded,
+    });
+    if as_json {
+        print_value(&report)?;
+    } else {
+        println!(
+            "Installed {} (ExecStart={} run). Run 'piulink-linux-host setup desktop|headless' and 'systemctl --user enable --now {}'.",
+            unit_path.display(),
+            exec_bin.display(),
+            SYSTEMD_USER_UNIT
+        );
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if internal_media::is_ffmpeg_compat_invocation(&raw_args) {
+        return internal_media::run_ffmpeg_compat(&raw_args);
+    }
+
     let (opts, cmd) = parse_global_and_command(&raw_args)?;
 
     if cmd.is_empty() || matches!(cmd[0].as_str(), "-h" | "--help") {
@@ -184,8 +562,8 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    let paths = match opts.data_dir {
-        Some(dir) => XdgPaths::from_root(dir),
+    let paths = match &opts.data_dir {
+        Some(dir) => XdgPaths::from_root(dir.clone()),
         None => XdgPaths::resolve(None)?,
     };
     let mut store = HostStateStore::open(paths.clone())?;
@@ -197,118 +575,72 @@ fn run() -> Result<()> {
 
     let cmd_slices: Vec<&str> = cmd.iter().map(String::as_str).collect();
     match cmd_slices.as_slice() {
-        ["serve"] => {
-            install_shutdown_signal_handlers();
-            let displays = detect_displays_or_fallback();
-            let ip = if opts.bind_loopback {
-                IpAddr::V4(Ipv4Addr::LOCALHOST)
+        ["run"] => {
+            let session_mode = read_session_mode(&paths.config_dir);
+            let _ = ensure_default_apps_file(&paths.sunshine_dir);
+            let http_port = store.data().configured_http_port();
+            let host_name = format!("PiuLink Linux {}", current_hostname());
+            let stream_child = if let Some(bin) = resolve_stream_host_binary() {
+                Some(spawn_stream_host(
+                    &bin,
+                    &paths,
+                    http_port,
+                    &host_name,
+                    &session_mode,
+                )?)
             } else {
-                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-            };
-            let bind_addr = SocketAddr::new(ip, companion_port);
-            let auth_keys_path = opts
-                .authorized_keys
-                .clone()
-                .or_else(|| SshApprovalManager::default_authorized_keys_path().ok());
-            let mut server = match run_startup_retry_loop(
-                &SHUTDOWN_REQUESTED,
-                5,
-                Duration::from_millis(200),
-                |_| {
-                    CompanionServer::start(
-                        bind_addr,
-                        CompanionServerConfig {
-                            host_fingerprint: store.host_fingerprint().to_string(),
-                            ssh_port: store.data().ssh_port,
-                            username: current_username(),
-                            displays: displays.clone(),
-                            allow_insecure_loopback: opts.allow_insecure_loopback,
-                            host_cert_pem: Some(store.tls_identity().cert_pem.clone()),
-                            host_key_pem: Some(store.tls_identity().key_pem.clone()),
-                            paired_fingerprints: store.paired_fingerprints(),
-                            selected_display_id: None,
-                            display_journal_path: Some(paths.display_journal_file()),
-                            ssh_pending_path: Some(paths.ssh_pending_file()),
-                            ssh_authorized_keys_path: auth_keys_path.clone(),
-                            microphone_state_path: Some(paths.microphone_state_file()),
-                            host_state_path: Some(paths.host_state_file()),
-                        },
-                    )
-                },
-            ) {
-                StartupRetryOutcome::Ready(server) => server,
-                StartupRetryOutcome::Stopped => return Ok(()),
-                StartupRetryOutcome::Exhausted(err) => return Err(err),
-            };
-            server.set_display_refresher(detect_displays_or_fallback);
-            let direct_exe = resolve_direct_binary(&paths);
-            let mut direct_runner = DirectInviteRunner::spawn(paths.clone(), direct_exe);
-            let bound = server.local_addr();
-            if opts.json {
-                print_value(&serde_json::json!({
-                    "status": "listening",
-                    "address": bound.to_string(),
-                    "fingerprint": store.host_fingerprint(),
-                }))?;
-            } else {
-                println!(
-                    "piulink-linux-host Companion listening on {} (fp={})",
-                    bound,
-                    store.host_fingerprint()
+                eprintln!(
+                    "warning: piulink-stream-host binary not found; starting Companion server only."
                 );
-            }
-            let state_file = paths.host_state_file();
-            let mut last_state_mtime = std::fs::metadata(&state_file)
-                .ok()
-                .and_then(|m| m.modified().ok());
-            let mut last_reload_check = Instant::now();
-            let deadline = opts
-                .serve_duration_ms
-                .map(|ms| Instant::now() + Duration::from_millis(ms));
-            let sleep_step = if deadline.is_some() {
-                Duration::from_millis(50)
-            } else {
-                Duration::from_millis(250)
+                None
             };
-            loop {
-                if shutdown_requested() {
-                    break;
-                }
-                if let Some(end) = deadline {
-                    if Instant::now() >= end {
-                        break;
-                    }
-                }
-                if !server.is_alive() {
-                    bail!("Companion accept loop terminated unexpectedly.");
-                }
-                if last_reload_check.elapsed() >= Duration::from_secs(1) {
-                    last_reload_check = Instant::now();
-                    let current_mtime = std::fs::metadata(&state_file)
-                        .ok()
-                        .and_then(|m| m.modified().ok());
-                    if current_mtime != last_state_mtime {
-                        if let Ok(fps) = load_paired_fingerprints_from_file(&state_file) {
-                            server.set_paired_fingerprints(fps);
-                            last_state_mtime = current_mtime;
-                        }
-                    }
-                }
-                std::thread::sleep(sleep_step);
+            serve_loop(&opts, &paths, &store, companion_port, stream_child)?;
+        }
+        ["serve"] => {
+            serve_loop(&opts, &paths, &store, companion_port, None)?;
+        }
+        ["setup"] => {
+            let mode = read_session_mode(&paths.config_dir);
+            let apps_path = ensure_default_apps_file(&paths.sunshine_dir)?;
+            let payload = serde_json::json!({
+                "sessionMode": mode,
+                "appsPath": apps_path,
+                "dataDir": paths.data_dir,
+            });
+            if opts.json {
+                print_value(&payload)?;
+            } else {
+                println!("PiuLink Linux session mode: {mode}");
             }
-            direct_runner.stop();
-            server.stop();
+        }
+        ["setup", mode] => {
+            let saved = write_session_mode(&paths.config_dir, mode)?;
+            let apps_path = ensure_default_apps_file(&paths.sunshine_dir)?;
+            let _ = sunshine.persist_port(store.data().custom_port);
+            let payload = serde_json::json!({
+                "sessionMode": saved,
+                "appsPath": apps_path,
+                "dataDir": paths.data_dir,
+            });
+            if opts.json {
+                print_value(&payload)?;
+            } else {
+                println!("PiuLink Linux session mode set to: {saved}");
+            }
         }
         ["status"] => {
             let displays = detect_displays_or_fallback();
             let journal = DisplayRestoreJournal::new(paths.display_journal_file());
             let invite = InviteManager::status(&store);
+            let session_mode = read_session_mode(&paths.config_dir);
+            let env_probes = detect_environment_probes(&session_mode);
             let data = store.data();
             let payload = serde_json::json!({
                 "version": VERSION,
                 "platform": "linux",
                 "host": current_hostname(),
                 "fingerprint": data.host_fingerprint,
+                "sessionMode": session_mode,
                 "companionPort": companion_port,
                 "httpPort": data.active_http_port(),
                 "configuredPort": data.configured_http_port(),
@@ -319,15 +651,25 @@ fn run() -> Result<()> {
                 "pairedDevices": data.devices.len(),
                 "displayCount": displays.len(),
                 "pendingDisplayRecovery": journal.load_pending().is_some(),
+                "streamHostAvailable": env_probes["streamHostAvailable"],
+                "streamHostBinary": env_probes["streamHostBinary"],
                 "dataDir": paths.data_dir,
             });
             if opts.json {
                 print_value(&payload)?;
             } else {
                 println!("PiuLink Linux Host {VERSION}");
+                println!("  Mode        : {session_mode}");
                 println!("  Fingerprint : {}", data.host_fingerprint);
-                println!("  HTTP Port   : {} (companion {})", data.configured_http_port(), companion_port);
-                println!("  Invite      : {}", if invite.enabled { "enabled" } else { "disabled" });
+                println!(
+                    "  HTTP Port   : {} (companion {})",
+                    data.configured_http_port(),
+                    companion_port
+                );
+                println!(
+                    "  Invite      : {}",
+                    if invite.enabled { "enabled" } else { "disabled" }
+                );
                 println!("  Displays    : {}", displays.len());
                 println!("  Data Dir    : {}", paths.data_dir.display());
             }
@@ -335,23 +677,34 @@ fn run() -> Result<()> {
         ["doctor"] => {
             let displays = detect_displays_or_fallback();
             let sunshine_cfg = sunshine.read_config().unwrap_or_default();
-            let uinput_writable = std::fs::OpenOptions::new()
-                .write(true)
-                .open("/dev/uinput")
-                .is_ok();
-            let tailscale_up = std::path::Path::new("/sys/class/net/tailscale0/operstate").exists();
+            let session_mode = read_session_mode(&paths.config_dir);
+            let env_probes = detect_environment_probes(&session_mode);
+            let tailscale_up =
+                std::path::Path::new("/sys/class/net/tailscale0/operstate").exists();
             let report = serde_json::json!({
                 "host": current_hostname(),
                 "platform": "linux",
                 "version": VERSION,
                 "fingerprint": store.host_fingerprint(),
+                "sessionMode": session_mode,
                 "companionPort": companion_port,
                 "httpPort": store.data().active_http_port(),
                 "configuredPort": store.data().configured_http_port(),
                 "sunshineConfPort": sunshine_cfg.configured_port(),
                 "sunshineConfExists": paths.sunshine_conf_file().exists(),
+                "display": displays.first(),
                 "displays": displays,
-                "inputDeviceWritable": uinput_writable,
+                "captureBackend": env_probes["captureBackend"],
+                "inputBackend": env_probes["inputBackend"],
+                "inputDeviceWritable": env_probes["inputDeviceWritable"],
+                "waylandDisplay": env_probes["waylandDisplay"],
+                "x11Display": env_probes["x11Display"],
+                "pipewireAvailable": env_probes["pipewireAvailable"],
+                "vaapiAvailable": env_probes["vaapiAvailable"],
+                "ffmpegAvailable": env_probes["ffmpegAvailable"],
+                "gstreamerAvailable": env_probes["gstreamerAvailable"],
+                "streamHostAvailable": env_probes["streamHostAvailable"],
+                "streamHostBinary": env_probes["streamHostBinary"],
                 "tailscale": tailscale_up,
                 "ssh": {
                     "username": current_username(),
@@ -385,6 +738,61 @@ fn run() -> Result<()> {
                 }
             }
         }
+        ["capture-output"] => {
+            let displays = detect_displays_or_fallback();
+            let primary = displays
+                .iter()
+                .find(|d| d.is_primary)
+                .or_else(|| displays.first())
+                .ok_or_else(|| anyhow::anyhow!("No active display output detected."))?;
+            println!("{}", primary.capture_output);
+        }
+        ["capture-index"] => {
+            let displays = detect_displays_or_fallback();
+            let primary = displays
+                .iter()
+                .find(|d| d.is_primary)
+                .or_else(|| displays.first())
+                .ok_or_else(|| anyhow::anyhow!("No active display output detected."))?;
+            println!("{}", primary.capture_index);
+        }
+        ["apps"] => {
+            let catalog = load_or_default_apps(&paths.sunshine_dir);
+            if opts.json {
+                print_value(&catalog)?;
+            } else {
+                for app in &catalog.apps {
+                    match &app.cmd {
+                        Some(c) => println!("{} ({})", app.name, c),
+                        None => println!("{}", app.name),
+                    }
+                }
+            }
+        }
+        ["peers"] | ["clients"] => {
+            let devices = &store.data().devices;
+            if opts.json {
+                print_value(devices)?;
+            } else if devices.is_empty() {
+                println!("No paired devices.");
+            } else {
+                for dev in devices {
+                    println!(
+                        "{}  trusted={}  fp={}  transferReady={}",
+                        dev.name,
+                        dev.trusted,
+                        dev.fingerprint,
+                        dev.transfer_token.is_some()
+                    );
+                }
+            }
+        }
+        ["pin"] => {
+            handle_pin_command(&paths, "status", opts.json)?;
+        }
+        ["pin", arg] => {
+            handle_pin_command(&paths, arg, opts.json)?;
+        }
         ["port"] => {
             let data = store.data();
             let report = serde_json::json!({
@@ -407,7 +815,7 @@ fn run() -> Result<()> {
                 );
             }
         }
-        ["set-port", "default"] => {
+        ["set-port", "default"] | ["port", "default"] => {
             store.set_custom_port(None)?;
             let persisted = sunshine.persist_port(None)?;
             let report = serde_json::json!({
@@ -418,7 +826,7 @@ fn run() -> Result<()> {
             });
             print_value(&report)?;
         }
-        ["set-port", raw_port] => {
+        ["set-port", raw_port] | ["port", raw_port] => {
             let port: u16 = raw_port.parse().map_err(|_| {
                 anyhow::anyhow!(
                     "Port must be between {MIN_CUSTOM_PORT} and {MAX_CUSTOM_PORT} or 'default'."
@@ -458,7 +866,7 @@ fn run() -> Result<()> {
                 println!("{link}");
             }
         }
-        ["invite", "disable"] => {
+        ["invite", "disable"] | ["invite-off"] => {
             InviteManager::disable(&mut store)?;
             if opts.json {
                 print_value(&serde_json::json!({ "enabled": false }))?;
@@ -466,10 +874,14 @@ fn run() -> Result<()> {
                 println!("Invite disabled. Previous invitation expires within 90 seconds.");
             }
         }
-        ["invite", "service"] => {
-            println!("{}", store.data().invite.service_url);
+        ["invite", "service"] | ["invite-service"] => {
+            if opts.json {
+                print_value(&serde_json::json!({ "serviceUrl": store.data().invite.service_url }))?;
+            } else {
+                println!("{}", store.data().invite.service_url);
+            }
         }
-        ["invite", "service", url] => {
+        ["invite", "service", url] | ["invite-service", url] => {
             let normalized = InviteManager::set_service(&mut store, url)?;
             if opts.json {
                 print_value(&serde_json::json!({ "serviceUrl": normalized }))?;
@@ -477,17 +889,97 @@ fn run() -> Result<()> {
                 println!("{normalized}");
             }
         }
-        ["invite", "public-direct"] => {
+        ["invite", "public-direct"] | ["public-direct"] => {
             print_value(&serde_json::json!({
                 "allowPublicDirect": store.data().allow_public_direct
             }))?;
         }
-        ["invite", "public-direct", flag @ ("on" | "off" | "true" | "false")] => {
+        ["invite", "public-direct", flag @ ("on" | "off" | "true" | "false")]
+        | ["public-direct", flag @ ("on" | "off" | "true" | "false")] => {
             let enabled = matches!(*flag, "on" | "true");
             store.set_allow_public_direct(enabled)?;
+            if !enabled {
+                let _ = InviteManager::disable(&mut store);
+            }
             print_value(&serde_json::json!({
                 "allowPublicDirect": store.data().allow_public_direct
             }))?;
+        }
+        ["headless-size"] => {
+            let file = paths.config_dir.join("headless-size");
+            let current = std::fs::read_to_string(&file)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "1920x1080".to_string());
+            if opts.json {
+                print_value(&serde_json::json!({ "headlessSize": current }))?;
+            } else {
+                println!("{current}");
+            }
+        }
+        ["headless-size", value] => {
+            let (w, h) = validate_headless_size(value)?;
+            let normalized = format!("{w}x{h}");
+            write_atomic_private(
+                &paths.config_dir.join("headless-size"),
+                format!("{normalized}\n").as_bytes(),
+            )?;
+            if opts.json {
+                print_value(&serde_json::json!({ "headlessSize": normalized }))?;
+            } else {
+                println!("headless-size will use {normalized} on the next Host start.");
+            }
+        }
+        ["gamepad"] => {
+            let file = paths.config_dir.join("gamepad");
+            let current = std::fs::read_to_string(&file)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "auto".to_string());
+            if opts.json {
+                print_value(&serde_json::json!({ "gamepad": current }))?;
+            } else {
+                println!("{current}");
+            }
+        }
+        ["gamepad", value] => {
+            let normalized = validate_gamepad_mode(value)?;
+            write_atomic_private(
+                &paths.config_dir.join("gamepad"),
+                format!("{normalized}\n").as_bytes(),
+            )?;
+            if opts.json {
+                print_value(&serde_json::json!({ "gamepad": normalized }))?;
+            } else {
+                println!("gamepad will use {normalized} on the next Host start.");
+            }
+        }
+        ["microphone"] => {
+            let file = paths.config_dir.join("microphone");
+            let current = std::fs::read_to_string(&file)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "off".to_string());
+            if opts.json {
+                print_value(&serde_json::json!({ "microphone": current }))?;
+            } else {
+                println!("{current}");
+            }
+        }
+        ["microphone", value] => {
+            let normalized = validate_on_off(value)?;
+            write_atomic_private(
+                &paths.config_dir.join("microphone"),
+                format!("{normalized}\n").as_bytes(),
+            )?;
+            if opts.json {
+                print_value(&serde_json::json!({ "microphone": normalized }))?;
+            } else {
+                println!("microphone will use {normalized} on the next Host start.");
+            }
         }
         ["repair-desktop"] => {
             let journal = DisplayRestoreJournal::new(paths.display_journal_file());
@@ -515,7 +1007,7 @@ fn run() -> Result<()> {
             let mgr = SshApprovalManager::new(paths.ssh_pending_file(), auth_path);
             print_value(&mgr.list_authorized_keys()?)?;
         }
-        ["ssh", "pending"] => {
+        ["ssh", "pending"] | ["ssh-pending"] => {
             let auth_path = match opts.authorized_keys {
                 Some(p) => p,
                 None => SshApprovalManager::default_authorized_keys_path()?,
@@ -523,7 +1015,7 @@ fn run() -> Result<()> {
             let mgr = SshApprovalManager::new(paths.ssh_pending_file(), auth_path);
             print_value(&mgr.pending())?;
         }
-        ["ssh", "approve", id, fp] => {
+        ["ssh", "approve", id, fp] | ["ssh-approve", id, fp] => {
             let auth_path = match opts.authorized_keys {
                 Some(p) => p,
                 None => SshApprovalManager::default_authorized_keys_path()?,
@@ -564,7 +1056,7 @@ fn run() -> Result<()> {
             let payload = serde_json::json!({
                 "lockQuery": plan_loginctl_lock_query(&session)?,
                 "unlockCommand": plan_loginctl_unlock(&session)?,
-                "idleInhibitor": plan_idle_inhibitor("Active PiuLink remote session", &["piulink-linux-host", "serve"]),
+                "idleInhibitor": plan_idle_inhibitor("Active PiuLink remote session", &["piulink-linux-host", "run"]),
             });
             print_value(&payload)?;
         }
@@ -572,9 +1064,12 @@ fn run() -> Result<()> {
             let payload = serde_json::json!({
                 "lockQuery": plan_loginctl_lock_query(session)?,
                 "unlockCommand": plan_loginctl_unlock(session)?,
-                "idleInhibitor": plan_idle_inhibitor("Active PiuLink remote session", &["piulink-linux-host", "serve"]),
+                "idleInhibitor": plan_idle_inhibitor("Active PiuLink remote session", &["piulink-linux-host", "run"]),
             });
             print_value(&payload)?;
+        }
+        ["install-user"] => {
+            handle_install_user(opts.bin_dir.as_deref(), opts.json)?;
         }
         _ => {
             bail!("Unknown command: {}. Run with --help.", cmd.join(" "));

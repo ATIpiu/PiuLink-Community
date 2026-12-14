@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "piulink-linux-suite"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "PiuLink integrated pure-Rust Linux suite lifecycle manager and Debian packager"
+
+[lib]
+name = "piulink_linux_suite"
+path = "src/lib.rs"
+
+[[bin]]
+name = "piulink-suite"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

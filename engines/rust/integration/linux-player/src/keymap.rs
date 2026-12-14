@@ -1,0 +1,221 @@
+/// Moonlight keyboard protocol constants.
+pub const KEY_ACTION_DOWN: i8 = 0x03;
+pub const KEY_ACTION_UP: i8 = 0x04;
+pub const KEY_PREFIX: u16 = 0x8000;
+
+pub const MODIFIER_SHIFT: u8 = 0x01;
+pub const MODIFIER_CTRL: u8 = 0x02;
+pub const MODIFIER_ALT: u8 = 0x04;
+pub const MODIFIER_META: u8 = 0x08;
+
+/// Moonlight mouse protocol constants.
+pub const BUTTON_ACTION_PRESS: i8 = 0x07;
+pub const BUTTON_ACTION_RELEASE: i8 = 0x08;
+pub const BUTTON_LEFT: i8 = 0x01;
+pub const BUTTON_MIDDLE: i8 = 0x02;
+pub const BUTTON_RIGHT: i8 = 0x03;
+pub const BUTTON_X1: i8 = 0x04;
+pub const BUTTON_X2: i8 = 0x05;
+
+/// X11 modifier mask bits (`XKeyEvent.state`).
+pub const X11_SHIFT_MASK: u32 = 1 << 0;
+pub const X11_CONTROL_MASK: u32 = 1 << 2;
+pub const X11_MOD1_MASK: u32 = 1 << 3; // Alt
+pub const X11_MOD4_MASK: u32 = 1 << 6; // Super / Meta
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlayerHotkey {
+    Quit,
+    ToggleStats,
+    ToggleFullscreen,
+    ToggleMouseCapture,
+}
+
+/// Converts X11 `state` bitmask into Moonlight modifier flags.
+pub fn x11_state_to_modifiers(state: u32) -> u8 {
+    let mut mods = 0u8;
+    if state & X11_SHIFT_MASK != 0 {
+        mods |= MODIFIER_SHIFT;
+    }
+    if state & X11_CONTROL_MASK != 0 {
+        mods |= MODIFIER_CTRL;
+    }
+    if state & X11_MOD1_MASK != 0 {
+        mods |= MODIFIER_ALT;
+    }
+    if state & X11_MOD4_MASK != 0 {
+        mods |= MODIFIER_META;
+    }
+    mods
+}
+
+/// Checks for Moonlight/PiuLink chord hotkeys (`Ctrl+Alt+Shift+<key>`).
+pub fn detect_hotkey(keysym: u32, modifiers: u8) -> Option<PlayerHotkey> {
+    let chord = MODIFIER_CTRL | MODIFIER_ALT | MODIFIER_SHIFT;
+    if modifiers & chord != chord {
+        return None;
+    }
+    match keysym {
+        0x0071 | 0x0051 => Some(PlayerHotkey::Quit),               // q / Q
+        0x0073 | 0x0053 => Some(PlayerHotkey::ToggleStats),        // s / S
+        0x0066 | 0x0046 => Some(PlayerHotkey::ToggleFullscreen),   // f / F
+        0x007A | 0x005A => Some(PlayerHotkey::ToggleMouseCapture), // z / Z
+        _ => None,
+    }
+}
+
+/// Maps an X11 KeySym (`u32`) to a Windows Virtual-Key code (`u8`) for Moonlight/PiuLink.
+pub fn x11_keysym_to_vk(keysym: u32) -> Option<u8> {
+    match keysym {
+        // Letters a-z / A-Z -> VK_A..=VK_Z (0x41..=0x5A)
+        0x0061..=0x007A => Some((keysym - 0x0061 + 0x41) as u8),
+        0x0041..=0x005A => Some(keysym as u8),
+        // Digits 0-9 -> VK_0..=VK_9 (0x30..=0x39)
+        0x0030..=0x0039 => Some(keysym as u8),
+
+        // Shifted symbols on US layout -> base VK
+        0x0021 => Some(0x31), // !
+        0x0040 => Some(0x32), // @
+        0x0023 => Some(0x33), // #
+        0x0024 => Some(0x34), // $
+        0x0025 => Some(0x35), // %
+        0x005E => Some(0x36), // ^
+        0x0026 => Some(0x37), // &
+        0x002A => Some(0x38), // *
+        0x0028 => Some(0x39), // (
+        0x0029 => Some(0x30), // )
+
+        // Whitespace & punctuation
+        0x0020 => Some(0x20), // Space
+        0x002D | 0x005F => Some(0xBD), // - _  VK_OEM_MINUS
+        0x003D | 0x002B => Some(0xBB), // = +  VK_OEM_PLUS
+        0x005B | 0x007B => Some(0xDB), // [ {  VK_OEM_4
+        0x005D | 0x007D => Some(0xDD), // ] }  VK_OEM_6
+        0x005C | 0x007C => Some(0xDC), // \ |  VK_OEM_5
+        0x003B | 0x003A => Some(0xBA), // ; :  VK_OEM_1
+        0x0027 | 0x0022 => Some(0xDE), // ' "  VK_OEM_7
+        0x0060 | 0x007E => Some(0xC0), // ` ~  VK_OEM_3
+        0x002C | 0x003C => Some(0xBC), // , <  VK_OEM_COMMA
+        0x002E | 0x003E => Some(0xBE), // . >  VK_OEM_PERIOD
+        0x002F | 0x003F => Some(0xBF), // / ?  VK_OEM_2
+
+        // Control & editing keys
+        0xFF08 => Some(0x08), // BackSpace
+        0xFF09 => Some(0x09), // Tab
+        0xFF0D => Some(0x0D), // Return
+        0xFF13 => Some(0x13), // Pause
+        0xFF14 => Some(0x91), // Scroll_Lock
+        0xFF1B => Some(0x1B), // Escape
+        0xFFFF => Some(0x2E), // Delete
+        0xFF50 => Some(0x24), // Home
+        0xFF51 => Some(0x25), // Left
+        0xFF52 => Some(0x26), // Up
+        0xFF53 => Some(0x27), // Right
+        0xFF54 => Some(0x28), // Down
+        0xFF55 => Some(0x21), // Page_Up
+        0xFF56 => Some(0x22), // Page_Down
+        0xFF57 => Some(0x23), // End
+        0xFF61 => Some(0x2C), // Print
+        0xFF63 => Some(0x2D), // Insert
+        0xFF67 => Some(0x5D), // Menu / Apps
+        0xFF7F => Some(0x90), // Num_Lock
+
+        // Function keys F1..=F12
+        0xFFBE..=0xFFC9 => Some((keysym - 0xFFBE + 0x70) as u8),
+
+        // Modifiers
+        0xFFE1 => Some(0xA0), // Shift_L -> VK_LSHIFT
+        0xFFE2 => Some(0xA1), // Shift_R -> VK_RSHIFT
+        0xFFE3 => Some(0xA2), // Control_L -> VK_LCONTROL
+        0xFFE4 => Some(0xA3), // Control_R -> VK_RCONTROL
+        0xFFE5 => Some(0x14), // Caps_Lock -> VK_CAPITAL
+        0xFFE9 => Some(0xA4), // Alt_L -> VK_LMENU
+        0xFFEA => Some(0xA5), // Alt_R -> VK_RMENU
+        0xFFEB => Some(0x5B), // Super_L -> VK_LWIN
+        0xFFEC => Some(0x5C), // Super_R -> VK_RWIN
+
+        // Keypad
+        0xFF8D => Some(0x0D), // KP_Enter
+        0xFFAA => Some(0x6A), // KP_Multiply
+        0xFFAB => Some(0x6B), // KP_Add
+        0xFFAD => Some(0x6D), // KP_Subtract
+        0xFFAE => Some(0x6E), // KP_Decimal
+        0xFFAF => Some(0x6F), // KP_Divide
+        0xFFB0..=0xFFB9 => Some((keysym - 0xFFB0 + 0x60) as u8), // KP_0..=KP_9
+
+        _ => None,
+    }
+}
+
+/// Encodes a Windows Virtual-Key into the Moonlight `i16` key code (`0x8000 | vk`).
+pub fn encode_moonlight_key(vk: u8) -> i16 {
+    (KEY_PREFIX | u16::from(vk)) as i16
+}
+
+/// Maps an X11 mouse button number (1..9) to either a Moonlight mouse button or scroll delta.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum X11ButtonAction {
+    MouseButton(i8),
+    ScrollVertical(i16),
+    ScrollHorizontal(i16),
+}
+
+pub fn map_x11_button(button: u32) -> Option<X11ButtonAction> {
+    match button {
+        1 => Some(X11ButtonAction::MouseButton(BUTTON_LEFT)),
+        2 => Some(X11ButtonAction::MouseButton(BUTTON_MIDDLE)),
+        3 => Some(X11ButtonAction::MouseButton(BUTTON_RIGHT)),
+        4 => Some(X11ButtonAction::ScrollVertical(120)),
+        5 => Some(X11ButtonAction::ScrollVertical(-120)),
+        6 => Some(X11ButtonAction::ScrollHorizontal(-120)),
+        7 => Some(X11ButtonAction::ScrollHorizontal(120)),
+        8 => Some(X11ButtonAction::MouseButton(BUTTON_X1)),
+        9 => Some(X11ButtonAction::MouseButton(BUTTON_X2)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_letters_digits_arrows_and_modifiers() {
+        assert_eq!(x11_keysym_to_vk(b'a' as u32), Some(0x41));
+        assert_eq!(x11_keysym_to_vk(b'Z' as u32), Some(0x5A));
+        assert_eq!(x11_keysym_to_vk(b'5' as u32), Some(0x35));
+        assert_eq!(x11_keysym_to_vk(0xFF51), Some(0x25)); // Left
+        assert_eq!(x11_keysym_to_vk(0xFFBE), Some(0x70)); // F1
+        assert_eq!(x11_keysym_to_vk(0xFFC9), Some(0x7B)); // F12
+        assert_eq!(x11_keysym_to_vk(0xFFE1), Some(0xA0)); // LShift
+        assert_eq!(encode_moonlight_key(0x41), (0x8041u16) as i16);
+    }
+
+    #[test]
+    fn detects_ctrl_alt_shift_hotkeys() {
+        let chord = MODIFIER_CTRL | MODIFIER_ALT | MODIFIER_SHIFT;
+        assert_eq!(detect_hotkey(b'q' as u32, chord), Some(PlayerHotkey::Quit));
+        assert_eq!(
+            detect_hotkey(b'S' as u32, chord),
+            Some(PlayerHotkey::ToggleStats)
+        );
+        assert_eq!(
+            detect_hotkey(b'f' as u32, chord),
+            Some(PlayerHotkey::ToggleFullscreen)
+        );
+        assert_eq!(
+            detect_hotkey(b'z' as u32, chord),
+            Some(PlayerHotkey::ToggleMouseCapture)
+        );
+        assert_eq!(detect_hotkey(b'q' as u32, MODIFIER_CTRL), None);
+    }
+
+    #[test]
+    fn maps_x11_buttons_and_scroll() {
+        assert_eq!(map_x11_button(1), Some(X11ButtonAction::MouseButton(BUTTON_LEFT)));
+        assert_eq!(map_x11_button(3), Some(X11ButtonAction::MouseButton(BUTTON_RIGHT)));
+        assert_eq!(map_x11_button(4), Some(X11ButtonAction::ScrollVertical(120)));
+        assert_eq!(map_x11_button(5), Some(X11ButtonAction::ScrollVertical(-120)));
+        assert_eq!(map_x11_button(8), Some(X11ButtonAction::MouseButton(BUTTON_X1)));
+    }
+}

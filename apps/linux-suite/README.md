@@ -1,28 +1,74 @@
-# PiuLink Linux 整合版
+# PiuLink Linux 整合端（Pure Rust）
 
-支持 Ubuntu 26.04 的 x86-64 桌面。一份 DEB 提供 Linux 控制端、被控端和共用的 .NET 运行时。Linux ARM64 可使用独立控制端。
+Linux 平台仅发布**单一纯 Rust 整合端**（应用名称 `PiuLink`，安装包 `piulink-suite_<version>_amd64.deb`），不再拆分独立控制端或独立被控端发行包。
+
+整合包内置全部纯 Rust 组件，**不依赖 .NET、Qt、Sunshine AppImage 或任何 C `-dev` 编译头文件**：
+
+| 二进制 | 职责 |
+| --- | --- |
+| `piulink-linux-client` | PiuLink 整合端桌面界面（Matte Glass UI，运行时 `dlopen` GTK3 / WebKit2GTK） |
+| `piulink-linux-player` | 纯 Rust 串流接收与解码播放器（运行时 `dlopen` FFmpeg / PulseAudio / X11） |
+| `piulink-linux-host` | 纯 Rust 被控端守护进程与 Companion/邀请/配对管理 |
+| `piulink-stream-host` | 纯 Rust 串流发送引擎 |
+| `piulink-suite` | 整合端生命周期管理与 `.deb` 打包工具（替代旧版 `piulink-suite-setup` 脚本） |
 
 ## 安装
 
-在本地开发包所在目录运行 `sudo apt install ./piulink-suite_0.1.3-1_amd64.deb`。已有 Debian 格式的 PiuLink 控制端或被控端会由 apt 替换，原桌面用户的设置、电脑列表和配对凭据继续使用。
+### 方式一：DEB 安装（推荐）
 
-安装后可直接从应用菜单打开 PiuLink 控制端。DEB 内置使用 Rust 媒体核心的接收引擎。启用本机被控端时，以桌面账户从应用菜单打开 **PiuLink 串流组件设置**，或运行 `piulink-suite-setup`，首次设置会联网下载并校验主机运行时。
-
-需要让其他设备连接本机时，在 X11 桌面会话里运行以下命令。使用无显示器的软件编码桌面时，将第一行末尾的 `desktop` 改为 `headless`。
+在安装包所在目录运行：
 
 ```sh
-piulink-host setup desktop
+sudo apt install ./piulink-suite_0.2.0_amd64.deb
+```
+
+若系统曾安装旧版 `piulink-client` 或 `piulink-host`，apt 会自动替换为统一的 `piulink-suite`，原有用户目录中的配置与配对凭据保持不变。
+
+安装完成后，可直接从应用菜单打开 **PiuLink**（单一 `.desktop` 入口：`piulink.desktop`）。
+
+### 方式二：用户目录安装（开发/免 root）
+
+将已编译的纯 Rust 二进制放在同一目录 `<bin-dir>` 中，运行：
+
+```sh
+piulink-suite install-user --bin-dir <bin-dir>
+```
+
+卸载用户目录安装（默认保留 `~/.config/piulink` 配置与配对；加 `--purge-config` 可一并清理）：
+
+```sh
+piulink-suite uninstall-user
+```
+
+## 初始化与诊断
+
+检查全部组件、systemd 用户服务及 Wayland / X11 / PipeWire / VA-API 运行时就绪状态：
+
+```sh
+piulink-suite doctor
+piulink-suite status --json
+```
+
+启用本机被控端（桌面模式 `desktop`、Niri 模式 `niri` 或无头模式 `headless`），无需联网下载任何运行时：
+
+```sh
+piulink-suite setup desktop
 systemctl --user enable --now piulink-host.service
 ```
 
-## 更新和移除
+## 构建与打包
 
-控制端的「检查更新」与 `piulink-host update check` 识别同一个整合版更新通道。下载并校验完成后，用 apt 安装新的 DEB。用 `sudo apt remove piulink-suite` 可以卸载，用户目录里的配置和凭据会保留。包管理器安装的依赖和首次下载的组件占用额外磁盘空间。
+在 Linux 机器上编译全部纯 Rust 二进制并汇集到 `<bin-dir>` 后，可直接用纯 Rust 打包生成单一整合端 DEB：
 
-## 构建
+```sh
+cargo build --release --manifest-path apps/linux-suite/rust-suite/Cargo.toml
+piulink-suite package-deb --bin-dir <bin-dir> --out dist
+```
 
-在同一个 payload 目录准备发送引擎。使用含递归子模块的 Sunshine `v2026.516.143833` 检出和该版本的 Linux 构建依赖，运行 `python3 apps/linux-host/build-engine.py <Sunshine源码> <独立构建目录> <payload目录>`。可在参数末尾用 `--` 后接 CMake 选项。整合包包含编译后的发送引擎、网页和着色器资源，桌面用户继续沿用原配对。
+或在 CI 中调用兼容入口（内部优先委托 `piulink-suite package-deb`）：
 
-在 Ubuntu 26.04 x64 上，从包含递归子模块的 Qt v6.2.0 源码检出构建接收引擎。安装 libnss3-dev 以编译设备签名模块。使用独立检出，构建脚本会应用 PiuLink 窗口和图标补丁。运行 `python3 apps/linux-client/build-engine.py <源码检出> <构建目录> <payload目录>`，将下述两个 .NET 发布目录和 X11 库放入同一 payload。
+```sh
+python3 tools/build-linux-deb.py --bin-dir <bin-dir> --packages dist --licenses licenses
+```
 
-以自包含模式分别发布 `apps/macos-client/src/PiuLink.Mac` 与 `apps/linux-host/src/PiuLink.Host.Linux`，目标为 `linux-x64`，输出到同一目录下的 `client/` 和 `host/`。在 Ubuntu 26.04 用 `apps/linux-host/build-x11-input.sh` 将 `libpiulink-x11-input.so` 编译到该目录。在 Linux 上运行 `tools/build-linux-deb.py --suite-apps <该目录> --packages <输出目录> --licenses licenses --client-notices <第三方声明目录>`。
+输出文件为 `dist/piulink-suite_<version>_amd64.deb`（支持 `--arch arm64`）。

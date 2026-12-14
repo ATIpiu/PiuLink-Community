@@ -1,0 +1,23 @@
+[package]
+name = "piulink-linux-player"
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+name = "piulink_linux_player"
+path = "src/lib.rs"
+
+[[bin]]
+name = "piulink-linux-player"
+path = "src/main.rs"
+
+[dependencies]
+piulink-client-engine = { path = "../../client-engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

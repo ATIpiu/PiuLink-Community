@@ -1298,4 +1298,126 @@ fn companion_per_peer_limiter_null_exclusive_and_same_owner_lease_supersede() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn cli_integrated_suite_commands_and_invite_service_policy() {
+    let root = temp_root("suite-cli");
+    let bin = env!("CARGO_BIN_EXE_piulink-linux-host");
+    let run_cli = |args: &[&str]| {
+        std::process::Command::new(bin)
+            .arg("--data-dir")
+            .arg(&root)
+            .args(args)
+            .output()
+            .expect("spawn piulink-linux-host")
+    };
+
+    // 1. Setup desktop & headless modes + apps catalog
+    let out = run_cli(&["--json", "setup", "headless"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["sessionMode"], "headless");
+
+    let out = run_cli(&["--json", "status"]);
+    assert!(out.status.success());
+    let st: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(st["sessionMode"], "headless");
+
+    let out = run_cli(&["--json", "apps"]);
+    assert!(out.status.success());
+    let apps: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(apps["apps"].as_array().unwrap().iter().any(|a| a["name"] == "Desktop"));
+
+    let out = run_cli(&["--json", "peers"]);
+    assert!(out.status.success());
+    let peers: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(peers.as_array().unwrap().is_empty());
+
+    // 2. Pairing PIN validation & lifecycle
+    let bad_pin = run_cli(&["--json", "pin", "abc"]);
+    assert!(!bad_pin.status.success());
+    let ok_pin = run_cli(&["--json", "pin", "4829"]);
+    assert!(ok_pin.status.success());
+    let pv: serde_json::Value = serde_json::from_slice(&ok_pin.stdout).unwrap();
+    assert_eq!(pv["pin"], "4829");
+    assert_eq!(pv["status"], "authorized");
+    let st_pin = run_cli(&["--json", "pin", "status"]);
+    assert!(st_pin.status.success());
+    let ps: serde_json::Value = serde_json::from_slice(&st_pin.stdout).unwrap();
+    assert_eq!(ps["pending"], true);
+    let clr_pin = run_cli(&["--json", "pin", "clear"]);
+    assert!(clr_pin.status.success());
+
+    // 3. Ported from legacy tests/invite-service.sh:
+    //    official default -> custom https -> reject http -> reject change while active ->
+    //    public-direct off disables invite & rejects enable -> re-enable & reset official.
+    let out = run_cli(&["invite-service"]);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), OFFICIAL_INVITE_SERVICE);
+
+    let out = run_cli(&["invite-service", "https://example.test:8443"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "https://example.test:8443/piulink/"
+    );
+
+    let bad_http = run_cli(&["invite-service", "http://example.test"]);
+    assert!(!bad_http.status.success());
+
+    let en = run_cli(&["--json", "invite", "enable"]);
+    assert!(en.status.success());
+    let blocked_change = run_cli(&["invite-service", "official"]);
+    assert!(!blocked_change.status.success());
+
+    let pd_off = run_cli(&["public-direct", "off"]);
+    assert!(pd_off.status.success());
+    let doc = run_cli(&["doctor"]);
+    assert!(doc.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(doc_json["inviteEnabled"], false);
+    assert_eq!(doc_json["allowPublicDirect"], false);
+
+    let en_blocked = run_cli(&["invite", "enable"]);
+    assert!(!en_blocked.status.success());
+    assert!(String::from_utf8_lossy(&en_blocked.stderr).contains("Public direct connections are disabled"));
+
+    let pd_on = run_cli(&["public-direct", "on"]);
+    assert!(pd_on.status.success());
+    let off = run_cli(&["--json", "invite-off"]);
+    assert!(off.status.success());
+    let reset = run_cli(&["invite-service", "official"]);
+    assert!(reset.status.success());
+    assert_eq!(String::from_utf8_lossy(&reset.stdout).trim(), OFFICIAL_INVITE_SERVICE);
+
+    // 4. Headless-size, gamepad, microphone config commands
+    let hs = run_cli(&["--json", "headless-size", "2560x1440"]);
+    assert!(hs.status.success());
+    assert!(!run_cli(&["headless-size", "99999x99999"]).status.success());
+
+    let gp = run_cli(&["--json", "gamepad", "xone"]);
+    assert!(gp.status.success());
+    assert!(!run_cli(&["gamepad", "invalid"]).status.success());
+
+    let mic = run_cli(&["--json", "microphone", "on"]);
+    assert!(mic.status.success());
+    assert!(!run_cli(&["microphone", "maybe"]).status.success());
+
+    // 5. Credential storage never leaks via CLI args & retains existing engine-auth
+    let ctrl = SunshineController::new(root.join("config/sunshine/sunshine.conf"), root.join("engine-auth"));
+    ctrl.write_engine_auth("piulink", "retained-test-credential").unwrap();
+    let (u, p) = ctrl.read_engine_auth().unwrap();
+    assert_eq!(u, "piulink");
+    assert_eq!(p, "retained-test-credential");
+    let plan = SunshineController::plan_stream_host_launch(
+        "piulink-stream-host",
+        &root.join("config/sunshine"),
+        48989,
+        "PiuLink Linux Test",
+    );
+    assert!(!plan.args.iter().any(|a| a.contains("retained-test-credential")));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+
 

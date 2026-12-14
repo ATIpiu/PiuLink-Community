@@ -1,10 +1,10 @@
 [Unit]
-Description=PiuLink Host for Linux
+Description=PiuLink Host for Linux (Pure Rust Integrated Suite)
 After=graphical-session.target pipewire-pulse.service
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/piulink-host run
+ExecStart=%h/.local/bin/piulink-linux-host run
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15

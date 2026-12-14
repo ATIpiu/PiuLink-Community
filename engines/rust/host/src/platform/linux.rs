@@ -1,7 +1,13 @@
 use std::{
     env,
+    ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString},
+    fs,
     io::Write,
+    mem::transmute,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
+    ptr::null,
+    sync::OnceLock,
 };
 
 use anyhow::{Context, Result};
@@ -11,7 +17,221 @@ use super::{DisplayInfo, HostPlatformBackend, InputSink, VideoCaptureRequest, Vi
 #[derive(Default)]
 pub struct LinuxHostBackend;
 
-struct LinuxX11Input {
+const RTLD_LAZY: c_int = 1;
+const RTLD_LOCAL: c_int = 0;
+
+#[link(name = "dl")]
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+#[allow(non_snake_case)]
+struct LibX11Test {
+    XOpenDisplay: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    XCloseDisplay: unsafe extern "C" fn(*mut c_void) -> c_int,
+    XDefaultScreen: unsafe extern "C" fn(*mut c_void) -> c_int,
+    XDisplayWidth: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    XDisplayHeight: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    XStringToKeysym: unsafe extern "C" fn(*const c_char) -> c_ulong,
+    XKeysymToKeycode: unsafe extern "C" fn(*mut c_void, c_ulong) -> u8,
+    XFlush: unsafe extern "C" fn(*mut c_void) -> c_int,
+    XTestFakeRelativeMotionEvent: unsafe extern "C" fn(*mut c_void, c_int, c_int, c_ulong) -> c_int,
+    XTestFakeMotionEvent: unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_ulong) -> c_int,
+    XTestFakeButtonEvent: unsafe extern "C" fn(*mut c_void, c_uint, c_int, c_ulong) -> c_int,
+    XTestFakeKeyEvent: unsafe extern "C" fn(*mut c_void, c_uint, c_int, c_ulong) -> c_int,
+}
+
+unsafe impl Send for LibX11Test {}
+unsafe impl Sync for LibX11Test {}
+
+fn libx11_test() -> Option<&'static LibX11Test> {
+    static LIB: OnceLock<Option<LibX11Test>> = OnceLock::new();
+    LIB.get_or_init(|| unsafe {
+        let x11 = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
+        if x11.is_null() {
+            return None;
+        }
+        let xtst = dlopen(c"libXtst.so.6".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
+        if xtst.is_null() {
+            return None;
+        }
+        macro_rules! sym {
+            ($lib:expr, $name:literal) => {{
+                let p = dlsym($lib, $name.as_ptr());
+                if p.is_null() {
+                    return None;
+                }
+                transmute(p)
+            }};
+        }
+        Some(LibX11Test {
+            XOpenDisplay: sym!(x11, c"XOpenDisplay"),
+            XCloseDisplay: sym!(x11, c"XCloseDisplay"),
+            XDefaultScreen: sym!(x11, c"XDefaultScreen"),
+            XDisplayWidth: sym!(x11, c"XDisplayWidth"),
+            XDisplayHeight: sym!(x11, c"XDisplayHeight"),
+            XStringToKeysym: sym!(x11, c"XStringToKeysym"),
+            XKeysymToKeycode: sym!(x11, c"XKeysymToKeycode"),
+            XFlush: sym!(x11, c"XFlush"),
+            XTestFakeRelativeMotionEvent: sym!(xtst, c"XTestFakeRelativeMotionEvent"),
+            XTestFakeMotionEvent: sym!(xtst, c"XTestFakeMotionEvent"),
+            XTestFakeButtonEvent: sym!(xtst, c"XTestFakeButtonEvent"),
+            XTestFakeKeyEvent: sym!(xtst, c"XTestFakeKeyEvent"),
+        })
+    })
+    .as_ref()
+}
+
+fn map_abs_axis(value: i16, extent: i16, source: u32, frame: u32, scale: f64) -> u32 {
+    let source_f = f64::from(source);
+    let frame_f = f64::from(frame);
+    let padding = (frame_f - source_f * scale).max(0.0) * 0.5;
+    let coordinate = f64::from(value) * frame_f / f64::from(extent);
+    ((coordinate - padding) / scale)
+        .round()
+        .clamp(0.0, (source_f - 1.0).max(0.0)) as u32
+}
+
+/// Pure-Rust XTest input sink using runtime `dlopen("libX11.so.6")` + `dlopen("libXtst.so.6")`.
+/// Replaces both `apps/linux-host/input/x11-input.c` and external `xdotool` spawning.
+struct DirectXTestInput {
+    lib: &'static LibX11Test,
+    display: *mut c_void,
+    screen: c_int,
+    desktop: [u32; 2],
+    video: [u32; 2],
+}
+
+// `DirectXTestInput` owns its private `Display*` connection and is only accessed via `&mut self`.
+unsafe impl Send for DirectXTestInput {}
+
+impl DirectXTestInput {
+    fn try_open(display_name: &str, video: [u32; 2]) -> Option<Self> {
+        let lib = libx11_test()?;
+        let name_c = if display_name.is_empty() {
+            None
+        } else {
+            CString::new(display_name).ok()
+        };
+        let ptr = name_c.as_ref().map_or(null(), |c| c.as_ptr());
+        let display = unsafe { (lib.XOpenDisplay)(ptr) };
+        if display.is_null() {
+            return None;
+        }
+        let screen = unsafe { (lib.XDefaultScreen)(display) };
+        let w = unsafe { (lib.XDisplayWidth)(display, screen) };
+        let h = unsafe { (lib.XDisplayHeight)(display, screen) };
+        let desktop = [w.max(1) as u32, h.max(1) as u32];
+        Some(Self {
+            lib,
+            display,
+            screen,
+            desktop,
+            video,
+        })
+    }
+}
+
+impl Drop for DirectXTestInput {
+    fn drop(&mut self) {
+        if !self.display.is_null() {
+            unsafe {
+                (self.lib.XFlush)(self.display);
+                (self.lib.XCloseDisplay)(self.display);
+            }
+            self.display = std::ptr::null_mut();
+        }
+    }
+}
+
+impl InputSink for DirectXTestInput {
+    fn mouse_move_rel(&mut self, dx: i16, dy: i16) {
+        unsafe {
+            (self.lib.XTestFakeRelativeMotionEvent)(
+                self.display,
+                c_int::from(dx),
+                c_int::from(dy),
+                0,
+            );
+            (self.lib.XFlush)(self.display);
+        }
+    }
+
+    fn mouse_move_abs(&mut self, x: i16, y: i16, ref_w: i16, ref_h: i16) {
+        if ref_w <= 0 || ref_h <= 0 {
+            return;
+        }
+        let scale = (f64::from(self.video[0]) / f64::from(self.desktop[0]))
+            .min(f64::from(self.video[1]) / f64::from(self.desktop[1]));
+        let abs_x = map_abs_axis(x, ref_w, self.desktop[0], self.video[0], scale) as c_int;
+        let abs_y = map_abs_axis(y, ref_h, self.desktop[1], self.video[1], scale) as c_int;
+        unsafe {
+            (self.lib.XTestFakeMotionEvent)(self.display, self.screen, abs_x, abs_y, 0);
+            (self.lib.XFlush)(self.display);
+        }
+    }
+
+    fn mouse_button(&mut self, down: bool, button: u8) {
+        let xbtn: c_uint = match button {
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => 8,
+            5 => 9,
+            _ => 1,
+        };
+        unsafe {
+            (self.lib.XTestFakeButtonEvent)(self.display, xbtn, c_int::from(down), 0);
+            (self.lib.XFlush)(self.display);
+        }
+    }
+
+    fn mouse_scroll(&mut self, clicks: i16) {
+        if clicks == 0 {
+            return;
+        }
+        let xbtn: c_uint = if clicks > 0 { 4 } else { 5 };
+        for _ in 0..clicks.unsigned_abs() {
+            unsafe {
+                (self.lib.XTestFakeButtonEvent)(self.display, xbtn, 1, 0);
+                (self.lib.XTestFakeButtonEvent)(self.display, xbtn, 0, 0);
+            }
+        }
+        unsafe {
+            (self.lib.XFlush)(self.display);
+        }
+    }
+
+    fn key_event(&mut self, vk_code: u16, down: bool) {
+        let Some(keysym_name) = super::linux_keysym::vk_to_x11_keysym(vk_code) else {
+            return;
+        };
+        let Ok(name_c) = CString::new(keysym_name) else {
+            return;
+        };
+        unsafe {
+            let keysym = (self.lib.XStringToKeysym)(name_c.as_ptr());
+            if keysym == 0 {
+                return;
+            }
+            let keycode = (self.lib.XKeysymToKeycode)(self.display, keysym);
+            if keycode == 0 {
+                return;
+            }
+            (self.lib.XTestFakeKeyEvent)(
+                self.display,
+                c_uint::from(keycode),
+                c_int::from(down),
+                0,
+            );
+            (self.lib.XFlush)(self.display);
+        }
+    }
+}
+
+/// Fallback `xdotool` input sink when direct X11/XTest `dlopen` is unavailable.
+struct LinuxXdotoolInput {
     display: String,
     video: [u32; 2],
     desktop: Option<[u32; 2]>,
@@ -19,7 +239,7 @@ struct LinuxX11Input {
     stdin: Option<ChildStdin>,
 }
 
-impl LinuxX11Input {
+impl LinuxXdotoolInput {
     fn new(display: String, video: [u32; 2]) -> Self {
         let mut this = Self {
             desktop: None,
@@ -37,7 +257,8 @@ impl LinuxX11Input {
             let out = Command::new("xdotool")
                 .env("DISPLAY", &self.display)
                 .arg("getdisplaygeometry")
-                .output().ok()?;
+                .output()
+                .ok()?;
             if out.status.success() {
                 let text = std::str::from_utf8(&out.stdout).ok()?;
                 let (width, height) = text.trim().split_once(' ')?;
@@ -91,11 +312,10 @@ impl LinuxX11Input {
     }
 }
 
-impl Drop for LinuxX11Input {
+impl Drop for LinuxXdotoolInput {
     fn drop(&mut self) {
         self.stdin = None;
         if let Some(mut child) = self.worker.take() {
-            // Closing stdin lets xdotool consume queued key/button releases before EOF.
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
             while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -106,7 +326,7 @@ impl Drop for LinuxX11Input {
     }
 }
 
-impl InputSink for LinuxX11Input {
+impl InputSink for LinuxXdotoolInput {
     fn mouse_move_rel(&mut self, dx: i16, dy: i16) {
         let xs = dx.to_string();
         let ys = dy.to_string();
@@ -117,20 +337,16 @@ impl InputSink for LinuxX11Input {
     }
 
     fn mouse_move_abs(&mut self, x: i16, y: i16, ref_w: i16, ref_h: i16) {
-        let Some(desktop) = self.desktop_size() else { return };
-        if ref_w <= 0 || ref_h <= 0 { return; }
-        let video = self.video;
-        let scale = (f64::from(video[0]) / f64::from(desktop[0]))
-            .min(f64::from(video[1]) / f64::from(desktop[1]));
-        let axis = |axis: usize, value: i16, extent: i16| {
-            let source = f64::from(desktop[axis]);
-            let frame = f64::from(video[axis]);
-            let padding = (frame - source * scale).max(0.0) * 0.5;
-            let coordinate = f64::from(value) * frame / f64::from(extent);
-            (((coordinate - padding) / scale).round().clamp(0.0, source - 1.0) as u32).to_string()
+        let Some(desktop) = self.desktop_size() else {
+            return;
         };
-        let xs = axis(0, x, ref_w);
-        let ys = axis(1, y, ref_h);
+        if ref_w <= 0 || ref_h <= 0 {
+            return;
+        }
+        let scale = (f64::from(self.video[0]) / f64::from(desktop[0]))
+            .min(f64::from(self.video[1]) / f64::from(desktop[1]));
+        let xs = map_abs_axis(x, ref_w, desktop[0], self.video[0], scale).to_string();
+        let ys = map_abs_axis(y, ref_h, desktop[1], self.video[1], scale).to_string();
         self.send_cmd(&format!("mousemove {xs} {ys}"), &["mousemove", &xs, &ys]);
     }
 
@@ -148,11 +364,15 @@ impl InputSink for LinuxX11Input {
     }
 
     fn mouse_scroll(&mut self, clicks: i16) {
-        if clicks == 0 { return; }
+        if clicks == 0 {
+            return;
+        }
         let btn = if clicks > 0 { "4" } else { "5" };
         let count = clicks.unsigned_abs().to_string();
-        self.send_cmd(&format!("click --repeat {count} --delay 0 {btn}"),
-            &["click", "--repeat", &count, "--delay", "0", btn]);
+        self.send_cmd(
+            &format!("click --repeat {count} --delay 0 {btn}"),
+            &["click", "--repeat", &count, "--delay", "0", btn],
+        );
     }
 
     fn key_event(&mut self, vk_code: u16, down: bool) {
@@ -162,6 +382,202 @@ impl InputSink for LinuxX11Input {
         };
         self.send_cmd(&format!("{action} {keysym}"), &[action, keysym]);
     }
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_media_helper() -> String {
+    if let Ok(explicit) = env::var("PIULINK_FFMPEG") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Some(ffmpeg) = find_in_path("ffmpeg") {
+        return ffmpeg.to_string_lossy().into_owned();
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("piulink-linux-host");
+            if sibling.is_file() {
+                return sibling.to_string_lossy().into_owned();
+            }
+        }
+    }
+    if let Some(host_bin) = find_in_path("piulink-linux-host") {
+        return host_bin.to_string_lossy().into_owned();
+    }
+    "ffmpeg".into()
+}
+
+fn parse_drm_mode(line: &str) -> Option<(u32, u32)> {
+    let trimmed = line.trim();
+    let (w, rest) = trimmed.split_once('x')?;
+    let h_part = rest
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap_or("");
+    let width: u32 = w.parse().ok()?;
+    let height: u32 = h_part.parse().ok()?;
+    (width >= 320 && height >= 200).then_some((width, height))
+}
+
+fn enumerate_drm_displays() -> Vec<DisplayInfo> {
+    let mut list = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
+        return list;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let status_path = path.join("status");
+        let Ok(status) = fs::read_to_string(&status_path) else {
+            continue;
+        };
+        if status.trim() != "connected" {
+            continue;
+        }
+        let modes_path = path.join("modes");
+        let (width, height) = fs::read_to_string(&modes_path)
+            .ok()
+            .and_then(|text| text.lines().find_map(parse_drm_mode))
+            .unwrap_or((1920, 1080));
+        let raw_name = entry.file_name().to_string_lossy().into_owned();
+        let connector = raw_name
+            .split_once('-')
+            .map_or(raw_name.as_str(), |(_, rest)| rest)
+            .to_owned();
+        list.push(DisplayInfo {
+            id: connector.clone(),
+            name: connector,
+            width,
+            height,
+            refresh_hz: 60,
+        });
+    }
+    list
+}
+
+fn can_open_x11_display(display_name: &str) -> bool {
+    let Some(lib) = libx11_test() else {
+        return false;
+    };
+    let Ok(cstr) = CString::new(display_name) else {
+        return false;
+    };
+    let dpy = unsafe { (lib.XOpenDisplay)(cstr.as_ptr()) };
+    if dpy.is_null() {
+        return false;
+    }
+    unsafe {
+        (lib.XCloseDisplay)(dpy);
+    }
+    true
+}
+
+fn build_gstreamer_args(
+    req: &VideoCaptureRequest,
+    use_testsrc: bool,
+    draw_mouse: bool,
+    preferred_enc: &str,
+) -> Vec<String> {
+    let fps = req.fps.max(1);
+    let bitrate = req.bitrate_kbps.max(500);
+    let mut args = vec!["-q".to_string()];
+
+    if use_testsrc {
+        args.extend([
+            "videotestsrc".into(),
+            "is-live=true".into(),
+            "pattern=smpte".into(),
+        ]);
+    } else {
+        args.extend([
+            "ximagesrc".into(),
+            "use-damage=false".into(),
+            format!("show-pointer={}", if draw_mouse { "true" } else { "false" }),
+        ]);
+    }
+
+    args.extend([
+        "!".into(),
+        format!("video/x-raw,framerate={fps}/1"),
+        "!".into(),
+        "videoscale".into(),
+        "!".into(),
+        "videoconvert".into(),
+        "!".into(),
+        format!(
+            "video/x-raw,format=I420,width={},height={}",
+            req.width, req.height
+        ),
+        "!".into(),
+    ]);
+
+    match req.codec {
+        VideoCodec::Hevc => {
+            if preferred_enc.contains("vaapi") || preferred_enc == "vah265enc" {
+                args.extend([
+                    "vah265enc".into(),
+                    format!("bitrate={bitrate}"),
+                    "rate-control=cbr".into(),
+                ]);
+            } else {
+                args.extend([
+                    "x265enc".into(),
+                    "tune=zerolatency".into(),
+                    "speed-preset=ultrafast".into(),
+                    format!("bitrate={bitrate}"),
+                    format!("key-int-max={}", fps.max(30) * 2),
+                ]);
+            }
+            args.extend([
+                "!".into(),
+                "h265parse".into(),
+                "config-interval=-1".into(),
+                "!".into(),
+                "video/x-h265,stream-format=byte-stream,alignment=au".into(),
+            ]);
+        }
+        VideoCodec::H264 => {
+            if preferred_enc.contains("vaapi") || preferred_enc == "vah264enc" {
+                args.extend([
+                    "vah264enc".into(),
+                    format!("bitrate={bitrate}"),
+                    "rate-control=cbr".into(),
+                ]);
+            } else {
+                args.extend([
+                    "x264enc".into(),
+                    "tune=zerolatency".into(),
+                    "speed-preset=ultrafast".into(),
+                    format!("bitrate={bitrate}"),
+                    format!("key-int-max={}", fps.max(30) * 2),
+                    "bframes=0".into(),
+                    "aud=true".into(),
+                    "byte-stream=true".into(),
+                ]);
+            }
+            args.extend([
+                "!".into(),
+                "h264parse".into(),
+                "config-interval=-1".into(),
+                "!".into(),
+                "video/x-h264,stream-format=byte-stream,alignment=au".into(),
+            ]);
+        }
+    }
+
+    args.extend(["!".into(), "fdsink".into(), "fd=1".into()]);
+    args
 }
 
 impl HostPlatformBackend for LinuxHostBackend {
@@ -208,6 +624,10 @@ impl HostPlatformBackend for LinuxHostBackend {
                 }
             }
         }
+        let drm = enumerate_drm_displays();
+        if !drm.is_empty() {
+            return drm;
+        }
         vec![DisplayInfo {
             id: display_env,
             name: "Linux X11/Wayland Display".into(),
@@ -218,12 +638,41 @@ impl HostPlatformBackend for LinuxHostBackend {
     }
 
     fn spawn_ffmpeg_annexb(&self, req: &VideoCaptureRequest) -> Result<Child> {
-        let ffmpeg = env::var("PIULINK_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+        let explicit_ffmpeg = env::var("PIULINK_FFMPEG")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let display = env::var("DISPLAY").unwrap_or_else(|_| ":0.0".into());
         let preferred_enc = env::var("PIULINK_ENCODER").unwrap_or_default();
+        let capture_source = env::var("PIULINK_CAPTURE_SOURCE").unwrap_or_default();
+        let use_testsrc = capture_source.eq_ignore_ascii_case("testsrc")
+            || (!capture_source.eq_ignore_ascii_case("x11grab")
+                && env::var("DISPLAY").is_err()
+                && !can_open_x11_display(&display));
+        let draw_mouse_bool = matches!(env::var("PIULINK_DRAW_MOUSE").as_deref(), Ok("1"));
+
+        if explicit_ffmpeg.is_none() && find_in_path("ffmpeg").is_none() {
+            if let Some(gst) = find_in_path("gst-launch-1.0") {
+                let args = build_gstreamer_args(req, use_testsrc, draw_mouse_bool, &preferred_enc);
+                let mut cmd = Command::new(&gst);
+                cmd.args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::inherit());
+                return cmd.spawn().with_context(|| {
+                    format!(
+                        "failed to spawn GStreamer Linux capture/encoder ({})",
+                        gst.display()
+                    )
+                });
+            }
+        }
+
+        let ffmpeg = explicit_ffmpeg.unwrap_or_else(resolve_media_helper);
+
         let (encoder, muxer) = match req.codec {
             VideoCodec::Hevc => {
-                let enc = if !preferred_enc.is_empty() {
+                let enc = if !preferred_enc.is_empty() && preferred_enc != "auto" {
                     preferred_enc.as_str()
                 } else {
                     "libx265"
@@ -231,7 +680,7 @@ impl HostPlatformBackend for LinuxHostBackend {
                 (enc.to_owned(), "hevc")
             }
             VideoCodec::H264 => {
-                let enc = if !preferred_enc.is_empty() {
+                let enc = if !preferred_enc.is_empty() && preferred_enc != "auto" {
                     preferred_enc.as_str()
                 } else {
                     "libx264"
@@ -244,26 +693,53 @@ impl HostPlatformBackend for LinuxHostBackend {
             Ok("1") => "1",
             _ => "0",
         };
-        let mut cmd = Command::new(ffmpeg);
+        let fps = req.fps.max(1);
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args(["-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay"]);
+
+        if encoder.ends_with("_vaapi") {
+            let vaapi_dev = env::var("PIULINK_VAAPI_DEVICE")
+                .unwrap_or_else(|_| "/dev/dri/renderD128".into());
+            if Path::new(&vaapi_dev).exists() {
+                cmd.args(["-vaapi_device", &vaapi_dev]);
+            }
+        }
+
+        if use_testsrc {
+            cmd.args([
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=size={}x{}:rate={fps}", req.width, req.height),
+            ]);
+        } else {
+            cmd.args([
+                "-f",
+                "x11grab",
+                "-draw_mouse",
+                draw_mouse,
+                "-framerate",
+                &fps.to_string(),
+                "-i",
+                &display,
+            ]);
+        }
+
+        let scale_vf = format!(
+            "scale={0}:{1}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={0}:{1}:(ow-iw)/2:(oh-ih)/2",
+            req.width, req.height
+        );
+        if encoder.ends_with("_vaapi") {
+            cmd.args([
+                "-vf",
+                &format!("{scale_vf},format=nv12,hwupload"),
+            ]);
+        } else {
+            cmd.args(["-vf", &scale_vf, "-pix_fmt", "yuv420p"]);
+        }
+
         cmd.args([
-            "-loglevel",
-            "error",
-            "-fflags",
-            "nobuffer",
-            "-flags",
-            "low_delay",
-            "-f",
-            "x11grab",
-            "-draw_mouse",
-            draw_mouse,
-            "-framerate",
-            &req.fps.max(1).to_string(),
-            "-i",
-            &display,
-            "-vf",
-            &format!("scale={0}:{1}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={0}:{1}:(ow-iw)/2:(oh-ih)/2", req.width, req.height),
-            "-pix_fmt",
-            "yuv420p",
             "-c:v",
             &encoder,
             "-b:v",
@@ -336,12 +812,16 @@ impl HostPlatformBackend for LinuxHostBackend {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        cmd.spawn().context("failed to spawn Linux FFmpeg capture/encoder")
+        cmd.spawn()
+            .with_context(|| format!("failed to spawn Linux capture/encoder ({ffmpeg})"))
     }
 
     fn open_input_sink(&self, video: [u32; 2]) -> Box<dyn InputSink> {
         let display = env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
-        Box::new(LinuxX11Input::new(display, video))
+        if let Some(direct) = DirectXTestInput::try_open(&display, video) {
+            return Box::new(direct);
+        }
+        Box::new(LinuxXdotoolInput::new(display, video))
     }
 
     fn is_screen_locked(&self) -> bool {
@@ -375,9 +855,7 @@ impl HostPlatformBackend for LinuxHostBackend {
             if iface == "lo" {
                 continue;
             }
-            if parts.any(|tok| {
-                tok.split('/').next() == Some(target.as_str())
-            }) {
+            if parts.any(|tok| tok.split('/').next() == Some(target.as_str())) {
                 let path = format!("/sys/class/net/{iface}/address");
                 if let Ok(raw) = std::fs::read_to_string(path) {
                     if let Some(mac) = super::parse_valid_unicast_mac(&raw) {
@@ -387,5 +865,25 @@ impl HostPlatformBackend for LinuxHostBackend {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_drm_mode_lines() {
+        assert_eq!(parse_drm_mode("2560x1440\n"), Some((2560, 1440)));
+        assert_eq!(parse_drm_mode("1920x1080i"), Some((1920, 1080)));
+        assert_eq!(parse_drm_mode("invalid"), None);
+    }
+
+    #[test]
+    fn maps_absolute_pointer_coordinates_with_letterboxing() {
+        // 1920x1080 desktop inside 1920x1080 video (scale = 1.0)
+        assert_eq!(map_abs_axis(960, 1920, 1920, 1920, 1.0), 960);
+        assert_eq!(map_abs_axis(0, 1920, 1920, 1920, 1.0), 0);
+        assert_eq!(map_abs_axis(1920, 1920, 1920, 1920, 1.0), 1919);
     }
 }

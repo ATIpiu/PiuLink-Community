@@ -10,6 +10,7 @@ pub mod companion;
 pub mod direct_invite;
 pub mod display;
 pub mod host_state;
+pub mod internal_media;
 pub mod invite;
 pub mod microphone;
 pub mod ssh_approval;

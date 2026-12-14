@@ -1,0 +1,584 @@
+//! Local loopback HTTP+JSON IPC server for the Matte Glass WebKit2GTK desktop UI.
+//!
+//! Binds `127.0.0.1:0` with a random 256-bit per-launch bearer token (`X-PiuLink-Token` / `?token=`)
+//! so WebKit2GTK can load the Matte Glass SPA and execute every Rust backend action with zero
+//! JSC ABI fragility. Also handles `--smoke-gui` IPC roundtrip verification.
+
+use anyhow::{Context, Result};
+use piulink_client_app::{
+    AudioConfigPref, FramePacingPref, StreamPrefs, VideoCodecPref, DEFAULT_WOL_PORT,
+};
+use rand::{rngs::OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use uuid::Uuid;
+
+use crate::{
+    authorize_and_connect_host, clipboard, companion, files, gamestream, invite, load_prefs,
+    load_registry, local_host, player::PlayerManager, run_diagnostics, save_host_record,
+    save_prefs, save_registry, ssh, ui_assets, ClientPaths, UiPrefs, DEFAULT_COMPANION_PORT,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmokeAck {
+    pub ready: bool,
+    pub title: String,
+    pub theme: String,
+    pub language: String,
+    pub tabs: usize,
+    pub has_auth_button: bool,
+    pub has_local_host_panel: bool,
+}
+
+pub struct IpcServerHandle {
+    pub port: u16,
+    pub token: String,
+    pub url: String,
+    shutdown: Arc<AtomicBool>,
+    smoke_ack: Arc<Mutex<Option<SmokeAck>>>,
+    on_smoke_ack: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl IpcServerHandle {
+    pub fn smoke_ack(&self) -> Option<SmokeAck> {
+        self.smoke_ack.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_on_smoke_ack<F: FnOnce() + Send + 'static>(&self, cb: F) {
+        if let Ok(mut guard) = self.on_smoke_ack.lock() {
+            *guard = Some(Box::new(cb));
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        // Poke listener to unblock accept()
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for IpcServerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct ServerState {
+    paths: ClientPaths,
+    token: String,
+    smoke_mode: bool,
+    players: PlayerManager,
+    smoke_ack: Arc<Mutex<Option<SmokeAck>>>,
+    on_smoke_ack: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+}
+
+fn generate_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn start_ipc_server(
+    paths: ClientPaths,
+    language_override: Option<String>,
+    theme_override: Option<String>,
+    smoke_mode: bool,
+) -> Result<IpcServerHandle> {
+    if language_override.is_some() || theme_override.is_some() {
+        let mut ui = crate::load_ui_prefs(&paths);
+        if let Some(l) = language_override {
+            ui.language = l;
+        }
+        if let Some(t) = theme_override {
+            ui.theme = t;
+        }
+        let _ = crate::save_ui_prefs(&paths, &ui);
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").context("bind loopback IPC HTTP server")?;
+    let port = listener.local_addr()?.port();
+    let token = generate_token();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let smoke_ack = Arc::new(Mutex::new(None));
+    let on_smoke_ack: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> = Arc::new(Mutex::new(None));
+
+    let state = Arc::new(ServerState {
+        paths,
+        token: token.clone(),
+        smoke_mode,
+        players: PlayerManager::new(),
+        smoke_ack: smoke_ack.clone(),
+        on_smoke_ack: on_smoke_ack.clone(),
+    });
+    let shutdown_clone = shutdown.clone();
+    let url = format!("http://127.0.0.1:{port}/?token={token}");
+
+    let handle = thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if shutdown_clone.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(stream) = incoming else {
+                continue;
+            };
+            let st = state.clone();
+            thread::spawn(move || {
+                let _ = handle_connection(stream, &st);
+            });
+        }
+    });
+
+    Ok(IpcServerHandle {
+        port,
+        token,
+        url,
+        shutdown,
+        smoke_ack,
+        on_smoke_ack,
+        thread: Some(handle),
+    })
+}
+
+fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos;
+            break;
+        }
+        if buf.len() > 64 * 1024 {
+            write_http(&mut stream, 431, "text/plain", b"Headers too large")?;
+            return Ok(());
+        }
+    }
+
+    let header_text = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = header_text.lines();
+    let req_line = lines.next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let target = parts.next().unwrap_or("/");
+
+    let mut content_length: usize = 0;
+    let mut header_token: Option<String> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if kl == "content-length" {
+                content_length = val.parse().unwrap_or(0);
+            } else if kl == "x-piulink-token" {
+                header_token = Some(val.to_string());
+            }
+        }
+    }
+
+    let mut body = buf[header_end + 4..].to_vec();
+    if content_length > 2 * 1024 * 1024 {
+        write_http(&mut stream, 413, "text/plain", b"Body too large")?;
+        return Ok(());
+    }
+    while body.len() < content_length {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let query_token = query.split('&').find_map(|kv| kv.strip_prefix("token="));
+
+    // Static assets (index requires query token; theme.css is public on loopback)
+    if method == "GET" && path == "/theme.css" {
+        let css = ui_assets::app_stylesheet();
+        write_http(&mut stream, 200, "text/css; charset=utf-8", css.as_bytes())?;
+        return Ok(());
+    }
+    if method == "GET" && path == "/" {
+        if query_token != Some(state.token.as_str()) {
+            write_http(&mut stream, 403, "text/plain", b"Forbidden")?;
+            return Ok(());
+        }
+        let ui = crate::load_ui_prefs(&state.paths);
+        let html = ui_assets::render_app_html(
+            &ui.language,
+            &ui.theme,
+            Some(&state.token),
+            state.smoke_mode,
+        );
+        write_http(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes())?;
+        return Ok(());
+    }
+
+    if let Some(api_path) = path.strip_prefix("/api/") {
+        if header_token.as_deref() != Some(state.token.as_str()) {
+            write_json(&mut stream, 403, &json!({ "error": "unauthorized IPC token" }))?;
+            return Ok(());
+        }
+        let payload: Value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap_or(Value::Null)
+        };
+        match dispatch_api(method, api_path, &payload, state) {
+            Ok(resp) => write_json(&mut stream, 200, &resp)?,
+            Err(err) => write_json(&mut stream, 400, &json!({ "error": err.to_string() }))?,
+        }
+        return Ok(());
+    }
+
+    write_http(&mut stream, 404, "text/plain", b"Not Found")?;
+    Ok(())
+}
+
+fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) -> Result<Value> {
+    match path {
+        "smoke-ack" => {
+            let ack: SmokeAck = serde_json::from_value(body.clone())?;
+            if let Ok(mut slot) = state.smoke_ack.lock() {
+                *slot = Some(ack.clone());
+            }
+            if let Ok(mut cb_slot) = state.on_smoke_ack.lock() {
+                if let Some(cb) = cb_slot.take() {
+                    cb();
+                }
+            }
+            Ok(json!({ "ok": true, "ack": ack }))
+        }
+        "ui-prefs" => {
+            let mut ui = crate::load_ui_prefs(&state.paths);
+            if let Some(t) = body.get("theme").and_then(Value::as_str) {
+                ui.theme = t.to_string();
+            }
+            if let Some(l) = body.get("language").and_then(Value::as_str) {
+                ui.language = l.to_string();
+            }
+            crate::save_ui_prefs(&state.paths, &ui)?;
+            Ok(serde_json::to_value(ui)?)
+        }
+        "hosts" => {
+            let reg = load_registry(&state.paths)?;
+            Ok(serde_json::to_value(reg.list())?)
+        }
+        "hosts/save" => {
+            let name = body["name"].as_str().unwrap_or("").trim();
+            let address = body["address"].as_str().unwrap_or("").trim();
+            if name.is_empty() || address.is_empty() {
+                anyhow::bail!("host name and address are required");
+            }
+            let uuid = body["uuid"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let port = body["port"].as_u64().map(|p| p as u16);
+            let mac = body["mac"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let rec = save_host_record(&state.paths, &uuid, name, address, port, mac)?;
+            Ok(serde_json::to_value(rec)?)
+        }
+        "hosts/import-invite" => {
+            let url = body["url"].as_str().unwrap_or("");
+            let parsed = invite::parse_invite_link(url)?;
+            let name = body["name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Host-{}", &parsed.host_id[..8]));
+            let (addr, port) = invite::best_local_hint(&parsed)
+                .unwrap_or_else(|| (parsed.service_base.clone(), None));
+            let rec = save_host_record(&state.paths, &parsed.host_id, &name, &addr, port, None)?;
+            Ok(json!({ "host": rec, "invite": parsed }))
+        }
+        "hosts/remove" => {
+            let uuid = body["uuid"].as_str().unwrap_or("");
+            let mut reg = load_registry(&state.paths)?;
+            let removed = reg.remove(uuid).is_some();
+            if removed {
+                save_registry(&state.paths, &reg)?;
+            }
+            Ok(json!({ "uuid": uuid, "removed": removed }))
+        }
+        "hosts/authorize" => {
+            let uuid = body["uuid"].as_str().unwrap_or("");
+            let port = body["port"]
+                .as_u64()
+                .map(|p| p as u16)
+                .unwrap_or(DEFAULT_COMPANION_PORT);
+            let res = authorize_and_connect_host(&state.paths, uuid, port, Duration::from_secs(5))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "hosts/wake" => {
+            let uuid = body["uuid"].as_str().unwrap_or("");
+            let reg = load_registry(&state.paths)?;
+            let mac = reg
+                .get_by_uuid(uuid)
+                .and_then(|h| h.mac_address.clone())
+                .ok_or_else(|| anyhow::anyhow!("no MAC address saved for host '{uuid}'"))?;
+            let bytes = piulink_client_app::send_wol(&mac, "255.255.255.255", DEFAULT_WOL_PORT)?;
+            Ok(json!({ "mac": mac, "bytesSent": bytes }))
+        }
+        "hosts/apps" => {
+            let uuid = body["uuid"].as_str().unwrap_or("");
+            let reg = load_registry(&state.paths)?;
+            let rec = reg
+                .get_by_uuid(uuid)
+                .ok_or_else(|| anyhow::anyhow!("host '{uuid}' not found"))?;
+            crate::guard_app_list_fetch(rec)?;
+            let host = rec
+                .preferred_address()
+                .ok_or_else(|| anyhow::anyhow!("host has no address"))?;
+            let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let apps = gamestream::fetch_app_list(
+                host,
+                rec.http_port,
+                rec.https_port,
+                &identity,
+                None,
+                Duration::from_secs(5),
+            )?;
+            Ok(json!({ "apps": apps }))
+        }
+        "hosts/displays" => {
+            let uuid = body["uuid"].as_str().unwrap_or("");
+            let reg = load_registry(&state.paths)?;
+            let rec = reg
+                .get_by_uuid(uuid)
+                .ok_or_else(|| anyhow::anyhow!("host '{uuid}' not found"))?;
+            let host = rec
+                .preferred_address()
+                .ok_or_else(|| anyhow::anyhow!("host has no address"))?;
+            let inv = companion::fetch_companion_displays(
+                host,
+                DEFAULT_COMPANION_PORT,
+                Duration::from_secs(5),
+            )?;
+            Ok(serde_json::to_value(inv)?)
+        }
+        "stream/launch" => {
+            let uuid = body["uuid"].as_str().unwrap_or("");
+            let app_id = body["appId"].as_u64().unwrap_or(0) as u32;
+            let app_title = body["appTitle"].as_str().unwrap_or("Desktop");
+            let reg = load_registry(&state.paths)?;
+            let rec = reg
+                .get_by_uuid(uuid)
+                .ok_or_else(|| anyhow::anyhow!("host '{uuid}' not found"))?;
+            let host = rec
+                .preferred_address()
+                .ok_or_else(|| anyhow::anyhow!("host has no address"))?;
+            let prefs = load_prefs(&state.paths)?;
+            let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let cfg = gamestream::negotiate_stream_launch(
+                host,
+                rec.http_port,
+                rec.https_port,
+                app_id,
+                app_title,
+                &prefs,
+                &identity,
+                None,
+                Duration::from_secs(8),
+            )?;
+            let session = state.players.launch(&cfg)?;
+            Ok(serde_json::to_value(session)?)
+        }
+        "stream/sessions" => Ok(serde_json::to_value(state.players.list())?),
+        "stream/stop" => {
+            let id = body["sessionId"].as_str().unwrap_or("");
+            let stopped = state.players.stop(id)?;
+            Ok(json!({ "sessionId": id, "stopped": stopped }))
+        }
+        "local-host/status" => Ok(serde_json::to_value(local_host::inspect_local_host())?),
+        "local-host/start" => local_host::start_local_host_service(),
+        "local-host/stop" => local_host::stop_local_host_service(),
+        "local-host/mode" => {
+            let mode = body["mode"].as_str().unwrap_or("desktop");
+            local_host::set_local_host_mode(mode)
+        }
+        "local-host/invite" => {
+            let action = body["action"].as_str().unwrap_or("status");
+            let arg = body.get("arg").and_then(Value::as_str);
+            local_host::local_host_invite_action(action, arg)
+        }
+        "local-host/pin" => {
+            let pin = body["pin"].as_str().unwrap_or("");
+            local_host::local_host_approve_pin(pin)
+        }
+        "local-host/ssh-approve" => {
+            let id = body["id"].as_str().unwrap_or("");
+            let fp = body["fingerprint"].as_str().unwrap_or("");
+            local_host::local_host_approve_ssh(id, fp)
+        }
+        "ssh/list" => {
+            let store = ssh::SshStore::load(&state.paths.ssh_file())?;
+            Ok(serde_json::to_value(store)?)
+        }
+        "ssh/save" => {
+            let mut store = ssh::SshStore::load(&state.paths.ssh_file())?;
+            let prof = store.upsert(
+                body.get("id").and_then(Value::as_str).map(str::to_string),
+                body["name"].as_str().unwrap_or("").to_string(),
+                body["host"].as_str().unwrap_or("").to_string(),
+                body["port"].as_u64().unwrap_or(22) as u16,
+                body["username"].as_str().unwrap_or("").to_string(),
+                body.get("identityFile")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            )?;
+            store.save(&state.paths.ssh_file())?;
+            Ok(serde_json::to_value(prof)?)
+        }
+        "ssh/remove" => {
+            let id = body["id"].as_str().unwrap_or("");
+            let mut store = ssh::SshStore::load(&state.paths.ssh_file())?;
+            let removed = store.remove(id);
+            if removed {
+                store.save(&state.paths.ssh_file())?;
+            }
+            Ok(json!({ "id": id, "removed": removed }))
+        }
+        "ssh/exec" => {
+            let id = body["id"].as_str().unwrap_or("");
+            let cmd = body["command"].as_str().unwrap_or("");
+            let store = ssh::SshStore::load(&state.paths.ssh_file())?;
+            let prof = store
+                .get(id)
+                .ok_or_else(|| anyhow::anyhow!("SSH profile '{id}' not found"))?;
+            let res = ssh::run_ssh_command(prof, cmd)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "files/list" => {
+            let store = files::FileTransferStore::load(&state.paths.files_file())?;
+            Ok(serde_json::to_value(store)?)
+        }
+        "files/enqueue" => {
+            let host_uuid = body["hostUuid"].as_str().unwrap_or("");
+            let local_path = PathBuf::from(body["localPath"].as_str().unwrap_or(""));
+            let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
+            let item = store.enqueue_send(host_uuid, &local_path)?;
+            store.save(&state.paths.files_file())?;
+            Ok(serde_json::to_value(item)?)
+        }
+        "files/cancel" => {
+            let id = body["id"].as_str().unwrap_or("");
+            let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
+            let ok = store.cancel(id);
+            store.save(&state.paths.files_file())?;
+            Ok(json!({ "id": id, "cancelled": ok }))
+        }
+        "files/clear" => {
+            let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
+            let removed = store.clear_finished();
+            store.save(&state.paths.files_file())?;
+            Ok(json!({ "cleared": removed }))
+        }
+        "clipboard/read" => Ok(json!({ "text": clipboard::read_clipboard_text()? })),
+        "clipboard/write" => {
+            let text = body["text"].as_str().unwrap_or("");
+            clipboard::write_clipboard_text(text)?;
+            Ok(json!({ "ok": true }))
+        }
+        "prefs" => Ok(serde_json::to_value(load_prefs(&state.paths)?)?),
+        "prefs/save" => {
+            let mut prefs = load_prefs(&state.paths)?;
+            if let Some(v) = body.get("width").and_then(Value::as_u64) {
+                prefs.width = v as u32;
+            }
+            if let Some(v) = body.get("height").and_then(Value::as_u64) {
+                prefs.height = v as u32;
+            }
+            if let Some(v) = body.get("fps").and_then(Value::as_u64) {
+                prefs.fps = v as u32;
+            }
+            if let Some(v) = body.get("bitrateKbps").and_then(Value::as_u64) {
+                prefs.bitrate_kbps = v as u32;
+            }
+            if let Some(v) = body.get("hdrEnabled").and_then(Value::as_bool) {
+                prefs.hdr_enabled = v;
+            }
+            if let Some(v) = body.get("codec").and_then(Value::as_str) {
+                prefs.codec = match v.to_ascii_lowercase().as_str() {
+                    "h264" => VideoCodecPref::H264,
+                    "hevc" | "h265" => VideoCodecPref::Hevc,
+                    "av1" => VideoCodecPref::Av1,
+                    _ => VideoCodecPref::Auto,
+                };
+            }
+            if let Some(v) = body.get("audioConfig").and_then(Value::as_str) {
+                prefs.audio_config = match v.to_ascii_lowercase().as_str() {
+                    "surround51" | "5.1" => AudioConfigPref::Surround51,
+                    "surround71" | "7.1" => AudioConfigPref::Surround71,
+                    _ => AudioConfigPref::Stereo,
+                };
+            }
+            if let Some(v) = body.get("framePacing").and_then(Value::as_str) {
+                prefs.frame_pacing = match v.to_ascii_lowercase().as_str() {
+                    "lowest_latency" | "lowest-latency" => FramePacingPref::LowestLatency,
+                    "smoothest_video" | "smoothest" => FramePacingPref::SmoothestVideo,
+                    _ => FramePacingPref::Balanced,
+                };
+            }
+            save_prefs(&state.paths, &prefs)?;
+            Ok(serde_json::to_value(prefs)?)
+        }
+        "diagnose" => Ok(serde_json::to_value(run_diagnostics(&state.paths)?)?),
+        other => anyhow::bail!("unknown IPC endpoint: {other}"),
+    }
+}
+
+fn write_json(stream: &mut TcpStream, status: u16, val: &Value) -> Result<()> {
+    let body = serde_json::to_vec(val)?;
+    write_http(stream, status, "application/json; charset=utf-8", &body)
+}
+
+fn write_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Ensure `UiPrefs` type is used in serde checks.
+#[allow(dead_code)]
+fn _ui_prefs_marker(_: &UiPrefs, _: &StreamPrefs) {}
