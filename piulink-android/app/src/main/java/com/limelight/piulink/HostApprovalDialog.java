@@ -45,19 +45,24 @@ public final class HostApprovalDialog {
     private final AlertDialog dialog;
     private final TextView hostNameView;
     private final TextView fingerprintBadge;
+    private final TextView waitingLabel;
+    private final LinearLayout passwordSection;
     private final EditText passwordInput;
     private final TextView togglePasswordButton;
     private final TextView errorView;
     private final Button submitButton;
     private final Button cancelButton;
-    private final Listener listener;
+    private Listener listener;
+    private boolean connectingMode;
     private boolean passwordVisible;
     private boolean passwordBusy;
     private boolean dismissedProgrammatically;
 
-    private HostApprovalDialog(Activity activity, String hostName, String fingerprint, Listener listener) {
+    private HostApprovalDialog(Activity activity, String hostName, String fingerprint,
+                               boolean connecting, String statusMessage, Listener listener) {
         this.activity = activity;
         this.listener = listener;
+        this.connectingMode = connecting;
 
         float density = activity.getResources().getDisplayMetrics().density;
         int padH = dp(density, 20);
@@ -116,7 +121,7 @@ public final class HostApprovalDialog {
         spinnerLp.setMarginEnd(dp(density, 10));
         waitingPill.addView(spinner, spinnerLp);
 
-        TextView waitingLabel = new TextView(activity);
+        waitingLabel = new TextView(activity);
         waitingLabel.setText(R.string.device_approval_waiting);
         waitingLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         waitingLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -128,6 +133,10 @@ public final class HostApprovalDialog {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         pillLp.topMargin = dp(density, 14);
         root.addView(waitingPill, pillLp);
+
+        // Password section (hidden while resolving/connecting, revealed seamlessly in-place on approval waiting)
+        passwordSection = new LinearLayout(activity);
+        passwordSection.setOrientation(LinearLayout.VERTICAL);
 
         // Divider: "或输入主机连接密码直接连接"
         LinearLayout dividerRow = new LinearLayout(activity);
@@ -154,7 +163,7 @@ public final class HostApprovalDialog {
         rightLine.setBackgroundColor(ContextCompat.getColor(activity, R.color.piulink_divider));
         dividerRow.addView(rightLine, new LinearLayout.LayoutParams(0, Math.max(1, dp(density, 1)), 1f));
 
-        root.addView(dividerRow, dividerRowLp);
+        passwordSection.addView(dividerRow, dividerRowLp);
 
         // Password input container with show/hide toggle
         LinearLayout passwordBox = new LinearLayout(activity);
@@ -206,7 +215,7 @@ public final class HostApprovalDialog {
         passwordBox.addView(togglePasswordButton, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        root.addView(passwordBox, new LinearLayout.LayoutParams(
+        passwordSection.addView(passwordBox, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // Inline error message
@@ -217,7 +226,7 @@ public final class HostApprovalDialog {
         LinearLayout.LayoutParams errorLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         errorLp.topMargin = dp(density, 8);
-        root.addView(errorView, errorLp);
+        passwordSection.addView(errorView, errorLp);
 
         // Primary button: "使用密码连接"
         submitButton = new Button(activity);
@@ -235,7 +244,10 @@ public final class HostApprovalDialog {
         LinearLayout.LayoutParams submitLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         submitLp.topMargin = dp(density, 14);
-        root.addView(submitButton, submitLp);
+        passwordSection.addView(submitButton, submitLp);
+
+        root.addView(passwordSection, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // Secondary button: "取消连接"
         cancelButton = new Button(activity);
@@ -265,6 +277,7 @@ public final class HostApprovalDialog {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         updateHost(hostName, fingerprint);
+        setConnectingMode(connecting, statusMessage);
 
         AlertDialog created = new TouchDialog(activity)
                 .setTitle(R.string.device_host_identity)
@@ -281,11 +294,43 @@ public final class HostApprovalDialog {
     }
 
     public static HostApprovalDialog show(Activity activity, String hostName, String fingerprint, Listener listener) {
-        HostApprovalDialog wrapper = new HostApprovalDialog(activity, hostName, fingerprint, listener);
+        HostApprovalDialog wrapper = new HostApprovalDialog(activity, hostName, fingerprint, false, null, listener);
         if (!activity.isFinishing() && !activity.isDestroyed()) {
             wrapper.dialog.show();
         }
         return wrapper;
+    }
+
+    public static HostApprovalDialog showConnecting(Activity activity, String hostName, String fingerprint,
+                                                    String statusMessage, Listener listener) {
+        HostApprovalDialog wrapper = new HostApprovalDialog(activity, hostName, fingerprint, true, statusMessage, listener);
+        if (!activity.isFinishing() && !activity.isDestroyed()) {
+            wrapper.dialog.show();
+        }
+        return wrapper;
+    }
+
+    public void setListener(Listener listener) {
+        this.listener = listener;
+    }
+
+    public void setConnectingMode(boolean connecting, String statusMessage) {
+        this.connectingMode = connecting;
+        if (connecting) {
+            passwordSection.setVisibility(View.GONE);
+            updateStatusMessage(statusMessage != null && !statusMessage.trim().isEmpty()
+                    ? statusMessage
+                    : activity.getString(R.string.msg_add_pc));
+        } else {
+            waitingLabel.setText(R.string.device_approval_waiting);
+            passwordSection.setVisibility(View.VISIBLE);
+        }
+    }
+
+    public void updateStatusMessage(String statusMessage) {
+        if (connectingMode && statusMessage != null && !statusMessage.trim().isEmpty()) {
+            waitingLabel.setText(statusMessage.trim());
+        }
     }
 
     public void updateHost(String hostName, String fingerprint) {

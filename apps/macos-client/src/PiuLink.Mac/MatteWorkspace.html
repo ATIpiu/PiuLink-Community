@@ -367,18 +367,26 @@ function inputNew() {
       '<label class="p-form-field" for="p-new-port">端口</label>' +
       '<input class="p-field" id="p-new-port" value="' + esc(newPort) + '" placeholder="按连接配置填写（默认 ' + esc(state.defaultPort || 48989) + '）" inputmode="numeric" maxlength="5" autocomplete="off">';
   const submitDisabled = state.busy || !String(newAddress || '').trim();
-  const submitLabel = state.busy ? '正在验证并保存…' : isInvite ? '继续' : '连接';
+  const busyStatus = state.status || (isInvite ? '正在解析邀请并连接主机…' : '正在验证并连接主机…');
+  const submitLabel = state.busy ? (glyph('LoaderCircle', 15, 'p-spinner') + '<span>正在连接…</span>') : isInvite ? '继续' : '连接';
+  const busyBanner = state.busy
+    ? '<div class="p-auth-status-pill" role="status" style="margin-top:10px">' +
+        glyph('LoaderCircle', 16, 'p-spinner') +
+        '<span>' + esc(busyStatus) + '</span>' +
+      '</div>'
+    : '';
   return '<div class="p-modal-body">' +
     '<p class="p-note" style="margin-top:0">' + (isInvite ? '粘贴邀请链接，连接另一台电脑。' : '输入设备地址，连接另一台电脑。') + '</p>' +
     segmented +
     '<form id="p-new-form">' + primaryField +
     field('设备名称（可选）', 'p-new-name', newName, '留空则自动根据地址命名', 128) +
+    busyBanner +
     formError() + '</form>' +
     '<div class="p-divider-label"><span>或通过以下方式添加</span></div>' +
     row('qr', '导入二维码图片', '', 'ImagePlus', disabled(state.busy)) +
     row('discover', '发现附近电脑', '', 'Radar', disabled(state.busy)) +
     row('history', '连接历史', '', 'History') + '</div>' +
-    foot(withAction('close', '取消', null, 'p-btn p-secondary') +
+    foot(withAction(state.busy ? 'cancel-startup' : 'close', state.busy ? '取消连接' : '取消', null, 'p-btn p-secondary') +
       '<button type="submit" form="p-new-form" id="p-new-submit" class="p-btn p-primary" ' + disabled(submitDisabled) + '>' + submitLabel + '</button>');
 }
 function about() {
@@ -929,14 +937,16 @@ function prompt() {
   const auth = state.modal === 'authorization';
   if (auth) {
     const fpShort = String(info.fingerprint || '').slice(0, 24);
+    const isConnecting = !!info.connecting;
     const errText = (info.remainingAttempts != null && info.remainingAttempts > 0)
       ? ('密码错误，还可重试 ' + info.remainingAttempts + ' 次')
       : (info.error || state.formError || '');
-    const cancelAct = info.waiting ? 'cancel-startup' : 'answer-cancel';
+    const cancelAct = (info.waiting || isConnecting) ? 'cancel-startup' : 'answer-cancel';
+    const statusLabel = isConnecting ? (info.statusText || state.status || '正在连接主机…') : '正在等待主机确认…';
     return '<div class="p-modal-body"><div class="p-auth-card">' +
       '<div class="p-auth-status-pill" role="status">' +
         glyph('LoaderCircle', 16, 'p-spinner') +
-        '<span>正在等待主机确认…</span>' +
+        '<span>' + esc(statusLabel) + '</span>' +
       '</div>' +
       '<div class="p-auth-host-badge">' +
         glyph('Shield', 18) +
@@ -944,12 +954,15 @@ function prompt() {
         (fpShort ? '<small>指纹 ' + esc(fpShort) + '…</small>' : '') +
         '</span>' +
       '</div>' +
-      '<div class="p-divider-label"><span>或输入主机连接密码直接进入</span></div>' +
-      '<form id="p-auth-form" class="p-auth-pwd-row">' +
-        '<input class="p-field" id="p-auth-password" name="password" maxlength="128" type="password" placeholder="输入主机连接密码" autocomplete="off" required>' +
-        (errText ? '<p class="p-form-error" role="alert" style="margin:0">' + esc(errText) + '</p>' : '') +
-        '<button type="submit" data-action="answer-password" class="p-btn p-primary p-wide">使用密码直接进入</button>' +
-      '</form>' +
+      (isConnecting ? '' :
+        '<div class="p-divider-label"><span>或输入主机连接密码直接进入</span></div>' +
+        '<form id="p-auth-form" class="p-auth-pwd-row">' +
+          '<input class="p-field" id="p-auth-password" name="password" maxlength="128" type="password" placeholder="输入主机连接密码" autocomplete="off" required>' +
+          (errText ? '<p class="p-form-error" role="alert" style="margin:0">' + esc(errText) + '</p>' : '') +
+          '<button type="submit" data-action="answer-password" class="p-btn p-primary p-wide" ' + disabled(state.busy) + '>' +
+            (state.busy ? (glyph('LoaderCircle', 15, 'p-spinner') + '<span>正在验证密码…</span>') : '使用密码直接进入') +
+          '</button>' +
+        '</form>') +
     '</div></div>' +
     foot(withAction(cancelAct, '取消连接', null, 'p-btn p-ghost'));
   }
@@ -1312,6 +1325,12 @@ document.addEventListener('submit', event => {
       if (addr.startsWith('[') && addr.endsWith(']')) addr = addr + ':' + port;
       else if (addr.indexOf(':') !== addr.lastIndexOf(':') && !addr.includes('[')) addr = '[' + addr + ']:' + port;
       else if (!addr.includes(':')) addr = addr + ':' + port;
+    }
+    if (addr) {
+      state.busy = true;
+      state.status = (newMode === 'invite' || addr.includes('://')) ? '正在解析邀请并连接主机…' : '正在验证并连接主机…';
+      seen.delete($('#p-modal-content'));
+      modal();
     }
     msg('save-new',{name:newName,address:addr});
   }

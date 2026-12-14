@@ -120,7 +120,11 @@
         // Already-paired hosts on direct LAN routes must not present a stale 120s invitation secret.
         request.secret = (saved.length && !isLoopback) ? nil : invite.secret;
         request.pin = saved.length ? saved : invite.hostKey;
-        if (request.pin.length) { [request submit:nil once:NO]; return; }
+        if (request.pin.length) {
+            [request showConnectingWithStatus:@"正在验证主机身份并请求授权…"];
+            [request submit:nil once:NO];
+            return;
+        }
         uint16_t httpPort = [Utils addressPortStringToPort:request.gameStreamRoute];
         BOOL defaultRoute =
             (httpPort == PLGameStreamDedicatedHTTPPort && request.httpsPort == PLGameStreamDedicatedHTTPSPort) ||
@@ -173,6 +177,39 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     if (!self.challengeVisible || !self.challenge) return;
     self.challengeVisible = NO;
     self.challenge(@"{\"plMatte\":true,\"type\":\"dismiss\"}", nil);
+}
+
+- (void)showConnectingWithStatus:(NSString *)statusText {
+    if (!self.challenge || self.completed || self.attempt.cancelled) return;
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self showConnectingWithStatus:statusText];
+        });
+        return;
+    }
+    if (self.completed || self.attempt.cancelled || self.challengeVisible) return;
+    self.challengeVisible = YES;
+    NSDictionary *payload = @{
+        @"plMatte": @YES,
+        @"mode": @"connecting",
+        @"fingerprint": [self shortFingerprint],
+        @"statusText": statusText ?: @"正在连接主机…",
+        @"waitingHost": @YES,
+        @"busy": @NO,
+        @"clearPassword": @NO,
+    };
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    NSString *json = jsonData ? [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding] : @"";
+    __weak typeof(self) weakSelf = self;
+    self.challenge(json, ^(__unused NSString *password, __unused BOOL requestApproval, BOOL cancelled) {
+        PLDeviceAccess *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.completed) return;
+        if (cancelled) {
+            [strongSelf cancelInFlightSockets];
+            [strongSelf dismissChallengeIfNeeded];
+            [strongSelf finishWithGrant:nil];
+        }
+    });
 }
 
 - (void)showChallengeWithError:(NSString *)errorText waitingHost:(BOOL)waitingHost clearPassword:(BOOL)clearPassword {

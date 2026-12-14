@@ -1443,15 +1443,11 @@ fn handle_device_access_v1(
         .is_some_and(|st| st.access_password_sha256.is_some());
 
     let already_paired = has_password_configured
-        && (snapshot
-            .paired_fingerprints
-            .iter()
-            .any(|fp| fp.eq_ignore_ascii_case(&client_fp))
-            || disk_state.as_ref().is_some_and(|st| {
-                st.devices
-                    .iter()
-                    .any(|d| d.trusted && d.fingerprint.eq_ignore_ascii_case(&client_fp))
-            }));
+        && disk_state.as_ref().is_some_and(|st| {
+            st.devices
+                .iter()
+                .any(|d| d.trusted && d.fingerprint.eq_ignore_ascii_case(&client_fp))
+        });
 
     let dev_name = proof
         .name
@@ -1548,6 +1544,10 @@ fn handle_device_access_v1(
                     guard.paired_fingerprints.push(client_fp.clone());
                 }
             }
+        } else if let Ok(mut guard) = state.write() {
+            guard
+                .paired_fingerprints
+                .retain(|fp| !fp.eq_ignore_ascii_case(&client_fp));
         }
 
         if let (Some(hs_path), Some(st)) = (snapshot.host_state_path.as_ref(), disk_state.as_mut())

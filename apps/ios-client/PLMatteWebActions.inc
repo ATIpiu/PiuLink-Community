@@ -254,11 +254,17 @@
                 (link.length ? MobileParseAccessInvite(link, nil).hostKey : nil);
             if (key.length) fingerprint = [key substringToIndex:MIN((NSUInteger)16, key.length)];
         }
+        NSString *mode = @"access";
+        NSString *statusText = @"";
         NSString *errorText = @"";
         BOOL waitingHost = YES;
         BOOL busy = NO;
         BOOL clearPassword = NO;
         if (structured) {
+            if ([structured[@"mode"] isKindOfClass:NSString.class] && [structured[@"mode"] length]) {
+                mode = structured[@"mode"];
+            }
+            statusText = [structured[@"statusText"] isKindOfClass:NSString.class] ? structured[@"statusText"] : @"";
             errorText = [structured[@"error"] isKindOfClass:NSString.class] ? structured[@"error"] : @"";
             waitingHost = structured[@"waitingHost"] == nil || [structured[@"waitingHost"] boolValue];
             busy = [structured[@"busy"] boolValue];
@@ -269,10 +275,11 @@
         }
         NSString *hostTitle = PLHostDisplayName(host) ?: @"连接确认";
         [owner->_plMatteWeb updatePairing:@{
-            @"mode": @"access",
+            @"mode": mode,
             @"title": hostTitle,
             @"hostName": hostTitle,
             @"fingerprint": fingerprint ?: @"",
+            @"statusText": statusText ?: @"",
             @"expectedUuid": host.uuid ?: @"",
             @"waitingHost": @(waitingHost),
             @"busy": @(busy),
@@ -446,6 +453,105 @@
     });
 }
 
+- (void)plWebDiscoverEnteredHost:(NSString *)route {
+    if (!route.length || _plResolvingRoute || _plWebConnectID.length) return;
+    NSString *inviteHostID = [PiuLinkInvite hostID:route];
+    BOOL isInvite = inviteHostID.length > 0;
+    NSString *connectToken = isInvite ? inviteHostID : @"__manual_add__";
+    NSString *hostTitle = isInvite ? @"受邀电脑" : route;
+    NSString *fingerprint = @"";
+    if (isInvite) {
+        NSString *key = MobileParseAccessInvite(route, nil).hostKey;
+        if (key.length) fingerprint = [key substringToIndex:MIN((NSUInteger)16, key.length)];
+    }
+    NSProgress *attempt = [NSProgress progressWithTotalUnitCount:0];
+    _plWebRouteAttempt = attempt;
+    _plWebConnectID = connectToken;
+    _plResolvingRoute = YES;
+    NSUInteger generation = ++_plWebRouteGeneration;
+    NSString *statusText = isInvite ? @"正在解析邀请并探测主机…" : @"正在连接主机…";
+    [_plMatteWeb updateConnecting:YES message:statusText hostID:connectToken];
+    [_plMatteWeb updatePairing:@{
+        @"mode": @"connecting",
+        @"title": hostTitle,
+        @"hostName": hostTitle,
+        @"fingerprint": fingerprint,
+        @"statusText": statusText,
+        @"expectedUuid": isInvite ? inviteHostID : @"",
+    }];
+
+    __weak typeof(self) weakSelf = self;
+    DiscoveryManager *discovery = _discMan;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [discovery discoverHost:route expectedHostID:inviteHostID attempt:attempt withCallback:^(TemporaryHost *found, NSString *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                MainFrameViewController *owner = weakSelf;
+                if (!owner || attempt.cancelled || generation != owner->_plWebRouteGeneration ||
+                    owner->_plWebRouteAttempt != attempt) return;
+                owner->_plResolvingRoute = NO;
+                if (!found || !found.uuid.length) {
+                    PLConnectionFailureDetail(@"host", @"unreachable", @"ManualDiscoverFailed", 0, -1, 0);
+                    [owner plFinishWebConnection];
+                    [owner->_plMatteWeb toast:error.length ? error : @"无法连接主机，请检查地址或邀请链接。"];
+                    return;
+                }
+                TemporaryHost *stored = nil;
+                @synchronized (hostList) {
+                    for (TemporaryHost *existing in hostList) {
+                        if ([existing.uuid caseInsensitiveCompare:found.uuid] == NSOrderedSame) {
+                            stored = existing;
+                            break;
+                        }
+                    }
+                    if (!stored) {
+                        [hostList addObject:found];
+                        stored = found;
+                    }
+                }
+                owner->_plHostToReveal = [stored.uuid copy];
+                [owner updateHosts];
+                if (stored.pairState != PairStatePaired || !stored.serverCert.length) {
+                    // Seamlessly transition the open Matte modal in-place to waiting + password authorization.
+                    [owner plWebConnectOnlineHost:stored];
+                } else {
+                    [owner plCompleteWebConnection];
+                    [owner->_plMatteWeb toast:@"已添加电脑"];
+                }
+            });
+        }];
+    });
+}
+
+- (void)plWebScanHostInvitation {
+    [self.view endEditing:YES];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *presenter = [self activeViewController];
+        if ([presenter isKindOfClass:PLInviteScanner.class]) return;
+        if (!presenter.viewIfLoaded.window || presenter.isBeingDismissed || presenter.isBeingPresented) {
+            if ([self->_plMatteWeb usesPage]) [self->_plMatteWeb toast:@"暂时无法打开扫码。请重试。"];
+            return;
+        }
+        __weak typeof(self) weakSelf = self;
+        PLInviteScanner *scanner = [[PLInviteScanner alloc] initWithResult:^(NSString *invitation, BOOL paste) {
+            MainFrameViewController *owner = weakSelf;
+            if (!owner) return;
+            if (paste) {
+                if ([owner->_plMatteWeb usesPage]) [owner->_plMatteWeb openNewConnection];
+                else [owner addHostClicked];
+            } else if (invitation.length && [PLDeviceAccess isPresentationLink:invitation]) {
+                [UIApplication.sharedApplication openURL:[NSURL URLWithString:invitation] options:@{} completionHandler:nil];
+            } else if (invitation.length) {
+                if ([owner->_plMatteWeb usesPage]) [owner plWebDiscoverEnteredHost:invitation];
+                else [owner discoverEnteredHost:invitation];
+            }
+        }];
+        [presenter presentViewController:scanner animated:YES completion:^{
+            MainFrameViewController *owner = weakSelf;
+            if (owner) [owner->_plMatteWeb closeNewConnection];
+        }];
+    });
+}
+
 - (void)plReceiveMatteCommand:(NSString *)command args:(NSArray *)args {
     if (_plHome.hidden || _plHomePage.hidden || ![_plMatteWeb usesPage]) return;
     if ([command isEqualToString:@"setPref"]) { [self plApplyWebPref:args[0] value:args[1]]; return; }
@@ -466,7 +572,7 @@
             [UIApplication.sharedApplication openURL:[NSURL URLWithString:route] options:@{} completionHandler:nil];
         } else if ([self plIsDirectRoute:route] || [PiuLinkInvite hostID:route].length) {
             [_plMatteWeb closeNewConnection];
-            [self discoverEnteredHost:route];
+            [self plWebDiscoverEnteredHost:route];
         } else {
             [_plMatteWeb showAddressError:@"请输入有效的地址或完整的 PiuLink 邀请链接。"];
         }
@@ -478,7 +584,7 @@
         return;
     }
     if ([command isEqualToString:@"refreshDiscovery"]) { [_discMan resetDiscoveryState]; [_discMan startDiscovery]; [self plRefreshHostCards]; return; }
-    if ([command isEqualToString:@"scanQr"]) { [self scanHostInvitation]; return; }
+    if ([command isEqualToString:@"scanQr"]) { [self plWebScanHostInvitation]; return; }
     if ([command isEqualToString:@"openHistory"]) { [self plShowHistory]; return; }
     if ([command isEqualToString:@"openSetupWizard"]) { [self plShowNewConnectionGuide]; return; }
     if ([command isEqualToString:@"openFullSettings"]) { [self plToggleSettings]; return; }

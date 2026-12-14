@@ -179,8 +179,13 @@ public class AddComputerManually extends ThemedActivity {
         pendingOwnerApproval = askOwner;
         pendingHostId = expectedHostId;
         forcePunch = punch;
+        final int sessionId = ++approvalSessionId;
+        String initialStatus = getString("https".equals(parsed.getScheme()) ? R.string.invite_finding : R.string.msg_add_pc);
+        String initialHost = resolveHostLabel(managerBinder, parsed, expectedHostId);
+        String initialFp = resolveFingerprint(parsed, expectedHostId, confirmedPin);
+        showConnectingDialog(sessionId, initialHost, initialFp, initialStatus);
         progress = ReminderNotifications.progress(this, R.string.title_add_pc, getText(R.string.title_add_pc),
-                getText("https".equals(parsed.getScheme()) ? R.string.invite_finding : R.string.msg_add_pc), this::cancelAdd);
+                initialStatus, this::cancelAdd);
         startPendingAdd();
     }
 
@@ -194,7 +199,7 @@ public class AddComputerManually extends ThemedActivity {
         boolean askOwner = pendingOwnerApproval || supplied == null;
         String pin = confirmedPin;
         ComputerManagerService.ComputerManagerBinder binder = managerBinder;
-        final int sessionId = ++approvalSessionId;
+        final int sessionId = approvalSessionId;
         wrongPasswordAttempts = 0;
         var cancellation = new android.os.CancellationSignal();
         accessCancellation = cancellation;
@@ -204,6 +209,9 @@ public class AddComputerManually extends ThemedActivity {
         if (!invite && askOwner && effectiveFingerprint != null) {
             dismissProgress();
             showUnifiedApprovalDialog(sessionId, binder, address, punch, expectedHostId, pin, hostLabel, effectiveFingerprint);
+        } else {
+            String initialStatus = getString(invite ? R.string.invite_finding : R.string.msg_add_pc);
+            showConnectingDialog(sessionId, hostLabel, effectiveFingerprint, initialStatus);
         }
         addThread = new Thread(() -> {
             Thread request = Thread.currentThread();
@@ -259,10 +267,6 @@ public class AddComputerManually extends ThemedActivity {
                     dismissApprovalDialog();
                     Toast.makeText(this, R.string.device_owner_declined, Toast.LENGTH_LONG).show();
                 } else if (showsPasswordPrompt(message)) {
-                    if (approvalDialog != null && approvalDialog.isShowing()) {
-                        // Keep unified dialog open if host timed out/closed so user can still enter password.
-                        return;
-                    }
                     showUnifiedApprovalDialog(sessionId, binder, address, punch, expectedHostId, pin, hostLabel, effectiveFingerprint);
                     if (message == R.string.device_access_password_wrong && approvalDialog != null) {
                         wrongPasswordAttempts++;
@@ -304,31 +308,63 @@ public class AddComputerManually extends ThemedActivity {
         addThread.start();
     }
 
+    private void showConnectingDialog(int sessionId, String hostLabel, String fingerprint, String statusMessage) {
+        if (!visible || isFinishing() || isDestroyed() || sessionId != approvalSessionId) return;
+        com.limelight.piulink.HostApprovalDialog.Listener cancelOnly = new com.limelight.piulink.HostApprovalDialog.Listener() {
+            @Override
+            public void onSubmitPassword(String password) {
+                // Not reachable while in connecting mode.
+            }
+
+            @Override
+            public void onCancel() {
+                if (sessionId == approvalSessionId) {
+                    cancelAdd();
+                }
+            }
+        };
+        if (approvalDialog != null && approvalDialog.isShowing()) {
+            approvalDialog.updateHost(hostLabel, fingerprint);
+            approvalDialog.setConnectingMode(true, statusMessage);
+            approvalDialog.setListener(cancelOnly);
+            return;
+        }
+        approvalDialog = com.limelight.piulink.HostApprovalDialog.showConnecting(
+                this,
+                hostLabel,
+                fingerprint,
+                statusMessage,
+                cancelOnly);
+    }
+
     private void showUnifiedApprovalDialog(int sessionId, ComputerManagerService.ComputerManagerBinder binder,
                                            URI address, boolean punch, String expectedHostId, String pin,
                                            String hostLabel, String fingerprint) {
         if (!visible || isFinishing() || isDestroyed() || sessionId != approvalSessionId) return;
+        com.limelight.piulink.HostApprovalDialog.Listener listener = new com.limelight.piulink.HostApprovalDialog.Listener() {
+            @Override
+            public void onSubmitPassword(String password) {
+                submitApprovalPassword(sessionId, binder, address, punch, expectedHostId, pin, password);
+            }
+
+            @Override
+            public void onCancel() {
+                if (sessionId == approvalSessionId) {
+                    cancelAdd();
+                }
+            }
+        };
         if (approvalDialog != null && approvalDialog.isShowing()) {
             approvalDialog.updateHost(hostLabel, fingerprint);
+            approvalDialog.setListener(listener);
+            approvalDialog.setConnectingMode(false, null);
             return;
         }
         approvalDialog = com.limelight.piulink.HostApprovalDialog.show(
                 this,
                 hostLabel,
                 fingerprint,
-                new com.limelight.piulink.HostApprovalDialog.Listener() {
-                    @Override
-                    public void onSubmitPassword(String password) {
-                        submitApprovalPassword(sessionId, binder, address, punch, expectedHostId, pin, password);
-                    }
-
-                    @Override
-                    public void onCancel() {
-                        if (sessionId == approvalSessionId) {
-                            cancelAdd();
-                        }
-                    }
-                });
+                listener);
     }
 
     private void submitApprovalPassword(int sessionId, ComputerManagerService.ComputerManagerBinder binder,
@@ -470,8 +506,13 @@ public class AddComputerManually extends ThemedActivity {
                                 return;
                             }
                             runOnUiThread(() -> {
-                                if (addThread == request && visible && !isFinishing() && progress != null)
-                                    progress.setMessage(getString(stage));
+                                if (addThread == request && visible && !isFinishing()) {
+                                    String label = getString(stage);
+                                    if (progress != null) progress.setMessage(label);
+                                    if (approvalDialog != null && approvalDialog.isShowing()) {
+                                        approvalDialog.updateStatusMessage(label);
+                                    }
+                                }
                             });
                         }, cancellation)) {
                     attempt.reason = "unreachable";

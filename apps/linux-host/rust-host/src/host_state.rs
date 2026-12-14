@@ -292,6 +292,55 @@ pub fn enroll_sunshine_paired_cert(
     Ok(())
 }
 
+pub fn remove_sunshine_paired_cert(
+    sunshine_state_path: &Path,
+    fingerprint: &str,
+) -> Result<bool> {
+    if !sunshine_state_path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(sunshine_state_path)?;
+    let Ok(mut root_val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(false);
+    };
+    let Some(arr) = root_val
+        .get_mut("root")
+        .and_then(|r| r.get_mut("named_devices"))
+        .and_then(|d| d.as_array_mut())
+    else {
+        return Ok(false);
+    };
+    let needle = fingerprint.trim().to_ascii_uppercase();
+    let before = arr.len();
+    arr.retain(|entry| {
+        let Some(pem) = entry.get("cert").and_then(|v| v.as_str()) else {
+            return true;
+        };
+        let mut cursor = std::io::Cursor::new(pem.as_bytes());
+        let Some(Ok(cert)) = rustls_pemfile::certs(&mut cursor).next() else {
+            return true;
+        };
+        let cert_fp = compute_cert_sha256_fingerprint(cert.as_ref());
+        if cert_fp.eq_ignore_ascii_case(&needle) {
+            return false;
+        }
+        if let Ok(spki_fp) = compute_spki_sha256_fingerprint(cert.as_ref()) {
+            if spki_fp.eq_ignore_ascii_case(&needle) {
+                return false;
+            }
+        }
+        true
+    });
+    if arr.len() == before {
+        return Ok(false);
+    }
+    write_atomic_private(
+        sunshine_state_path,
+        serde_json::to_string_pretty(&root_val)?.as_bytes(),
+    )?;
+    Ok(true)
+}
+
 impl HostStateData {
     pub fn new_random() -> Self {
         Self {
@@ -657,12 +706,16 @@ impl HostStateStore {
     pub fn remove_device(&mut self, fingerprint: &str) -> Result<bool> {
         let needle = fingerprint.trim().to_ascii_uppercase();
         let before = self.data.devices.len();
-        self.data.devices.retain(|d| d.fingerprint != needle);
-        let removed = self.data.devices.len() != before;
-        if removed {
+        self.data
+            .devices
+            .retain(|d| !d.fingerprint.eq_ignore_ascii_case(&needle));
+        let removed_from_state = self.data.devices.len() != before;
+        if removed_from_state {
             self.save()?;
         }
-        Ok(removed)
+        let removed_from_sunshine =
+            remove_sunshine_paired_cert(&self.paths.sunshine_dir.join("state.json"), &needle)?;
+        Ok(removed_from_state || removed_from_sunshine)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -893,6 +946,57 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_device_cleans_both_host_state_and_sunshine_state_json() {
+        let dir = std::env::temp_dir().join(format!("piulink-rm-dev-{}", Uuid::new_v4()));
+        let paths = XdgPaths::from_root(dir.clone());
+        let mut store = HostStateStore::open(paths.clone()).unwrap();
+        let client_a = generate_host_tls_identity().unwrap();
+        let client_b = generate_host_tls_identity().unwrap();
+        let fp_a = compute_cert_sha256_fingerprint(&client_a.cert_der);
+        let fp_b = compute_cert_sha256_fingerprint(&client_b.cert_der);
+
+        let ss_path = paths.sunshine_dir.join("state.json");
+        enroll_sunshine_paired_cert(&ss_path, "uuid-a", "Phone A", &client_a.cert_pem).unwrap();
+        enroll_sunshine_paired_cert(&ss_path, "uuid-b", "Phone B", &client_b.cert_pem).unwrap();
+
+        store
+            .set_access_password_hash(Some(hash_access_password("SecretPass123")))
+            .unwrap();
+        store
+            .upsert_device(PairedDevice {
+                uuid: "uuid-a".to_string(),
+                name: "Phone A".to_string(),
+                fingerprint: fp_a.clone(),
+                trusted: true,
+                addresses: Vec::new(),
+                transfer_token: None,
+            })
+            .unwrap();
+        store
+            .upsert_device(PairedDevice {
+                uuid: "uuid-b".to_string(),
+                name: "Phone B".to_string(),
+                fingerprint: fp_b.clone(),
+                trusted: false,
+                addresses: Vec::new(),
+                transfer_token: None,
+            })
+            .unwrap();
+
+        assert!(store.remove_device(&fp_a).unwrap());
+        assert_eq!(store.data().devices.len(), 1);
+        assert_eq!(store.data().devices[0].fingerprint, fp_b);
+
+        let ss_after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&ss_path).unwrap()).unwrap();
+        let named = ss_after["root"]["named_devices"].as_array().unwrap();
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0]["uuid"], "uuid-b");
 
         let _ = fs::remove_dir_all(&dir);
     }

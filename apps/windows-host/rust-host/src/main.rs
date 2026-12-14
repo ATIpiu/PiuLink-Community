@@ -511,21 +511,55 @@ fn run() -> Result<()> {
         runtime.refresh_probes();
     }
 
+    let recovery_exit = recovery.clone();
     if real_host_mode {
         let stop_watch = stop.clone();
         let recovery_watch = recovery;
         std::thread::spawn(move || {
+            const ORPHAN_IDLE_POLLS: u32 = 10; // ~15s idle grace for launch-gate pre-stream prepare
             let mut saw_active = false;
+            let mut idle_pending_polls: u32 = 0;
+
+            // Recover any orphaned display-recovery.json left over from a prior crash/restart
+            // when no streaming session is currently active.
+            if recovery_watch.load_pending().is_some() {
+                if let Ok(st) = piulink_host_core::stream_admin::get_stream_state(None) {
+                    if st.active_streams == 0 {
+                        let _ = recovery_watch.repair_desktop();
+                    } else {
+                        saw_active = true;
+                    }
+                }
+            }
+
             while !stop_watch.load(std::sync::atomic::Ordering::Relaxed) {
                 if let Ok(st) = piulink_host_core::stream_admin::get_stream_state(None) {
                     if st.active_streams > 0 {
                         saw_active = true;
+                        idle_pending_polls = 0;
                     } else if saw_active {
                         saw_active = false;
+                        idle_pending_polls = 0;
                         std::thread::sleep(std::time::Duration::from_millis(350));
-                        if recovery_watch.load_pending().is_some() {
+                        let still_idle = piulink_host_core::stream_admin::get_stream_state(None)
+                            .map(|s| s.active_streams == 0)
+                            .unwrap_or(true);
+                        if still_idle && recovery_watch.load_pending().is_some() {
                             let _ = recovery_watch.repair_desktop();
                         }
+                    } else if recovery_watch.load_pending().is_some() {
+                        idle_pending_polls = idle_pending_polls.saturating_add(1);
+                        if idle_pending_polls >= ORPHAN_IDLE_POLLS {
+                            idle_pending_polls = 0;
+                            let still_idle = piulink_host_core::stream_admin::get_stream_state(None)
+                                .map(|s| s.active_streams == 0)
+                                .unwrap_or(true);
+                            if still_idle && recovery_watch.load_pending().is_some() {
+                                let _ = recovery_watch.repair_desktop();
+                            }
+                        }
+                    } else {
+                        idle_pending_polls = 0;
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -552,6 +586,14 @@ fn run() -> Result<()> {
     drop(ft_server);
     drop(companion);
     terminal_mgr.shutdown();
+    if real_host_mode && recovery_exit.load_pending().is_some() {
+        let idle = piulink_host_core::stream_admin::get_stream_state(None)
+            .map(|s| s.active_streams == 0)
+            .unwrap_or(true);
+        if idle {
+            let _ = recovery_exit.repair_desktop();
+        }
+    }
     Ok(())
 }
 

@@ -1525,6 +1525,7 @@ window.onPairingEvent = function(jsonStr) {
       mode: evt.mode || 'access',
       hostName: evt.hostName || evt.title || '连接确认',
       fingerprint: evt.fingerprint || '',
+      statusText: evt.statusText || '',
       error: evt.error || '',
       expectedUuid: evt.expectedUuid || '',
       waitingHost: evt.waitingHost !== false,
@@ -2204,10 +2205,14 @@ function renderModal() {
 
   if (state.modal === 'pairing') {
     const p = state.pairing;
+    const isConnecting = p.mode === 'connecting';
+    const waitingText = isConnecting
+      ? (p.statusText || '正在连接主机…')
+      : (p.statusText || '正在等待主机端点击确认…');
     modal.innerHTML = `
       <div class="p-modal-head" style="align-items:flex-start;">
         <div class="p-approval-head">
-          <h2>${esc(p.hostName || '连接确认')}</h2>
+          <h2>${esc(p.hostName || (isConnecting ? '正在连接' : '连接确认'))}</h2>
           ${p.fingerprint ? `<div class="p-fingerprint-badge">${ico('shield', 12)}<span>标识 ${esc(p.fingerprint)}</span></div>` : ''}
         </div>
         <button class="p-icon-button" type="button" aria-label="取消连接" onclick="closeModal()">${ico('x', 19)}</button>
@@ -2215,8 +2220,12 @@ function renderModal() {
       <div class="p-modal-body">
         <div class="p-waiting-pill">
           ${ico('loader', 16, 'p-spinner')}
-          <span>正在等待主机端点击确认…</span>
+          <span>${esc(waitingText)}</span>
         </div>
+        ${isConnecting ? `
+        <div class="p-approval-actions" style="margin-top:16px;">
+          <button class="p-btn p-secondary pl-interactive" type="button" onclick="closeModal()">取消连接</button>
+        </div>` : `
         <div class="p-divider-label">或输入主机连接密码直接连接</div>
         <div class="p-pwd-wrap">
           <input id="access-pwd-input" type="${p.showPwd ? 'text' : 'password'}" class="p-field p-pwd-field" placeholder="输入主机连接密码" autocomplete="off" value="${esc(state.accessPasswordInput)}" oninput="state.accessPasswordInput=this.value" onkeydown="if(event.key==='Enter')submitAccessPassword()">
@@ -2229,7 +2238,7 @@ function renderModal() {
             <span>${p.busy ? '正在验证密码…' : '使用密码连接'}</span>
           </button>
           <button class="p-btn p-secondary pl-interactive" type="button" onclick="closeModal()">取消连接</button>
-        </div>
+        </div>`}
       </div>`;
     return;
   }

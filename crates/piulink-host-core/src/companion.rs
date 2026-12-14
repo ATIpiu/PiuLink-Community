@@ -555,51 +555,17 @@ impl CompanionContext {
         self
     }
 
-    fn is_paired_in_state_json(&self, fingerprint: &str) -> bool {
-        let Some(path) = &self.paired_state_path else {
-            return false;
-        };
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return false;
-        };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return false;
-        };
-        let Some(devices) = json
-            .get("root")
-            .and_then(|r| r.get("named_devices"))
-            .and_then(|d| d.as_array())
-        else {
-            return false;
-        };
-        for dev in devices {
-            let Some(pem) = dev.get("cert").and_then(|c| c.as_str()) else {
-                continue;
-            };
-            let mut cursor = std::io::Cursor::new(pem.as_bytes());
-            let first_cert = rustls_pemfile::certs(&mut cursor).next();
-            if let Some(Ok(cert)) = first_cert {
-                if compute_cert_sha256_upper(&cert).eq_ignore_ascii_case(fingerprint) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     fn is_paired_peer(&self, fingerprint: &str) -> bool {
         if let Some(auth) = &self.authority {
             let mut guard = auth.lock().unwrap_or_else(|e| e.into_inner());
             guard.reload_from_disk();
-            if let Some(existing) = guard
+            return guard
                 .devices()
                 .iter()
                 .find(|d| d.fingerprint.eq_ignore_ascii_case(fingerprint))
-            {
-                return existing.trusted;
-            }
+                .is_some_and(|existing| existing.trusted);
         }
-        self.is_paired_in_state_json(fingerprint)
+        false
     }
 }
 
@@ -907,23 +873,12 @@ fn handle_device_access_tls(
         let already_trusted = {
             let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
             auth.reload_from_disk();
-            if let Some(existing) = auth
-                .devices()
-                .iter()
-                .find(|d| d.fingerprint.eq_ignore_ascii_case(&peer_fp))
-            {
-                existing.trusted
-            } else if ctx.is_paired_in_state_json(&peer_fp) {
-                let persist_trusted = auth.has_password();
-                if let Err(err) = auth.register_device(&peer_fp, device_name, persist_trusted) {
-                    eprintln!(
-                        "[piulink-companion] failed to persist migrated paired device {peer_fp}: {err:#}"
-                    );
-                }
-                persist_trusted
-            } else {
-                false
-            }
+            auth.has_password()
+                && auth
+                    .devices()
+                    .iter()
+                    .find(|d| d.fingerprint.eq_ignore_ascii_case(&peer_fp))
+                    .is_some_and(|existing| existing.trusted)
         };
         if already_trusted {
             ("Authorized", "trusted", Some(permit_hex))
@@ -936,7 +891,9 @@ fn handle_device_access_tls(
                 let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
                 if auth.verify_password(password) {
                     let _ = auth.clear_pending_approval_for_peer(&peer_fp);
-                    match auth.register_device(&peer_fp, device_name, true) {
+                    // Password verification authorizes this connection without granting
+                    // permanent trust; trust can only be enabled manually in Paired Devices.
+                    match auth.register_device(&peer_fp, device_name, false) {
                         Ok(()) => ("Authorized", "password", Some(permit_hex)),
                         Err(err) => {
                             eprintln!(
@@ -3332,11 +3289,13 @@ fn detect_preexisting_virtual_display(
     virtual_extension_active: bool,
     displays: &[CompanionDisplay],
     managed_vdd_active: bool,
-    vdd_enabled: bool,
+    _vdd_enabled: bool,
 ) -> bool {
+    // An idle-enabled MttVDD PnP device (SETDISPLAYCOUNT 0) is NOT an attached
+    // virtual desktop display; only treat it as preexisting when a virtual
+    // monitor is actually active or extension mode is explicitly on.
     virtual_extension_active
         || managed_vdd_active
-        || vdd_enabled
         || displays.iter().any(|d| d.is_virtual)
 }
 
@@ -4435,9 +4394,67 @@ mod tests {
             auth_ipc.lock().unwrap().pending_approval().is_none(),
             "successful password verification must clear pending approval for the same peer"
         );
+        assert!(
+            !auth_ipc
+                .lock()
+                .unwrap()
+                .devices()
+                .iter()
+                .find(|d| d.fingerprint == client_id2.fingerprint_sha256_upper)
+                .expect("password-authorized device should be registered")
+                .trusted,
+            "password verification must NOT auto-grant permanent trust"
+        );
         let resp_wait = wait_handle.join().unwrap();
         assert_eq!(resp_wait["status"], "Declined");
         srv_ipc.stop();
+
+        // 7. A removed device whose cert still exists in state.json must NOT be resurrected
+        // or auto-trusted on reconnect (neither on Marker 0x01 nor on mTLS HTTP).
+        let state_json_path = dir.join("state.json");
+        std::fs::write(
+            &state_json_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "root": {
+                    "uniqueid": "11111111-2222-3333-4444-555555555555",
+                    "named_devices": [{
+                        "uuid": "legacy-dev",
+                        "name": "Stale Android",
+                        "cert": client_id.cert_pem
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut auth_stale_inner =
+            DeviceAccessAuthority::open(dir.join("da-stale.json")).unwrap();
+        auth_stale_inner.set_password(None, "SecretPass123").unwrap();
+        let auth_stale = Arc::new(Mutex::new(auth_stale_inner));
+        let ctx_stale = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth_stale.clone())
+            .with_paired_state_path(state_json_path)
+            .with_tls_identity(&host_id);
+        assert!(
+            !ctx_stale.is_paired_peer(&client_id.fingerprint_sha256_upper),
+            "removed device in state.json must not be treated as paired/trusted"
+        );
+        let mut srv_stale = DisplayCompanionServer::start_with_context(
+            "127.0.0.1:0".parse().unwrap(),
+            ctx_stale,
+        )
+        .unwrap();
+        let resp_stale = send_device_access_tls_proof(
+            srv_stale.local_addr(),
+            &client_id,
+            &serde_json::json!({ "name": "Stale Android" }),
+        );
+        assert_eq!(resp_stale["status"], "PasswordRequired");
+        assert!(
+            auth_stale.lock().unwrap().devices().is_empty(),
+            "removed device must not be resurrected from state.json"
+        );
+        srv_stale.stop();
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4502,7 +4519,9 @@ mod tests {
             true,
             false
         ));
-        assert!(detect_preexisting_virtual_display(
+        // Idle-enabled MttVDD PnP driver with no attached virtual display must NOT
+        // be treated as a preexisting virtual monitor.
+        assert!(!detect_preexisting_virtual_display(
             false,
             std::slice::from_ref(&physical),
             false,

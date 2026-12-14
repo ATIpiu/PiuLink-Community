@@ -390,6 +390,55 @@ fn restore_saved_monitor_modes_impl(monitor_modes: &[SavedMonitorMode]) -> bool 
     any_changed
 }
 
+/// Collects deduplicated (case-insensitive) non-empty hardware monitor paths that should be
+/// online before restoring modes, primary monitor, and DPI scales.
+pub(crate) fn expected_restore_monitor_paths<'a>(entry: &'a DisplayRecoveryEntry) -> Vec<&'a str> {
+    fn push_unique<'a>(out: &mut Vec<&'a str>, raw: &'a str) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed);
+        }
+    }
+    let mut expected_paths: Vec<&'a str> = Vec::new();
+    if let Some(ref p) = entry.primary_monitor_path {
+        push_unique(&mut expected_paths, p);
+    }
+    for (p, _) in &entry.monitor_scales {
+        push_unique(&mut expected_paths, p);
+    }
+    for m in &entry.monitor_modes {
+        push_unique(&mut expected_paths, &m.monitor_device_path);
+    }
+    expected_paths
+}
+
+/// Returns `true` when restoring from a `DisplayRecoveryEntry` should tear down / disable
+/// the managed virtual display (never tearing down a pre-existing virtual display).
+pub(crate) fn should_teardown_vdd_on_journal_restore(entry: &DisplayRecoveryEntry) -> bool {
+    if entry.virtual_was_preexisting || entry.vdd_initially_enabled == Some(true) {
+        return false;
+    }
+    entry.vdd_initially_enabled == Some(false)
+        || (entry.vdd_initially_enabled.is_none()
+            && (entry.virtual_display_active || entry.super_screen_active))
+}
+
+/// Returns `true` when `restore_primary_scales_and_windows` should run a late-settle
+/// verification pass after Windows PnP / UMDF VDD teardown finishes.
+pub(crate) fn should_run_late_settle_pass(entry: &DisplayRecoveryEntry) -> bool {
+    entry.primary_monitor_path.is_some()
+        || !entry.monitor_scales.is_empty()
+        || !entry.monitor_modes.is_empty()
+        || !entry.display_scales.is_empty()
+        || !entry.physical_displays.is_empty()
+}
+
+/// Returns `true` when a virtual display is actually active on the desktop (attached in
+/// `displays`), rather than merely having the MttVDD PnP device enabled with 0 active outputs.
+pub(crate) fn detect_active_virtual_display(displays: &[CompanionDisplay]) -> bool {
+    displays.iter().any(|d| d.is_virtual)
+}
+
 /// Restores saved physical monitor modes (resolution + refresh rate), primary monitor,
 /// per-monitor DPI scales, and window placements from a `DisplayRecoveryEntry` after
 /// physical displays are online.
@@ -397,28 +446,31 @@ fn restore_saved_monitor_modes_impl(monitor_modes: &[SavedMonitorMode]) -> bool 
 pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usize, bool) {
     #[cfg(windows)]
     {
+        let ensure_physical_online = || {
+            if entry.virtual_was_preexisting {
+                let _ = activate_physical_displays_keeping_virtual();
+            } else {
+                let _ = restore_available_physical_displays();
+            }
+        };
+
         // Wait up to 4.5s for waking DisplayPort / high-refresh monitors (e.g. 4K 160Hz)
         // to reappear in QDC_ONLY_ACTIVE_PATHS after Super Screen / UMDF MttVDD teardown.
-        let mut expected_paths: Vec<&str> = Vec::new();
-        if let Some(ref p) = entry.primary_monitor_path {
-            if !p.trim().is_empty() {
-                expected_paths.push(p.as_str());
-            }
-        }
-        for (p, _) in &entry.monitor_scales {
-            if !p.trim().is_empty()
-                && !expected_paths.iter().any(|e| e.eq_ignore_ascii_case(p))
-            {
-                expected_paths.push(p.as_str());
-            }
-        }
+        // If a physical monitor wakes up in QDC_ALL_PATHS but Windows leaves it inactive,
+        // re-activate physical displays so it actually joins QDC_ONLY_ACTIVE_PATHS.
+        let expected_paths = expected_restore_monitor_paths(entry);
         if !expected_paths.is_empty() {
-            for _ in 0..18 {
+            for attempt in 0..18 {
                 let all_online = expected_paths.iter().all(|p| {
                     win32_dc::windows_name_for_monitor_path_impl(p).is_some()
                 });
                 if all_online {
                     break;
+                }
+                if win32_dc::has_inactive_available_physical_target_impl()
+                    || (attempt > 0 && attempt % 4 == 0)
+                {
+                    ensure_physical_online();
                 }
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
@@ -488,10 +540,22 @@ pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usiz
         apply_scales();
 
         // Late-settle verification pass: Windows PnP / UMDF VDD crash recovery often
-        // finishes 1~2s after stream teardown and can revert primary or DPI scale.
+        // finishes 1~2s after stream teardown and can revert resolution, primary, or DPI scale.
         // Re-verify once after 1.5s and re-apply if anything drifted.
-        if entry.primary_monitor_path.is_some() || !entry.monitor_scales.is_empty() {
+        if should_run_late_settle_pass(entry) {
             std::thread::sleep(std::time::Duration::from_millis(1500));
+            if !expected_paths.is_empty()
+                && expected_paths
+                    .iter()
+                    .any(|p| win32_dc::windows_name_for_monitor_path_impl(p).is_none())
+                && win32_dc::has_inactive_available_physical_target_impl()
+            {
+                ensure_physical_online();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            if !entry.monitor_modes.is_empty() {
+                let _ = restore_saved_monitor_modes_impl(&entry.monitor_modes);
+            }
             if apply_primary() {
                 primary_restored = true;
             }
@@ -513,11 +577,23 @@ pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usiz
 pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> (usize, bool) {
     #[cfg(windows)]
     {
-        let physical_restored = restore_available_physical_displays();
-        if !entry.virtual_was_preexisting
-            && entry.vdd_initially_enabled == Some(false)
-            && has_known_physical_display()
-        {
+        let mut physical_restored = restore_available_physical_displays();
+        // Wait briefly for sleeping DisplayPort monitors to wake before checking whether a
+        // physical display is online (avoids skipping VDD teardown when all physical monitors
+        // are waking up from Super Screen).
+        if !has_known_physical_display() {
+            for _ in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if restore_available_physical_displays() {
+                    physical_restored = true;
+                }
+                if has_known_physical_display() {
+                    break;
+                }
+            }
+        }
+
+        if should_teardown_vdd_on_journal_restore(entry) && has_known_physical_display() {
             let via_admin = crate::stream_admin::virtual_display_disable(None).is_ok();
             if !via_admin || has_available_mttvdd_target() {
                 let _ = set_vdd_monitor_count(0);
@@ -530,6 +606,13 @@ pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> (usize, bool)
             }
             // Wait for Windows PnP topology reload after disabling MttVDD before restoring primary & DPI scales.
             std::thread::sleep(std::time::Duration::from_millis(600));
+            // Ensure no virtual path remains attached to the active desktop if pnputil lacked elevation.
+            if enumerate_displays().iter().any(|d| d.is_virtual) {
+                if restore_available_physical_displays() {
+                    physical_restored = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
         } else if physical_restored {
             std::thread::sleep(std::time::Duration::from_millis(350));
         }
@@ -629,7 +712,11 @@ pub fn apply_display_selection(
                 wants_managed_vdd || req.enable_virtual_display.unwrap_or(false),
                 placements,
                 if vdd_before.installed {
-                    Some(if wants_managed_vdd { false } else { vdd_before.enabled })
+                    Some(if wants_managed_vdd {
+                        false
+                    } else {
+                        detect_active_virtual_display(&displays)
+                    })
                 } else {
                     None
                 },
@@ -1548,7 +1635,7 @@ pub fn enter_super_screen_with_preexisting(
     let displays_before = enumerate_displays();
     let vdd_before = inspect_vdd(None);
     let virtual_was_preexisting = virtual_was_preexisting_override
-        .unwrap_or_else(|| displays_before.iter().any(|d| d.is_virtual) || vdd_before.enabled);
+        .unwrap_or_else(|| detect_active_virtual_display(&displays_before));
 
     if let Some(j) = journal {
         if j.load_pending().is_none() {
@@ -1784,6 +1871,10 @@ pub fn teardown_virtual_display(host_fp: Option<&str>) -> bool {
             let _ = set_vdd_enabled(false);
         }
         std::thread::sleep(std::time::Duration::from_millis(350));
+        if enumerate_displays().iter().any(|d| d.is_virtual) {
+            let _ = restore_available_physical_displays();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
         !has_available_mttvdd_target()
             || !enumerate_displays().iter().any(|d| d.is_virtual)
     }
@@ -2659,6 +2750,31 @@ mod win32_dc {
         rc == 0
     }
 
+    pub fn has_inactive_available_physical_target_impl() -> bool {
+        let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
+            return false;
+        };
+        let active_target_paths: Vec<String> = read_topology(QDC_ONLY_ACTIVE_PATHS)
+            .map(|(paths, _)| {
+                paths
+                    .iter()
+                    .map(|p| get_target_names(p).1)
+                    .filter(|s| !s.trim().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        all_paths.iter().any(|p| {
+            if p.target.target_available == 0 || !is_known_physical_path(p) {
+                return false;
+            }
+            let (_, dev_path) = get_target_names(p);
+            !dev_path.trim().is_empty()
+                && !active_target_paths
+                    .iter()
+                    .any(|active| active.eq_ignore_ascii_case(&dev_path))
+        })
+    }
+
     pub fn restore_available_physical_displays_impl() -> bool {
         let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
             .map(|(paths, _)| paths)
@@ -3260,5 +3376,147 @@ mod tests {
             ..saved
         };
         assert!(mode_already_matches(3840, 2160, 144, &any_hz));
+    }
+
+    #[test]
+    fn restore_helpers_cover_monitor_modes_vdd_teardown_and_late_settle() {
+        let base_entry = DisplayRecoveryEntry {
+            session_id: uuid::Uuid::new_v4(),
+            started_at: "2026-12-14T00:00:00Z".to_string(),
+            physical_displays: vec![],
+            virtual_display_active: false,
+            window_placements: vec![],
+            vdd_initially_enabled: None,
+            display_scales: vec![],
+            super_screen_active: false,
+            virtual_was_preexisting: false,
+            primary_monitor_path: None,
+            monitor_scales: vec![],
+            monitor_modes: vec![],
+        };
+
+        // Empty entry -> no expected paths, no late-settle pass, no VDD teardown.
+        assert!(expected_restore_monitor_paths(&base_entry).is_empty());
+        assert!(!should_run_late_settle_pass(&base_entry));
+        assert!(!should_teardown_vdd_on_journal_restore(&base_entry));
+
+        // Expected paths deduplicate case-insensitively across primary, scales, and modes.
+        let entry_with_modes = DisplayRecoveryEntry {
+            primary_monitor_path: Some(r"\\?\DISPLAY#HKC2727#1".to_string()),
+            monitor_scales: vec![
+                (r"\\?\display#hkc2727#1".to_string(), 150),
+                ("  ".to_string(), 100),
+            ],
+            monitor_modes: vec![
+                SavedMonitorMode {
+                    monitor_device_path: r"\\?\DISPLAY#HKC2727#1".to_string(),
+                    windows_name: r"\\.\DISPLAY2".to_string(),
+                    width: 3840,
+                    height: 2160,
+                    refresh_rate: 160,
+                },
+                SavedMonitorMode {
+                    monitor_device_path: r"\\?\DISPLAY#SKG2770#1".to_string(),
+                    windows_name: r"\\.\DISPLAY1".to_string(),
+                    width: 2560,
+                    height: 1440,
+                    refresh_rate: 60,
+                },
+            ],
+            ..base_entry.clone()
+        };
+        let paths = expected_restore_monitor_paths(&entry_with_modes);
+        assert_eq!(
+            paths,
+            vec![r"\\?\DISPLAY#HKC2727#1", r"\\?\DISPLAY#SKG2770#1"]
+        );
+        assert!(should_run_late_settle_pass(&entry_with_modes));
+
+        // Entry with only monitor_modes (no primary_monitor_path/monitor_scales) still runs late-settle.
+        let modes_only = DisplayRecoveryEntry {
+            monitor_modes: vec![SavedMonitorMode {
+                monitor_device_path: r"\\?\DISPLAY#HKC2727#1".to_string(),
+                windows_name: r"\\.\DISPLAY2".to_string(),
+                width: 3840,
+                height: 2160,
+                refresh_rate: 160,
+            }],
+            ..base_entry.clone()
+        };
+        assert!(should_run_late_settle_pass(&modes_only));
+
+        // VDD teardown decision respects preexisting flag and handles vdd_initially_enabled == None.
+        let pre = DisplayRecoveryEntry {
+            virtual_was_preexisting: true,
+            vdd_initially_enabled: Some(false),
+            super_screen_active: true,
+            ..base_entry.clone()
+        };
+        assert!(!should_teardown_vdd_on_journal_restore(&pre));
+
+        let init_enabled = DisplayRecoveryEntry {
+            vdd_initially_enabled: Some(true),
+            super_screen_active: true,
+            ..base_entry.clone()
+        };
+        assert!(!should_teardown_vdd_on_journal_restore(&init_enabled));
+
+        let init_disabled = DisplayRecoveryEntry {
+            vdd_initially_enabled: Some(false),
+            ..base_entry.clone()
+        };
+        assert!(should_teardown_vdd_on_journal_restore(&init_disabled));
+
+        let super_screen_no_vdd_flag = DisplayRecoveryEntry {
+            super_screen_active: true,
+            ..base_entry.clone()
+        };
+        assert!(should_teardown_vdd_on_journal_restore(&super_screen_no_vdd_flag));
+
+        let virtual_active_no_vdd_flag = DisplayRecoveryEntry {
+            virtual_display_active: true,
+            ..base_entry
+        };
+        assert!(should_teardown_vdd_on_journal_restore(&virtual_active_no_vdd_flag));
+
+        // Active virtual display detection only triggers when a virtual display is actually attached.
+        let phys_only = vec![CompanionDisplay {
+            capture_index: 0,
+            device_id: "phys-1".to_string(),
+            name: "G27M7Pro".to_string(),
+            windows_name: r"\\.\DISPLAY2".to_string(),
+            session_output_key: None,
+            width: 3840,
+            height: 2160,
+            refresh_rate: 160,
+            is_primary: true,
+            is_selected: false,
+            is_virtual: false,
+            bounds: None,
+            modes: vec![],
+            scale_percent: Some(150),
+            scale_options: vec![],
+        }];
+        assert!(!detect_active_virtual_display(&phys_only));
+
+        let mut with_virt = phys_only;
+        with_virt.push(CompanionDisplay {
+            capture_index: 1,
+            device_id: "vdd-1".to_string(),
+            name: "VDD by MTT".to_string(),
+            windows_name: r"\\.\DISPLAY3".to_string(),
+            session_output_key: None,
+            width: 1920,
+            height: 1080,
+            refresh_rate: 60,
+            is_primary: false,
+            is_selected: false,
+            is_virtual: true,
+            bounds: None,
+            modes: vec![],
+            scale_percent: Some(100),
+            scale_options: vec![],
+        });
+        assert!(detect_active_virtual_display(&with_virt));
     }
 }

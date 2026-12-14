@@ -5409,6 +5409,7 @@ fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> Element {
     let err = s.new_addr_error.clone();
     let busy = s.busy;
     let qr_busy = s.qr_import_busy;
+    let status_text = s.connection_text.clone();
     drop(s);
 
     let can_submit = match tab {
@@ -5476,7 +5477,12 @@ fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> Element {
                         return;
                     }
                     let final_name = derive_device_name(&name_raw, &combined);
-                    spawn_action(state, Action::Save(final_name, combined), "正在保存连接…");
+                    let status_msg = if cur_tab == NewConnTab::Invite || combined.contains("://") {
+                        "正在解析邀请并连接主机…"
+                    } else {
+                        "正在验证并连接主机…"
+                    };
+                    spawn_action(state, Action::Save(final_name, combined), status_msg);
                 },
                 if tab == NewConnTab::Invite {
                     div { class: "p-invite-box",
@@ -5554,9 +5560,13 @@ fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> Element {
                                 let _ = tx.send(event);
                             });
                         },
-                        Icon { kind: IconKind::ImagePlus, size: 17 }
+                        Icon {
+                            kind: if qr_busy { IconKind::LoaderCircle } else { IconKind::ImagePlus },
+                            size: 17,
+                            class: if qr_busy { "p-spinner".to_string() } else { String::new() },
+                        }
                         span {
-                            strong { "导入二维码图片" }
+                            strong { if qr_busy { "正在识别二维码…" } else { "导入二维码图片" } }
                             small { "从本地 PNG / JPEG / BMP 识别 PiuLink 邀请" }
                         }
                         Icon { kind: IconKind::ChevronRight, size: 16 }
@@ -5653,6 +5663,18 @@ fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> Element {
                         }
                     }
                 }
+                if busy {
+                    div { class: "p-auth-status-pill", role: "status", style: "margin-top: 10px;",
+                        Icon { kind: IconKind::LoaderCircle, size: 16, class: "p-spinner" }
+                        span {
+                            if status_text.is_empty() {
+                                "正在连接主机…"
+                            } else {
+                                "{status_text}"
+                            }
+                        }
+                    }
+                }
                 if !err.is_empty() {
                     p { class: "p-form-error", role: "alert", "{err}" }
                 }
@@ -5662,17 +5684,28 @@ fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> Element {
             button {
                 r#type: "button",
                 class: "p-btn p-secondary",
-                onclick: move |_| { state.write().modal = ModalKind::None; },
-                "取消"
+                onclick: move |_| {
+                    let mut st = state.write();
+                    if st.busy {
+                        if let Some(cancel) = st.active_cancel.take() {
+                            cancel.store(true, Ordering::SeqCst);
+                        }
+                        st.busy = false;
+                        st.connection_text.clear();
+                    }
+                    st.modal = ModalKind::None;
+                },
+                if busy { "取消连接" } else { "取消" }
             }
             button {
                 r#type: "submit",
                 form: "p-new-form",
                 class: "p-btn p-primary",
                 disabled: !can_submit,
-                title: String::from(if busy { "正在验证，请稍候" } else if !can_submit { "请填写完整的设备名称和地址或邀请链接" } else { "" }),
+                title: String::from(if busy { "正在连接，请稍候" } else if !can_submit { "请填写完整的设备名称和地址或邀请链接" } else { "" }),
                 if busy {
-                    "正在验证…"
+                    Icon { kind: IconKind::LoaderCircle, size: 15, class: "p-spinner" }
+                    span { "正在连接…" }
                 } else if tab == NewConnTab::Invite {
                     "继续"
                 } else {

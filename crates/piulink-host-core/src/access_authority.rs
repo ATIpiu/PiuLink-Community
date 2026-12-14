@@ -345,6 +345,9 @@ impl DeviceAccessAuthority {
         self.state.password_salt = None;
         self.state.password_hash = None;
         self.session_password = None;
+        for dev in &mut self.state.devices {
+            dev.trusted = false;
+        }
         self.persist()
     }
 
@@ -575,13 +578,70 @@ impl DeviceAccessAuthority {
 
     pub fn remove_device(&mut self, fingerprint: &str) -> Result<DeviceOutcome> {
         let before = self.state.devices.len();
-        self.state.devices.retain(|d| d.fingerprint != fingerprint);
-        if self.state.devices.len() == before {
-            return Ok(DeviceOutcome::Declined);
+        self.state
+            .devices
+            .retain(|d| !d.fingerprint.eq_ignore_ascii_case(fingerprint));
+        let removed_from_authority = self.state.devices.len() != before;
+        if removed_from_authority {
+            self.persist()?;
         }
-        self.persist()?;
-        Ok(DeviceOutcome::Changed)
+        let removed_from_state_json = self
+            .path
+            .parent()
+            .map(|dir| prune_paired_state_json(&dir.join("state.json"), fingerprint))
+            .transpose()?
+            .unwrap_or(false);
+        if removed_from_authority || removed_from_state_json {
+            Ok(DeviceOutcome::Changed)
+        } else {
+            Ok(DeviceOutcome::Declined)
+        }
     }
+}
+
+/// Removes any client certificate matching `fingerprint` (by SHA-256 of DER cert
+/// or SHA-256 of SPKI) from sibling `state.json` (`root.named_devices`).
+fn prune_paired_state_json(state_json_path: &std::path::Path, fingerprint: &str) -> Result<bool> {
+    if !state_json_path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(state_json_path)?;
+    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(false);
+    };
+    let Some(devices) = json
+        .get_mut("root")
+        .and_then(|r| r.get_mut("named_devices"))
+        .and_then(|d| d.as_array_mut())
+    else {
+        return Ok(false);
+    };
+    let before = devices.len();
+    devices.retain(|dev| {
+        let Some(pem) = dev.get("cert").and_then(|c| c.as_str()) else {
+            return true;
+        };
+        let mut cursor = std::io::Cursor::new(pem.as_bytes());
+        let Some(Ok(cert)) = rustls_pemfile::certs(&mut cursor).next() else {
+            return true;
+        };
+        let cert_fp = crate::tls_identity::compute_cert_sha256_upper(&cert);
+        if cert_fp.eq_ignore_ascii_case(fingerprint) {
+            return false;
+        }
+        if let Ok(spki_fp) = crate::tls_identity::compute_spki_sha256_upper(&cert) {
+            if spki_fp.eq_ignore_ascii_case(fingerprint) {
+                return false;
+            }
+        }
+        true
+    });
+    if devices.len() == before {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec_pretty(&json)?;
+    atomic_write(state_json_path, &bytes)?;
+    Ok(true)
 }
 
 fn read_stream_host_unique_id(state_json_path: &std::path::Path) -> Option<Uuid> {
@@ -899,5 +959,50 @@ mod tests {
                 "AB".repeat(32)
             )
         );
+    }
+
+    #[test]
+    fn remove_device_cleans_both_authority_and_sibling_state_json() {
+        let path = temp_path("remove-state-json");
+        let dir = path.parent().unwrap();
+        let client_a = crate::tls_identity::HostTlsIdentity::generate().unwrap();
+        let client_b = crate::tls_identity::HostTlsIdentity::generate().unwrap();
+
+        let state_json_path = dir.join("state.json");
+        fs::write(
+            &state_json_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "root": {
+                    "uniqueid": "11111111-2222-3333-4444-555555555555",
+                    "named_devices": [
+                        { "uuid": "dev-a", "name": "Phone A", "cert": client_a.cert_pem },
+                        { "uuid": "dev-b", "name": "Phone B", "cert": client_b.cert_pem }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut auth = DeviceAccessAuthority::open(path.clone()).unwrap();
+        auth.register_device(&client_a.fingerprint_sha256_upper, "Phone A", true)
+            .unwrap();
+        auth.register_device(&client_b.fingerprint_sha256_upper, "Phone B", false)
+            .unwrap();
+
+        let outcome = auth
+            .remove_device(&client_a.fingerprint_sha256_upper)
+            .unwrap();
+        assert_eq!(outcome, DeviceOutcome::Changed);
+        assert_eq!(auth.devices().len(), 1);
+        assert_eq!(auth.devices()[0].fingerprint, client_b.fingerprint_sha256_upper);
+
+        let state_after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_json_path).unwrap()).unwrap();
+        let named = state_after["root"]["named_devices"].as_array().unwrap();
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0]["uuid"], "dev-b");
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

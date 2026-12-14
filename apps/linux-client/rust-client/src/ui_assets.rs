@@ -325,6 +325,10 @@ pub fn render_app_html(
         <input id="host-port" class="pl-input" type="number" value="48989" placeholder="HTTP 端口 (默认 48989)" />
         <input id="host-mac" class="pl-input" placeholder="MAC 地址 (可选，用于 WoL)" />
       </div>
+      <div id="add-host-status" class="pl-status-pill" style="display:none;margin-top:10px;">
+        <span class="pl-spinner" aria-hidden="true"></span>
+        <span id="add-host-status-text">正在保存主机…</span>
+      </div>
       <div class="pl-actions" style="margin-top:14px;justify-content:flex-end;">
         <button id="btn-cancel-add-host" class="p-btn" type="button" data-i18n="cancel">取消</button>
         <button id="btn-submit-add-host" class="p-btn p-primary" type="button" data-i18n="save">保存</button>
@@ -340,6 +344,10 @@ pub fn render_app_html(
         <input id="invite-name" class="pl-input" placeholder="设备备注名 (可选)" />
         <textarea id="invite-url" class="pl-input" rows="3" placeholder="https://atipiu.org:8443/piulink/join#..."></textarea>
       </div>
+      <div id="invite-status" class="pl-status-pill" style="display:none;margin-top:10px;">
+        <span class="pl-spinner" aria-hidden="true"></span>
+        <span id="invite-status-text">正在解析邀请链接…</span>
+      </div>
       <div class="pl-actions" style="margin-top:14px;justify-content:flex-end;">
         <button id="btn-cancel-invite" class="p-btn" type="button" data-i18n="cancel">取消</button>
         <button id="btn-submit-invite" class="p-btn p-primary" type="button" data-i18n="parseAndSave">解析并添加</button>
@@ -351,7 +359,8 @@ pub fn render_app_html(
   <div id="modal-authorize" class="pl-modal" style="display:none;">
     <div class="pl-modal-card pl-card">
       <h2 data-i18n="authModalTitle">主机连接授权</h2>
-      <div id="auth-waiting-banner" class="pl-list-row" style="margin:8px 0 10px;">
+      <div id="auth-waiting-banner" class="pl-status-pill" style="margin:8px 0 10px;">
+        <span class="pl-spinner" aria-hidden="true"></span>
         <strong id="auth-waiting-title" data-i18n="authWaitingTitle">正在等待主机确认…</strong>
       </div>
       <p id="auth-modal-hint" class="pl-muted" style="margin:6px 0 12px;">正在等待主机确认，也可以直接输入连接密码完成授权（连续错误 3 次将中止连接）。</p>
@@ -586,11 +595,25 @@ pub fn render_app_html(
       if (password !== undefined && password !== null) {{
         // Concurrent password verification while approval may be pending
         const gen = AUTH_FLOW_GEN;
-        const res = await api('hosts/authorize', {{
-          uuid,
-          password,
-          requestApproval: false
-        }});
+        const pwdBtn = document.getElementById('btn-submit-auth-password');
+        const origLabel = pwdBtn ? pwdBtn.textContent : '';
+        if (pwdBtn) {{
+          pwdBtn.disabled = true;
+          pwdBtn.textContent = isZh ? '正在验证密码…' : 'Verifying password…';
+        }}
+        let res;
+        try {{
+          res = await api('hosts/authorize', {{
+            uuid,
+            password,
+            requestApproval: false
+          }});
+        }} finally {{
+          if (pwdBtn) {{
+            pwdBtn.disabled = false;
+            pwdBtn.textContent = origLabel;
+          }}
+        }}
         if (gen !== AUTH_FLOW_GEN) return res;
         if (res.readyForAppList) {{
           closeAuthModal();
@@ -629,7 +652,7 @@ pub fn render_app_html(
       PENDING_AUTH_UUID = uuid;
       AUTH_WRONG_PW_ATTEMPTS = 0;
       const waitingBanner = document.getElementById('auth-waiting-banner');
-      if (waitingBanner) waitingBanner.style.display = 'block';
+      if (waitingBanner) waitingBanner.style.display = 'flex';
       document.getElementById('auth-waiting-title').textContent = isZh
         ? '正在等待主机确认…'
         : 'Waiting for host approval…';
@@ -969,6 +992,14 @@ pub fn render_app_html(
       document.getElementById('modal-add-host').style.display = 'none';
     }});
     document.getElementById('btn-submit-add-host').addEventListener('click', async () => {{
+      const btn = document.getElementById('btn-submit-add-host');
+      const statusEl = document.getElementById('add-host-status');
+      const statusText = document.getElementById('add-host-status-text');
+      const isZh = CURRENT_LANG.startsWith('zh');
+      if (btn.disabled) return;
+      btn.disabled = true;
+      if (statusText) statusText.textContent = isZh ? '正在保存并连接主机…' : 'Saving host…';
+      if (statusEl) statusEl.style.display = 'flex';
       try {{
         await api('hosts/save', {{
           name: document.getElementById('host-name').value.trim(),
@@ -980,6 +1011,10 @@ pub fn render_app_html(
         toast('Host saved');
         await refreshHosts();
       }} catch (e) {{ toast(e.message, true); }}
+      finally {{
+        btn.disabled = false;
+        if (statusEl) statusEl.style.display = 'none';
+      }}
     }});
 
     document.getElementById('btn-open-invite').addEventListener('click', () => {{
@@ -989,6 +1024,14 @@ pub fn render_app_html(
       document.getElementById('modal-invite').style.display = 'none';
     }});
     document.getElementById('btn-submit-invite').addEventListener('click', async () => {{
+      const btn = document.getElementById('btn-submit-invite');
+      const statusEl = document.getElementById('invite-status');
+      const statusText = document.getElementById('invite-status-text');
+      const isZh = CURRENT_LANG.startsWith('zh');
+      if (btn.disabled) return;
+      btn.disabled = true;
+      if (statusText) statusText.textContent = isZh ? '正在解析邀请链接并添加主机…' : 'Resolving invite link…';
+      if (statusEl) statusEl.style.display = 'flex';
       try {{
         await api('hosts/import-invite', {{
           name: document.getElementById('invite-name').value.trim(),
@@ -998,6 +1041,10 @@ pub fn render_app_html(
         toast('Invite imported');
         await refreshHosts();
       }} catch (e) {{ toast(e.message, true); }}
+      finally {{
+        btn.disabled = false;
+        if (statusEl) statusEl.style.display = 'none';
+      }}
     }});
 
     document.getElementById('btn-close-detail').addEventListener('click', () => {{
@@ -1497,6 +1544,20 @@ pub fn base_theme_css_bytes() -> usize {
 }
 
 const LINUX_SHELL_CSS: &str = r#"
+@keyframes pl-spin { to { transform: rotate(360deg); } }
+.pl-spinner {
+  width: 15px; height: 15px; flex-shrink: 0;
+  border: 2px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; display: inline-block;
+  animation: pl-spin 0.75s linear infinite;
+}
+.pl-status-pill {
+  display: flex; align-items: center; gap: 9px;
+  padding: 10px 12px; border-radius: 12px;
+  background: var(--piu-glass-soft, rgba(59,130,246,0.10));
+  border: 1px solid var(--piu-glass-edge, rgba(59,130,246,0.22));
+  font-size: 13px; color: var(--ink, #141923);
+}
 * { box-sizing: border-box; }
 html, body {
   margin: 0; padding: 0; height: 100%;
