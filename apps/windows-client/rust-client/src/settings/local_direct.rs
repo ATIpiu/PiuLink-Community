@@ -1,4 +1,7 @@
 use super::access::{AuthorizedDevice, Command, DeviceAction, DeviceOutcome, LanguageOption, Languages, State};
+use piulink_host_core::access_authority::DeviceAccessAuthority;
+use piulink_host_core::direct_invite::DirectInviteRunner;
+use piulink_host_core::invite_bridge::PreloginInviteBridge;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -8,6 +11,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 use std::ptr::null_mut;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{
@@ -71,16 +75,16 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
             save_tray_prefs(&prefs)?;
             Ok(build_state())
         }
-        Command::Enable | Command::Rotate => {
-            update_prelogin_invite(|inv| {
-                inv.enabled = true;
-            })?;
+        Command::Enable => {
+            ensure_invite_link(false)?;
+            Ok(build_state())
+        }
+        Command::Rotate => {
+            ensure_invite_link(true)?;
             Ok(build_state())
         }
         Command::Disable | Command::Approve(_) => {
-            update_prelogin_invite(|inv| {
-                inv.enabled = false;
-            })?;
+            disable_invite_link()?;
             Ok(build_state())
         }
         Command::SetHostPref { name, value } => {
@@ -293,29 +297,82 @@ fn update_devices_json(f: impl FnOnce(&mut Value) -> Result<(), String>) -> Resu
     fs::write(&path, encoded).map_err(|e| format!("保存设备配置失败：{e}"))
 }
 
+static AUTHORITY: OnceLock<Arc<Mutex<DeviceAccessAuthority>>> = OnceLock::new();
+static INVITE_RUNNER: OnceLock<Mutex<Option<DirectInviteRunner>>> = OnceLock::new();
+
+fn shared_authority() -> Result<Arc<Mutex<DeviceAccessAuthority>>, String> {
+    if let Some(auth) = AUTHORITY.get() {
+        return Ok(auth.clone());
+    }
+    let loaded = DeviceAccessAuthority::open_default()
+        .map_err(|e| format!("初始化本机邀请凭据失败：{e}"))?;
+    let arc = Arc::new(Mutex::new(loaded));
+    let _ = AUTHORITY.set(arc.clone());
+    Ok(AUTHORITY.get().cloned().unwrap_or(arc))
+}
+
+fn ensure_invite_runner_started(authority: &Arc<Mutex<DeviceAccessAuthority>>) {
+    let runner_lock = INVITE_RUNNER.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = runner_lock.lock() {
+        if guard.is_none() {
+            let Some(root_dir) = local_piulink_dir().map(|d| d.join("RustHost")) else {
+                return;
+            };
+            let direct_exe = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent()?.parent().map(|r| r.join("PiuLink Host").join("piulink-direct.exe")))
+                .unwrap_or_else(|| PathBuf::from("piulink-direct.exe"));
+            *guard = Some(DirectInviteRunner::spawn(
+                authority.clone(),
+                root_dir,
+                direct_exe,
+            ));
+        }
+    }
+}
+
+fn publish_authority_invite(authority: &DeviceAccessAuthority) {
+    let Some(path) = prelogin_invite_path() else {
+        return;
+    };
+    let bridge = PreloginInviteBridge::new(path);
+    let _ = bridge.publish(
+        &authority.host_id().to_string(),
+        authority.host_fingerprint(),
+        authority.invite_link(),
+    );
+}
+
+fn ensure_invite_link(rotate: bool) -> Result<(), String> {
+    let arc = shared_authority()?;
+    {
+        let mut guard = arc.lock().map_err(|_| "邀请状态锁异常。".to_string())?;
+        if rotate {
+            guard.rotate_invite()
+        } else {
+            guard.enable_invite()
+        }
+        .map_err(|e| format!("生成邀请链接失败：{e}"))?;
+        publish_authority_invite(&guard);
+    }
+    ensure_invite_runner_started(&arc);
+    Ok(())
+}
+
+fn disable_invite_link() -> Result<(), String> {
+    let arc = shared_authority()?;
+    let mut guard = arc.lock().map_err(|_| "邀请状态锁异常。".to_string())?;
+    guard
+        .disable_invite()
+        .map_err(|e| format!("关闭邀请失败：{e}"))?;
+    publish_authority_invite(&guard);
+    Ok(())
+}
+
 fn read_prelogin_invite() -> Option<PreloginInviteFile> {
     let path = prelogin_invite_path()?;
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
-}
-
-fn update_prelogin_invite(f: impl FnOnce(&mut PreloginInviteFile)) -> Result<(), String> {
-    let Some(path) = prelogin_invite_path() else {
-        return Ok(());
-    };
-    let mut inv = read_prelogin_invite().unwrap_or(PreloginInviteFile {
-        enabled: false,
-        host_id: None,
-        host_fingerprint: None,
-        invite_link: None,
-        updated_at: None,
-    });
-    f(&mut inv);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
-    }
-    let body = serde_json::to_string_pretty(&inv).map_err(|e| format!("序列化失败：{e}"))?;
-    fs::write(path, body).map_err(|e| format!("保存邀请配置失败：{e}"))
 }
 
 fn load_tray_prefs() -> TrayPrefs {
