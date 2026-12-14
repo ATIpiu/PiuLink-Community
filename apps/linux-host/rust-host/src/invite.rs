@@ -88,6 +88,92 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn encode_upper_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02X}");
+    }
+    out
+}
+
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {
+    let s = hex.trim();
+    if s.is_empty() || s.len() % 2 != 0 {
+        bail!("invalid hex length");
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| anyhow::anyhow!("invalid hex digit"))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| anyhow::anyhow!("invalid hex digit"))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let digest = outer.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Derives the 64-char uppercase hex Device Access invitation secret from `owner_token` and `host_id`,
+/// matching `packages/rendezvous/HostInvite.cs:WithDeviceAccess`:
+/// `HMAC-SHA256(hex_decode(owner_token), "piulink-device-invite-v1\n{hostId:D}")`.
+pub fn compute_invite_access_secret(owner_token: &str, host_id: &str) -> Result<String> {
+    let parsed_id = Uuid::parse_str(host_id.trim())
+        .with_context(|| format!("invalid UUID host ID for invite secret: {host_id}"))?;
+    let host_id_d = parsed_id.hyphenated().to_string();
+    let key = decode_hex_bytes(owner_token).context("decode invite owner_token hex")?;
+    let message = format!("piulink-device-invite-v1\n{host_id_d}");
+    let mac = hmac_sha256(&key, message.as_bytes());
+    Ok(encode_upper_hex(&mac))
+}
+
+/// Constant-time comparison of a client-supplied invitation secret against the active host invite.
+pub fn verify_invite_access_secret(provided: &str, owner_token: &str, host_id: &str) -> bool {
+    let provided = provided.trim();
+    if provided.len() != 64 || !provided.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(expected) = compute_invite_access_secret(owner_token, host_id) else {
+        return false;
+    };
+    let a = provided.to_ascii_uppercase();
+    let mut diff = 0u8;
+    for (x, y) in a.as_bytes().iter().zip(expected.as_bytes().iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Formats an invite link compatible with `packages/rendezvous/HostInvite.cs`:
 /// `<serviceBase>join#<sha256_lower_hex("{owner}\n{hostId}")>.<hostId_uuid_D>`.
 pub fn format_invite_link(
@@ -109,11 +195,16 @@ pub struct InviteManager;
 impl InviteManager {
     pub fn status(store: &HostStateStore) -> InviteStatusReport {
         let data = store.data();
+        let has_password = data.access_password_sha256.is_some();
+        let active = has_password
+            && data.allow_public_direct
+            && data.invite.enabled
+            && data.invite.owner_token.is_some();
         InviteStatusReport {
-            enabled: data.allow_public_direct && data.invite.enabled && data.invite.owner_token.is_some(),
-            allow_public_direct: data.allow_public_direct,
+            enabled: active,
+            allow_public_direct: has_password && data.allow_public_direct,
             service_url: data.invite.service_url.clone(),
-            link: if data.allow_public_direct && data.invite.enabled {
+            link: if active {
                 data.invite.last_link.clone()
             } else {
                 None
@@ -134,6 +225,9 @@ impl InviteManager {
     }
 
     pub fn enable(store: &mut HostStateStore) -> Result<(String, RendezvousRegistrationPayload)> {
+        if store.data().access_password_sha256.is_none() {
+            bail!("Set a host access password before creating an invitation.");
+        }
         if !store.data().allow_public_direct {
             bail!("Public direct connections are disabled. Enable public-direct before creating an invitation.");
         }
@@ -142,6 +236,7 @@ impl InviteManager {
             .invite
             .owner_token
             .clone()
+            .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(generate_owner_token);
         let service_url = normalize_service_url(&store.data().invite.service_url)?;
         let http_port = store.data().configured_http_port();
@@ -171,6 +266,9 @@ impl InviteManager {
     }
 
     pub fn rotate(store: &mut HostStateStore) -> Result<(String, RendezvousRegistrationPayload)> {
+        if store.data().access_password_sha256.is_none() {
+            bail!("Set a host access password before rotating an invitation.");
+        }
         if !store.data().allow_public_direct {
             bail!("Public direct connections are disabled. Enable public-direct before rotating an invitation.");
         }
@@ -181,14 +279,15 @@ impl InviteManager {
     pub fn disable(store: &mut HostStateStore) -> Result<()> {
         let inv = &mut store.data_mut().invite;
         inv.enabled = false;
-        inv.owner_token = None;
         inv.last_link = None;
+        // Preserve inv.owner_token so the room persists across disable/enable refreshes;
+        // only explicit `rotate()` changes owner_token / room.
         store.save()
     }
 
     pub fn build_registration_payload(store: &HostStateStore) -> Option<RendezvousRegistrationPayload> {
         let data = store.data();
-        if !data.allow_public_direct || !data.invite.enabled {
+        if data.access_password_sha256.is_none() || !data.allow_public_direct || !data.invite.enabled {
             return None;
         }
         let owner_token = data.invite.owner_token.clone()?;
@@ -379,13 +478,54 @@ mod tests {
     fn share_and_invite_metadata_include_configured_custom_port() {
         let dir = std::env::temp_dir().join(format!("piulink-invite-port-{}", Uuid::new_v4()));
         let mut store = HostStateStore::open(XdgPaths::from_root(dir.clone())).unwrap();
+        // Public direct & invite require a configured access password first.
+        assert!(!store.data().allow_public_direct);
+        assert!(store.set_allow_public_direct(true).is_err());
+        assert!(InviteManager::enable(&mut store).is_err());
+        assert!(InviteManager::rotate(&mut store).is_err());
+
+        store
+            .set_access_password_hash(Some(crate::host_state::hash_access_password("Secret123!")))
+            .unwrap();
+        store.set_allow_public_direct(true).unwrap();
+
         // Simulate active_port still on default while user configured a custom port.
         store.set_active_port(Some(48989)).unwrap();
         store.set_custom_port(Some(50123)).unwrap();
 
-        let (_link, payload) = InviteManager::enable(&mut store).unwrap();
+        let (link1, payload) = InviteManager::enable(&mut store).unwrap();
         assert_eq!(payload.http_port, 50123);
         assert_eq!(payload.custom_port, Some(50123));
+
+        // Disable + re-enable must preserve owner_token / room.
+        InviteManager::disable(&mut store).unwrap();
+        let (link2, payload2) = InviteManager::enable(&mut store).unwrap();
+        assert_eq!(payload2.owner_token, payload.owner_token);
+        assert_eq!(link2, link1);
+
+        // Explicit rotate must produce a new owner_token / link.
+        let (link3, payload3) = InviteManager::rotate(&mut store).unwrap();
+        assert_ne!(payload3.owner_token, payload.owner_token);
+        assert_ne!(link3, link1);
+
+        // Secret verification must accept only the exact derived HMAC-SHA256 secret.
+        let expected_secret =
+            compute_invite_access_secret(&payload3.owner_token, store.host_id()).unwrap();
+        assert!(verify_invite_access_secret(
+            &expected_secret,
+            &payload3.owner_token,
+            store.host_id()
+        ));
+        assert!(!verify_invite_access_secret(
+            "not-a-valid-secret",
+            &payload3.owner_token,
+            store.host_id()
+        ));
+        assert!(!verify_invite_access_secret(
+            &"A".repeat(64),
+            &payload3.owner_token,
+            store.host_id()
+        ));
 
         let status = InviteManager::status(&store);
         assert_eq!(status.http_port, 50123);
@@ -394,6 +534,12 @@ mod tests {
         let rebuilt = InviteManager::build_registration_payload(&store).unwrap();
         assert_eq!(rebuilt.http_port, 50123);
         assert_eq!(rebuilt.custom_port, Some(50123));
+
+        // Clearing password must automatically disable public_direct and active invite.
+        store.set_access_password_hash(None).unwrap();
+        assert!(!store.data().allow_public_direct);
+        assert!(!InviteManager::status(&store).enabled);
+        assert!(InviteManager::build_registration_payload(&store).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

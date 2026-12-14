@@ -105,6 +105,7 @@ pub(super) enum Command {
     Rotate,
     Disable,
     Approve(uuid::Uuid),
+    RejectApproval(uuid::Uuid),
     Language,
     SetLanguage(String),
     Devices,
@@ -578,6 +579,13 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
             request.approval = Some(id.to_string());
             "approve"
         }
+        Command::RejectApproval(id) => {
+            if id.is_nil() {
+                return Err("请选择正在等待批准的请求。".into());
+            }
+            request.approval = Some(id.to_string());
+            "rejectApproval"
+        }
     };
     serde_json::to_vec(&request)
         .map(Zeroizing::new)
@@ -778,6 +786,12 @@ mod tests {
         assert_eq!(row["publicEnabled"], true);
         assert_eq!(row["password"], "secret123");
         assert!(encode(&Command::Approve(uuid::Uuid::nil())).is_err());
+        assert!(encode(&Command::RejectApproval(uuid::Uuid::nil())).is_err());
+        let sample_id = uuid::Uuid::new_v4();
+        let reject_row: serde_json::Value =
+            serde_json::from_slice(&encode(&Command::RejectApproval(sample_id)).unwrap()).unwrap();
+        assert_eq!(reject_row["command"], "rejectApproval");
+        assert_eq!(reject_row["approval"], sample_id.to_string());
         let state = decode(br#"{"version":1,"state":{"ready":true,"enabled":false}}"#).unwrap();
         assert!(state.ready);
         assert!(state.link.is_none());

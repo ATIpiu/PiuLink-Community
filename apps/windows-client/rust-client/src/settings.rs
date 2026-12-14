@@ -339,6 +339,19 @@ pub(crate) fn approve_local_request(
         .map(LocalHostSummary::from_state)
 }
 
+pub(crate) fn reject_local_request(
+    executable: &Path,
+    id: uuid::Uuid,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    target
+        .request(access::Command::RejectApproval(id), stop)
+        .map(LocalHostSummary::from_state)
+}
+
 pub(crate) fn disable_local_invite(
     executable: &Path,
     stop: &AtomicBool,

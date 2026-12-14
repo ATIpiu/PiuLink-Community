@@ -121,19 +121,10 @@ function openModal(kind) {''', 1)
         1,
     )
 
-    password_start = html.index("function submitAccessPassword()")
-    password_end = html.index("function requestOwnerApproval()", password_start)
-    password = html[password_start:password_end]
-    password = password.replace("  state.pairing.busy = true;", """  if (!pwd) {
-    state.pairing.error = '请输入安全密码';
-    renderModal();
-    document.getElementById('access-pwd-input')?.focus();
-    return;
-  }
-  state.pairing.busy = true;""")
-    html = html[:password_start] + password + html[password_end:]
-    html = html.replace('id="access-pwd-input" type="password"',
-                        'id="access-pwd-input" type="password" maxlength="2048"')
+    html = html.replace(
+        'id="access-pwd-input" type="${p.showPwd ? \'text\' : \'password\'}"',
+        'id="access-pwd-input" type="${p.showPwd ? \'text\' : \'password\'}" maxlength="2048"',
+    )
     form_start = html.index("function submitNewConn()")
     form_end = html.index("function openAppsModal(", form_start)
     form = html[form_start:form_end].replace("  closeModal();\n  if (native()) native().addManual(val);", """  if (val.length > 2048) {

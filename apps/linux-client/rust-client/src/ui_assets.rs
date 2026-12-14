@@ -193,6 +193,10 @@ pub fn render_app_html(
               <button id="btn-lh-pw-set" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="setPassword">保存密码</button>
               <button id="btn-lh-pw-clear" class="p-btn pl-mini-btn" type="button" data-i18n="clearPassword">清除</button>
             </div>
+            <h4 style="margin-top:14px;" data-i18n="pendingApprovalsTitle">待确认设备连接</h4>
+            <div id="lh-approvals-pending" class="pl-list"></div>
+            <h4 style="margin-top:14px;" data-i18n="pairedPeersTitle">已连接设备</h4>
+            <div id="lh-peers-list" class="pl-list"></div>
             <h4 style="margin-top:14px;" data-i18n="sshPendingTitle">待批准 SSH 请求</h4>
             <div id="lh-ssh-pending" class="pl-list"></div>
           </div>
@@ -318,7 +322,7 @@ pub fn render_app_html(
       <div class="pl-form-stack">
         <input id="host-name" class="pl-input" placeholder="主机名称 (如 My-Desktop)" />
         <input id="host-address" class="pl-input" placeholder="IP 或域名 (如 192.168.1.50)" />
-        <input id="host-port" class="pl-input" type="number" value="47989" placeholder="HTTP 端口 (默认 47989)" />
+        <input id="host-port" class="pl-input" type="number" value="48989" placeholder="HTTP 端口 (默认 48989)" />
         <input id="host-mac" class="pl-input" placeholder="MAC 地址 (可选，用于 WoL)" />
       </div>
       <div class="pl-actions" style="margin-top:14px;justify-content:flex-end;">
@@ -343,13 +347,16 @@ pub fn render_app_html(
     </div>
   </div>
 
-  <!-- MODAL: DEVICE ACCESS AUTHORIZATION (Windows/Android aligned, NO PIN) -->
+  <!-- MODAL: UNIFIED WAITING + PASSWORD DEVICE ACCESS AUTHORIZATION (NO PIN) -->
   <div id="modal-authorize" class="pl-modal" style="display:none;">
     <div class="pl-modal-card pl-card">
       <h2 data-i18n="authModalTitle">主机连接授权</h2>
-      <p id="auth-modal-hint" class="pl-muted" style="margin:6px 0 12px;">请输入对方主机的连接访问密码，以完成设备证书授权。</p>
+      <div id="auth-waiting-banner" class="pl-list-row" style="margin:8px 0 10px;">
+        <strong id="auth-waiting-title" data-i18n="authWaitingTitle">正在等待主机确认…</strong>
+      </div>
+      <p id="auth-modal-hint" class="pl-muted" style="margin:6px 0 12px;">正在等待主机确认，也可以直接输入连接密码完成授权（连续错误 3 次将中止连接）。</p>
       <div class="pl-form-stack">
-        <input id="auth-password-input" class="pl-input" type="password" placeholder="连接访问密码" />
+        <input id="auth-password-input" class="pl-input" type="password" placeholder="输入连接密码" />
       </div>
       <div class="pl-actions" style="margin-top:14px;justify-content:flex-end;">
         <button id="btn-cancel-auth" class="p-btn" type="button" data-i18n="cancel">取消</button>
@@ -368,6 +375,10 @@ pub fn render_app_html(
     let HOSTS = [];
     let SELECTED_HOST = null;
     let PENDING_AUTH_UUID = null;
+    let AUTH_WRONG_PW_ATTEMPTS = 0;
+    let AUTH_FLOW_GEN = 0;
+    let AUTH_WAIT_ABORT = null;
+    const MAX_AUTH_PW_ATTEMPTS = 3;
 
     const I18N = {{
       'zh-CN': {{
@@ -404,7 +415,10 @@ pub fn render_app_html(
         setPassword: '保存密码',
         clearPassword: '清除',
         authModalTitle: '主机连接授权',
+        authWaitingTitle: '正在等待主机确认…',
         authorizeBtn: '验证并授权',
+        pendingApprovalsTitle: '待确认设备连接',
+        pairedPeersTitle: '已连接设备',
         sshPendingTitle: '待批准 SSH 请求',
         sshTitle: 'SSH 终端与文件浏览',
         sshSub: '管理 SSH 配置并执行远程命令或列出目录',
@@ -445,7 +459,7 @@ pub fn render_app_html(
         remoteApps: 'Remote Apps',
         remoteDisplays: 'Displays',
         localHostTitle: 'Local Host',
-        localHostSub: 'Built-in Linux Integrated Suite host controls: start/stop, mode, invite & PIN approval',
+        localHostSub: 'Built-in Linux Integrated Suite host controls: start/stop, mode, invite & device approval',
         startHost: 'Start Host',
         stopHost: 'Stop',
         hostServiceStatus: 'Service & Session Mode',
@@ -459,7 +473,10 @@ pub fn render_app_html(
         setPassword: 'Save Password',
         clearPassword: 'Clear',
         authModalTitle: 'Host Access Authorization',
+        authWaitingTitle: 'Waiting for host approval…',
         authorizeBtn: 'Verify & Authorize',
+        pendingApprovalsTitle: 'Pending Device Approvals',
+        pairedPeersTitle: 'Paired Devices',
         sshPendingTitle: 'Pending SSH Requests',
         sshTitle: 'SSH Terminal & SFTP',
         sshSub: 'Manage SSH profiles and run remote commands or directory listings',
@@ -507,7 +524,7 @@ pub fn render_app_html(
       el._t = setTimeout(() => {{ el.className = 'pl-toast'; }}, 3500);
     }}
 
-    async function api(path, body) {{
+    async function api(path, body, signal) {{
       if (!TOKEN) {{
         throw new Error('Offline bundle mode');
       }}
@@ -517,7 +534,8 @@ pub fn render_app_html(
           'X-PiuLink-Token': TOKEN,
           'Content-Type': 'application/json'
         }},
-        body: body === undefined ? undefined : JSON.stringify(body)
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal
       }});
       const data = await res.json().catch(() => ({{}}));
       if (!res.ok) {{
@@ -551,29 +569,108 @@ pub fn render_app_html(
       if (TOKEN) await api('ui-prefs', {{ theme: CURRENT_THEME, language: CURRENT_LANG }}).catch(() => {{}});
     }});
 
+    function closeAuthModal() {{
+      AUTH_FLOW_GEN += 1;
+      PENDING_AUTH_UUID = null;
+      AUTH_WRONG_PW_ATTEMPTS = 0;
+      if (AUTH_WAIT_ABORT) {{
+        try {{ AUTH_WAIT_ABORT.abort(); }} catch (_e) {{}}
+        AUTH_WAIT_ABORT = null;
+      }}
+      document.getElementById('modal-authorize').style.display = 'none';
+      document.getElementById('auth-password-input').value = '';
+    }}
+
     async function runAuthorizeHost(uuid, password) {{
-      const payload = {{ uuid }};
+      const isZh = CURRENT_LANG.startsWith('zh');
       if (password !== undefined && password !== null) {{
-        payload.password = password;
-        payload.requestApproval = false;
+        // Concurrent password verification while approval may be pending
+        const gen = AUTH_FLOW_GEN;
+        const res = await api('hosts/authorize', {{
+          uuid,
+          password,
+          requestApproval: false
+        }});
+        if (gen !== AUTH_FLOW_GEN) return res;
+        if (res.readyForAppList) {{
+          closeAuthModal();
+          toast((isZh ? '已授权 ' : 'Authorized ') + res.name);
+          await refreshHosts();
+        }} else if (res.status === 'PasswordRejected') {{
+          AUTH_WRONG_PW_ATTEMPTS += 1;
+          if (AUTH_WRONG_PW_ATTEMPTS >= MAX_AUTH_PW_ATTEMPTS) {{
+            closeAuthModal();
+            toast(
+              isZh
+                ? '连接密码连续错误 3 次，已中止连接。'
+                : '3 consecutive wrong passwords — connection aborted.',
+              true
+            );
+          }} else {{
+            const left = MAX_AUTH_PW_ATTEMPTS - AUTH_WRONG_PW_ATTEMPTS;
+            document.getElementById('auth-modal-hint').textContent = isZh
+              ? `连接密码不正确，还可重试 ${{left}} 次（连续错误 3 次将中止连接）。`
+              : `Incorrect password (${{left}} attempt(s) left before abort).`;
+            document.getElementById('auth-password-input').value = '';
+          }}
+        }} else if (res.status === 'Denied') {{
+          closeAuthModal();
+          toast(isZh ? '主机已拒绝此次连接请求。' : 'Host denied the connection request.', true);
+        }} else {{
+          closeAuthModal();
+          toast('Authorization status: ' + (res.status || 'declined'), true);
+        }}
+        return res;
       }}
-      const res = await api('hosts/authorize', payload);
-      if (res.readyForAppList) {{
-        PENDING_AUTH_UUID = null;
-        document.getElementById('modal-authorize').style.display = 'none';
-        toast('Authorized ' + res.name);
-        await refreshHosts();
-      }} else if (res.status === 'PasswordRequired' || res.status === 'PasswordRejected') {{
-        PENDING_AUTH_UUID = uuid;
-        document.getElementById('auth-modal-hint').textContent = res.status === 'PasswordRejected'
-          ? '访问密码不正确，请重新输入。'
-          : ('主机指纹 ' + (res.fingerprint || '').slice(0, 16) + '… 需要连接访问密码完成授权。');
-        document.getElementById('auth-password-input').value = '';
-        document.getElementById('modal-authorize').style.display = 'flex';
-      }} else {{
-        toast('Authorization status: ' + (res.status || 'declined'), true);
+
+      // Unified waiting + password flow: immediately show modal & wait for owner approval with no short timeout
+      closeAuthModal();
+      const gen = AUTH_FLOW_GEN;
+      PENDING_AUTH_UUID = uuid;
+      AUTH_WRONG_PW_ATTEMPTS = 0;
+      const waitingBanner = document.getElementById('auth-waiting-banner');
+      if (waitingBanner) waitingBanner.style.display = 'block';
+      document.getElementById('auth-waiting-title').textContent = isZh
+        ? '正在等待主机确认…'
+        : 'Waiting for host approval…';
+      document.getElementById('auth-modal-hint').textContent = isZh
+        ? '正在等待主机确认，也可以直接输入连接密码完成授权（连续错误 3 次将中止连接）。'
+        : 'Waiting for host approval. You can also enter the host access password (3 wrong attempts abort).';
+      document.getElementById('auth-password-input').value = '';
+      document.getElementById('modal-authorize').style.display = 'flex';
+
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      AUTH_WAIT_ABORT = controller;
+      try {{
+        const res = await api(
+          'hosts/authorize',
+          {{ uuid, requestApproval: true }},
+          controller ? controller.signal : undefined
+        );
+        if (gen !== AUTH_FLOW_GEN) return res;
+        if (res.readyForAppList) {{
+          closeAuthModal();
+          toast((isZh ? '已授权 ' : 'Authorized ') + res.name);
+          await refreshHosts();
+        }} else if (res.status === 'Denied') {{
+          closeAuthModal();
+          toast(isZh ? '主机已拒绝此次连接请求。' : 'Host denied the connection request.', true);
+        }} else if (res.status === 'PasswordRequired') {{
+          if (waitingBanner) waitingBanner.style.display = 'none';
+          document.getElementById('auth-modal-hint').textContent = isZh
+            ? '请输入对方主机的连接密码以完成授权（连续错误 3 次将中止连接）。'
+            : 'Enter the host access password to authorize (3 wrong attempts abort).';
+        }} else if (res.status !== 'Cancelled') {{
+          closeAuthModal();
+          toast('Authorization status: ' + (res.status || 'declined'), true);
+        }}
+        return res;
+      }} catch (err) {{
+        if (gen !== AUTH_FLOW_GEN) return null;
+        if (err && err.name === 'AbortError') return null;
+        closeAuthModal();
+        throw err;
       }}
-      return res;
     }}
 
     // First-time Authorize & Connect button contract
@@ -628,7 +725,7 @@ pub fn render_app_html(
             <strong>${{escapeHtml(h.name)}}</strong>
             <span class="pl-badge ${{paired ? 'ok' : 'warn'}}">${{paired ? 'Paired' : 'Unpaired'}}</span>
           </div>
-          <div class="pl-muted" style="margin:6px 0 12px;">${{escapeHtml(addr)}}:${{h.httpPort || 47989}}</div>
+          <div class="pl-muted" style="margin:6px 0 12px;">${{escapeHtml(addr)}}:${{h.httpPort || 48989}}</div>
           <div class="pl-actions">
             ${{paired
               ? `<button class="p-btn p-primary pl-mini-btn" data-open-host="${{h.uuid}}">Apps &amp; Stream</button>`
@@ -745,6 +842,49 @@ pub fn render_app_html(
       }} else {{
         invInput.value = '';
       }}
+      const appList = document.getElementById('lh-approvals-pending');
+      if (appList) {{
+        appList.innerHTML = '';
+        (st.pendingApprovals || []).forEach(req => {{
+          const row = document.createElement('div');
+          row.className = 'pl-row-between pl-list-row';
+          row.innerHTML = `<span>${{escapeHtml(req.deviceName || 'Client')}} · ${{escapeHtml(req.peerIp || '')}}</span><span class="pl-actions"><button class="p-btn p-primary pl-mini-btn" data-ap-allow="${{escapeHtml(req.id)}}">仅允许本次</button><button class="p-btn pl-mini-btn" data-ap-deny="${{escapeHtml(req.id)}}">拒绝</button></span>`;
+          row.querySelector('[data-ap-allow]').addEventListener('click', async () => {{
+            try {{
+              await api('local-host/approval-decide', {{ id: req.id, decision: 'allowOnce' }});
+              toast('Allowed once');
+              await refreshLocalHost();
+            }} catch (e) {{ toast(e.message, true); }}
+          }});
+          row.querySelector('[data-ap-deny]').addEventListener('click', async () => {{
+            try {{
+              await api('local-host/approval-decide', {{ id: req.id, decision: 'deny' }});
+              toast('Denied');
+              await refreshLocalHost();
+            }} catch (e) {{ toast(e.message, true); }}
+          }});
+          appList.appendChild(row);
+        }});
+      }}
+      const peersList = document.getElementById('lh-peers-list');
+      if (peersList) {{
+        peersList.innerHTML = '';
+        (st.peers || []).forEach(dev => {{
+          const row = document.createElement('div');
+          row.className = 'pl-row-between pl-list-row';
+          const canTrust = !!st.accessPasswordConfigured;
+          const label = dev.trusted ? '取消信任' : '设为信任';
+          row.innerHTML = `<span>${{escapeHtml(dev.name || 'Device')}} <span class="pl-badge ${{dev.trusted ? 'ok' : ''}}">${{dev.trusted ? 'Trusted' : 'Once'}}</span></span><button class="p-btn pl-mini-btn" ${{!dev.trusted && !canTrust ? 'disabled' : ''}}>${{label}}</button>`;
+          row.querySelector('button').addEventListener('click', async () => {{
+            try {{
+              await api('local-host/peer-trust', {{ fingerprint: dev.fingerprint, trusted: !dev.trusted }});
+              toast(dev.trusted ? 'Trust revoked' : 'Device trusted');
+              await refreshLocalHost();
+            }} catch (e) {{ toast(e.message, true); }}
+          }});
+          peersList.appendChild(row);
+        }});
+      }}
       const sshList = document.getElementById('lh-ssh-pending');
       sshList.innerHTML = '';
       (st.sshPending || []).forEach(req => {{
@@ -833,7 +973,7 @@ pub fn render_app_html(
         await api('hosts/save', {{
           name: document.getElementById('host-name').value.trim(),
           address: document.getElementById('host-address').value.trim(),
-          port: Number(document.getElementById('host-port').value) || 47989,
+          port: Number(document.getElementById('host-port').value) || 48989,
           mac: document.getElementById('host-mac').value.trim() || null
         }});
         document.getElementById('modal-add-host').style.display = 'none';
@@ -905,8 +1045,7 @@ pub fn render_app_html(
       }}
     }});
     document.getElementById('btn-cancel-auth').addEventListener('click', () => {{
-      PENDING_AUTH_UUID = null;
-      document.getElementById('modal-authorize').style.display = 'none';
+      closeAuthModal();
     }});
     document.getElementById('btn-submit-auth-password').addEventListener('click', async () => {{
       if (!PENDING_AUTH_UUID) return;

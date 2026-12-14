@@ -26,7 +26,10 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{self, BufReader, ErrorKind, Read, Write},
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream, ToSocketAddrs},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
@@ -37,7 +40,7 @@ use zeroize::Zeroizing;
 mod file_send;
 pub(crate) use file_send::{send as send_file, FileSend, FileSendError};
 
-const OWNER_APPROVAL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(70);
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const LEGACY_APPROVAL_CLOSE_THRESHOLD: Duration = Duration::from_secs(24);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,42 +194,107 @@ pub const DEFAULT_COMPANION_PORT: u16 = 48011;
 
 struct DeadlineStream {
     sock: TcpStream,
-    deadline: Instant,
+    deadline: Option<Instant>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl DeadlineStream {
     fn new(sock: TcpStream, deadline: Instant) -> Self {
-        Self { sock, deadline }
+        Self {
+            sock,
+            deadline: Some(deadline),
+            cancel: None,
+        }
     }
 
-    fn apply_timeout(&self, read: bool) -> io::Result<()> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(ErrorKind::TimedOut.into());
+    fn with_cancel(
+        sock: TcpStream,
+        deadline: Option<Instant>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        Self {
+            sock,
+            deadline,
+            cancel,
         }
-        if read {
-            self.sock.set_read_timeout(Some(remaining))
-        } else {
-            self.sock.set_write_timeout(Some(remaining))
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    fn abort_if_cancelled(&self) -> io::Result<()> {
+        if self.is_cancelled() {
+            let _ = self.sock.shutdown(std::net::Shutdown::Both);
+            return Err(io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "authorization_cancelled",
+            ));
+        }
+        Ok(())
+    }
+
+    fn apply_write_timeout(&self) -> io::Result<()> {
+        self.abort_if_cancelled()?;
+        match self.deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                self.sock.set_write_timeout(Some(remaining))
+            }
+            None => self.sock.set_write_timeout(None),
         }
     }
 }
 
 impl Read for DeadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.apply_timeout(true)?;
-        self.sock.read(buf)
+        loop {
+            self.abort_if_cancelled()?;
+            let timeout = match self.deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(ErrorKind::TimedOut.into());
+                    }
+                    if self.cancel.is_some() {
+                        Some(remaining.min(CANCEL_POLL_INTERVAL))
+                    } else {
+                        Some(remaining)
+                    }
+                }
+                None => self.cancel.as_ref().map(|_| CANCEL_POLL_INTERVAL),
+            };
+            self.sock.set_read_timeout(timeout)?;
+            match self.sock.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    self.abort_if_cancelled()?;
+                    if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Err(ErrorKind::TimedOut.into());
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {
+                    self.abort_if_cancelled()?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 }
 
 impl Write for DeadlineStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.apply_timeout(false)?;
+        self.apply_write_timeout()?;
         self.sock.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.apply_timeout(false)?;
+        self.apply_write_timeout()?;
         self.sock.flush()
     }
 }
@@ -556,6 +624,50 @@ pub fn authorize_device_at(
     secret: &str,
     once: bool,
 ) -> Result<AccessGrant, String> {
+    authorize_device_at_cancellable(
+        host,
+        companion_port,
+        pin,
+        cert_pem,
+        key_pem,
+        pub_key,
+        sign_fn,
+        name,
+        password,
+        secret,
+        once,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_device_at_cancellable(
+    host: &str,
+    companion_port: u16,
+    pin: &str,
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    pub_key: &[u8],
+    sign_fn: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+    name: &str,
+    password: &str,
+    secret: &str,
+    once: bool,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<AccessGrant, String> {
+    let is_cancelled = || {
+        cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    };
+    if is_cancelled() {
+        return Ok(AccessGrant {
+            status: "ApprovalCancelled".into(),
+            method: String::new(),
+            certificate: Vec::new(),
+            permit: String::new(),
+        });
+    }
     let (tls_cfg, client_cert_der) = pinned_tls_config(pin, cert_pem, key_pem)?;
     let invite_bytes = if !secret.is_empty() {
         if !valid_pin(secret) {
@@ -568,12 +680,12 @@ pub fn authorize_device_at(
     // Stable error carried by the mobile C ABI before any authorization exchange.
     let sock = connect_tcp(host, companion_port, Duration::from_secs(5))
         .map_err(|_| "device_access_unreachable".to_owned())?;
-    let timeout = if once {
-        Duration::from_secs(32)
-    } else {
-        Duration::from_secs(8)
-    };
-    let mut stream = DeadlineStream::new(sock, Instant::now() + timeout);
+    let handshake_timeout = Duration::from_secs(8);
+    let mut stream = DeadlineStream::with_cancel(
+        sock,
+        Some(Instant::now() + handshake_timeout),
+        cancel.clone(),
+    );
     stream.write_all(&[1]).map_err(|e| e.to_string())?;
 
     let server_name = ServerName::try_from("piulink").unwrap();
@@ -586,7 +698,18 @@ pub fn authorize_device_at(
         #[serde(alias = "nonce", default)]
         nonce: Option<String>,
     }
-    let challenge: Challenge = read_access_msg(&mut tls).map_err(|e| e.to_string())?;
+    let challenge: Challenge = match read_access_msg(&mut tls) {
+        Ok(c) => c,
+        Err(_) if is_cancelled() => {
+            return Ok(AccessGrant {
+                status: "ApprovalCancelled".into(),
+                method: String::new(),
+                certificate: Vec::new(),
+                permit: String::new(),
+            });
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     let Some(nonce) = challenge.nonce else {
         return Ok(AccessGrant {
             status: "Unavailable".into(),
@@ -641,7 +764,8 @@ pub fn authorize_device_at(
     tls.flush().map_err(|e| e.to_string())?;
 
     if once {
-        tls.sock.deadline = Instant::now() + OWNER_APPROVAL_RESPONSE_TIMEOUT;
+        // Wait indefinitely until the Host replies, the socket closes, or the caller cancels.
+        tls.sock.deadline = None;
     }
     let wait_start = Instant::now();
     match read_access_msg::<AccessReply, _>(&mut tls) {
@@ -669,6 +793,14 @@ pub fn authorize_device_at(
             Ok(grant)
         }
         Err(err) => {
+            if is_cancelled() || err.kind() == ErrorKind::ConnectionAborted {
+                return Ok(AccessGrant {
+                    status: "ApprovalCancelled".into(),
+                    method: String::new(),
+                    certificate: Vec::new(),
+                    permit: String::new(),
+                });
+            }
             if once {
                 if let Some(status) = owner_approval_wait_failure(err.kind(), wait_start.elapsed())
                 {
@@ -1942,7 +2074,7 @@ mod tests {
             );
         }
         assert_eq!(
-            owner_approval_wait_failure(ErrorKind::TimedOut, OWNER_APPROVAL_RESPONSE_TIMEOUT),
+            owner_approval_wait_failure(ErrorKind::TimedOut, Duration::from_secs(70)),
             Some("ApprovalTimedOut")
         );
         assert_eq!(
@@ -2492,5 +2624,74 @@ mod tests {
         });
         assert_eq!(read_access_pin_at("127.0.0.1", port).unwrap(), expected);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn owner_approval_wait_has_no_fixed_timeout_and_cancels_promptly() {
+        let host = rcgen::generate_simple_self_signed(vec!["piulink".into()]).unwrap();
+        let client = rcgen::generate_simple_self_signed(vec!["client".into()]).unwrap();
+        let pin = certificate_pin(host.cert.der().as_ref()).unwrap();
+        let mut client_roots = rustls::RootCertStore::empty();
+        client_roots.add(client.cert.der().clone()).unwrap();
+        let authenticator = rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
+            .build()
+            .unwrap();
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_client_cert_verifier(authenticator)
+                .with_single_cert(
+                    vec![host.cert.der().clone()],
+                    PrivateKeyDer::try_from(host.signing_key.serialize_der()).unwrap(),
+                )
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut opcode = [0u8; 1];
+            socket.read_exact(&mut opcode).unwrap();
+            assert_eq!(opcode, [1]);
+            let mut tls = StreamOwned::new(
+                rustls::ServerConnection::new(server_config).unwrap(),
+                socket,
+            );
+            let challenge = serde_json::to_vec(&serde_json::json!({"Nonce": "B".repeat(64)})).unwrap();
+            tls.write_all(&(challenge.len() as u32).to_be_bytes()).unwrap();
+            tls.write_all(&challenge).unwrap();
+            tls.flush().unwrap();
+            let proof: serde_json::Value = read_access_msg(&mut tls).unwrap();
+            assert_eq!(proof["requestApproval"], true);
+            // Hold the socket open past a couple of poll intervals, then cancel.
+            std::thread::sleep(Duration::from_millis(250));
+            cancel_trigger.store(true, Ordering::Relaxed);
+            // Keep socket alive briefly so client aborts via cancel flag, not EOF.
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let cert = client.cert.pem();
+        let key = client.signing_key.serialize_pem();
+        let started = Instant::now();
+        let grant = authorize_device_at_cancellable(
+            "127.0.0.1",
+            port,
+            &pin,
+            cert.as_bytes(),
+            key.as_bytes(),
+            &[1, 2, 3],
+            |_| Ok(vec![4, 5, 6]),
+            "PiuLink iOS",
+            "",
+            "",
+            true,
+            Some(cancel),
+        )
+        .unwrap();
+        assert_eq!(grant.status, "ApprovalCancelled");
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        peer.join().unwrap();
     }
 }

@@ -24,8 +24,31 @@ pub struct LocalHostStatus {
     pub raw_status: Option<serde_json::Value>,
     pub invite_status: Option<serde_json::Value>,
     pub access_password_configured: bool,
+    pub pending_approvals: Vec<serde_json::Value>,
+    pub peers: Vec<serde_json::Value>,
     pub ssh_pending: Vec<serde_json::Value>,
     pub error: Option<String>,
+}
+
+fn open_host_log_append() -> Option<std::fs::File> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("share"))
+        })?;
+    let path = base.join("piulink").join("logs").join("host.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()
 }
 
 /// Locates the `piulink-linux-host` binary in sibling directory, `~/.local/bin`, `/usr/bin`, or `PATH`.
@@ -156,6 +179,24 @@ pub fn inspect_local_host() -> LocalHostStatus {
         false
     };
 
+    let pending_approvals = if host_binary_found && companion_reachable {
+        run_host_cli(&["approval", "pending"])
+            .ok()
+            .and_then(|v| v.get("pending").and_then(|p| p.as_array()).cloned())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let peers = if host_binary_found {
+        run_host_cli(&["peers"])
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     LocalHostStatus {
         host_binary_found,
         host_binary_path,
@@ -165,6 +206,8 @@ pub fn inspect_local_host() -> LocalHostStatus {
         raw_status,
         invite_status,
         access_password_configured,
+        pending_approvals,
+        peers,
         ssh_pending,
         error,
     }
@@ -179,15 +222,28 @@ pub fn start_local_host_service() -> Result<serde_json::Value> {
             return Ok(serde_json::json!({ "started": true, "method": "systemd-user" }));
         }
     }
-    // Fallback: spawn `piulink-linux-host run` detached if systemd unit is not installed
+    // Fallback: spawn `piulink-linux-host run` detached if systemd unit is not installed,
+    // persisting stdout/stderr to ~/.local/share/piulink/logs/host.log instead of Stdio::null().
     let Some(bin) = resolve_linux_host_binary() else {
         bail!("piulink-linux-host binary not found");
+    };
+    let (stdout_stdio, stderr_stdio) = match open_host_log_append() {
+        Some(f) => {
+            let err_f = f.try_clone().ok();
+            (
+                std::process::Stdio::from(f),
+                err_f
+                    .map(std::process::Stdio::from)
+                    .unwrap_or_else(std::process::Stdio::null),
+            )
+        }
+        None => (std::process::Stdio::null(), std::process::Stdio::null()),
     };
     let child = Command::new(&bin)
         .arg("run")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(stdout_stdio)
+        .stderr(stderr_stdio)
         .spawn()
         .with_context(|| format!("spawn {} run", bin.display()))?;
     Ok(serde_json::json!({
@@ -244,4 +300,18 @@ pub fn local_host_access_password(action: &str, password: Option<&str>) -> Resul
 
 pub fn local_host_approve_ssh(request_id: &str, fingerprint: &str) -> Result<serde_json::Value> {
     run_host_cli(&["ssh-approve", request_id, fingerprint])
+}
+
+pub fn local_host_decide_approval(id: &str, decision: &str) -> Result<serde_json::Value> {
+    let verb = match decision {
+        "allowOnce" | "allow" => "allowOnce",
+        "deny" => "deny",
+        other => bail!("unsupported approval decision '{other}' (only allowOnce or deny allowed)"),
+    };
+    run_host_cli(&["approval", verb, id])
+}
+
+pub fn local_host_set_peer_trust(fingerprint: &str, trusted: bool) -> Result<serde_json::Value> {
+    let verb = if trusted { "trust" } else { "untrust" };
+    run_host_cli(&["peers", verb, fingerprint])
 }

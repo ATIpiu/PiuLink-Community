@@ -797,6 +797,7 @@ impl AppleAppController {
                     self.state.connecting = false;
                     self.state.awaiting_access = false;
                     self.state.pairing_in_progress = false;
+                    self.state.prompt = None;
                     self.state.live_stream.active = false;
                     self.state.live_stream.available = false;
                     if self.state.modal.as_deref() == Some("live-stream") {
@@ -2497,14 +2498,16 @@ impl AppleAppController {
                 DispatchResult::ok(command, "已发起 iOS 串流。")
             }
             "cancelConnect" => {
-                // Always clears awaiting_access (eliminates Round 3 Bug 39 deadlock!).
+                // Always clears awaiting_access and prompt (eliminates Round 3 Bug 39 deadlock!).
                 self.state.connecting = false;
                 self.state.awaiting_access = false;
+                self.state.prompt = None;
                 DispatchResult::ok(command, "已取消连接。")
             }
             "cancelPairing" => {
                 self.state.pairing_in_progress = false;
                 self.state.awaiting_access = false;
+                self.state.prompt = None;
                 DispatchResult::ok(command, "已取消配对。")
             }
             "loadApps" => DispatchResult::ok(command, "已加载应用列表。"),
@@ -2537,6 +2540,7 @@ impl AppleAppController {
                     self.state.connecting = false;
                     self.state.awaiting_access = false;
                     self.state.pairing_in_progress = false;
+                    self.state.prompt = None;
                     self.state.live_stream.active = false;
                     self.state.live_stream.available = false;
                 }
@@ -2550,14 +2554,100 @@ impl AppleAppController {
             }
             "requestOwnerApproval" => {
                 self.state.awaiting_access = true;
+                let host_name = self
+                    .state
+                    .selected
+                    .as_ref()
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "主机".into());
+                let fingerprint = payload
+                    .get("fingerprint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if let Some(ref mut prompt) = self.state.prompt {
+                    prompt.waiting = true;
+                    prompt.can_request_owner = false;
+                    if !fingerprint.is_empty() {
+                        prompt.fingerprint = fingerprint;
+                    }
+                    if prompt.remaining_attempts.is_none() {
+                        prompt.remaining_attempts = Some(3);
+                    }
+                } else {
+                    self.state.prompt = Some(crate::state::PromptState {
+                        title: "连接确认".into(),
+                        waiting: true,
+                        host: host_name,
+                        fingerprint,
+                        message: "正在等待主机端点击确认…".into(),
+                        can_request_owner: false,
+                        confirm: "使用密码连接".into(),
+                        error: None,
+                        remaining_attempts: Some(3),
+                    });
+                }
                 DispatchResult::ok(command, "已向主机请求机主批准。")
             }
             "submitAccessPassword" => {
                 let pwd = payload.get("password").and_then(Value::as_str).unwrap_or("");
                 if pwd.is_empty() {
+                    if let Some(ref mut prompt) = self.state.prompt {
+                        prompt.error = Some("请输入主机连接密码".into());
+                    }
                     return DispatchResult::err(command, "请输入连接密码。");
                 }
+                let rejected = payload
+                    .get("rejected")
+                    .or_else(|| payload.get("wrongPassword"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if rejected {
+                    let prev_remaining = self
+                        .state
+                        .prompt
+                        .as_ref()
+                        .and_then(|p| p.remaining_attempts)
+                        .unwrap_or(3);
+                    let next_remaining = prev_remaining.saturating_sub(1);
+                    if next_remaining == 0 {
+                        self.state.awaiting_access = false;
+                        self.state.connecting = false;
+                        self.state.pairing_in_progress = false;
+                        self.state.prompt = None;
+                        let msg = "密码连续错误 3 次，已退出本次连接";
+                        self.state.toast = Some(msg.into());
+                        return DispatchResult::err(command, msg);
+                    }
+                    let msg = format!("密码错误（还可重试 {next_remaining} 次）");
+                    self.state.awaiting_access = true;
+                    if let Some(ref mut prompt) = self.state.prompt {
+                        prompt.waiting = true;
+                        prompt.error = Some(msg.clone());
+                        prompt.remaining_attempts = Some(next_remaining);
+                    } else {
+                        let host_name = self
+                            .state
+                            .selected
+                            .as_ref()
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "主机".into());
+                        self.state.prompt = Some(crate::state::PromptState {
+                            title: "连接确认".into(),
+                            waiting: true,
+                            host: host_name,
+                            fingerprint: String::new(),
+                            message: "正在等待主机端点击确认…".into(),
+                            can_request_owner: false,
+                            confirm: "使用密码连接".into(),
+                            error: Some(msg.clone()),
+                            remaining_attempts: Some(next_remaining),
+                        });
+                    }
+                    return DispatchResult::err(command, msg);
+                }
                 self.state.awaiting_access = false;
+                self.state.prompt = None;
                 DispatchResult::ok(command, "已提交连接密码。")
             }
             "setPref" => {

@@ -40,13 +40,13 @@ use rustls::crypto::CryptoProvider;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, ServerConfig, ServerConnection, SignatureScheme};
 use rustls_pki_types::{CertificateDer, UnixTime};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -225,6 +225,168 @@ type DisplayRefresherCell = Arc<RwLock<Option<DisplayRefresher>>>;
 type LockStateProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 type LockStateProbeCell = Arc<RwLock<Option<LockStateProbe>>>;
 type UnlockControllerCell = Arc<Mutex<AutoUnlockController>>;
+
+/// Owner decision for a pending interactive device-access approval.
+/// Permanent trust is intentionally NOT an approval option; trust can only be
+/// toggled explicitly on Paired Devices when a host access password is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalDecision {
+    AllowOnce,
+    Deny,
+    CancelledByPassword,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApprovalSummary {
+    pub id: String,
+    pub device_name: String,
+    pub client_fingerprint: String,
+    pub peer_ip: String,
+    pub created_at_epoch_secs: u64,
+}
+
+struct PendingApprovalEntry {
+    summary: PendingApprovalSummary,
+    decision: Arc<(Mutex<Option<ApprovalDecision>>, Condvar)>,
+}
+
+#[derive(Clone, Default)]
+pub struct PendingApprovalQueue {
+    entries: Arc<Mutex<Vec<PendingApprovalEntry>>>,
+}
+
+impl PendingApprovalQueue {
+    pub fn enqueue(
+        &self,
+        device_name: String,
+        client_fingerprint: String,
+        peer_ip: String,
+    ) -> (String, Arc<(Mutex<Option<ApprovalDecision>>, Condvar)>) {
+        let id = Uuid::new_v4().to_string();
+        let cell = Arc::new((Mutex::new(None), Condvar::new()));
+        let entry = PendingApprovalEntry {
+            summary: PendingApprovalSummary {
+                id: id.clone(),
+                device_name,
+                client_fingerprint,
+                peer_ip,
+                created_at_epoch_secs: crate::host_state::now_epoch_secs(),
+            },
+            decision: cell.clone(),
+        };
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(entry);
+        (id, cell)
+    }
+
+    pub fn list(&self) -> Vec<PendingApprovalSummary> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|e| e.summary.clone())
+            .collect()
+    }
+
+    pub fn decide(&self, id: &str, decision: ApprovalDecision) -> bool {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pos) = guard.iter().position(|e| e.summary.id == id) else {
+            return false;
+        };
+        let entry = guard.remove(pos);
+        drop(guard);
+        let (lock, cv) = &*entry.decision;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(decision);
+        cv.notify_all();
+        true
+    }
+
+    pub fn cancel_for_fingerprint(&self, client_fingerprint: &str) -> usize {
+        let mut cancelled = Vec::new();
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < guard.len() {
+                if guard[i]
+                    .summary
+                    .client_fingerprint
+                    .eq_ignore_ascii_case(client_fingerprint)
+                {
+                    cancelled.push(guard.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        let count = cancelled.len();
+        for entry in cancelled {
+            let (lock, cv) = &*entry.decision;
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(ApprovalDecision::CancelledByPassword);
+            cv.notify_all();
+        }
+        count
+    }
+
+    pub fn remove(&self, id: &str) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|e| e.summary.id != id);
+    }
+
+    pub fn notify_all_shutdown(&self) {
+        let entries: Vec<PendingApprovalEntry> = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for entry in entries {
+            let (_, cv) = &*entry.decision;
+            cv.notify_all();
+        }
+    }
+}
+
+/// Returns `true` for transient `TcpListener::accept()` errors that must be retried
+/// rather than terminating the Companion daemon accept loop.
+pub fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::TimedOut
+            | ErrorKind::InvalidInput
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        if matches!(
+            code,
+            libc::EINVAL
+                | libc::EPROTO
+                | libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::ECONNABORTED
+                | libc::EAGAIN
+        ) {
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
+    if let Some(code) = err.raw_os_error() {
+        // Common POSIX errno values for cross-platform unit tests.
+        if matches!(code, 22 | 71 | 24 | 23 | 105 | 12) {
+            return true;
+        }
+    }
+    false
+}
 
 /// Custom `rustls` client certificate verifier that requests an optional client
 /// certificate, verifies that any presented certificate is valid X.509 DER and
@@ -532,6 +694,7 @@ pub struct CompanionServer {
     alive: Arc<AtomicBool>,
     active_connections: Arc<AtomicUsize>,
     state: Arc<RwLock<CompanionServerConfig>>,
+    approvals: PendingApprovalQueue,
     display_refresher: DisplayRefresherCell,
     lock_state_probe: LockStateProbeCell,
     thread: Option<JoinHandle<()>>,
@@ -710,6 +873,8 @@ impl CompanionServer {
         let lease_cell: LeaseCell = Arc::new(Mutex::new(None));
         let state = Arc::new(RwLock::new(config));
         let state_ref = state.clone();
+        let approvals = PendingApprovalQueue::default();
+        let approvals_ref = approvals.clone();
         let display_refresher: DisplayRefresherCell = Arc::new(RwLock::new(None));
         let refresher_ref = display_refresher.clone();
         let lock_state_probe: LockStateProbeCell = Arc::new(RwLock::new(None));
@@ -736,6 +901,8 @@ impl CompanionServer {
                         let st = state_ref.clone();
                         let tls = tls_config.clone();
                         let leases = lease_cell.clone();
+                        let app_q = approvals_ref.clone();
+                        let stop_conn = stop_flag.clone();
                         let refresher = refresher_ref.clone();
                         let lock_probe = lock_probe_ref.clone();
                         let unlock_ctrl = unlock_controller.clone();
@@ -749,6 +916,8 @@ impl CompanionServer {
                                     peer,
                                     &st,
                                     &leases,
+                                    &app_q,
+                                    &stop_conn,
                                     &tls,
                                     &refresher,
                                     &lock_probe,
@@ -763,17 +932,14 @@ impl CompanionServer {
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(20));
                     }
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            ErrorKind::Interrupted
-                                | ErrorKind::ConnectionAborted
-                                | ErrorKind::ConnectionReset
-                        ) =>
-                    {
-                        thread::sleep(Duration::from_millis(5));
+                    Err(err) if is_transient_accept_error(&err) => {
+                        eprintln!("Companion accept transient error (retrying): {err}");
+                        thread::sleep(Duration::from_millis(50));
                     }
-                    Err(_) => break,
+                    Err(err) => {
+                        eprintln!("Companion accept fatal error: {err}");
+                        break;
+                    }
                 }
             }
         });
@@ -784,6 +950,7 @@ impl CompanionServer {
             alive,
             active_connections,
             state,
+            approvals,
             display_refresher,
             lock_state_probe,
             thread: Some(thread),
@@ -846,8 +1013,17 @@ impl CompanionServer {
             .and_then(|guard| guard.host_cert_pem.clone())
     }
 
+    pub fn pending_approvals(&self) -> Vec<PendingApprovalSummary> {
+        self.approvals.list()
+    }
+
+    pub fn decide_approval(&self, id: &str, decision: ApprovalDecision) -> bool {
+        self.approvals.decide(id, decision)
+    }
+
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::SeqCst);
+        self.approvals.notify_all_shutdown();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -923,6 +1099,13 @@ fn authorize_http_route_with_transport(
                 Err((403, "Forbidden", "paired_tls_required"))
             }
         }
+        ("GET", "/v1/approvals/pending") | ("POST", "/v1/approvals/decide") => {
+            if !is_tls && canonical_peer_ip(peer.ip()).is_loopback() {
+                Ok(())
+            } else {
+                Err((403, "Forbidden", "loopback_only"))
+            }
+        }
         ("GET", "/v1/displays")
         | ("POST", "/v1/displays/select")
         | ("POST", "/v1/displays/lease")
@@ -981,6 +1164,8 @@ fn handle_connection(
     peer: SocketAddr,
     state: &Arc<RwLock<CompanionServerConfig>>,
     leases: &LeaseCell,
+    approvals: &PendingApprovalQueue,
+    stop: &Arc<AtomicBool>,
     tls_config: &Arc<ServerConfig>,
     refresher: &DisplayRefresherCell,
     lock_probe: &LockStateProbeCell,
@@ -1003,8 +1188,16 @@ fn handle_connection(
 
     match first[0] {
         MARKER_DEVICE_ACCESS => {
-            handle_device_access_v1(stream, peer, state, Some(tls_config), deadline)
-                .map_err(std::io::Error::other)?;
+            handle_device_access_v1(
+                stream,
+                peer,
+                state,
+                approvals,
+                stop,
+                Some(tls_config),
+                deadline,
+            )
+            .map_err(std::io::Error::other)?;
         }
         MARKER_FINGERPRINT => {
             let bytes = snapshot.host_fingerprint.as_bytes();
@@ -1041,6 +1234,7 @@ fn handle_connection(
                 peer,
                 state,
                 leases,
+                approvals,
                 tls_config,
                 refresher,
                 lock_probe,
@@ -1058,6 +1252,7 @@ fn handle_connection(
                 None,
                 state,
                 leases,
+                approvals,
                 refresher,
                 lock_probe,
                 unlock_ctrl,
@@ -1070,12 +1265,34 @@ fn handle_connection(
     Ok(())
 }
 
+/// Probes whether the client TCP socket has disconnected (EOF or reset) while waiting
+/// for interactive host-owner approval, without consuming any buffered data.
+fn is_peer_disconnected(sock: &TcpStream) -> bool {
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(10)));
+    let mut probe = [0u8; 1];
+    match sock.peek(&mut probe) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+            ) =>
+        {
+            false
+        }
+        Err(_) => true,
+    }
+}
+
 /// Implements PiuLink Device Access v1 (Marker `0x01`) wire-compatible with
 /// Windows Client (`apps/windows-client/rust-client/src/stream/access.rs`) and Android.
 fn handle_device_access_v1(
     stream: TcpStream,
     peer: SocketAddr,
     state: &Arc<RwLock<CompanionServerConfig>>,
+    approvals: &PendingApprovalQueue,
+    stop: &Arc<AtomicBool>,
     tls_config: Option<&Arc<ServerConfig>>,
     deadline: Instant,
 ) -> Result<()> {
@@ -1221,83 +1438,147 @@ fn handle_device_access_v1(
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|raw| serde_json::from_str::<HostStateData>(&raw).ok());
 
-    let already_paired = snapshot
-        .paired_fingerprints
-        .iter()
-        .any(|fp| fp.eq_ignore_ascii_case(&client_fp))
-        || disk_state.as_ref().is_some_and(|st| {
-            st.devices
-                .iter()
-                .any(|d| d.trusted && d.fingerprint.eq_ignore_ascii_case(&client_fp))
-        });
-
     let has_password_configured = disk_state
         .as_ref()
         .is_some_and(|st| st.access_password_sha256.is_some());
 
+    let already_paired = has_password_configured
+        && (snapshot
+            .paired_fingerprints
+            .iter()
+            .any(|fp| fp.eq_ignore_ascii_case(&client_fp))
+            || disk_state.as_ref().is_some_and(|st| {
+                st.devices
+                    .iter()
+                    .any(|d| d.trusted && d.fingerprint.eq_ignore_ascii_case(&client_fp))
+            }));
+
+    let dev_name = proof
+        .name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("PiuLink-Client")
+        .to_string();
+
+    let mut from_approval = false;
     let decision: &'static str = if already_paired {
         "Authorized"
-    } else if let Some(pw) = proof.password.as_deref() {
-        if disk_state.as_ref().is_some_and(|st| st.verify_access_password(pw)) {
+    } else if let Some(pw) = proof.password.as_deref().filter(|s| !s.is_empty()) {
+        if has_password_configured && disk_state.as_ref().is_some_and(|st| st.verify_access_password(pw)) {
+            // Auto-cancel any pending interactive approval from this same peer on password success.
+            approvals.cancel_for_fingerprint(&client_fp);
             "Authorized"
         } else {
             "PasswordRejected"
         }
-    } else if proof.invitation.as_deref().is_some_and(|inv| !inv.trim().is_empty()) {
-        if disk_state.as_ref().is_some_and(|st| st.invite.enabled) {
-            "Authorized"
-        } else {
-            "RouteDisabled"
+    } else if let Some(inv) = proof.invitation.as_deref().filter(|s| !s.trim().is_empty()) {
+        match disk_state.as_ref() {
+            Some(st) if has_password_configured && st.allow_public_direct && st.invite.enabled => {
+                if let Some(owner_token) = st.invite.owner_token.as_deref() {
+                    if crate::invite::verify_invite_access_secret(inv, owner_token, &st.host_id) {
+                        approvals.cancel_for_fingerprint(&client_fp);
+                        "Authorized"
+                    } else {
+                        "ProofRejected"
+                    }
+                } else {
+                    "RouteDisabled"
+                }
+            }
+            _ => "RouteDisabled",
         }
-    } else if proof.request_approval && peer.ip().is_loopback() && !has_password_configured {
-        "Authorized"
-    } else if has_password_configured {
-        "PasswordRequired"
-    } else if proof.request_approval && peer.ip().is_loopback() {
-        "Authorized"
+    } else if proof.request_approval {
+        // Real interactive approval queue: NO loopback auto-authorize shortcut and NO short 10s deadline.
+        // Wait until owner decides (AllowOnce / Deny), concurrent password cancels, server stops, or client disconnects.
+        let (approval_id, cell) =
+            approvals.enqueue(dev_name.clone(), client_fp.clone(), peer.ip().to_string());
+        let (lock, cv) = &*cell;
+        let outcome = loop {
+            if stop.load(Ordering::Acquire) {
+                approvals.remove(&approval_id);
+                return Ok(());
+            }
+            {
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(dec) = *guard {
+                    break dec;
+                }
+                let (guard, _) = cv
+                    .wait_timeout(guard, Duration::from_millis(250))
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(dec) = *guard {
+                    break dec;
+                }
+            }
+            if is_peer_disconnected(&tls.sock) {
+                approvals.remove(&approval_id);
+                return Ok(());
+            }
+        };
+        match outcome {
+            ApprovalDecision::AllowOnce => {
+                from_approval = true;
+                "Authorized"
+            }
+            ApprovalDecision::Deny => "Denied",
+            ApprovalDecision::CancelledByPassword => "Cancelled",
+        }
     } else {
         "PasswordRequired"
     };
 
-    if decision == "Authorized" {
-        // Enroll client cert into in-memory Companion state, host-state.json, and sunshine/state.json
-        let dev_uuid = Uuid::new_v4().to_string();
-        let dev_name = proof
-            .name
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("PiuLink-Client")
-            .to_string();
+    // Restore write timeout before sending the reply frame (may have been waiting for owner approval).
+    let _ = tls.sock.set_write_timeout(Some(Duration::from_secs(5)));
 
-        if let Ok(mut guard) = state.write() {
-            if !guard
-                .paired_fingerprints
-                .iter()
-                .any(|fp| fp.eq_ignore_ascii_case(&client_fp))
-            {
-                guard.paired_fingerprints.push(client_fp.clone());
+    if decision == "Authorized" {
+        let dev_uuid = Uuid::new_v4().to_string();
+
+        // Never persist `trusted: true` when `!has_password_configured` or from incoming approval
+        // (`AllowOnce` registers `trusted: false`). Permanent trust can only be toggled explicitly
+        // on Paired Devices when `has_password_configured == true`.
+        let keep_trusted = already_paired && has_password_configured && !from_approval;
+
+        if keep_trusted {
+            if let Ok(mut guard) = state.write() {
+                if !guard
+                    .paired_fingerprints
+                    .iter()
+                    .any(|fp| fp.eq_ignore_ascii_case(&client_fp))
+                {
+                    guard.paired_fingerprints.push(client_fp.clone());
+                }
             }
         }
 
         if let (Some(hs_path), Some(st)) = (snapshot.host_state_path.as_ref(), disk_state.as_mut())
         {
-            if !st
+            if let Some(existing) = st
                 .devices
-                .iter()
-                .any(|d| d.fingerprint.eq_ignore_ascii_case(&client_fp))
+                .iter_mut()
+                .find(|d| d.fingerprint.eq_ignore_ascii_case(&client_fp))
             {
+                if !has_password_configured {
+                    existing.trusted = false;
+                }
+                existing.name = dev_name.clone();
+                let peer_ip_str = peer.ip().to_string();
+                if !existing.addresses.iter().any(|a| a == &peer_ip_str) {
+                    existing.addresses.insert(0, peer_ip_str);
+                    existing.addresses.truncate(8);
+                }
+            } else {
                 st.devices.push(PairedDevice {
                     uuid: dev_uuid.clone(),
                     name: dev_name.clone(),
                     fingerprint: client_fp.clone(),
-                    trusted: true,
+                    trusted: false,
                     addresses: vec![peer.ip().to_string()],
                     transfer_token: None,
                 });
-                st.updated_at_epoch_secs = crate::host_state::now_epoch_secs();
-                if let Ok(json_bytes) = serde_json::to_vec_pretty(st) {
-                    let _ = crate::host_state::write_atomic_private(hs_path, &json_bytes);
-                }
+            }
+            st.updated_at_epoch_secs = crate::host_state::now_epoch_secs();
+            if let Ok(json_bytes) = serde_json::to_vec_pretty(st) {
+                let _ = crate::host_state::write_atomic_private(hs_path, &json_bytes);
             }
         }
 
@@ -1344,6 +1625,7 @@ fn handle_tls_connection(
     peer: SocketAddr,
     state: &Arc<RwLock<CompanionServerConfig>>,
     leases: &LeaseCell,
+    approvals: &PendingApprovalQueue,
     tls_config: &Arc<ServerConfig>,
     refresher: &DisplayRefresherCell,
     lock_probe: &LockStateProbeCell,
@@ -1420,6 +1702,7 @@ fn handle_tls_connection(
                 owner.as_deref(),
                 state,
                 leases,
+                approvals,
                 refresher,
                 lock_probe,
                 unlock_ctrl,
@@ -1548,6 +1831,7 @@ pub fn handle_http_request(
         None
     };
     let leases: LeaseCell = Arc::new(Mutex::new(None));
+    let approvals = PendingApprovalQueue::default();
     let refresher: DisplayRefresherCell = Arc::new(RwLock::new(None));
     let lock_probe: LockStateProbeCell = Arc::new(RwLock::new(None));
     let unlock_ctrl: UnlockControllerCell =
@@ -1560,6 +1844,7 @@ pub fn handle_http_request(
         owner,
         &state,
         &leases,
+        &approvals,
         &refresher,
         &lock_probe,
         &unlock_ctrl,
@@ -1577,6 +1862,7 @@ fn handle_http_request_io<S: CompanionIo>(
     owner: Option<&str>,
     state: &Arc<RwLock<CompanionServerConfig>>,
     leases: &LeaseCell,
+    approvals: &PendingApprovalQueue,
     refresher: &DisplayRefresherCell,
     lock_probe: &LockStateProbeCell,
     unlock_ctrl: &UnlockControllerCell,
@@ -1735,6 +2021,58 @@ fn handle_http_request_io<S: CompanionIo>(
 
     let stream = reader.into_inner();
     match (method, path) {
+        ("GET", "/v1/approvals/pending") => {
+            let pending = approvals.list();
+            let resp = serde_json::json!({ "pending": pending });
+            write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+        }
+        ("POST", "/v1/approvals/decide") => {
+            match serde_json::from_slice::<serde_json::Value>(&body) {
+                Ok(val) => {
+                    let id = val.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let raw_dec = val
+                        .get("decision")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let parsed_dec = match raw_dec {
+                        "allowOnce" | "allow_once" | "allow" => Some(ApprovalDecision::AllowOnce),
+                        "deny" | "reject" => Some(ApprovalDecision::Deny),
+                        _ => None,
+                    };
+                    if id.is_empty() || parsed_dec.is_none() {
+                        let resp = serde_json::json!({
+                            "error": "invalid_approval_decision",
+                            "allowed": ["allowOnce", "deny"]
+                        });
+                        write_http_json(
+                            stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )?;
+                    } else {
+                        let resolved = approvals.decide(id, parsed_dec.unwrap());
+                        let resp = serde_json::json!({
+                            "ok": true,
+                            "resolved": resolved,
+                            "id": id,
+                            "decision": raw_dec
+                        });
+                        write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+                    }
+                }
+                Err(_) => {
+                    let resp = serde_json::json!({ "error": "invalid_request" });
+                    write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+            }
+        }
         ("GET", "/v1/displays") => {
             let displays = refresh_displays_if_configured(state, refresher, &snapshot.displays);
             let inv = build_companion_inventory(
@@ -2238,7 +2576,7 @@ fn pair_transfer_peer(
             uuid: device_id.to_string(),
             name: device_name.to_string(),
             fingerprint: fp_upper,
-            trusted: true,
+            trusted: false,
             addresses: vec![peer_addr],
             transfer_token: Some(fresh_token.clone()),
         });
@@ -2300,6 +2638,7 @@ mod tests {
 
         let state = Arc::new(RwLock::new(CompanionServerConfig::default()));
         let leases: LeaseCell = Arc::new(Mutex::new(None));
+        let approvals = PendingApprovalQueue::default();
         let refresher: DisplayRefresherCell = Arc::new(RwLock::new(None));
         let lock_probe: LockStateProbeCell = Arc::new(RwLock::new(None));
         let unlock_ctrl: UnlockControllerCell =
@@ -2314,6 +2653,7 @@ mod tests {
             peer,
             &state,
             &leases,
+            &approvals,
             &tls_config,
             &refresher,
             &lock_probe,
@@ -2762,5 +3102,72 @@ mod tests {
 
         server.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_accept_errors_are_classified_for_retry() {
+        for kind in [
+            ErrorKind::WouldBlock,
+            ErrorKind::Interrupted,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::TimedOut,
+            ErrorKind::InvalidInput,
+        ] {
+            let err = std::io::Error::new(kind, "transient");
+            assert!(is_transient_accept_error(&err), "expected transient: {kind:?}");
+        }
+        // Synthetic POSIX errno (EINVAL=22, EPROTO=71, EMFILE=24, ENFILE=23, ENOBUFS=105, ENOMEM=12)
+        for code in [22, 71, 24, 23, 105, 12] {
+            let err = std::io::Error::from_raw_os_error(code);
+            assert!(is_transient_accept_error(&err), "expected transient errno {code}");
+        }
+        let fatal = std::io::Error::new(ErrorKind::PermissionDenied, "fatal");
+        assert!(!is_transient_accept_error(&fatal));
+    }
+
+    #[test]
+    fn pending_approval_queue_allows_once_denies_cancels_on_password_and_rejects_direct_trust() {
+        let queue = PendingApprovalQueue::default();
+        let fp = "F".repeat(64);
+        let (id1, cell1) = queue.enqueue("Client-1".into(), fp.clone(), "127.0.0.1".into());
+        assert_eq!(queue.list().len(), 1);
+        assert!(queue.decide(&id1, ApprovalDecision::AllowOnce));
+        assert_eq!(*cell1.0.lock().unwrap(), Some(ApprovalDecision::AllowOnce));
+        assert!(queue.list().is_empty());
+
+        // Concurrent password verification auto-cancels pending approval for the same fingerprint.
+        let (_id2, cell2) = queue.enqueue("Client-1".into(), fp.clone(), "127.0.0.1".into());
+        assert_eq!(queue.cancel_for_fingerprint(&fp), 1);
+        assert_eq!(
+            *cell2.0.lock().unwrap(),
+            Some(ApprovalDecision::CancelledByPassword)
+        );
+        assert!(queue.list().is_empty());
+
+        // HTTP /v1/approvals/decide must reject "trust" (only allowOnce / deny are permitted).
+        let mut server = CompanionServer::start(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            CompanionServerConfig {
+                host_fingerprint: "D".repeat(64),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let bad_body = r#"{"id":"req-1","decision":"trust"}"#;
+        let mut s = TcpStream::connect(server.local_addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = format!(
+            "POST /v1/approvals/decide HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            bad_body.len(),
+            bad_body
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+        assert!(resp.contains("invalid_approval_decision"), "resp={resp}");
+        server.stop();
     }
 }

@@ -13,8 +13,9 @@ use piulink_linux_host::display::{
     build_companion_inventory, detect_displays_or_fallback, DisplayRestoreJournal,
 };
 use piulink_linux_host::host_state::{
-    is_valid_custom_port, load_paired_fingerprints_from_file, write_atomic_private,
-    HostStateStore, XdgPaths, COMPANION_PORT, DEFAULT_HTTP_PORT, MAX_CUSTOM_PORT, MIN_CUSTOM_PORT,
+    append_host_log, is_valid_custom_port, load_paired_fingerprints_from_file,
+    open_host_log_append, write_atomic_private, HostStateStore, XdgPaths, COMPANION_PORT,
+    DEFAULT_HTTP_PORT, MAX_CUSTOM_PORT, MIN_CUSTOM_PORT,
 };
 use piulink_linux_host::internal_media;
 use piulink_linux_host::invite::{
@@ -287,9 +288,25 @@ fn spawn_stream_host(
             cmd.env("PIULINK_FFMPEG", self_exe);
         }
     }
+    let (stdout_stdio, stderr_stdio) = match open_host_log_append() {
+        Some(f) => {
+            let err_f = f.try_clone().ok();
+            (
+                Stdio::from(f),
+                err_f.map(Stdio::from).unwrap_or_else(Stdio::inherit),
+            )
+        }
+        None => (Stdio::inherit(), Stdio::inherit()),
+    };
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stdout(stdout_stdio)
+        .stderr(stderr_stdio);
+    append_host_log(&format!(
+        "spawning stream-host {} on port {} (mode={})",
+        stream_host_bin.display(),
+        http_port,
+        session_mode
+    ));
     cmd.spawn()
         .with_context(|| format!("spawn {}", stream_host_bin.display()))
 }
@@ -360,6 +377,10 @@ fn serve_loop(
     let direct_exe = resolve_direct_binary(paths);
     let mut direct_runner = DirectInviteRunner::spawn(paths.clone(), direct_exe);
     let bound = server.local_addr();
+    append_host_log(&format!(
+        "Companion listening on {bound} (fp={})",
+        store.host_fingerprint()
+    ));
     if opts.json {
         print_value(&serde_json::json!({
             "status": "listening",
@@ -743,6 +764,49 @@ fn run() -> Result<()> {
                     );
                 }
             }
+        }
+        ["peers", "trust", fp] | ["clients", "trust", fp] => {
+            let updated = store.set_device_trusted(fp, true)?;
+            if !updated {
+                bail!("Paired device with fingerprint '{fp}' not found.");
+            }
+            if opts.json {
+                print_value(&serde_json::json!({ "fingerprint": fp, "trusted": true }))?;
+            } else {
+                println!("Device {fp} marked as trusted.");
+            }
+        }
+        ["peers", "untrust", fp] | ["clients", "untrust", fp] => {
+            let updated = store.set_device_trusted(fp, false)?;
+            if !updated {
+                bail!("Paired device with fingerprint '{fp}' not found.");
+            }
+            if opts.json {
+                print_value(&serde_json::json!({ "fingerprint": fp, "trusted": false }))?;
+            } else {
+                println!("Device {fp} trust revoked.");
+            }
+        }
+        ["approval", "pending"] => {
+            let url = format!("http://127.0.0.1:{companion_port}/v1/approvals/pending");
+            let mut resp = ureq::get(&url)
+                .call()
+                .with_context(|| format!("query pending approvals at {url}"))?;
+            let val: serde_json::Value = resp.body_mut().read_json()?;
+            print_value(&val)?;
+        }
+        ["approval", decision @ ("allow" | "allowOnce" | "deny"), id] => {
+            let wire_dec = if *decision == "deny" {
+                "deny"
+            } else {
+                "allowOnce"
+            };
+            let url = format!("http://127.0.0.1:{companion_port}/v1/approvals/decide");
+            let mut resp = ureq::post(&url)
+                .send_json(serde_json::json!({ "id": id, "decision": wire_dec }))
+                .with_context(|| format!("send approval decision to {url}"))?;
+            let val: serde_json::Value = resp.body_mut().read_json()?;
+            print_value(&val)?;
         }
         ["access-password"] | ["access-password", "status"] => {
             let configured = store.data().access_password_sha256.is_some();

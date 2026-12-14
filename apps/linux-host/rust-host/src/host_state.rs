@@ -302,7 +302,7 @@ impl HostStateData {
             active_port: None,
             companion_port: COMPANION_PORT,
             ssh_port: env_ssh_port(),
-            allow_public_direct: true,
+            allow_public_direct: false,
             invite: InviteState::default(),
             access_password_sha256: None,
             devices: Vec::new(),
@@ -508,6 +508,20 @@ impl HostStateStore {
             data.host_fingerprint = tls_identity.fingerprint.clone();
             needs_save = true;
         }
+        if data.access_password_sha256.is_none() {
+            if data.allow_public_direct {
+                data.allow_public_direct = false;
+                needs_save = true;
+            }
+            if data.invite.enabled {
+                data.invite.enabled = false;
+                needs_save = true;
+            }
+            if data.invite.last_link.is_some() {
+                data.invite.last_link = None;
+                needs_save = true;
+            }
+        }
 
         let store = Self {
             paths,
@@ -555,6 +569,14 @@ impl HostStateStore {
 
     pub fn set_access_password_hash(&mut self, hash: Option<String>) -> Result<()> {
         self.data.access_password_sha256 = hash;
+        if self.data.access_password_sha256.is_none() {
+            self.data.allow_public_direct = false;
+            self.data.invite.enabled = false;
+            self.data.invite.last_link = None;
+            for dev in &mut self.data.devices {
+                dev.trusted = false;
+            }
+        }
         self.save()
     }
 
@@ -581,19 +603,43 @@ impl HostStateStore {
     }
 
     pub fn set_allow_public_direct(&mut self, enabled: bool) -> Result<()> {
+        if enabled && self.data.access_password_sha256.is_none() {
+            bail!("Set a host access password before enabling public direct connections.");
+        }
         self.data.allow_public_direct = enabled;
         if !enabled {
             self.data.invite.enabled = false;
-            self.data.invite.owner_token = None;
             self.data.invite.last_link = None;
         }
         self.save()
+    }
+
+    pub fn set_device_trusted(&mut self, fingerprint: &str, trusted: bool) -> Result<bool> {
+        if trusted && self.data.access_password_sha256.is_none() {
+            bail!("Cannot trust a device while no host access password is configured.");
+        }
+        let needle = fingerprint.trim().to_ascii_uppercase();
+        if let Some(existing) = self
+            .data
+            .devices
+            .iter_mut()
+            .find(|d| d.fingerprint.eq_ignore_ascii_case(&needle))
+        {
+            existing.trusted = trusted;
+            self.save()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn upsert_device(&mut self, mut device: PairedDevice) -> Result<()> {
         device.fingerprint = device.fingerprint.trim().to_ascii_uppercase();
         if !is_valid_fingerprint(&device.fingerprint) {
             bail!("Invalid 64-hex device fingerprint");
+        }
+        if device.trusted && self.data.access_password_sha256.is_none() {
+            device.trusted = false;
         }
         if let Some(existing) = self
             .data
@@ -736,6 +782,41 @@ pub fn write_atomic_private(path: &Path, data: &[u8]) -> Result<()> {
         return Err(err).with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()));
     }
     Ok(())
+}
+
+/// Resolves the persistent host log path (`~/.local/share/piulink/logs/host.log`).
+pub fn resolve_host_log_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("share"))
+        })?;
+    Some(base.join("piulink").join("logs").join("host.log"))
+}
+
+/// Opens `~/.local/share/piulink/logs/host.log` for appending, creating parent directories.
+pub fn open_host_log_append() -> Option<fs::File> {
+    let path = resolve_host_log_path()?;
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()
+}
+
+/// Appends a single timestamped line to `~/.local/share/piulink/logs/host.log`.
+pub fn append_host_log(line: &str) {
+    if let Some(mut file) = open_host_log_append() {
+        let ts = now_epoch_secs();
+        let _ = writeln!(file, "[{ts}] {line}");
+    }
 }
 
 /// Read-only reload of trusted paired fingerprints from `host-state.json`

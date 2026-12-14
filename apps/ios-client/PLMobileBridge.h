@@ -94,8 +94,16 @@ uint16_t PLResolveCompanionPort(NSString *host, uint16_t httpsPort, NSString *ex
 uint16_t PLExtractCompanionPortHint(NSData *serverInfo, NSString *expectedHostID);
 uint16_t PLResolveEnrollmentCompanionPort(NSString *host, uint16_t httpsPort, NSString *expectedHostID,
     NSString *pin, NSData *certificate, NSData *key, uint16_t sameHostHint, NSError **error);
+@interface PLAuthorizeCancelToken : NSObject
+- (void)cancel;
+@property (nonatomic, readonly, getter=isCancelled) BOOL cancelled;
+@end
+
 MobileAccessGrant *MobileAuthorizeDevice(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key,
     id<MobileDeviceSigner> signer, NSString *name, NSString *password, NSString *secret, BOOL once, NSError **error);
+MobileAccessGrant *MobileAuthorizeDeviceCancellable(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key,
+    id<MobileDeviceSigner> signer, NSString *name, NSString *password, NSString *secret, BOOL once,
+    PLAuthorizeCancelToken *cancelToken, NSError **error);
 MobileDisplayInventory *MobileReadDisplayInventory(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate,
     NSData *key, NSError **error);
 BOOL MobilePrepareDesktopOnDisplay(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key,

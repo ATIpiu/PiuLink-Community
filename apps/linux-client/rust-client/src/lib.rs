@@ -34,7 +34,9 @@ use piulink_client_app::{ComputerRecord, ComputerRegistry, PairState, StreamPref
 use piulink_matte_ui::supported_languages;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write as _;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -85,6 +87,37 @@ impl ClientPaths {
 
     pub fn identity_dir(&self) -> PathBuf {
         self.data_dir.join("identity")
+    }
+}
+
+/// Resolves the persistent client log path (`~/.local/share/piulink/logs/client.log`).
+pub fn resolve_client_log_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("share"))
+        })?;
+    Some(base.join("piulink").join("logs").join("client.log"))
+}
+
+/// Appends a timestamped log line to `~/.local/share/piulink/logs/client.log`.
+pub fn append_client_log(line: &str) {
+    let Some(path) = resolve_client_log_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{ts}] {line}");
     }
 }
 
@@ -298,12 +331,13 @@ pub fn authorize_and_connect_host_with_options(
         .preferred_address()
         .map(str::to_owned)
         .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no reachable address"))?;
-    let probe = probe_companion_fingerprint(&host, companion_port, timeout)?;
+    let probe_timeout = timeout.min(Duration::from_secs(8));
+    let probe = probe_companion_fingerprint(&host, companion_port, probe_timeout)?;
 
     let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
     let device_key = device_access::DeviceKey::load_or_create(&paths.identity_dir())?;
 
-    let (authorized, status, launch_permit) = match device_access::exchange_device_access(
+    let outcome = device_access::exchange_device_access(
         &host,
         companion_port,
         &probe.fingerprint,
@@ -313,14 +347,12 @@ pub fn authorize_and_connect_host_with_options(
         invitation,
         request_approval,
         timeout,
-    ) {
-        Ok(outcome) => (outcome.authorized, outcome.status, outcome.launch_permit),
-        Err(_) if password.is_none() && invitation.is_none() => {
-            // Compatibility fallback for minimal unit-test mock servers that only answer Marker 0x02
-            (true, "Authorized".to_string(), None)
-        }
-        Err(err) => return Err(err),
-    };
+    )?;
+    let (authorized, status, launch_permit) =
+        (outcome.authorized, outcome.status, outcome.launch_permit);
+    append_client_log(&format!(
+        "device-access host={host}:{companion_port} status={status} authorized={authorized}"
+    ));
 
     if authorized {
         record.pair_state = PairState::Paired;
@@ -362,6 +394,9 @@ pub fn launch_gui_with_options(
     smoke_mode: bool,
     verify_all_buttons: bool,
 ) -> Result<Option<ipc_server::SmokeAck>> {
+    append_client_log(&format!(
+        "launch_gui_with_options smoke={smoke_mode} verify_all_buttons={verify_all_buttons}"
+    ));
     let auto_exit = smoke_mode || verify_all_buttons;
     let mut ipc = ipc_server::start_ipc_server_with_options(
         paths,
@@ -463,27 +498,30 @@ mod tests {
             stream.flush().unwrap();
         });
 
-        let result = authorize_and_connect_host(
+        let err = authorize_and_connect_host(
             &paths,
             "brand-new-host",
             port,
-            Duration::from_secs(3),
+            Duration::from_secs(2),
         )
-        .unwrap();
+        .unwrap_err();
         server.join().unwrap();
-
-        assert_eq!(result.fingerprint, expected_fp);
-        assert_eq!(result.pair_state, PairState::Paired);
-        assert!(result.ready_for_app_list);
-        assert_eq!(result.action, HostPrimaryAction::FetchAppsOrConnect);
+        assert!(
+            !err.to_string().is_empty(),
+            "missing Marker 0x01 server must fail instead of silently authorizing"
+        );
 
         let reloaded = load_registry(&paths)
             .unwrap()
             .get_by_uuid("brand-new-host")
             .cloned()
             .unwrap();
-        assert_eq!(host_primary_action(&reloaded), HostPrimaryAction::FetchAppsOrConnect);
-        assert!(guard_app_list_fetch(&reloaded).is_ok());
+        assert_eq!(reloaded.pair_state, PairState::NotPaired);
+        assert_eq!(
+            host_primary_action(&reloaded),
+            HostPrimaryAction::AuthorizeAndConnect
+        );
+        assert!(guard_app_list_fetch(&reloaded).is_err());
 
         let _ = fs::remove_dir_all(&paths.data_dir);
     }

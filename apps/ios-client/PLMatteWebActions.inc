@@ -228,14 +228,57 @@
     return ^(NSString *detail, PLDeviceAccessAnswer answer) {
         MainFrameViewController *owner = weakSelf;
         if (!owner || attempt.cancelled || owner->_plWebRouteAttempt != attempt || host != owner->_selectedHost) {
-            answer(nil, NO, YES);
+            if (answer) answer(nil, NO, YES);
             return;
         }
-        owner->_plWebAccessAnswer = answer;
-        NSString *defaultPrompt = @"输入连接密码，或请电脑主人授权。";
-        NSString *errorText = (detail.length && ![detail isEqualToString:defaultPrompt]) ? detail : @"";
-        [owner->_plMatteWeb updatePairing:@{@"mode":@"access", @"title":PLHostDisplayName(host) ?: @"配对与授权",
-            @"error":errorText, @"message":defaultPrompt}];
+        NSDictionary *structured = nil;
+        if (detail.length && [detail hasPrefix:@"{"]) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:[detail dataUsingEncoding:NSUTF8StringEncoding]
+                options:0 error:nil];
+            if ([parsed isKindOfClass:NSDictionary.class] && [parsed[@"plMatte"] boolValue]) {
+                structured = parsed;
+            }
+        }
+        if ([structured[@"type"] isEqualToString:@"dismiss"]) {
+            owner->_plWebAccessAnswer = nil;
+            [owner->_plMatteWeb updatePairing:@{@"type":@"dismiss"}];
+            return;
+        }
+        if (answer) {
+            owner->_plWebAccessAnswer = answer;
+        }
+        NSString *fingerprint = [structured[@"fingerprint"] isKindOfClass:NSString.class] ? structured[@"fingerprint"] : @"";
+        if (!fingerprint.length) {
+            NSString *link = [PiuLinkInvite savedLink:host.uuid];
+            NSString *key = host.serverCert.length ? MobileCertificatePin(host.serverCert, nil) :
+                (link.length ? MobileParseAccessInvite(link, nil).hostKey : nil);
+            if (key.length) fingerprint = [key substringToIndex:MIN((NSUInteger)16, key.length)];
+        }
+        NSString *errorText = @"";
+        BOOL waitingHost = YES;
+        BOOL busy = NO;
+        BOOL clearPassword = NO;
+        if (structured) {
+            errorText = [structured[@"error"] isKindOfClass:NSString.class] ? structured[@"error"] : @"";
+            waitingHost = structured[@"waitingHost"] == nil || [structured[@"waitingHost"] boolValue];
+            busy = [structured[@"busy"] boolValue];
+            clearPassword = [structured[@"clearPassword"] boolValue];
+        } else {
+            NSString *defaultPrompt = @"输入连接密码，或请电脑主人授权。";
+            errorText = (detail.length && ![detail isEqualToString:defaultPrompt]) ? detail : @"";
+        }
+        NSString *hostTitle = PLHostDisplayName(host) ?: @"连接确认";
+        [owner->_plMatteWeb updatePairing:@{
+            @"mode": @"access",
+            @"title": hostTitle,
+            @"hostName": hostTitle,
+            @"fingerprint": fingerprint ?: @"",
+            @"expectedUuid": host.uuid ?: @"",
+            @"waitingHost": @(waitingHost),
+            @"busy": @(busy),
+            @"clearPassword": @(clearPassword),
+            @"error": errorText ?: @"",
+        }];
     };
 }
 
@@ -245,7 +288,8 @@
     BOOL approval = [command isEqualToString:@"requestOwnerApproval"];
     id password = args.firstObject;
     if (!approval && (![password isKindOfClass:NSString.class] || ![password length])) return;
-    _plWebAccessAnswer = nil;
+    // Keep _plWebAccessAnswer active while waiting for Host approval or retrying passwords;
+    // it is cleared only on cancel, dismiss, or connection completion.
     answer(approval ? nil : password, approval, NO);
 }
 

@@ -395,6 +395,10 @@ fn invite_lifecycle_enable_rotate_disable_and_service_validation() {
     assert!(normalize_service_url("https://relay.example.com/other").is_err());
     assert!(normalize_service_url("http://insecure.example.com").is_err());
 
+    // Configure host password and enable public-direct before creating an invitation.
+    store.set_access_password_hash(Some("test-hash".to_string())).unwrap();
+    store.set_allow_public_direct(true).unwrap();
+
     // Official service invite link matches HostInvite.Parse format:
     // https://atipiu.org:8443/piulink/join#<64-lower-hex>.<uuid-D>
     let (official_link, _) = InviteManager::enable(&mut store).unwrap();
@@ -553,7 +557,9 @@ fn cli_binary_e2e_status_doctor_displays_port_invite_repair_ssh() {
     let port_json: serde_json::Value = serde_json::from_slice(&port_out.stdout).unwrap();
     assert_eq!(port_json["configuredPort"], 49150);
 
-    // invite enable -> rotate -> disable
+    // invite enable -> rotate -> disable (requires password + public-direct)
+    assert!(run_cli(&["access-password", "set", "TestPass123!"]).status.success());
+    assert!(run_cli(&["public-direct", "on"]).status.success());
     let inv_en = run_cli(&["--json", "invite", "enable"]);
     assert!(inv_en.status.success());
     let inv_json: serde_json::Value = serde_json::from_slice(&inv_en.stdout).unwrap();
@@ -925,7 +931,8 @@ fn companion_mtls_enforces_paired_client_certs_and_updates_display_state() {
     let unpaired_cert_der = unpaired_client.cert.der().to_vec();
     let unpaired_key_der = unpaired_client.signing_key.serialize_der();
 
-    // Pair only `paired_client` in HostStateStore
+    // Pair only `paired_client` in HostStateStore (trusted requires host password)
+    store.set_access_password_hash(Some("test-hash".to_string())).unwrap();
     store
         .upsert_device(PairedDevice {
             uuid: "client-mtls-1".to_string(),
@@ -1349,6 +1356,8 @@ fn cli_integrated_suite_commands_and_invite_service_policy() {
     let bad_http = run_cli(&["invite-service", "http://example.test"]);
     assert!(!bad_http.status.success());
 
+    assert!(run_cli(&["access-password", "set", "TestPass123!"]).status.success());
+    assert!(run_cli(&["public-direct", "on"]).status.success());
     let en = run_cli(&["--json", "invite", "enable"]);
     assert!(en.status.success());
     let blocked_change = run_cli(&["invite-service", "official"]);

@@ -18,7 +18,10 @@
 @property (strong) TemporaryHost *host;
 @property (copy) NSString *address, *gameStreamRoute, *hostID, *pin, *secret, *deviceName;
 @property (nonatomic) uint16_t httpsPort, companionPort, unpairedPortHint;
-@property (nonatomic) BOOL retriedWithoutSecret, completed;
+@property (nonatomic) BOOL retriedWithoutSecret, completed, approvalInFlight, passwordInFlight, challengeVisible;
+@property (nonatomic) NSInteger wrongPasswordAttempts;
+@property (strong) PLAuthorizeCancelToken *approvalCancelToken;
+@property (strong) PLAuthorizeCancelToken *passwordCancelToken;
 @property (copy) void (^done)(MobileAccessGrant *);
 @property (copy) PLDeviceAccessChallenge challenge;
 @property (strong) NSProgress *attempt;
@@ -65,7 +68,14 @@
     request.deviceName = UIDevice.currentDevice.name;
     request.hostID = host.uuid;
     request.httpsPort = host.httpsPort;
-    request.deviceName = UIDevice.currentDevice.name;
+    if (attempt) {
+        void (^previousCancel)(void) = attempt.cancellationHandler;
+        __weak typeof(request) weakRequest = request;
+        attempt.cancellationHandler = ^{
+            [weakRequest cancelInFlightSockets];
+            if (previousCancel) previousCancel();
+        };
+    }
     NSData *pairedCertificate = host.serverCert;
     NSDictionary *discovered = host.companionPortDiscoveryHint;
     if (host.pairState != PairStatePaired && [request.gameStreamRoute isEqual:discovered[@"route"]]) {
@@ -142,6 +152,66 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     return value;
 }
 
+- (void)cancelInFlightSockets {
+    [self.approvalCancelToken cancel];
+    self.approvalCancelToken = nil;
+    [self.passwordCancelToken cancel];
+    self.passwordCancelToken = nil;
+}
+
+- (NSString *)shortFingerprint {
+    return self.pin.length ? [self.pin substringToIndex:MIN((NSUInteger)16, self.pin.length)] : @"";
+}
+
+- (void)dismissChallengeIfNeeded {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self dismissChallengeIfNeeded];
+        });
+        return;
+    }
+    if (!self.challengeVisible || !self.challenge) return;
+    self.challengeVisible = NO;
+    self.challenge(@"{\"plMatte\":true,\"type\":\"dismiss\"}", nil);
+}
+
+- (void)showChallengeWithError:(NSString *)errorText waitingHost:(BOOL)waitingHost clearPassword:(BOOL)clearPassword {
+    if (!self.challenge || self.completed || self.attempt.cancelled) return;
+    self.challengeVisible = YES;
+    NSDictionary *payload = @{
+        @"plMatte": @YES,
+        @"mode": @"access",
+        @"fingerprint": [self shortFingerprint],
+        @"error": errorText ?: @"",
+        @"waitingHost": @(waitingHost),
+        @"busy": @NO,
+        @"clearPassword": @(clearPassword),
+    };
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    NSString *json = jsonData ? [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding] : (errorText ?: @"");
+    __weak typeof(self) weakSelf = self;
+    self.challenge(json, ^(NSString *password, BOOL requestApproval, BOOL cancelled) {
+        PLDeviceAccess *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.completed) return;
+        if (cancelled) {
+            [strongSelf cancelInFlightSockets];
+            [strongSelf dismissChallengeIfNeeded];
+            [strongSelf finishWithGrant:nil];
+            return;
+        }
+        if (requestApproval) {
+            if (!strongSelf.approvalInFlight) {
+                [strongSelf showChallengeWithError:@"" waitingHost:YES clearPassword:NO];
+                [strongSelf startOwnerApprovalInBackground];
+            }
+            return;
+        }
+        if (password.length) {
+            [strongSelf verifyPasswordConcurrently:password];
+        }
+    });
+}
+
 - (void)finishWithGrant:(MobileAccessGrant *)grant {
     if (!NSThread.isMainThread) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -151,6 +221,8 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     }
     if (self.completed) return;
     self.completed = YES;
+    [self cancelInFlightSockets];
+    [self dismissChallengeIfNeeded];
     void (^callback)(MobileAccessGrant *) = self.done;
     self.done = nil;
     if (callback) callback(grant);
@@ -212,12 +284,187 @@ static NSString *PLConfirmedHostPin(NSString *text) {
 
 - (void)fail:(NSString *)message {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
+        if (self.completed || self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
+        [self cancelInFlightSockets];
+        [self dismissChallengeIfNeeded];
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"连接未完成" message:message preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){ [self finishWithGrant:nil]; }]];
         [self presentDialog:alert];
     });
 }
+
+- (BOOL)completeAuthorizedGrant:(MobileAccessGrant *)grant elapsedMs:(int)elapsedMs {
+    if (![grant.status isEqualToString:@"Authorized"] || !grant.certificate.length || !grant.permit.length) {
+        return NO;
+    }
+    if (self.host.serverCert.length && ![self.host.serverCert isEqual:grant.certificate]) {
+        PLConnectionFailureDetail(@"auth", @"tls", @"PeerCertChanged", self.companionPort, elapsedMs, 0);
+        [self fail:@"配对期间主机证书已改变。"];
+        return YES;
+    }
+    if (![self.gameStreamRoute isEqualToString:self.host.activeAddress] ||
+        [self.hostID caseInsensitiveCompare:self.host.uuid] != NSOrderedSame || self.httpsPort != self.host.httpsPort) {
+        PLConnectionFailureDetail(@"auth", @"invalid", @"HostRouteChanged", self.companionPort, elapsedMs, 0);
+        [self fail:@"主机地址已变更。请重新连接。"];
+        return YES;
+    }
+    grant.gameStreamRoute = self.gameStreamRoute;
+    grant.companionPort = self.companionPort;
+    grant.gameStreamHTTPSPort = self.httpsPort;
+    Log(LOG_I, @"Protected device authorization accepted on companion port %u", (unsigned)self.companionPort);
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:[PLDeviceAccess marker:self.host]];
+    [self finishWithGrant:grant];
+    return YES;
+}
+
+- (void)startOwnerApprovalInBackground {
+    if (self.completed || self.attempt.cancelled || self.approvalInFlight) return;
+    NSString *deviceName = self.deviceName.length ? self.deviceName : @"iOS";
+    PLAuthorizeCancelToken *token = [PLAuthorizeCancelToken new];
+    self.approvalCancelToken = token;
+    self.approvalInFlight = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (self.attempt.cancelled || token.isCancelled) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.approvalCancelToken == token) {
+                    self.approvalInFlight = NO;
+                    self.approvalCancelToken = nil;
+                }
+            });
+            return;
+        }
+        NSError *error = nil;
+        NSData *certificate = [CryptoManager readCertFromFile];
+        NSData *key = [CryptoManager readKeyFromFile];
+        NSTimeInterval authStarted = NSDate.date.timeIntervalSinceReferenceDate;
+        MobileAccessGrant *grant = MobileAuthorizeDeviceCancellable(self.address, self.companionPort, self.pin,
+            certificate, key, [PLDeviceSigner new], deviceName, nil, self.secret, YES, token, &error);
+        int elapsedMs = (int)MAX(0, (NSDate.date.timeIntervalSinceReferenceDate - authStarted) * 1000.0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.approvalCancelToken == token) {
+                self.approvalInFlight = NO;
+                self.approvalCancelToken = nil;
+            }
+            if (self.completed || self.attempt.cancelled || token.isCancelled ||
+                [grant.status isEqualToString:@"ApprovalCancelled"]) {
+                return;
+            }
+            if (error) {
+                if ([error.domain isEqualToString:PLMobileBridgeErrorDomain] &&
+                    error.code == PLMobileBridgeErrorDeviceAccessUnreachable) {
+                    PLConnectionFailureDetail(@"auth", @"unreachable", @"CompanionUnreachable", self.companionPort, elapsedMs, (int)error.code);
+                    [self fail:[NSString stringWithFormat:@"无法连接主机的设备授权服务（TCP %u）。请检查电脑上的 PiuLink 主机是否正在运行。",
+                        (unsigned)self.companionPort]];
+                } else {
+                    PLConnectionFailureDetail(@"auth", @"tls", @"AuthorizeExchangeFailed", self.companionPort, elapsedMs, (int)error.code);
+                    [self fail:@"设备授权未完成。请检查主机上的授权状态后重试。"];
+                }
+                return;
+            }
+            if ([self completeAuthorizedGrant:grant elapsedMs:elapsedMs]) return;
+            if ([grant.status isEqualToString:@"Declined"] || [grant.status isEqualToString:@"ApprovalDenied"]) {
+                PLConnectionFailureDetail(@"auth", @"rejected", grant.status, self.companionPort, elapsedMs, 0);
+                [self fail:@"主机已拒绝本次连接"];
+                return;
+            }
+            if ([grant.status isEqualToString:@"ApprovalTimedOut"] || [grant.status isEqualToString:@"ApprovalInterrupted"]) {
+                PLConnectionFailureDetail(@"auth",
+                    [grant.status isEqualToString:@"ApprovalTimedOut"] ? @"timeout" : @"protocol",
+                    grant.status, self.companionPort, elapsedMs, 0);
+                if (self.challenge) {
+                    [self showChallengeWithError:@"主机未响应授权请求，请输入连接密码或重试。" waitingHost:NO clearPassword:NO];
+                } else {
+                    [self fail:@"未收到主机授权。请重试或使用连接密码。"];
+                }
+                return;
+            }
+            PLConnectionFailureDetail(@"auth",
+                [grant.status isEqualToString:@"Unavailable"] ? @"offline" : @"rejected",
+                grant.status.length ? grant.status : @"AuthRejected", self.companionPort, elapsedMs, 0);
+            NSString *failureMessage = [grant.status isEqualToString:@"InviteRequired"]
+                ? @"主机的邀请已过期或不可用，请在主机重新生成邀请后再试。"
+                : @"主机未授权此设备。";
+            [self fail:failureMessage];
+        });
+    });
+}
+
+- (void)verifyPasswordConcurrently:(NSString *)password {
+    if (self.completed || self.attempt.cancelled || self.passwordInFlight || !password.length) return;
+    NSString *deviceName = self.deviceName.length ? self.deviceName : @"iOS";
+    PLAuthorizeCancelToken *token = [PLAuthorizeCancelToken new];
+    self.passwordCancelToken = token;
+    self.passwordInFlight = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (self.attempt.cancelled || token.isCancelled) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.passwordCancelToken == token) {
+                    self.passwordInFlight = NO;
+                    self.passwordCancelToken = nil;
+                }
+            });
+            return;
+        }
+        NSError *error = nil;
+        NSData *certificate = [CryptoManager readCertFromFile];
+        NSData *key = [CryptoManager readKeyFromFile];
+        NSTimeInterval authStarted = NSDate.date.timeIntervalSinceReferenceDate;
+        MobileAccessGrant *grant = MobileAuthorizeDeviceCancellable(self.address, self.companionPort, self.pin,
+            certificate, key, [PLDeviceSigner new], deviceName, password, self.secret, NO, token, &error);
+        int elapsedMs = (int)MAX(0, (NSDate.date.timeIntervalSinceReferenceDate - authStarted) * 1000.0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.passwordCancelToken == token) {
+                self.passwordInFlight = NO;
+                self.passwordCancelToken = nil;
+            }
+            if (self.completed || self.attempt.cancelled || token.isCancelled ||
+                [grant.status isEqualToString:@"ApprovalCancelled"]) {
+                return;
+            }
+            if (error) {
+                PLConnectionFailureDetail(@"auth", @"tls", @"PasswordVerifyFailed", self.companionPort, elapsedMs, (int)error.code);
+                if (self.challenge) {
+                    [self showChallengeWithError:@"密码校验失败，请重试，或继续等待主机确认。"
+                                     waitingHost:self.approvalInFlight
+                                   clearPassword:NO];
+                } else {
+                    [self fail:@"设备授权未完成。请检查主机上的授权状态后重试。"];
+                }
+                return;
+            }
+            if ([self completeAuthorizedGrant:grant elapsedMs:elapsedMs]) return;
+            if ([grant.status isEqualToString:@"PasswordRejected"]) {
+                PLConnectionFailureDetail(@"auth", @"rejected", @"PasswordRejected", self.companionPort, elapsedMs, 0);
+                self.wrongPasswordAttempts += 1;
+                if (self.wrongPasswordAttempts >= 3) {
+                    [self fail:@"密码连续错误 3 次，已退出本次连接"];
+                    return;
+                }
+                NSInteger remaining = 3 - self.wrongPasswordAttempts;
+                NSString *msg = [NSString stringWithFormat:@"密码错误（还可重试 %ld 次）", (long)remaining];
+                if (self.challenge) {
+                    [self showChallengeWithError:msg waitingHost:self.approvalInFlight clearPassword:YES];
+                } else {
+                    [self fail:msg];
+                }
+                return;
+            }
+            if ([grant.status isEqualToString:@"Declined"] || [grant.status isEqualToString:@"ApprovalDenied"]) {
+                PLConnectionFailureDetail(@"auth", @"rejected", grant.status, self.companionPort, elapsedMs, 0);
+                [self fail:@"主机已拒绝本次连接"];
+                return;
+            }
+            PLConnectionFailureDetail(@"auth",
+                [grant.status isEqualToString:@"Unavailable"] ? @"offline" : @"rejected",
+                grant.status.length ? grant.status : @"AuthRejected", self.companionPort, elapsedMs, 0);
+            NSString *failureMessage = [grant.status isEqualToString:@"InviteRequired"]
+                ? @"主机的邀请已过期或不可用，请在主机重新生成邀请后再试。"
+                : @"主机未授权此设备。";
+            [self fail:failureMessage];
+        });
+    });
+}
+
 - (void)submit:(NSString *)password once:(BOOL)once {
     NSString *deviceName = self.deviceName.length ? self.deviceName : @"iOS";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -242,10 +489,10 @@ static NSString *PLConfirmedHostPin(NSString *text) {
         if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
         NSTimeInterval authStarted = NSDate.date.timeIntervalSinceReferenceDate;
         MobileAccessGrant *grant = MobileAuthorizeDevice(self.address, self.companionPort, self.pin,
-            certificate, key, [PLDeviceSigner new], self.deviceName, password, self.secret, once, &error);
+            certificate, key, [PLDeviceSigner new], deviceName, password, self.secret, once, &error);
         int elapsedMs = (int)MAX(0, (NSDate.date.timeIntervalSinceReferenceDate - authStarted) * 1000.0);
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
+            if (self.completed || self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
             if (error) {
                 if ([error.domain isEqualToString:PLMobileBridgeErrorDomain] &&
                     error.code == PLMobileBridgeErrorDeviceAccessUnreachable) {
@@ -260,25 +507,8 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 }
                 return;
             }
-            if ([grant.status isEqual:@"Authorized"] && grant.certificate.length && grant.permit.length) {
-                if (self.host.serverCert.length && ![self.host.serverCert isEqual:grant.certificate]) {
-                    PLConnectionFailureDetail(@"auth", @"tls", @"PeerCertChanged", self.companionPort, elapsedMs, 0);
-                    [self fail:@"配对期间主机证书已改变。"]; return;
-                }
-                if (![self.gameStreamRoute isEqualToString:self.host.activeAddress] ||
-                    [self.hostID caseInsensitiveCompare:self.host.uuid] != NSOrderedSame || self.httpsPort != self.host.httpsPort) {
-                    PLConnectionFailureDetail(@"auth", @"invalid", @"HostRouteChanged", self.companionPort, elapsedMs, 0);
-                    [self fail:@"主机地址已变更。请重新连接。"];
-                    return;
-                }
-                grant.gameStreamRoute = self.gameStreamRoute;
-                grant.companionPort = self.companionPort;
-                grant.gameStreamHTTPSPort = self.httpsPort;
-                Log(LOG_I, @"Protected device authorization accepted on companion port %u", (unsigned)self.companionPort);
-                [NSUserDefaults.standardUserDefaults setBool:YES forKey:[PLDeviceAccess marker:self.host]];
-                [self finishWithGrant:grant]; return;
-            }
-            if ([grant.status isEqual:@"InviteRequired"] && self.host.serverCert.length &&
+            if ([self completeAuthorizedGrant:grant elapsedMs:elapsedMs]) return;
+            if ([grant.status isEqualToString:@"InviteRequired"] && self.host.serverCert.length &&
                 self.secret.length && !self.retriedWithoutSecret) {
                 // Retry once without a stale saved invitation secret so paired devices can use password or owner approval.
                 self.retriedWithoutSecret = YES;
@@ -286,37 +516,47 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 [self submit:password once:once];
                 return;
             }
-            BOOL initialProofRecovery = !password.length && !once && [grant.status isEqual:@"ProofRejected"];
-            BOOL unanswered = [grant.status isEqual:@"ApprovalTimedOut"] || [grant.status isEqual:@"ApprovalInterrupted"];
+            BOOL initialProofRecovery = !password.length && !once && [grant.status isEqualToString:@"ProofRejected"];
+            BOOL unanswered = [grant.status isEqualToString:@"ApprovalTimedOut"] || [grant.status isEqualToString:@"ApprovalInterrupted"];
             if (unanswered) {
                 PLConnectionFailureDetail(@"auth",
-                    [grant.status isEqual:@"ApprovalTimedOut"] ? @"timeout" : @"protocol",
+                    [grant.status isEqualToString:@"ApprovalTimedOut"] ? @"timeout" : @"protocol",
                     grant.status, self.companionPort, elapsedMs, 0);
-            } else if ([grant.status isEqual:@"PasswordRejected"]) {
+            } else if ([grant.status isEqualToString:@"PasswordRejected"]) {
                 PLConnectionFailureDetail(@"auth", @"rejected", @"PasswordRejected", self.companionPort, elapsedMs, 0);
-            } else if (![grant.status isEqual:@"PasswordRequired"] && !initialProofRecovery) {
+                self.wrongPasswordAttempts += 1;
+                if (self.wrongPasswordAttempts >= 3) {
+                    [self fail:@"密码连续错误 3 次，已退出本次连接"];
+                    return;
+                }
+            } else if (![grant.status isEqualToString:@"PasswordRequired"] && !initialProofRecovery) {
                 PLConnectionFailureDetail(@"auth",
-                    [grant.status isEqual:@"Unavailable"] ? @"offline" : @"rejected",
+                    [grant.status isEqualToString:@"Unavailable"] ? @"offline" : @"rejected",
                     grant.status.length ? grant.status : @"AuthRejected", self.companionPort, elapsedMs, 0);
-                NSString *failureMessage = [grant.status isEqual:@"Declined"]
-                    ? @"主机没有允许本次连接。"
-                    : [grant.status isEqual:@"InviteRequired"]
+                NSString *failureMessage = ([grant.status isEqualToString:@"Declined"] || [grant.status isEqualToString:@"ApprovalDenied"])
+                    ? @"主机已拒绝本次连接"
+                    : [grant.status isEqualToString:@"InviteRequired"]
                         ? @"主机的邀请已过期或不可用，请在主机重新生成邀请后再试。"
                         : @"主机未授权此设备。";
                 [self fail:failureMessage]; return;
             }
-            NSString *detail = unanswered ? @"未收到主机授权。可输入密码继续，或再次请求主机授权。" :
-                initialProofRecovery ? @"设备身份需要重新验证。请输入连接密码，或请电脑主人授权。" :
-                [grant.status isEqual:@"PasswordRejected"] ? @"密码不正确。可重试，或请电脑主人授权。" : @"输入连接密码，或请电脑主人授权。";
             if (self.challenge) {
-                self.challenge(detail, ^(NSString *password, BOOL requestApproval, BOOL cancelled) {
-                    if (cancelled) [self finishWithGrant:nil];
-                    else [self submit:password once:requestApproval];
-                });
+                // Unified waiting + concurrent password flow: immediately trigger Host approval in
+                // background AND open the Matte Web modal so user can wait or enter password concurrently.
+                NSString *errorText = [grant.status isEqualToString:@"PasswordRejected"]
+                    ? [NSString stringWithFormat:@"密码错误（还可重试 %ld 次）", (long)(3 - self.wrongPasswordAttempts)]
+                    : @"";
+                [self showChallengeWithError:errorText waitingHost:YES clearPassword:[grant.status isEqualToString:@"PasswordRejected"]];
+                [self startOwnerApprovalInBackground];
                 return;
             }
+            NSString *detail = unanswered ? @"未收到主机授权。可输入密码继续，或再次请求主机授权。" :
+                initialProofRecovery ? @"设备身份需要重新验证。请输入连接密码，或请电脑主人授权。" :
+                [grant.status isEqualToString:@"PasswordRejected"]
+                    ? [NSString stringWithFormat:@"密码错误（还可重试 %ld 次）", (long)(3 - self.wrongPasswordAttempts)]
+                    : @"输入连接密码，或请电脑主人授权。";
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:self.host.name
-                message:[NSString stringWithFormat:@"%@ · %@\n%@\n反诈骗提醒：请勿按陌生客服要求远程操作。", self.address, [self.pin substringToIndex:16], detail]
+                message:[NSString stringWithFormat:@"%@ · %@\n%@\n反诈骗提醒：请勿按陌生客服要求远程操作。", self.address, [self shortFingerprint], detail]
                 preferredStyle:UIAlertControllerStyleAlert];
             [alert addTextFieldWithConfigurationHandler:^(UITextField *field){
                 field.secureTextEntry = YES;
@@ -327,8 +567,8 @@ static NSString *PLConfirmedHostPin(NSString *text) {
             [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){ [self finishWithGrant:nil]; }]];
             [alert addAction:[UIAlertAction actionWithTitle:@"请求主机授权" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){ [self submit:nil once:YES]; }]];
             UIAlertAction *usePassword = [UIAlertAction actionWithTitle:@"使用密码" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){
-                NSString *password = weakAlert.textFields.firstObject.text;
-                if (password.length) [self submit:password once:NO];
+                NSString *pwd = weakAlert.textFields.firstObject.text;
+                if (pwd.length) [self submit:pwd once:NO];
                 else [self finishWithGrant:nil];
             }];
             UITextField *passwordField = alert.textFields.firstObject;

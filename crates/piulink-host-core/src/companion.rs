@@ -655,6 +655,9 @@ impl DisplayCompanionServer {
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(25));
                     }
+                    Err(err) if is_transient_accept_error(&err) => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
                     Err(_) => break,
                 }
             }
@@ -677,6 +680,36 @@ impl DisplayCompanionServer {
             let _ = handle.join();
         }
     }
+}
+
+fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::TimedOut
+            | ErrorKind::InvalidInput
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        if matches!(code, 12 | 22 | 23 | 24 | 55 | 71 | 100 | 105) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        if matches!(
+            code,
+            10004 | 10022 | 10024 | 10035 | 10053 | 10054 | 10055 | 10060
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 impl Drop for DisplayCompanionServer {
@@ -881,12 +914,13 @@ fn handle_device_access_tls(
             {
                 existing.trusted
             } else if ctx.is_paired_in_state_json(&peer_fp) {
-                if let Err(err) = auth.register_device(&peer_fp, device_name, true) {
+                let persist_trusted = auth.has_password();
+                if let Err(err) = auth.register_device(&peer_fp, device_name, persist_trusted) {
                     eprintln!(
                         "[piulink-companion] failed to persist migrated paired device {peer_fp}: {err:#}"
                     );
                 }
-                true
+                persist_trusted
             } else {
                 false
             }
@@ -933,7 +967,16 @@ fn handle_device_access_tls(
                             }
                         }
                         ApprovalDecision::AllowOnce => {
-                            ("Authorized", "approval", Some(permit_hex))
+                            let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            match auth.register_device(&peer_fp, device_name, false) {
+                                Ok(()) => ("Authorized", "approval", Some(permit_hex)),
+                                Err(err) => {
+                                    eprintln!(
+                                        "[piulink-companion] failed to persist allow-once device {peer_fp}: {err:#}"
+                                    );
+                                    ("Unavailable", "approval", None)
+                                }
+                            }
                         }
                         ApprovalDecision::Deny => ("Declined", "approval", None),
                     }
@@ -1004,17 +1047,8 @@ fn handle_device_access_tls(
                 ("PasswordRequired", "password", None)
             } else {
                 // No host password configured and interactive approval not requested:
-                // allow once without persisting permanent trust (trusted = false).
-                let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
-                match auth.register_device(&peer_fp, device_name, false) {
-                    Ok(()) => ("Authorized", "open", Some(permit_hex)),
-                    Err(err) => {
-                        eprintln!(
-                            "[piulink-companion] failed to persist locally enrolled device {peer_fp}: {err:#}"
-                        );
-                        ("Unavailable", "open", None)
-                    }
-                }
+                // require owner approval instead of auto-allowing without consent.
+                ("PasswordRequired", "approval", None)
             }
         }
     } else {
@@ -4214,6 +4248,17 @@ mod tests {
         assert_eq!(resp1["status"], "Declined");
         assert!(resp1["launchPermit"].is_null());
         assert!(auth1.lock().unwrap().devices().is_empty());
+
+        // 1b. Without password and without requestApproval -> requires owner approval (never auto-allows "open").
+        let resp_no_pw = send_device_access_tls_proof(
+            srv1.local_addr(),
+            &client_id,
+            &serde_json::json!({ "name": "Unprompted Phone" }),
+        );
+        assert_eq!(resp_no_pw["status"], "PasswordRequired");
+        assert_eq!(resp_no_pw["method"], "approval");
+        assert!(resp_no_pw["launchPermit"].is_null());
+        assert!(auth1.lock().unwrap().devices().is_empty());
         srv1.stop();
 
         // 2. Callback returns Deny -> Declined.
@@ -4254,9 +4299,10 @@ mod tests {
         assert_eq!(resp_once["status"], "Authorized");
         assert_eq!(resp_once["method"], "approval");
         assert!(resp_once["launchPermit"].as_str().is_some());
+        assert_eq!(auth_once.lock().unwrap().devices().len(), 1);
         assert!(
-            auth_once.lock().unwrap().devices().is_empty(),
-            "AllowOnce must not persist permanent trust"
+            !auth_once.lock().unwrap().devices()[0].trusted,
+            "AllowOnce must register with trusted=false and not persist permanent trust"
         );
         srv_once.stop();
 
@@ -4313,9 +4359,10 @@ mod tests {
         );
         assert_eq!(resp_slow["status"], "Authorized");
         assert!(resp_slow["launchPermit"].as_str().is_some());
+        assert_eq!(auth_slow.lock().unwrap().devices().len(), 1);
         assert!(
-            auth_slow.lock().unwrap().devices().is_empty(),
-            "AllowOnce must not persist permanent trust"
+            !auth_slow.lock().unwrap().devices()[0].trusted,
+            "AllowOnce must register with trusted=false and not persist permanent trust"
         );
         srv_slow.stop();
 

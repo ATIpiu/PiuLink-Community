@@ -7,6 +7,7 @@
 // Rust owns the session and every returned CString. Calls retaining no pointers take
 // immutable NSData/NSString inputs that are kept alive for the duration of the call.
 typedef struct PLMobileSession PLMobileSession;
+typedef struct PLMobileCancelToken PLMobileCancelToken;
 typedef int (*PLDeviceSignature)(void *, const uint8_t *, size_t, uint8_t *, size_t, size_t *);
 
 extern PLMobileSession *pl_tunnel_start_invite(const char *, const uint8_t *, size_t,
@@ -27,9 +28,15 @@ extern char *pl_mobile_read_access_pin(const char *, char **);
 extern char *pl_mobile_read_access_pin_at(const char *, uint16_t, char **);
 extern char *pl_mobile_read_pinned_server_info(const char *, uint16_t, const char *, const uint8_t *, size_t,
     const uint8_t *, size_t, char **);
+extern PLMobileCancelToken *pl_mobile_cancel_token_new(void);
+extern void pl_mobile_cancel_token_cancel(const PLMobileCancelToken *);
+extern void pl_mobile_cancel_token_free(PLMobileCancelToken *);
 extern char *pl_mobile_authorize_device_at(const char *, uint16_t, const char *, const uint8_t *, size_t,
     const uint8_t *, size_t, const uint8_t *, size_t, PLDeviceSignature, void *,
     const char *, const char *, const char *, int, char **);
+extern char *pl_mobile_authorize_device_at_cancellable(const char *, uint16_t, const char *, const uint8_t *, size_t,
+    const uint8_t *, size_t, const uint8_t *, size_t, PLDeviceSignature, void *,
+    const char *, const char *, const char *, int, const PLMobileCancelToken *, char **);
 extern char *pl_mobile_read_display_inventory_at(const char *, uint16_t, const char *, const uint8_t *, size_t,
     const uint8_t *, size_t, char **);
 extern int pl_mobile_prepare_desktop_on_display_at(const char *, uint16_t, const char *, const uint8_t *, size_t,
@@ -402,14 +409,47 @@ static int PLSignWithDeviceKey(void *context, const uint8_t *transcript, size_t 
     return 0;
 }
 
+@implementation PLAuthorizeCancelToken {
+    PLMobileCancelToken *_token;
+    BOOL _cancelled;
+}
+- (instancetype)init {
+    self = [super init];
+    if (self) _token = pl_mobile_cancel_token_new();
+    return self;
+}
+- (const PLMobileCancelToken *)rawToken {
+    @synchronized (self) { return _token; }
+}
+- (BOOL)isCancelled {
+    @synchronized (self) { return _cancelled; }
+}
+- (void)cancel {
+    @synchronized (self) {
+        _cancelled = YES;
+        if (_token) pl_mobile_cancel_token_cancel(_token);
+    }
+}
+- (void)dealloc {
+    if (_token) pl_mobile_cancel_token_free(_token);
+}
+@end
+
 MobileAccessGrant *MobileAuthorizeDevice(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key,
     id<MobileDeviceSigner> signer, NSString *name, NSString *password, NSString *secret, BOOL once, NSError **error) {
+    return MobileAuthorizeDeviceCancellable(host, companionPort, pin, certificate, key, signer, name, password, secret, once, nil, error);
+}
+
+MobileAccessGrant *MobileAuthorizeDeviceCancellable(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key,
+    id<MobileDeviceSigner> signer, NSString *name, NSString *password, NSString *secret, BOOL once,
+    PLAuthorizeCancelToken *cancelToken, NSError **error) {
     NSData *publicKey = [signer publicKey:error];
     if (!publicKey.length) return nil;
     char *rawError = NULL;
-    char *raw = pl_mobile_authorize_device_at(host.UTF8String, companionPort, pin.UTF8String, certificate.bytes, certificate.length,
+    const PLMobileCancelToken *rawToken = cancelToken ? [cancelToken rawToken] : NULL;
+    char *raw = pl_mobile_authorize_device_at_cancellable(host.UTF8String, companionPort, pin.UTF8String, certificate.bytes, certificate.length,
         key.bytes, key.length, publicKey.bytes, publicKey.length, PLSignWithDeviceKey, (__bridge void *)signer,
-        name.UTF8String, password.UTF8String, secret.UTF8String, once, &rawError);
+        name.UTF8String, password.UTF8String, secret.UTF8String, once, rawToken, &rawError);
     NSDictionary *result = PLReplyObject(raw, rawError, error);
     if (!result) return nil;
     MobileAccessGrant *grant = [MobileAccessGrant new];

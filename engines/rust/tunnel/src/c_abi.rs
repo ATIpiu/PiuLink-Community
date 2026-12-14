@@ -5,6 +5,10 @@ use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
     path::Path,
     ptr, slice,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 fn cstr_to_str<'a>(p: *const c_char) -> Result<&'a str, String> {
@@ -251,6 +255,31 @@ pub unsafe extern "C" fn pl_mobile_authorize_device(
     )
 }
 
+pub struct PlCancelToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+#[no_mangle]
+pub extern "C" fn pl_mobile_cancel_token_new() -> *mut PlCancelToken {
+    Box::into_raw(Box::new(PlCancelToken {
+        cancelled: Arc::new(AtomicBool::new(false)),
+    }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_cancel_token_cancel(token: *const PlCancelToken) {
+    if !token.is_null() {
+        (*token).cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_cancel_token_free(token: *mut PlCancelToken) {
+    if !token.is_null() {
+        drop(Box::from_raw(token));
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pl_mobile_authorize_device_at(
     host: *const c_char,
@@ -270,6 +299,47 @@ pub unsafe extern "C" fn pl_mobile_authorize_device_at(
     once: c_int,
     error_out: *mut *mut c_char,
 ) -> *mut c_char {
+    pl_mobile_authorize_device_at_cancellable(
+        host,
+        companion_port,
+        pin,
+        cert_pem,
+        cert_len,
+        key_pem,
+        key_len,
+        pub_key,
+        pub_len,
+        sign_cb,
+        sign_ctx,
+        name,
+        password,
+        secret,
+        once,
+        ptr::null(),
+        error_out,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_authorize_device_at_cancellable(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert_pem: *const u8,
+    cert_len: usize,
+    key_pem: *const u8,
+    key_len: usize,
+    pub_key: *const u8,
+    pub_len: usize,
+    sign_cb: PlSignCallback,
+    sign_ctx: *mut c_void,
+    name: *const c_char,
+    password: *const c_char,
+    secret: *const c_char,
+    once: c_int,
+    cancel_token: *const PlCancelToken,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
     let res = (|| -> Result<mobile_compat::AccessGrant, String> {
         let host_s = cstr_to_str(host)?;
         let pin_s = cstr_to_str(pin)?;
@@ -280,7 +350,12 @@ pub unsafe extern "C" fn pl_mobile_authorize_device_at(
         let key = checked_bytes(key_pem, key_len, MAX_FFI_CRYPTO_BYTES)?;
         let pk = checked_bytes(pub_key, pub_len, MAX_FFI_CRYPTO_BYTES)?;
         let cb = sign_cb.ok_or_else(|| "missing device signer".to_string())?;
-        mobile_compat::authorize_device_at(
+        let cancel = if cancel_token.is_null() {
+            None
+        } else {
+            Some(Arc::clone(&(*cancel_token).cancelled))
+        };
+        mobile_compat::authorize_device_at_cancellable(
             host_s,
             companion_port,
             pin_s,
@@ -308,6 +383,7 @@ pub unsafe extern "C" fn pl_mobile_authorize_device_at(
             pass_s,
             sec_s,
             once != 0,
+            cancel,
         )
     })();
     match res {

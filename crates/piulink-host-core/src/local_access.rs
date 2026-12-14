@@ -233,7 +233,7 @@ impl WireReply {
 pub struct HostRuntimeState {
     pub config: HostConfig,
     pub preferences: HostPreferences,
-    pub authority: DeviceAccessAuthority,
+    pub authority: Arc<Mutex<DeviceAccessAuthority>>,
     pub recovery: DisplayRecoveryJournal,
     pub virtual_devices: VirtualDeviceManager,
     pub ssh: SshManager,
@@ -257,6 +257,20 @@ impl HostRuntimeState {
     pub fn new(
         config: HostConfig,
         authority: DeviceAccessAuthority,
+        recovery: DisplayRecoveryJournal,
+        shutdown_requested: Arc<AtomicBool>,
+    ) -> Self {
+        Self::new_shared(
+            config,
+            Arc::new(Mutex::new(authority)),
+            recovery,
+            shutdown_requested,
+        )
+    }
+
+    pub fn new_shared(
+        config: HostConfig,
+        authority: Arc<Mutex<DeviceAccessAuthority>>,
         recovery: DisplayRecoveryJournal,
         shutdown_requested: Arc<AtomicBool>,
     ) -> Self {
@@ -316,24 +330,30 @@ impl HostRuntimeState {
         }
     }
 
+    fn lock_authority(&self) -> std::sync::MutexGuard<'_, DeviceAccessAuthority> {
+        self.authority.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn sync_invite_bridge(&self) {
         if let Some(bridge) = &self.invite_bridge {
+            let auth = self.lock_authority();
             let _ = bridge.publish(
-                &self.authority.host_id().to_string(),
-                self.authority.host_fingerprint(),
-                self.authority.invite_link(),
+                &auth.host_id().to_string(),
+                auth.host_fingerprint(),
+                auth.invite_link(),
             );
         }
     }
 
     fn verify_action_password(&self, provided: Option<&str>) -> std::result::Result<(), String> {
-        if !self.authority.has_password() {
+        let auth = self.lock_authority();
+        if !auth.has_password() {
             return Ok(());
         }
         let Some(pwd) = provided.filter(|p| !p.is_empty()) else {
             return Err("Host password is required for this operation.".to_string());
         };
-        self.authority.verify_password_checked(pwd)
+        auth.verify_password_checked(pwd)
     }
 
     /// Requires a host password to be configured before exposing the host via
@@ -343,11 +363,12 @@ impl HostRuntimeState {
         &self,
         provided: Option<&str>,
     ) -> std::result::Result<(), String> {
-        if !self.authority.has_password() {
+        let auth = self.lock_authority();
+        if !auth.has_password() {
             return Err("Host password is required for this operation.".to_string());
         }
         if let Some(pwd) = provided.filter(|p| !p.is_empty()) {
-            self.authority.verify_password_checked(pwd)?;
+            auth.verify_password_checked(pwd)?;
         }
         Ok(())
     }
@@ -359,9 +380,10 @@ impl HostRuntimeState {
         &self,
         provided: Option<&str>,
     ) -> std::result::Result<(), String> {
-        if self.authority.has_password() {
+        let auth = self.lock_authority();
+        if auth.has_password() {
             if let Some(pwd) = provided.filter(|p| !p.is_empty()) {
-                self.authority.verify_password_checked(pwd)?;
+                auth.verify_password_checked(pwd)?;
             }
         }
         Ok(())
@@ -374,27 +396,51 @@ impl HostRuntimeState {
         device_outcome: Option<DeviceOutcome>,
         reveal_password: bool,
     ) -> WireState {
-        let enabled = self.authority.invite_enabled();
-        let link = if enabled {
-            self.authority.invite_link().map(ToOwned::to_owned)
-        } else {
-            None
+        let (
+            enabled,
+            link,
+            devices,
+            current_password,
+            approval,
+            invitation_presentations,
+            has_password,
+            host_fingerprint,
+            authorized_device_count,
+        ) = {
+            let auth = self.lock_authority();
+            let enabled = auth.invite_enabled();
+            let link = if enabled {
+                auth.invite_link().map(ToOwned::to_owned)
+            } else {
+                None
+            };
+            let devices = if include_devices {
+                Some(auth.devices().to_vec())
+            } else {
+                None
+            };
+            let current_password = if reveal_password {
+                auth.reveal_password().map(|z| (*z).clone())
+            } else {
+                None
+            };
+            (
+                enabled,
+                link,
+                devices,
+                current_password,
+                auth.pending_approval(),
+                auth.invitation_presentations(),
+                auth.has_password(),
+                Some(auth.host_fingerprint().to_string()),
+                Some(auth.devices().len() as u32),
+            )
         };
         let languages = if include_languages {
             Some(Languages {
                 selected: self.preferences.language.clone(),
                 options: supported_languages(),
             })
-        } else {
-            None
-        };
-        let devices = if include_devices {
-            Some(self.authority.devices().to_vec())
-        } else {
-            None
-        };
-        let current_password = if reveal_password {
-            self.authority.reveal_password().map(|z| (*z).clone())
         } else {
             None
         };
@@ -410,18 +456,18 @@ impl HostRuntimeState {
             ready: true,
             enabled,
             link,
-            approval: self.authority.pending_approval(),
-            invitation_presentations: self.authority.invitation_presentations(),
+            approval,
+            invitation_presentations,
             languages,
             devices,
             device_outcome,
-            has_password: self.authority.has_password(),
+            has_password,
             current_password,
             public_enabled: self.preferences.public_enabled,
             host_port: self.config.get_configured_http_port(),
             addresses: detect_lan_ipv4(),
-            host_fingerprint: Some(self.authority.host_fingerprint().to_string()),
-            authorized_device_count: Some(self.authority.devices().len() as u32),
+            host_fingerprint,
+            authorized_device_count,
             auto_start: self.preferences.auto_start,
             silent_start: self.preferences.silent_start,
             recover_windows: self.preferences.recover_windows,
@@ -449,18 +495,18 @@ impl HostRuntimeState {
         if req.version != 1 {
             return WireReply::err("Unsupported LocalAccess protocol version.");
         }
-        self.authority.reload_from_disk();
+        self.lock_authority().reload_from_disk();
 
         match req.command.as_str() {
             "status" => WireReply::ok(self.snapshot_state(false, false, None, false)),
             "revealPassword" => {
-                if !self.authority.has_password() {
+                if !self.lock_authority().has_password() {
                     return WireReply::err("No host password is configured.");
                 }
                 if let Err(err) = self.verify_action_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
-                if self.authority.reveal_password().is_none() {
+                if self.lock_authority().reveal_password().is_none() {
                     return WireReply::err(
                         "Host password is not available in plaintext; set a new password to change it.",
                     );
@@ -498,7 +544,7 @@ impl HostRuntimeState {
                         return WireReply::err(err);
                     }
                 }
-                if let Err(err) = self.authority.register_device(fp, name, trusted) {
+                if let Err(err) = self.lock_authority().register_device(fp, name, trusted) {
                     return WireReply::err(err.to_string());
                 }
                 WireReply::ok(self.snapshot_state(
@@ -523,11 +569,14 @@ impl HostRuntimeState {
                 let Some(fp) = req.device_fingerprint.as_deref() else {
                     return WireReply::err("Missing deviceFingerprint.");
                 };
-                let outcome = match req.command.as_str() {
-                    "trustDevice" => self.authority.trust_device(fp, true),
-                    "revokeDeviceTrust" => self.authority.trust_device(fp, false),
-                    "removeDevice" => self.authority.remove_device(fp),
-                    _ => unreachable!(),
+                let outcome = {
+                    let mut auth = self.lock_authority();
+                    match req.command.as_str() {
+                        "trustDevice" => auth.trust_device(fp, true),
+                        "revokeDeviceTrust" => auth.trust_device(fp, false),
+                        "removeDevice" => auth.remove_device(fp),
+                        _ => unreachable!(),
+                    }
                 };
                 match outcome {
                     Ok(out) => WireReply::ok(self.snapshot_state(false, true, Some(out), false)),
@@ -559,9 +608,12 @@ impl HostRuntimeState {
                 let Some(new_pwd) = req.new_password.as_deref() else {
                     return WireReply::err("Missing newPassword.");
                 };
-                let res = match req.password.as_deref().filter(|p| !p.is_empty()) {
-                    Some(cur) => self.authority.set_password(Some(cur), new_pwd),
-                    None => self.authority.set_password_local(new_pwd),
+                let res = {
+                    let mut auth = self.lock_authority();
+                    match req.password.as_deref().filter(|p| !p.is_empty()) {
+                        Some(cur) => auth.set_password(Some(cur), new_pwd),
+                        None => auth.set_password_local(new_pwd),
+                    }
                 };
                 if let Err(err) = res {
                     return WireReply::err(err.to_string());
@@ -569,8 +621,19 @@ impl HostRuntimeState {
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
             "clearPassword" => {
-                if let Err(err) = self.authority.clear_password(req.password.as_deref()) {
-                    return WireReply::err(err.to_string());
+                {
+                    let mut auth = self.lock_authority();
+                    if let Err(err) = auth.clear_password(req.password.as_deref()) {
+                        return WireReply::err(err.to_string());
+                    }
+                    let _ = auth.disable_invite();
+                }
+                self.sync_invite_bridge();
+                if self.preferences.public_enabled {
+                    self.preferences.public_enabled = false;
+                    if let Err(err) = self.config.save_preferences(&self.preferences) {
+                        return WireReply::err(err.to_string());
+                    }
                 }
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
@@ -631,7 +694,8 @@ impl HostRuntimeState {
                 {
                     return WireReply::err(err);
                 }
-                match self.authority.enable_invite() {
+                let res = self.lock_authority().enable_invite();
+                match res {
                     Ok(_) => {
                         self.sync_invite_bridge();
                         WireReply::ok(self.snapshot_state(false, false, None, false))
@@ -645,7 +709,8 @@ impl HostRuntimeState {
                 {
                     return WireReply::err(err);
                 }
-                match self.authority.rotate_invite() {
+                let res = self.lock_authority().rotate_invite();
+                match res {
                     Ok(_) => {
                         self.sync_invite_bridge();
                         WireReply::ok(self.snapshot_state(false, false, None, false))
@@ -653,13 +718,16 @@ impl HostRuntimeState {
                     Err(err) => WireReply::err(err.to_string()),
                 }
             }
-            "disableInvite" => match self.authority.disable_invite() {
-                Ok(()) => {
-                    self.sync_invite_bridge();
-                    WireReply::ok(self.snapshot_state(false, false, None, false))
+            "disableInvite" => {
+                let res = self.lock_authority().disable_invite();
+                match res {
+                    Ok(()) => {
+                        self.sync_invite_bridge();
+                        WireReply::ok(self.snapshot_state(false, false, None, false))
+                    }
+                    Err(err) => WireReply::err(err.to_string()),
                 }
-                Err(err) => WireReply::err(err.to_string()),
-            },
+            }
             "createApproval" => {
                 let raw_label = req
                     .approval_label
@@ -675,11 +743,11 @@ impl HostRuntimeState {
                         "Invalid approval label (must be 1..=140 UTF-16 code units without control characters).",
                     );
                 }
-                self.authority.set_pending_approval(label);
+                self.lock_authority().set_pending_approval(label);
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
             "approve" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 let Some(id_str) = req.approval.as_deref() else {
@@ -688,19 +756,22 @@ impl HostRuntimeState {
                 let Ok(id) = Uuid::parse_str(id_str) else {
                     return WireReply::err("Invalid approval id.");
                 };
-                if !self.authority.approve(id) {
+                if !self.lock_authority().approve(id) {
                     return WireReply::err("No matching pending approval.");
                 }
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
             "rejectApproval" => {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
+                    return WireReply::err(err);
+                }
                 let Some(id_str) = req.approval.as_deref() else {
                     return WireReply::err("Missing approval id.");
                 };
                 let Ok(id) = Uuid::parse_str(id_str) else {
                     return WireReply::err("Invalid approval id.");
                 };
-                if !self.authority.reject_approval(id) {
+                if !self.lock_authority().reject_approval(id) {
                     return WireReply::err("No matching pending approval.");
                 }
                 WireReply::ok(self.snapshot_state(false, false, None, false))
@@ -963,7 +1034,7 @@ impl HostRuntimeState {
                         let _ = self.config.save_preferences(&self.preferences);
                         if self.allow_shell_launch {
                             let req_id = Uuid::new_v4().to_string();
-                            let owner = self.authority.host_fingerprint().to_string();
+                            let owner = self.lock_authority().host_fingerprint().to_string();
                             let enabled_via_service =
                                 crate::stream_admin::virtual_display_enable(None, &req_id, &owner)
                                     .is_ok_and(|s| s.enabled);
@@ -2105,6 +2176,51 @@ mod tests {
         bad_pub.public_enabled = Some(true);
         bad_pub.password = Some("WrongPassword99".into());
         assert!(rt.handle_request(bad_pub).error.is_some());
+
+        // "approve" and "rejectApproval" must succeed locally without requiring a password even when a host password is set.
+        let pending = rt
+            .handle_request(WireRequest::simple("createApproval"))
+            .state
+            .unwrap()
+            .approval
+            .expect("pending approval created");
+        let mut approve_req = WireRequest::simple("approve");
+        approve_req.approval = Some(pending.id.to_string());
+        let approve_rep = rt.handle_request(approve_req);
+        assert!(
+            approve_rep.error.is_none(),
+            "approve must not require password: {:?}",
+            approve_rep.error
+        );
+
+        let pending2 = rt
+            .handle_request(WireRequest::simple("createApproval"))
+            .state
+            .unwrap()
+            .approval
+            .expect("second pending approval created");
+        let mut reject_req = WireRequest::simple("rejectApproval");
+        reject_req.approval = Some(pending2.id.to_string());
+        let reject_rep = rt.handle_request(reject_req);
+        assert!(
+            reject_rep.error.is_none(),
+            "rejectApproval must not require password: {:?}",
+            reject_rep.error
+        );
+
+        // "clearPassword" must disable invite and reset public_enabled = false.
+        let mut clear_req = WireRequest::simple("clearPassword");
+        clear_req.password = Some("SafeHostPass123!".into());
+        let cleared_state = rt
+            .handle_request(clear_req)
+            .state
+            .expect("clearPassword should succeed");
+        assert!(!cleared_state.has_password);
+        assert!(!cleared_state.enabled, "clearPassword must disable invite");
+        assert!(
+            !cleared_state.public_enabled,
+            "clearPassword must disable public_enabled"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

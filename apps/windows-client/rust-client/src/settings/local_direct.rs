@@ -89,7 +89,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
             disable_invite_link()?;
             Ok(build_state())
         }
-        Command::Approve(_) => Ok(build_state()),
+        Command::Approve(_) | Command::RejectApproval(_) => Ok(build_state()),
         Command::SetHostPref { name, value } => {
             match name.as_str() {
                 "autoStart" => {

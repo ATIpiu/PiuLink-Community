@@ -469,6 +469,9 @@ impl FileTransferTlsServer {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(25));
                     }
+                    Err(e) if is_transient_accept_error(&e) => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
                     Err(_) => break,
                 }
             }
@@ -491,6 +494,36 @@ impl FileTransferTlsServer {
             let _ = handle.join();
         }
     }
+}
+
+fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::InvalidInput
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        if matches!(code, 12 | 22 | 23 | 24 | 55 | 71 | 100 | 105) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        if matches!(
+            code,
+            10004 | 10022 | 10024 | 10035 | 10053 | 10054 | 10055 | 10060
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 impl Drop for FileTransferTlsServer {

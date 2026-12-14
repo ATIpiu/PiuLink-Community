@@ -520,12 +520,16 @@ fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
     }
 }
 
-fn load_invite_snapshot(state_path: &Path) -> Option<(bool, bool, Option<String>, Uuid, String)> {
+fn load_invite_snapshot(
+    state_path: &Path,
+) -> Option<(bool, bool, bool, Option<String>, Uuid, String)> {
     let raw = fs::read_to_string(state_path).ok()?;
     let data: HostStateData = serde_json::from_str(&raw).ok()?;
     let host_id = Uuid::parse_str(data.host_id.trim()).ok()?;
     let service_base = normalize_service_url(&data.invite.service_url).ok()?;
+    let has_password = data.access_password_sha256.is_some();
     Some((
+        has_password,
         data.allow_public_direct,
         data.invite.enabled,
         data.invite.owner_token,
@@ -552,14 +556,17 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
         running.retain(|slot| !slot.is_done());
 
         let snapshot = load_invite_snapshot(&state_file);
-        let Some((public_enabled, invite_enabled, owner_opt, host_id, service_base)) = snapshot
+        let Some((has_password, public_enabled, invite_enabled, owner_opt, host_id, service_base)) =
+            snapshot
         else {
             sleep_interruptible(Duration::from_secs(1), &stop);
             continue;
         };
 
-        let Some(owner) = owner_opt.filter(|_| public_enabled && invite_enabled) else {
-            // Invite disabled or public-direct turned off: cancel active slots and wait.
+        let Some(owner) = owner_opt.filter(|_| has_password && public_enabled && invite_enabled)
+        else {
+            // No password configured, invite disabled, or public-direct turned off:
+            // cancel active slots and wait without polling Rendezvous.
             for slot in &running {
                 slot.cancel_and_kill();
             }
@@ -744,10 +751,13 @@ fn serve_offer(
     };
     drop(secret);
 
+    let stderr_stdio = crate::host_state::open_host_log_append()
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
     let mut cmd = Command::new(direct_exe);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(stderr_stdio);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,

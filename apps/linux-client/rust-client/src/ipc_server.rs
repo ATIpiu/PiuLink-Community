@@ -263,7 +263,10 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
         };
         match dispatch_api(method, api_path, &payload, state) {
             Ok(resp) => write_json(&mut stream, 200, &resp)?,
-            Err(err) => write_json(&mut stream, 400, &json!({ "error": err.to_string() }))?,
+            Err(err) => {
+                crate::append_client_log(&format!("ipc error {api_path}: {err}"));
+                write_json(&mut stream, 400, &json!({ "error": err.to_string() }))?;
+            }
         }
         return Ok(());
     }
@@ -354,6 +357,12 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                 .get("requestApproval")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            let auth_timeout = if password.is_none() && invitation.is_none() && request_approval {
+                // No short timeout while waiting for interactive host owner approval.
+                Duration::from_secs(3600)
+            } else {
+                Duration::from_secs(15)
+            };
             let res = crate::authorize_and_connect_host_with_options(
                 &state.paths,
                 uuid,
@@ -361,7 +370,7 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                 password,
                 invitation,
                 request_approval,
-                Duration::from_secs(8),
+                auth_timeout,
             )?;
             Ok(serde_json::to_value(res)?)
         }
@@ -491,6 +500,16 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let id = body["id"].as_str().unwrap_or("");
             let fp = body["fingerprint"].as_str().unwrap_or("");
             local_host::local_host_approve_ssh(id, fp)
+        }
+        "local-host/approval-decide" => {
+            let id = body["id"].as_str().unwrap_or("");
+            let decision = body["decision"].as_str().unwrap_or("");
+            local_host::local_host_decide_approval(id, decision)
+        }
+        "local-host/peer-trust" => {
+            let fp = body["fingerprint"].as_str().unwrap_or("");
+            let trusted = body["trusted"].as_bool().unwrap_or(false);
+            local_host::local_host_set_peer_trust(fp, trusted)
         }
         "ssh/list" => {
             let store = ssh::SshStore::load(&state.paths.ssh_file())?;

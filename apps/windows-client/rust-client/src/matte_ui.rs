@@ -3182,17 +3182,18 @@ fn App() -> Element {
                         st.menu_open = false;
                         st.settings_menu_open = false;
                     } else if has_modal {
-                        let was_settings = state.read().modal == ModalKind::Settings;
+                        let current_modal = state.read().modal.clone();
+                        if current_modal == ModalKind::AuthPrompt {
+                            send_prompt_decision(state, "cancel", None);
+                            return;
+                        }
+                        let was_settings = current_modal == ModalKind::Settings;
                         {
                             let mut st = state.write();
-                            if st.modal == ModalKind::AuthPrompt {
-                                st.pending_prompt = None;
-                            }
                             if matches!(
                                 st.modal,
                                 ModalKind::Settings
                                     | ModalKind::HostPassword
-                                    | ModalKind::AuthPrompt
                                     | ModalKind::UnlockCredential
                             ) {
                                 clear_host_passwords(&mut st);
@@ -3430,6 +3431,10 @@ fn App() -> Element {
 
                     if modal_open {
                         ModalOverlay { state }
+                    }
+
+                    if approval_pending {
+                        HostApprovalModal { state }
                     }
 
                     if menu_open {
@@ -4432,7 +4437,8 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
 
     let exe_toggle = exe_path.clone();
     let exe_rotate = exe_path.clone();
-    let exe_approve = exe_path;
+    let exe_approve = exe_path.clone();
+    let exe_reject = exe_path;
     let invite_on = host.enabled || host.link.is_some();
     let link_text = host.link.as_ref().map(|l| (**l).clone());
     let inline_qr_svg = link_text.as_deref().and_then(|l| qr_svg_markup_sized(l, 128));
@@ -4460,9 +4466,29 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                         span { strong { "连接请求：{alabel}" } }
                         button {
                             r#type: "button",
+                            class: "p-btn p-ghost",
+                            disabled: busy,
+                            title: String::from(if busy { "当前有其他操作正在进行" } else { "拒绝此设备连接本机" }),
+                            onclick: move |_| {
+                                state.write().local_host_busy = true;
+                                let exe = exe_reject.clone();
+                                let tx = state.read().tx.clone();
+                                std::thread::spawn(move || {
+                                    let stop = AtomicBool::new(false);
+                                    let result = settings::reject_local_request(&exe, aid, &stop);
+                                    let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                        result,
+                                        notice: "已拒绝该设备连接本机",
+                                    });
+                                });
+                            },
+                            "拒绝"
+                        }
+                        button {
+                            r#type: "button",
                             class: "p-btn p-primary",
                             disabled: busy,
-                            title: String::from(if busy { "当前有其他操作正在进行" } else { "允许此设备连接本机" }),
+                            title: String::from(if busy { "当前有其他操作正在进行" } else { "仅允许此设备本次连接本机" }),
                             onclick: move |_| {
                                 state.write().local_host_busy = true;
                                 let exe = exe_approve.clone();
@@ -4472,11 +4498,11 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                                     let result = settings::approve_local_request(&exe, aid, &stop);
                                     let _ = tx.send(UiEvent::LocalInviteUpdated {
                                         result,
-                                        notice: "已批准该设备连接本机",
+                                        notice: "已允许该设备本次连接",
                                     });
                                 });
                             },
-                            "允许"
+                            "允许本次"
                         }
                     }
                 }
@@ -5037,17 +5063,18 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
             id: "p-overlay",
             class: "is-open pl-modal-backdrop",
             onclick: move |_| {
-                let was_settings = state.read().modal == ModalKind::Settings;
+                let current_modal = state.read().modal.clone();
+                if current_modal == ModalKind::AuthPrompt {
+                    send_prompt_decision(state, "cancel", None);
+                    return;
+                }
+                let was_settings = current_modal == ModalKind::Settings;
                 {
                     let mut st = state.write();
-                    if st.modal == ModalKind::AuthPrompt {
-                        st.pending_prompt = None;
-                    }
                     if matches!(
                         st.modal,
                         ModalKind::Settings
                             | ModalKind::HostPassword
-                            | ModalKind::AuthPrompt
                             | ModalKind::UnlockCredential
                     ) {
                         clear_host_passwords(&mut st);
@@ -5075,17 +5102,18 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
                             class: "p-icon-button",
                             "aria-label": "关闭面板",
                             onclick: move |_| {
-                                let was_settings = state.read().modal == ModalKind::Settings;
+                                let current_modal = state.read().modal.clone();
+                                if current_modal == ModalKind::AuthPrompt {
+                                    send_prompt_decision(state, "cancel", None);
+                                    return;
+                                }
+                                let was_settings = current_modal == ModalKind::Settings;
                                 {
                                     let mut st = state.write();
-                                    if st.modal == ModalKind::AuthPrompt {
-                                        st.pending_prompt = None;
-                                    }
                                     if matches!(
                                         st.modal,
                                         ModalKind::Settings
                                             | ModalKind::HostPassword
-                                            | ModalKind::AuthPrompt
                                             | ModalKind::UnlockCredential
                                     ) {
                                         clear_host_passwords(&mut st);
@@ -5100,6 +5128,99 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
                         }
                     }
                     ModalBody { state, modal }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn HostApprovalModal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let Some(aid) = s.local_host.approval_id else {
+        return rsx! {};
+    };
+    let alabel = s
+        .local_host
+        .approval_label
+        .clone()
+        .unwrap_or_else(|| "未知设备".to_string());
+    let busy = s.local_host_busy;
+    let err = s.local_host_error.clone();
+    let exe_approve = s.exe_path.clone();
+    let exe_reject = s.exe_path.clone();
+    drop(s);
+
+    rsx! {
+        div {
+            id: "p-overlay",
+            class: "is-open pl-modal-backdrop",
+            style: "z-index: 1200;",
+            section {
+                id: "p-modal",
+                class: "pl-modal-enter",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-label": "本机连接审批",
+                onclick: move |e| e.stop_propagation(),
+                div { id: "p-modal-content",
+                    div { class: "p-modal-head",
+                        h2 { "本机连接审批" }
+                    }
+                    div { class: "p-stack", style: "gap: 12px;",
+                        div { class: "p-banner",
+                            Icon { kind: IconKind::Shield, size: 18 }
+                            span {
+                                strong { "设备「{alabel}」请求连接本机" }
+                            }
+                        }
+                        p { class: "p-muted",
+                            "点击「允许本次」将仅放行这一次连接；如需永久信任该设备，请在设置中的「安全与已配对设备」手动开启。如果对方已输入正确访问密码或主动取消，本弹窗会自动关闭。"
+                        }
+                        if !err.is_empty() {
+                            p { class: "p-form-error", "{err}" }
+                        }
+                        div { class: "p-modal-actions", style: "display: flex; justify-content: flex-end; gap: 10px; margin-top: 8px;",
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-ghost",
+                                disabled: busy,
+                                onclick: move |_| {
+                                    state.write().local_host_busy = true;
+                                    let exe = exe_reject.clone();
+                                    let tx = state.read().tx.clone();
+                                    std::thread::spawn(move || {
+                                        let stop = AtomicBool::new(false);
+                                        let result = settings::reject_local_request(&exe, aid, &stop);
+                                        let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                            result,
+                                            notice: "已拒绝该设备连接本机",
+                                        });
+                                    });
+                                },
+                                "拒绝"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-primary",
+                                disabled: busy,
+                                onclick: move |_| {
+                                    state.write().local_host_busy = true;
+                                    let exe = exe_approve.clone();
+                                    let tx = state.read().tx.clone();
+                                    std::thread::spawn(move || {
+                                        let stop = AtomicBool::new(false);
+                                        let result = settings::approve_local_request(&exe, aid, &stop);
+                                        let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                            result,
+                                            notice: "已允许该设备本次连接",
+                                        });
+                                    });
+                                },
+                                "允许本次"
+                            }
+                        }
+                    }
                 }
             }
         }

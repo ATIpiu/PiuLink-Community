@@ -343,7 +343,7 @@ fn run_poll_loop(
     stop: Arc<AtomicBool>,
 ) {
     let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(12)))
         .max_redirects(0)
         .http_status_as_error(false)
         .build()
@@ -357,19 +357,20 @@ fn run_poll_loop(
     while !stop.load(Ordering::Relaxed) {
         running.retain(|slot| !slot.is_done());
 
-        let (invite_enabled, owner_opt, host_id, service_base) = {
+        let (invite_enabled, has_password, owner_opt, host_id, service_base) = {
             let mut guard = authority.lock().unwrap_or_else(|e| e.into_inner());
             guard.reload_from_disk();
             (
                 guard.invite_enabled(),
+                guard.has_password(),
                 guard.invite_owner_token().map(str::to_string),
                 guard.host_id(),
                 guard.invite_service_base().to_string(),
             )
         };
 
-        let Some(owner) = owner_opt.filter(|_| invite_enabled) else {
-            // Invite disabled or revoked: cancel any active slots and sleep 1s.
+        let Some(owner) = owner_opt.filter(|_| invite_enabled && has_password) else {
+            // Invite disabled, revoked, or no host password configured: cancel any active slots and sleep 1s.
             for slot in &running {
                 slot.cancel_and_kill();
             }
@@ -391,7 +392,6 @@ fn run_poll_loop(
             }
         };
         if need_publish
-            && !addresses.is_empty()
             && publish_presence(&agent, &service_base, &owner, host_id, &addresses).is_ok()
         {
             last_publish = Some((Instant::now(), owner.clone(), host_id, addresses));

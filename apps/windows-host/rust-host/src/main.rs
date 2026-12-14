@@ -6,7 +6,7 @@ mod terminal;
 
 use anyhow::{bail, Result};
 use piulink_host_core::access_authority::DeviceAccessAuthority;
-use piulink_host_core::companion::{ApprovalDecision, CompanionContext, DisplayCompanionServer};
+use piulink_host_core::companion::{CompanionContext, DisplayCompanionServer};
 use piulink_host_core::config::{HostConfig, COMPANION_PORT, FILE_TRANSFER_PORT};
 use piulink_host_core::direct_invite::DirectInviteRunner;
 use piulink_host_core::file_transfer::{
@@ -392,12 +392,16 @@ fn run() -> Result<()> {
     let _instance_guard = SingleInstanceGuard::acquire(pipe_name)?;
 
     let authority_path = config.root_dir.join("device-access.json");
-    let mut authority = DeviceAccessAuthority::open(authority_path.clone())?;
+    let mut authority = DeviceAccessAuthority::open(authority_path)?;
     let tls_identity = HostTlsIdentity::load_or_create(&config.root_dir).ok();
     if let Some(id) = &tls_identity {
         let _ = authority.set_host_fingerprint(&id.spki_fingerprint_sha256_upper);
     }
-    let shared_authority = Arc::new(Mutex::new(DeviceAccessAuthority::open(authority_path)?));
+    let host_fingerprint = tls_identity
+        .as_ref()
+        .map(|id| id.spki_fingerprint_sha256_upper.clone())
+        .unwrap_or_else(|| authority.host_fingerprint().to_string());
+    let shared_authority = Arc::new(Mutex::new(authority));
     let recovery = DisplayRecoveryJournal::new(config.root_dir.join("display-recovery.json"));
     let ft_mgr = FileTransferManager::new(
         config.root_dir.join("file-transfer.json"),
@@ -405,10 +409,6 @@ fn run() -> Result<()> {
     );
     let ssh_mgr = SshManager::new(default_authorized_keys_path(), default_sshd_config_path());
     // Android `PairedSocketTls.handshakePinnedHost` pins the TLS server cert's SPKI SHA-256.
-    let host_fingerprint = tls_identity
-        .as_ref()
-        .map(|id| id.spki_fingerprint_sha256_upper.clone())
-        .unwrap_or_else(|| authority.host_fingerprint().to_string());
     let stop = Arc::new(AtomicBool::new(false));
 
     // When using a custom --pipe-name for isolated testing, default companion port to 0
@@ -436,6 +436,7 @@ fn run() -> Result<()> {
 
     let mut companion_ctx = CompanionContext::new(host_fingerprint.clone())
         .with_authority(shared_authority.clone())
+        .with_approval_wait_timeout(std::time::Duration::from_secs(120))
         .with_paired_state_path(config.root_dir.join("state.json"))
         .with_recovery(recovery.clone())
         .with_file_transfer(ft_mgr.clone())
@@ -445,23 +446,20 @@ fn run() -> Result<()> {
             let mgr = terminal_mgr.clone();
             move |req, stream| terminal::handle_terminal_http(&mgr, req, stream)
         });
-    #[cfg(windows)]
-    if real_host_mode {
-        companion_ctx = companion_ctx.with_approval_callback(|device_name, device_id| {
-            prompt_windows_owner_approval(device_name, device_id)
-        });
-    }
     if let Some(id) = &tls_identity {
         companion_ctx = companion_ctx.with_tls_identity(id);
     }
     let companion = DisplayCompanionServer::start_with_context(bind_addr, companion_ctx).ok();
 
     let invite_bridge = PreloginInviteBridge::new(config.root_dir.join("prelogin-invite.json"));
-    let _ = invite_bridge.publish(
-        &authority.host_id().to_string(),
-        &host_fingerprint,
-        authority.invite_link(),
-    );
+    {
+        let auth = shared_authority.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = invite_bridge.publish(
+            &auth.host_id().to_string(),
+            &host_fingerprint,
+            auth.invite_link(),
+        );
+    }
 
     let ft_port = if args.pipe_name.is_some() {
         0
@@ -492,7 +490,12 @@ fn run() -> Result<()> {
         None
     };
 
-    let mut runtime = HostRuntimeState::new(config, authority, recovery.clone(), stop.clone());
+    let mut runtime = HostRuntimeState::new_shared(
+        config,
+        shared_authority.clone(),
+        recovery.clone(),
+        stop.clone(),
+    );
     runtime.companion_listening = companion.is_some();
     runtime.file_transfer_listening = ft_server.is_some();
     runtime.headless = true;
@@ -550,39 +553,6 @@ fn run() -> Result<()> {
     drop(companion);
     terminal_mgr.shutdown();
     Ok(())
-}
-
-#[cfg(windows)]
-fn prompt_windows_owner_approval(device_name: &str, device_fp: &str) -> ApprovalDecision {
-    const MB_OKCANCEL: u32 = 0x0000_0001;
-    const MB_ICONQUESTION: u32 = 0x0000_0020;
-    const MB_TOPMOST: u32 = 0x0004_0000;
-    const MB_SETFOREGROUND: u32 = 0x0001_0000;
-    const IDOK: i32 = 1;
-    extern "system" {
-        fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
-    }
-    let short_fp = &device_fp[..12.min(device_fp.len())];
-    let text = format!(
-        "设备「{device_name}」({short_fp}) 请求连接本机。\n\
-         点击「确定」仅允许本次连接，点击「取消」拒绝。\n\
-         如需永久信任该设备，请在「安全与已配对设备」中手动开启。\0"
-    );
-    let caption = "PiuLink 连接审批\0";
-    let text_w: Vec<u16> = text.encode_utf16().collect();
-    let caption_w: Vec<u16> = caption.encode_utf16().collect();
-    let rc = unsafe {
-        MessageBoxW(
-            core::ptr::null_mut(),
-            text_w.as_ptr(),
-            caption_w.as_ptr(),
-            MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
-        )
-    };
-    match rc {
-        IDOK => ApprovalDecision::AllowOnce,
-        _ => ApprovalDecision::Deny,
-    }
 }
 
 fn main() -> ExitCode {
