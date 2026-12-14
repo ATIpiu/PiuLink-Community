@@ -1,6 +1,7 @@
 //! Pure-Rust `PiuLink.Host.exe` daemon & MSI/CLI action handler.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[cfg(windows)]
 mod cli;
 mod terminal;
 

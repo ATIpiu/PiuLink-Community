@@ -345,10 +345,15 @@ impl HostRuntimeState {
         }
     }
 
-    fn verify_action_password(&self, provided: Option<&str>) -> std::result::Result<(), String> {
+    /// Requires a host password to be configured AND explicitly supplied and verified.
+    /// Used when granting permanent device trust (`trustDevice`, `registerDevice(trusted=true)`).
+    fn require_verified_password(
+        &self,
+        provided: Option<&str>,
+    ) -> std::result::Result<(), String> {
         let auth = self.lock_authority();
         if !auth.has_password() {
-            return Ok(());
+            return Err("Host password is required for this operation.".to_string());
         }
         let Some(pwd) = provided.filter(|p| !p.is_empty()) else {
             return Err("Host password is required for this operation.".to_string());
@@ -503,7 +508,7 @@ impl HostRuntimeState {
                 if !self.lock_authority().has_password() {
                     return WireReply::err("No host password is configured.");
                 }
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 if self.lock_authority().reveal_password().is_none() {
@@ -539,7 +544,7 @@ impl HostRuntimeState {
                 let trusted = req.device_trusted.unwrap_or(false);
                 if trusted {
                     if let Err(err) =
-                        self.require_password_for_remote_exposure(req.password.as_deref())
+                        self.require_verified_password(req.password.as_deref())
                     {
                         return WireReply::err(err);
                     }
@@ -557,7 +562,7 @@ impl HostRuntimeState {
             "trustDevice" | "revokeDeviceTrust" | "removeDevice" => {
                 if req.command == "trustDevice" {
                     if let Err(err) =
-                        self.require_password_for_remote_exposure(req.password.as_deref())
+                        self.require_verified_password(req.password.as_deref())
                     {
                         return WireReply::err(err);
                     }
@@ -618,6 +623,12 @@ impl HostRuntimeState {
                 if let Err(err) = res {
                     return WireReply::err(err.to_string());
                 }
+                // Resetting or changing the host password must disconnect any active stream session.
+                if self.allow_shell_launch {
+                    let admin_port = self.config.derived_ports().admin;
+                    let _ = crate::stream_admin::close_active_app(Some(admin_port), None);
+                }
+                self.active_stream_count = 0;
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
             "clearPassword" => {
@@ -792,7 +803,7 @@ impl HostRuntimeState {
                 Err(err) => WireReply::err(err.to_string()),
             },
             "addSshKey" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 let Some(key) = req.ssh_key.as_deref() else {
@@ -812,7 +823,7 @@ impl HostRuntimeState {
                 }
             }
             "removeSshKey" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 let Some(key) = req.ssh_key.as_deref() else {
@@ -843,7 +854,7 @@ impl HostRuntimeState {
                 Err(err) => WireReply::err(err.to_string()),
             },
             "setFileInbox" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 let Some(dir) = req.file_inbox.as_deref() else {
@@ -862,7 +873,7 @@ impl HostRuntimeState {
                 }
             }
             "rotateFileToken" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 match self.file_transfer.rotate_token() {
@@ -1344,7 +1355,7 @@ impl HostRuntimeState {
                 }
             }
             "exit" => {
-                if let Err(err) = self.verify_action_password(req.password.as_deref()) {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
                     return WireReply::err(err);
                 }
                 self.shutdown_requested.store(true, Ordering::SeqCst);
@@ -2167,9 +2178,25 @@ mod tests {
         pub_on2.public_enabled = Some(true);
         assert!(rt.handle_request(pub_on2).state.unwrap().public_enabled);
 
+        // trustDevice MUST require explicit password verification even after password is set.
+        let mut trust_no_pwd = WireRequest::simple("trustDevice");
+        trust_no_pwd.device_fingerprint = Some(fp.clone());
+        assert_eq!(
+            rt.handle_request(trust_no_pwd).error.as_deref(),
+            Some("Host password is required for this operation.")
+        );
+
         let mut trust_ok = WireRequest::simple("trustDevice");
         trust_ok.device_fingerprint = Some(fp.clone());
+        trust_ok.password = Some("SafeHostPass123!".into());
         assert!(rt.handle_request(trust_ok).error.is_none());
+
+        // Resetting host password clears active stream count (disconnects active sessions).
+        rt.active_stream_count = 1;
+        let mut reset_pwd = WireRequest::simple("setPassword");
+        reset_pwd.new_password = Some("SafeHostPass456!".into());
+        assert!(rt.handle_request(reset_pwd).error.is_none());
+        assert_eq!(rt.active_stream_count, 0);
 
         // Explicitly providing a wrong password still fails.
         let mut bad_pub = WireRequest::simple("setPublic");
@@ -2210,7 +2237,7 @@ mod tests {
 
         // "clearPassword" must disable invite and reset public_enabled = false.
         let mut clear_req = WireRequest::simple("clearPassword");
-        clear_req.password = Some("SafeHostPass123!".into());
+        clear_req.password = Some("SafeHostPass456!".into());
         let cleared_state = rt
             .handle_request(clear_req)
             .state

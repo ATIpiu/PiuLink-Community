@@ -667,12 +667,14 @@ struct MatteUiState {
     public_toggle_rev: u64,
     host_new_pwd_input: String,
     host_pwd_error: String,
+    host_pwd_confirm_disconnect: bool,
     host_port_custom_enabled: bool,
     host_port_toggle_rev: u64,
     host_port_input: String,
     host_port_dirty: bool,
     host_port_error: String,
     host_action_pwd_input: String,
+    trust_pwd_target_fp: Option<String>,
     auth_devices: Vec<AuthorizedDeviceSummary>,
     auth_devices_loading: bool,
     auth_devices_error: String,
@@ -830,12 +832,14 @@ impl MatteUiState {
             public_toggle_rev: 0,
             host_new_pwd_input: String::new(),
             host_pwd_error: String::new(),
+            host_pwd_confirm_disconnect: false,
             host_port_custom_enabled: false,
             host_port_toggle_rev: 0,
             host_port_input: crate::devices::DEFAULT_PORT.to_string(),
             host_port_dirty: false,
             host_port_error: String::new(),
             host_action_pwd_input: String::new(),
+            trust_pwd_target_fp: None,
             auth_devices: Vec::new(),
             auth_devices_loading: false,
             auth_devices_error: String::new(),
@@ -1812,7 +1816,9 @@ fn qr_svg_markup_sized(text: &str, px: u32) -> Option<String> {
 
 fn clear_host_passwords(s: &mut MatteUiState) {
     s.host_new_pwd_input.zeroize();
+    s.host_pwd_confirm_disconnect = false;
     s.host_action_pwd_input.zeroize();
+    s.trust_pwd_target_fp = None;
     s.edit_unlock_input.zeroize();
     if let Some(p) = s.pending_prompt.as_mut() {
         p.password_input.zeroize();
@@ -3936,8 +3942,16 @@ fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Element {
                                         "需确认"
                                     };
                                     let btn_label = if is_online { "断开" } else { "移除" };
+                                    let show_trust_prompt = !trusted
+                                        && state.read().trust_pwd_target_fp.as_deref() == Some(dev.fingerprint.as_str());
+                                    let fp_confirm = dev.fingerprint.clone();
+                                    let trust_pwd_val = if show_trust_prompt {
+                                        state.read().host_action_pwd_input.clone()
+                                    } else {
+                                        String::new()
+                                    };
                                     rsx! {
-                                        div { class: "p-bento-device-row",
+                                        div { class: "p-bento-device-row", style: "flex-wrap: wrap;",
                                             div { class: "p-bento-device-info",
                                                 Icon { kind: IconKind::Monitor, size: 15 }
                                                 strong { "{dev.name}" }
@@ -3955,21 +3969,27 @@ fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Element {
                                                             prompt_set_host_password_first(state, true);
                                                             return;
                                                         }
-                                                        let pwd = effective_host_action_password(&state.read());
-                                                        let (cmd, msg) = if trusted {
-                                                            ("revokeDeviceTrust", "已取消自动信任")
-                                                        } else {
-                                                            ("trustDevice", "已设为自动信任")
-                                                        };
+                                                        if !trusted {
+                                                            let mut st = state.write();
+                                                            if st.trust_pwd_target_fp.as_deref() == Some(fp_trust.as_str()) {
+                                                                st.trust_pwd_target_fp = None;
+                                                                st.host_action_pwd_input.zeroize();
+                                                            } else {
+                                                                st.trust_pwd_target_fp = Some(fp_trust.clone());
+                                                                st.host_action_pwd_input.zeroize();
+                                                                st.auth_devices_error.clear();
+                                                            }
+                                                            return;
+                                                        }
                                                         spawn_change_authorized_device(
                                                             state,
                                                             fp_trust.clone(),
-                                                            cmd,
-                                                            if pwd.is_empty() { None } else { Some(pwd) },
-                                                            msg,
+                                                            "revokeDeviceTrust",
+                                                            None,
+                                                            "已取消自动信任",
                                                         );
                                                     },
-                                                    if trusted { "取消信任" } else { "设为信任" }
+                                                    if trusted { "取消信任" } else if show_trust_prompt { "收起" } else { "设为信任" }
                                                 }
                                                 button {
                                                     r#type: "button",
@@ -3980,17 +4000,70 @@ fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Element {
                                                         if is_online {
                                                             spawn_host_action(state, "disconnectStream", "已断开当前远端连接");
                                                         } else {
-                                                            let pwd = effective_host_action_password(&state.read());
                                                             spawn_change_authorized_device(
                                                                 state,
                                                                 fp_act.clone(),
                                                                 "removeDevice",
-                                                                if pwd.is_empty() { None } else { Some(pwd) },
+                                                                None,
                                                                 "已移除该设备授权",
                                                             );
                                                         }
                                                     },
                                                     "{btn_label}"
+                                                }
+                                            }
+                                            if show_trust_prompt {
+                                                div { style: "display: flex; width: 100%; gap: 6px; margin-top: 8px; align-items: center;",
+                                                    input {
+                                                        class: "p-field",
+                                                        style: "flex: 1; min-width: 140px; height: 32px; font-size: 12px;",
+                                                        r#type: "password",
+                                                        placeholder: "输入本机访问密码以确认永久信任",
+                                                        value: "{trust_pwd_val}",
+                                                        oninput: move |e| {
+                                                            let mut st = state.write();
+                                                            st.host_action_pwd_input = e.value();
+                                                            st.auth_devices_error.clear();
+                                                        },
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "p-btn p-primary",
+                                                        style: "height: 32px; padding: 0 12px; font-size: 12px;",
+                                                        disabled: auth_loading,
+                                                        onclick: move |_| {
+                                                            let pwd = effective_host_action_password(&state.read());
+                                                            if pwd.is_empty() {
+                                                                state.write().auth_devices_error = "请输入本机访问密码以确认永久信任。".to_string();
+                                                                return;
+                                                            }
+                                                            {
+                                                                let mut st = state.write();
+                                                                st.trust_pwd_target_fp = None;
+                                                                st.host_action_pwd_input.zeroize();
+                                                            }
+                                                            spawn_change_authorized_device(
+                                                                state,
+                                                                fp_confirm.clone(),
+                                                                "trustDevice",
+                                                                Some(pwd),
+                                                                "已设为自动信任",
+                                                            );
+                                                        },
+                                                        "确认信任"
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "p-btn p-secondary",
+                                                        style: "height: 32px; padding: 0 10px; font-size: 12px;",
+                                                        onclick: move |_| {
+                                                            let mut st = state.write();
+                                                            st.trust_pwd_target_fp = None;
+                                                            st.host_action_pwd_input.zeroize();
+                                                            st.auth_devices_error.clear();
+                                                        },
+                                                        "取消"
+                                                    }
                                                 }
                                             }
                                         }
@@ -4011,6 +4084,7 @@ fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Element {
                                 onclick: move |_| {
                                     let mut st = state.write();
                                     st.host_pwd_error.clear();
+                                    st.host_pwd_confirm_disconnect = host.has_password;
                                     st.navigate_to_modal(ModalKind::HostPassword);
                                 },
                                 "修改"
@@ -7459,73 +7533,112 @@ fn render_host_password_modal(mut state: Signal<MatteUiState>) -> Element {
     let busy = s.local_host_busy;
     let new_pwd = s.host_new_pwd_input.clone();
     let pwd_err = s.host_pwd_error.clone();
+    let confirm_disconnect = s.host_pwd_confirm_disconnect;
     drop(s);
 
     rsx! {
         div { class: "p-modal-body",
-            p { class: "p-note", style: "margin-top: 0;",
-                if host.has_password {
-                    "修改本机远程连接访问密码（8 到 128 个字符）。"
-                } else {
-                    "设置本机远程连接访问密码（8 到 128 个字符）。"
+            if confirm_disconnect {
+                div { class: "p-banner", style: "margin-top: 0;",
+                    strong { "查看或修改访问密码将立即断开当前连接" }
+                    p { class: "p-note", style: "margin: 6px 0 0;",
+                        "为防止远端控制者在不知道原密码的情况下查看/重置密码并将自己设为信任，继续操作会先立即断开当前远端连接，再进入密码管理。"
+                    }
                 }
-            }
-            input {
-                class: "p-field",
-                r#type: "password",
-                placeholder: "输入新的访问密码（8-128 个字符）",
-                value: "{new_pwd}",
-                oninput: move |e| {
-                    let mut st = state.write();
-                    st.host_new_pwd_input = e.value();
-                    st.host_pwd_error.clear();
-                },
-            }
-            if !pwd_err.is_empty() {
-                p { class: "p-form-error", "{pwd_err}" }
+            } else {
+                p { class: "p-note", style: "margin-top: 0;",
+                    if host.has_password {
+                        "远端设备首次连接本机时需验证此访问密码（8 到 128 个字符）；本机修改或重置无需旧密码。"
+                    } else {
+                        "设置本机远程连接访问密码（8 到 128 个字符），设置后可用于远端连接、开启公网邀请与设为信任设备。"
+                    }
+                }
+                if host.has_password {
+                    LocalPasswordField { state }
+                }
+                label { class: "p-form-field",
+                    if host.has_password { "设置 / 重置访问密码（无需旧密码）" } else { "设置访问密码" }
+                }
+                input {
+                    class: "p-field",
+                    r#type: "password",
+                    placeholder: "输入新的访问密码（8-128 个字符）",
+                    value: "{new_pwd}",
+                    oninput: move |e| {
+                        let mut st = state.write();
+                        st.host_new_pwd_input = e.value();
+                        st.host_pwd_error.clear();
+                    },
+                }
+                if !pwd_err.is_empty() {
+                    p { class: "p-form-error", "{pwd_err}" }
+                }
             }
         }
         div { class: "p-modal-foot",
-            button {
-                r#type: "button",
-                class: "p-btn p-secondary",
-                onclick: move |_| {
-                    let mut st = state.write();
-                    clear_host_passwords(&mut st);
-                    st.navigate_to_modal(ModalKind::Settings);
-                },
-                "取消"
-            }
-            button {
-                r#type: "button",
-                class: "p-btn p-primary",
-                disabled: busy,
-                onclick: move |_| {
-                    let next = Zeroizing::new(state.read().host_new_pwd_input.clone());
-                    let len = next.chars().count();
-                    if !(8..=128).contains(&len)
-                        || next.chars().all(char::is_whitespace)
-                        || next.chars().any(char::is_control)
-                    {
-                        state.write().host_pwd_error = "请输入 8 到 128 个字符的访问密码，不能全为空白或包含控制字符。".to_string();
-                        return;
-                    }
-                    state.write().local_host_busy = true;
-                    let exe = exe_path.clone();
-                    let tx = tx.clone();
-                    std::thread::spawn(move || {
-                        let stop = AtomicBool::new(false);
-                        let result = settings::set_local_password(&exe, None, &next, &stop);
-                        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                            kind: HostUpdateKind::Password,
-                            result,
-                            notice: "本机访问密码已更新",
-                            clear_passwords: true,
+            if confirm_disconnect {
+                button {
+                    r#type: "button",
+                    class: "p-btn p-secondary",
+                    onclick: move |_| {
+                        let mut st = state.write();
+                        clear_host_passwords(&mut st);
+                        st.navigate_to_modal(ModalKind::Settings);
+                    },
+                    "取消"
+                }
+                button {
+                    r#type: "button",
+                    class: "p-btn p-primary",
+                    disabled: busy,
+                    onclick: move |_| {
+                        state.write().host_pwd_confirm_disconnect = false;
+                        spawn_host_action(state, "disconnectStream", "已断开当前远端连接");
+                    },
+                    "断开连接并继续"
+                }
+            } else {
+                button {
+                    r#type: "button",
+                    class: "p-btn p-secondary",
+                    onclick: move |_| {
+                        let mut st = state.write();
+                        clear_host_passwords(&mut st);
+                        st.navigate_to_modal(ModalKind::Settings);
+                    },
+                    "取消"
+                }
+                button {
+                    r#type: "button",
+                    class: "p-btn p-primary",
+                    disabled: busy,
+                    onclick: move |_| {
+                        let next = Zeroizing::new(state.read().host_new_pwd_input.clone());
+                        let len = next.chars().count();
+                        if !(8..=128).contains(&len)
+                            || next.chars().all(char::is_whitespace)
+                            || next.chars().any(char::is_control)
+                        {
+                            state.write().host_pwd_error = "请输入 8 到 128 个字符的访问密码，不能全为空白或包含控制字符。".to_string();
+                            return;
+                        }
+                        state.write().local_host_busy = true;
+                        let exe = exe_path.clone();
+                        let tx = tx.clone();
+                        std::thread::spawn(move || {
+                            let stop = AtomicBool::new(false);
+                            let result = settings::set_local_password(&exe, None, &next, &stop);
+                            let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                kind: HostUpdateKind::Password,
+                                result,
+                                notice: if host.has_password { "本机访问密码已更新" } else { "本机访问密码已设置" },
+                                clear_passwords: true,
+                            });
                         });
-                    });
-                    state.write().navigate_to_modal(ModalKind::Settings);
-                },
-                "保存"
+                        state.write().navigate_to_modal(ModalKind::Settings);
+                    },
+                    "保存"
+                }
             }
         }
     }
@@ -8787,95 +8900,12 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
             }
         }
 
-        if host.has_password && matches!(host_tab, HostSettingsTab::Security | HostSettingsTab::Network) {
-            div { class: "p-modal-group", style: "padding-top: 10px; padding-bottom: 10px;",
-                label { class: "p-form-field", style: "margin-top: 0;",
-                    "连接密码确认（修改设备信任、公网直连、端口或系统服务前填写，与连接密码相同）"
-                }
-                input {
-                    class: "p-field",
-                    r#type: "password",
-                    placeholder: "输入本机连接密码",
-                    value: "{action_pwd}",
-                    oninput: move |e| {
-                        let mut st = state.write();
-                        st.host_action_pwd_input = e.value();
-                        st.local_host_error.clear();
-                        st.host_port_error.clear();
-                        st.auth_devices_error.clear();
-                    },
-                }
-            }
-        }
-
         div {
             key: "host-tab-{host_tab_gen}",
             class: "pl-tab-panel p-host-bento-grid",
             match host_tab {
             HostSettingsTab::Security => rsx! {
                 { render_host_overview_bento(state) }
-
-                section { class: "p-modal-group",
-                    div { class: "p-modal-group-title", "本机连接密码" }
-                    p { class: "p-note", style: "margin-top: 0;",
-                        if host.has_password {
-                            "所有远端连接与本机敏感操作均使用这一个连接密码；修改或重置密码无需输入旧密码。"
-                        } else {
-                            "尚未设置连接密码。设置后将同时用于远端连接验证与本机敏感操作确认。"
-                        }
-                    }
-                    if host.has_password {
-                        LocalPasswordField { state }
-                    }
-                    label { class: "p-form-field", if host.has_password { "设置 / 重置连接密码（无需旧密码）" } else { "设置连接密码" } }
-                    div { class: "p-inline-actions", style: "margin-top: 0;",
-                        input {
-                            class: "p-field",
-                            style: "flex: 1; min-width: 180px;",
-                            r#type: "password",
-                            placeholder: "8 到 128 个字符",
-                            value: "{new_pwd}",
-                            oninput: move |e| {
-                                let mut st = state.write();
-                                st.host_new_pwd_input = e.value();
-                                st.host_pwd_error.clear();
-                            },
-                        }
-                        button {
-                            r#type: "button",
-                            class: "p-btn p-primary",
-                            disabled: busy,
-                            onclick: move |_| {
-                                let next = Zeroizing::new(state.read().host_new_pwd_input.clone());
-                                let len = next.chars().count();
-                                if !(8..=128).contains(&len)
-                                    || next.chars().all(char::is_whitespace)
-                                    || next.chars().any(char::is_control)
-                                {
-                                    state.write().host_pwd_error = "请输入 8 到 128 个字符的连接密码，不能全为空白或包含控制字符。".to_string();
-                                    return;
-                                }
-                                state.write().local_host_busy = true;
-                                let exe = exe_pwd.clone();
-                                let tx = tx_pwd.clone();
-                                std::thread::spawn(move || {
-                                    let stop = AtomicBool::new(false);
-                                    let result = settings::set_local_password(&exe, None, &next, &stop);
-                                    let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                        kind: HostUpdateKind::Password,
-                                        result,
-                                        notice: "本机连接密码已更新",
-                                        clear_passwords: true,
-                                    });
-                                });
-                            },
-                            if host.has_password { "保存新密码" } else { "设置密码" }
-                        }
-                    }
-                    if !pwd_err.is_empty() {
-                        p { class: "p-form-error", "{pwd_err}" }
-                    }
-                }
 
                 section { class: "p-modal-group",
                     div { class: "p-modal-group-title", "输入权限、UIPI 主动保护与锁屏自解" }
@@ -9577,15 +9607,6 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                             let on = e.checked();
                                             if !on {
                                                 let pwd = effective_host_action_password(&state.read());
-                                                if host.has_password && pwd.is_empty() {
-                                                    let mut st = state.write();
-                                                    st.host_port_error = "恢复默认端口需在上方输入本机连接密码。".to_string();
-                                                    st.local_host_error = st.host_port_error.clone();
-                                                    st.host_port_toggle_rev = st.host_port_toggle_rev.saturating_add(1);
-                                                    drop(st);
-                                                    announce(state, "恢复默认端口需先输入本机连接密码");
-                                                    return;
-                                                }
                                                 {
                                                     let mut st = state.write();
                                                     st.host_port_custom_enabled = false;
@@ -9653,10 +9674,6 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                             crate::devices::MIN_CUSTOM_PORT,
                                             crate::devices::MAX_CUSTOM_PORT
                                         );
-                                        return;
-                                    }
-                                    if host.has_password && pwd.is_empty() {
-                                        state.write().host_port_error = "请先在上方输入本机连接密码。".to_string();
                                         return;
                                     }
                                     state.write().local_host_busy = true;
@@ -10035,29 +10052,18 @@ fn spawn_host_action(
     action: &'static str,
     notice: &'static str,
 ) {
-    let requires_pwd = matches!(
-        action,
-        "enableSsh" | "disableSsh" | "disableVdd" | "wingetVdd" | "openHostConsole"
-    );
-    let (exe, tx, pwd, has_pwd) = {
+    let (exe, tx, pwd) = {
         let s = state.read();
         (
             s.exe_path.clone(),
             s.tx.clone(),
             effective_host_action_password(&s),
-            s.local_host.has_password,
         )
     };
-    if requires_pwd && has_pwd && pwd.is_empty() {
-        let msg = "请先在上方输入本机连接密码。";
-        state.write().local_host_error = msg.to_string();
-        announce(state, msg);
-        return;
-    }
     state.write().local_host_busy = true;
     std::thread::spawn(move || {
         let stop = AtomicBool::new(false);
-        let pwd_opt = (requires_pwd && !pwd.is_empty()).then_some(pwd.as_str());
+        let pwd_opt = (!pwd.is_empty()).then_some(pwd.as_str());
         let result = settings::run_local_host_action(&exe, action, pwd_opt, &stop);
         let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
             kind: HostUpdateKind::General,

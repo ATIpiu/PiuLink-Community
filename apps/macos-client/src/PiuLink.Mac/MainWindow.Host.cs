@@ -1656,6 +1656,7 @@ public sealed partial class MainWindow
                     if (value is not { Length: >= 8 and <= 128 } pwd || pwd.All(char.IsWhiteSpace) || pwd.Any(char.IsControl))
                         throw new ArgumentException("密码须为 8 至 128 个字符，且不能全为空白或含控制字符。");
                     await SaveAccessAsync(true, pwd, lifetime.Token);
+                    await DisconnectSessionAsync();
                     await refreshDeviceAccess();
                     break;
                 case "untrust-device":

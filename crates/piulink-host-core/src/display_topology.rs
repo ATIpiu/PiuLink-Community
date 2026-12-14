@@ -572,6 +572,40 @@ pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usiz
     }
 }
 
+#[cfg(windows)]
+fn disable_mttvdd_cleanly(host_fp: Option<&str>) {
+    // 1. Prefer SYSTEM-service teardown (`virtual_display_disable`) and wait for PnP
+    //    unload to finish before touching MttVDD's named pipe. Sending `SETDISPLAYCOUNT 0`
+    //    mid-unload crashes UMDF WUDFHost (Event 10111) and triggers a 5-retry restart loop.
+    let via_admin = crate::stream_admin::virtual_display_disable(host_fp).is_ok();
+    if via_admin {
+        for _ in 0..12 {
+            if !has_available_mttvdd_target() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    // 2. Next prefer clean PnP device disable (`pnputil /disable-device`).
+    if has_known_physical_display()
+        && inspect_vdd(None).enabled
+        && has_available_mttvdd_target()
+    {
+        if set_vdd_enabled(false).is_ok() {
+            for _ in 0..8 {
+                if !has_available_mttvdd_target() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+    // 3. Last-resort non-elevated fallback only if the virtual target is still alive.
+    if has_available_mttvdd_target() {
+        let _ = set_vdd_monitor_count(0);
+    }
+}
+
 /// Restores saved physical displays, DPI scales, MttVDD state, and window placements
 /// from a pending `DisplayRecoveryEntry`. Returns `(restored_window_count, physical_restored)`.
 pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> (usize, bool) {
@@ -594,16 +628,7 @@ pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> (usize, bool)
         }
 
         if should_teardown_vdd_on_journal_restore(entry) && has_known_physical_display() {
-            let via_admin = crate::stream_admin::virtual_display_disable(None).is_ok();
-            if !via_admin || has_available_mttvdd_target() {
-                let _ = set_vdd_monitor_count(0);
-            }
-            if has_known_physical_display()
-                && inspect_vdd(None).enabled
-                && has_available_mttvdd_target()
-            {
-                let _ = set_vdd_enabled(false);
-            }
+            disable_mttvdd_cleanly(None);
             // Wait for Windows PnP topology reload after disabling MttVDD before restoring primary & DPI scales.
             std::thread::sleep(std::time::Duration::from_millis(600));
             // Ensure no virtual path remains attached to the active desktop if pnputil lacked elevation.
@@ -1860,16 +1885,7 @@ pub fn teardown_virtual_display(host_fp: Option<&str>) -> bool {
         }
         // Remove virtual path(s) from CCD topology while keeping all physical displays active.
         let _ = restore_available_physical_displays();
-        let via_admin = crate::stream_admin::virtual_display_disable(host_fp).is_ok();
-        if !via_admin || has_available_mttvdd_target() {
-            let _ = set_vdd_monitor_count(0);
-        }
-        if has_known_physical_display()
-            && inspect_vdd(None).enabled
-            && has_available_mttvdd_target()
-        {
-            let _ = set_vdd_enabled(false);
-        }
+        disable_mttvdd_cleanly(host_fp);
         std::thread::sleep(std::time::Duration::from_millis(350));
         if enumerate_displays().iter().any(|d| d.is_virtual) {
             let _ = restore_available_physical_displays();

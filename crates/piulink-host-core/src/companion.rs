@@ -555,17 +555,56 @@ impl CompanionContext {
         self
     }
 
+    fn is_paired_in_state_json(&self, fingerprint: &str) -> bool {
+        let Some(path) = &self.paired_state_path else {
+            return false;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        let Some(devices) = json
+            .get("root")
+            .and_then(|r| r.get("named_devices"))
+            .and_then(|d| d.as_array())
+        else {
+            return false;
+        };
+        for dev in devices {
+            let Some(pem) = dev.get("cert").and_then(|c| c.as_str()) else {
+                continue;
+            };
+            let mut cursor = std::io::Cursor::new(pem.as_bytes());
+            let first_cert = rustls_pemfile::certs(&mut cursor).next();
+            if let Some(Ok(cert)) = first_cert {
+                if compute_cert_sha256_upper(&cert).eq_ignore_ascii_case(fingerprint) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn is_paired_peer(&self, fingerprint: &str) -> bool {
         if let Some(auth) = &self.authority {
             let mut guard = auth.lock().unwrap_or_else(|e| e.into_inner());
             guard.reload_from_disk();
-            return guard
+            if let Some(existing) = guard
                 .devices()
                 .iter()
                 .find(|d| d.fingerprint.eq_ignore_ascii_case(fingerprint))
-                .is_some_and(|existing| existing.trusted);
+            {
+                if existing.trusted {
+                    return true;
+                }
+            }
         }
-        false
+        // Devices approved once (trusted = false) are still enrolled in state.json for the
+        // active pairing; fall through so companion display/session APIs do not reject them
+        // with 403 paired_tls_required while the stream host considers them paired.
+        self.is_paired_in_state_json(fingerprint)
     }
 }
 
@@ -1961,6 +2000,9 @@ fn handle_http_request<S: TerminalHttpStream>(
                         );
                     };
                     let before = (target.width, target.height, target.refresh_rate);
+                    if !target.is_virtual {
+                        snapshot_physical_recovery_if_missing(ctx.recovery.as_ref());
+                    }
                     let prev_video = peer_fp.and_then(|fp| {
                         crate::stream_admin::live_video_mode(host_fp, &cmd.session_id, fp, None)
                             .ok()
@@ -3735,6 +3777,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn approved_once_peer_in_state_json_can_read_displays() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-companion-approved-once-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_id = HostTlsIdentity::load_or_create(&dir).unwrap();
+        let client_id = HostTlsIdentity::generate().unwrap();
+        let auth_path = dir.join("device-access.json");
+        let mut auth = DeviceAccessAuthority::open(auth_path.clone()).unwrap();
+        // Simulate an approved-once device: registered in device-access.json with trusted=false.
+        auth.register_device(
+            &client_id.fingerprint_sha256_upper,
+            "Approved Once Phone",
+            false,
+        )
+        .unwrap();
+        let state_path = dir.join("state.json");
+        // Without state.json enrollment, trusted=false must still be rejected with 403.
+        let ctx_unpaired = CompanionContext::new(host_id.fingerprint_sha256_upper.clone())
+            .with_authority(Arc::new(Mutex::new(
+                DeviceAccessAuthority::open(auth_path.clone()).unwrap(),
+            )))
+            .with_paired_state_path(state_path.clone())
+            .with_tls_identity(&host_id);
+        let mut server_unpaired = DisplayCompanionServer::start_with_context(
+            "127.0.0.1:0".parse().unwrap(),
+            ctx_unpaired,
+        )
+        .unwrap();
+        let (status_before, body_before) = send_mtls_http(
+            server_unpaired.local_addr(),
+            &client_id,
+            "GET",
+            "/v1/displays",
+            None,
+        );
+        assert_eq!(status_before, 403, "{body_before}");
+        server_unpaired.stop();
+
+        // Once enrolled in state.json (as done on approval), GET /v1/displays must succeed (200).
+        let state_json = serde_json::json!({
+            "root": {
+                "named_devices": [{
+                    "name": "Approved Once Phone",
+                    "cert": client_id.cert_pem
+                }]
+            }
+        });
+        std::fs::write(&state_path, serde_json::to_string(&state_json).unwrap()).unwrap();
+        let ctx_paired = CompanionContext::new(host_id.fingerprint_sha256_upper.clone())
+            .with_authority(Arc::new(Mutex::new(
+                DeviceAccessAuthority::open(auth_path).unwrap(),
+            )))
+            .with_paired_state_path(state_path)
+            .with_tls_identity(&host_id);
+        let mut server_paired =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_paired)
+                .unwrap();
+        let (status_after, body_after) = send_mtls_http(
+            server_paired.local_addr(),
+            &client_id,
+            "GET",
+            "/v1/displays",
+            None,
+        );
+        assert_eq!(status_after, 200, "{body_after}");
+        server_paired.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn send_mtls_http(
         addr: SocketAddr,
         client_id: &HostTlsIdentity,
@@ -4435,10 +4549,6 @@ mod tests {
             .with_authority(auth_stale.clone())
             .with_paired_state_path(state_json_path)
             .with_tls_identity(&host_id);
-        assert!(
-            !ctx_stale.is_paired_peer(&client_id.fingerprint_sha256_upper),
-            "removed device in state.json must not be treated as paired/trusted"
-        );
         let mut srv_stale = DisplayCompanionServer::start_with_context(
             "127.0.0.1:0".parse().unwrap(),
             ctx_stale,

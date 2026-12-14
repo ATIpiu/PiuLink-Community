@@ -191,7 +191,7 @@ public final class MonitorSelection {
                     loading.dismiss();
                     if (!activity.isFinishing() && !activity.isDestroyed() && isCurrent(activity, selected)) {
                         ReminderPreferences.retryNotice(activity, R.string.monitor_unavailable, R.string.screen_connecting,
-                                activity.getString(R.string.monitor_unavailable), R.string.monitor_refresh,
+                                unavailableError(activity, error), R.string.monitor_refresh,
                                 () -> connectDefaultRequest(activity, host, address, virtualApp, selected), () -> cancelReconnect(activity));
                     }
                 });
@@ -570,17 +570,20 @@ public final class MonitorSelection {
                 });
         new Thread(() -> {
             DisplayInventoryClient.Inventory inventory = null;
+            Exception loadError = null;
             try {
                 String uuid = baseDisplayProfile(hostId);
                 inventory = quick ? DisplayInventoryClient.fetchCached(activity, uuid, hostAddress) :
                         DisplayInventoryClient.fetch(activity, uuid, hostAddress);
                 LimeLog.info("Loaded " + inventory.displays.size() + " named displays from " + hostAddress);
             } catch (Exception exception) {
+                loadError = exception;
                 // The UI below offers retry and never invents monitor rows.
                 LimeLog.warning("Unable to load named displays from " + hostAddress + ": " +
                         exception.getClass().getSimpleName() + ": " + exception.getMessage());
             }
             DisplayInventoryClient.Inventory result = inventory;
+            Exception failure = loadError;
             activity.runOnUiThread(() -> {
                 if (loading != null) loading.dismiss();
                 if (activity.isFinishing() || activity.isDestroyed() || !isCurrent(activity, selected)) return;
@@ -588,7 +591,7 @@ public final class MonitorSelection {
                     if (result == null || result.displays.isEmpty()) revealMonitors.run();
                     else switchQuickDisplay(activity, hostId, (GuardedSelection)selected, result, direction, revealMonitors);
                 } else if (result == null || result.displays.isEmpty()) {
-                    showUnavailable(activity, hostId, hostAddress, beforeConnection, selected);
+                    showUnavailable(activity, hostId, hostAddress, beforeConnection, selected, failure);
                 } else {
                         showDisplays(activity, hostId, hostAddress, beforeConnection, selected, result.exclusive,
                                 result.displays, result.virtualResolutions,
@@ -1380,8 +1383,13 @@ public final class MonitorSelection {
 
     private static void showUnavailable(Activity activity, String hostId, String hostAddress,
                                         boolean beforeConnection, Selected selected) {
+        showUnavailable(activity, hostId, hostAddress, beforeConnection, selected, null);
+    }
+
+    private static void showUnavailable(Activity activity, String hostId, String hostAddress,
+                                        boolean beforeConnection, Selected selected, Exception error) {
         ReminderPreferences.retryNotice(activity, R.string.monitor_unavailable, R.string.monitor_select_title,
-                activity.getString(R.string.monitor_unavailable), R.string.monitor_refresh,
+                unavailableError(activity, error), R.string.monitor_refresh,
                 () -> chooseRequest(activity, hostId, hostAddress, beforeConnection, selected),
                 () -> { if (beforeConnection) cancelReconnect(activity); });
     }
@@ -1833,23 +1841,64 @@ public final class MonitorSelection {
         }
         return activity.getString(R.string.monitor_named, display.name, badges);
     }
+    private static String unavailableError(Activity activity, Exception error) {
+        String base = activity.getString(R.string.monitor_unavailable);
+        if (error == null) {
+            return base + "\n\n错误码：EMPTY_DISPLAY_LIST";
+        }
+        String code = errorCodeFor(error);
+        String detail = error.getMessage();
+        if (detail != null) {
+            detail = detail.trim();
+            if (detail.length() > 220) detail = detail.substring(0, 220) + "…";
+        }
+        StringBuilder sb = new StringBuilder(base);
+        sb.append("\n\n错误码：").append(code);
+        if (detail != null && !detail.isEmpty()) {
+            sb.append("\n").append(detail);
+        }
+        return sb.toString();
+    }
+
+    private static String errorCodeFor(Throwable error) {
+        if (error == null) return "UNKNOWN";
+        String msg = error.getMessage();
+        if (msg != null && msg.startsWith("[")) {
+            int end = msg.indexOf(']');
+            if (end > 1 && end <= 64) {
+                return msg.substring(1, end).trim();
+            }
+        }
+        if (error instanceof java.net.SocketTimeoutException) return "SOCKET_TIMEOUT";
+        if (error instanceof java.net.ConnectException) return "CONNECT_REFUSED";
+        if (error instanceof java.net.UnknownHostException) return "UNKNOWN_HOST";
+        if (error instanceof javax.net.ssl.SSLHandshakeException) return "SSL_HANDSHAKE";
+        if (error instanceof javax.net.ssl.SSLProtocolException) {
+            if (msg != null && msg.contains("TLSV1_ALERT_UNKNOWN_CA")) return "SSL_UNKNOWN_CA";
+            return "SSL_PROTOCOL";
+        }
+        if (error instanceof javax.net.ssl.SSLException) return "SSL_ERROR";
+        return error.getClass().getSimpleName();
+    }
+
     private static String preparationError(Activity activity, Exception error) {
+        String code = errorCodeFor(error);
         if (error instanceof DisplayInventoryClient.StreamActiveException)
             return activity.getString(((DisplayInventoryClient.StreamActiveException) error).recovering ?
-                    R.string.screen_restore_timeout : R.string.screen_active_timeout);
+                    R.string.screen_restore_timeout : R.string.screen_active_timeout) + "\n\n错误码：" + code;
         if (error instanceof java.net.SocketTimeoutException)
-            return "准备屏幕超时。请确认电脑在线、网络可达，然后重试。未开始串流的屏幕改动会由 Host 恢复。";
+            return "准备屏幕超时。请确认电脑在线、网络可达，然后重试。未开始串流的屏幕改动会由 Host 恢复。\n\n错误码：" + code;
         if (error instanceof java.net.ConnectException || error instanceof java.net.UnknownHostException)
-            return "无法连接电脑的屏幕服务。请打开 PiuLink Host，并检查网络或 Tailscale 连接。";
+            return "无法连接电脑的屏幕服务。请打开 PiuLink Host，并检查网络或 Tailscale 连接。\n\n错误码：" + code;
         String detail = error.getMessage();
         if (detail != null && (detail.contains("请更新 Host")
                 || detail.contains("Host 串流服务暂不可用")
                 || detail.contains("Host 拒绝了设备身份")
                 || detail.contains("修复桌面布局")
                 || detail.contains("电脑仍保留原应用"))) {
-            return detail;
+            return detail + "\n\n错误码：" + code;
         }
-        return activity.getString(R.string.monitor_prepare_failed) + "\n\n" +
+        return activity.getString(R.string.monitor_prepare_failed) + "\n\n错误码：" + code + "\n" +
                 (detail == null ? "电脑未确认屏幕就绪，请检查 Host 的显示器状态。" : detail);
     }
 

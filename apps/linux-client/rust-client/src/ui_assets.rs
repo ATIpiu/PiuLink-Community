@@ -1101,12 +1101,21 @@ pub fn render_app_html(
       }} catch (e) {{ toast(e.message, true); }}
     }});
     document.getElementById('btn-lh-pw-set').addEventListener('click', async () => {{
-      const pw = document.getElementById('lh-access-pw-input').value.trim();
-      if (!pw) {{ toast('Enter a password first', true); return; }}
+      const pw = document.getElementById('lh-access-pw-input').value || '';
+      const chars = Array.from(pw);
+      const hasControl = chars.some(c => {{ const code = c.codePointAt(0); return code < 0x20 || code === 0x7f; }});
+      if (chars.length < 8 || chars.length > 128 || !pw.trim() || hasControl) {{
+        toast('访问密码长度须为 8 到 128 个字符，不能全为空白或包含控制字符', true);
+        return;
+      }}
+      const alreadySet = document.getElementById('lh-status-badges').textContent.includes('Password: Set');
+      if (alreadySet && !window.__PIULINK_AUTOMATION__ && !window.confirm('修改本机访问密码将会断开当前远端连接，确定继续修改吗？')) {{
+        return;
+      }}
       try {{
         await api('local-host/access-password', {{ action: 'set', password: pw }});
         document.getElementById('lh-access-pw-input').value = '';
-        toast('Access password saved');
+        toast(alreadySet ? '本机访问密码已更新，已断开当前远端连接' : '本机访问密码已设置');
         await refreshLocalHost();
       }} catch (e) {{ toast(e.message, true); }}
     }});

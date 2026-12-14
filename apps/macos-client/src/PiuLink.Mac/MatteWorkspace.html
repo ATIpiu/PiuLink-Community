@@ -1164,7 +1164,11 @@ document.addEventListener('click', event => {
   const trustUiBtn = event.target.closest('button[data-trust-ui]');
   if (trustUiBtn) {
     if (trustUiBtn.dataset.trustUi === 'confirm') {
-      const id = trustPwdTargetId, pwd = trustPwdDraft;
+      const id = trustPwdTargetId, pwd = trustPwdDraft || '';
+      if (!pwd) {
+        toast('请输入本机访问密码以确认永久信任');
+        return;
+      }
       trustPwdTargetId = ''; trustPwdDraft = '';
       msg('host-paired-trust', { id, password: pwd });
     } else {
@@ -1192,9 +1196,29 @@ document.addEventListener('click', event => {
   if(action==='settings-tab') { tab=button.dataset.tab;paintWorkspace();return; }
   if(action==='settings-scope') { scope=button.dataset.scope==='host'?'host':'client'; msg('settings-scope',{scope}); paintWorkspace(); return; }
   if(action==='host-tab') { hostTab=button.dataset.tab||'security'; paintWorkspace(); return; }
-  if(action==='host-edit-pwd') { hostPwdEditing=!hostPwdEditing; paintWorkspace(); return; }
+  if(action==='host-edit-pwd') {
+    if (!hostPwdEditing && state.hostSettings?.hasPassword) {
+      if (!window.confirm('查看或修改本机访问密码将立即断开当前远端连接（防止远端控制者在不知道原密码的情况下查看或重置密码并设为信任）。确定断开并继续吗？')) {
+        return;
+      }
+      msg('host-settings-action', { cmd: 'disconnect-stream' });
+    }
+    hostPwdEditing=!hostPwdEditing; hostPwdDraft=''; hostPwdRevealed=false; paintWorkspace(); return;
+  }
   if(action==='host-toggle-pwd') { hostPwdRevealed=!hostPwdRevealed; paintWorkspace(); return; }
-  if(action==='host-save-pwd') { msg('host-settings-action',{cmd:'set-password',value:hostPwdDraft}); hostPwdDraft=''; hostPwdRevealed=false; hostPwdEditing=false; seen.delete($('#p-home-content')); paintWorkspace(); return; }
+  if(action==='host-save-pwd') {
+    const pwd = hostPwdDraft || '';
+    const chars = Array.from(pwd);
+    const hasControl = chars.some(c => { const code = c.codePointAt(0); return code < 0x20 || code === 0x7f; });
+    if (chars.length < 8 || chars.length > 128 || !pwd.trim() || hasControl) {
+      toast('访问密码长度须为 8 到 128 个字符，不能全为空白或包含控制字符');
+      return;
+    }
+    msg('host-settings-action',{cmd:'set-password',value:pwd});
+    hostPwdDraft=''; hostPwdRevealed=false; hostPwdEditing=false;
+    seen.delete($('#p-home-content')); paintWorkspace();
+    return;
+  }
   if(action==='reset-engine' || action==='pick-engine') {
     window._plForceSyncEnginePath = true;
     if(action==='reset-engine' && streamDraft) streamDraft.enginePath = state.stream?.enginePath || '';
@@ -1215,13 +1239,16 @@ document.addEventListener('click', event => {
   if(action==='host-paired-toggle') { msg(action,{id:button.dataset.id,enabled:button.dataset.enabled==='1'});return; }
   if(action==='host-paired-trust') {
     const targetId = button.dataset.id || '';
-    if (state.hostSettings?.hasPassword) {
-      trustPwdTargetId = trustPwdTargetId === targetId ? '' : targetId;
-      trustPwdDraft = '';
-      if (state.modal === 'host-trusted') modal(); else paintWorkspace();
-    } else {
-      msg('host-paired-trust', { id: targetId });
+    if (!state.hostSettings?.hasPassword) {
+      toast('请先设置本机访问密码，再设为信任设备');
+      hostPwdEditing = true;
+      seen.delete($('#p-home-content'));
+      paintWorkspace();
+      return;
     }
+    trustPwdTargetId = trustPwdTargetId === targetId ? '' : targetId;
+    trustPwdDraft = '';
+    if (state.modal === 'host-trusted') modal(); else paintWorkspace();
     return;
   }
   if(action==='save-wake-mac') { msg(action,{mac:wakeMacDraft});return; }
