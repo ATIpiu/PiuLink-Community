@@ -51,6 +51,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub const MARKER_DEVICE_ACCESS: u8 = 0x01;
 pub const MARKER_FINGERPRINT: u8 = 0x02;
 pub const MARKER_DISPLAY_INVENTORY: u8 = 0x03;
 pub const MARKER_TLS_CLIENT_HELLO: u8 = 0x16;
@@ -215,6 +216,7 @@ pub struct CompanionServerConfig {
     pub ssh_authorized_keys_path: Option<PathBuf>,
     pub microphone_state_path: Option<PathBuf>,
     pub host_state_path: Option<PathBuf>,
+    pub sunshine_state_path: Option<PathBuf>,
 }
 
 type LeaseCell = Arc<Mutex<Option<ActiveDisplayLease>>>;
@@ -1000,6 +1002,10 @@ fn handle_connection(
     };
 
     match first[0] {
+        MARKER_DEVICE_ACCESS => {
+            handle_device_access_v1(stream, peer, state, Some(tls_config), deadline)
+                .map_err(std::io::Error::other)?;
+        }
         MARKER_FINGERPRINT => {
             let bytes = snapshot.host_fingerprint.as_bytes();
             if bytes.len() == 64 {
@@ -1060,6 +1066,273 @@ fn handle_connection(
             )?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Implements PiuLink Device Access v1 (Marker `0x01`) wire-compatible with
+/// Windows Client (`apps/windows-client/rust-client/src/stream/access.rs`) and Android.
+fn handle_device_access_v1(
+    stream: TcpStream,
+    peer: SocketAddr,
+    state: &Arc<RwLock<CompanionServerConfig>>,
+    tls_config: Option<&Arc<ServerConfig>>,
+    deadline: Instant,
+) -> Result<()> {
+    let Some(cfg) = tls_config else {
+        return Ok(());
+    };
+    let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())));
+    let _ = stream.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())));
+
+    let server_conn = ServerConnection::new(cfg.clone())
+        .context("create TLS connection for Marker 0x01 device access")?;
+    let mut tls = rustls::StreamOwned::new(server_conn, stream);
+
+    // Complete TLS handshake so peer client certificate is available
+    while tls.conn.is_handshaking() {
+        if let Err(err) = tls.conn.complete_io(&mut tls.sock) {
+            if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+    }
+
+    let client_cert_der = tls
+        .conn
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .map(|c| c.as_ref().to_vec());
+    let Some(client_der) = client_cert_der else {
+        return Ok(());
+    };
+    let client_fp = compute_cert_sha256_fingerprint(&client_der);
+
+    // Generate 32-byte random nonce (64 uppercase hex)
+    let mut nonce_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let mut nonce = String::with_capacity(64);
+    for b in nonce_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(nonce, "{b:02X}");
+    }
+
+    // Send Challenge frame (4-byte BE length + JSON)
+    let challenge_bytes = serde_json::to_vec(&serde_json::json!({ "nonce": nonce }))?;
+    tls.write_all(&(challenge_bytes.len() as u32).to_be_bytes())?;
+    tls.write_all(&challenge_bytes)?;
+    tls.flush()?;
+
+    // Read Proof frame (4-byte BE length + JSON, bounded at 4096 bytes)
+    let mut len_buf = [0u8; 4];
+    tls.read_exact(&mut len_buf)?;
+    let body_len = u32::from_be_bytes(len_buf) as usize;
+    if body_len == 0 || body_len > 4096 {
+        return Ok(());
+    }
+    let mut body = vec![0u8; body_len];
+    tls.read_exact(&mut body)?;
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DeviceAccessProof {
+        key: String,
+        signature: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        invitation: Option<String>,
+        #[serde(default)]
+        request_approval: bool,
+        #[serde(default)]
+        #[allow(dead_code)]
+        direct_address: bool,
+    }
+
+    let proof: DeviceAccessProof = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(_) => {
+            let reply = serde_json::to_vec(&serde_json::json!({ "status": "ProofRejected" }))?;
+            let _ = tls.write_all(&(reply.len() as u32).to_be_bytes());
+            let _ = tls.write_all(&reply);
+            let _ = tls.flush();
+            return Ok(());
+        }
+    };
+
+    let snapshot = match state.read() {
+        Ok(g) => g.clone(),
+        Err(_) => return Ok(()),
+    };
+
+    // Verify ECDSA P-256 signature over `piulink-device-access-v1\n{host_fp}\n{nonce}\n{client_fp}`
+    let pub_spki = match BASE64_STANDARD.decode(proof.key.trim()) {
+        Ok(b) if b.len() >= 65 => b,
+        _ => {
+            let reply = serde_json::to_vec(&serde_json::json!({ "status": "ProofRejected" }))?;
+            let _ = tls.write_all(&(reply.len() as u32).to_be_bytes());
+            let _ = tls.write_all(&reply);
+            let _ = tls.flush();
+            return Ok(());
+        }
+    };
+    let sig_bytes = match BASE64_STANDARD.decode(proof.signature.trim()) {
+        Ok(b) if !b.is_empty() => b,
+        _ => {
+            let reply = serde_json::to_vec(&serde_json::json!({ "status": "ProofRejected" }))?;
+            let _ = tls.write_all(&(reply.len() as u32).to_be_bytes());
+            let _ = tls.write_all(&reply);
+            let _ = tls.flush();
+            return Ok(());
+        }
+    };
+    let point = &pub_spki[pub_spki.len() - 65..];
+    let transcript = format!(
+        "piulink-device-access-v1\n{}\n{nonce}\n{client_fp}",
+        snapshot.host_fingerprint
+    );
+    #[allow(deprecated)]
+    let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+    let verified = point[0] == 0x04
+        && algorithms
+            .mapping
+            .iter()
+            .find(|(scheme, _)| *scheme == SignatureScheme::ECDSA_NISTP256_SHA256)
+            .is_some_and(|(_, algs)| {
+                algs.iter()
+                    .any(|alg| alg.verify_signature(point, transcript.as_bytes(), &sig_bytes).is_ok())
+            });
+
+    if !verified {
+        let reply = serde_json::to_vec(&serde_json::json!({ "status": "ProofRejected" }))?;
+        let _ = tls.write_all(&(reply.len() as u32).to_be_bytes());
+        let _ = tls.write_all(&reply);
+        let _ = tls.flush();
+        return Ok(());
+    }
+
+    // Reload live HostStateData if host_state_path is configured
+    let mut disk_state: Option<HostStateData> = snapshot
+        .host_state_path
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str::<HostStateData>(&raw).ok());
+
+    let already_paired = snapshot
+        .paired_fingerprints
+        .iter()
+        .any(|fp| fp.eq_ignore_ascii_case(&client_fp))
+        || disk_state.as_ref().is_some_and(|st| {
+            st.devices
+                .iter()
+                .any(|d| d.trusted && d.fingerprint.eq_ignore_ascii_case(&client_fp))
+        });
+
+    let has_password_configured = disk_state
+        .as_ref()
+        .is_some_and(|st| st.access_password_sha256.is_some());
+
+    let decision: &'static str = if already_paired {
+        "Authorized"
+    } else if let Some(pw) = proof.password.as_deref() {
+        if disk_state.as_ref().is_some_and(|st| st.verify_access_password(pw)) {
+            "Authorized"
+        } else {
+            "PasswordRejected"
+        }
+    } else if proof.invitation.as_deref().is_some_and(|inv| !inv.trim().is_empty()) {
+        if disk_state.as_ref().is_some_and(|st| st.invite.enabled) {
+            "Authorized"
+        } else {
+            "RouteDisabled"
+        }
+    } else if proof.request_approval && peer.ip().is_loopback() && !has_password_configured {
+        "Authorized"
+    } else if has_password_configured {
+        "PasswordRequired"
+    } else if proof.request_approval && peer.ip().is_loopback() {
+        "Authorized"
+    } else {
+        "PasswordRequired"
+    };
+
+    if decision == "Authorized" {
+        // Enroll client cert into in-memory Companion state, host-state.json, and sunshine/state.json
+        let dev_uuid = Uuid::new_v4().to_string();
+        let dev_name = proof
+            .name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("PiuLink-Client")
+            .to_string();
+
+        if let Ok(mut guard) = state.write() {
+            if !guard
+                .paired_fingerprints
+                .iter()
+                .any(|fp| fp.eq_ignore_ascii_case(&client_fp))
+            {
+                guard.paired_fingerprints.push(client_fp.clone());
+            }
+        }
+
+        if let (Some(hs_path), Some(st)) = (snapshot.host_state_path.as_ref(), disk_state.as_mut())
+        {
+            if !st
+                .devices
+                .iter()
+                .any(|d| d.fingerprint.eq_ignore_ascii_case(&client_fp))
+            {
+                st.devices.push(PairedDevice {
+                    uuid: dev_uuid.clone(),
+                    name: dev_name.clone(),
+                    fingerprint: client_fp.clone(),
+                    trusted: true,
+                    addresses: vec![peer.ip().to_string()],
+                    transfer_token: None,
+                });
+                st.updated_at_epoch_secs = crate::host_state::now_epoch_secs();
+                if let Ok(json_bytes) = serde_json::to_vec_pretty(st) {
+                    let _ = crate::host_state::write_atomic_private(hs_path, &json_bytes);
+                }
+            }
+        }
+
+        if let Some(ss_path) = snapshot.sunshine_state_path.as_ref() {
+            let b64 = BASE64_STANDARD.encode(&client_der);
+            let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+            for chunk in b64.as_bytes().chunks(64) {
+                pem.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+                pem.push('\n');
+            }
+            pem.push_str("-----END CERTIFICATE-----\n");
+            let _ = crate::host_state::enroll_sunshine_paired_cert(
+                ss_path, &dev_uuid, &dev_name, &pem,
+            );
+        }
+
+        let mut permit_bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut permit_bytes);
+        let mut permit = String::with_capacity(64);
+        for b in permit_bytes {
+            use std::fmt::Write as _;
+            let _ = write!(permit, "{b:02X}");
+        }
+        let reply = serde_json::to_vec(&serde_json::json!({
+            "status": "Authorized",
+            "launchPermit": permit,
+        }))?;
+        tls.write_all(&(reply.len() as u32).to_be_bytes())?;
+        tls.write_all(&reply)?;
+        tls.flush()?;
+    } else {
+        let reply = serde_json::to_vec(&serde_json::json!({ "status": decision }))?;
+        tls.write_all(&(reply.len() as u32).to_be_bytes())?;
+        tls.write_all(&reply)?;
+        tls.flush()?;
     }
     Ok(())
 }

@@ -1332,22 +1332,7 @@ fn cli_integrated_suite_commands_and_invite_service_policy() {
     let peers: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(peers.as_array().unwrap().is_empty());
 
-    // 2. Pairing PIN validation & lifecycle
-    let bad_pin = run_cli(&["--json", "pin", "abc"]);
-    assert!(!bad_pin.status.success());
-    let ok_pin = run_cli(&["--json", "pin", "4829"]);
-    assert!(ok_pin.status.success());
-    let pv: serde_json::Value = serde_json::from_slice(&ok_pin.stdout).unwrap();
-    assert_eq!(pv["pin"], "4829");
-    assert_eq!(pv["status"], "authorized");
-    let st_pin = run_cli(&["--json", "pin", "status"]);
-    assert!(st_pin.status.success());
-    let ps: serde_json::Value = serde_json::from_slice(&st_pin.stdout).unwrap();
-    assert_eq!(ps["pending"], true);
-    let clr_pin = run_cli(&["--json", "pin", "clear"]);
-    assert!(clr_pin.status.success());
-
-    // 3. Ported from legacy tests/invite-service.sh:
+    // 2. Ported from legacy tests/invite-service.sh:
     //    official default -> custom https -> reject http -> reject change while active ->
     //    public-direct off disables invite & rejects enable -> re-enable & reset official.
     let out = run_cli(&["invite-service"]);

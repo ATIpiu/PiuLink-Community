@@ -23,6 +23,7 @@ pub struct LocalHostStatus {
     pub companion_fingerprint: Option<String>,
     pub raw_status: Option<serde_json::Value>,
     pub invite_status: Option<serde_json::Value>,
+    pub access_password_configured: bool,
     pub ssh_pending: Vec<serde_json::Value>,
     pub error: Option<String>,
 }
@@ -132,10 +133,27 @@ pub fn inspect_local_host() -> LocalHostStatus {
     let ssh_pending = if host_binary_found {
         run_host_cli(&["ssh-pending"])
             .ok()
-            .and_then(|v| v.as_array().cloned())
+            .map(|v| {
+                if let Some(arr) = v.as_array() {
+                    arr.clone()
+                } else if v.is_object() {
+                    vec![v]
+                } else {
+                    Vec::new()
+                }
+            })
             .unwrap_or_default()
     } else {
         Vec::new()
+    };
+
+    let access_password_configured = if host_binary_found {
+        run_host_cli(&["access-password", "status"])
+            .ok()
+            .and_then(|v| v.get("configured").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+    } else {
+        false
     };
 
     LocalHostStatus {
@@ -146,6 +164,7 @@ pub fn inspect_local_host() -> LocalHostStatus {
         companion_fingerprint,
         raw_status,
         invite_status,
+        access_password_configured,
         ssh_pending,
         error,
     }
@@ -212,12 +231,15 @@ pub fn local_host_invite_action(action: &str, arg: Option<&str>) -> Result<serde
     }
 }
 
-pub fn local_host_approve_pin(pin: &str) -> Result<serde_json::Value> {
-    let trimmed = pin.trim();
-    if trimmed.len() != 4 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        bail!("PIN must be exactly 4 digits");
+pub fn local_host_access_password(action: &str, password: Option<&str>) -> Result<serde_json::Value> {
+    match (action, password) {
+        ("status", _) => run_host_cli(&["access-password", "status"]),
+        ("set", Some(pw)) if !pw.trim().is_empty() => {
+            run_host_cli(&["access-password", "set", pw.trim()])
+        }
+        ("clear", _) => run_host_cli(&["access-password", "clear"]),
+        _ => bail!("unsupported access-password action: {action}"),
     }
-    run_host_cli(&["pin", trimmed])
 }
 
 pub fn local_host_approve_ssh(request_id: &str, fingerprint: &str) -> Result<serde_json::Value> {

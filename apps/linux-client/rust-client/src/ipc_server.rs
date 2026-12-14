@@ -23,7 +23,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::{
-    authorize_and_connect_host, clipboard, companion, files, gamestream, invite, load_prefs,
+    clipboard, companion, files, gamestream, invite, load_prefs,
     load_registry, local_host, player::PlayerManager, run_diagnostics, save_host_record,
     save_prefs, save_registry, ssh, ui_assets, ClientPaths, UiPrefs, DEFAULT_COMPANION_PORT,
 };
@@ -38,6 +38,8 @@ pub struct SmokeAck {
     pub tabs: usize,
     pub has_auth_button: bool,
     pub has_local_host_panel: bool,
+    #[serde(default)]
+    pub button_results: Option<Vec<Value>>,
 }
 
 pub struct IpcServerHandle {
@@ -81,6 +83,7 @@ struct ServerState {
     paths: ClientPaths,
     token: String,
     smoke_mode: bool,
+    verify_all_buttons: bool,
     players: PlayerManager,
     smoke_ack: Arc<Mutex<Option<SmokeAck>>>,
     on_smoke_ack: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
@@ -97,6 +100,16 @@ pub fn start_ipc_server(
     language_override: Option<String>,
     theme_override: Option<String>,
     smoke_mode: bool,
+) -> Result<IpcServerHandle> {
+    start_ipc_server_with_options(paths, language_override, theme_override, smoke_mode, false)
+}
+
+pub fn start_ipc_server_with_options(
+    paths: ClientPaths,
+    language_override: Option<String>,
+    theme_override: Option<String>,
+    smoke_mode: bool,
+    verify_all_buttons: bool,
 ) -> Result<IpcServerHandle> {
     if language_override.is_some() || theme_override.is_some() {
         let mut ui = crate::load_ui_prefs(&paths);
@@ -120,6 +133,7 @@ pub fn start_ipc_server(
         paths,
         token: token.clone(),
         smoke_mode,
+        verify_all_buttons,
         players: PlayerManager::new(),
         smoke_ack: smoke_ack.clone(),
         on_smoke_ack: on_smoke_ack.clone(),
@@ -231,6 +245,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
             &ui.theme,
             Some(&state.token),
             state.smoke_mode,
+            state.verify_all_buttons,
         );
         write_http(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes())?;
         return Ok(());
@@ -333,7 +348,21 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                 .as_u64()
                 .map(|p| p as u16)
                 .unwrap_or(DEFAULT_COMPANION_PORT);
-            let res = authorize_and_connect_host(&state.paths, uuid, port, Duration::from_secs(5))?;
+            let password = body.get("password").and_then(Value::as_str);
+            let invitation = body.get("invitation").and_then(Value::as_str);
+            let request_approval = body
+                .get("requestApproval")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let res = crate::authorize_and_connect_host_with_options(
+                &state.paths,
+                uuid,
+                port,
+                password,
+                invitation,
+                request_approval,
+                Duration::from_secs(8),
+            )?;
             Ok(serde_json::to_value(res)?)
         }
         "hosts/wake" => {
@@ -376,11 +405,20 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let host = rec
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("host has no address"))?;
-            let inv = companion::fetch_companion_displays(
+            let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let inv = companion::fetch_companion_displays_mtls(
                 host,
                 DEFAULT_COMPANION_PORT,
+                &identity,
                 Duration::from_secs(5),
-            )?;
+            )
+            .or_else(|_| {
+                companion::fetch_companion_displays(
+                    host,
+                    DEFAULT_COMPANION_PORT,
+                    Duration::from_secs(5),
+                )
+            })?;
             Ok(serde_json::to_value(inv)?)
         }
         "stream/launch" => {
@@ -428,9 +466,10 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let arg = body.get("arg").and_then(Value::as_str);
             local_host::local_host_invite_action(action, arg)
         }
-        "local-host/pin" => {
-            let pin = body["pin"].as_str().unwrap_or("");
-            local_host::local_host_approve_pin(pin)
+        "local-host/access-password" => {
+            let action = body["action"].as_str().unwrap_or("status");
+            let pw = body.get("password").and_then(Value::as_str);
+            local_host::local_host_access_password(action, pw)
         }
         "local-host/ssh-approve" => {
             let id = body["id"].as_str().unwrap_or("");
@@ -503,7 +542,8 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
         "clipboard/read" => Ok(json!({ "text": clipboard::read_clipboard_text()? })),
         "clipboard/write" => {
             let text = body["text"].as_str().unwrap_or("");
-            clipboard::write_clipboard_text(text)?;
+            clipboard::write_clipboard_text(text)
+                .or_else(|_| crate::gtk_webview::set_clipboard_text(text))?;
             Ok(json!({ "ok": true }))
         }
         "prefs" => Ok(serde_json::to_value(load_prefs(&state.paths)?)?),

@@ -53,7 +53,7 @@ pub fn print_help(bin_name: &str) {
            probe <host>              Query Companion TCP Marker 0x02 host fingerprint ([--port <48011>])\n\
            displays <host>           Query Companion TCP Marker 0x03 display inventory ([--port <48011>])\n\
            prefs [show|set|reset]    View or update streaming preferences\n\
-           local-host [status|start|stop|mode <desktop|niri|headless>|invite <...>|pin <4-digits>]\n\
+           local-host [status|start|stop|mode <desktop|niri|headless>|invite <...>]\n\
                                      Control the built-in Linux Integrated Suite local host\n\
            ssh [list|add|remove|exec] Manage SSH profiles and run remote commands\n\
            files [list|send|cancel|clear]\n\
@@ -128,12 +128,14 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
     match slices.as_slice() {
         ["gui", rest @ ..] => {
             let mut smoke_gui = false;
+            let mut verify_all_buttons = false;
             let mut lang = None;
             let mut theme = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
                     "--smoke-gui" => smoke_gui = true,
+                    "--verify-all-buttons" => verify_all_buttons = true,
                     "--lang" => {
                         i += 1;
                         lang = Some(next_arg(rest, i, "--lang")?.to_string());
@@ -146,11 +148,27 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 }
                 i += 1;
             }
-            if let Some(ack) = launch_gui(paths, lang, theme, smoke_gui)? {
+            if let Some(ack) =
+                crate::launch_gui_with_options(paths, lang, theme, smoke_gui, verify_all_buttons)?
+            {
+                let failed: Vec<_> = ack
+                    .button_results
+                    .as_ref()
+                    .map(|list| {
+                        list.iter()
+                            .filter(|r| !r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 print_json(&serde_json::json!({
-                    "smokeGui": "passed",
+                    "smokeGui": if failed.is_empty() { "passed" } else { "failed" },
+                    "failedButtons": failed.len(),
                     "ack": ack,
                 }))?;
+                if !failed.is_empty() {
+                    bail!("{} UI button(s) failed interactive verification", failed.len());
+                }
             }
         }
         ["hosts"] => {
@@ -369,7 +387,16 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
         }
         ["displays", host, rest @ ..] => {
             let port = parse_optional_port(rest, DEFAULT_COMPANION_PORT)?;
-            let inv = fetch_companion_displays(host, port, Duration::from_secs(5))?;
+            let inv = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())
+                .and_then(|id| {
+                    crate::companion::fetch_companion_displays_mtls(
+                        host,
+                        port,
+                        &id,
+                        Duration::from_secs(5),
+                    )
+                })
+                .or_else(|_| fetch_companion_displays(host, port, Duration::from_secs(5)))?;
             if opts.json {
                 print_json(&inv)?;
             } else {
@@ -477,9 +504,6 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
         }
         ["local-host", "invite", action, arg] => {
             print_json(&local_host::local_host_invite_action(action, Some(arg))?)?;
-        }
-        ["local-host", "pin", pin] => {
-            print_json(&local_host::local_host_approve_pin(pin)?)?;
         }
         ["ssh"] | ["ssh", "list"] => {
             print_json(&ssh::SshStore::load(&paths.ssh_file())?)?;

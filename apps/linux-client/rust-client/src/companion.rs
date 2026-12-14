@@ -101,3 +101,39 @@ pub fn fetch_companion_displays(
     let raw = String::from_utf8(body).context("Companion inventory is not valid UTF-8")?;
     CompanionInventory::from_json(&raw)
 }
+
+/// Connects to a PiuLink Host Companion server over mTLS (`0x16` TLS ClientHello),
+/// sends Marker `0x03`, and decodes the 4-byte big-endian length-prefixed `CompanionInventory` JSON.
+pub fn fetch_companion_displays_mtls(
+    host: &str,
+    port: u16,
+    identity: &crate::gamestream::ClientIdentity,
+    timeout: Duration,
+) -> Result<CompanionInventory> {
+    let mut tcp = connect_with_timeout(host, port, timeout)?;
+    tcp.set_read_timeout(Some(timeout))?;
+    tcp.set_write_timeout(Some(timeout))?;
+
+    let tls_cfg = identity.rustls_config(None)?;
+    let server_name = rustls::pki_types::ServerName::try_from("piulink.local")
+        .context("create TLS server name")?;
+    let mut conn = rustls::ClientConnection::new(tls_cfg, server_name)
+        .context("init Companion mTLS connection")?;
+    let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+
+    tls.write_all(&[MARKER_DISPLAY_INVENTORY])?;
+    tls.flush()?;
+
+    let mut len_buf = [0u8; 4];
+    tls.read_exact(&mut len_buf)
+        .context("read mTLS Companion inventory length prefix")?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > 1024 * 1024 {
+        bail!("unexpected mTLS Companion inventory payload size: {len}");
+    }
+    let mut body = vec![0u8; len];
+    tls.read_exact(&mut body)
+        .context("read mTLS Companion inventory payload")?;
+    let raw = String::from_utf8(body).context("mTLS Companion inventory is not valid UTF-8")?;
+    CompanionInventory::from_json(&raw)
+}

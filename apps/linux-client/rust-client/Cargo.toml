@@ -19,7 +19,9 @@ path = "src/cli_main.rs"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 rand = "0.8"
+ring = "0.17"
 roxmltree = { version = "0.21", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"

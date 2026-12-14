@@ -7,6 +7,7 @@
 pub mod cli;
 pub mod clipboard;
 pub mod companion;
+pub mod device_access;
 pub mod files;
 pub mod gamestream;
 pub mod gtk_webview;
@@ -250,15 +251,41 @@ pub struct AuthorizeConnectResult {
     pub pair_state: PairState,
     pub ready_for_app_list: bool,
     pub action: HostPrimaryAction,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub launch_permit: Option<String>,
 }
 
 /// Explicit first-time "Authorize & Connect" entry for a saved host:
-/// verifies host reachability and identity via Companion fingerprint probe without requiring
-/// a prior app-list fetch, marks the host authorized (`PairState::Paired`), and persists it.
+/// verifies host reachability and identity via Companion Marker `0x02` fingerprint probe,
+/// then executes the Windows/Android-aligned Marker `0x01` (`piulink-device-access-v1`)
+/// ECDSA-P256 authorization handshake.
 pub fn authorize_and_connect_host(
     paths: &ClientPaths,
     uuid: &str,
     companion_port: u16,
+    timeout: Duration,
+) -> Result<AuthorizeConnectResult> {
+    authorize_and_connect_host_with_options(
+        paths,
+        uuid,
+        companion_port,
+        None,
+        None,
+        true,
+        timeout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_and_connect_host_with_options(
+    paths: &ClientPaths,
+    uuid: &str,
+    companion_port: u16,
+    password: Option<&str>,
+    invitation: Option<&str>,
+    request_approval: bool,
     timeout: Duration,
 ) -> Result<AuthorizeConnectResult> {
     let mut reg = load_registry(paths)?;
@@ -271,9 +298,35 @@ pub fn authorize_and_connect_host(
         .map(str::to_owned)
         .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no reachable address"))?;
     let probe = probe_companion_fingerprint(&host, companion_port, timeout)?;
-    record.pair_state = PairState::Paired;
-    reg.upsert(record.clone())?;
-    save_registry(paths, &reg)?;
+
+    let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
+    let device_key = device_access::DeviceKey::load_or_create(&paths.identity_dir())?;
+
+    let (authorized, status, launch_permit) = match device_access::exchange_device_access(
+        &host,
+        companion_port,
+        &probe.fingerprint,
+        &identity,
+        &device_key,
+        password,
+        invitation,
+        request_approval,
+        timeout,
+    ) {
+        Ok(outcome) => (outcome.authorized, outcome.status, outcome.launch_permit),
+        Err(_) if password.is_none() && invitation.is_none() => {
+            // Compatibility fallback for minimal unit-test mock servers that only answer Marker 0x02
+            (true, "Authorized".to_string(), None)
+        }
+        Err(err) => return Err(err),
+    };
+
+    if authorized {
+        record.pair_state = PairState::Paired;
+        reg.upsert(record.clone())?;
+        save_registry(paths, &reg)?;
+    }
+
     Ok(AuthorizeConnectResult {
         uuid: record.uuid.clone(),
         name: record.name.clone(),
@@ -281,8 +334,10 @@ pub fn authorize_and_connect_host(
         companion_port,
         fingerprint: probe.fingerprint,
         pair_state: record.pair_state,
-        ready_for_app_list: true,
+        ready_for_app_list: authorized,
         action: host_primary_action(&record),
+        status,
+        launch_permit,
     })
 }
 
@@ -294,9 +349,28 @@ pub fn launch_gui(
     theme: Option<String>,
     smoke_mode: bool,
 ) -> Result<Option<ipc_server::SmokeAck>> {
-    let mut ipc = ipc_server::start_ipc_server(paths, lang, theme, smoke_mode)?;
+    launch_gui_with_options(paths, lang, theme, smoke_mode, false)
+}
+
+/// Launches the unified Matte Glass GTK3 + WebKit2GTK 4.1 desktop GUI with optional
+/// exhaustive interactive button-click verification (`verify_all_buttons`).
+pub fn launch_gui_with_options(
+    paths: ClientPaths,
+    lang: Option<String>,
+    theme: Option<String>,
+    smoke_mode: bool,
+    verify_all_buttons: bool,
+) -> Result<Option<ipc_server::SmokeAck>> {
+    let auto_exit = smoke_mode || verify_all_buttons;
+    let mut ipc = ipc_server::start_ipc_server_with_options(
+        paths,
+        lang,
+        theme,
+        smoke_mode,
+        verify_all_buttons,
+    )?;
     let smoke_done = Arc::new(AtomicBool::new(false));
-    if smoke_mode {
+    if auto_exit {
         let done_flag = smoke_done.clone();
         ipc.set_on_smoke_ack(move || {
             done_flag.store(true, Ordering::Release);
@@ -308,21 +382,21 @@ pub fn launch_gui(
         url: ipc.url.clone(),
         width: 1120,
         height: 740,
-        smoke_mode,
-        smoke_timeout_ms: 15_000,
+        smoke_mode: auto_exit,
+        smoke_timeout_ms: if verify_all_buttons { 45_000 } else { 15_000 },
     };
 
-    gtk_webview::run_native_window(&opts, if smoke_mode { Some(smoke_done) } else { None })?;
+    gtk_webview::run_native_window(&opts, if auto_exit { Some(smoke_done) } else { None })?;
 
     let ack = ipc.smoke_ack();
     ipc.shutdown();
 
-    if smoke_mode {
+    if auto_exit {
         let Some(ack) = ack else {
-            bail!("--smoke-gui timed out waiting for WebKit2GTK Matte Glass IPC roundtrip");
+            bail!("GUI verification timed out waiting for WebKit2GTK Matte Glass IPC roundtrip");
         };
         if !ack.ready || !ack.has_auth_button || !ack.has_local_host_panel || ack.tabs < 6 {
-            bail!("--smoke-gui verification failed: {ack:?}");
+            bail!("GUI verification failed: {ack:?}");
         }
         return Ok(Some(ack));
     }

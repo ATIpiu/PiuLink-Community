@@ -227,8 +227,69 @@ pub struct HostStateData {
     pub allow_public_direct: bool,
     pub invite: InviteState,
     #[serde(default)]
+    pub access_password_sha256: Option<String>,
+    #[serde(default)]
     pub devices: Vec<PairedDevice>,
     pub updated_at_epoch_secs: u64,
+}
+
+pub fn hash_access_password(password: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"piulink-access-password-v1:");
+    hasher.update(password.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02X}");
+    }
+    out
+}
+
+pub fn enroll_sunshine_paired_cert(
+    sunshine_state_path: &Path,
+    uuid: &str,
+    name: &str,
+    cert_pem: &str,
+) -> Result<()> {
+    if let Some(parent) = sunshine_state_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut root_val: serde_json::Value = if sunshine_state_path.is_file() {
+        fs::read_to_string(sunshine_state_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_else(|| serde_json::json!({ "root": { "uniqueid": Uuid::new_v4().to_string(), "named_devices": [] } }))
+    } else {
+        serde_json::json!({ "root": { "uniqueid": Uuid::new_v4().to_string(), "named_devices": [] } })
+    };
+    if !root_val["root"].is_object() {
+        root_val["root"] = serde_json::json!({ "uniqueid": Uuid::new_v4().to_string(), "named_devices": [] });
+    }
+    if !root_val["root"]["named_devices"].is_array() {
+        root_val["root"]["named_devices"] = serde_json::json!([]);
+    }
+    if let Some(arr) = root_val["root"]["named_devices"].as_array_mut() {
+        if let Some(existing) = arr
+            .iter_mut()
+            .find(|e| e.get("cert").and_then(|v| v.as_str()) == Some(cert_pem))
+        {
+            existing["name"] = serde_json::json!(name);
+            existing["enabled"] = serde_json::json!(true);
+        } else {
+            arr.push(serde_json::json!({
+                "uuid": uuid,
+                "name": name,
+                "cert": cert_pem,
+                "enabled": true,
+            }));
+        }
+    }
+    write_atomic_private(
+        sunshine_state_path,
+        serde_json::to_string_pretty(&root_val)?.as_bytes(),
+    )?;
+    Ok(())
 }
 
 impl HostStateData {
@@ -243,9 +304,18 @@ impl HostStateData {
             ssh_port: env_ssh_port(),
             allow_public_direct: true,
             invite: InviteState::default(),
+            access_password_sha256: None,
             devices: Vec::new(),
             updated_at_epoch_secs: now_epoch_secs(),
         }
+    }
+
+    pub fn verify_access_password(&self, password: &str) -> bool {
+        let Some(expected) = self.access_password_sha256.as_deref() else {
+            return false;
+        };
+        let actual = hash_access_password(password);
+        actual.eq_ignore_ascii_case(expected)
     }
 
     pub fn configured_http_port(&self) -> u16 {
@@ -481,6 +551,11 @@ impl HostStateStore {
 
     pub fn host_id(&self) -> &str {
         &self.data.host_id
+    }
+
+    pub fn set_access_password_hash(&mut self, hash: Option<String>) -> Result<()> {
+        self.data.access_password_sha256 = hash;
+        self.save()
     }
 
     pub fn set_custom_port(&mut self, port: Option<u16>) -> Result<()> {

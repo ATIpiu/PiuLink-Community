@@ -13,7 +13,7 @@ use piulink_linux_host::display::{
     build_companion_inventory, detect_displays_or_fallback, DisplayRestoreJournal,
 };
 use piulink_linux_host::host_state::{
-    is_valid_custom_port, load_paired_fingerprints_from_file, now_epoch_secs, write_atomic_private,
+    is_valid_custom_port, load_paired_fingerprints_from_file, write_atomic_private,
     HostStateStore, XdgPaths, COMPANION_PORT, DEFAULT_HTTP_PORT, MAX_CUSTOM_PORT, MIN_CUSTOM_PORT,
 };
 use piulink_linux_host::internal_media;
@@ -103,7 +103,8 @@ fn print_help() {
            displays                  Inspect detected X11/Niri displays & Companion inventory\n\
            apps                      List configured streaming applications\n\
            peers | clients           List paired client devices\n\
-           pin <CODE|status|clear>   Manage 4-digit pairing PIN authorization\n\
+           access-password [status|set <pw>|clear]\n\
+                                     Manage host device-access password (Windows/Android aligned)\n\
            port                      Show active, configured, and derived streaming ports\n\
            set-port <default|port>   Persist custom HTTP port ({MIN_CUSTOM_PORT}-{MAX_CUSTOM_PORT}) and update config\n\
            invite [subcommand]       Manage invite link: status | enable | rotate | disable | service [url|official] | public-direct [on|off]\n\
@@ -334,6 +335,7 @@ fn serve_loop(
                     ssh_authorized_keys_path: auth_keys_path.clone(),
                     microphone_state_path: Some(paths.microphone_state_file()),
                     host_state_path: Some(paths.host_state_file()),
+                    sunshine_state_path: Some(paths.sunshine_dir.join("state.json")),
                 },
             )
         },
@@ -431,51 +433,6 @@ fn serve_loop(
     }
     if let Some(err) = exit_err {
         return Err(err);
-    }
-    Ok(())
-}
-
-fn handle_pin_command(paths: &XdgPaths, arg: &str, as_json: bool) -> Result<()> {
-    let pin_file = paths.state_dir.join("pending-pin.json");
-    match arg {
-        "status" => {
-            let current = std::fs::read_to_string(&pin_file)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
-            print_value(&serde_json::json!({
-                "pending": current.is_some(),
-                "pinState": current,
-            }))?;
-        }
-        "clear" => {
-            if pin_file.exists() {
-                let _ = std::fs::remove_file(&pin_file);
-            }
-            if as_json {
-                print_value(&serde_json::json!({ "cleared": true }))?;
-            } else {
-                println!("Pending pairing PIN cleared.");
-            }
-        }
-        code => {
-            let trimmed = code.trim();
-            if trimmed.len() != 4 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                bail!("PIN must be a 4-digit numeric code (e.g. '1234'), or 'status' / 'clear'.");
-            }
-            let now = now_epoch_secs();
-            let payload = serde_json::json!({
-                "pin": trimmed,
-                "status": "authorized",
-                "createdAtEpochSecs": now,
-                "expiresAtEpochSecs": now.saturating_add(120),
-            });
-            write_atomic_private(&pin_file, serde_json::to_string_pretty(&payload)?.as_bytes())?;
-            if as_json {
-                print_value(&payload)?;
-            } else {
-                println!("Pairing PIN {trimmed} authorized (valid for 120s).");
-            }
-        }
     }
     Ok(())
 }
@@ -787,11 +744,37 @@ fn run() -> Result<()> {
                 }
             }
         }
-        ["pin"] => {
-            handle_pin_command(&paths, "status", opts.json)?;
+        ["access-password"] | ["access-password", "status"] => {
+            let configured = store.data().access_password_sha256.is_some();
+            if opts.json {
+                print_value(&serde_json::json!({ "configured": configured }))?;
+            } else {
+                println!(
+                    "Access password: {}",
+                    if configured { "configured" } else { "not set" }
+                );
+            }
         }
-        ["pin", arg] => {
-            handle_pin_command(&paths, arg, opts.json)?;
+        ["access-password", "set", pw] => {
+            let trimmed = pw.trim();
+            if trimmed.is_empty() || trimmed.len() > 128 {
+                bail!("Access password must be 1..=128 characters.");
+            }
+            let hash = piulink_linux_host::host_state::hash_access_password(trimmed);
+            store.set_access_password_hash(Some(hash))?;
+            if opts.json {
+                print_value(&serde_json::json!({ "configured": true }))?;
+            } else {
+                println!("Host access password updated.");
+            }
+        }
+        ["access-password", "clear"] => {
+            store.set_access_password_hash(None)?;
+            if opts.json {
+                print_value(&serde_json::json!({ "configured": false }))?;
+            } else {
+                println!("Host access password cleared.");
+            }
         }
         ["port"] => {
             let data = store.data();

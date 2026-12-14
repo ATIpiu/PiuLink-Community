@@ -32,6 +32,7 @@ pub fn render_app_html(
     theme: &str,
     ipc_token: Option<&str>,
     smoke_mode: bool,
+    verify_all_buttons: bool,
 ) -> String {
     let resolved_lang = resolve_language(language_tag);
     let theme_mode = if theme.eq_ignore_ascii_case("dark") {
@@ -185,10 +186,12 @@ pub fn render_app_html(
           </div>
 
           <div class="pl-card">
-            <h3 data-i18n="pinApprovalCard">4 位配对 PIN 批准</h3>
+            <h3 data-i18n="accessPasswordCard">连接访问密码 (Windows/Android 对齐)</h3>
+            <p class="pl-muted" style="margin:4px 0 10px;" data-i18n="accessPasswordHint">远程设备首次连接通过 TCP 48011 Marker 0x01 证书+访问密码授权（已停用 4 位 PIN）。</p>
             <div class="pl-row-gap">
-              <input id="lh-pin-input" class="pl-input" type="text" maxlength="4" placeholder="0000" />
-              <button id="btn-lh-approve-pin" class="p-btn p-primary" type="button" data-i18n="approvePin">批准 PIN</button>
+              <input id="lh-access-pw-input" class="pl-input" type="password" placeholder="输入访问密码" />
+              <button id="btn-lh-pw-set" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="setPassword">保存密码</button>
+              <button id="btn-lh-pw-clear" class="p-btn pl-mini-btn" type="button" data-i18n="clearPassword">清除</button>
             </div>
             <h4 style="margin-top:14px;" data-i18n="sshPendingTitle">待批准 SSH 请求</h4>
             <div id="lh-ssh-pending" class="pl-list"></div>
@@ -340,14 +343,31 @@ pub fn render_app_html(
     </div>
   </div>
 
+  <!-- MODAL: DEVICE ACCESS AUTHORIZATION (Windows/Android aligned, NO PIN) -->
+  <div id="modal-authorize" class="pl-modal" style="display:none;">
+    <div class="pl-modal-card pl-card">
+      <h2 data-i18n="authModalTitle">主机连接授权</h2>
+      <p id="auth-modal-hint" class="pl-muted" style="margin:6px 0 12px;">请输入对方主机的连接访问密码，以完成设备证书授权。</p>
+      <div class="pl-form-stack">
+        <input id="auth-password-input" class="pl-input" type="password" placeholder="连接访问密码" />
+      </div>
+      <div class="pl-actions" style="margin-top:14px;justify-content:flex-end;">
+        <button id="btn-cancel-auth" class="p-btn" type="button" data-i18n="cancel">取消</button>
+        <button id="btn-submit-auth-password" class="p-btn p-primary" type="button" data-i18n="authorizeBtn">验证并授权</button>
+      </div>
+    </div>
+  </div>
+
   <script>
   (function () {{
     const TOKEN = {token_js};
     const SMOKE = {smoke_js};
+    const VERIFY_ALL_BUTTONS = {verify_buttons_js};
     let CURRENT_LANG = {lang_js};
     let CURRENT_THEME = {theme_js};
     let HOSTS = [];
     let SELECTED_HOST = null;
+    let PENDING_AUTH_UUID = null;
 
     const I18N = {{
       'zh-CN': {{
@@ -379,8 +399,12 @@ pub fn render_app_html(
         rotateInvite: '轮换',
         disableInvite: '关闭',
         copy: '复制',
-        pinApprovalCard: '4 位配对 PIN 批准',
-        approvePin: '批准 PIN',
+        accessPasswordCard: '连接访问密码 (Windows/Android 对齐)',
+        accessPasswordHint: '远程设备首次连接通过 TCP 48011 Marker 0x01 证书+访问密码授权（已停用 4 位 PIN）。',
+        setPassword: '保存密码',
+        clearPassword: '清除',
+        authModalTitle: '主机连接授权',
+        authorizeBtn: '验证并授权',
         sshPendingTitle: '待批准 SSH 请求',
         sshTitle: 'SSH 终端与文件浏览',
         sshSub: '管理 SSH 配置并执行远程命令或列出目录',
@@ -430,8 +454,12 @@ pub fn render_app_html(
         rotateInvite: 'Rotate',
         disableInvite: 'Disable',
         copy: 'Copy',
-        pinApprovalCard: '4-Digit PIN Approval',
-        approvePin: 'Approve PIN',
+        accessPasswordCard: 'Host Access Password (Windows/Android)',
+        accessPasswordHint: 'First-time device access uses TCP 48011 Marker 0x01 cert + access password (4-digit PIN disabled).',
+        setPassword: 'Save Password',
+        clearPassword: 'Clear',
+        authModalTitle: 'Host Access Authorization',
+        authorizeBtn: 'Verify & Authorize',
         sshPendingTitle: 'Pending SSH Requests',
         sshTitle: 'SSH Terminal & SFTP',
         sshSub: 'Manage SSH profiles and run remote commands or directory listings',
@@ -523,6 +551,31 @@ pub fn render_app_html(
       if (TOKEN) await api('ui-prefs', {{ theme: CURRENT_THEME, language: CURRENT_LANG }}).catch(() => {{}});
     }});
 
+    async function runAuthorizeHost(uuid, password) {{
+      const payload = {{ uuid }};
+      if (password !== undefined && password !== null) {{
+        payload.password = password;
+        payload.requestApproval = false;
+      }}
+      const res = await api('hosts/authorize', payload);
+      if (res.readyForAppList) {{
+        PENDING_AUTH_UUID = null;
+        document.getElementById('modal-authorize').style.display = 'none';
+        toast('Authorized ' + res.name);
+        await refreshHosts();
+      }} else if (res.status === 'PasswordRequired' || res.status === 'PasswordRejected') {{
+        PENDING_AUTH_UUID = uuid;
+        document.getElementById('auth-modal-hint').textContent = res.status === 'PasswordRejected'
+          ? '访问密码不正确，请重新输入。'
+          : ('主机指纹 ' + (res.fingerprint || '').slice(0, 16) + '… 需要连接访问密码完成授权。');
+        document.getElementById('auth-password-input').value = '';
+        document.getElementById('modal-authorize').style.display = 'flex';
+      }} else {{
+        toast('Authorization status: ' + (res.status || 'declined'), true);
+      }}
+      return res;
+    }}
+
     // First-time Authorize & Connect button contract
     const authBtn = document.querySelector('[data-act="authorize-and-connect"]');
     if (authBtn) {{
@@ -541,9 +594,7 @@ pub fn render_app_html(
         const unpaired = HOSTS.find(h => h.pairState !== 'paired');
         if (unpaired && TOKEN) {{
           try {{
-            const res = await api('hosts/authorize', {{ uuid: unpaired.uuid }});
-            toast('Authorized ' + res.name);
-            await refreshHosts();
+            await runAuthorizeHost(unpaired.uuid);
           }} catch (e) {{
             toast(e.message, true);
           }}
@@ -591,9 +642,7 @@ pub fn render_app_html(
 
       grid.querySelectorAll('[data-auth-host]').forEach(b => b.addEventListener('click', async () => {{
         try {{
-          await api('hosts/authorize', {{ uuid: b.getAttribute('data-auth-host') }});
-          toast('Host authorized!');
-          await refreshHosts();
+          await runAuthorizeHost(b.getAttribute('data-auth-host'));
         }} catch (e) {{ toast(e.message, true); }}
       }}));
       grid.querySelectorAll('[data-open-host]').forEach(b => b.addEventListener('click', () => openHostDetail(b.getAttribute('data-open-host'))));
@@ -675,13 +724,21 @@ pub fn render_app_html(
       if (!TOKEN) return;
       const st = await api('local-host/status').catch(e => ({{ error: e.message }}));
       const badges = document.getElementById('lh-status-badges');
+      const mode = (st.rawStatus && st.rawStatus.sessionMode) || 'unknown';
       badges.innerHTML = `
         <span class="pl-badge ${{st.hostBinaryFound ? 'ok' : 'warn'}}">Host Binary: ${{st.hostBinaryFound ? 'Ready' : 'Missing'}}</span>
         <span class="pl-badge ${{st.serviceActive ? 'ok' : ''}}">systemd: ${{st.serviceActive ? 'Active' : 'Stopped'}}</span>
         <span class="pl-badge ${{st.companionReachable ? 'ok' : ''}}">Companion 48011: ${{st.companionReachable ? 'Online' : 'Offline'}}</span>
+        <span class="pl-badge ok">Mode: ${{escapeHtml(mode)}}</span>
+        <span class="pl-badge ${{st.accessPasswordConfigured ? 'ok' : ''}}">Password: ${{st.accessPasswordConfigured ? 'Set' : 'Open'}}</span>
       `;
+      document.querySelectorAll('[data-lh-mode]').forEach(b => {{
+        b.classList.toggle('p-primary', b.getAttribute('data-lh-mode') === mode);
+      }});
       const invInput = document.getElementById('lh-invite-url');
-      if (st.inviteStatus && st.inviteStatus.inviteUrl) {{
+      if (st.inviteStatus && st.inviteStatus.link) {{
+        invInput.value = st.inviteStatus.link;
+      }} else if (st.inviteStatus && st.inviteStatus.inviteUrl) {{
         invInput.value = st.inviteStatus.inviteUrl;
       }} else if (st.inviteStatus && st.inviteStatus.url) {{
         invInput.value = st.inviteStatus.url;
@@ -827,14 +884,51 @@ pub fn render_app_html(
       try {{ await api('local-host/invite', {{ action: 'disable' }}); toast('Invite disabled'); await refreshLocalHost(); }} catch (e) {{ toast(e.message, true); }}
     }});
     document.getElementById('btn-lh-invite-copy').addEventListener('click', async () => {{
-      const v = document.getElementById('lh-invite-url').value;
-      if (!v) return;
-      try {{ await api('clipboard/write', {{ text: v }}); toast('Copied to clipboard'); }} catch (e) {{ toast(e.message, true); }}
-    }});
-    document.getElementById('btn-lh-approve-pin').addEventListener('click', async () => {{
+      const inp = document.getElementById('lh-invite-url');
+      const v = inp.value;
+      if (!v) {{ toast('No invite link to copy', true); return; }}
       try {{
-        await api('local-host/pin', {{ pin: document.getElementById('lh-pin-input').value.trim() }});
-        toast('PIN approved');
+        await api('clipboard/write', {{ text: v }});
+        toast('Copied to clipboard');
+      }} catch (_e) {{
+        try {{
+          if (navigator.clipboard && navigator.clipboard.writeText) {{
+            await navigator.clipboard.writeText(v);
+            toast('Copied to clipboard (WebKit)');
+            return;
+          }}
+        }} catch (_e2) {{}}
+        inp.focus();
+        inp.select();
+        const ok = document.execCommand && document.execCommand('copy');
+        toast(ok ? 'Copied to clipboard (DOM)' : 'Clipboard copy unavailable', !ok);
+      }}
+    }});
+    document.getElementById('btn-cancel-auth').addEventListener('click', () => {{
+      PENDING_AUTH_UUID = null;
+      document.getElementById('modal-authorize').style.display = 'none';
+    }});
+    document.getElementById('btn-submit-auth-password').addEventListener('click', async () => {{
+      if (!PENDING_AUTH_UUID) return;
+      try {{
+        await runAuthorizeHost(PENDING_AUTH_UUID, document.getElementById('auth-password-input').value);
+      }} catch (e) {{ toast(e.message, true); }}
+    }});
+    document.getElementById('btn-lh-pw-set').addEventListener('click', async () => {{
+      const pw = document.getElementById('lh-access-pw-input').value.trim();
+      if (!pw) {{ toast('Enter a password first', true); return; }}
+      try {{
+        await api('local-host/access-password', {{ action: 'set', password: pw }});
+        document.getElementById('lh-access-pw-input').value = '';
+        toast('Access password saved');
+        await refreshLocalHost();
+      }} catch (e) {{ toast(e.message, true); }}
+    }});
+    document.getElementById('btn-lh-pw-clear').addEventListener('click', async () => {{
+      try {{
+        await api('local-host/access-password', {{ action: 'clear' }});
+        toast('Access password cleared');
+        await refreshLocalHost();
       }} catch (e) {{ toast(e.message, true); }}
     }});
     document.getElementById('btn-ssh-save').addEventListener('click', async () => {{
@@ -897,7 +991,264 @@ pub fn render_app_html(
     applyI18n();
     if (TOKEN) {{
       refreshHosts().catch(() => {{}});
-      if (SMOKE) {{
+      if (VERIFY_ALL_BUTTONS) {{
+        const sleep = ms => new Promise(r => setTimeout(r, ms));
+        const waitFor = async (pred, timeoutMs = 4000) => {{
+          const start = Date.now();
+          while (Date.now() - start < timeoutMs) {{
+            const v = pred();
+            if (v) return v;
+            await sleep(50);
+          }}
+          return null;
+        }};
+        setTimeout(async () => {{
+          const results = [];
+          const rec = (button, ok, detail) => results.push({{ button, ok: !!ok, detail: String(detail || '') }});
+          const clickEl = el => {{ if (!el) return false; el.click(); return true; }};
+          try {{
+            // 1. Sidebar theme & language toggle
+            const t0 = CURRENT_THEME;
+            clickEl(document.getElementById('btn-toggle-theme'));
+            await sleep(100);
+            rec('btn-toggle-theme', CURRENT_THEME !== t0, `${{t0}} -> ${{CURRENT_THEME}}`);
+            const l0 = CURRENT_LANG;
+            clickEl(document.getElementById('btn-toggle-lang'));
+            await sleep(100);
+            rec('btn-toggle-lang', CURRENT_LANG !== l0, `${{l0}} -> ${{CURRENT_LANG}}`);
+            // Restore light + zh-CN
+            clickEl(document.getElementById('btn-toggle-theme'));
+            clickEl(document.getElementById('btn-toggle-lang'));
+            await sleep(100);
+
+            // 2. All 6 nav tabs
+            for (const tab of ['local-host', 'ssh', 'files', 'settings', 'diagnostics', 'devices']) {{
+              const btn = document.querySelector(`.pl-nav-btn[data-tab="${{tab}}"]`);
+              clickEl(btn);
+              await sleep(120);
+              const active = document.getElementById('tab-' + tab)?.classList.contains('active');
+              rec(`nav-tab:${{tab}}`, active, active ? 'activated' : 'not active');
+            }}
+
+            // 3. Local Host access-password setup (Windows/Android aligned, NO PIN)
+            clickEl(document.querySelector('.pl-nav-btn[data-tab="local-host"]'));
+            await waitFor(() => document.getElementById('lh-status-badges').textContent.includes('Host Binary'));
+            document.getElementById('lh-access-pw-input').value = 'PiuLink2026!';
+            clickEl(document.getElementById('btn-lh-pw-set'));
+            const pwSetOk = await waitFor(() => document.getElementById('lh-status-badges').textContent.includes('Password: Set'), 4000);
+            rec('btn-lh-pw-set', !!pwSetOk, pwSetOk ? 'access password configured' : 'not set');
+
+            clickEl(document.querySelector('.pl-nav-btn[data-tab="devices"]'));
+            await sleep(100);
+
+            // 4. Devices modals: open/cancel add-host & invite
+            clickEl(document.getElementById('btn-open-add-host'));
+            rec('btn-open-add-host', document.getElementById('modal-add-host').style.display === 'flex', 'modal opened');
+            clickEl(document.getElementById('btn-cancel-add-host'));
+            rec('btn-cancel-add-host', document.getElementById('modal-add-host').style.display === 'none', 'modal closed');
+
+            clickEl(document.getElementById('btn-open-invite'));
+            rec('btn-open-invite', document.getElementById('modal-invite').style.display === 'flex', 'modal opened');
+            clickEl(document.getElementById('btn-cancel-invite'));
+            rec('btn-cancel-invite', document.getElementById('modal-invite').style.display === 'none', 'modal closed');
+
+            // 5. Add real loopback host via Add Host modal
+            clickEl(document.getElementById('btn-open-add-host'));
+            document.getElementById('host-name').value = 'Live-Loopback-Host';
+            document.getElementById('host-address').value = '127.0.0.1';
+            document.getElementById('host-port').value = '48989';
+            document.getElementById('host-mac').value = 'AA:BB:CC:DD:EE:FF';
+            clickEl(document.getElementById('btn-submit-add-host'));
+            const addedCard = await waitFor(() => document.querySelector('#hosts-grid .pl-host-card'));
+            rec('btn-submit-add-host', !!addedCard, addedCard ? 'card rendered' : 'no card');
+
+            // 6. Import invite link via Invite modal
+            clickEl(document.getElementById('btn-open-invite'));
+            document.getElementById('invite-name').value = 'Invite-Test-Host';
+            document.getElementById('invite-url').value = 'https://atipiu.org:8443/piulink/join#' + 'a'.repeat(64) + '.11111111-2222-3333-4444-555555555555.' + 'B'.repeat(64) + '.' + 'C'.repeat(64) + '.127.0.0.1:48989';
+            clickEl(document.getElementById('btn-submit-invite'));
+            const twoCards = await waitFor(() => document.querySelectorAll('#hosts-grid .pl-host-card').length >= 2);
+            rec('btn-submit-invite', !!twoCards, `cards=${{document.querySelectorAll('#hosts-grid .pl-host-card').length}}`);
+
+            // 7. Top banner Authorize & Connect -> Marker 0x01 returns PasswordRequired -> opens auth modal -> enter password -> real ECDSA-P256 authorization!
+            clickEl(document.querySelector('[data-act="authorize-and-connect"]'));
+            const authModalOpen = await waitFor(() => document.getElementById('modal-authorize').style.display === 'flex', 4000);
+            rec('banner:authorize-and-connect', !!authModalOpen, authModalOpen ? 'PasswordRequired modal opened' : document.getElementById('pl-toast').textContent);
+
+            document.getElementById('auth-password-input').value = 'PiuLink2026!';
+            clickEl(document.getElementById('btn-submit-auth-password'));
+            const firstPaired = await waitFor(() => document.querySelector('#hosts-grid [data-open-host]'), 5000);
+            rec('modal:btn-submit-auth-password', !!firstPaired, firstPaired ? 'Authorized via Marker 0x01 ECDSA-P256' : document.getElementById('pl-toast').textContent);
+
+            // 8. Card Authorize & Connect button (already enrolled client cert -> auto-Authorized on 2nd card via Marker 0x01!)
+            const secondAuthBtn = document.querySelector('#hosts-grid [data-auth-host]');
+            clickEl(secondAuthBtn);
+            const allPaired = await waitFor(() => document.querySelectorAll('#hosts-grid [data-open-host]').length >= 2, 5000);
+            rec('card:data-auth-host', !!allPaired, allPaired ? '2nd host auto-authorized via cert' : document.getElementById('pl-toast').textContent);
+
+            // 8. Card WoL button
+            const wolBtn = document.querySelector('#hosts-grid [data-wake-host]');
+            clickEl(wolBtn);
+            await sleep(200);
+            rec('card:data-wake-host', document.getElementById('pl-toast').textContent.includes('Wake-on-LAN'), document.getElementById('pl-toast').textContent);
+
+            // 9. Card Apps & Stream -> opens host detail, fetches real apps & displays
+            const openBtn = document.querySelector('#hosts-grid [data-open-host]');
+            clickEl(openBtn);
+            const appStreamBtn = await waitFor(() => document.querySelector('#detail-apps-list button'), 5000);
+            const dispRow = await waitFor(() => document.querySelector('#detail-displays-list .pl-list-row'), 5000);
+            rec('card:data-open-host', !!appStreamBtn && !!dispRow, `apps=${{!!appStreamBtn}} displays=${{!!dispRow}}`);
+
+            // 10. Detail Stream button -> launches real piulink-linux-player
+            clickEl(appStreamBtn);
+            const stopChipBtn = await waitFor(() => document.querySelector('#active-sessions-list [data-stop]'), 6000);
+            rec('detail:stream-launch', !!stopChipBtn, stopChipBtn ? document.getElementById('pl-toast').textContent : document.getElementById('pl-toast').textContent);
+
+            // 11. Refresh sessions button
+            clickEl(document.getElementById('btn-refresh-sessions'));
+            await sleep(200);
+            rec('btn-refresh-sessions', document.getElementById('active-sessions-bar').style.display === 'block', 'sessions refreshed');
+
+            // 12. Stop session button
+            clickEl(document.querySelector('#active-sessions-list [data-stop]'));
+            const barHidden = await waitFor(() => document.getElementById('active-sessions-bar').style.display === 'none', 4000);
+            rec('session:data-stop', !!barHidden, barHidden ? 'session stopped' : 'still visible');
+
+            // 13. Close host detail button
+            clickEl(document.getElementById('btn-close-detail'));
+            rec('btn-close-detail', document.getElementById('host-detail-panel').style.display === 'none', 'detail closed');
+
+            // 14. Remove host button (remove Invite-Test-Host, keep 1 host for file enqueue)
+            const delBtns = document.querySelectorAll('#hosts-grid [data-del-host]');
+            const beforeDel = delBtns.length;
+            clickEl(delBtns[delBtns.length - 1]);
+            const afterDel = await waitFor(() => document.querySelectorAll('#hosts-grid .pl-host-card').length === beforeDel - 1);
+            rec('card:data-del-host', !!afterDel, `${{beforeDel}} -> ${{document.querySelectorAll('#hosts-grid .pl-host-card').length}}`);
+
+            // 15. Local Host tab buttons
+            clickEl(document.querySelector('.pl-nav-btn[data-tab="local-host"]'));
+            await waitFor(() => document.getElementById('lh-status-badges').textContent.includes('Host Binary'));
+            clickEl(document.getElementById('btn-lh-refresh'));
+            await sleep(300);
+            rec('btn-lh-refresh', document.getElementById('lh-status-badges').textContent.includes('Companion 48011: Online'), document.getElementById('lh-status-badges').textContent.trim());
+
+            for (const m of ['headless', 'niri', 'desktop']) {{
+              clickEl(document.querySelector(`[data-lh-mode="${{m}}"]`));
+              const modeOk = await waitFor(() => document.getElementById('lh-status-badges').textContent.includes(`Mode: ${{m}}`), 4000);
+              rec(`btn-lh-mode:${{m}}`, !!modeOk, `mode=${{m}}`);
+            }}
+
+            clickEl(document.getElementById('btn-lh-invite-enable'));
+            const inv1 = await waitFor(() => document.getElementById('lh-invite-url').value.includes('/piulink/join#'), 4000);
+            const url1 = document.getElementById('lh-invite-url').value;
+            rec('btn-lh-invite-enable', !!inv1, url1.slice(0, 60));
+
+            clickEl(document.getElementById('btn-lh-invite-rotate'));
+            const inv2 = await waitFor(() => {{
+              const v = document.getElementById('lh-invite-url').value;
+              return v.includes('/piulink/join#') && v !== url1;
+            }}, 4000);
+            rec('btn-lh-invite-rotate', !!inv2, inv2 ? 'rotated new link' : 'unchanged');
+
+            clickEl(document.getElementById('btn-lh-invite-copy'));
+            await sleep(250);
+            rec('btn-lh-invite-copy', document.getElementById('pl-toast').textContent.includes('Copied'), document.getElementById('pl-toast').textContent);
+
+            clickEl(document.getElementById('btn-lh-invite-disable'));
+            const invOff = await waitFor(() => document.getElementById('lh-invite-url').value === '', 4000);
+            rec('btn-lh-invite-disable', !!invOff, invOff ? 'disabled' : 'still populated');
+
+            clickEl(document.getElementById('btn-lh-pw-clear'));
+            const pwCleared = await waitFor(() => document.getElementById('lh-status-badges').textContent.includes('Password: Open'), 4000);
+            rec('btn-lh-pw-clear', !!pwCleared, pwCleared ? 'access password cleared' : 'still set');
+
+            // 16. SSH tab buttons
+            clickEl(document.querySelector('.pl-nav-btn[data-tab="ssh"]'));
+            await sleep(150);
+            document.getElementById('ssh-name').value = 'Local-SSH';
+            document.getElementById('ssh-host').value = '127.0.0.1';
+            document.getElementById('ssh-user').value = 'atipiu-home';
+            document.getElementById('ssh-port').value = '22';
+            clickEl(document.getElementById('btn-ssh-save'));
+            const sshSaved = await waitFor(() => document.querySelector('#ssh-profiles-list .pl-card'));
+            rec('btn-ssh-save', !!sshSaved, sshSaved ? 'profile saved' : 'not saved');
+
+            document.getElementById('ssh-cmd-input').value = 'hostname';
+            clickEl(document.getElementById('btn-ssh-run'));
+            const sshRan = await waitFor(() => document.getElementById('ssh-output').textContent.trim().length > 0, 5000);
+            rec('btn-ssh-run', !!sshRan, document.getElementById('ssh-output').textContent.trim().slice(0, 80));
+
+            clickEl(document.querySelector('#ssh-profiles-list button'));
+            const sshRemoved = await waitFor(() => !document.querySelector('#ssh-profiles-list .pl-card'));
+            rec('ssh-card:remove', !!sshRemoved, sshRemoved ? 'profile removed' : 'still present');
+
+            // 17. Files tab buttons
+            clickEl(document.querySelector('.pl-nav-btn[data-tab="files"]'));
+            await sleep(150);
+            document.getElementById('file-local-path').value = '/etc/hostname';
+            clickEl(document.getElementById('btn-file-enqueue'));
+            const fileQueued = await waitFor(() => document.querySelector('#files-queue-list .pl-card'));
+            rec('btn-file-enqueue', !!fileQueued, fileQueued ? 'queued with sha256' : document.getElementById('pl-toast').textContent);
+
+            clickEl(document.querySelector('#files-queue-list button'));
+            const fileCancelled = await waitFor(() => document.getElementById('files-queue-list').textContent.includes('cancelled'));
+            rec('file-item:cancel', !!fileCancelled, fileCancelled ? 'cancelled' : 'not cancelled');
+
+            clickEl(document.getElementById('btn-files-clear'));
+            const fileCleared = await waitFor(() => !document.querySelector('#files-queue-list .pl-card'));
+            rec('btn-files-clear', !!fileCleared, fileCleared ? 'cleared' : 'still present');
+
+            // 18. Settings tab button
+            clickEl(document.querySelector('.pl-nav-btn[data-tab="settings"]'));
+            await sleep(150);
+            document.getElementById('pref-width').value = '2560';
+            document.getElementById('pref-height').value = '1440';
+            document.getElementById('pref-fps').value = '120';
+            document.getElementById('pref-bitrate').value = '35000';
+            document.getElementById('pref-codec').value = 'hevc';
+            document.getElementById('pref-audio').value = 'surround51';
+            document.getElementById('pref-pacing').value = 'lowest_latency';
+            document.getElementById('pref-hdr').checked = true;
+            clickEl(document.getElementById('btn-prefs-save'));
+            const prefsOk = await waitFor(() => document.getElementById('pl-toast').textContent.includes('Stream preferences saved'));
+            await refreshPrefs();
+            const persisted = document.getElementById('pref-width').value === '2560' && document.getElementById('pref-codec').value === 'hevc' && document.getElementById('pref-hdr').checked;
+            rec('btn-prefs-save', !!prefsOk && persisted, `2560x1440@120 hevc hdr=${{document.getElementById('pref-hdr').checked}}`);
+
+            // 19. Diagnostics tab button
+            clickEl(document.querySelector('.pl-nav-btn[data-tab="diagnostics"]'));
+            await sleep(150);
+            clickEl(document.getElementById('btn-diag-refresh'));
+            const diagOk = await waitFor(() => document.getElementById('diag-json').textContent.includes('"platform": "linux"'));
+            rec('btn-diag-refresh', !!diagOk, diagOk ? 'diagnostics JSON rendered' : 'missing');
+
+            // 20. Local host stop + start buttons (tested last to verify live start/stop lifecycle)
+            clickEl(document.querySelector('.pl-nav-btn[data-tab="local-host"]'));
+            await sleep(150);
+            clickEl(document.getElementById('btn-lh-stop'));
+            const stopToast = await waitFor(() => document.getElementById('pl-toast').textContent.includes('stopped'), 4000);
+            rec('btn-lh-stop', !!stopToast, document.getElementById('pl-toast').textContent);
+
+            await sleep(500);
+            clickEl(document.getElementById('btn-lh-start'));
+            const startToast = await waitFor(() => document.getElementById('pl-toast').textContent.includes('started'), 4000);
+            rec('btn-lh-start', !!startToast, document.getElementById('pl-toast').textContent);
+          }} catch (err) {{
+            rec('harness-exception', false, err && err.message ? err.message : String(err));
+          }}
+          const tabs = document.querySelectorAll('.pl-nav-btn').length;
+          await api('smoke-ack', {{
+            ready: true,
+            title: document.title,
+            theme: CURRENT_THEME,
+            language: CURRENT_LANG,
+            tabs,
+            hasAuthButton: !!document.querySelector('[data-act="authorize-and-connect"]'),
+            hasLocalHostPanel: !!document.getElementById('tab-local-host'),
+            buttonResults: results
+          }}).catch(() => {{}});
+        }}, 250);
+      }} else if (SMOKE) {{
         setTimeout(() => {{
           const tabs = document.querySelectorAll('.pl-nav-btn').length;
           const hasAuth = !!document.querySelector('[data-act="authorize-and-connect"]');
@@ -934,6 +1285,7 @@ pub fn render_app_html(
         lang_js = lang_js,
         theme_js = theme_js,
         smoke_js = if smoke_mode { "true" } else { "false" },
+        verify_buttons_js = if verify_all_buttons { "true" } else { "false" },
     )
 }
 
@@ -980,7 +1332,7 @@ pub fn export_ui_bundle(
     )?;
 
     // 4. index.html
-    let html = render_app_html(language_tag, theme_mode, None, false);
+    let html = render_app_html(language_tag, theme_mode, None, false, false);
     fs::write(output_dir.join("index.html"), html)?;
 
     Ok(UiBundleManifest {

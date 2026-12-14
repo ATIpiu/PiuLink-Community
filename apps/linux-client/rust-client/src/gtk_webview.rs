@@ -56,6 +56,12 @@ mod unix_impl {
 
     type GSourceFunc = unsafe extern "C" fn(*mut c_void) -> c_int;
     type GTimeoutAddFn = unsafe extern "C" fn(u32, GSourceFunc, *mut c_void) -> u32;
+    type GIdleAddFn = unsafe extern "C" fn(GSourceFunc, *mut c_void) -> u32;
+
+    type GdkAtomInternFn = unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void;
+    type GtkClipboardGetFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type GtkClipboardSetTextFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int);
+    type GtkClipboardStoreFn = unsafe extern "C" fn(*mut c_void);
 
     type WebKitWebViewNewFn = unsafe extern "C" fn() -> *mut c_void;
     type WebKitWebViewLoadUriFn = unsafe extern "C" fn(*mut c_void, *const c_char);
@@ -88,6 +94,75 @@ mod unix_impl {
     }
 
     static GTK_QUIT_FN: AtomicU64 = AtomicU64::new(0);
+    static G_IDLE_ADD_FN: AtomicU64 = AtomicU64::new(0);
+    static GDK_ATOM_INTERN_FN: AtomicU64 = AtomicU64::new(0);
+    static GTK_CLIPBOARD_GET_FN: AtomicU64 = AtomicU64::new(0);
+    static GTK_CLIPBOARD_SET_TEXT_FN: AtomicU64 = AtomicU64::new(0);
+    static GTK_CLIPBOARD_STORE_FN: AtomicU64 = AtomicU64::new(0);
+
+    struct ClipboardTask {
+        text: CString,
+        len: c_int,
+        tx: std::sync::mpsc::Sender<Result<()>>,
+    }
+
+    unsafe extern "C" fn on_clipboard_idle(data: *mut c_void) -> c_int {
+        if data.is_null() {
+            return 0;
+        }
+        let task = Box::from_raw(data as *mut ClipboardTask);
+        let atom_fn = GDK_ATOM_INTERN_FN.load(Ordering::Acquire);
+        let get_fn = GTK_CLIPBOARD_GET_FN.load(Ordering::Acquire);
+        let set_fn = GTK_CLIPBOARD_SET_TEXT_FN.load(Ordering::Acquire);
+        let store_fn = GTK_CLIPBOARD_STORE_FN.load(Ordering::Acquire);
+        let res = if atom_fn != 0 && get_fn != 0 && set_fn != 0 {
+            let gdk_atom_intern: GdkAtomInternFn = std::mem::transmute(atom_fn as usize);
+            let gtk_clipboard_get: GtkClipboardGetFn = std::mem::transmute(get_fn as usize);
+            let gtk_clipboard_set_text: GtkClipboardSetTextFn =
+                std::mem::transmute(set_fn as usize);
+            let sel = CString::new("CLIPBOARD").unwrap();
+            let atom = gdk_atom_intern(sel.as_ptr(), 0);
+            let cb = gtk_clipboard_get(atom);
+            if cb.is_null() {
+                Err(anyhow::anyhow!("gtk_clipboard_get returned NULL"))
+            } else {
+                gtk_clipboard_set_text(cb, task.text.as_ptr(), task.len);
+                if store_fn != 0 {
+                    let gtk_clipboard_store: GtkClipboardStoreFn =
+                        std::mem::transmute(store_fn as usize);
+                    gtk_clipboard_store(cb);
+                }
+                Ok(())
+            }
+        } else {
+            Err(anyhow::anyhow!("GTK3 clipboard symbols not initialized"))
+        };
+        let _ = task.tx.send(res);
+        0 // G_SOURCE_REMOVE
+    }
+
+    /// Writes `text` directly into the native Linux Wayland/X11 clipboard via the active
+    /// GTK3 main loop (requires zero external `wl-copy`/`xclip`/`xsel` binaries).
+    pub fn set_clipboard_text(text: &str) -> Result<()> {
+        let idle_raw = G_IDLE_ADD_FN.load(Ordering::Acquire);
+        if idle_raw == 0 {
+            bail!("GTK3 main loop is not active");
+        }
+        let c_text = CString::new(text)?;
+        let len = text.len() as c_int;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let boxed = Box::into_raw(Box::new(ClipboardTask {
+            text: c_text,
+            len,
+            tx,
+        }));
+        unsafe {
+            let g_idle_add: GIdleAddFn = std::mem::transmute(idle_raw as usize);
+            g_idle_add(on_clipboard_idle, boxed as *mut c_void);
+        }
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .map_err(|_| anyhow::anyhow!("timed out writing GTK3 clipboard"))?
+    }
 
     unsafe extern "C" fn on_window_destroy(_widget: *mut c_void, _data: *mut c_void) {
         let raw = GTK_QUIT_FN.load(Ordering::Acquire);
@@ -156,6 +231,7 @@ mod unix_impl {
             .ok_or_else(|| anyhow::anyhow!("failed to dlopen libgobject-2.0.so.0"))?;
         let (gtk, _) = DynLib::open(&["libgtk-3.so.0"])
             .ok_or_else(|| anyhow::anyhow!("failed to dlopen libgtk-3.so.0"))?;
+        let gdk = DynLib::open(&["libgdk-3.so.0"]);
         let (webkit, _) = DynLib::open(&["libwebkit2gtk-4.1.so.0", "libwebkit2gtk-4.0.so.37"])
             .ok_or_else(|| {
                 anyhow::anyhow!("failed to dlopen libwebkit2gtk-4.1.so.0 (or 4.0)")
@@ -175,6 +251,23 @@ mod unix_impl {
             let g_signal_connect_data: GSignalConnectDataFn =
                 gobject.sym("g_signal_connect_data")?;
             let g_timeout_add: GTimeoutAddFn = glib.sym("g_timeout_add")?;
+            if let Ok(idle_fn) = glib.sym::<GIdleAddFn>("g_idle_add") {
+                G_IDLE_ADD_FN.store(idle_fn as usize as u64, Ordering::Release);
+            }
+            if let Some((ref gdk_lib, _)) = gdk {
+                if let Ok(f) = gdk_lib.sym::<GdkAtomInternFn>("gdk_atom_intern") {
+                    GDK_ATOM_INTERN_FN.store(f as usize as u64, Ordering::Release);
+                }
+            }
+            if let Ok(f) = gtk.sym::<GtkClipboardGetFn>("gtk_clipboard_get") {
+                GTK_CLIPBOARD_GET_FN.store(f as usize as u64, Ordering::Release);
+            }
+            if let Ok(f) = gtk.sym::<GtkClipboardSetTextFn>("gtk_clipboard_set_text") {
+                GTK_CLIPBOARD_SET_TEXT_FN.store(f as usize as u64, Ordering::Release);
+            }
+            if let Ok(f) = gtk.sym::<GtkClipboardStoreFn>("gtk_clipboard_store") {
+                GTK_CLIPBOARD_STORE_FN.store(f as usize as u64, Ordering::Release);
+            }
 
             let webkit_web_view_new: WebKitWebViewNewFn = webkit.sym("webkit_web_view_new")?;
             let webkit_web_view_load_uri: WebKitWebViewLoadUriFn =
@@ -253,6 +346,7 @@ mod unix_impl {
         std::mem::forget(glib);
         std::mem::forget(gobject);
         std::mem::forget(gtk);
+        std::mem::forget(gdk);
         std::mem::forget(webkit);
 
         Ok(())
@@ -280,9 +374,13 @@ mod non_unix_impl {
     ) -> Result<()> {
         bail!("GTK3+WebKit2GTK native window host is only supported on Linux/Unix")
     }
+
+    pub fn set_clipboard_text(_text: &str) -> Result<()> {
+        bail!("GTK3 clipboard is only supported on Linux/Unix")
+    }
 }
 
 #[cfg(unix)]
-pub use unix_impl::{probe_runtime, run_native_window};
+pub use unix_impl::{probe_runtime, run_native_window, set_clipboard_text};
 #[cfg(not(unix))]
-pub use non_unix_impl::{probe_runtime, run_native_window};
+pub use non_unix_impl::{probe_runtime, run_native_window, set_clipboard_text};
