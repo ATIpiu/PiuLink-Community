@@ -185,27 +185,6 @@
       <Custom Action="CleanupPiuLinkDisplayRecoveryOnUninstall" Before="InstallFinalize" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 
-    <StandardDirectory Id="ProgramMenuFolder">
-      <Component Id="StandaloneHostShortcut" Guid="3C9239AF-C2D6-48F3-94DE-CF57A705EB39" Condition="NOT PIULINK_SUITE_INSTALL">
-        <Shortcut Id="StandaloneHostMenu" Name="PiuLink 被控端" Target="[INSTALLFOLDER]PiuLink.Host.exe" WorkingDirectory="INSTALLFOLDER" />
-        <RegistryValue Root="HKCU" Key="Software\ATIPiu Labs\PiuLink Host" Name="StandaloneShortcut" Type="integer" Value="1" KeyPath="yes" />
-      </Component>
-    </StandardDirectory>
-    <StandardDirectory Id="DesktopFolder">
-      <Component Id="PiuLinkDesktopShortcut" Guid="A4C9E2B1-7D38-4F6A-9E12-5B8C3D1F4A09" Condition="NOT PIULINK_SUITE_INSTALL">
-        <Shortcut Id="PiuLinkHostDesktopShortcut"
-                  Name="PiuLink Host"
-                  Description="Manage remote streaming on this PC"
-                  Target="[INSTALLFOLDER]PiuLink.Host.exe"
-                  WorkingDirectory="INSTALLFOLDER" />
-        <RegistryValue Root="HKCU"
-                       Key="Software\ATIPiu Labs\PiuLink Host"
-                       Name="DesktopShortcut"
-                       Type="integer"
-                       Value="1"
-                       KeyPath="yes" />
-      </Component>
-    </StandardDirectory>
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="CompanyFolder" Name="ATIPiu Labs">
         <Directory Id="INSTALLFOLDER" Name="PiuLink Host">

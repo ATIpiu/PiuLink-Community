@@ -2,7 +2,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod cli;
-mod tray;
 
 use anyhow::{bail, Result};
 use piulink_host_core::access_authority::DeviceAccessAuthority;
@@ -485,7 +484,7 @@ fn run() -> Result<()> {
     let mut runtime = HostRuntimeState::new(config, authority, recovery.clone(), stop.clone());
     runtime.companion_listening = companion.is_some();
     runtime.file_transfer_listening = ft_server.is_some();
-    runtime.headless = args.silent;
+    runtime.headless = true;
     runtime.invite_bridge = Some(invite_bridge);
     if real_host_mode {
         runtime.ssh = SshManager::new(default_authorized_keys_path(), default_sshd_config_path());
@@ -531,21 +530,8 @@ fn run() -> Result<()> {
 
     #[cfg(windows)]
     {
-        if args.silent {
-            let server = LocalAccessServer::new(pipe_name, state);
-            server.serve_blocking()?;
-        } else {
-            let pipe_clone = pipe_name.to_string();
-            let state_clone = state.clone();
-            let server_handle = std::thread::spawn(move || {
-                let server = LocalAccessServer::new(&pipe_clone, state_clone);
-                let _ = server.serve_blocking();
-            });
-            let _ = tray::run_tray_and_status_window(pipe_name.to_string(), state);
-            // Wake the blocking pipe listener if tray exited first.
-            let _ = LocalAccessClient::send(pipe_name, &WireRequest::simple("exit"), 1000);
-            let _ = server_handle.join();
-        }
+        let server = LocalAccessServer::new(pipe_name, state);
+        server.serve_blocking()?;
     }
 
     drop(direct_invite_runner);
