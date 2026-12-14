@@ -397,6 +397,33 @@ fn restore_saved_monitor_modes_impl(monitor_modes: &[SavedMonitorMode]) -> bool 
 pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usize, bool) {
     #[cfg(windows)]
     {
+        // Wait up to 4.5s for waking DisplayPort / high-refresh monitors (e.g. 4K 160Hz)
+        // to reappear in QDC_ONLY_ACTIVE_PATHS after Super Screen / UMDF MttVDD teardown.
+        let mut expected_paths: Vec<&str> = Vec::new();
+        if let Some(ref p) = entry.primary_monitor_path {
+            if !p.trim().is_empty() {
+                expected_paths.push(p.as_str());
+            }
+        }
+        for (p, _) in &entry.monitor_scales {
+            if !p.trim().is_empty()
+                && !expected_paths.iter().any(|e| e.eq_ignore_ascii_case(p))
+            {
+                expected_paths.push(p.as_str());
+            }
+        }
+        if !expected_paths.is_empty() {
+            for _ in 0..18 {
+                let all_online = expected_paths.iter().all(|p| {
+                    win32_dc::windows_name_for_monitor_path_impl(p).is_some()
+                });
+                if all_online {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+
         // Restore each saved physical monitor's original (width, height, refresh_rate) FIRST,
         // matching by immutable monitor_device_path before windows_name fallback, BEFORE
         // restoring primary monitor and DPI scales.
@@ -404,51 +431,73 @@ pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usiz
             let _ = restore_saved_monitor_modes_impl(&entry.monitor_modes);
         }
 
-        let mut primary_restored = false;
-        // Restore the exact original primary monitor by immutable hardware monitor_device_path
-        // (immune to \\.\DISPLAY1 <-> \\.\DISPLAY2 swaps when a shared 4K monitor switches to Mac/KVM).
-        if let Some(ref primary_path) = entry.primary_monitor_path {
-            if let Some(current_win_name) =
-                win32_dc::windows_name_for_monitor_path_impl(primary_path)
-            {
-                if set_primary_by_windows_name_impl(&current_win_name) {
-                    primary_restored = true;
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-            }
-        } else if !entry.physical_displays.is_empty() {
-            primary_restored = restore_physical_primary_impl(&entry.physical_displays);
-        }
-
-        // Restore per-monitor DPI scales using immutable hardware monitor_device_path first
-        // so a 4K monitor's 150% scale can never be misapplied to a 2K monitor when GDI names swap.
-        if !entry.monitor_scales.is_empty() {
-            for (monitor_path, scale) in &entry.monitor_scales {
-                for attempt in 0..5 {
+        let apply_primary = || -> bool {
+            if let Some(ref primary_path) = entry.primary_monitor_path {
+                for attempt in 0..6 {
                     if let Some(current_win_name) =
-                        win32_dc::windows_name_for_monitor_path_impl(monitor_path)
+                        win32_dc::windows_name_for_monitor_path_impl(primary_path)
                     {
-                        if set_display_scale(&current_win_name, *scale).unwrap_or(false) {
-                            break;
+                        if set_primary_by_windows_name_impl(&current_win_name) {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            return true;
                         }
                     }
-                    if attempt < 4 {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    if attempt < 5 {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                }
+                false
+            } else if !entry.physical_displays.is_empty() {
+                restore_physical_primary_impl(&entry.physical_displays)
+            } else {
+                false
+            }
+        };
+
+        let apply_scales = || {
+            if !entry.monitor_scales.is_empty() {
+                for (monitor_path, scale) in &entry.monitor_scales {
+                    for attempt in 0..6 {
+                        if let Some(current_win_name) =
+                            win32_dc::windows_name_for_monitor_path_impl(monitor_path)
+                        {
+                            if set_display_scale(&current_win_name, *scale).unwrap_or(false) {
+                                break;
+                            }
+                        }
+                        if attempt < 5 {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                        }
+                    }
+                }
+            } else {
+                for (win_name, scale) in &entry.display_scales {
+                    for attempt in 0..6 {
+                        if set_display_scale(win_name, *scale).unwrap_or(false) {
+                            break;
+                        }
+                        if attempt < 5 {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                        }
                     }
                 }
             }
-        } else {
-            for (win_name, scale) in &entry.display_scales {
-                for attempt in 0..5 {
-                    if set_display_scale(win_name, *scale).unwrap_or(false) {
-                        break;
-                    }
-                    if attempt < 4 {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                    }
-                }
+        };
+
+        let mut primary_restored = apply_primary();
+        apply_scales();
+
+        // Late-settle verification pass: Windows PnP / UMDF VDD crash recovery often
+        // finishes 1~2s after stream teardown and can revert primary or DPI scale.
+        // Re-verify once after 1.5s and re-apply if anything drifted.
+        if entry.primary_monitor_path.is_some() || !entry.monitor_scales.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            if apply_primary() {
+                primary_restored = true;
             }
+            apply_scales();
         }
+
         let restored_windows = restore_windows_impl(&entry.window_placements);
         (restored_windows, primary_restored)
     }
@@ -2457,10 +2506,7 @@ mod win32_dc {
                 remaining.as_ptr(),
                 0,
                 std::ptr::null(),
-                SDC_USE_SUPPLIED_DISPLAY_CONFIG
-                    | SDC_APPLY
-                    | SDC_ALLOW_CHANGES
-                    | SDC_FORCE_MODE_ENUMERATION,
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_ALLOW_CHANGES,
             )
         };
         if app != 0 {
@@ -2809,8 +2855,7 @@ mod win32_dc {
                     SDC_USE_SUPPLIED_DISPLAY_CONFIG
                         | SDC_APPLY
                         | SDC_NO_OPTIMIZATION
-                        | SDC_ALLOW_CHANGES
-                        | SDC_FORCE_MODE_ENUMERATION,
+                        | SDC_ALLOW_CHANGES,
                 )
             };
             if app == 0 {
