@@ -208,15 +208,16 @@ impl VirtualDeviceManager {
         let probed = probe_virtual_devices_registry();
         let vdd_info = inspect_vdd(None);
         let mic_has_package = self.has_mic_package();
-        let vdd_installed = !probed.vdd_devices.is_empty() || vdd_info.installed;
-        let vdd_enabled = vdd_info.enabled;
+        let vdd_installed = vdd_info.installed;
+        let vdd_enabled = vdd_info.installed && vdd_info.enabled;
         let mic_ready = !probed.mic_devices.is_empty();
         let speaker_ready = !probed.speaker_devices.is_empty();
 
-        let mut vdd_devices = probed.vdd_devices;
-        if vdd_info.installed && vdd_devices.is_empty() {
-            vdd_devices.push(vdd_info.display_name.clone());
-        }
+        let vdd_devices = if vdd_info.installed {
+            vec![vdd_info.display_name.clone()]
+        } else {
+            Vec::new()
+        };
 
         let vdd_status = if vdd_installed {
             if vdd_enabled {
@@ -1082,7 +1083,9 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
     }
 }
 
-/// Installs MikeTheTech VirtualDisplayDriver via `winget` (`VirtualDisplayControlService.InstallFromWinGetAsync`).
+/// Installs MikeTheTech VirtualDisplayDriver via `winget` (`VirtualDrivers.Virtual-Display-Driver`
+/// version `25.7.23`) and registers `Root\MttVDD` with `devcon.exe`, matching
+/// `VirtualDisplayControlService.InstallFromWinGetAsync`.
 pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
     #[cfg(not(windows))]
     {
@@ -1090,35 +1093,151 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
     }
     #[cfg(windows)]
     {
+        use base64::Engine;
         use std::process::Command;
-        let args = [
-            "install",
-            "--id",
-            "MikeTheTech.VirtualDisplayDriver",
-            "--exact",
-            "--accept-package-agreements",
-            "--accept-source-agreements",
-        ];
-        let out = Command::new("winget").args(args).output();
-        match out {
-            Ok(res) if res.status.success() => Ok(inspect_vdd(None)),
-            Ok(res) => {
-                // Retry elevated if winget failed due to UAC / installer privileges.
-                let code = run_elevated_executable(
-                    Path::new("winget.exe"),
-                    &args.join(" "),
-                    None,
-                    false,
-                )?;
-                if code != 0 {
-                    let stderr = String::from_utf8_lossy(&res.stderr).trim().to_string();
-                    bail!("winget install failed (exit {code}): {stderr}");
-                }
-                Ok(inspect_vdd(None))
+
+        let before = inspect_vdd(None);
+        if before.installed {
+            return Ok(before);
+        }
+
+        let (mut inf_path, mut devcon_path, mut settings_path) = find_winget_vdd_assets();
+        if inf_path.is_none() || devcon_path.is_none() {
+            let args = [
+                "install",
+                "--id=VirtualDrivers.Virtual-Display-Driver",
+                "-e",
+                "--version",
+                "25.7.23",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+            ];
+            let out = Command::new("winget.exe").args(args).output();
+            if let Err(err) = out {
+                bail!("Failed to launch winget: {err}");
             }
-            Err(err) => bail!("Failed to launch winget: {err}"),
+            let found = find_winget_vdd_assets();
+            inf_path = found.0;
+            devcon_path = found.1;
+            settings_path = found.2;
+        }
+
+        let Some(inf) = inf_path else {
+            bail!("WinGet did not provide MttVDD.inf; please install Virtual Display Driver from the releases page.");
+        };
+        let Some(devcon) = devcon_path else {
+            bail!("WinGet Virtual Display Driver package is missing devcon.exe.");
+        };
+
+        // Ensure C:\VirtualDisplayDriver\vdd_settings.xml exists before driver arrival.
+        let vdd_dir = get_vdd_settings_dir();
+        let target_settings = vdd_dir.join("vdd_settings.xml");
+        if !target_settings.is_file() {
+            if let Some(src_settings) = settings_path.filter(|p| p.is_file()) {
+                let _ = fs::create_dir_all(&vdd_dir);
+                let _ = fs::copy(src_settings, &target_settings);
+            }
+        }
+
+        let inf_lit = inf.to_string_lossy().replace('\'', "''");
+        let devcon_lit = devcon.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             & '{devcon_lit}' install '{inf_lit}' 'Root\\MttVDD'\n\
+             $rc = if ($LASTEXITCODE -eq 1) {{ 3010 }} else {{ $LASTEXITCODE }}\n\
+             exit $rc"
+        );
+        let utf16: Vec<u8> = script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+        let ps = PathBuf::from(
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
+        )
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let params = format!("-NoProfile -NonInteractive -EncodedCommand {encoded}");
+        let code = run_elevated_executable(&ps, &params, ps.parent(), true)?;
+        if code != 0 && code != 3010 {
+            bail!("Virtual display driver installation failed (exit {code}).");
+        }
+
+        for _ in 0..15 {
+            let after = inspect_vdd(None);
+            if after.installed {
+                return Ok(after);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        bail!("Driver installer completed, but Windows has not detected Root\\MttVDD yet.");
+    }
+}
+
+#[cfg(windows)]
+fn find_winget_vdd_assets() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+    let mut roots = Vec::new();
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let pkgs = PathBuf::from(local_app_data)
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Packages");
+        if pkgs.is_dir() {
+            if let Ok(entries) = fs::read_dir(&pkgs) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.starts_with("virtualdrivers.virtual-display-driver") {
+                        roots.push(entry.path());
+                    }
+                }
+            }
         }
     }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("drivers").join("display");
+            if bundled.is_dir() {
+                roots.push(bundled);
+            }
+        }
+    }
+
+    // WinGet 25.7.23 ships the NTamd64 driver under `SignedDrivers\x86\VDD\MttVDD.inf`
+    // and the ARM64 driver under `SignedDrivers\ARM64\VDD\MttVDD.inf`.
+    let want_arm64 = cfg!(target_arch = "aarch64");
+    let mut inf = None;
+    let mut devcon = None;
+    let mut settings = None;
+    let mut stack = roots;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let dname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if (!want_arm64 && dname == "arm64") || (want_arm64 && (dname == "x64" || dname == "x86")) {
+                    continue;
+                }
+                stack.push(p);
+                continue;
+            }
+            let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let path_lower = p.to_string_lossy().to_ascii_lowercase();
+            if lower == "mttvdd.inf" {
+                let is_arm_path = path_lower.contains("\\arm64\\") || path_lower.contains("/arm64/");
+                let matches_arch = is_arm_path == want_arm64;
+                if matches_arch && (inf.is_none() || path_lower.contains("signeddrivers")) {
+                    inf = Some(p);
+                }
+            } else if lower == "devcon.exe" && devcon.is_none() {
+                devcon = Some(p);
+            } else if lower == "vdd_settings.xml" && settings.is_none() {
+                settings = Some(p);
+            }
+        }
+    }
+    (inf, devcon, settings)
 }
 
 /// Returns the MttVDD settings directory (`VDDPATH` registry value or `C:\VirtualDisplayDriver`).
