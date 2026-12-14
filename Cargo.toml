@@ -37,5 +37,6 @@ strip = "symbols"
 # Size/JNI-optimized release profile for Android native libraries (libmoonlight-core.so).
 [profile.release-android]
 inherits = "release"
+opt-level = "s"
 panic = "abort"
-strip = "debuginfo"
+strip = "symbols"
