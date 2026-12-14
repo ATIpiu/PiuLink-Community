@@ -3,7 +3,6 @@
 
 mod cli;
 mod terminal;
-mod tray;
 
 use anyhow::{bail, Result};
 use piulink_host_core::access_authority::DeviceAccessAuthority;
