@@ -1,7 +1,7 @@
 export const repository = "https://github.com/ATIpiu/PiuLink-Community";
 export const edition = {
-  date: "2026-12-13",
-  displayDate: "2026.12.13",
+  date: "2026-12-14",
+  displayDate: "2026.12.14",
   channel: "Windows Rust 串流主线",
 };
 
@@ -119,14 +119,14 @@ export const platforms = [
     packages: [
       {
         id: "linux-suite",
-        title: "整合版",
+        title: "纯 Rust 整合版（推荐 · 唯一整合端）",
         role: "linux",
-        description: "Ubuntu 26.04 x64。控制端内置 Rust 接收引擎，被控端首次设置需联网。",
-        version: "0.1.8",
-        arch: "Ubuntu 26.04 x64",
+        description: "纯 Rust 统一整合端（x64，4.42 MiB）。单包内置控制端 GUI、串流播放器、被控端与 P2P 隧道，零 .NET / Qt / Sunshine 依赖。",
+        version: "0.2.0",
+        arch: "Linux x64",
         format: "DEB",
-        bytes: 65172288,
-        url: published("linux-client-0.1.19", "piulink-suite_0.1.8-1_amd64.deb"),
+        bytes: 4637060,
+        url: published("linux-suite-0.2.0", "piulink-suite_0.2.0_amd64.deb"),
       },
       {
         id: "linux-x64",

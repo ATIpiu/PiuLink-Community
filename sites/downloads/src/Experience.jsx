@@ -506,6 +506,16 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "里程碑大更新：全端纯 Rust 主线正式取代旧 main，Linux 唯一纯 Rust 整合版 0.2.0 正式上线（体积瘦身 93%）",
+    tag: "linux-suite-0.2.0",
+    date: "2026-12-14",
+    changes: [
+      "全端纯 Rust 主线正式全面取代旧版 main 分支：Windows、macOS、iOS、Android 与 Linux 全部收敛到统一厚 Rust 核心（piulink-stream-host / piulink-client-engine / piulink-tunnel），彻底淘汰旧版 .NET / Qt / Sunshine C++ 补丁线。",
+      "Linux 全新推出唯一纯 Rust 整合版 0.2.0（piulink-suite_0.2.0_amd64.deb，仅 4.42 MiB，较旧版 65.17 MiB 瘦身 93%）：单包内置原生 GTK3 + WebKit2GTK 4.1 Matte Glass 整合端桌面界面、纯 Rust 串流播放器（piulink-linux-player，支持 AV1/HEVC/H.264 与 PulseAudio/PipeWire）、被控端管理与统一串流引擎，零 .NET、零 Qt、零 Sunshine。",
+      "Linux 连接授权逻辑全面对齐 Windows 与 Android：停用 4 位 PIN，改为 TCP 48011 Marker 0x01（piulink-device-access-v1）ECDSA P-256 设备证书 + 连接访问密码 / 邀请密钥授权，并内置 piulink-tunnel 跨网 P2P 打洞；已在 Ubuntu 26.10 x64 与 Windows RTX 5090 实机完成双向多档画质（H.264 720p@30 / HEVC 1080p@60 5.1 / AV1 1440p@120 HDR）及跨网 P2P 串流验证。",
+    ],
+  },
+  {
     title: "全端同步更新（Windows 0.2.285 / Android 0.3.382 / macOS & Linux ARM64 0.1.31）：全端网络唤醒（WoL）修复、P2P 直连与准备桌面提速、Android 菜单与删除设备修复",
     tag: "windows-0.2.285",
     date: "2026-12-09",
