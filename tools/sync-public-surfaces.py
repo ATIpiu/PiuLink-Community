@@ -149,50 +149,48 @@ def sync_readme(channels: dict) -> None:
 
     table_rows = [
         (
-            r"\| Windows x64 \| \[整合版 EXE\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
-            f'| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [{channels["win-suite"]["version"]}]({REPO_URL}/releases/tag/{channels["win-suite"]["tag"]}) |',
+            r"\| Windows x64 \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
+            f'| Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [{channels["win-suite"]["version"]}]({REPO_URL}/releases/tag/{channels["win-suite"]["tag"]}) |',
             "README Windows row",
         ),
         (
-            r"\| Android \| \[通用或 ARM64 APK\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
+            r"\| Android \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
             f'| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [{channels["android-client"]["version"]}]({REPO_URL}/releases/tag/{channels["android-client"]["tag"]}) |',
             "README Android row",
         ),
         (
-            r"\| iPhone / iPad \| \[ARM64 未签名 IPA\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
+            r"\| iPhone / iPad \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
             f'| iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [{channels["ios-client"]["version"]}]({REPO_URL}/releases/tag/{channels["ios-client"]["tag"]}) |',
             "README iOS row",
         ),
         (
-            r"\| 鸿蒙 \| \[ARM64 / x86_64 未签名 HAP\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
-            f'| 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [{channels["harmony-client"]["version"]}]({REPO_URL}/releases/tag/{channels["harmony-client"]["tag"]}) |',
-            "README Harmony row",
-        ),
-        (
-            r"\| macOS \| \[Apple Silicon 或 Intel ZIP\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
-            f'| macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [{channels["mac-arm64"]["version"]}]({REPO_URL}/releases/tag/{channels["mac-arm64"]["tag"]}) |',
+            r"\| macOS \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
+            f'| macOS | [Apple Silicon / Intel DMG](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [{channels["mac-arm64"]["version"]}]({REPO_URL}/releases/tag/{channels["mac-arm64"]["tag"]}) |',
             "README macOS row",
         ),
         (
             r"\| Linux \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\)(?: / \[[^\]]+\]\([^)]+\))? \|",
-            f'| Linux | [整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [{channels["linux-suite"]["version"]}]({REPO_URL}/releases/tag/{channels["linux-suite"]["tag"]}) |',
+            f'| Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [{channels["linux-suite"]["version"]}]({REPO_URL}/releases/tag/{channels["linux-suite"]["tag"]}) |',
             "README Linux row",
         ),
     ]
     for pattern, replacement, label in table_rows:
         text = replace_once(text, pattern, replacement, label)
 
-    capability_updates = [
-        (r"(\| macOS \| )\d+\.\d+\.\d+", rf'\g<1>{channels["mac-arm64"]["version"]}', "README macOS capability"),
-        (r"(\| iOS / iPadOS \| )\d+\.\d+\.\d+", rf'\g<1>{channels["ios-client"]["version"]}', "README iOS capability"),
+    optional_updates = [
+        (
+            r"\| 鸿蒙 \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
+            f'| 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [{channels["harmony-client"]["version"]}]({REPO_URL}/releases/tag/{channels["harmony-client"]["tag"]}) |',
+        ),
+        (r"(\| macOS \| )\d+\.\d+\.\d+", rf'\g<1>{channels["mac-arm64"]["version"]}'),
+        (r"(\| iOS / iPadOS \| )\d+\.\d+\.\d+", rf'\g<1>{channels["ios-client"]["version"]}'),
         (
             r"(\| HarmonyOS NEXT \| 原生客户端 )\d+\.\d+\.\d+",
             rf'\g<1>{channels["harmony-client"]["version"]}',
-            "README Harmony capability",
         ),
     ]
-    for pattern, replacement, label in capability_updates:
-        text = replace_once(text, pattern, replacement, label)
+    for pattern, replacement in optional_updates:
+        text = re.sub(pattern, replacement, text, count=1)
 
     path.write_text(text, "utf-8", newline="\n")
 
