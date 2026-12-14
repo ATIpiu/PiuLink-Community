@@ -84,13 +84,6 @@ def sync_catalog(channels: dict, release_date: str) -> None:
     text = replace_once(
         text, r'displayDate:\s*"\d{4}\.\d{2}\.\d{2}"', f'displayDate: "{display_date}"', "edition.displayDate"
     )
-    text = replace_once(
-        text,
-        r'export function unixDownload\(file\)\s*\{\s*return published\("[^"]+",\s*file\);',
-        f'export function unixDownload(file) {{\n  return published("{channels["linux-universal"]["tag"]}", file);',
-        "unixDownload",
-    )
-
     package_specs = [
         ("win-suite", None),
         ("android-client", None),
@@ -100,9 +93,6 @@ def sync_catalog(channels: dict, release_date: str) -> None:
         ("ios-client", None),
         ("harmony-client", None),
         ("linux-suite", None),
-        ("linux-x64", "linux-x64-portable"),
-        ("linux-arm64", "linux-arm64-portable"),
-        ("linux-host", "linux-host-portable"),
     ]
     for pkg_id, portable_id in package_specs:
         text = update_package_block(
@@ -129,28 +119,7 @@ def sync_catalog(channels: dict, release_date: str) -> None:
 
 
 def sync_device(channels: dict) -> None:
-    path = ROOT / "sites/downloads/src/device.js"
-    text = path.read_text("utf-8")
-    linux_uni = channels["linux-universal"]
-    text = replace_once(
-        text,
-        r'(id:\s*"linux-universal".*?version:\s*)"[^"]+"',
-        rf'\g<1>"{linux_uni["version"]}"',
-        "device.linux-universal.version",
-    )
-    text = replace_once(
-        text,
-        r'(id:\s*"linux-universal".*?bytes:\s*)\d+',
-        rf'\g<1>{linux_uni["bytes"]}',
-        "device.linux-universal.bytes",
-    )
-    text = replace_once(
-        text,
-        r'(id:\s*"linux-universal".*?url:\s*unixDownload\()"[^"]+"\)',
-        rf'\g<1>"{linux_uni["name"]}")',
-        "device.linux-universal.url",
-    )
-    path.write_text(text, "utf-8", newline="\n")
+    _ = channels
 
 
 def sync_integrity(channels: dict) -> None:
@@ -163,13 +132,6 @@ def sync_integrity(channels: dict) -> None:
         "ios-client",
         "harmony-client",
         "linux-suite",
-        "linux-x64",
-        "linux-x64-portable",
-        "linux-arm64",
-        "linux-arm64-portable",
-        "linux-host",
-        "linux-host-portable",
-        "linux-universal",
     ]
     integrity = {}
     for key in keys:
@@ -212,8 +174,8 @@ def sync_readme(channels: dict) -> None:
             "README macOS row",
         ),
         (
-            r"\| Linux \| \[整合版、独立客户端和被控端\]\([^)]+\) \| \[ARM64 客户端 [^\]]+\]\([^)]+\) / \[整合版 [^\]]+\]\([^)]+\) \|",
-            f'| Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [ARM64 客户端 {channels["linux-arm64"]["version"]}]({REPO_URL}/releases/tag/{channels["linux-arm64"]["tag"]}) / [整合版 {channels["linux-suite"]["version"]}]({REPO_URL}/releases/tag/{channels["linux-suite"]["tag"]}) |',
+            r"\| Linux \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\)(?: / \[[^\]]+\]\([^)]+\))? \|",
+            f'| Linux | [整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [{channels["linux-suite"]["version"]}]({REPO_URL}/releases/tag/{channels["linux-suite"]["tag"]}) |',
             "README Linux row",
         ),
     ]
@@ -252,7 +214,7 @@ def main() -> None:
         f"mac={channels['mac-arm64']['version']}",
         f"ios={channels['ios-client']['version']}",
         f"harmony={channels['harmony-client']['version']}",
-        f"linux-arm64={channels['linux-arm64']['version']}",
+        f"linux-suite={channels['linux-suite']['version']}",
     )
 
 

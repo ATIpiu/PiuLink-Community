@@ -1,16 +1,6 @@
-import { platforms, platformFor, unixDownload } from "./catalog.js";
+import { platforms, platformFor } from "./catalog.js";
 
 const systems = Object.fromEntries(platforms.map((p) => [p.id, p]));
-const universal = {
-  linux: {
-    id: "linux-universal",
-    arch: "双架构",
-    format: "TAR.GZ",
-    version: "0.1.19",
-    bytes: 90505728,
-    url: unixDownload("PiuLink-Client-0.1.19-linux-universal.tar.gz"),
-  },
-};
 const platformNames = {
   Windows: "windows",
   macOS: "macos",
@@ -71,18 +61,8 @@ export function recommendDevice(userAgent, touch = 0, hints = {}) {
     return choice(packages.find((item) => item.id === "win-suite"));
   }
   if (/riscv|ppc|powerpc|s390|mips|loongarch/i.test(cpu + " " + userAgent))
-    return standIn(name, "当前提供 x64 和 ARM64 安装包");
-  if (arm64 || x64) {
-    if (x64 && !arm64 && /Ubuntu[ /]26\.04(?:\D|$)/i.test(userAgent)) {
-      return choice(packages.find((item) => item.id === "linux-suite"));
-    }
-    const file = packages.find((item) => item.id === (arm64 ? "linux-arm64" : "linux-x64"));
-    // A generic Linux user agent does not identify the distribution's package manager.
-    return choice(
-      /Debian|Ubuntu|Linux Mint/i.test(userAgent)
-        ? file
-        : { ...file, ...file.portable },
-    );
-  }
-  return choice(universal.linux);
+    return standIn(name, "当前提供 x64 整合版");
+  if (arm64 || cpu === "arm")
+    return standIn("Linux ARM", "当前提供 x64 整合版");
+  return choice(packages.find((item) => item.id === "linux-suite"));
 }

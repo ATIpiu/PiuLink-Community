@@ -8,9 +8,6 @@ export const edition = {
 function published(tag, file) {
   return `${repository}/releases/download/${tag}/${file}`;
 }
-export function unixDownload(file) {
-  return published("linux-client-0.1.19", file);
-}
 
 export const platforms = [
   {
@@ -119,65 +116,17 @@ export const platforms = [
     packages: [
       {
         id: "linux-suite",
-        title: "纯 Rust 整合版（推荐 · 唯一整合端）",
+        title: "Linux 整合版",
         role: "linux",
         description: "纯 Rust 统一整合端（x64，4.42 MiB）。单包内置控制端 GUI、串流播放器、被控端与 P2P 隧道，零 .NET / Qt 依赖。",
         version: "0.2.0",
-        arch: "Linux x64",
+        arch: "x64",
         format: "DEB",
         bytes: 4637060,
         url: published("linux-suite-0.2.0", "piulink-suite_0.2.0_amd64.deb"),
       },
-      {
-        id: "linux-x64",
-        title: "控制端",
-        role: "client",
-        description: "适用于 Intel 或 AMD 64 位桌面设备。",
-        version: "0.1.19",
-        arch: "x64",
-        format: "DEB",
-        bytes: 38488972,
-        url: published("linux-client-0.1.19", "piulink-client_0.1.19-1_amd64.deb"),
-        portable: {
-          format: "TAR.GZ",
-          bytes: 46479858,
-          url: published("linux-client-0.1.19", "PiuLink-Client-0.1.19-linux-x64.tar.gz"),
-        },
-      },
-      {
-        id: "linux-arm64",
-        title: "控制端",
-        role: "client",
-        description: "适用于 ARM 64 位桌面设备。",
-        version: "0.1.32",
-        arch: "ARM64",
-        format: "DEB",
-        bytes: 32388244,
-        url: published("linux-client-0.1.32", "piulink-client_0.1.32-1_arm64.deb"),
-        portable: {
-          format: "TAR.GZ",
-          bytes: 43385107,
-          url: published("linux-client-0.1.32", "PiuLink-Client-0.1.32-linux-arm64.tar.gz"),
-        },
-      },
-      {
-        id: "linux-host",
-        title: "被控端",
-        role: "host",
-        description: "适用于 Ubuntu 26.04 x64 电脑，支持通过直连隧道接收文件。",
-        version: "0.1.12",
-        arch: "x64",
-        format: "DEB",
-        bytes: 3627740,
-        url: published("linux-host-0.1.12", "piulink-host_0.1.12-1_amd64.deb"),
-        portable: {
-          format: "TAR.GZ",
-          bytes: 4271569,
-          url: published("linux-host-0.1.12", "PiuLink-Host-0.1.12-ubuntu26.04-x64.tar.gz"),
-        },
-      },
     ],
-    note: "Ubuntu 26.04 x64 可用 apt 安装整合版，控制端可直接从应用菜单启动。独立控制端内置接收引擎，使用 Ubuntu 26.04 系统库构建。Ubuntu 26.04 x64 被控端安装后，请用桌面用户运行 piulink-host-setup-user 配置运行环境。",
+    note: "使用 apt 安装纯 Rust 整合版即可同时获得控制端与被控端，可直接从应用菜单或命令行启动。",
     source: repository + "/tree/main/apps/linux-suite",
   },
 ];

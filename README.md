@@ -23,7 +23,7 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.20](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.20) |
 | 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.22](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.22) |
 | macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.35](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.35) |
-| Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [ARM64 客户端 0.1.32](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-client-0.1.32) / [整合版 0.2.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-suite-0.2.0) |
+| Linux | [整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.2.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-suite-0.2.0) |
 
 **2026-12-14 里程碑更新**：全端纯 Rust 主线正式取代旧 `main` 分支，三端 100% 纯 Rust 深度瘦身版同步上线——**Windows 整合版 `0.2.305`**（`18.21 MiB`，较旧版 83.68 MiB 瘦身 78%，零 .NET 依赖，后台常驻仅 ~12 MB）、**macOS `0.1.35`**（Apple Silicon ZIP `7.15 MiB` / DMG `5.54 MiB`，较旧版 71.66 MiB 瘦身 90%，彻底移除 Qt6/SDL2/FFmpeg 换装原生 VideoToolbox 播放器）、**Linux 唯一整合版 `0.2.0`**（`piulink-suite_0.2.0_amd64.deb`，`4.42 MiB`，零 .NET / Qt 依赖），并完成 Windows RTX 5090 与 Linux 双向（局域网多档画质 + 跨网 P2P）实机验证。Android `0.3.391`、iOS `0.1.20` 同步运行在统一纯 Rust 核心上。
 
