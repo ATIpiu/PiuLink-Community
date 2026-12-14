@@ -1573,6 +1573,7 @@ pub fn run_matte_window() {
             }
             if !existing.is_null() {
                 unsafe {
+                    ShowWindow(existing, SW_SHOWNORMAL);
                     if IsIconic(existing) != 0 {
                         ShowWindow(existing, SW_RESTORE);
                     }
@@ -1591,6 +1592,7 @@ pub fn run_matte_window() {
     if !crate::webview2_runtime::ensure_ready() {
         return;
     }
+    crate::tray::start();
     std::thread::spawn(|| settings::record_event("app.start"));
 
     let icon = load_window_icon();
@@ -1605,9 +1607,11 @@ pub fn run_matte_window() {
             }
         }
     };
+    let silent = std::env::args_os().any(|arg| arg == "--silent");
     let mut wb = WindowBuilder::new()
         .with_title("PiuLink")
         .with_decorations(false)
+        .with_visible(!silent)
         .with_inner_size(LogicalSize::new(1120.0, 700.0))
         .with_min_inner_size(LogicalSize::new(880.0, 600.0))
         .with_theme(Some(initial_theme))
@@ -3352,10 +3356,22 @@ fn App() -> Element {
                                     class: "p-icon-button",
                                     "aria-label": "关闭",
                                     onclick: move |_| {
-                                        state.write().cancel_active_work();
-                                        state.write().stop_receiver();
-                                        state.write().disconnect_ssh();
-                                        window().close();
+                                        let hide_to_tray = state.read().local_host.silent_start
+                                            && std::env::var_os("PIULINK_MATTE_SMOKE").is_none()
+                                            && !crate::tray::exit_requested();
+                                        if hide_to_tray {
+                                            unsafe {
+                                                ShowWindow(
+                                                    window().window.hwnd() as HWND,
+                                                    windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                                                );
+                                            }
+                                        } else {
+                                            state.write().cancel_active_work();
+                                            state.write().stop_receiver();
+                                            state.write().disconnect_ssh();
+                                            window().close();
+                                        }
                                     },
                                     Icon { kind: IconKind::X, size: 16 }
                                 }
