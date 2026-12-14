@@ -1016,7 +1016,7 @@ fn run_video_loop(
                 partial_frame_since = receiver
                     .pending_frame_number()
                     .map(|num| (num, Instant::now()));
-            } else if since.elapsed() >= Duration::from_millis(150) {
+            } else if since.elapsed() >= Duration::from_millis(50) {
                 partial_frame_since = None;
                 if receiver.expire_pending() {
                     needs_idr = true;

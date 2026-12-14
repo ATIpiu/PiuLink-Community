@@ -351,6 +351,60 @@ public final class DirectInviteTunnel {
         }
     }
 
+    private static SignalingResult postOpenSequential(Context ctx, HostInvite invite, JSONObject offer,
+                                                      String preferredServer)
+            throws IOException, JSONException, InterruptedException {
+        List<String> servers = invite.candidateServers(HostInvite.getConfiguredServers(ctx));
+        if (servers.size() == 1) {
+            String server = servers.get(0);
+            return new SignalingResult(server, postSingleServer(server, "open", invite, offer, null));
+        }
+        String winner = preferredServer;
+        if (winner == null || !servers.contains(winner)) {
+            // Race read-only v2/identity concurrently to pick the fastest reachable server
+            // without sending the same offer.id to multiple servers concurrently.
+            SignalingResult identityWinner = postConcurrent(ctx, "identity", invite, null);
+            winner = identityWinner.serviceBase;
+        }
+        List<String> ordered = new ArrayList<>(servers.size());
+        if (winner != null) {
+            ordered.add(winner);
+        }
+        for (String server : servers) {
+            if (!ordered.contains(server)) {
+                ordered.add(server);
+            }
+        }
+        PublicDirectDisabled disabledFailure = null;
+        IOException transientFailure = null;
+        Throwable firstFailure = null;
+        for (String server : ordered) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            try {
+                JSONObject reply = postSingleServer(server, "open", invite, offer, null);
+                LimeLog.info("PiuLink P2P v2/open succeeded on " + server);
+                return new SignalingResult(server, reply);
+            } catch (PublicDirectDisabled disabled) {
+                if (firstFailure == null) firstFailure = disabled;
+                disabledFailure = disabled;
+            } catch (IOException failure) {
+                if (firstFailure == null) firstFailure = failure;
+                if (transientFailure == null && HostInvite.isTransient(failure)) {
+                    transientFailure = failure;
+                }
+                LimeLog.warning("PiuLink P2P v2/open failed on " + server + " (" + failure.getMessage() + "); trying next candidate");
+            } catch (JSONException failure) {
+                if (firstFailure == null) firstFailure = failure;
+                LimeLog.warning("PiuLink P2P v2/open invalid reply on " + server + " (" + failure.getMessage() + "); trying next candidate");
+            }
+        }
+        if (disabledFailure != null) throw disabledFailure;
+        if (transientFailure != null) throw transientFailure;
+        if (firstFailure instanceof IOException) throw (IOException) firstFailure;
+        if (firstFailure instanceof JSONException) throw (JSONException) firstFailure;
+        throw new IOException("P2P open unavailable across all rendezvous servers", firstFailure);
+    }
+
     private static JSONObject postSingleServer(String serverBase, String route, HostInvite invite, JSONObject body,
                                                Set<Call> activeCalls) throws IOException, JSONException, InterruptedException {
         for (int attempt = 1; ; attempt++) {
@@ -464,9 +518,12 @@ public final class DirectInviteTunnel {
             // the session. A paired device already has the trusted certificate.
             X509Certificate cert = pinned;
             String publicDirect = "";
+            String preferredServer = null;
             if (cert == null) {
                 if (progress != null) progress.accept(com.limelight.R.string.connection_verify_invite_identity);
-                JSONObject identity = postConcurrent(ctx, "identity", invite, null).body;
+                SignalingResult identityResult = postConcurrent(ctx, "identity", invite, null);
+                preferredServer = identityResult.serviceBase;
+                JSONObject identity = identityResult.body;
                 publicDirect = identity.optString("publicDirect");
                 byte[] peer = Base64.decode(identity.getString("cert"), Base64.DEFAULT);
                 cert = (X509Certificate)CertificateFactory.getInstance("X.509")
@@ -487,7 +544,7 @@ public final class DirectInviteTunnel {
             Network network = NetHelper.allowedInviteNetwork(ctx);
             LinkProperties link = cm == null || network == null ? null : cm.getLinkProperties(network);
             if (progress != null) progress.accept(com.limelight.R.string.connection_register_punch);
-            String config = openConfiguration(ctx, invite, cert, key, listener);
+            String config = openConfiguration(ctx, invite, cert, key, listener, preferredServer);
             if (progress != null) progress.accept(com.limelight.R.string.connection_probe_punch);
             Route route = preferPhysical && NetHelper.isActiveNetworkVpn(ctx) ? Route.NO_NETWORK : Route.SYSTEM;
             Session session;
@@ -506,7 +563,7 @@ public final class DirectInviteTunnel {
                     }
                     LimeLog.info("PiuLink direct bearer unavailable (" + unavailable.getMessage() + "); retrying the system route");
                     network = null;
-                    session = startTransport(ctx, openConfiguration(ctx, invite, cert, key, listener), invite, cert, publicDirect);
+                    session = startTransport(ctx, openConfiguration(ctx, invite, cert, key, listener, null), invite, cert, publicDirect);
                     route = NetHelper.isActiveNetworkVpn(ctx) ? Route.DIRECT_FAILED : Route.SYSTEM;
                 }
             } else {
@@ -577,7 +634,7 @@ public final class DirectInviteTunnel {
     }
 
     private static String openConfiguration(Context ctx, HostInvite invite, X509Certificate cert, byte[] key,
-                                            String listener) throws Exception {
+                                            String listener, String preferredServer) throws Exception {
         random.nextBytes(key);
         Cipher cipher = Cipher.getInstance("RSA/ECB/OAEPPadding");
         cipher.init(Cipher.ENCRYPT_MODE, cert.getPublicKey(),
@@ -593,7 +650,7 @@ public final class DirectInviteTunnel {
         JSONObject offer = new JSONObject().put("id", id).put("time", time)
                 .put("cert", encode(local.getClientCertificate().getEncoded()))
                 .put("wrapped", wrapped).put("signature", encode(signature.sign()));
-        SignalingResult openReply = postConcurrent(ctx, "open", invite, offer);
+        SignalingResult openReply = postOpenSequential(ctx, invite, offer, preferredServer);
         String ticket = openReply.body.getString("ticket");
         JSONObject lease = new JSONObject().put("serviceBase", openReply.serviceBase).put("leaseId", id).put("ticket", ticket)
                 .put("transportKey", Base64.encodeToString(key, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP))

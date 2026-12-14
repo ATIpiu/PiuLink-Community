@@ -348,7 +348,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
             _ = VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
-            try setEncoderProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: fps * 2))
+            try setEncoderProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: fps * 30))
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate))
             let bytesPerSecond = max(bitrate / 8, 125_000)
             let dataRateLimits: [NSNumber] = [NSNumber(value: bytesPerSecond * 3 / 2), NSNumber(value: 1)]
@@ -1097,7 +1097,7 @@ private struct Capture {
         configuration.width = width
         configuration.height = height
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: Int32(options.fps))
-        configuration.queueDepth = 3
+        configuration.queueDepth = 2
         configuration.pixelFormat = options.codec.capturePixelFormat
         configuration.showsCursor = options.showsCursor
 

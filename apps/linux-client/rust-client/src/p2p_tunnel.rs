@@ -252,68 +252,21 @@ pub fn resolve_presence_concurrent(
     )
 }
 
-/// Races `v2/identity` + `v2/open` concurrently across `[invite.service_base] + configured_servers`
-/// (deduplicated). The first server that opens a valid P2P lease wins immediately.
-fn open_p2p_lease_concurrent(
-    invite: &ParsedHostInvite,
-    identity: &ClientIdentity,
-    configured_servers: &[String],
-) -> Result<OpenedP2pLease> {
-    let candidates = build_candidate_servers(&invite.service_base, configured_servers);
+/// Races read-only `POST v2/identity` concurrently across `candidates`, returning the first
+/// responding server immediately so slow/dead servers do not block negotiation.
+fn race_identity(candidates: &[String], room: &str) -> Result<(String, PeerInfo)> {
     let total = candidates.len();
-    let (tx, rx) = mpsc::channel::<Result<OpenedP2pLease>>();
+    let (tx, rx) = mpsc::channel::<Result<(String, PeerInfo)>>();
 
     for server in candidates {
         let tx = tx.clone();
-        let invite_clone = invite.clone();
-        let identity_clone = identity.clone();
+        let server = server.clone();
+        let room = room.to_string();
         let _ = thread::Builder::new()
-            .name("piulink-v2-open".to_string())
+            .name("piulink-v2-identity".to_string())
             .spawn(move || {
-                let res = (|| -> Result<OpenedP2pLease> {
-                    let peer: PeerInfo =
-                        post_rendezvous_at(&server, &invite_clone.room, "v2", "identity", None)?;
-                    if invite_clone.host_key.is_some()
-                        && peer.public_direct.as_deref() == Some("disabled")
-                    {
-                        bail!("host public direct entry is disabled ({server})");
-                    }
-                    let peer_key =
-                        validate_peer_cert(&peer.cert, invite_clone.host_key.as_deref())?;
-                    let lease_id = Uuid::new_v4().simple().to_string();
-                    let timestamp = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|_| anyhow!("invalid system clock"))?
-                        .as_secs() as i64;
-                    let mut secret = Zeroizing::new([0u8; 32]);
-                    OsRng.fill_bytes(secret.as_mut());
-
-                    let offer = create_offer(
-                        &invite_clone.room,
-                        &lease_id,
-                        timestamp,
-                        &peer_key,
-                        &identity_clone,
-                        &secret,
-                    )?;
-                    let opened: Opened = post_rendezvous_at(
-                        &server,
-                        &invite_clone.room,
-                        "v2",
-                        "open",
-                        Some(&offer),
-                    )?;
-                    let ticket = Zeroizing::new(opened.ticket);
-                    if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        bail!("rendezvous returned invalid P2P ticket ({server})");
-                    }
-                    Ok(OpenedP2pLease {
-                        service_base: server,
-                        lease_id,
-                        ticket,
-                        secret,
-                    })
-                })();
+                let res = post_rendezvous_at::<PeerInfo>(&server, &room, "v2", "identity", None)
+                    .map(|peer| (server, peer));
                 let _ = tx.send(res);
             });
     }
@@ -325,6 +278,73 @@ fn open_p2p_lease_concurrent(
             Ok(Ok(winner)) => return Ok(winner),
             Ok(Err(err)) => errors.push(err.to_string()),
             Err(_) => break,
+        }
+    }
+    bail!(
+        "all rendezvous servers failed v2/identity: {}",
+        errors.join("; ")
+    )
+}
+
+/// Races read-only `v2/identity` concurrently across `[invite.service_base] + configured_servers`
+/// (deduplicated) to pick the fastest reachable server, then sends `v2/open` ONLY to the winning
+/// server (falling back sequentially to remaining candidates on failure) so the Host never
+/// receives duplicate concurrent punch offers.
+fn open_p2p_lease_concurrent(
+    invite: &ParsedHostInvite,
+    identity: &ClientIdentity,
+    configured_servers: &[String],
+) -> Result<OpenedP2pLease> {
+    let candidates = build_candidate_servers(&invite.service_base, configured_servers);
+    let (winning_server, peer) = race_identity(&candidates, &invite.room)?;
+    if invite.host_key.is_some() && peer.public_direct.as_deref() == Some("disabled") {
+        bail!("host public direct entry is disabled ({winning_server})");
+    }
+    let peer_key = validate_peer_cert(&peer.cert, invite.host_key.as_deref())?;
+
+    let mut ordered_servers = Vec::with_capacity(candidates.len());
+    ordered_servers.push(winning_server.clone());
+    for server in candidates {
+        if server != winning_server {
+            ordered_servers.push(server);
+        }
+    }
+
+    let mut errors = Vec::new();
+    for server in ordered_servers {
+        let lease_id = Uuid::new_v4().simple().to_string();
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| anyhow!("invalid system clock"))?
+            .as_secs() as i64;
+        let mut secret = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(secret.as_mut());
+
+        let offer = create_offer(
+            &invite.room,
+            &lease_id,
+            timestamp,
+            &peer_key,
+            identity,
+            &secret,
+        )?;
+        match post_rendezvous_at::<Opened>(&server, &invite.room, "v2", "open", Some(&offer)) {
+            Ok(opened) => {
+                let ticket = Zeroizing::new(opened.ticket);
+                if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    errors.push(format!("rendezvous returned invalid P2P ticket ({server})"));
+                    continue;
+                }
+                return Ok(OpenedP2pLease {
+                    service_base: server,
+                    lease_id,
+                    ticket,
+                    secret,
+                });
+            }
+            Err(err) => {
+                errors.push(format!("{server}: {err}"));
+            }
         }
     }
     bail!("all rendezvous servers failed v2/open: {}", errors.join("; "))

@@ -955,6 +955,28 @@ fn rendezvous_servers_normalize_parse_and_actions() {
         mac.state.host_settings.invite_link
     );
 
+    // Invalid non-empty input must return an error and keep existing servers unchanged
+    let invalid_res = mac.dispatch_mac_action(
+        "saveRendezvousServers",
+        &json!({ "servers": "http://insecure.example.com\nnot-a-url" }),
+    );
+    assert!(!invalid_res.ok, "invalid rendezvous input should fail");
+    assert!(mac.state.form_error.is_some());
+    assert_eq!(
+        mac.state.rendezvous_servers,
+        vec![
+            "https://custom1.example.com:8443/piulink/".to_owned(),
+            "https://atipiu.org:8443/piulink/".to_owned(),
+        ]
+    );
+    // Explicit "official" / "default" resets to defaults
+    let official_res = mac.dispatch_mac_action(
+        "saveRendezvousServers",
+        &json!({ "servers": "official" }),
+    );
+    assert!(official_res.ok);
+    assert_eq!(mac.state.rendezvous_servers, default_rendezvous_servers());
+
     let reset_res = mac.dispatch_mac_action("resetRendezvousServers", &json!({}));
     assert!(reset_res.ok);
     assert_eq!(mac.state.rendezvous_servers, default_rendezvous_servers());

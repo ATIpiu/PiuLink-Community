@@ -80,6 +80,7 @@ pub struct DirectSidecarStart {
 }
 
 struct ActivePunch {
+    service_base: String,
     fingerprint: Option<String>,
     cancel: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
@@ -88,8 +89,9 @@ struct ActivePunch {
 }
 
 impl ActivePunch {
-    fn new(fingerprint: Option<String>) -> Self {
+    fn new(service_base: String, fingerprint: Option<String>) -> Self {
         Self {
+            service_base,
             fingerprint,
             cancel: Arc::new(AtomicBool::new(false)),
             ready: Arc::new(AtomicBool::new(false)),
@@ -319,11 +321,12 @@ fn try_load_rsa_pair(cert_path: &Path, key_path: &Path) -> Result<(String, RsaPr
 }
 
 /// Validates offer ID (32 ASCII hex chars), timestamp window (`now - 65..=now + 45`),
-/// and deduplicates against `seen` (pruning entries older than `now - 120`).
+/// and deduplicates against `seen` keyed by `(service_base, offer.id)` (pruning entries older than `now - 120`).
 pub fn accept_offer_metadata(
+    service_base: &str,
     offer: &Offer,
     now: i64,
-    seen: &mut HashMap<String, i64>,
+    seen: &mut HashMap<(String, String), i64>,
 ) -> bool {
     seen.retain(|_, ts| *ts >= now - 120);
     if offer.id.len() != 32 || !offer.id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -332,10 +335,11 @@ pub fn accept_offer_metadata(
     if offer.time < now - 65 || offer.time > now + 45 {
         return false;
     }
-    if seen.contains_key(&offer.id) {
+    let key = (service_base.to_string(), offer.id.clone());
+    if seen.contains_key(&key) {
         return false;
     }
-    seen.insert(offer.id.clone(), now);
+    seen.insert(key, now);
     true
 }
 
@@ -567,7 +571,8 @@ struct ServerWorkerHandle {
 fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
     let state_file = paths.host_state_file();
     let shared_running: Arc<Mutex<Vec<ActivePunch>>> = Arc::new(Mutex::new(Vec::new()));
-    let shared_seen: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
+    let shared_seen: Arc<Mutex<HashMap<(String, String), i64>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let shared_identity: Arc<Mutex<Option<(String, RsaPrivateKey)>>> = Arc::new(Mutex::new(None));
     let mut workers: HashMap<String, ServerWorkerHandle> = HashMap::new();
 
@@ -672,7 +677,7 @@ fn run_server_worker(
     global_stop: Arc<AtomicBool>,
     worker_stop: Arc<AtomicBool>,
     shared_running: Arc<Mutex<Vec<ActivePunch>>>,
-    shared_seen: Arc<Mutex<HashMap<String, i64>>>,
+    shared_seen: Arc<Mutex<HashMap<(String, String), i64>>>,
     shared_identity: Arc<Mutex<Option<(String, RsaPrivateKey)>>>,
 ) {
     let agent = ureq::Agent::config_builder()
@@ -778,6 +783,9 @@ fn run_server_worker(
         let mut waited = false;
         match req.send_json(&body) {
             Ok(mut response) => {
+                if global_stop.load(Ordering::Relaxed) || worker_stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let status = response.status().as_u16();
                 let is_success = (200..300).contains(&status);
                 waited = !at_capacity
@@ -790,14 +798,19 @@ fn run_server_worker(
 
                 if status == 200 && !at_capacity {
                     if let Ok(pending) = response.body_mut().read_json::<PendingOffer>() {
+                        if global_stop.load(Ordering::Relaxed)
+                            || worker_stop.load(Ordering::Relaxed)
+                        {
+                            break;
+                        }
                         let now = unix_now_secs();
                         let accepted = {
                             let mut seen = shared_seen.lock().unwrap_or_else(|e| e.into_inner());
-                            accept_offer_metadata(&pending.offer, now, &mut seen)
+                            accept_offer_metadata(&service_base, &pending.offer, now, &mut seen)
                         };
                         if accepted {
                             let offer_fp = try_offer_fingerprint(&pending.offer.cert);
-                            let slot = ActivePunch::new(offer_fp.clone());
+                            let slot = ActivePunch::new(service_base.clone(), offer_fp.clone());
                             let slot_cancel = slot.cancel.clone();
                             let slot_ready = slot.ready.clone();
                             let slot_done = slot.done.clone();
@@ -814,7 +827,9 @@ fn run_server_worker(
                                             .fingerprint
                                             .as_deref()
                                             .is_some_and(|e| e.eq_ignore_ascii_case(fp))
-                                            && (!existing.is_ready() || count >= 3)
+                                            && ((!existing.is_ready()
+                                                && existing.service_base == service_base)
+                                                || (existing.is_ready() && count >= 3))
                                         {
                                             existing.cancel_and_kill();
                                         }
@@ -827,6 +842,7 @@ fn run_server_worker(
                             let exe_clone = direct_exe.clone();
                             let service_base_clone = service_base.clone();
                             let stop_clone = global_stop.clone();
+                            let worker_stop_clone = worker_stop.clone();
 
                             let slot_done_bg = slot_done.clone();
                             let spawned = thread::Builder::new()
@@ -841,6 +857,7 @@ fn run_server_worker(
                                         &exe_clone,
                                         &slot_cancel,
                                         &stop_clone,
+                                        &worker_stop_clone,
                                         &slot_ready,
                                         &slot_child,
                                     );
@@ -880,12 +897,14 @@ fn serve_offer(
     direct_exe: &Path,
     slot_cancel: &AtomicBool,
     global_stop: &AtomicBool,
+    worker_stop: &AtomicBool,
     slot_ready: &AtomicBool,
     slot_child: &Arc<Mutex<Option<Child>>>,
 ) {
     if !public_enabled
         || slot_cancel.load(Ordering::Relaxed)
         || global_stop.load(Ordering::Relaxed)
+        || worker_stop.load(Ordering::Relaxed)
     {
         return;
     }
@@ -958,7 +977,10 @@ fn serve_offer(
     // Keep stdin open while `piulink-direct` runs; closing stdin signals cancellation.
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
-    while !slot_cancel.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
+    while !slot_cancel.load(Ordering::Relaxed)
+        && !global_stop.load(Ordering::Relaxed)
+        && !worker_stop.load(Ordering::Relaxed)
+    {
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) => break,
@@ -1103,6 +1125,8 @@ mod tests {
     fn offer_metadata_validation_checks_id_window_and_dedup() {
         let mut seen = HashMap::new();
         let now = 1_700_000_100;
+        let server_a = "https://a.example:8443/piulink/";
+        let server_b = "https://b.example:8443/piulink/";
         let valid = Offer {
             id: "0123456789abcdef0123456789ABCDEF".to_string(),
             time: now,
@@ -1110,12 +1134,13 @@ mod tests {
             wrapped: String::new(),
             signature: String::new(),
         };
-        assert!(accept_offer_metadata(&valid, now, &mut seen));
-        assert!(!accept_offer_metadata(&valid, now, &mut seen));
+        assert!(accept_offer_metadata(server_a, &valid, now, &mut seen));
+        assert!(!accept_offer_metadata(server_a, &valid, now, &mut seen));
+        assert!(accept_offer_metadata(server_b, &valid, now, &mut seen));
 
         let mut expired = valid.clone();
         expired.id = "fedcba9876543210fedcba9876543210".to_string();
         expired.time = now - 66;
-        assert!(!accept_offer_metadata(&expired, now, &mut seen));
+        assert!(!accept_offer_metadata(server_a, &expired, now, &mut seen));
     }
 }

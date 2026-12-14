@@ -498,16 +498,30 @@ public class MediaCodecHelper {
 
         boolean setNewOption = false;
 
-        if (tryNumber < 1) {
-            // Official Android 11+ low latency option (KEY_LOW_LATENCY).
-            videoFormat.setInteger("low-latency", 1);
-            setNewOption = true;
-
-            // If this decoder officially supports FEATURE_LowLatency, we will just use that alone
-            // for try 0. Otherwise, we'll include it as best effort with other options.
-            if (decoderSupportsAndroidRLowLatency(decoderInfo, videoFormat.getString(MediaFormat.KEY_MIME))) {
+        boolean androidRLowLatency = decoderSupportsAndroidRLowLatency(decoderInfo, videoFormat.getString(MediaFormat.KEY_MIME));
+        if (androidRLowLatency) {
+            if (tryNumber == 0) {
+                // Official Android 11+ low latency option (KEY_LOW_LATENCY) paired with realtime
+                // priority and (when supported) max operating rate so the VPU does not DVFS
+                // downclock between frames.
+                videoFormat.setInteger("low-latency", 1);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    videoFormat.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                    if (MediaCodecHelper.decoderSupportsMaxOperatingRate(decoderInfo.getName())) {
+                        videoFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
+                    }
+                }
                 return true;
             }
+            if (tryNumber == 1) {
+                // Fall back to KEY_LOW_LATENCY alone if configure() rejects the combined options.
+                videoFormat.setInteger("low-latency", 1);
+                return true;
+            }
+        } else if (tryNumber < 1) {
+            // Best-effort Android 11+ low latency option combined with legacy/vendor options below.
+            videoFormat.setInteger("low-latency", 1);
+            setNewOption = true;
         }
 
         if (tryNumber < 2 &&

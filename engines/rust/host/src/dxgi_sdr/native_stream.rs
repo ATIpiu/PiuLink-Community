@@ -656,6 +656,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
     let period = Duration::from_nanos(
         1_000_000_000 * u64::from(settings.denominator) / u64::from(settings.numerator),
     );
+    let min_interval = period * 85 / 100;
     let timer = super::windows_timer::Timer::open().context("creating native encode deadline timer")?;
     let mut due = Instant::now();
     // Back-to-back IDRs can exhaust the encoder's low-latency bitrate budget.
@@ -745,6 +746,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                 eprintln!("PLRATE {target} {confirmed}");
             }
         }
+        let last_encode_at = Instant::now();
         let pts = epoch.elapsed().as_micros();
         let idr = frame == 1 || (pending_idr && encoder.can_force_idr(frame, minimum_idr_gap));
         let (data, key, qp) = encoder.encode(frame, idr)?;
@@ -889,12 +891,23 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
             }
             let now = Instant::now();
             let late = now >= due + period;
-            if late {
-                due = now;
-            }
-            timer.wait_until(due)?;
             if fresh {
+                // Encode newly acquired frames immediately without waiting for `due`,
+                // phase-locking `due` to `now` while enforcing a light minimum-interval
+                // guard so FPS cannot run away above the negotiated refresh rate.
+                let earliest = last_encode_at + min_interval;
+                if now < earliest {
+                    timer.wait_until(earliest)?;
+                    due = Instant::now();
+                } else {
+                    due = now;
+                }
                 last_frame_fresh = true;
+            } else {
+                if late {
+                    due = now;
+                }
+                timer.wait_until(due)?;
             }
             if fresh || late || pending_idr || wake_for_command {
                 break;

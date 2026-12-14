@@ -11,6 +11,7 @@ use piulink_client_app::{
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -86,6 +87,7 @@ struct ServerState {
     smoke_mode: bool,
     verify_all_buttons: bool,
     players: PlayerManager,
+    active_p2p_tunnels: Mutex<HashMap<String, p2p_tunnel::P2pTunnelHandle>>,
     smoke_ack: Arc<Mutex<Option<SmokeAck>>>,
     on_smoke_ack: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
 }
@@ -136,6 +138,7 @@ pub fn start_ipc_server_with_options(
         smoke_mode,
         verify_all_buttons,
         players: PlayerManager::new(),
+        active_p2p_tunnels: Mutex::new(HashMap::new()),
         smoke_ack: smoke_ack.clone(),
         on_smoke_ack: on_smoke_ack.clone(),
     });
@@ -423,6 +426,12 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let server = tunnel.service_base.clone();
             let host_id = tunnel.host_id.clone();
             let alive = tunnel.session.alive();
+            if let Ok(mut tunnels) = state.active_p2p_tunnels.lock() {
+                // Keep the opened TunnelSession alive after the HTTP handler returns;
+                // prune any dead tunnels and replace any prior tunnel for the same host.
+                tunnels.retain(|_, handle| handle.session.alive());
+                tunnels.insert(host_id.to_ascii_lowercase(), tunnel);
+            }
             Ok(json!({
                 "server": server,
                 "hostId": host_id,

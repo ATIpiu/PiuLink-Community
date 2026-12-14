@@ -69,11 +69,16 @@ public class HostInviteTransportTest {
 
         java.util.List<String> custom = HostInvite.parseServerList(
                 "https://relay-a.example:8443, https://relay-b.example/piulink; " +
-                "https://relay-a.example:8443/piulink/\nhttp://insecure.example\nhttps://relay-c.example/");
+                "https://RELAY-A.EXAMPLE:8443/piulink/\nhttp://insecure.example\nhttps://relay-c.example/");
         assertEquals(3, custom.size());
         assertEquals("https://relay-a.example:8443/piulink/", custom.get(0));
         assertEquals("https://relay-b.example/piulink/", custom.get(1));
         assertEquals("https://relay-c.example/piulink/", custom.get(2));
+
+        java.util.List<String> caseDedup = HostInvite.parseServerList(
+                "https://ATIPIU.ORG:8443\nhttps://atipiu.org:8443/piulink/");
+        assertEquals(1, caseDedup.size());
+        assertEquals("https://atipiu.org:8443/piulink/", caseDedup.get(0));
 
         String fragment = "/piulink/join#" + new String(new char[64]).replace('\0', 'a') +
                 ".12345678-1234-1234-1234-123456789abc";

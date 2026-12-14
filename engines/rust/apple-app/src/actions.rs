@@ -1,7 +1,7 @@
 use crate::state::{
     default_rendezvous_servers, invite_join_url, normalize_rendezvous_server_list,
-    parse_rendezvous_servers, AppleAppState, DeviceEntry, HistoryItem, LiveOutput, MenuPosition,
-    RouteEntry, VirtualDisplayEntry,
+    normalize_rendezvous_server_list_strict, parse_rendezvous_servers_strict, AppleAppState,
+    DeviceEntry, HistoryItem, LiveOutput, MenuPosition, RouteEntry, VirtualDisplayEntry,
 };
 use piulink_client_core::Endpoint;
 use serde::{Deserialize, Serialize};
@@ -302,18 +302,51 @@ impl AppleAppController {
         Some((w, h, fps))
     }
 
-    fn extract_rendezvous_servers_payload(payload: &Value) -> Vec<String> {
+    fn parse_rendezvous_raw_input(raw: &str) -> Result<Vec<String>, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("official")
+            || trimmed.eq_ignore_ascii_case("default")
+        {
+            return Ok(default_rendezvous_servers());
+        }
+        let parsed = parse_rendezvous_servers_strict(trimmed);
+        if parsed.is_empty() {
+            return Err(
+                "未检测到有效的 https:// 打洞服务器地址，请检查格式（如 https://host:8443/piulink/）。"
+                    .to_owned(),
+            );
+        }
+        Ok(parsed)
+    }
+
+    fn extract_rendezvous_servers_payload(payload: &Value) -> Result<Vec<String>, String> {
         if let Some(val) = payload.get("servers") {
             if let Some(s) = val.as_str() {
-                return parse_rendezvous_servers(s);
+                return Self::parse_rendezvous_raw_input(s);
             }
             if let Some(arr) = val.as_array() {
                 let items: Vec<String> = arr
                     .iter()
                     .filter_map(Value::as_str)
-                    .map(ToOwned::to_owned)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
                     .collect();
-                return normalize_rendezvous_server_list(&items);
+                if items.is_empty()
+                    || (items.len() == 1
+                        && (items[0].eq_ignore_ascii_case("official")
+                            || items[0].eq_ignore_ascii_case("default")))
+                {
+                    return Ok(default_rendezvous_servers());
+                }
+                let parsed = normalize_rendezvous_server_list_strict(&items);
+                if parsed.is_empty() {
+                    return Err(
+                        "未检测到有效的 https:// 打洞服务器地址，请检查格式（如 https://host:8443/piulink/）。"
+                            .to_owned(),
+                    );
+                }
+                return Ok(parsed);
             }
         }
         if let Some(s) = payload
@@ -321,9 +354,20 @@ impl AppleAppController {
             .or_else(|| payload.get("value"))
             .and_then(Value::as_str)
         {
-            return parse_rendezvous_servers(s);
+            return Self::parse_rendezvous_raw_input(s);
         }
-        default_rendezvous_servers()
+        Ok(default_rendezvous_servers())
+    }
+
+    fn handle_save_rendezvous_servers(&mut self, action: &str, payload: &Value) -> DispatchResult {
+        match Self::extract_rendezvous_servers_payload(payload) {
+            Ok(servers) => self.apply_rendezvous_servers_action(action, servers, false),
+            Err(err) => {
+                self.state.form_error = Some(err.clone());
+                self.state.toast = Some(err.clone());
+                DispatchResult::err(action, err)
+            }
+        }
     }
 
     fn apply_rendezvous_servers_action(
@@ -1352,8 +1396,7 @@ impl AppleAppController {
                 DispatchResult::ok(action, "设置已保存。")
             }
             "saveRendezvousServers" | "save-rendezvous-servers" => {
-                let servers = Self::extract_rendezvous_servers_payload(payload);
-                self.apply_rendezvous_servers_action(action, servers, false)
+                self.handle_save_rendezvous_servers(action, payload)
             }
             "resetRendezvousServers" | "reset-rendezvous-servers" => {
                 self.apply_rendezvous_servers_action(action, default_rendezvous_servers(), true)
@@ -2543,8 +2586,7 @@ impl AppleAppController {
                 res
             }
             "saveRendezvousServers" | "save-rendezvous-servers" => {
-                let servers = Self::extract_rendezvous_servers_payload(payload);
-                self.apply_rendezvous_servers_action(cmd, servers, false)
+                self.handle_save_rendezvous_servers(cmd, payload)
             }
             "resetRendezvousServers" | "reset-rendezvous-servers" => {
                 self.apply_rendezvous_servers_action(cmd, default_rendezvous_servers(), true)
@@ -2811,8 +2853,7 @@ impl AppleAppController {
                 res
             }
             "saveRendezvousServers" => {
-                let servers = Self::extract_rendezvous_servers_payload(payload);
-                self.apply_rendezvous_servers_action(command, servers, false)
+                self.handle_save_rendezvous_servers(command, payload)
             }
             "resetRendezvousServers" => {
                 self.apply_rendezvous_servers_action(command, default_rendezvous_servers(), true)

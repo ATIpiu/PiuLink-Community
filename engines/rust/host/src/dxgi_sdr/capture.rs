@@ -698,11 +698,30 @@ impl Source {
 
     pub(super) fn next_for_encode(&mut self, deadline: Instant, timer: &Timer) -> Result<Option<DesktopFrame>> {
         if matches!(self, Self::Duplication(_)) {
+            // Check immediately for an already-presented DWM frame before sleeping.
+            if let Some(frame) = self.next_before(Instant::now())? {
+                return Ok(Some(frame));
+            }
             // DXGI's blocking millisecond wait can overrun an entire frame
-            // period. Poll nonblocking near the deadline with brief retries so
-            // DWM VSync flips landing in the final 2 ms are not skipped for a
-            // full extra frame period.
-            for margin_us in [3_500u64, 2_000, 1_000, 300] {
+            // period. Wake in bounded <= 4 ms slices until the final 3.5 ms
+            // window so DWM VSync flips are picked up promptly, then poll
+            // nonblocking near the deadline.
+            let final_window = deadline
+                .checked_sub(Duration::from_micros(3_500))
+                .unwrap_or(deadline);
+            let max_slice = Duration::from_millis(4);
+            loop {
+                let now = Instant::now();
+                if now >= final_window {
+                    break;
+                }
+                let next_wake = (now + max_slice).min(final_window);
+                timer.wait_until(next_wake)?;
+                if let Some(frame) = self.next_before(Instant::now())? {
+                    return Ok(Some(frame));
+                }
+            }
+            for margin_us in [2_000u64, 1_000, 300] {
                 let target = deadline.checked_sub(Duration::from_micros(margin_us)).unwrap_or(deadline);
                 timer.wait_until(target)?;
                 if let Some(frame) = self.next_before(Instant::now())? {

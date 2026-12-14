@@ -200,9 +200,10 @@ fn configure(
     config.rcParams.set_aqStrength(SPATIAL_AQ_STRENGTH);
     config.rcParams.set_enableMaxQP(1);
     config.rcParams.maxQP = max_qp_for_codec(settings.codec);
-    if let Some(pass) = settings.options.multipass {
-        config.rcParams.multiPass = pass;
-    }
+    config.rcParams.multiPass = settings
+        .options
+        .multipass
+        .unwrap_or(NV_ENC_MULTI_PASS::DISABLED);
     unsafe {
         match settings.codec {
             0 => {

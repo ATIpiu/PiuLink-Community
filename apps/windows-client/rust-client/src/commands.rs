@@ -84,7 +84,7 @@ impl Default for StreamSettings {
             enable_hdr: false,
             desktop_mouse_mode: true,
             play_audio_on_host: false,
-            enable_vsync: true,
+            enable_vsync: false,
             share_clipboard: true,
             extras: crate::profile_settings::StreamExtras::default(),
         }

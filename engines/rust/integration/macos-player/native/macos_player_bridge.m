@@ -757,7 +757,10 @@ static bool pl_vt_ensure_session(PLVtDecoder *dec) {
     return true;
 }
 
-static void pl_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *src, size_t len) {
+static bool pl_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *src, size_t len) {
+    if (*dst && *dst_len == len && memcmp(*dst, src, len) == 0) {
+        return false;
+    }
     free(*dst);
     *dst = (uint8_t *)malloc(len);
     if (*dst) {
@@ -766,6 +769,7 @@ static void pl_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *src, s
     } else {
         *dst_len = 0;
     }
+    return true;
 }
 
 // Strip Annex-B start code (00 00 01 or 00 00 00 01) if present
@@ -789,14 +793,17 @@ void pl_vt_push_param_set(PLVtDecoder *dec, int32_t kind, const uint8_t *data, s
     if (stripped_len == 0) return;
     // kind: 1=VPS, 2=SPS, 3=PPS
     if (kind == 1) {
-        pl_replace_buf(&dec->vps, &dec->vps_len, stripped, stripped_len);
-        pl_vt_reset_session(dec);
+        if (pl_replace_buf(&dec->vps, &dec->vps_len, stripped, stripped_len)) {
+            pl_vt_reset_session(dec);
+        }
     } else if (kind == 2) {
-        pl_replace_buf(&dec->sps, &dec->sps_len, stripped, stripped_len);
-        pl_vt_reset_session(dec);
+        if (pl_replace_buf(&dec->sps, &dec->sps_len, stripped, stripped_len)) {
+            pl_vt_reset_session(dec);
+        }
     } else if (kind == 3) {
-        pl_replace_buf(&dec->pps, &dec->pps_len, stripped, stripped_len);
-        pl_vt_reset_session(dec);
+        if (pl_replace_buf(&dec->pps, &dec->pps_len, stripped, stripped_len)) {
+            pl_vt_reset_session(dec);
+        }
     }
 }
 
@@ -848,13 +855,13 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
                     bool is_ps = false;
                     if (dec->codec == PL_CODEC_H264) {
                         uint8_t ntype = nalu[0] & 0x1F;
-                        if (ntype == 7) { pl_replace_buf(&dec->sps, &dec->sps_len, nalu, nalu_len); pl_vt_reset_session(dec); is_ps = true; }
-                        else if (ntype == 8) { pl_replace_buf(&dec->pps, &dec->pps_len, nalu, nalu_len); pl_vt_reset_session(dec); is_ps = true; }
+                        if (ntype == 7) { if (pl_replace_buf(&dec->sps, &dec->sps_len, nalu, nalu_len)) pl_vt_reset_session(dec); is_ps = true; }
+                        else if (ntype == 8) { if (pl_replace_buf(&dec->pps, &dec->pps_len, nalu, nalu_len)) pl_vt_reset_session(dec); is_ps = true; }
                     } else if (dec->codec == PL_CODEC_HEVC) {
                         uint8_t ntype = (nalu[0] >> 1) & 0x3F;
-                        if (ntype == 32) { pl_replace_buf(&dec->vps, &dec->vps_len, nalu, nalu_len); pl_vt_reset_session(dec); is_ps = true; }
-                        else if (ntype == 33) { pl_replace_buf(&dec->sps, &dec->sps_len, nalu, nalu_len); pl_vt_reset_session(dec); is_ps = true; }
-                        else if (ntype == 34) { pl_replace_buf(&dec->pps, &dec->pps_len, nalu, nalu_len); pl_vt_reset_session(dec); is_ps = true; }
+                        if (ntype == 32) { if (pl_replace_buf(&dec->vps, &dec->vps_len, nalu, nalu_len)) pl_vt_reset_session(dec); is_ps = true; }
+                        else if (ntype == 33) { if (pl_replace_buf(&dec->sps, &dec->sps_len, nalu, nalu_len)) pl_vt_reset_session(dec); is_ps = true; }
+                        else if (ntype == 34) { if (pl_replace_buf(&dec->pps, &dec->pps_len, nalu, nalu_len)) pl_vt_reset_session(dec); is_ps = true; }
                     }
                     if (!is_ps) {
                         if (avcc_len + 4 + nalu_len > cap) {

@@ -14,12 +14,14 @@ pub struct LinkPacing {
 
 impl LinkPacing {
     pub fn new(wire_bytes: usize, shards: u32, kbps: u32, fps: u32) -> Self {
-        // The negotiated rate is an average. Leave half the frame period
-        // for encoding, repair, scheduling jitter and scene changes.
-        let wire_ns = wire_bytes as u64 * 8_000_000 / (2 * u64::from(kbps.max(1)));
-        // A keyframe may greatly exceed a frame's usual byte budget. Give
-        // it up to two frame periods before the next frame can begin.
-        let frame_ns = 2_000_000_000 / u64::from(fps.max(1));
+        // The negotiated rate is an average. Allow 6x pacing headroom so
+        // high-bitrate LAN bursts do not stretch across a large fraction of
+        // the frame period, while keeping micro-bursts bounded below.
+        let wire_ns = wire_bytes as u64 * 8_000_000 / (6 * u64::from(kbps.max(1)));
+        // Cap per-frame pacing spread to half a frame period and at most 8 ms
+        // so keyframes and large frames flush promptly on low-latency links.
+        let frame_period_ns = 1_000_000_000 / u64::from(fps.max(1));
+        let frame_ns = (frame_period_ns / 2).min(8_000_000);
         let interval_ns = wire_ns.min(frame_ns / u64::from(shards.max(1))).max(1);
         Self {
             // Cap micro-bursts to <= 0.5 ms and <= 8 packets (~11 KB) so shallow
@@ -37,11 +39,11 @@ mod pacing_tests {
     #[test]
     fn spaces_ordinary_frames_and_bounds_keyframe_delay() {
         let normal = LinkPacing::new(1400, 100, 75_000, 60);
-        assert_eq!(normal.interval.as_nanos(), 74666);
-        assert_eq!(normal.batch_size, 6);
+        assert_eq!(normal.interval.as_nanos(), 24_888);
+        assert_eq!(normal.batch_size, 8);
         let keyframe = LinkPacing::new(1400, 800, 75_000, 60);
-        assert!(keyframe.interval * 800 <= Duration::from_secs(1) / 30);
-        assert!(keyframe.interval * 800 >= Duration::from_millis(33));
+        assert!(keyframe.interval * 800 <= Duration::from_millis(8));
+        assert!(keyframe.interval * 800 >= Duration::from_millis(7));
         assert!(keyframe.batch_size <= 8);
         assert_eq!(LinkPacing::new(1400, 1, 1000, 30).batch_size, 1);
     }

@@ -12278,6 +12278,31 @@ mod tests {
     }
 }
 
+fn parse_rendezvous_servers_input(raw: &str) -> Result<Vec<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("official")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        return Ok(piulink_host_core::access_authority::default_rendezvous_servers());
+    }
+    let mut valid = Vec::new();
+    for part in raw.split(['\n', '\r', ',', ';']) {
+        if let Some(normalized) =
+            piulink_host_core::access_authority::normalize_rendezvous_server(part)
+        {
+            if !valid.contains(&normalized) {
+                valid.push(normalized);
+            }
+        }
+    }
+    if valid.is_empty() {
+        Err("未识别到有效的打洞服务器地址，请每行输入一个以 https:// 开头的地址（如 https://atipiu.org:8443/piulink/）。".to_string())
+    } else {
+        Ok(valid)
+    }
+}
+
 fn render_rendezvous_servers_section(mut state: Signal<MatteUiState>) -> Element {
     let (servers_input, feedback, err_text, exe_path, host_installed, tx) = {
         let s = state.read();
@@ -12322,7 +12347,15 @@ fn render_rendezvous_servers_section(mut state: Signal<MatteUiState>) -> Element
                     "data-act": "save-rendezvous-servers",
                     onclick: move |_| {
                         let raw = state.read().rendezvous_servers_input.clone();
-                        let parsed = piulink_host_core::access_authority::parse_rendezvous_servers(&raw);
+                        let parsed = match parse_rendezvous_servers_input(&raw) {
+                            Ok(list) => list,
+                            Err(err) => {
+                                let mut st = state.write();
+                                st.rendezvous_servers_feedback.clear();
+                                st.rendezvous_servers_error = err;
+                                return;
+                            }
+                        };
                         match crate::devices::save_rendezvous_servers(&parsed) {
                             Ok(saved) => {
                                 let msg = format!("已保存 {} 个打洞服务器，主控与被控端并发优先生效。", saved.len());

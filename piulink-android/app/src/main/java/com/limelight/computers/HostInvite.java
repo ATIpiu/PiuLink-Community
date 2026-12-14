@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
@@ -181,7 +182,7 @@ public final class HostInvite {
                     !"/piulink".equals(path) && !"/piulink/".equals(path)) {
                 return null;
             }
-            return "https://" + uri.getRawAuthority() + "/piulink/";
+            return "https://" + uri.getRawAuthority().toLowerCase(Locale.ROOT) + "/piulink/";
         } catch (IllegalArgumentException ignored) {
             return null;
         }

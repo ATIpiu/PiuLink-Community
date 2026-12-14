@@ -266,6 +266,7 @@ async fn accept_local_tcp(
         if !client.ip().is_loopback() {
             continue;
         }
+        let _ = tcp.set_nodelay(true);
         let Ok(admission) = limit.clone().try_acquire_owned() else {
             continue;
         };
@@ -326,6 +327,7 @@ async fn accept_remote_tcp(
                     )
                     .await
                     {
+                        let _ = tcp.set_nodelay(true);
                         streams.fetch_add(1, Ordering::Relaxed);
                         let _ = proxy_tcp(tcp, send, recv).await;
                         return;

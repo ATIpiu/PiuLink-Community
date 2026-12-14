@@ -130,7 +130,7 @@ impl DirectBypassCache {
 
     fn resolve_override(&mut self) -> Option<(String, Option<String>)> {
         let iface = self.phys_iface.clone()?;
-        if self.host.parse::<std::net::Ipv4Addr>().is_ok() {
+        if self.host.parse::<std::net::IpAddr>().is_ok() {
             return Some((iface, None));
         }
         let stale = self
@@ -164,9 +164,30 @@ impl DirectBypassCache {
 }
 
 fn parse_https_host_port(url: &str) -> Option<(String, u16)> {
-    let rest = url.strip_prefix("https://")?;
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
     let authority = rest.split('/').next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (host, trailing) = after_open.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if trailing.is_empty() {
+            return Some((host.to_string(), 443));
+        }
+        let port_str = trailing.strip_prefix(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host.to_string(), port));
+    }
     if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.is_empty() {
+            return None;
+        }
         let port = p.parse::<u16>().ok()?;
         Some((h.to_string(), port))
     } else {
@@ -427,6 +448,9 @@ fn run_loop(
                     p2p_log(&format!("publish failed server={base} (curl error/timeout)"));
                 }
             }
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
         }
 
         let Some(cert_b64) = read_host_cert_base64(&profile_dir) else {
@@ -439,9 +463,11 @@ fn run_loop(
             ("Prefer", "wait=20"),
             ("X-PiuLink-Public-Direct", "enabled"),
         ];
-        if let Some((200, text)) =
-            curl_post_json(&poll_url, &owner, &poll_body, &headers, 28, &mut bypass_cache)
-        {
+        let poll_reply = curl_post_json(&poll_url, &owner, &poll_body, &headers, 28, &mut bypass_cache);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Some((200, text)) = poll_reply {
             if let Ok(job) = serde_json::from_str::<DirectoryJob>(&text) {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -461,6 +487,9 @@ fn run_loop(
                     p2p_log(&format!("received punch offer id={} server={base}", job.offer.id));
                     match (direct_bin.as_ref(), decrypt_offer_secret(&profile_dir, &job.offer.wrapped)) {
                         (Some(bin), Some(secret)) => {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
                             let cfg = json!({
                                 "role": "host",
                                 "clientId": "host",
@@ -525,4 +554,55 @@ fn run_loop(
         let _ = child.wait();
     }
     p2p_log(&format!("runner stopped server={base}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_https_host_port_handles_ipv6_ipv4_and_hostnames() {
+        assert_eq!(
+            parse_https_host_port("https://[2001:db8::1]:8443/piulink/"),
+            Some(("2001:db8::1".to_owned(), 8443))
+        );
+        assert_eq!(
+            parse_https_host_port("https://[2001:db8::1]/piulink/"),
+            Some(("2001:db8::1".to_owned(), 443))
+        );
+        assert_eq!(
+            parse_https_host_port("https://47.93.41.226:8443/piulink/"),
+            Some(("47.93.41.226".to_owned(), 8443))
+        );
+        assert_eq!(
+            parse_https_host_port("https://atipiu.org/piulink/"),
+            Some(("atipiu.org".to_owned(), 443))
+        );
+        assert_eq!(parse_https_host_port("https://[2001:db8::1/piulink/"), None);
+        assert_eq!(parse_https_host_port("https://[]/piulink/"), None);
+        assert_eq!(parse_https_host_port("http://atipiu.org:8443/piulink/"), None);
+    }
+
+    #[test]
+    fn direct_bypass_cache_skips_doh_for_ipv4_and_ipv6_literals() {
+        let mut v4 = DirectBypassCache {
+            phys_iface: Some("en0".into()),
+            host: "47.93.41.226".into(),
+            port: 8443,
+            resolved_ip: None,
+            resolved_at: None,
+            consecutive_failures: 0,
+        };
+        assert_eq!(v4.resolve_override(), Some(("en0".into(), None)));
+
+        let mut v6 = DirectBypassCache {
+            phys_iface: Some("en0".into()),
+            host: "2001:db8::1".into(),
+            port: 8443,
+            resolved_ip: None,
+            resolved_at: None,
+            consecutive_failures: 0,
+        };
+        assert_eq!(v6.resolve_override(), Some(("en0".into(), None)));
+    }
 }

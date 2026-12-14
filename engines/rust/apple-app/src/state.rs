@@ -53,9 +53,9 @@ pub fn normalize_rendezvous_server(raw: &str) -> Option<String> {
     Some(format!("https://{authority_norm}/{norm_path}"))
 }
 
-/// Parses a newline / comma / semicolon separated list of rendezvous servers,
-/// normalizes each entry, deduplicates preserving order, and falls back to defaults if empty.
-pub fn parse_rendezvous_servers(raw: &str) -> Vec<String> {
+/// Parses a newline / comma / semicolon separated list of rendezvous servers strictly,
+/// returning an empty `Vec` if no valid `https://` URLs are found.
+pub fn parse_rendezvous_servers_strict(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in raw.split(|c| matches!(c, '\n' | '\r' | ',' | ';')) {
         if let Some(norm) = normalize_rendezvous_server(part) {
@@ -64,6 +64,13 @@ pub fn parse_rendezvous_servers(raw: &str) -> Vec<String> {
             }
         }
     }
+    out
+}
+
+/// Parses a newline / comma / semicolon separated list of rendezvous servers,
+/// normalizes each entry, deduplicates preserving order, and falls back to defaults if empty.
+pub fn parse_rendezvous_servers(raw: &str) -> Vec<String> {
+    let out = parse_rendezvous_servers_strict(raw);
     if out.is_empty() {
         default_rendezvous_servers()
     } else {
@@ -71,8 +78,9 @@ pub fn parse_rendezvous_servers(raw: &str) -> Vec<String> {
     }
 }
 
-/// Normalizes and deduplicates a slice of rendezvous server URLs, falling back to defaults if empty.
-pub fn normalize_rendezvous_server_list(items: &[String]) -> Vec<String> {
+/// Normalizes and deduplicates a slice of rendezvous server URLs strictly,
+/// returning an empty `Vec` if no valid `https://` URLs are found.
+pub fn normalize_rendezvous_server_list_strict(items: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for item in items {
         if let Some(norm) = normalize_rendezvous_server(item) {
@@ -81,6 +89,12 @@ pub fn normalize_rendezvous_server_list(items: &[String]) -> Vec<String> {
             }
         }
     }
+    out
+}
+
+/// Normalizes and deduplicates a slice of rendezvous server URLs, falling back to defaults if empty.
+pub fn normalize_rendezvous_server_list(items: &[String]) -> Vec<String> {
+    let out = normalize_rendezvous_server_list_strict(items);
     if out.is_empty() {
         default_rendezvous_servers()
     } else {
