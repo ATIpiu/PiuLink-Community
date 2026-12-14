@@ -4,24 +4,21 @@
     "tag": "windows-0.2.304",
     "name": "PiuLink-Windows-0.2.304-win-x64.exe",
     "bytes": 30844583,
-    "sha256": "b511e443bf5c604f0f7ccbb2b8a4db337daf9dc71ca57e5373acf1c5616f18c0",
-    "mapSha256": "708654e3d581b2f7ae9c0088974cdd1ce0932d13759b8a05376298d92105f4cb"
+    "sha256": "b511e443bf5c604f0f7ccbb2b8a4db337daf9dc71ca57e5373acf1c5616f18c0"
   },
   "win-client": {
     "version": "0.2.304",
     "tag": "windows-0.2.304",
     "name": "PiuLink-Windows-0.2.304-win-x64.exe",
     "bytes": 30844583,
-    "sha256": "b511e443bf5c604f0f7ccbb2b8a4db337daf9dc71ca57e5373acf1c5616f18c0",
-    "mapSha256": "708654e3d581b2f7ae9c0088974cdd1ce0932d13759b8a05376298d92105f4cb"
+    "sha256": "b511e443bf5c604f0f7ccbb2b8a4db337daf9dc71ca57e5373acf1c5616f18c0"
   },
   "win-host": {
     "version": "0.2.304",
     "tag": "windows-0.2.304",
     "name": "PiuLink-Windows-0.2.304-win-x64.exe",
     "bytes": 30844583,
-    "sha256": "b511e443bf5c604f0f7ccbb2b8a4db337daf9dc71ca57e5373acf1c5616f18c0",
-    "mapSha256": "708654e3d581b2f7ae9c0088974cdd1ce0932d13759b8a05376298d92105f4cb"
+    "sha256": "b511e443bf5c604f0f7ccbb2b8a4db337daf9dc71ca57e5373acf1c5616f18c0"
   },
   "android-client": {
     "version": "0.3.391",
@@ -44,16 +41,14 @@
     "tag": "macos-0.1.34",
     "name": "PiuLink-Mac-0.1.34-osx-arm64-unsigned.zip",
     "bytes": 37663262,
-    "sha256": "4026467ce83a64311a404648e5e6b72392ba86469cbd6962effeb2c429104f99",
-    "mapSha256": "6a2a026b9e44d84aaf921a62f9ca2dff5eba6f34e4003825b2f9a4e7858c0788"
+    "sha256": "4026467ce83a64311a404648e5e6b72392ba86469cbd6962effeb2c429104f99"
   },
   "mac-x64": {
     "version": "0.1.34",
     "tag": "macos-0.1.34",
     "name": "PiuLink-Mac-0.1.34-osx-x64-unsigned.zip",
     "bytes": 42652008,
-    "sha256": "39fe4b56f8d8d9fb31eeaa0e3f3729f3f37ce2de72097a56604ae8d246050305",
-    "mapSha256": "451857e74215f58f30bcaf4f69bdfbd1bcc5e4839d1671c6e395f7fff02d4a00"
+    "sha256": "39fe4b56f8d8d9fb31eeaa0e3f3729f3f37ce2de72097a56604ae8d246050305"
   },
   "mac-universal": {
     "version": "0.1.19",

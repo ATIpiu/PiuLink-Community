@@ -2,7 +2,7 @@ export const repository = "https://github.com/ATIpiu/PiuLink-Community";
 export const edition = {
   date: "2026-12-14",
   displayDate: "2026.12.14",
-  channel: "Windows Rust 串流主线",
+  channel: "全端纯 Rust 串流主线",
 };
 
 function published(tag, file) {
@@ -21,12 +21,12 @@ export const platforms = [
         id: "win-suite",
         title: "Windows 整合版",
         role: "windows",
-        description: "包含控制端和被控端。支持普通远控和仅观看的远程演示。演示访客可以通话、聊天和申请控制。",
-        version: "0.2.303",
+        description: "纯 Rust 架构，包含控制端和被控端，零 .NET 依赖，后台常驻仅约 10 MB。支持普通远控和仅观看的远程演示。",
+        version: "0.2.304",
         arch: "x64",
         format: "EXE",
-        bytes: 87746413,
-        url: published("windows-0.2.303", "PiuLink-Windows-0.2.303-win-x64.exe"),
+        bytes: 30844583,
+        url: published("windows-0.2.304", "PiuLink-Windows-0.2.304-win-x64.exe"),
       },
     ],
   },
@@ -64,19 +64,19 @@ export const platforms = [
     packages: [
       {
         id: "mac-arm64", title: "Apple Silicon 控制端", role: "client",
-        description: "适用于 M 系列 Mac，内置串流接收引擎和直连工具。",
-        version: "0.1.33", arch: "ARM64", format: "ZIP", bytes: 75142589,
-        url: published("macos-0.1.33", "PiuLink-Mac-0.1.33-osx-arm64-unsigned.zip"),
+        description: "纯 Rust 架构，适用于 M 系列 Mac，内置串流接收引擎和直连工具。",
+        version: "0.1.34", arch: "ARM64", format: "ZIP", bytes: 37663262,
+        url: published("macos-0.1.34", "PiuLink-Mac-0.1.34-osx-arm64-unsigned.zip"),
       },
       {
         id: "mac-x64", title: "Intel 控制端", role: "client",
-        description: "适用于 Intel Mac，内置串流接收引擎和直连工具。",
-        version: "0.1.33", arch: "x64", format: "ZIP", bytes: 82149912,
-        url: published("macos-0.1.33", "PiuLink-Mac-0.1.33-osx-x64-unsigned.zip"),
+        description: "纯 Rust 架构，适用于 Intel Mac，内置串流接收引擎和直连工具。",
+        version: "0.1.34", arch: "x64", format: "ZIP", bytes: 42652008,
+        url: published("macos-0.1.34", "PiuLink-Mac-0.1.34-osx-x64-unsigned.zip"),
       },
     ],
-    note: "应用未签名、未公证。已在 macOS 构建机验证接收器可启动，个人 Mac 的桌面与音频尚待实测。",
-    source: repository + "/tree/macos-0.1.33/apps/macos-client",
+    note: "应用未签名、未公证。已在 macOS 构建机验证纯 Rust 打包与校验通过。",
+    source: repository + "/tree/macos-0.1.34/apps/macos-client",
   },
   {
     id: "ios",
