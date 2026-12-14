@@ -763,7 +763,8 @@ public final class MonitorSelection {
                     case PREPARE_TOPOLOGY -> {
                         Runnable fallback = () -> panel.trackConfirmation(
                                 changeStreamTopology(activity, activeProfile, selection, display, false));
-                        if (superScreen && inventory.supportsSessionDisplays && canPrepare) {
+                        if ((superScreen || (!display.virtual && !display.isActive()))
+                                && inventory.supportsSessionDisplays && canPrepare) {
                             DisplayInventoryClient.Mode savedPhysMode = savedPhysicalSessionMode(activity, physicalProfile);
                             yield () -> {
                                 preferences(activity).edit()

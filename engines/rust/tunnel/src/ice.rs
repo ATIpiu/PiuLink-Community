@@ -369,7 +369,7 @@ async fn rendezvous_with_stun(
             setup_bound_ipv4(iface, binder, stun_host.as_deref()).await?
         {
             bound_srflx = srflx;
-            let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket(v4_sock)));
+            let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket::new(v4_sock)));
             let expected_iface = iface.to_owned();
             slot_configs.push(SlotConfig {
                 udp_network: UDPNetwork::Muxed(mux.clone()),
@@ -387,7 +387,7 @@ async fn rendezvous_with_stun(
         }
 
         if let Some((v6_sock, local_v6)) = setup_bound_ipv6(iface, binder) {
-            let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket(v6_sock)));
+            let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket::new(v6_sock)));
             let expected_iface = iface.to_owned();
             slot_configs.push(SlotConfig {
                 udp_network: UDPNetwork::Muxed(mux.clone()),
@@ -413,7 +413,7 @@ async fn rendezvous_with_stun(
             let setup = setup_windows_physical_mux(stun_host.as_deref()).await?;
             if let Some(v4) = setup.v4 {
                 bound_srflx = v4.bound_srflx;
-                let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket(v4.sock)));
+                let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket::new(v4.sock)));
                 let expected_iface = v4.iface_name.clone();
                 slot_configs.push(SlotConfig {
                     udp_network: UDPNetwork::Muxed(mux.clone()),
@@ -429,7 +429,7 @@ async fn rendezvous_with_stun(
                 });
             }
             if let Some(v6) = setup.v6 {
-                let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket(v6.sock)));
+                let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket::new(v6.sock)));
                 let expected_iface = v6.iface_name.clone();
                 slot_configs.push(SlotConfig {
                     udp_network: UDPNetwork::Muxed(mux.clone()),
@@ -451,7 +451,7 @@ async fn rendezvous_with_stun(
             if let Ok(setup) = setup_apple_physical_mux(stun_host.as_deref()).await {
                 if let Some(v4) = setup.v4 {
                     bound_srflx = v4.bound_srflx;
-                    let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket(v4.sock)));
+                    let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket::new(v4.sock)));
                     let expected_iface = v4.iface_name.clone();
                     slot_configs.push(SlotConfig {
                         udp_network: UDPNetwork::Muxed(mux.clone()),
@@ -467,7 +467,7 @@ async fn rendezvous_with_stun(
                     });
                 }
                 if let Some(v6) = setup.v6 {
-                    let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket(v6.sock)));
+                    let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket::new(v6.sock)));
                     let expected_iface = v6.iface_name.clone();
                     slot_configs.push(SlotConfig {
                         udp_network: UDPNetwork::Muxed(mux.clone()),
@@ -1190,6 +1190,13 @@ fn physical(name: &str) -> bool {
 }
 
 struct ResilientUdpSocket(tokio::net::UdpSocket);
+
+impl ResilientUdpSocket {
+    fn new(sock: tokio::net::UdpSocket) -> Self {
+        crate::transport::tune_udp_media_buffers(&sock);
+        Self(sock)
+    }
+}
 
 fn is_transient_udp_recv_error(err: &io::Error) -> bool {
     crate::net_iface::is_transient_udp_recv_error(err)

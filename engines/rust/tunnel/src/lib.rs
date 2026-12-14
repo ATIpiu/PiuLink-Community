@@ -44,7 +44,9 @@ pub const DEFAULT_TCP_PORTS: [u16; 4] = [48984, 48989, 49010, 48011];
 pub const DEFAULT_UDP_PORTS: [u16; 4] = [48998, 48999, 49000, 49010];
 
 const QUIC_QUEUE: usize = 512;
-const MEDIA_QUEUE: usize = 2048;
+const MEDIA_IN_QUEUE: usize = 512;
+const PRIORITY_OUT_QUEUE: usize = 256;
+const VIDEO_OUT_QUEUE: usize = 256;
 
 pub type SocketBinder = dyn Fn(i32) -> io::Result<()> + Send + Sync;
 
@@ -742,8 +744,9 @@ async fn establish(
 
     let (quic_in, quic_recv) = asynchronous::channel(QUIC_QUEUE);
     let (quic_send, quic_out) = asynchronous::channel(QUIC_QUEUE);
-    let (raw_in, raw_recv) = asynchronous::channel(MEDIA_QUEUE);
-    let (raw_send, raw_out) = asynchronous::channel(MEDIA_QUEUE);
+    let (raw_in, raw_recv) = asynchronous::channel(MEDIA_IN_QUEUE);
+    let (priority_send, priority_out) = asynchronous::channel(PRIORITY_OUT_QUEUE);
+    let (video_send, video_out) = asynchronous::channel(VIDEO_OUT_QUEUE);
     let ice_overflow = Arc::new(AtomicU64::new(0));
 
     let from_ice = tokio::spawn(read_ice(
@@ -752,7 +755,12 @@ async fn establish(
         raw_in,
         ice_overflow.clone(),
     ));
-    let to_ice = tokio::spawn(write_ice(path.connection().clone(), quic_out, raw_out));
+    let to_ice = tokio::spawn(write_ice(
+        path.connection().clone(),
+        quic_out,
+        priority_out,
+        video_out,
+    ));
     let socket = quic::Socket::new(path.local(), path.peer(), quic_send, quic_recv);
 
     let setup = async {
@@ -799,7 +807,8 @@ async fn establish(
             sender,
             receiver,
             raw_recv,
-            raw_send,
+            priority_send,
+            video_send,
         )
         .await
         .map_err(|e| format!("start forwarders: {e}"))?;
@@ -872,10 +881,12 @@ const MAX_NETWORK_UNREACHABLE_DURATION: Duration = Duration::from_secs(5);
 async fn write_ice(
     connection: Arc<dyn Conn + Send + Sync>,
     mut quic_out: asynchronous::Receiver<Vec<u8>>,
-    mut raw_out: asynchronous::Receiver<Vec<u8>>,
+    mut priority_out: asynchronous::Receiver<Vec<u8>>,
+    mut video_out: asynchronous::Receiver<Vec<u8>>,
 ) -> Option<String> {
     let mut unreachable_since: Option<Instant> = None;
-    let mut raw_open = true;
+    let mut priority_open = true;
+    let mut video_open = true;
     loop {
         let packet = tokio::select! {
             biased;
@@ -883,10 +894,17 @@ async fn write_ice(
                 Some(p) => p,
                 None => return None,
             },
-            packet = raw_out.recv(), if raw_open => match packet {
+            packet = priority_out.recv(), if priority_open => match packet {
                 Some(p) => p,
                 None => {
-                    raw_open = false;
+                    priority_open = false;
+                    continue;
+                }
+            },
+            packet = video_out.recv(), if video_open => match packet {
+                Some(p) => p,
+                None => {
+                    video_open = false;
                     continue;
                 }
             },
@@ -1159,5 +1177,74 @@ mod tests {
         host_session.stop();
         sig_stop.store(true, Ordering::Release);
         let _ = sig_thread.join();
+    }
+
+    #[test]
+    fn write_ice_prioritizes_control_and_audio_ahead_of_video_burst() {
+        struct RecordingConn(Arc<Mutex<Vec<Vec<u8>>>>);
+
+        #[async_trait::async_trait]
+        impl Conn for RecordingConn {
+            async fn connect(&self, _addr: SocketAddr) -> webrtc_util::Result<()> {
+                Ok(())
+            }
+            async fn recv(&self, _buf: &mut [u8]) -> webrtc_util::Result<usize> {
+                Ok(0)
+            }
+            async fn recv_from(&self, _buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
+                Ok((0, "127.0.0.1:0".parse().unwrap()))
+            }
+            async fn send(&self, buf: &[u8]) -> webrtc_util::Result<usize> {
+                self.0.lock().unwrap().push(buf.to_vec());
+                Ok(buf.len())
+            }
+            async fn send_to(&self, buf: &[u8], _target: SocketAddr) -> webrtc_util::Result<usize> {
+                self.send(buf).await
+            }
+            fn local_addr(&self) -> webrtc_util::Result<SocketAddr> {
+                Ok("127.0.0.1:0".parse().unwrap())
+            }
+            fn remote_addr(&self) -> Option<SocketAddr> {
+                None
+            }
+            async fn close(&self) -> webrtc_util::Result<()> {
+                Ok(())
+            }
+            fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+                self
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let conn: Arc<dyn Conn + Send + Sync> = Arc::new(RecordingConn(sent.clone()));
+            let (quic_tx, quic_rx) = asynchronous::channel(8);
+            let (priority_tx, priority_rx) = asynchronous::channel(8);
+            let (video_tx, video_rx) = asynchronous::channel(8);
+
+            // Pre-fill video, priority, and quic queues before write_ice drains them.
+            video_tx.try_send(b"video-1".to_vec()).unwrap();
+            video_tx.try_send(b"video-2".to_vec()).unwrap();
+            priority_tx.try_send(b"enet-rtt".to_vec()).unwrap();
+            quic_tx.try_send(b"quic-ctrl".to_vec()).unwrap();
+            drop(video_tx);
+            drop(priority_tx);
+            // Closing quic_tx terminates write_ice after draining pending packets.
+            let handle = tokio::spawn(write_ice(conn, quic_rx, priority_rx, video_rx));
+            tokio::task::yield_now().await;
+            drop(quic_tx);
+            assert_eq!(handle.await.unwrap(), None);
+
+            let observed = sent.lock().unwrap();
+            assert_eq!(observed.len(), 4);
+            assert_eq!(observed[0], b"quic-ctrl");
+            assert_eq!(observed[1], b"enet-rtt");
+            assert_eq!(observed[2], b"video-1");
+            assert_eq!(observed[3], b"video-2");
+        });
     }
 }

@@ -396,6 +396,13 @@ impl Encoder {
         }
     }
 
+    fn apply_rate_params(config: &mut NV_ENC_CONFIG, bps: u32, vbv: u32) {
+        config.rcParams.averageBitRate = bps;
+        config.rcParams.maxBitRate = bps;
+        config.rcParams.vbvBufferSize = vbv;
+        config.rcParams.vbvInitialDelay = vbv;
+    }
+
     pub fn set_rate(&mut self, change: RateChange) -> bool {
         let rc = self.config.rcParams;
         self.controller.change_rate(
@@ -405,16 +412,24 @@ impl Encoder {
             true,
             |bps, vbv| unsafe {
                 let mut next = self.config;
-                next.rcParams.averageBitRate = bps;
-                next.rcParams.maxBitRate = bps;
-                next.rcParams.vbvBufferSize = vbv;
-                let mut args: NV_ENC_RECONFIGURE_PARAMS = std::mem::zeroed();
-                args.version = self.version.reconfigure_params_ver();
-                args.reInitEncodeParams = self.init;
-                args.reInitEncodeParams.encodeConfig = &mut next;
-                args.set_resetEncoder(1);
-                args.set_forceIDR(1);
-                let status = (self.api.nvEncReconfigureEncoder.unwrap())(self.session, &mut args);
+                Self::apply_rate_params(&mut next, bps, vbv);
+                let mut reconfigure = |reset_idr: bool| {
+                    let mut args: NV_ENC_RECONFIGURE_PARAMS = std::mem::zeroed();
+                    args.version = self.version.reconfigure_params_ver();
+                    args.reInitEncodeParams = self.init;
+                    args.reInitEncodeParams.encodeConfig = &mut next;
+                    if reset_idr {
+                        args.set_resetEncoder(1);
+                        args.set_forceIDR(1);
+                    }
+                    (self.api.nvEncReconfigureEncoder.unwrap())(self.session, &mut args)
+                };
+                // Apply live bitrate/VBV changes seamlessly without forcing an IDR burst
+                // during congestion; fall back to reset+IDR only if the driver declines.
+                let mut status = reconfigure(false);
+                if status != NVENCSTATUS::SUCCESS {
+                    status = reconfigure(true);
+                }
                 if status != NVENCSTATUS::SUCCESS {
                     eprintln!("NVENC reconfigure declined: {}", status.0);
                     return false;
@@ -612,5 +627,21 @@ mod tuning_tests {
             ),
             Some(NV_ENC_SPLIT_AUTO_FORCED_MODE),
         );
+    }
+
+    #[test]
+    fn rate_reconfigure_keeps_vbv_initial_delay_within_vbv_buffer_size() {
+        let mut config: NV_ENC_CONFIG = unsafe { std::mem::zeroed() };
+        Encoder::apply_rate_params(&mut config, 60_000_000, 1_500_000);
+        assert_eq!(config.rcParams.averageBitRate, 60_000_000);
+        assert_eq!(config.rcParams.maxBitRate, 60_000_000);
+        assert_eq!(config.rcParams.vbvBufferSize, 1_500_000);
+        assert_eq!(config.rcParams.vbvInitialDelay, 1_500_000);
+
+        Encoder::apply_rate_params(&mut config, 10_000_000, 250_000);
+        assert_eq!(config.rcParams.averageBitRate, 10_000_000);
+        assert_eq!(config.rcParams.maxBitRate, 10_000_000);
+        assert_eq!(config.rcParams.vbvBufferSize, 250_000);
+        assert_eq!(config.rcParams.vbvInitialDelay, 250_000);
     }
 }

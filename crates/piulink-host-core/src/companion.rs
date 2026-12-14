@@ -9,9 +9,10 @@ use crate::access_authority::DeviceAccessAuthority;
 use crate::clipboard::{get_clipboard_text, set_clipboard_text};
 use crate::display_topology::{
     activate_exclusive_display, active_session_output_keys, apply_display_selection,
-    capture_desktop_mode, disable_display, enter_super_screen_with_preexisting, exit_super_screen,
-    get_display_scale, has_available_mttvdd_target, has_available_virtual_target,
-    resize_display_mode, should_teardown_virtual_on_super_screen_exit, validate_selection_request,
+    capture_desktop_mode, disable_display, enter_super_screen_with_preexisting,
+    finalize_physical_return, get_display_scale, has_available_mttvdd_target,
+    has_available_virtual_target, prepare_physical_return, resize_display_mode,
+    should_teardown_virtual_on_super_screen_exit, validate_selection_request,
     DisplaySelectionRequest, MANAGED_VIRTUAL_DISPLAY_ID,
 };
 use crate::file_transfer::{FileTransferManager, FileTransferPairResponse};
@@ -1740,7 +1741,7 @@ fn handle_http_request<S: Read + Write>(
                         || capture_key_hex(&d.windows_name).eq_ignore_ascii_case(k)
                 })
             });
-            let active_display = target_by_key
+            let mut active_display = target_by_key
                 .or_else(|| {
                     selected_now.as_deref().and_then(|sel| {
                         displays_now.iter().find(|d| {
@@ -1940,28 +1941,108 @@ fn handle_http_request<S: Read + Write>(
                             );
                         }
                     }
+                    if !has_available_mttvdd_target() && inspect_vdd(None).enabled {
+                        let _ = set_vdd_monitor_count(1);
+                    }
+                    if !has_available_mttvdd_target() {
+                        for _ in 0..15 {
+                            std::thread::sleep(Duration::from_millis(100));
+                            if has_available_mttvdd_target() {
+                                break;
+                            }
+                        }
+                    }
                     *ctx.virtual_extension_active
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = true;
                 }
                 "close-virtual-extension" => {
+                    let pending_before_close =
+                        ctx.recovery.as_ref().and_then(|r| r.load_pending());
+                    let currently_capturing_virtual =
+                        active_display.as_ref().is_some_and(|d| d.is_virtual);
+                    let has_active_physical = displays_now.iter().any(|d| !d.is_virtual);
+
+                    // 3-step zero-disconnect order when capture is on the virtual display
+                    // or no physical display is currently active:
+                    // 1. Wake physical display(s) WHILE keeping virtual display alive; pick physical target.
+                    // 2. Live hot-switch capture onto the physical display FIRST.
+                    // 3. ONLY AFTER live_switch_capture succeeds, detach/disable virtual display.
+                    if currently_capturing_virtual || !has_active_physical {
+                        let outcome = match prepare_physical_return(
+                            None,
+                            None,
+                            None,
+                            None,
+                            ctx.recovery.as_ref(),
+                        ) {
+                            Ok(o) => o,
+                            Err(err) => {
+                                return write_json_response(
+                                    reader.into_inner(),
+                                    409,
+                                    &serde_json::json!({
+                                        "error": "output_restore_pending",
+                                        "detail": err.to_string(),
+                                    }),
+                                );
+                            }
+                        };
+                        if let Some(fp) = peer_fp {
+                            match live_switch_capture_with_retry(
+                                host_fp,
+                                &cmd.session_id,
+                                fp,
+                                &outcome.active_display_id,
+                                Some((outcome.width, outcome.height, outcome.fps)),
+                            ) {
+                                Ok(v) => encoded_video = Some(v),
+                                Err(err) => {
+                                    if err.to_string().contains("failed with HTTP")
+                                        || crate::stream_admin::get_stream_state(host_fp).is_ok()
+                                    {
+                                        return write_json_response(
+                                            reader.into_inner(),
+                                            409,
+                                            &serde_json::json!({
+                                                "error": "outputs_changed",
+                                                "detail": err.to_string(),
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        *ctx.selected_display_id
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some(outcome.active_display_id.clone());
+                        active_display = outcome
+                            .displays
+                            .iter()
+                            .find(|d| {
+                                d.device_id == outcome.active_display_id
+                                    || d.windows_name == outcome.windows_name
+                            })
+                            .cloned();
+                        active_override = Some((outcome.width, outcome.height, outcome.fps));
+                    }
+
                     *ctx.virtual_extension_active
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = false;
-                    let via_admin =
-                        crate::stream_admin::virtual_display_disable(host_fp).is_ok();
-                    if !via_admin {
-                        let vdd = inspect_vdd(None);
-                        let should_disable = ctx
-                            .recovery
-                            .as_ref()
-                            .and_then(|r| r.load_pending())
-                            .and_then(|e| e.vdd_initially_enabled)
-                            .is_none_or(|initially| !initially);
-                        if vdd.installed && vdd.enabled && should_disable {
-                            let _ = set_vdd_enabled(false);
-                        }
-                    }
+                    *ctx.exclusive_display
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = false;
+                    *ctx.super_screen_virtual_preexisting
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = false;
+                    finalize_physical_return(
+                        host_fp,
+                        true,
+                        pending_before_close.as_ref(),
+                        ctx.recovery.as_ref(),
+                    );
                 }
                 "enter-super-screen" => {
                     let virtual_was_preexisting = detect_preexisting_virtual_display(
@@ -1991,12 +2072,37 @@ fn handle_http_request<S: Read + Write>(
                             let _ = set_vdd_enabled(true);
                         }
                     }
+                    if !has_available_mttvdd_target() && inspect_vdd(None).enabled {
+                        let _ = set_vdd_monitor_count(1);
+                    }
                     // Wait briefly for Windows to attach the newly enabled MttVDD virtual display.
                     if !has_available_mttvdd_target() {
                         for _ in 0..30 {
                             std::thread::sleep(Duration::from_millis(100));
                             if has_available_mttvdd_target() {
                                 break;
+                            }
+                        }
+                    }
+                    // Pre-switch live capture to the MttVDD virtual display BEFORE turning off
+                    // physical monitors so DXGI never loses its active output mid-switch.
+                    if let Some(fp) = peer_fp {
+                        if let Some(pre_virt) = enumerate_displays()
+                            .into_iter()
+                            .find(|d| d.is_virtual)
+                        {
+                            let pre_mode = match (cmd.width, cmd.height) {
+                                (Some(w), Some(h)) => Some((w, h, cmd.fps.unwrap_or(pre_virt.refresh_rate.max(60)))),
+                                _ => None,
+                            };
+                            if let Ok(v) = live_switch_capture_with_retry(
+                                host_fp,
+                                &cmd.session_id,
+                                fp,
+                                &pre_virt.device_id,
+                                pre_mode,
+                            ) {
+                                encoded_video = Some(v);
                             }
                         }
                     }
@@ -2016,26 +2122,24 @@ fn handle_http_request<S: Read + Write>(
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner()) =
                                 Some(outcome.active_display_id.clone());
+                            active_display = outcome
+                                .displays
+                                .iter()
+                                .find(|d| {
+                                    d.device_id == outcome.active_display_id
+                                        || d.windows_name == outcome.windows_name
+                                })
+                                .cloned();
                             active_override =
                                 Some((outcome.width, outcome.height, outcome.fps));
                             if let Some(fp) = peer_fp {
-                                let mut switch_res = Err(anyhow::anyhow!("not_attempted"));
-                                for attempt in 0..10 {
-                                    if attempt > 0 {
-                                        std::thread::sleep(Duration::from_millis(200));
-                                    }
-                                    switch_res = crate::stream_admin::live_switch_capture(
-                                        host_fp,
-                                        &cmd.session_id,
-                                        fp,
-                                        &outcome.active_display_id,
-                                        Some((outcome.width, outcome.height, outcome.fps)),
-                                    );
-                                    if switch_res.is_ok() {
-                                        break;
-                                    }
-                                }
-                                match switch_res {
+                                match live_switch_capture_with_retry(
+                                    host_fp,
+                                    &cmd.session_id,
+                                    fp,
+                                    &outcome.active_display_id,
+                                    Some((outcome.width, outcome.height, outcome.fps)),
+                                ) {
                                     Ok(v) => encoded_video = Some(v),
                                     Err(err) => {
                                         if err.to_string().contains("failed with HTTP")
@@ -2072,7 +2176,9 @@ fn handle_http_request<S: Read + Write>(
                         .super_screen_virtual_preexisting
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    match exit_super_screen(
+                    // 3-step zero-disconnect order:
+                    // 1. Activate physical display(s) WHILE keeping virtual display alive; pick physical target.
+                    match prepare_physical_return(
                         cmd.key.as_deref(),
                         cmd.width,
                         cmd.height,
@@ -2080,26 +2186,10 @@ fn handle_http_request<S: Read + Write>(
                         ctx.recovery.as_ref(),
                     ) {
                         Ok(outcome) => {
-                            *ctx.exclusive_display
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = false;
-                            *ctx.super_screen_virtual_preexisting
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = false;
-                            *ctx.selected_display_id
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) =
-                                Some(outcome.active_display_id.clone());
-                            active_override =
-                                Some((outcome.width, outcome.height, outcome.fps));
-                            if should_teardown_virtual_on_super_screen_exit(
-                                virtual_was_preexisting,
-                                pending_before_exit.as_ref(),
-                            ) {
-                                let _ = crate::stream_admin::virtual_display_disable(host_fp);
-                            }
+                            // 2. Live hot-switch capture onto the physical display FIRST
+                            //    (with brief retry while DXGI enumerates newly woken outputs).
                             if let Some(fp) = peer_fp {
-                                match crate::stream_admin::live_switch_capture(
+                                match live_switch_capture_with_retry(
                                     host_fp,
                                     &cmd.session_id,
                                     fp,
@@ -2122,6 +2212,43 @@ fn handle_http_request<S: Read + Write>(
                                         }
                                     }
                                 }
+                            }
+                            // 3. ONLY AFTER live_switch_capture succeeds, detach/disable virtual
+                            //    display (unless preexisting) and restore saved primary/DPI scales.
+                            *ctx.exclusive_display
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = false;
+                            *ctx.super_screen_virtual_preexisting
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = false;
+                            *ctx.selected_display_id
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) =
+                                Some(outcome.active_display_id.clone());
+                            active_display = outcome
+                                .displays
+                                .iter()
+                                .find(|d| {
+                                    d.device_id == outcome.active_display_id
+                                        || d.windows_name == outcome.windows_name
+                                })
+                                .cloned();
+                            active_override =
+                                Some((outcome.width, outcome.height, outcome.fps));
+                            let teardown_virtual = should_teardown_virtual_on_super_screen_exit(
+                                virtual_was_preexisting,
+                                pending_before_exit.as_ref(),
+                            );
+                            finalize_physical_return(
+                                host_fp,
+                                teardown_virtual,
+                                pending_before_exit.as_ref(),
+                                ctx.recovery.as_ref(),
+                            );
+                            if teardown_virtual {
+                                *ctx.virtual_extension_active
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = false;
                             }
                         }
                         Err(err) => {
@@ -2316,11 +2443,23 @@ fn handle_http_request<S: Read + Write>(
                 .map(|(w, h, f)| serde_json::json!({ "width": w, "height": h, "fps": f }));
 
             let vdd_managed = inv.managed_virtual_display.is_some();
+            let super_screen_now = *ctx
+                .exclusive_display
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                || ctx
+                    .recovery
+                    .as_ref()
+                    .and_then(|r| r.load_pending())
+                    .is_some_and(|e| e.super_screen_active);
             let virtual_ext_active = *ctx
                 .virtual_extension_active
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                || updated_displays.iter().any(|d| d.is_virtual && !capture_disp.is_some_and(|c| c.windows_name == d.windows_name));
+                || (!super_screen_now && updated_displays.iter().any(|d| d.is_virtual))
+                || updated_displays
+                    .iter()
+                    .any(|d| d.is_virtual && !capture_disp.is_some_and(|c| c.windows_name == d.windows_name));
 
             let mut resp = serde_json::json!({
                 "status": "accepted",
@@ -2953,6 +3092,39 @@ pub fn enumerate_displays() -> Vec<CompanionDisplay> {
 fn wide_buf_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len]).trim().to_string()
+}
+
+fn live_switch_capture_with_retry(
+    host_fp: Option<&str>,
+    session_id: &str,
+    peer_fp: &str,
+    output_id: &str,
+    desired: Option<(u32, u32, u32)>,
+) -> Result<(u32, u32, u32)> {
+    let mut last_err = anyhow::anyhow!("not_attempted");
+    for attempt in 0..10 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        match crate::stream_admin::live_switch_capture(
+            host_fp,
+            session_id,
+            peer_fp,
+            output_id,
+            desired,
+        ) {
+            Ok(v) => return Ok(v),
+            Err(err) => {
+                let retryable = err.to_string().contains("failed with HTTP")
+                    || crate::stream_admin::get_stream_state(host_fp).is_ok();
+                last_err = err;
+                if !retryable {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err)
 }
 
 #[cfg(windows)]

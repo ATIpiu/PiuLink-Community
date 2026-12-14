@@ -11,12 +11,21 @@ use std::{
     sync::Arc,
 };
 
+pub const MEDIA_UDP_SOCKET_BUFFER_BYTES: usize = 4 << 20;
+
+pub fn tune_udp_media_buffers(sock: &tokio::net::UdpSocket) {
+    let sock_ref = socket2::SockRef::from(sock);
+    let _ = sock_ref.set_recv_buffer_size(MEDIA_UDP_SOCKET_BUFFER_BYTES);
+    let _ = sock_ref.set_send_buffer_size(MEDIA_UDP_SOCKET_BUFFER_BYTES);
+}
+
 #[async_trait::async_trait]
 pub trait UdpSocketLike: Send + Sync + 'static {
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize>;
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)>;
     fn local_addr(&self) -> io::Result<SocketAddr>;
     fn set_ttl_v4(&self, ttl: u32) -> io::Result<()>;
+    fn tune_media_buffers(&self) {}
 }
 
 pub struct OsUdpSocket(pub tokio::net::UdpSocket);
@@ -47,6 +56,10 @@ impl UdpSocketLike for OsUdpSocket {
         } else {
             Ok(())
         }
+    }
+
+    fn tune_media_buffers(&self) {
+        tune_udp_media_buffers(&self.0);
     }
 }
 

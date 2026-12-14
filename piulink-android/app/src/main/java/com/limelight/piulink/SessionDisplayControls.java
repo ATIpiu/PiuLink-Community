@@ -395,13 +395,13 @@ public final class SessionDisplayControls {
         if (!active && !virtualExtension.optBoolean("available")) return;
 
         boolean capture = virtualExtension.optBoolean("capture");
+        boolean isClosing = active || capture;
         String title = activity.getString(R.string.stream_virtual_extension);
-        String detail = activity.getString(capture ? R.string.stream_virtual_extension_move_to_physical
-                : R.string.stream_virtual_extension_explained);
-        Runnable toggle = capture ? null : () -> request(active ? "close-virtual-extension" : "extend-virtual", null, -1,
-                activity.getString(active ? R.string.stream_virtual_extension_closing
+        String detail = activity.getString(R.string.stream_virtual_extension_explained);
+        Runnable toggle = () -> request(isClosing ? "close-virtual-extension" : "extend-virtual", null, -1,
+                activity.getString(isClosing ? R.string.stream_virtual_extension_closing
                         : R.string.stream_virtual_extension_opening));
-        addScreenRow(title, detail, null, capture, active ? R.string.stream_virtual_extension_close
+        addScreenRow(title, detail, null, capture, isClosing ? R.string.stream_virtual_extension_close
                 : R.string.stream_virtual_extension_open, toggle, false);
 
         if (!active || capture) return;
@@ -626,6 +626,8 @@ public final class SessionDisplayControls {
             DisplayInventoryClient.Mode mode, Runnable fallbackUnsupported) {
         boolean resizing = "resize-display-stream".equals(action) || "resize-stream".equals(action);
         boolean switchingSuper = "enter-super-screen".equals(action) || "exit-super-screen".equals(action);
+        boolean closingVirtual = "close-virtual-extension".equals(action);
+        boolean hadVirtualCapture = virtualExtension != null && virtualExtension.optBoolean("capture");
         String revision = resizing
                 ? com.limelight.preferences.PreferenceConfiguration.displaySettingsRevision(activity) : null;
         if (requesting || !visible()) return;
@@ -673,6 +675,17 @@ public final class SessionDisplayControls {
                             streamMode.superScreenSwitched(enabledSuper, switched.width, switched.height, switched.fps);
                         }
                     });
+                } else if (closingVirtual && hadVirtualCapture) {
+                    try {
+                        DisplayInventoryClient.Mode switched = DisplayInventoryClient.confirmedSessionSwitchMode(result, false);
+                        activity.runOnUiThread(() -> {
+                            if (!activity.isFinishing() && !activity.isDestroyed()) {
+                                streamMode.superScreenSwitched(false, switched.width, switched.height, switched.fps);
+                            }
+                        });
+                    } catch (DisplayInventoryClient.SessionError ignored) {
+                        // Capture may already have been on a physical display with no mode change.
+                    }
                 } else if (resizing) {
                     boolean virtual = isVirtualDesktopResult(result, key);
                     DisplayInventoryClient.Mode desktop = DisplayInventoryClient.confirmedDesktopMode(result, key, mode,

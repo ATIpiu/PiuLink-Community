@@ -1309,6 +1309,9 @@ pub fn set_vdd_monitor_count(target_count: u32) -> Result<()> {
         if get_vdd_monitor_count() == Some(target_count) {
             return Ok(());
         }
+        if target_count == 0 && !crate::display_topology::has_available_mttvdd_target() {
+            return Ok(());
+        }
     }
     Ok(())
 }

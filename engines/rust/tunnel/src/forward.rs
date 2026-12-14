@@ -20,6 +20,7 @@ use tokio::{
 const STREAM_ERROR: VarInt = VarInt::from_u32(0x5049);
 const MAX_ACTIVE_STREAMS: usize = 64;
 const TCP_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+const VIDEO_UDP_PORT: u16 = 48998;
 
 pub struct StartedForwarders {
     pub file_transfer_port: u16,
@@ -31,6 +32,7 @@ struct SourceUdpProxy {
     client: Mutex<Option<SocketAddr>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn start_forwarders(
     cfg: &Config,
     connection: &Connection,
@@ -38,7 +40,8 @@ pub async fn start_forwarders(
     sender: raw::Sender,
     receiver: raw::Receiver,
     raw_in: mpsc::Receiver<Vec<u8>>,
-    raw_out: mpsc::Sender<Vec<u8>>,
+    priority_out: mpsc::Sender<Vec<u8>>,
+    video_out: mpsc::Sender<Vec<u8>>,
 ) -> io::Result<StartedForwarders> {
     let listen_ip: IpAddr = cfg
         .listen_host
@@ -135,11 +138,16 @@ pub async fn start_forwarders(
 
             let sender = Arc::new(sender);
             for (&port, proxy) in &udp_proxies {
+                let out = if port == VIDEO_UDP_PORT {
+                    video_out.clone()
+                } else {
+                    priority_out.clone()
+                };
                 tokio::spawn(read_source_udp(
                     port,
                     proxy.clone(),
                     sender.clone(),
-                    raw_out.clone(),
+                    out,
                 ));
             }
             tokio::spawn(write_source_udp(udp_proxies, receiver, raw_in));
@@ -197,11 +205,16 @@ pub async fn start_forwarders(
 
             let sender = Arc::new(sender);
             for (&port, sock) in &host_udp {
+                let out = if port == VIDEO_UDP_PORT {
+                    video_out.clone()
+                } else {
+                    priority_out.clone()
+                };
                 tokio::spawn(read_host_udp(
                     port,
                     sock.clone(),
                     sender.clone(),
-                    raw_out.clone(),
+                    out,
                 ));
             }
             tokio::spawn(write_host_udp(host_udp, receiver, raw_in));

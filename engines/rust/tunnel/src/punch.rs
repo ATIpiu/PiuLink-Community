@@ -535,6 +535,7 @@ pub async fn rendezvous_v3_with_deps(
             if local.is_ipv4() {
                 sock.set_ttl_v4(64).map_err(|e| format!("restore data socket TTL: {e}"))?;
             }
+            sock.tune_media_buffers();
             let conn = Arc::new(PunchedConn {
                 sock,
                 local,
@@ -2580,17 +2581,19 @@ mod tests {
         let (s_qsend, s_qout) = asynchronous::channel(64);
         let (s_rin, _s_rrecv) = asynchronous::channel(64);
         let (_s_rsend, s_rout) = asynchronous::channel(64);
+        let (_s_vsend, s_vout) = asynchronous::channel(64);
 
         let (h_qin, h_qrecv) = asynchronous::channel(64);
         let (h_qsend, h_qout) = asynchronous::channel(64);
         let (h_rin, _h_rrecv) = asynchronous::channel(64);
         let (_h_rsend, h_rout) = asynchronous::channel(64);
+        let (_h_vsend, h_vout) = asynchronous::channel(64);
 
         let ov = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let s_r = tokio::spawn(crate::read_ice(sp.connection.clone(), s_qin, s_rin, ov.clone()));
-        let s_w = tokio::spawn(crate::write_ice(sp.connection.clone(), s_qout, s_rout));
+        let s_w = tokio::spawn(crate::write_ice(sp.connection.clone(), s_qout, s_rout, s_vout));
         let h_r = tokio::spawn(crate::read_ice(hp.connection.clone(), h_qin, h_rin, ov));
-        let h_w = tokio::spawn(crate::write_ice(hp.connection.clone(), h_qout, h_rout));
+        let h_w = tokio::spawn(crate::write_ice(hp.connection.clone(), h_qout, h_rout, h_vout));
 
         let s_sock = quic::Socket::new(sp.local, sp.peer, s_qsend, s_qrecv);
         let h_sock = quic::Socket::new(hp.local, hp.peer, h_qsend, h_qrecv);

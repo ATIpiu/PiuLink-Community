@@ -8,6 +8,7 @@ use crate::companion::{enumerate_displays, CompanionDisplay};
 use crate::recovery::{DisplayRecoveryEntry, DisplayRecoveryJournal, WindowPlacementRecord};
 use crate::virtual_devices::{
     ensure_vdd_curated_settings, ensure_vdd_custom_mode, inspect_vdd, set_vdd_enabled,
+    set_vdd_monitor_count,
 };
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -150,36 +151,26 @@ pub fn select_closest_refresh_mode(
         })
 }
 
-/// Restores saved physical displays, DPI scales, MttVDD state, and window placements
-/// from a pending `DisplayRecoveryEntry`. Returns `(restored_window_count, physical_restored)`.
-pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> (usize, bool) {
+/// Restores saved primary monitor, per-monitor DPI scales, and window placements
+/// from a `DisplayRecoveryEntry` after physical displays are online.
+/// Returns `(restored_window_count, primary_restored)`.
+pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usize, bool) {
     #[cfg(windows)]
     {
-        let mut physical_restored = restore_available_physical_displays();
-        if !entry.virtual_was_preexisting
-            && entry.vdd_initially_enabled == Some(false)
-            && has_known_physical_display()
-        {
-            if crate::stream_admin::virtual_display_disable(None).is_err() {
-                let _ = set_vdd_enabled(false);
-            }
-            // Wait for Windows PnP topology reload after disabling MttVDD before restoring primary & DPI scales.
-            std::thread::sleep(std::time::Duration::from_millis(600));
-        } else if physical_restored {
-            std::thread::sleep(std::time::Duration::from_millis(350));
-        }
-
+        let mut primary_restored = false;
         // Restore the exact original primary monitor by immutable hardware monitor_device_path
         // (immune to \\.\DISPLAY1 <-> \\.\DISPLAY2 swaps when a shared 4K monitor switches to Mac/KVM).
         if let Some(ref primary_path) = entry.primary_monitor_path {
-            if let Some(current_win_name) = win32_dc::windows_name_for_monitor_path_impl(primary_path) {
+            if let Some(current_win_name) =
+                win32_dc::windows_name_for_monitor_path_impl(primary_path)
+            {
                 if set_primary_by_windows_name_impl(&current_win_name) {
-                    physical_restored = true;
+                    primary_restored = true;
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
             }
-        } else if !physical_restored && !entry.physical_displays.is_empty() {
-            physical_restored = restore_physical_primary_impl(&entry.physical_displays);
+        } else if !entry.physical_displays.is_empty() {
+            primary_restored = restore_physical_primary_impl(&entry.physical_displays);
         }
 
         // Restore per-monitor DPI scales using immutable hardware monitor_device_path first
@@ -212,7 +203,43 @@ pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> (usize, bool)
             }
         }
         let restored_windows = restore_windows_impl(&entry.window_placements);
-        (restored_windows, physical_restored)
+        (restored_windows, primary_restored)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        (0, false)
+    }
+}
+
+/// Restores saved physical displays, DPI scales, MttVDD state, and window placements
+/// from a pending `DisplayRecoveryEntry`. Returns `(restored_window_count, physical_restored)`.
+pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> (usize, bool) {
+    #[cfg(windows)]
+    {
+        let physical_restored = restore_available_physical_displays();
+        if !entry.virtual_was_preexisting
+            && entry.vdd_initially_enabled == Some(false)
+            && has_known_physical_display()
+        {
+            let via_admin = crate::stream_admin::virtual_display_disable(None).is_ok();
+            if !via_admin || has_available_mttvdd_target() {
+                let _ = set_vdd_monitor_count(0);
+            }
+            if has_known_physical_display()
+                && inspect_vdd(None).enabled
+                && has_available_mttvdd_target()
+            {
+                let _ = set_vdd_enabled(false);
+            }
+            // Wait for Windows PnP topology reload after disabling MttVDD before restoring primary & DPI scales.
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        } else if physical_restored {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+        }
+
+        let (restored_windows, primary_restored) = restore_primary_scales_and_windows(entry);
+        (restored_windows, physical_restored || primary_restored)
     }
     #[cfg(not(windows))]
     {
@@ -325,8 +352,12 @@ pub fn apply_display_selection(
         if let (Some(w), Some(h)) = (req.width, req.height) {
             let _ = ensure_vdd_custom_mode(w, h, req.refresh_rate);
         }
-        if !has_available_mttvdd_target() && !vdd_before.enabled {
-            let _ = set_vdd_enabled(true);
+        if !has_available_mttvdd_target() {
+            if !vdd_before.enabled {
+                let _ = set_vdd_enabled(true);
+            } else {
+                let _ = set_vdd_monitor_count(1);
+            }
             for _ in 0..20 {
                 if has_available_mttvdd_target() {
                     break;
@@ -995,6 +1026,87 @@ pub fn restore_available_physical_displays() -> bool {
     }
 }
 
+/// Activates all available physical displays via `SetDisplayConfig` WHILE keeping
+/// currently active virtual display path(s) attached so active DXGI capture never
+/// drops before `live_switch_capture` migrates to the physical output.
+pub fn activate_physical_displays_keeping_virtual() -> bool {
+    #[cfg(windows)]
+    {
+        win32_dc::activate_physical_displays_keeping_virtual_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Resolves an immutable hardware `monitor_device_path` to its current Windows GDI
+/// display name (`\\.\DISPLAYx`).
+pub fn windows_name_for_monitor_path(monitor_path: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        win32_dc::windows_name_for_monitor_path_impl(monitor_path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = monitor_path;
+        None
+    }
+}
+
+/// Picks the best active physical display target from `displays`, NEVER returning a virtual display.
+pub fn select_physical_target(
+    displays: &[CompanionDisplay],
+    target_physical_id: Option<&str>,
+    preferred_primary_windows_name: Option<&str>,
+    saved_physical_names: &[String],
+) -> Option<CompanionDisplay> {
+    let physical: Vec<&CompanionDisplay> = displays.iter().filter(|d| !d.is_virtual).collect();
+    if physical.is_empty() {
+        return None;
+    }
+
+    if let Some(id) = target_physical_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = physical.iter().find(|d| {
+            d.device_id.eq_ignore_ascii_case(id)
+                || d.windows_name.eq_ignore_ascii_case(id)
+                || d.name.eq_ignore_ascii_case(id)
+                || d.session_output_key
+                    .as_deref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case(id))
+        }) {
+            return Some((*found).clone());
+        }
+    }
+
+    if let Some(primary_win) = preferred_primary_windows_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(found) = physical
+            .iter()
+            .find(|d| d.windows_name.eq_ignore_ascii_case(primary_win))
+        {
+            return Some((*found).clone());
+        }
+    }
+
+    for saved_name in saved_physical_names {
+        if let Some(found) = physical
+            .iter()
+            .find(|d| d.windows_name.eq_ignore_ascii_case(saved_name))
+        {
+            return Some((*found).clone());
+        }
+    }
+
+    physical
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| physical.first())
+        .map(|d| (*d).clone())
+}
+
 /// Returns `(windows_name, output_key)` pairs for all active DisplayConfig paths.
 pub fn active_session_output_keys() -> Vec<(String, String)> {
     #[cfg(windows)]
@@ -1137,18 +1249,31 @@ pub fn enter_super_screen_with_preexisting(
 
     if let Some(j) = journal {
         if j.load_pending().is_none() {
-            let physical: Vec<String> = displays_before
+            let mut physical_displays_sorted: Vec<&CompanionDisplay> =
+                displays_before.iter().filter(|d| !d.is_virtual).collect();
+            physical_displays_sorted.sort_by_key(|d| !d.is_primary);
+            let physical: Vec<String> = physical_displays_sorted
                 .iter()
-                .filter(|d| !d.is_virtual)
                 .map(|d| d.windows_name.clone())
                 .collect();
             let placements = capture_window_placements();
             let scales: Vec<(String, u32)> = displays_before
                 .iter()
-                .filter(|d| !d.windows_name.is_empty())
+                .filter(|d| !d.is_virtual && !d.windows_name.is_empty())
                 .filter_map(|d| get_display_scale(&d.windows_name).map(|s| (d.windows_name.clone(), s.current_percent)))
                 .collect();
-            let _ = j.begin_session_with_details(
+            #[cfg(windows)]
+            let (primary_monitor_path, monitor_scales) = {
+                let primary_win = physical_displays_sorted
+                    .iter()
+                    .find(|d| d.is_primary)
+                    .map(|d| d.windows_name.as_str());
+                win32_dc::capture_hardware_monitor_scales_impl(primary_win)
+            };
+            #[cfg(not(windows))]
+            let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
+                (None, Vec::new());
+            let _ = j.begin_session_with_hardware_details(
                 physical,
                 true,
                 placements,
@@ -1159,6 +1284,8 @@ pub fn enter_super_screen_with_preexisting(
                 },
                 scales,
                 true,
+                primary_monitor_path,
+                monitor_scales,
             );
         }
     }
@@ -1168,8 +1295,12 @@ pub fn enter_super_screen_with_preexisting(
         let _ = ensure_vdd_custom_mode(w, h, fps);
     }
 
-    if vdd_before.installed && !vdd_before.enabled {
-        set_vdd_enabled(true)?;
+    if vdd_before.installed && !has_available_mttvdd_target() {
+        if !vdd_before.enabled {
+            set_vdd_enabled(true)?;
+        } else {
+            let _ = set_vdd_monitor_count(1);
+        }
         for _ in 0..12 {
             if has_available_virtual_target() {
                 break;
@@ -1235,7 +1366,125 @@ pub fn enter_super_screen_with_preexisting(
     })
 }
 
-/// Exits Super Screen:
+/// Step 1 of zero-disconnect physical return:
+/// 1. Activates available physical display(s) WHILE keeping the virtual display alive so
+///    active DXGI capture does not break before `live_switch_capture` runs.
+/// 2. Picks the target physical display (never a virtual display!).
+/// 3. Optionally applies `(width, height, fps)` to the target physical display.
+pub fn prepare_physical_return(
+    target_physical_id: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+    journal: Option<&DisplayRecoveryJournal>,
+) -> Result<SuperScreenOutcome> {
+    let pending = journal.and_then(|j| j.load_pending());
+    let _ = activate_physical_displays_keeping_virtual();
+
+    let mut displays = enumerate_displays();
+    if !displays.iter().any(|d| !d.is_virtual) {
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            displays = enumerate_displays();
+            if displays.iter().any(|d| !d.is_virtual) {
+                break;
+            }
+        }
+    }
+
+    let preferred_primary_win = pending
+        .as_ref()
+        .and_then(|e| e.primary_monitor_path.as_deref())
+        .and_then(windows_name_for_monitor_path);
+    let saved_names: &[String] = pending
+        .as_ref()
+        .map(|e| e.physical_displays.as_slice())
+        .unwrap_or(&[]);
+
+    let target = select_physical_target(
+        &displays,
+        target_physical_id,
+        preferred_primary_win.as_deref(),
+        saved_names,
+    )
+    .ok_or_else(|| anyhow::anyhow!("output_restore_pending: no physical display restored"))?;
+
+    let (actual_w, actual_h, actual_fps) = if let (Some(w), Some(h)) = (width, height) {
+        resize_display_mode(&target.windows_name, w, h, fps)
+            .unwrap_or((target.width, target.height, target.refresh_rate))
+    } else {
+        (target.width, target.height, target.refresh_rate)
+    };
+
+    let mut updated = enumerate_displays();
+    for d in &mut updated {
+        d.is_selected = d.device_id == target.device_id || d.windows_name == target.windows_name;
+    }
+
+    Ok(SuperScreenOutcome {
+        active_display_id: target.device_id,
+        windows_name: target.windows_name,
+        width: actual_w,
+        height: actual_h,
+        fps: actual_fps,
+        displays: updated,
+    })
+}
+
+/// Step 3a of zero-disconnect physical return:
+/// Detaches virtual display paths from CCD and disables MttVDD (via `stream_admin`,
+/// `MTTVirtualDisplayPipe` `SETDISPLAYCOUNT 0` without UAC, or `pnputil`), ONLY when at
+/// least one physical display is confirmed active.
+pub fn teardown_virtual_display(host_fp: Option<&str>) -> bool {
+    #[cfg(windows)]
+    {
+        if !has_known_physical_display() && !enumerate_displays().iter().any(|d| !d.is_virtual) {
+            return false;
+        }
+        // Remove virtual path(s) from CCD topology while keeping all physical displays active.
+        let _ = restore_available_physical_displays();
+        let via_admin = crate::stream_admin::virtual_display_disable(host_fp).is_ok();
+        if !via_admin || has_available_mttvdd_target() {
+            let _ = set_vdd_monitor_count(0);
+        }
+        if has_known_physical_display()
+            && inspect_vdd(None).enabled
+            && has_available_mttvdd_target()
+        {
+            let _ = set_vdd_enabled(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        !has_available_mttvdd_target()
+            || !enumerate_displays().iter().any(|d| d.is_virtual)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = host_fp;
+        true
+    }
+}
+
+/// Step 3 of zero-disconnect physical return (called ONLY AFTER `live_switch_capture` succeeds):
+/// Detaches/disables the virtual display if `teardown_virtual` is true, restores saved primary
+/// monitor + DPI scales + window placements from `pending`, and clears `journal`.
+pub fn finalize_physical_return(
+    host_fp: Option<&str>,
+    teardown_virtual: bool,
+    pending: Option<&DisplayRecoveryEntry>,
+    journal: Option<&DisplayRecoveryJournal>,
+) {
+    if teardown_virtual {
+        let _ = teardown_virtual_display(host_fp);
+    }
+    if let Some(entry) = pending {
+        let _ = restore_primary_scales_and_windows(entry);
+        if let Some(j) = journal {
+            let _ = j.clear();
+        }
+    }
+}
+
+/// Exits Super Screen (non-streaming / standalone path):
 /// 1. Restores physical display topology via `SetDisplayConfig`.
 /// 2. Disables MttVDD if `journal` recorded `vdd_initially_enabled == Some(false)` and a physical display is active.
 /// 3. Restores saved DPI scales and window placements, and clears the journal.
@@ -1259,19 +1508,22 @@ pub fn exit_super_screen(
     }
 
     let displays = enumerate_displays();
-    let target = target_physical_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|id| {
-            displays
-                .iter()
-                .find(|d| !d.is_virtual && (d.device_id == id || d.windows_name == id || d.name == id))
-                .cloned()
-        })
-        .or_else(|| displays.iter().find(|d| !d.is_virtual && d.is_primary).cloned())
-        .or_else(|| displays.iter().find(|d| !d.is_virtual).cloned())
-        .or_else(|| displays.first().cloned())
-        .ok_or_else(|| anyhow::anyhow!("output_restore_pending: no physical display restored"))?;
+    let preferred_primary_win = pending
+        .as_ref()
+        .and_then(|e| e.primary_monitor_path.as_deref())
+        .and_then(windows_name_for_monitor_path);
+    let saved_names: &[String] = pending
+        .as_ref()
+        .map(|e| e.physical_displays.as_slice())
+        .unwrap_or(&[]);
+
+    let target = select_physical_target(
+        &displays,
+        target_physical_id,
+        preferred_primary_win.as_deref(),
+        saved_names,
+    )
+    .ok_or_else(|| anyhow::anyhow!("output_restore_pending: no physical display restored"))?;
 
     let (actual_w, actual_h, actual_fps) = if let (Some(w), Some(h)) = (width, height) {
         resize_display_mode(&target.windows_name, w, h, fps)
@@ -2014,6 +2266,128 @@ mod win32_dc {
         false
     }
 
+    /// Activates all available physical displays WHILE preserving currently active
+    /// virtual display path(s), so DXGI capture on the virtual output stays alive
+    /// until `live_switch_capture` switches to the physical display.
+    pub fn activate_physical_displays_keeping_virtual_impl() -> bool {
+        let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
+            .map(|(paths, _)| paths)
+            .unwrap_or_default();
+        let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
+            return false;
+        };
+        let physical: Vec<PathInfo> = all_paths
+            .into_iter()
+            .filter(|p| p.target.target_available != 0 && is_known_physical_path(p))
+            .collect();
+        if physical.is_empty() {
+            return false;
+        }
+
+        // If every available physical display is already active, no topology change needed.
+        let active_target_paths: Vec<String> = active_paths
+            .iter()
+            .map(|p| get_target_names(p).1)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        let all_physical_active = physical.iter().all(|p| {
+            let (_, dev_path) = get_target_names(p);
+            active_target_paths
+                .iter()
+                .any(|active| active.eq_ignore_ascii_case(&dev_path))
+        });
+        if all_physical_active && active_paths.iter().any(is_known_physical_path) {
+            return true;
+        }
+
+        // Build a combined route: keep active virtual display(s) + activate all available physical displays.
+        let mut route: Vec<PathInfo> = Vec::new();
+        let mut seen_targets: Vec<String> = Vec::new();
+        let mut used_sources: Vec<(u32, i32, u32)> = Vec::new();
+
+        let mut push_path = |mut p: PathInfo| {
+            let (_, dev_path) = get_target_names(&p);
+            if !dev_path.is_empty()
+                && seen_targets
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(&dev_path))
+            {
+                return;
+            }
+            let src_key = (
+                p.source.adapter_id.low_part,
+                p.source.adapter_id.high_part,
+                p.source.id,
+            );
+            if used_sources.contains(&src_key) {
+                return;
+            }
+            if !dev_path.is_empty() {
+                seen_targets.push(dev_path);
+            }
+            used_sources.push(src_key);
+            p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+            p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            route.push(p);
+        };
+
+        // 1. Keep currently active virtual paths alive so DXGI capture never drops mid-switch.
+        for p in active_paths.iter().copied().filter(is_virtual_path) {
+            push_path(p);
+        }
+        // 2. Keep already-active physical paths first.
+        for p in active_paths.iter().copied().filter(is_known_physical_path) {
+            push_path(p);
+        }
+        // 3. Add all other available physical paths.
+        for p in physical {
+            push_path(p);
+        }
+
+        if route.is_empty() {
+            return false;
+        }
+        let val = unsafe {
+            SetDisplayConfig(
+                route.len() as u32,
+                route.as_ptr(),
+                0,
+                std::ptr::null(),
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE | SDC_ALLOW_CHANGES,
+            )
+        };
+        if val == 0 {
+            let app = unsafe {
+                SetDisplayConfig(
+                    route.len() as u32,
+                    route.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                        | SDC_APPLY
+                        | SDC_NO_OPTIMIZATION
+                        | SDC_ALLOW_CHANGES
+                        | SDC_FORCE_MODE_ENUMERATION,
+                )
+            };
+            if app == 0 {
+                for attempt in 0..15 {
+                    if attempt > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    if let Some((actual_paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) {
+                        if actual_paths.iter().any(is_known_physical_path) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback if combined virtual+physical topology was rejected by driver.
+        restore_available_physical_displays_impl()
+    }
+
     #[cfg(test)]
     pub(super) fn make_test_mode(info_type: u32, x: i32, y: i32) -> ModeInfo {
         let mut m = ModeInfo {
@@ -2235,5 +2609,66 @@ mod tests {
         assert!(should_teardown_virtual_on_super_screen_exit(false, None));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_physical_target_never_returns_virtual_and_respects_priority() {
+        let make_disp = |id: &str, win: &str, primary: bool, is_virtual: bool| CompanionDisplay {
+            capture_index: 0,
+            device_id: id.to_string(),
+            name: format!("Display {id}"),
+            windows_name: win.to_string(),
+            session_output_key: None,
+            width: 3840,
+            height: 2160,
+            refresh_rate: 60,
+            is_primary: primary,
+            is_selected: false,
+            is_virtual,
+            bounds: None,
+            modes: vec![],
+            scale_percent: None,
+            scale_options: vec![],
+        };
+
+        // 1. Only virtual display present -> MUST return None (never fall back to virtual).
+        let virtual_only = vec![make_disp("vdd-1", r"\\.\DISPLAY3", true, true)];
+        assert!(select_physical_target(&virtual_only, None, None, &[]).is_none());
+        assert!(select_physical_target(&virtual_only, Some("vdd-1"), None, &[]).is_none());
+
+        // 2. Virtual primary + 2 physical displays -> picks saved primary hardware path first.
+        let mixed = vec![
+            make_disp("vdd-1", r"\\.\DISPLAY3", true, true),
+            make_disp("phys-2k", r"\\.\DISPLAY2", false, false),
+            make_disp("phys-4k", r"\\.\DISPLAY1", false, false),
+        ];
+        let picked = select_physical_target(
+            &mixed,
+            None,
+            Some(r"\\.\DISPLAY1"),
+            &[r"\\.\DISPLAY2".to_string()],
+        )
+        .unwrap();
+        assert_eq!(picked.device_id, "phys-4k");
+        assert!(!picked.is_virtual);
+
+        // 3. Explicit target ID overrides saved primary, but ignores virtual IDs.
+        let explicit = select_physical_target(
+            &mixed,
+            Some("phys-2k"),
+            Some(r"\\.\DISPLAY1"),
+            &[r"\\.\DISPLAY1".to_string()],
+        )
+        .unwrap();
+        assert_eq!(explicit.device_id, "phys-2k");
+
+        let ignored_virtual = select_physical_target(
+            &mixed,
+            Some("vdd-1"),
+            Some(r"\\.\DISPLAY1"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(ignored_virtual.device_id, "phys-4k");
     }
 }

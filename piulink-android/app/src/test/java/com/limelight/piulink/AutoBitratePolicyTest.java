@@ -86,4 +86,37 @@ public class AutoBitratePolicyTest {
         assertFalse(AutoBitrateManager.isLocalLanRoute("metered", false));
     }
 
+    @Test public void congestionGuardToleratesBriefLossButCutsSustainedSevereLossWhenHoldQualityEnabled() {
+        AutoBitrateManager.CongestionGuard guard =
+                new AutoBitrateManager.CongestionGuard(true, true, false, 24_000);
+        // Single brief mild loss window still holds quality.
+        assertEquals(0, guard.reconcile(0, 24_000, 18_000, 4, 60, 25, 1_000));
+        // Clean window resets sustained loss counters.
+        assertEquals(0, guard.reconcile(0, 24_000, 22_000, 0, 60, 25, 2_000));
+        // Two consecutive severe loss windows (>=15%) cut bitrate even with holdQuality enabled.
+        assertEquals(0, guard.reconcile(0, 24_000, 12_000, 12, 60, 40, 3_000));
+        assertEquals(15_600, guard.reconcile(0, 24_000, 10_000, 15, 60, 45, 4_000));
+        // Respects 4-second cooldown after reduction.
+        assertEquals(0, guard.reconcile(0, 15_600, 8_000, 15, 60, 45, 5_000));
+        assertEquals(0, guard.reconcile(0, 15_600, 8_000, 15, 60, 45, 7_000));
+    }
+
+    @Test public void congestionGuardCutsNonVpnBufferbloatAndBlocksRampUpDuringElevatedRtt() {
+        AutoBitrateManager.CongestionGuard guard =
+                new AutoBitrateManager.CongestionGuard(true, true, false, 24_000);
+        // Establish 20 ms baseline RTT.
+        assertEquals(0, guard.reconcile(0, 20_000, 18_000, 0, 60, 20, 1_000));
+        assertEquals(0, guard.reconcile(0, 20_000, 18_000, 0, 60, 20, 2_000));
+        assertEquals(0, guard.reconcile(0, 20_000, 18_000, 0, 60, 20, 3_000));
+        // Elevated RTT suppresses native ramp-up proposals.
+        assertEquals(0, guard.reconcile(23_000, 20_000, 18_000, 0, 60, 95, 4_000));
+        assertEquals(0, guard.reconcile(0, 20_000, 18_000, 0, 60, 110, 5_000));
+        // Third consecutive elevated RTT window triggers 20% backoff.
+        assertEquals(16_000, guard.reconcile(0, 20_000, 18_000, 0, 60, 120, 6_000));
+        // Does not repeatedly cut while delayReductionApplied remains set.
+        assertEquals(0, guard.reconcile(0, 16_000, 15_000, 0, 60, 120, 11_000));
+        assertEquals(0, guard.reconcile(0, 16_000, 15_000, 0, 60, 120, 12_000));
+        assertEquals(0, guard.reconcile(0, 16_000, 15_000, 0, 60, 120, 13_000));
+    }
+
 }

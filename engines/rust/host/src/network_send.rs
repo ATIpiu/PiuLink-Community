@@ -22,7 +22,9 @@ impl LinkPacing {
         let frame_ns = 2_000_000_000 / u64::from(fps.max(1));
         let interval_ns = wire_ns.min(frame_ns / u64::from(shards.max(1))).max(1);
         Self {
-            batch_size: (1_000_000 / interval_ns).clamp(1, 32) as usize,
+            // Cap micro-bursts to <= 0.5 ms and <= 8 packets (~11 KB) so shallow
+            // Wi-Fi AP and P2P NAT queues are not overflowed by back-to-back USO bursts.
+            batch_size: (500_000 / interval_ns).clamp(1, 8) as usize,
             interval: Duration::from_nanos(interval_ns),
         }
     }
@@ -36,10 +38,11 @@ mod pacing_tests {
     fn spaces_ordinary_frames_and_bounds_keyframe_delay() {
         let normal = LinkPacing::new(1400, 100, 75_000, 60);
         assert_eq!(normal.interval.as_nanos(), 74666);
-        assert_eq!(normal.batch_size, 13);
+        assert_eq!(normal.batch_size, 6);
         let keyframe = LinkPacing::new(1400, 800, 75_000, 60);
         assert!(keyframe.interval * 800 <= Duration::from_secs(1) / 30);
         assert!(keyframe.interval * 800 >= Duration::from_millis(33));
+        assert!(keyframe.batch_size <= 8);
         assert_eq!(LinkPacing::new(1400, 1, 1000, 30).batch_size, 1);
     }
 

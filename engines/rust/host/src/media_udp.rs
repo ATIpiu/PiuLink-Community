@@ -57,9 +57,23 @@ struct Channel {
     worker: Option<JoinHandle<()>>,
 }
 
+const MEDIA_UDP_SOCKET_BUFFER_BYTES: usize = 4 << 20;
+
+fn bind_media_socket(address: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(address),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    let _ = socket.set_send_buffer_size(MEDIA_UDP_SOCKET_BUFFER_BYTES);
+    let _ = socket.set_recv_buffer_size(MEDIA_UDP_SOCKET_BUFFER_BYTES);
+    socket.bind(&address.into())?;
+    Ok(socket.into())
+}
+
 impl Channel {
     fn bind(address: SocketAddr, nonblocking: bool) -> io::Result<Self> {
-        let socket = Arc::new(UdpSocket::bind(address)?);
+        let socket = Arc::new(bind_media_socket(address)?);
         socket.set_nonblocking(nonblocking)?;
         if !nonblocking {
             socket.set_read_timeout(Some(Duration::from_millis(50)))?;

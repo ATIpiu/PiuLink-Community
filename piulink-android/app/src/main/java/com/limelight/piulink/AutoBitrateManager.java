@@ -101,6 +101,7 @@ public final class AutoBitrateManager {
         private final int downstreamEstimateKbps;
         private final ThroughputHistory throughputHistory = new ThroughputHistory();
         private final byte[] feedbackState;
+        private final CongestionGuard congestionGuard;
 
         private Session(StreamPath path, int budgetKbps, int selectedKbps, boolean holdQuality) {
             this.route = path.route;
@@ -109,14 +110,15 @@ public final class AutoBitrateManager {
             this.selectedKbps = selectedKbps;
             this.downstreamEstimateKbps = path.downstreamKbps;
             this.feedbackState = new byte[88];
+            boolean localLan = isLocalLanRoute(path.route, path.vpnTransport);
             if (!MoonBridge.rustAutoBitrateFeedbackInit(feedbackState, path.vpnTransport,
                     selectedKbps, ceilingKbps, holdQuality)) {
                 throw new IllegalStateException("Could not initialize Rust bitrate feedback state");
             }
-            if (!MoonBridge.rustAutoBitrateFeedbackSetLocalLan(feedbackState,
-                    isLocalLanRoute(path.route, path.vpnTransport))) {
+            if (!MoonBridge.rustAutoBitrateFeedbackSetLocalLan(feedbackState, localLan)) {
                 throw new IllegalStateException("Could not configure Rust bitrate LAN state");
             }
+            this.congestionGuard = new CongestionGuard(holdQuality, !path.vpnTransport, localLan, budgetKbps);
         }
 
         public int getSelectedKbps() { return selectedKbps; }
@@ -140,7 +142,175 @@ public final class AutoBitrateManager {
         }
 
         public synchronized int nextEncoderTarget(int applied, int received, int lost, int frames, int rttMs, long nowMs) {
-            return MoonBridge.rustAutoBitrateFeedbackStep(feedbackState, applied, received, lost, frames, rttMs, nowMs);
+            int rustTarget = MoonBridge.rustAutoBitrateFeedbackStep(feedbackState, applied, received, lost, frames, rttMs, nowMs);
+            return congestionGuard.reconcile(rustTarget, applied, received, lost, frames, rttMs, nowMs);
+        }
+    }
+
+    /**
+     * Complements the native feedback loop for two cases it leaves unhandled:
+     * 1) Sustained or severe frame loss when hold-quality-on-loss is enabled (brief loss is still tolerated).
+     * 2) Sustained RTT queue delay (bufferbloat) on non-VPN routes such as direct P2P and Wi-Fi LAN.
+     */
+    static final class CongestionGuard {
+        private static final long SAMPLE_GAP_RESET_MS = 2_500L;
+        private static final long COOLDOWN_MS = 4_000L;
+
+        private final boolean holdQuality;
+        private final boolean watchNonVpnDelay;
+        private final boolean localLan;
+        private final int ceilingKbps;
+
+        private long lastSampleMs = -1L;
+        private long nextChangeMs = 0L;
+        private int sustainedLossWindows = 0;
+        private int severeLossWindows = 0;
+        private double baselineRtt = 0.0;
+        private int rttSamples = 0;
+        private int previousRtt = 0;
+        private int olderRtt = 0;
+        private int delayedWindows = 0;
+        private int clearWindows = 0;
+        private boolean delayReductionApplied = false;
+
+        CongestionGuard(boolean holdQuality, boolean watchNonVpnDelay, boolean localLan, int ceilingKbps) {
+            this.holdQuality = holdQuality;
+            this.watchNonVpnDelay = watchNonVpnDelay;
+            this.localLan = localLan;
+            this.ceilingKbps = ceilingKbps;
+        }
+
+        int reconcile(int rustTarget, int applied, int received, int lost, int frames, int rttMs, long nowMs) {
+            if (applied <= 0) {
+                return rustTarget;
+            }
+            if (lastSampleMs >= 0L && nowMs - lastSampleMs > SAMPLE_GAP_RESET_MS) {
+                sustainedLossWindows = 0;
+                severeLossWindows = 0;
+                delayedWindows = 0;
+                clearWindows = 0;
+            }
+            lastSampleMs = nowMs;
+
+            boolean severeStall = frames >= 2 && received == 0 && lost >= 2 && lost * 10 >= frames;
+            boolean validWindow = !((frames < 8 && !severeStall)
+                    || lost < 0
+                    || lost > frames
+                    || (received <= 0 && !severeStall));
+            if (!validWindow) {
+                sustainedLossWindows = 0;
+                severeLossWindows = 0;
+                delayedWindows = 0;
+                clearWindows = 0;
+                return rustTarget;
+            }
+
+            float loss = (float) lost / (float) frames;
+            boolean carryingVideo = received >= applied * 0.55f;
+            boolean elevatedRtt = observeRttDelay(rttMs, carryingVideo);
+
+            if (loss >= 0.15f) {
+                severeLossWindows++;
+            } else {
+                severeLossWindows = 0;
+            }
+            if (loss >= 0.05f) {
+                sustainedLossWindows++;
+            } else {
+                sustainedLossWindows = 0;
+            }
+
+            if (rustTarget > 0) {
+                // Do not let native recovery ramp up into active non-VPN bufferbloat.
+                if (rustTarget > applied && elevatedRtt) {
+                    return 0;
+                }
+                nextChangeMs = nowMs + COOLDOWN_MS;
+                sustainedLossWindows = 0;
+                severeLossWindows = 0;
+                if (elevatedRtt && rustTarget < applied) {
+                    delayReductionApplied = true;
+                }
+                return rustTarget;
+            }
+
+            if (nowMs < nextChangeMs) {
+                return 0;
+            }
+
+            boolean lowRttLan = localLan && rttMs > 0 && rttMs < 40 && !elevatedRtt && !severeStall;
+            int minFloor = lowRttLan
+                    ? (ceilingKbps >= 45_000 ? 16_000
+                    : ceilingKbps >= 20_000 ? 12_000
+                    : ceilingKbps >= 12_000 ? 8_000 : 750)
+                    : 750;
+            int effectiveCeiling = ceilingKbps > 0 ? ceilingKbps : applied;
+            int floor = Math.min(minFloor, Math.min(effectiveCeiling, applied));
+
+            int target = 0;
+            if (holdQuality && (severeStall || severeLossWindows >= 2)) {
+                int retainPct = lowRttLan ? 80 : 65;
+                target = Math.max(floor, (int) ((long) applied * retainPct / 100L));
+                if (elevatedRtt) {
+                    delayReductionApplied = true;
+                }
+            } else if (holdQuality && sustainedLossWindows >= 3) {
+                int retainPct = lowRttLan ? 85 : 80;
+                target = Math.max(floor, (int) ((long) applied * retainPct / 100L));
+                if (elevatedRtt) {
+                    delayReductionApplied = true;
+                }
+            } else if (watchNonVpnDelay && delayedWindows >= 3 && !delayReductionApplied) {
+                target = Math.max(floor, (int) ((long) applied * 80L / 100L));
+                delayReductionApplied = true;
+            }
+
+            if (target <= 0 || target >= applied) {
+                return 0;
+            }
+            nextChangeMs = nowMs + COOLDOWN_MS;
+            sustainedLossWindows = 0;
+            severeLossWindows = 0;
+            return target;
+        }
+
+        private boolean observeRttDelay(int rttMs, boolean carryingVideo) {
+            if (!watchNonVpnDelay || rttMs <= 0) {
+                delayedWindows = 0;
+                clearWindows = 0;
+                return false;
+            }
+            boolean elevated = rttSamples >= 3
+                    && rttMs > baselineRtt + Math.max(30.0, baselineRtt * 0.6);
+            if (rttSamples >= 2) {
+                int middle = Math.max(
+                        Math.min(olderRtt, previousRtt),
+                        Math.min(rttMs, Math.max(olderRtt, previousRtt)));
+                if (baselineRtt == 0.0 || middle < baselineRtt) {
+                    baselineRtt = middle;
+                } else {
+                    baselineRtt += Math.min((middle - baselineRtt) * 0.04, 1.0);
+                }
+            }
+            olderRtt = previousRtt;
+            previousRtt = rttMs;
+            if (rttSamples < 3) {
+                rttSamples++;
+            }
+            if (elevated && carryingVideo) {
+                delayedWindows++;
+            } else {
+                delayedWindows = 0;
+            }
+            if (elevated) {
+                clearWindows = 0;
+            } else {
+                clearWindows++;
+                if (clearWindows >= 3) {
+                    delayReductionApplied = false;
+                }
+            }
+            return elevated;
         }
     }
 }
