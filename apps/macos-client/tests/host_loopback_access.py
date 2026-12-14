@@ -373,8 +373,10 @@ class ProtectedAccess:
                     }).encode("ascii")
                     tls.sendall(struct.pack(">I", len(proof)) + proof)
                     event = json.loads(self.server.expect(APPROVAL_EVENT, 8)[1])
-                    if event.get("canTrust") is not True or event.get("fingerprint") != _fingerprint(self.public_key):
-                        raise RuntimeError("The owner prompt did not identify the fixture's signing key.")
+                    if (event.get("name") != "Isolated Qt loopback fixture"
+                            or event.get("canTrust") is not False
+                            or event.get("fingerprint") is not None):
+                        raise RuntimeError("The owner prompt did not match the expected no-trust approval event.")
                     approval = str(uuid.UUID(event["id"]))
                     self._owner_command("device-access-decide", f"{approval} {choice}")
                     response = _read_frame(frames)
