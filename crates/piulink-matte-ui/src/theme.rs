@@ -1796,6 +1796,37 @@ html, body, #main {
   margin-bottom: 12px;
 }
 .p-modal-group:last-child { margin-bottom: 0; }
+.p-host-bento-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 14px;
+  align-items: start;
+  width: 100%;
+  min-width: 0;
+}
+.p-host-bento-grid > .p-modal-group {
+  margin-bottom: 0;
+  min-width: 0;
+  background: var(--piu-glass-l1);
+  border: 1px solid var(--piu-edge-l1);
+  border-radius: var(--piu-radius-modal);
+  box-shadow: inset 1px 1px 0 var(--piu-edge-l1), var(--piu-shadow-soft);
+  overflow: hidden;
+}
+.p-host-bento-grid > .p-bento-span-2 {
+  grid-column: 1 / -1;
+}
+.p-host-scroll-list {
+  max-height: 280px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding-right: 4px;
+}
+@media (max-width: 780px) {
+  .p-host-bento-grid {
+    grid-template-columns: 1fr;
+  }
+}
 .p-modal-group-title {
   font-size: 12px;
   font-weight: 600;
