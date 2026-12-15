@@ -1,0 +1,59 @@
+//! Pure-Rust Win32 Display Topology, Window Placement, and Desktop Recovery.
+//!
+//! Replaces C# `DisplayTopologyService.cs` and `WindowPlacementService.cs` with
+//! direct Win32 GDI / User32 calls (`EnumDisplayDevicesW`, `EnumDisplaySettingsW`,
+//! `ChangeDisplaySettingsExW`, `EnumWindows`, `GetWindowRect`, `SetWindowPos`).
+
+
+
+
+mod mode_ops;
+mod recovery;
+mod selection;
+mod super_screen;
+mod types;
+#[cfg(windows)]
+mod win32_dc;
+
+#[cfg(test)]
+mod tests;
+
+pub use mode_ops::{
+    capture_desktop_mode, get_display_scale, resize_display_mode, set_display_scale,
+};
+#[allow(unused_imports)]
+pub(crate) use recovery::{
+    detect_active_virtual_display, expected_restore_monitor_paths, should_run_late_settle_pass,
+    should_teardown_vdd_on_journal_restore,
+};
+pub use recovery::{
+    capture_physical_monitor_modes, capture_window_placements, compute_dpi_scale_info,
+    ensure_physical_display_not_undersized, gather_windows_to_primary, mode_already_matches,
+    output_key, plan_undersized_physical_display_mode, restore_from_journal_entry,
+    restore_primary_scales_and_windows, select_closest_refresh_mode,
+};
+pub use selection::{
+    activate_exclusive_display, activate_physical_displays_keeping_virtual,
+    active_session_output_keys, apply_display_selection, disable_display,
+    has_available_mttvdd_target, has_available_virtual_target, has_known_physical_display,
+    plan_disable_display, restore_available_physical_displays, select_physical_target,
+    validate_selection_request, windows_name_for_monitor_path,
+};
+pub use super_screen::{
+    enter_super_screen, enter_super_screen_with_preexisting, exit_super_screen,
+    finalize_physical_return, prepare_physical_return, should_teardown_virtual_on_super_screen_exit,
+    snapshot_physical_recovery_if_missing, teardown_virtual_display,
+};
+pub use types::{
+    DesktopModeSnapshot, DisplayScaleInfo, DisplaySelectionOutcome, DisplaySelectionRequest,
+    SuperScreenOutcome, DPI_SCALE_PERCENTS, MANAGED_VIRTUAL_DISPLAY_ID,
+};
+
+#[cfg(windows)]
+use mode_ops::{
+    capture_windows_impl, gather_windows_impl, restore_physical_primary_impl, restore_windows_impl,
+    set_primary_by_windows_name_impl,
+};
+use recovery::disable_mttvdd_cleanly;
+#[cfg(windows)]
+use recovery::restore_saved_monitor_modes_impl;

@@ -1,0 +1,463 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use dioxus::prelude::*;
+use zeroize::{Zeroize, Zeroizing};
+use uuid::Uuid;
+use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+
+use crate::commands::{
+    Action, Application, Backend, Display, Reply, StreamSettings,
+};
+use crate::native_files::FileSession;
+use crate::settings::{self};
+use crate::stream::{ReconfigureControl, RecoveryPeer};
+use crate::window::files;
+
+use super::state::*;
+use super::types::*;
+use super::window::*;
+
+pub(super) fn clear_host_passwords(s: &mut MatteUiState) {
+    s.host_new_pwd_input.zeroize();
+    s.host_pwd_confirm_disconnect = false;
+    s.host_action_pwd_input.zeroize();
+    s.trust_pwd_target_fp = None;
+    s.edit_unlock_input.zeroize();
+    if let Some(p) = s.pending_prompt.as_mut() {
+        p.password_input.zeroize();
+    }
+}
+
+pub(super) fn effective_host_action_password(s: &MatteUiState) -> Zeroizing<String> {
+    Zeroizing::new(s.host_action_pwd_input.clone())
+}
+
+pub(super) fn open_diagnostics_upload(mut state: Signal<MatteUiState>, prefill_error: String) {
+    let (desc, exe, tx) = {
+        let mut st = state.write();
+        st.set_settings_scope(SettingsScope::Client);
+        st.set_settings_tab(SettingsTab::Diagnostics);
+        st.diag_confirm_open = false;
+        st.diag_result.clear();
+        if st.diag_desc.trim().is_empty() && !prefill_error.trim().is_empty() {
+            st.diag_desc = prefill_error.chars().take(180).collect();
+        }
+        st.navigate_to_modal(ModalKind::Settings);
+        if st.diag_busy {
+            return;
+        }
+        st.diag_busy = true;
+        (st.diag_desc.clone(), st.exe_path.clone(), st.tx.clone())
+    };
+    std::thread::spawn(move || {
+        let res = settings::preview_diagnostics_json(&exe, &desc);
+        let _ = tx.send(UiEvent::DiagnosticsPreviewReady(desc, res));
+    });
+}
+
+pub(super) fn announce(mut state: Signal<MatteUiState>, msg: impl Into<String>) {
+    let msg = msg.into();
+    let serial = {
+        let mut s = state.write();
+        s.toast_serial += 1;
+        s.toast = msg;
+        s.toast_visible = true;
+        s.toast_serial
+    };
+    spawn(async move {
+        tokio::time::sleep(Duration::from_millis(3200)).await;
+        let mut s = state.write();
+        if s.toast_serial == serial {
+            s.toast_visible = false;
+            s.toast.clear();
+        }
+    });
+}
+
+pub(super) fn copy_text(text: &str) -> bool {
+    let hwnd = current_hwnd();
+    unsafe {
+        let seq = GetClipboardSequenceNumber();
+        crate::clipboard::exchange(hwnd, Some(seq), Some(text)).is_some_and(|s| s.applied)
+    }
+}
+
+pub(super) fn read_clipboard_text() -> Option<String> {
+    let hwnd = current_hwnd();
+    unsafe { crate::clipboard::read_text(hwnd) }
+}
+
+pub(super) fn trigger_export_skill(mut state: Signal<MatteUiState>) {
+    let tx = {
+        let mut st = state.write();
+        if st.skill_export_busy {
+            return;
+        }
+        st.skill_export_busy = true;
+        st.tx.clone()
+    };
+    std::thread::spawn(move || {
+        let outcome = match unsafe { settings::pick_skill_save_path(std::ptr::null_mut()) } {
+            Ok(Some(path)) => settings::export_skill_zip(&path).map(|()| {
+                Some(
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("piulink-diagnose-skill.zip")
+                        .to_string(),
+                )
+            }),
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
+        };
+        let _ = tx.send(UiEvent::SkillExported(outcome));
+    });
+}
+
+pub(super) fn spawn_load_devices(state: Signal<MatteUiState>) {
+    let tx = state.read().tx.clone();
+    std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        let res = Backend::call(Action::LoadDevices, &cancel, |_, _| {}).map(|reply| match reply {
+            Reply::Devices(devices) => devices,
+            _ => Vec::new(),
+        });
+        let _ = tx.send(UiEvent::DevicesLoaded(res));
+    });
+}
+
+pub(super) fn spawn_background_receiver(mut state: Signal<MatteUiState>, target: String, device_name: String) {
+    let tx = state.read().tx.clone();
+    let cancel = state.write().begin_receiver(&device_name);
+    std::thread::spawn(move || {
+        let result = (|| -> Result<ActiveFileReceiver, String> {
+            let inbox = files::inbox()?;
+            let resolved = crate::devices::routes::resolve_for_stream(&target, &cancel)?;
+            let route = resolved.tunnel;
+            let tunnel = route.as_ref().and_then(crate::invite::Route::file_route);
+            let session = match resolved.paired_peer {
+                Some(host) => FileSession::from_paired(host, tunnel)?,
+                None => FileSession::open(&resolved.address, tunnel, &cancel)?,
+            };
+            let saved_tx = tx.clone();
+            let saved_request = Arc::clone(&cancel);
+            let listener = session.start_receiver(&inbox, &cancel, move |path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let kind = if path.is_dir() { "文件夹" } else { "文件" };
+                let _ = saved_tx.send(UiEvent::FileStatus(Arc::clone(&saved_request), format!("已接收{kind}: {name}")));
+            })?;
+            Ok(ActiveFileReceiver {
+                listener,
+                _route: route,
+            })
+        })();
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        match result {
+            Ok(receiver) => {
+                let _ = tx.send(UiEvent::ReceiverStarted {
+                    request: cancel,
+                    device_name,
+                    receiver,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(UiEvent::ReceiverError(cancel, err));
+            }
+        }
+    });
+}
+
+pub(super) fn available_video_codecs(codec_modes: Option<u32>) -> Vec<&'static str> {
+    let mut codecs = vec!["auto", "H.264"];
+    if codec_modes.is_none_or(|modes| modes & 0x0100 != 0) {
+        codecs.push("HEVC");
+    }
+    if codec_modes.is_none_or(|modes| modes & 0x010000 != 0) {
+        codecs.push("AV1");
+    }
+    codecs
+}
+
+pub(super) fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
+    let (device_key, address, tx) = {
+        let st = state.read();
+        let Some(dev) = st.selected_device() else {
+            return;
+        };
+        (
+            dev.target().to_string(),
+            dev.address.clone(),
+            st.tx.clone(),
+        )
+    };
+    if address.trim().is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        let route = crate::devices::routes::resolve_for_stream(&device_key, &cancel).ok();
+        let mut probed_displays: Option<Vec<Display>> = None;
+        let gamepad_modes = route.as_ref().and_then(|route| {
+            let discovered;
+            let peer = if let Some(peer) = &route.paired_peer { peer } else {
+                discovered = crate::native_session::PairedHost::discover_expected_cancellable(
+                    &route.address, route.expected_host, Some(&cancel), "主机身份已变化。",
+                ).ok()?;
+                &discovered
+            };
+            let forwarded = route
+                .tunnel
+                .as_ref()
+                .and_then(crate::invite::Route::forwarded_companion_port);
+            if let Ok(list) = crate::native_session::displays_from_peer(peer, forwarded, Some(&cancel)) {
+                probed_displays = Some(list.into_iter().map(Display::from).collect());
+            }
+            crate::stream::launch::gamepad_modes(peer, &cancel).ok()
+        }).unwrap_or_default();
+        let codec_modes = route.and_then(|route| {
+                route
+                    .paired_peer
+                    .as_ref()
+                    .and_then(|peer| peer.advertisement().server_codec_modes)
+                    .or_else(|| {
+                        crate::native_session::stream_advertisement_cancellable(
+                            &route.address,
+                            Some(&cancel),
+                        )
+                        .ok()
+                        .and_then(|adv| adv.server_codec_modes)
+                    })
+            })
+            .or_else(|| {
+                crate::native_session::stream_advertisement_cancellable(&address, Some(&cancel))
+                    .ok()
+                    .and_then(|adv| adv.server_codec_modes)
+            });
+        let _ = tx.send(UiEvent::HostCodecModesLoaded {
+            device_key,
+            codec_modes,
+            gamepad_modes,
+            displays: probed_displays,
+        });
+    });
+}
+
+pub(super) fn persist_draft_settings(mut state: Signal<MatteUiState>) {
+    let (dev_id, stgs, disp) = {
+        let mut st = state.write();
+        let stgs = st.draft_settings.clone();
+        let disp = st.draft_display.clone();
+        let id = st.selected_device().and_then(|d| d.id.clone());
+        if let Some(ref id) = id {
+            if let Some(entry) = st.devices.iter_mut().find(|d| d.id.as_deref() == Some(id.as_str())) {
+                entry.stream_settings = Some(stgs.clone());
+                entry.display_id = disp.clone();
+            }
+        }
+        (id, stgs, disp)
+    };
+    let mut defaults = stgs.clone();
+    defaults.extras.host_gamepad.clear();
+    defaults.extras.microphone_backend.clear();
+    let _ = crate::devices::save_default_stream_settings(&defaults);
+    let Some(dev_id) = dev_id else {
+        return;
+    };
+    let tx = state.read().tx.clone();
+    std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        if let Ok(Reply::Configured(device)) =
+            Backend::call(Action::Configure(dev_id, stgs, disp), &cancel, |_, _| {})
+        {
+            let _ = tx.send(UiEvent::Activity(device));
+        }
+    });
+}
+
+pub(super) fn apply_active_stream_reconfigure(mut state: Signal<MatteUiState>) {
+    let Some((target, settings, display, cancel)) = state.write().begin_reconfigure_save() else {
+        return;
+    };
+    let mut defaults = settings.clone();
+    defaults.extras.host_gamepad.clear();
+    defaults.extras.microphone_backend.clear();
+    let _ = crate::devices::save_default_stream_settings(&defaults);
+    announce(state, "正在保存连接设置…");
+    let tx = state.read().tx.clone();
+    std::thread::spawn(move || {
+        let result = crate::devices::handle(Action::Configure(target, settings, display), &cancel);
+        let _ = tx.send(UiEvent::ReconfigureSaved(result));
+    });
+}
+
+pub(super) fn start_stream(
+    state: Signal<MatteUiState>,
+    target: String,
+    app: String,
+    app_id: Option<u32>,
+    route_id: Option<Uuid>,
+) {
+    start_stream_inner(state, target, app, app_id, route_id, None, None, None, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn start_stream_inner(
+    mut state: Signal<MatteUiState>,
+    target: String,
+    app: String,
+    app_id: Option<u32>,
+    route_id: Option<Uuid>,
+    privacy_override: Option<bool>,
+    settings_override: Option<StreamSettings>,
+    display_override: Option<Option<String>>,
+    reconfigure_from: Option<RecoveryPeer>,
+) {
+    let mut s = state.write();
+    s.live_streams.retain(|entry| entry.running.load(Ordering::Acquire));
+    if s.busy {
+        return;
+    }
+    if s.live_stream_for_target(&target).is_some() {
+        s.error = "该主机已在串流窗口中运行；可切换到其他主机继续多开窗口。".to_string();
+        return;
+    }
+    let dev = s.devices.iter().find(|d| d.target() == target).cloned();
+    let settings = settings_override.unwrap_or_else(|| {
+        dev.as_ref()
+            .and_then(|d| d.stream_settings.clone())
+            .unwrap_or_else(crate::devices::load_default_stream_settings)
+    });
+    let display = display_override.unwrap_or_else(|| dev.and_then(|d| d.display_id));
+    let privacy = privacy_override
+        .unwrap_or_else(|| s.privacy_target.as_deref() == Some(target.as_str()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let reconfigure = Arc::new(ReconfigureControl::default());
+    let stream_running = Arc::new(AtomicBool::new(true));
+    let is_reconfigure = reconfigure_from.is_some();
+    let dest = ActiveStreamTarget {
+        target: target.clone(),
+        app: Application {
+            id: app_id,
+            name: app.clone(),
+        },
+        privacy,
+        route_id,
+    };
+    s.active_cancel = Some(cancel.clone());
+    s.active_reconfigure = Some(reconfigure.clone());
+    s.active_stream = Some(stream_running.clone());
+    s.active_stream_dest = Some(dest.clone());
+    s.pending_reconfigure = None;
+    s.busy = true;
+    s.connecting = true;
+    s.connect_serial = s.connect_serial.wrapping_add(1);
+    let serial = s.connect_serial;
+    s.live_streams.push(ConcurrentStream {
+        serial,
+        dest,
+        running: stream_running.clone(),
+        cancel: cancel.clone(),
+        reconfigure: reconfigure.clone(),
+    });
+    s.progress = 0.16;
+    s.connection_text = if is_reconfigure {
+        "正在用新设置重新连接…".to_string()
+    } else {
+        "正在查找可用连接线路…".to_string()
+    };
+    s.error.clear();
+    s.modal = ModalKind::None;
+    s.menu_open = false;
+
+    let tx = s.tx.clone();
+    std::thread::spawn(move || {
+        struct StreamGuard(Arc<AtomicBool>);
+        impl Drop for StreamGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = StreamGuard(stream_running);
+        let prompt_tx = tx.clone();
+        let status_tx = tx.clone();
+        let activity_tx = tx.clone();
+        let result = Backend::call_with_status(
+            Action::Stream {
+                target,
+                app,
+                app_id,
+                route_id,
+                display,
+                settings,
+                privacy,
+                reconfigure_from,
+                reconfigure,
+            },
+            &cancel,
+            move |prompt, answer| {
+                let _ = prompt_tx.send(UiEvent::Prompt(serial, prompt, answer));
+            },
+            move |msg| {
+                let _ = status_tx.send(UiEvent::Status(serial, msg));
+            },
+            move |device| {
+                let _ = activity_tx.send(UiEvent::Activity(device));
+            },
+        );
+        settings::record_event(if result.is_err() { "app.error" } else { "app.event" });
+        let _ = tx.send(UiEvent::StreamFinished { serial, result });
+    });
+}
+
+pub(super) fn spawn_action(mut state: Signal<MatteUiState>, action: Action, status_msg: &str) {
+    let (tx, cancel, serial) = {
+        let mut s = state.write();
+        if s.busy {
+            return;
+        }
+        let apps_target = match &action {
+            Action::Apps(target) => Some(target.clone()),
+            _ => None,
+        };
+        let displays_target = match &action {
+            Action::Displays(target) => Some(target.clone()),
+            _ => None,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        s.active_cancel = Some(cancel.clone());
+        s.busy = true;
+        s.apps_loading = apps_target.is_some();
+        s.apps_request_target = apps_target;
+        s.displays_loading = displays_target.is_some();
+        s.displays_request_target = displays_target;
+        s.error.clear();
+        s.connection_text = status_msg.to_string();
+        s.connect_serial = s.connect_serial.wrapping_add(1);
+        (s.tx.clone(), cancel, s.connect_serial)
+    };
+    std::thread::spawn(move || {
+        let prompt_tx = tx.clone();
+        let res = Backend::call(action, &cancel, move |prompt, answer| {
+            let _ = prompt_tx.send(UiEvent::Prompt(serial, prompt, answer));
+        });
+        let _ = tx.send(UiEvent::ActionFinished(serial, res));
+    });
+}
+
+pub(super) fn prompt_status_text(status: &str) -> String {
+    if let Some(rest) = status.strip_prefix("PasswordRejected:") {
+        if let Ok(n) = rest.trim().parse::<u8>() {
+            return format!("密码错误，还可重试 {n} 次");
+        }
+    }
+    match status {
+        "PasswordRejected" => "密码错误，请重试。".to_string(),
+        "ApprovalTimedOut" => "等待主机确认超时，可输入主机连接密码直接进入。".to_string(),
+        "ApprovalInterrupted" => "授权连接已中断，可输入主机连接密码直接进入。".to_string(),
+        "Declined" => "主机已拒绝本次连接".to_string(),
+        _ => "正在等待主机确认…".to_string(),
+    }
+}

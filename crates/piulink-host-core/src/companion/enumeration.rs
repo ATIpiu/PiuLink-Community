@@ -1,0 +1,332 @@
+use super::types::*;
+use crate::display_topology::{
+    active_session_output_keys, get_display_scale,
+};
+use anyhow::Result;
+
+use std::time::Duration;
+
+pub(super) fn fallback_headless_display() -> CompanionDisplay {
+    CompanionDisplay {
+        capture_index: 0,
+        device_id: "headless-fallback".to_string(),
+        name: "Headless Fallback Display".to_string(),
+        windows_name: r"\\.\DISPLAY1".to_string(),
+        session_output_key: None,
+        bounds: Some(CompanionBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }),
+        width: 1920,
+        height: 1080,
+        refresh_rate: 60,
+        is_primary: true,
+        is_virtual: false,
+        scale_percent: Some(100),
+        scale_options: vec![100, 125, 150, 175, 200],
+        modes: vec![CompanionDisplayMode {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        }],
+        is_selected: true,
+    }
+}
+
+fn deterministic_display_uuid(seed: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(seed.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).hyphenated().to_string()
+}
+
+pub(super) fn apply_stream_display_ids(
+    displays: &mut [CompanionDisplay],
+    stream_displays: Option<&[crate::stream_admin::StreamAdminDisplay]>,
+) {
+    for d in displays.iter_mut() {
+        if let Some(sd) = stream_displays.and_then(|list| {
+            list.iter()
+                .find(|s| !s.display_name.is_empty() && s.display_name.eq_ignore_ascii_case(&d.windows_name))
+        }) {
+            d.device_id = sd.device_id.clone();
+        } else if uuid::Uuid::parse_str(&d.device_id).is_err() {
+            let seed = format!("{}|{}", d.windows_name, d.device_id);
+            d.device_id = deterministic_display_uuid(&seed);
+        }
+    }
+}
+
+/// Enumerates live active Windows displays using Win32 `EnumDisplayDevicesW` and
+/// `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)`. Falls back gracefully to a single
+/// headless placeholder display only if no active displays exist (e.g. headless / Session 0).
+pub fn enumerate_displays() -> Vec<CompanionDisplay> {
+    #[cfg(windows)]
+    {
+        let mut live = enumerate_windows_displays();
+        if !live.is_empty() {
+            let stream_displays = crate::stream_admin::get_stream_state(None)
+                .ok()
+                .map(|st| st.displays);
+            apply_stream_display_ids(&mut live, stream_displays.as_deref());
+            return live;
+        }
+    }
+    vec![fallback_headless_display()]
+}
+
+#[cfg(windows)]
+fn wide_buf_to_string(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len]).trim().to_string()
+}
+
+pub(super) fn live_switch_capture_with_retry(
+    host_fp: Option<&str>,
+    session_id: &str,
+    peer_fp: &str,
+    output_id: &str,
+    desired: Option<(u32, u32, u32)>,
+) -> Result<(u32, u32, u32)> {
+    let mut last_err = anyhow::anyhow!("not_attempted");
+    for attempt in 0..10 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        match crate::stream_admin::live_switch_capture(
+            host_fp,
+            session_id,
+            peer_fp,
+            output_id,
+            desired,
+        ) {
+            Ok(v) => return Ok(v),
+            Err(err) => {
+                let retryable = err.to_string().contains("failed with HTTP")
+                    || crate::stream_admin::get_stream_state(host_fp).is_ok();
+                last_err = err;
+                if !retryable {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(windows)]
+pub(super) fn detect_preexisting_virtual_display(
+    virtual_extension_active: bool,
+    displays: &[CompanionDisplay],
+    managed_vdd_active: bool,
+    _vdd_enabled: bool,
+) -> bool {
+    // An idle-enabled MttVDD PnP device (SETDISPLAYCOUNT 0) is NOT an attached
+    // virtual desktop display; only treat it as preexisting when a virtual
+    // monitor is actually active or extension mode is explicitly on.
+    virtual_extension_active
+        || managed_vdd_active
+        || displays.iter().any(|d| d.is_virtual)
+}
+
+pub(super) fn is_virtual_display_descriptor(adapter: &str, monitor: &str, device_id: &str) -> bool {
+    let combined = format!(
+        "{} {} {}",
+        adapter.to_ascii_lowercase(),
+        monitor.to_ascii_lowercase(),
+        device_id.to_ascii_lowercase()
+    );
+    [
+        "virtual",
+        "mttvdd",
+        "vdd",
+        "idd",
+        "indirect display",
+        "parsec",
+        "spacedesk",
+        "sudoscreen",
+        "gameviewer",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
+}
+
+#[cfg(windows)]
+fn enumerate_windows_displays() -> Vec<CompanionDisplay> {
+    use std::collections::BTreeSet;
+    use std::mem::size_of;
+    use std::ptr::null;
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW,
+        DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICE_PRIMARY_DEVICE,
+        ENUM_CURRENT_SETTINGS,
+    };
+
+    let output_keys = active_session_output_keys();
+    let mut displays = Vec::new();
+    let mut dev_num: u32 = 0;
+
+    loop {
+        let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        let ok = unsafe { EnumDisplayDevicesW(null(), dev_num, &mut dd, 0) };
+        if ok == 0 {
+            break;
+        }
+        dev_num = dev_num.saturating_add(1);
+
+        let flags = dd.StateFlags;
+        if (flags & DISPLAY_DEVICE_ACTIVE) == 0 || (flags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0 {
+            continue;
+        }
+
+        let windows_name = wide_buf_to_string(&dd.DeviceName);
+        if windows_name.is_empty() {
+            continue;
+        }
+        let adapter_name = wide_buf_to_string(&dd.DeviceString);
+        let adapter_device_id = wide_buf_to_string(&dd.DeviceID);
+
+        let mut devmode: DEVMODEW = unsafe { std::mem::zeroed() };
+        devmode.dmSize = size_of::<DEVMODEW>() as u16;
+        let mode_ok = unsafe {
+            EnumDisplaySettingsW(dd.DeviceName.as_ptr(), ENUM_CURRENT_SETTINGS, &mut devmode)
+        };
+        if mode_ok == 0 || devmode.dmPelsWidth == 0 || devmode.dmPelsHeight == 0 {
+            continue;
+        }
+
+        let width = devmode.dmPelsWidth;
+        let height = devmode.dmPelsHeight;
+        let refresh_rate = if devmode.dmDisplayFrequency <= 1 {
+            60
+        } else {
+            devmode.dmDisplayFrequency
+        };
+
+        // Query attached monitor descriptor (index 0) for friendly name & hardware DeviceID.
+        let mut monitor: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        monitor.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        let has_monitor =
+            unsafe { EnumDisplayDevicesW(dd.DeviceName.as_ptr(), 0, &mut monitor, 0) } != 0;
+        let monitor_name = if has_monitor {
+            wide_buf_to_string(&monitor.DeviceString)
+        } else {
+            String::new()
+        };
+        let monitor_device_id = if has_monitor {
+            wide_buf_to_string(&monitor.DeviceID)
+        } else {
+            String::new()
+        };
+
+        let device_id = if !monitor_device_id.is_empty() {
+            monitor_device_id
+        } else if !adapter_device_id.is_empty() {
+            adapter_device_id
+        } else {
+            windows_name.clone()
+        };
+
+        let short_win_name = windows_name.trim_start_matches(r"\\.\");
+        let name = if !monitor_name.is_empty()
+            && !monitor_name.eq_ignore_ascii_case("Generic PnP Monitor")
+        {
+            monitor_name.clone()
+        } else if !adapter_name.is_empty() {
+            format!("{short_win_name} ({adapter_name})")
+        } else {
+            short_win_name.to_string()
+        };
+
+        let is_primary = (flags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+        let is_virtual = is_virtual_display_descriptor(&adapter_name, &monitor_name, &device_id);
+
+        // Enumerate unique supported modes (deduplicated, capped at 32, always including current).
+        let mut mode_set: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
+        mode_set.insert((width, height, refresh_rate));
+        let mut mode_idx: u32 = 0;
+        while mode_idx < 512 {
+            let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+            dm.dmSize = size_of::<DEVMODEW>() as u16;
+            if unsafe { EnumDisplaySettingsW(dd.DeviceName.as_ptr(), mode_idx, &mut dm) } == 0 {
+                break;
+            }
+            mode_idx += 1;
+            if dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480 && dm.dmDisplayFrequency >= 30 {
+                mode_set.insert((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency));
+            }
+        }
+        let mut modes: Vec<CompanionDisplayMode> = mode_set
+            .into_iter()
+            .rev()
+            .take(32)
+            .map(|(w, h, fps)| CompanionDisplayMode {
+                width: w,
+                height: h,
+                fps,
+            })
+            .collect();
+        if !modes
+            .iter()
+            .any(|m| m.width == width && m.height == height && m.fps == refresh_rate)
+        {
+            modes.insert(
+                0,
+                CompanionDisplayMode {
+                    width,
+                    height,
+                    fps: refresh_rate,
+                },
+            );
+        }
+
+        let pos = unsafe { devmode.Anonymous1.Anonymous2.dmPosition };
+        let bounds = Some(CompanionBounds {
+            x: pos.x,
+            y: pos.y,
+            width,
+            height,
+        });
+        let session_output_key = output_keys
+            .iter()
+            .find(|(wname, _)| wname.eq_ignore_ascii_case(&windows_name))
+            .map(|(_, key)| key.clone());
+        let scale_info = get_display_scale(&windows_name);
+        let scale_percent = scale_info.as_ref().map(|s| s.current_percent);
+        let scale_options = scale_info
+            .map(|s| s.supported_percents)
+            .unwrap_or_default();
+
+        let capture_index = displays.len() as u32;
+        displays.push(CompanionDisplay {
+            capture_index,
+            device_id,
+            name,
+            windows_name,
+            session_output_key,
+            bounds,
+            width,
+            height,
+            refresh_rate,
+            is_primary,
+            is_virtual,
+            scale_percent,
+            scale_options,
+            modes,
+            is_selected: is_primary,
+        });
+    }
+
+    if !displays.is_empty() && !displays.iter().any(|d| d.is_primary) {
+        displays[0].is_primary = true;
+        displays[0].is_selected = true;
+    }
+
+    displays
+}

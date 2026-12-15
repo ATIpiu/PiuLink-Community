@@ -1,0 +1,940 @@
+use super::*;
+use crate::companion::CompanionDisplay;
+use crate::recovery::SavedMonitorMode;
+use anyhow::{bail, Result};
+use std::mem::size_of;
+
+const QDC_ALL_PATHS: u32 = 1;
+const QDC_ONLY_ACTIVE_PATHS: u32 = 2;
+const DISPLAYCONFIG_PATH_ACTIVE: u32 = 1;
+const DISPLAYCONFIG_PATH_MODE_IDX_INVALID: u32 = u32::MAX;
+const DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE: u32 = 1;
+
+const SDC_USE_SUPPLIED_DISPLAY_CONFIG: u32 = 0x20;
+const SDC_VALIDATE: u32 = 0x40;
+const SDC_APPLY: u32 = 0x80;
+const SDC_NO_OPTIMIZATION: u32 = 0x100;
+const SDC_SAVE_TO_DATABASE: u32 = 0x200;
+const SDC_ALLOW_CHANGES: u32 = 0x400;
+const SDC_FORCE_MODE_ENUMERATION: u32 = 0x1000;
+
+const DEVICE_INFO_GET_SOURCE_NAME: u32 = 1;
+const DEVICE_INFO_GET_TARGET_NAME: u32 = 2;
+const DEVICE_INFO_GET_ADAPTER_NAME: u32 = 4;
+const DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
+const DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Luid {
+    low_part: u32,
+    high_part: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PathSourceInfo {
+    adapter_id: Luid,
+    id: u32,
+    mode_info_idx: u32,
+    status_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PathTargetInfo {
+    adapter_id: Luid,
+    id: u32,
+    mode_info_idx: u32,
+    output_technology: u32,
+    rotation: u32,
+    scaling: u32,
+    refresh_num: u32,
+    refresh_den: u32,
+    scan_line_ordering: u32,
+    target_available: i32,
+    status_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PathInfo {
+    source: PathSourceInfo,
+    target: PathTargetInfo,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct ModeInfo {
+    info_type: u32,
+    id: u32,
+    adapter_id: Luid,
+    pub(super) data: [u64; 6],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DeviceHeader {
+    info_type: u32,
+    size: u32,
+    adapter_id: Luid,
+    id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DpiDeviceHeader {
+    info_type: i32,
+    size: u32,
+    adapter_id: Luid,
+    id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DpiScaleGet {
+    header: DpiDeviceHeader,
+    min_relative: i32,
+    cur_relative: i32,
+    max_relative: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DpiScaleSet {
+    header: DpiDeviceHeader,
+    scale_relative: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SourceNamePacket {
+    header: DeviceHeader,
+    view_gdi_device_name: [u16; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TargetNamePacket {
+    header: DeviceHeader,
+    flags: u32,
+    output_technology: u32,
+    edid_mfg_id: u16,
+    edid_prod_code_id: u16,
+    connector_instance: u32,
+    monitor_friendly_device_name: [u16; 64],
+    monitor_device_path: [u16; 128],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdapterNamePacket {
+    header: DeviceHeader,
+    adapter_device_path: [u16; 128],
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetDisplayConfigBufferSizes(
+        flags: u32,
+        num_path_array_elements: *mut u32,
+        num_mode_info_array_elements: *mut u32,
+    ) -> i32;
+    fn QueryDisplayConfig(
+        flags: u32,
+        num_path_array_elements: *mut u32,
+        path_array: *mut PathInfo,
+        num_mode_info_array_elements: *mut u32,
+        mode_info_array: *mut ModeInfo,
+        current_topology_id: *mut u32,
+    ) -> i32;
+    fn SetDisplayConfig(
+        num_path_array_elements: u32,
+        path_array: *const PathInfo,
+        num_mode_info_array_elements: u32,
+        mode_info_array: *const ModeInfo,
+        flags: u32,
+    ) -> i32;
+    fn DisplayConfigGetDeviceInfo(request_packet: *mut u8) -> i32;
+    fn DisplayConfigSetDeviceInfo(set_packet: *const u8) -> i32;
+}
+
+fn utf16_slice_to_string(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len]).trim().to_string()
+}
+
+fn read_topology(flags: u32) -> Option<(Vec<PathInfo>, Vec<ModeInfo>)> {
+    let mut num_paths: u32 = 0;
+    let mut num_modes: u32 = 0;
+    if unsafe { GetDisplayConfigBufferSizes(flags, &mut num_paths, &mut num_modes) } != 0 {
+        return None;
+    }
+    let mut paths: Vec<PathInfo> = unsafe { vec![std::mem::zeroed(); num_paths as usize] };
+    let mut modes: Vec<ModeInfo> = unsafe { vec![std::mem::zeroed(); num_modes as usize] };
+    let rc = unsafe {
+        QueryDisplayConfig(
+            flags,
+            &mut num_paths,
+            paths.as_mut_ptr(),
+            &mut num_modes,
+            modes.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    paths.truncate(num_paths as usize);
+    modes.truncate(num_modes as usize);
+    Some((paths, modes))
+}
+
+fn get_source_name(path: &PathInfo) -> String {
+    let mut pkt: SourceNamePacket = unsafe { std::mem::zeroed() };
+    pkt.header = DeviceHeader {
+        info_type: DEVICE_INFO_GET_SOURCE_NAME,
+        size: size_of::<SourceNamePacket>() as u32,
+        adapter_id: path.source.adapter_id,
+        id: path.source.id,
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(&mut pkt as *mut _ as *mut u8) } != 0 {
+        return String::new();
+    }
+    utf16_slice_to_string(&pkt.view_gdi_device_name)
+}
+
+fn get_target_names(path: &PathInfo) -> (String, String) {
+    let mut pkt: TargetNamePacket = unsafe { std::mem::zeroed() };
+    pkt.header = DeviceHeader {
+        info_type: DEVICE_INFO_GET_TARGET_NAME,
+        size: size_of::<TargetNamePacket>() as u32,
+        adapter_id: path.target.adapter_id,
+        id: path.target.id,
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(&mut pkt as *mut _ as *mut u8) } != 0 {
+        return (String::new(), String::new());
+    }
+    (
+        utf16_slice_to_string(&pkt.monitor_friendly_device_name),
+        utf16_slice_to_string(&pkt.monitor_device_path),
+    )
+}
+
+fn get_adapter_device_path(adapter: Luid) -> String {
+    let mut pkt: AdapterNamePacket = unsafe { std::mem::zeroed() };
+    pkt.header = DeviceHeader {
+        info_type: DEVICE_INFO_GET_ADAPTER_NAME,
+        size: size_of::<AdapterNamePacket>() as u32,
+        adapter_id: adapter,
+        id: 0,
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(&mut pkt as *mut _ as *mut u8) } != 0 {
+        return String::new();
+    }
+    utf16_slice_to_string(&pkt.adapter_device_path)
+}
+
+fn is_mttvdd_path(path: &PathInfo) -> bool {
+    let (friendly, dev_path) = get_target_names(path);
+    let combined = format!(
+        "{} {}",
+        friendly.to_ascii_lowercase(),
+        dev_path.to_ascii_lowercase(),
+    );
+    combined.contains("mttvdd")
+        || combined.contains("mtt1337")
+        || combined.contains("vdd by mtt")
+        || combined.contains("piulink virtual display")
+}
+
+pub fn has_available_mttvdd_target_impl() -> bool {
+    let Some((paths, _)) = read_topology(QDC_ALL_PATHS) else {
+        return false;
+    };
+    paths
+        .iter()
+        .any(|p| p.target.target_available != 0 && is_mttvdd_path(p))
+}
+
+fn is_virtual_path(path: &PathInfo) -> bool {
+    let (friendly, dev_path) = get_target_names(path);
+    let adapter_path = get_adapter_device_path(path.target.adapter_id);
+    let combined = format!(
+        "{} {} {}",
+        friendly.to_ascii_lowercase(),
+        dev_path.to_ascii_lowercase(),
+        adapter_path.to_ascii_lowercase()
+    );
+    combined.contains("mttvdd")
+        || combined.contains("mtt1337")
+        || combined.contains("vdd by mtt")
+        || combined.contains("virtual")
+        || combined.contains("idd")
+        || combined.contains("indirect display")
+        || combined.contains("parsec")
+}
+
+fn is_known_physical_path(path: &PathInfo) -> bool {
+    let (_, dev_path) = get_target_names(path);
+    !dev_path.trim().is_empty() && !is_virtual_path(path)
+}
+
+pub fn capture_hardware_monitor_scales_impl(
+    primary_windows_name: Option<&str>,
+) -> (Option<String>, Vec<(String, u32)>) {
+    let Some((paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+        return (None, Vec::new());
+    };
+    let mut primary_path = None;
+    let mut scales = Vec::new();
+    for p in paths {
+        if !is_known_physical_path(&p) {
+            continue;
+        }
+        let win_name = get_source_name(&p);
+        let (_, dev_path) = get_target_names(&p);
+        if win_name.is_empty() || dev_path.is_empty() {
+            continue;
+        }
+        if primary_windows_name.is_some_and(|pw| pw.eq_ignore_ascii_case(&win_name)) {
+            primary_path = Some(dev_path.clone());
+        }
+        if let Some(info) = get_display_scale_impl(&win_name) {
+            if !scales.iter().any(|(existing, _): &(String, u32)| {
+                existing.eq_ignore_ascii_case(&dev_path)
+            }) {
+                scales.push((dev_path, info.current_percent));
+            }
+        }
+    }
+    (primary_path, scales)
+}
+
+pub fn capture_hardware_monitor_modes_impl(
+    displays: &[CompanionDisplay],
+) -> Vec<SavedMonitorMode> {
+    let Some((paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+        return Vec::new();
+    };
+    let mut modes: Vec<SavedMonitorMode> = Vec::new();
+    for p in paths {
+        if !is_known_physical_path(&p) {
+            continue;
+        }
+        let win_name = get_source_name(&p);
+        let (_, dev_path) = get_target_names(&p);
+        if win_name.is_empty() || dev_path.is_empty() {
+            continue;
+        }
+        if modes
+            .iter()
+            .any(|existing| existing.monitor_device_path.eq_ignore_ascii_case(&dev_path))
+        {
+            continue;
+        }
+        let resolved = displays
+            .iter()
+            .find(|d| {
+                !d.is_virtual
+                    && d.windows_name.eq_ignore_ascii_case(&win_name)
+                    && d.width > 0
+                    && d.height > 0
+            })
+            .map(|d| (d.width, d.height, d.refresh_rate))
+            .or_else(|| {
+                capture_desktop_mode(&win_name)
+                    .ok()
+                    .map(|s| (s.width, s.height, s.fps))
+            });
+        if let Some((width, height, refresh_rate)) = resolved {
+            if width > 0 && height > 0 {
+                modes.push(SavedMonitorMode {
+                    monitor_device_path: dev_path,
+                    windows_name: win_name,
+                    width,
+                    height,
+                    refresh_rate,
+                });
+            }
+        }
+    }
+    modes
+}
+
+pub fn monitor_path_for_windows_name_impl(windows_name: &str) -> Option<String> {
+    let (paths, _) = read_topology(QDC_ONLY_ACTIVE_PATHS)?;
+    for p in paths {
+        if get_source_name(&p).eq_ignore_ascii_case(windows_name) {
+            let (_, dev_path) = get_target_names(&p);
+            if !dev_path.is_empty() {
+                return Some(dev_path);
+            }
+        }
+    }
+    None
+}
+
+pub fn windows_name_for_monitor_path_impl(monitor_path: &str) -> Option<String> {
+    let (paths, _) = read_topology(QDC_ONLY_ACTIVE_PATHS)?;
+    for p in paths {
+        let (_, dev_path) = get_target_names(&p);
+        if dev_path.eq_ignore_ascii_case(monitor_path) {
+            let win_name = get_source_name(&p);
+            if !win_name.is_empty() {
+                return Some(win_name);
+            }
+        }
+    }
+    None
+}
+
+pub fn get_display_scale_impl(windows_name: &str) -> Option<DisplayScaleInfo> {
+    let (paths, _) = read_topology(QDC_ONLY_ACTIVE_PATHS)?;
+    let path = paths
+        .into_iter()
+        .find(|p| get_source_name(p).eq_ignore_ascii_case(windows_name))?;
+    let mut pkt = DpiScaleGet {
+        header: DpiDeviceHeader {
+            info_type: DEVICE_INFO_GET_DPI_SCALE,
+            size: size_of::<DpiScaleGet>() as u32,
+            adapter_id: path.source.adapter_id,
+            id: path.source.id,
+        },
+        min_relative: 0,
+        cur_relative: 0,
+        max_relative: 0,
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(&mut pkt as *mut _ as *mut u8) } != 0 {
+        return None;
+    }
+    Some(compute_dpi_scale_info(
+        pkt.min_relative,
+        pkt.cur_relative,
+        pkt.max_relative,
+    ))
+}
+
+pub fn set_display_scale_impl(windows_name: &str, scale_percent: u32) -> Result<bool> {
+    let Some((paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+        return Ok(false);
+    };
+    let Some(path) = paths
+        .into_iter()
+        .find(|p| get_source_name(p).eq_ignore_ascii_case(windows_name))
+    else {
+        return Ok(false);
+    };
+    let Some(current) = get_display_scale_impl(windows_name) else {
+        return Ok(false);
+    };
+    if !current.supported_percents.contains(&scale_percent) {
+        bail!("This display does not support {scale_percent}% scale");
+    }
+    if current.current_percent == scale_percent {
+        return Ok(true);
+    }
+    let selected_idx = DPI_SCALE_PERCENTS
+        .iter()
+        .position(|&p| p == scale_percent)
+        .ok_or_else(|| anyhow::anyhow!("Unsupported scale {scale_percent}"))? as i32;
+    let rec_idx = DPI_SCALE_PERCENTS
+        .iter()
+        .position(|&p| p == current.recommended_percent)
+        .ok_or_else(|| anyhow::anyhow!("Unknown recommended scale"))? as i32;
+
+    let pkt = DpiScaleSet {
+        header: DpiDeviceHeader {
+            info_type: DEVICE_INFO_SET_DPI_SCALE,
+            size: size_of::<DpiScaleSet>() as u32,
+            adapter_id: path.source.adapter_id,
+            id: path.source.id,
+        },
+        scale_relative: selected_idx - rec_idx,
+    };
+    let rc = unsafe { DisplayConfigSetDeviceInfo(&pkt as *const _ as *const u8) };
+    if rc != 0 {
+        bail!("DisplayConfigSetDeviceInfo failed with Win32 error {rc}");
+    }
+    for _ in 0..10 {
+        if let Some(check) = get_display_scale_impl(windows_name) {
+            if check.current_percent == scale_percent {
+                return Ok(true);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(false)
+}
+
+pub fn has_available_virtual_target_impl() -> bool {
+    let Some((paths, _)) = read_topology(QDC_ALL_PATHS) else {
+        return false;
+    };
+    paths
+        .iter()
+        .any(|p| p.target.target_available != 0 && is_virtual_path(p))
+}
+
+pub fn has_known_physical_display_impl() -> bool {
+    let Some((paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+        return false;
+    };
+    paths.iter().any(is_known_physical_path)
+}
+
+pub fn active_session_output_keys_impl() -> Vec<(String, String)> {
+    let Some((paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+        return Vec::new();
+    };
+    paths
+        .iter()
+        .filter_map(|p| {
+            let src = get_source_name(p);
+            let (_, dev_path) = get_target_names(p);
+            if src.is_empty() || dev_path.is_empty() {
+                None
+            } else {
+                Some((src, output_key(&dev_path)))
+            }
+        })
+        .collect()
+}
+
+pub fn disable_display_impl(windows_name: &str) -> Result<bool> {
+    let Some((active_paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+        bail!("output_unavailable: failed to query active display topology");
+    };
+    let mut remaining =
+        plan_disable_display(active_paths, windows_name, |p| get_source_name(p))?;
+    for path in &mut remaining {
+        path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        path.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        path.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    }
+    let val = unsafe {
+        SetDisplayConfig(
+            remaining.len() as u32,
+            remaining.as_ptr(),
+            0,
+            std::ptr::null(),
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE | SDC_ALLOW_CHANGES,
+        )
+    };
+    if val != 0 {
+        bail!("SetDisplayConfig validate failed with error {val}");
+    }
+    let app = unsafe {
+        SetDisplayConfig(
+            remaining.len() as u32,
+            remaining.as_ptr(),
+            0,
+            std::ptr::null(),
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_ALLOW_CHANGES,
+        )
+    };
+    if app != 0 {
+        bail!("SetDisplayConfig apply failed with error {app}");
+    }
+    Ok(true)
+}
+
+pub fn activate_exclusive_display_impl(
+    windows_name: &str,
+    virtual_only: bool,
+) -> Result<bool> {
+    let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
+        return Ok(false);
+    };
+    let mut candidates: Vec<PathInfo> = all_paths
+        .iter()
+        .filter(|p| {
+            p.target.target_available != 0
+                && get_source_name(p).eq_ignore_ascii_case(windows_name)
+                && (!virtual_only || is_virtual_path(p))
+        })
+        .cloned()
+        .collect();
+    if candidates.is_empty() && virtual_only {
+        candidates = all_paths
+            .iter()
+            .filter(|p| p.target.target_available != 0 && is_mttvdd_path(p))
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            candidates = all_paths
+                .into_iter()
+                .filter(|p| p.target.target_available != 0 && is_virtual_path(p))
+                .collect();
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+
+    let mut last_val_err = None;
+    for mut path in candidates {
+        path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        path.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        path.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+
+        let route = [path];
+        let val = unsafe {
+            SetDisplayConfig(
+                1,
+                route.as_ptr(),
+                0,
+                std::ptr::null(),
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE | SDC_ALLOW_CHANGES,
+            )
+        };
+        if val != 0 {
+            last_val_err = Some(val);
+            continue;
+        }
+        let app = unsafe {
+            SetDisplayConfig(
+                1,
+                route.as_ptr(),
+                0,
+                std::ptr::null(),
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                    | SDC_APPLY
+                    | SDC_ALLOW_CHANGES
+                    | SDC_FORCE_MODE_ENUMERATION,
+            )
+        };
+        if app != 0 {
+            bail!("SetDisplayConfig apply failed with error {app}");
+        }
+        return Ok(true);
+    }
+    if let Some(err) = last_val_err {
+        bail!("SetDisplayConfig validate failed with error {err}");
+    }
+    Ok(false)
+}
+
+pub(super) fn source_mode_position(m: &ModeInfo) -> (i32, i32) {
+    let x = (m.data[1] >> 32) as u32 as i32;
+    let y = (m.data[2] & 0xFFFF_FFFF) as u32 as i32;
+    (x, y)
+}
+
+pub(super) fn set_source_mode_position(m: &mut ModeInfo, x: i32, y: i32) {
+    m.data[1] = (m.data[1] & 0x0000_0000_FFFF_FFFF) | ((x as u32 as u64) << 32);
+    m.data[2] = (m.data[2] & 0xFFFF_FFFF_0000_0000) | (y as u32 as u64);
+}
+
+pub(super) fn shift_source_mode_positions(modes: &mut [ModeInfo], ox: i32, oy: i32) {
+    for m in modes.iter_mut() {
+        if m.info_type == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+            let (x, y) = source_mode_position(m);
+            set_source_mode_position(m, x.wrapping_sub(ox), y.wrapping_sub(oy));
+        }
+    }
+}
+
+pub fn set_primary_by_windows_name_impl(target_win_name: &str) -> bool {
+    let Some((paths, mut modes)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+        return false;
+    };
+    let Some(target_path) = paths
+        .iter()
+        .find(|p| get_source_name(p).eq_ignore_ascii_case(target_win_name))
+    else {
+        return false;
+    };
+    let source_mode = if target_path.source.mode_info_idx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+    {
+        modes
+            .get(target_path.source.mode_info_idx as usize)
+            .filter(|m| m.info_type == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+    } else {
+        None
+    }
+    .or_else(|| {
+        modes.iter().find(|m| {
+            m.info_type == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+                && m.adapter_id == target_path.source.adapter_id
+                && m.id == target_path.source.id
+        })
+    });
+    let Some(target_mode) = source_mode else {
+        return false;
+    };
+    let (ox, oy) = source_mode_position(target_mode);
+    if ox == 0 && oy == 0 {
+        return true;
+    }
+    shift_source_mode_positions(&mut modes, ox, oy);
+    let rc = unsafe {
+        SetDisplayConfig(
+            paths.len() as u32,
+            paths.as_ptr(),
+            modes.len() as u32,
+            modes.as_ptr(),
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                | SDC_APPLY
+                | SDC_SAVE_TO_DATABASE
+                | SDC_ALLOW_CHANGES,
+        )
+    };
+    rc == 0
+}
+
+pub fn has_inactive_available_physical_target_impl() -> bool {
+    let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
+        return false;
+    };
+    let active_target_paths: Vec<String> = read_topology(QDC_ONLY_ACTIVE_PATHS)
+        .map(|(paths, _)| {
+            paths
+                .iter()
+                .map(|p| get_target_names(p).1)
+                .filter(|s| !s.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    all_paths.iter().any(|p| {
+        if p.target.target_available == 0 || !is_known_physical_path(p) {
+            return false;
+        }
+        let (_, dev_path) = get_target_names(p);
+        !dev_path.trim().is_empty()
+            && !active_target_paths
+                .iter()
+                .any(|active| active.eq_ignore_ascii_case(&dev_path))
+    })
+}
+
+pub fn restore_available_physical_displays_impl() -> bool {
+    let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
+        .map(|(paths, _)| paths)
+        .unwrap_or_default();
+    let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
+        return false;
+    };
+    let physical: Vec<PathInfo> = all_paths
+        .into_iter()
+        .filter(|p| p.target.target_available != 0 && is_known_physical_path(p))
+        .collect();
+    if physical.is_empty() {
+        return false;
+    }
+
+    // If no virtual display is active and every available physical display is
+    // already active in QDC_ONLY_ACTIVE_PATHS, return immediately without
+    // calling SetDisplayConfig (avoiding unnecessary topology resets/flashes).
+    if !active_paths.is_empty() && active_paths.iter().all(|p| !is_virtual_path(p)) {
+        let active_target_paths: Vec<String> = active_paths
+            .iter()
+            .map(|p| get_target_names(p).1)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        let all_physical_active = physical.iter().all(|p| {
+            let (_, dev_path) = get_target_names(p);
+            active_target_paths
+                .iter()
+                .any(|active| active.eq_ignore_ascii_case(&dev_path))
+        });
+        if all_physical_active {
+            return true;
+        }
+    }
+
+    // Group by target device path, preferring already-active routes and unique sources.
+    let mut route: Vec<PathInfo> = Vec::new();
+    let mut seen_targets: Vec<String> = Vec::new();
+    let mut used_sources: Vec<(u32, i32, u32)> = Vec::new();
+    for mut p in physical {
+        let (_, dev_path) = get_target_names(&p);
+        if seen_targets.iter().any(|t| t.eq_ignore_ascii_case(&dev_path)) {
+            continue;
+        }
+        let src_key = (p.source.adapter_id.low_part, p.source.adapter_id.high_part, p.source.id);
+        if used_sources.contains(&src_key) {
+            continue;
+        }
+        seen_targets.push(dev_path);
+        used_sources.push(src_key);
+        p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        route.push(p);
+    }
+
+    if route.is_empty() {
+        return false;
+    }
+    let val = unsafe {
+        SetDisplayConfig(
+            route.len() as u32,
+            route.as_ptr(),
+            0,
+            std::ptr::null(),
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE | SDC_ALLOW_CHANGES,
+        )
+    };
+    if val == 0 {
+        let app = unsafe {
+            SetDisplayConfig(
+                route.len() as u32,
+                route.as_ptr(),
+                0,
+                std::ptr::null(),
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                    | SDC_APPLY
+                    | SDC_NO_OPTIMIZATION
+                    | SDC_ALLOW_CHANGES,
+            )
+        };
+        if app == 0 {
+            if let Some((actual_paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) {
+                if !actual_paths.is_empty()
+                    && actual_paths.iter().any(is_known_physical_path)
+                    && actual_paths.iter().all(|p| !is_virtual_path(p))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Activates all available physical displays WHILE preserving currently active
+/// virtual display path(s), so DXGI capture on the virtual output stays alive
+/// until `live_switch_capture` switches to the physical display.
+pub fn activate_physical_displays_keeping_virtual_impl() -> bool {
+    let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
+        .map(|(paths, _)| paths)
+        .unwrap_or_default();
+    let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
+        return false;
+    };
+    let physical: Vec<PathInfo> = all_paths
+        .into_iter()
+        .filter(|p| p.target.target_available != 0 && is_known_physical_path(p))
+        .collect();
+    if physical.is_empty() {
+        return false;
+    }
+
+    // If every available physical display is already active, no topology change needed.
+    let active_target_paths: Vec<String> = active_paths
+        .iter()
+        .map(|p| get_target_names(p).1)
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    let all_physical_active = physical.iter().all(|p| {
+        let (_, dev_path) = get_target_names(p);
+        active_target_paths
+            .iter()
+            .any(|active| active.eq_ignore_ascii_case(&dev_path))
+    });
+    if all_physical_active && active_paths.iter().any(is_known_physical_path) {
+        return true;
+    }
+
+    // Build a combined route: keep active virtual display(s) + activate all available physical displays.
+    let mut route: Vec<PathInfo> = Vec::new();
+    let mut seen_targets: Vec<String> = Vec::new();
+    let mut used_sources: Vec<(u32, i32, u32)> = Vec::new();
+
+    let mut push_path = |mut p: PathInfo| {
+        let (_, dev_path) = get_target_names(&p);
+        if !dev_path.is_empty()
+            && seen_targets
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&dev_path))
+        {
+            return;
+        }
+        let src_key = (
+            p.source.adapter_id.low_part,
+            p.source.adapter_id.high_part,
+            p.source.id,
+        );
+        if used_sources.contains(&src_key) {
+            return;
+        }
+        if !dev_path.is_empty() {
+            seen_targets.push(dev_path);
+        }
+        used_sources.push(src_key);
+        p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        route.push(p);
+    };
+
+    // 1. Keep currently active virtual paths alive so DXGI capture never drops mid-switch.
+    for p in active_paths.iter().copied().filter(is_virtual_path) {
+        push_path(p);
+    }
+    // 2. Keep already-active physical paths first.
+    for p in active_paths.iter().copied().filter(is_known_physical_path) {
+        push_path(p);
+    }
+    // 3. Add all other available physical paths.
+    for p in physical {
+        push_path(p);
+    }
+
+    if route.is_empty() {
+        return false;
+    }
+    let val = unsafe {
+        SetDisplayConfig(
+            route.len() as u32,
+            route.as_ptr(),
+            0,
+            std::ptr::null(),
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE | SDC_ALLOW_CHANGES,
+        )
+    };
+    if val == 0 {
+        let app = unsafe {
+            SetDisplayConfig(
+                route.len() as u32,
+                route.as_ptr(),
+                0,
+                std::ptr::null(),
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                    | SDC_APPLY
+                    | SDC_NO_OPTIMIZATION
+                    | SDC_ALLOW_CHANGES,
+            )
+        };
+        if app == 0 {
+            for attempt in 0..15 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if let Some((actual_paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) {
+                    if actual_paths.iter().any(is_known_physical_path) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    // Fallback if combined virtual+physical topology was rejected by driver.
+    restore_available_physical_displays_impl()
+}
+
+#[cfg(test)]
+pub(super) fn make_test_mode(info_type: u32, x: i32, y: i32) -> ModeInfo {
+    let mut m = ModeInfo {
+        info_type,
+        id: 0,
+        adapter_id: Luid::default(),
+        data: [0x1122_3344_5566_7788, 0x0000_0000_AABB_CCDD, 0xEEFF_0011_0000_0000, 0, 0, 0],
+    };
+    if info_type == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+        set_source_mode_position(&mut m, x, y);
+    }
+    m
+}

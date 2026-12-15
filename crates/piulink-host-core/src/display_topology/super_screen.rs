@@ -1,0 +1,491 @@
+use super::*;
+use crate::companion::{enumerate_displays, CompanionDisplay};
+use crate::recovery::{DisplayRecoveryEntry, DisplayRecoveryJournal};
+use crate::virtual_devices::{
+    ensure_vdd_curated_settings, ensure_vdd_custom_mode, inspect_vdd, set_vdd_enabled,
+    set_vdd_monitor_count,
+};
+use anyhow::{bail, Result};
+
+/// Returns `true` if exiting Super Screen should tear down / disable the virtual display.
+/// If a virtual display was already active before Super Screen was entered (`virtual_was_preexisting`),
+/// we preserve it instead of tearing down the user's pre-existing setup.
+pub fn should_teardown_virtual_on_super_screen_exit(
+    virtual_was_preexisting: bool,
+    pending_journal: Option<&DisplayRecoveryEntry>,
+) -> bool {
+    if virtual_was_preexisting {
+        return false;
+    }
+    if let Some(entry) = pending_journal {
+        if entry.virtual_was_preexisting || entry.vdd_initially_enabled == Some(true) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Enters Super Screen (exclusive virtual display mode):
+/// 1. Saves baseline desktop topology, window placements, scales & initial MttVDD state to `journal`.
+/// 2. Ensures curated + custom resolution in `vdd_settings.xml` and enables MttVDD if needed.
+/// 3. Activates the virtual display exclusively via `SetDisplayConfig`.
+/// 4. Applies optional `(width, height, fps)` and `scale_percent`.
+pub fn enter_super_screen(
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+    scale_percent: Option<u32>,
+    journal: Option<&DisplayRecoveryJournal>,
+) -> Result<SuperScreenOutcome> {
+    enter_super_screen_with_preexisting(width, height, fps, scale_percent, journal, None)
+}
+
+/// Same as [`enter_super_screen`], with an optional pre-captured `virtual_was_preexisting` flag
+/// measured before the caller enabled any virtual display.
+pub fn enter_super_screen_with_preexisting(
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+    scale_percent: Option<u32>,
+    journal: Option<&DisplayRecoveryJournal>,
+    virtual_was_preexisting_override: Option<bool>,
+) -> Result<SuperScreenOutcome> {
+    if let (Some(w), Some(h)) = (width, height) {
+        if !(320..=16384).contains(&w) || !(320..=16384).contains(&h) {
+            bail!("Invalid Super Screen dimensions: {w}x{h}");
+        }
+    }
+    if let Some(hz) = fps {
+        if !(10..=480).contains(&hz) {
+            bail!("Invalid Super Screen refresh rate: {hz}");
+        }
+    }
+    if let Some(scale) = scale_percent {
+        if !DPI_SCALE_PERCENTS.contains(&scale) {
+            bail!("Unsupported Windows display scale: {scale}");
+        }
+    }
+
+    let displays_before = enumerate_displays();
+    let vdd_before = inspect_vdd(None);
+    let virtual_was_preexisting = virtual_was_preexisting_override
+        .unwrap_or_else(|| detect_active_virtual_display(&displays_before));
+
+    if let Some(j) = journal {
+        if j.load_pending().is_none() {
+            let mut physical_displays_sorted: Vec<&CompanionDisplay> =
+                displays_before.iter().filter(|d| !d.is_virtual).collect();
+            physical_displays_sorted.sort_by_key(|d| !d.is_primary);
+            let physical: Vec<String> = physical_displays_sorted
+                .iter()
+                .map(|d| d.windows_name.clone())
+                .collect();
+            let placements = capture_window_placements();
+            let scales: Vec<(String, u32)> = displays_before
+                .iter()
+                .filter(|d| !d.is_virtual && !d.windows_name.is_empty())
+                .filter_map(|d| get_display_scale(&d.windows_name).map(|s| (d.windows_name.clone(), s.current_percent)))
+                .collect();
+            #[cfg(windows)]
+            let (primary_monitor_path, monitor_scales) = {
+                let primary_win = physical_displays_sorted
+                    .iter()
+                    .find(|d| d.is_primary)
+                    .map(|d| d.windows_name.as_str());
+                win32_dc::capture_hardware_monitor_scales_impl(primary_win)
+            };
+            #[cfg(not(windows))]
+            let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
+                (None, Vec::new());
+            let monitor_modes = capture_physical_monitor_modes(&displays_before);
+            let _ = j.begin_session_with_hardware_details(
+                physical,
+                true,
+                placements,
+                if vdd_before.installed || virtual_was_preexisting {
+                    Some(virtual_was_preexisting)
+                } else {
+                    None
+                },
+                scales,
+                true,
+                primary_monitor_path,
+                monitor_scales,
+                monitor_modes,
+            );
+        }
+    }
+
+    let _ = ensure_vdd_curated_settings();
+    if let (Some(w), Some(h)) = (width, height) {
+        let _ = ensure_vdd_custom_mode(w, h, fps);
+    }
+
+    if vdd_before.installed && !has_available_mttvdd_target() {
+        if !vdd_before.enabled {
+            set_vdd_enabled(true)?;
+        } else {
+            let _ = set_vdd_monitor_count(1);
+        }
+        for _ in 0..12 {
+            if has_available_virtual_target() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+
+    if !activate_exclusive_display("", true)? {
+        bail!("output_unavailable: failed to isolate Super Screen virtual display exclusively");
+    }
+
+    let displays_isolated = enumerate_displays();
+    let virt = displays_isolated
+        .iter()
+        .find(|d| {
+            d.is_virtual && {
+                let lower = d.name.to_ascii_lowercase();
+                !lower.contains("gameviewer")
+                    && !lower.contains("mumu")
+                    && (lower.contains("piulink")
+                        || lower.contains("mttvdd")
+                        || lower.contains("mtt1337")
+                        || lower.contains("vdd by mtt")
+                        || lower.contains("virtual display driver")
+                        || lower.contains("virtual display"))
+            }
+        })
+        .or_else(|| {
+            displays_isolated.iter().find(|d| {
+                d.is_virtual
+                    && !d.name.to_ascii_lowercase().contains("gameviewer")
+                    && !d.name.to_ascii_lowercase().contains("mumu")
+            })
+        })
+        .or_else(|| displays_isolated.iter().find(|d| d.is_virtual))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("output_unavailable: no virtual display available for Super Screen"))?;
+
+    let (actual_w, actual_h, actual_fps) = if let (Some(w), Some(h)) = (width, height) {
+        resize_display_mode(&virt.windows_name, w, h, fps)
+            .unwrap_or((virt.width, virt.height, fps.unwrap_or(virt.refresh_rate)))
+    } else {
+        (virt.width, virt.height, virt.refresh_rate)
+    };
+
+    if let Some(scale) = scale_percent {
+        let _ = set_display_scale(&virt.windows_name, scale);
+    }
+
+    let mut updated = enumerate_displays();
+    for d in &mut updated {
+        d.is_selected = d.device_id == virt.device_id || d.windows_name == virt.windows_name;
+    }
+
+    Ok(SuperScreenOutcome {
+        active_display_id: virt.device_id,
+        windows_name: virt.windows_name,
+        width: actual_w,
+        height: actual_h,
+        fps: actual_fps,
+        displays: updated,
+    })
+}
+
+/// Step 1 of zero-disconnect physical return:
+/// 1. Activates available physical display(s) WHILE keeping the virtual display alive so
+///    active DXGI capture does not break before `live_switch_capture` runs.
+/// 2. Picks the target physical display (never a virtual display!).
+/// 3. Optionally applies `(width, height, fps)` to the target physical display.
+pub fn prepare_physical_return(
+    target_physical_id: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+    journal: Option<&DisplayRecoveryJournal>,
+) -> Result<SuperScreenOutcome> {
+    let pending = journal.and_then(|j| j.load_pending());
+    let _ = activate_physical_displays_keeping_virtual();
+
+    let mut displays = enumerate_displays();
+    if !displays.iter().any(|d| !d.is_virtual) {
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            displays = enumerate_displays();
+            if displays.iter().any(|d| !d.is_virtual) {
+                break;
+            }
+        }
+    }
+
+    let preferred_primary_win = pending
+        .as_ref()
+        .and_then(|e| e.primary_monitor_path.as_deref())
+        .and_then(windows_name_for_monitor_path);
+    let saved_names: &[String] = pending
+        .as_ref()
+        .map(|e| e.physical_displays.as_slice())
+        .unwrap_or(&[]);
+
+    let target = select_physical_target(
+        &displays,
+        target_physical_id,
+        preferred_primary_win.as_deref(),
+        saved_names,
+    )
+    .ok_or_else(|| anyhow::anyhow!("output_restore_pending: no physical display restored"))?;
+
+    let (actual_w, actual_h, actual_fps) = if let (Some(w), Some(h)) = (width, height) {
+        resize_display_mode(&target.windows_name, w, h, fps)
+            .ok()
+            .or_else(|| ensure_physical_display_not_undersized(&target, w, h, fps))
+            .unwrap_or((target.width, target.height, target.refresh_rate))
+    } else if let Some(saved_mode) = pending.as_ref().and_then(|e| {
+        e.monitor_modes.iter().find(|m| {
+            (!m.monitor_device_path.trim().is_empty()
+                && windows_name_for_monitor_path(&m.monitor_device_path)
+                    .is_some_and(|wn| wn.eq_ignore_ascii_case(&target.windows_name)))
+                || (m.monitor_device_path.trim().is_empty()
+                    && m.windows_name.eq_ignore_ascii_case(&target.windows_name))
+        })
+    }) {
+        if !mode_already_matches(target.width, target.height, target.refresh_rate, saved_mode)
+            && saved_mode.width > 0
+            && saved_mode.height > 0
+        {
+            resize_display_mode(
+                &target.windows_name,
+                saved_mode.width,
+                saved_mode.height,
+                (saved_mode.refresh_rate > 0).then_some(saved_mode.refresh_rate),
+            )
+            .unwrap_or((target.width, target.height, target.refresh_rate))
+        } else {
+            (target.width, target.height, target.refresh_rate)
+        }
+    } else {
+        (target.width, target.height, target.refresh_rate)
+    };
+
+    let mut updated = enumerate_displays();
+    for d in &mut updated {
+        d.is_selected = d.device_id == target.device_id || d.windows_name == target.windows_name;
+    }
+
+    Ok(SuperScreenOutcome {
+        active_display_id: target.device_id,
+        windows_name: target.windows_name,
+        width: actual_w,
+        height: actual_h,
+        fps: actual_fps,
+        displays: updated,
+    })
+}
+
+/// Step 3a of zero-disconnect physical return:
+/// Detaches virtual display paths from CCD and disables MttVDD (via `stream_admin`,
+/// `MTTVirtualDisplayPipe` `SETDISPLAYCOUNT 0` without UAC, or `pnputil`), ONLY when at
+/// least one physical display is confirmed active.
+pub fn teardown_virtual_display(host_fp: Option<&str>) -> bool {
+    #[cfg(windows)]
+    {
+        if !has_known_physical_display() && !enumerate_displays().iter().any(|d| !d.is_virtual) {
+            return false;
+        }
+        // Remove virtual path(s) from CCD topology while keeping all physical displays active.
+        let _ = restore_available_physical_displays();
+        disable_mttvdd_cleanly(host_fp);
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        if enumerate_displays().iter().any(|d| d.is_virtual) {
+            let _ = restore_available_physical_displays();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        !has_available_mttvdd_target()
+            || !enumerate_displays().iter().any(|d| d.is_virtual)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = host_fp;
+        true
+    }
+}
+
+/// Snapshots the current physical display topology (modes, primary hardware path, DPI scales,
+/// and window placements) into `journal` if no pending recovery entry exists yet.
+/// Used before enabling a virtual extension display (`extend-virtual`) so closing it later
+/// restores exact physical resolutions (e.g. 4K) and DPI scales.
+pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJournal>) {
+    let Some(j) = journal else {
+        return;
+    };
+    if j.load_pending().is_some() {
+        return;
+    }
+    let displays_before = enumerate_displays();
+    let vdd_before = inspect_vdd(None);
+    let mut physical_displays_sorted: Vec<_> = displays_before
+        .iter()
+        .filter(|d| !d.is_virtual)
+        .collect();
+    physical_displays_sorted.sort_by_key(|d| !d.is_primary);
+    let physical: Vec<String> = physical_displays_sorted
+        .iter()
+        .map(|d| d.windows_name.clone())
+        .collect();
+    if physical.is_empty() {
+        return;
+    }
+    let placements = capture_window_placements();
+    let scales: Vec<(String, u32)> = displays_before
+        .iter()
+        .filter(|d| !d.is_virtual && !d.windows_name.is_empty())
+        .filter_map(|d| {
+            get_display_scale(&d.windows_name).map(|s| (d.windows_name.clone(), s.current_percent))
+        })
+        .collect();
+    #[cfg(windows)]
+    let (primary_monitor_path, monitor_scales) = {
+        let primary_win = physical_displays_sorted
+            .iter()
+            .find(|d| d.is_primary)
+            .map(|d| d.windows_name.as_str());
+        win32_dc::capture_hardware_monitor_scales_impl(primary_win)
+    };
+    #[cfg(not(windows))]
+    let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
+        (None, Vec::new());
+    let monitor_modes = capture_physical_monitor_modes(&displays_before);
+    let _ = j.begin_session_with_hardware_details(
+        physical,
+        false,
+        placements,
+        if vdd_before.installed {
+            Some(false)
+        } else {
+            None
+        },
+        scales,
+        true,
+        primary_monitor_path,
+        monitor_scales,
+        monitor_modes,
+    );
+}
+
+/// Step 3 of zero-disconnect physical return (called ONLY AFTER `live_switch_capture` succeeds):
+/// Detaches/disables the virtual display if `teardown_virtual` is true, restores saved primary
+/// monitor + DPI scales + window placements from `pending`, and clears `journal`.
+pub fn finalize_physical_return(
+    host_fp: Option<&str>,
+    teardown_virtual: bool,
+    pending: Option<&DisplayRecoveryEntry>,
+    journal: Option<&DisplayRecoveryJournal>,
+) {
+    if teardown_virtual {
+        let _ = teardown_virtual_display(host_fp);
+        // Allow Windows PnP/CCD to finish settling after virtual display removal before
+        // restoring saved physical resolutions, primary monitor, and DPI scales.
+        std::thread::sleep(std::time::Duration::from_millis(350));
+    }
+    if let Some(entry) = pending {
+        let _ = restore_primary_scales_and_windows(entry);
+        // Re-verify saved physical monitor modes once after PnP settle in case Windows
+        // applied a cached lower-resolution CCD mode (e.g. 1920x1080 on a 4K display) late.
+        #[cfg(windows)]
+        if teardown_virtual && !entry.monitor_modes.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let _ = restore_saved_monitor_modes_impl(&entry.monitor_modes);
+        }
+        if let Some(j) = journal {
+            let _ = j.clear();
+        }
+    }
+}
+
+/// Exits Super Screen (non-streaming / standalone path):
+/// 1. Restores physical display topology via `SetDisplayConfig`.
+/// 2. Disables MttVDD if `journal` recorded `vdd_initially_enabled == Some(false)` and a physical display is active.
+/// 3. Restores saved DPI scales and window placements, and clears the journal.
+/// 4. Optionally applies `(width, height, fps)` to the restored physical display.
+pub fn exit_super_screen(
+    target_physical_id: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+    journal: Option<&DisplayRecoveryJournal>,
+) -> Result<SuperScreenOutcome> {
+    let pending = journal.and_then(|j| j.load_pending());
+
+    if let Some(entry) = &pending {
+        let _ = restore_from_journal_entry(entry);
+        if let Some(j) = journal {
+            let _ = j.clear();
+        }
+    } else {
+        let _ = restore_available_physical_displays();
+    }
+
+    let displays = enumerate_displays();
+    let preferred_primary_win = pending
+        .as_ref()
+        .and_then(|e| e.primary_monitor_path.as_deref())
+        .and_then(windows_name_for_monitor_path);
+    let saved_names: &[String] = pending
+        .as_ref()
+        .map(|e| e.physical_displays.as_slice())
+        .unwrap_or(&[]);
+
+    let target = select_physical_target(
+        &displays,
+        target_physical_id,
+        preferred_primary_win.as_deref(),
+        saved_names,
+    )
+    .ok_or_else(|| anyhow::anyhow!("output_restore_pending: no physical display restored"))?;
+
+    let (actual_w, actual_h, actual_fps) = if let (Some(w), Some(h)) = (width, height) {
+        resize_display_mode(&target.windows_name, w, h, fps)
+            .ok()
+            .or_else(|| ensure_physical_display_not_undersized(&target, w, h, fps))
+            .unwrap_or((target.width, target.height, target.refresh_rate))
+    } else if let Some(saved_mode) = pending.as_ref().and_then(|e| {
+        e.monitor_modes.iter().find(|m| {
+            (!m.monitor_device_path.trim().is_empty()
+                && windows_name_for_monitor_path(&m.monitor_device_path)
+                    .is_some_and(|wn| wn.eq_ignore_ascii_case(&target.windows_name)))
+                || (m.monitor_device_path.trim().is_empty()
+                    && m.windows_name.eq_ignore_ascii_case(&target.windows_name))
+        })
+    }) {
+        if !mode_already_matches(target.width, target.height, target.refresh_rate, saved_mode)
+            && saved_mode.width > 0
+            && saved_mode.height > 0
+        {
+            resize_display_mode(
+                &target.windows_name,
+                saved_mode.width,
+                saved_mode.height,
+                (saved_mode.refresh_rate > 0).then_some(saved_mode.refresh_rate),
+            )
+            .unwrap_or((target.width, target.height, target.refresh_rate))
+        } else {
+            (target.width, target.height, target.refresh_rate)
+        }
+    } else {
+        (target.width, target.height, target.refresh_rate)
+    };
+
+    let mut updated = enumerate_displays();
+    for d in &mut updated {
+        d.is_selected = d.device_id == target.device_id || d.windows_name == target.windows_name;
+    }
+
+    Ok(SuperScreenOutcome {
+        active_display_id: target.device_id,
+        windows_name: target.windows_name,
+        width: actual_w,
+        height: actual_h,
+        fps: actual_fps,
+        displays: updated,
+    })
+}

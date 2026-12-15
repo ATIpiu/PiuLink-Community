@@ -1,0 +1,854 @@
+use dioxus::prelude::*;
+use std::sync::atomic::Ordering;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::commands::{Answer, Reply, StreamSettings};
+use crate::devices::routes::{self};
+use crate::settings::{self, LocalHostPoll};
+use crate::stream::RecoveryPeer;
+use crate::window::qr_import;
+
+use super::actions::*;
+use super::modals_session::*;
+use super::settings_host::*;
+use super::state::*;
+use super::types::*;
+use super::window::*;
+use super::settings_host::spawn_load_host_languages;
+
+pub(super) fn handle_ui_event(
+    ev: UiEvent,
+    mut state: Signal<MatteUiState>,
+    auto_receiver_attempted: &mut bool,
+) {
+                    match ev {
+                        UiEvent::OpenHostAccess => {
+                            let mut s = state.write();
+                            // A pending authentication choice must stay visible until the user answers it.
+                            if s.pending_prompt.is_none() {
+                                s.set_settings_scope(SettingsScope::Host);
+                                s.set_host_tab(HostSettingsTab::Security);
+                                s.navigate_to_modal(ModalKind::Settings);
+                                s.menu_open = false;
+                                drop(s);
+                                spawn_load_authorized_devices(state);
+                                spawn_load_host_languages(state);
+                            }
+                        }
+                        UiEvent::DevicesLoaded(res) => match res {
+                            Ok(devices) => {
+                                let first_target = devices
+                                    .first()
+                                    .map(|d| (d.target().to_owned(), d.name.clone()));
+                                {
+                                    let mut s = state.write();
+                                    s.devices = devices;
+                                    if s.selected_id.is_empty()
+                                        || !s.devices.iter().any(|d| d.target() == s.selected_id)
+                                    {
+                                        s.selected_id = s
+                                            .devices
+                                            .first()
+                                            .map(|d| d.target().to_owned())
+                                            .unwrap_or_default();
+                                    }
+                                    s.sync_draft_from_selected();
+                                }
+                                if !*auto_receiver_attempted {
+                                    *auto_receiver_attempted = true;
+                                    if let Some((target, name)) = first_target {
+                                        spawn_background_receiver(state, target, name);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                state.write().error = err;
+                            }
+                        },
+                        UiEvent::Prompt(serial, prompt, tx) => {
+                            let Some(mut pending) = state.read().pending_for_current_work(serial, prompt, tx) else { return; };
+                            if pending.prompt.kind == "clipboard" {
+                                let prompt = &mut pending.prompt;
+                                let incoming = Zeroizing::new(prompt.text.take());
+                                let hwnd = current_hwnd();
+                                let mut answer = Answer {
+                                    id: prompt.id,
+                                    decision: "clipboard",
+                                    password: None,
+                                    sequence: None,
+                                    text: None,
+                                    applied: false,
+                                };
+                                if let Some(snap) = unsafe {
+                                    crate::clipboard::exchange(
+                                        hwnd,
+                                        prompt.sequence,
+                                        incoming.as_deref(),
+                                    )
+                                } {
+                                    answer.sequence = Some(snap.sequence);
+                                    answer.text = snap.text;
+                                    answer.applied = snap.applied;
+                                }
+                                if let Some(reply) = pending.reply.take() { let _ = reply.send(answer); }
+                            } else {
+                                let mut s = state.write();
+                                s.pending_prompt = Some(pending);
+                                s.navigate_to_modal(ModalKind::AuthPrompt);
+                            }
+                        }
+                        UiEvent::Status(serial, msg) => {
+                            let mut s = state.write();
+                            s.sync_active_stream_displays();
+                            if s.connect_serial == serial && s.connecting {
+                                let ready_now = s
+                                    .live_streams
+                                    .iter()
+                                    .find(|e| e.serial == serial)
+                                    .is_some_and(|e| e.reconfigure.is_ready())
+                                    || s.is_active_stream_ready();
+                                if ready_now {
+                                    // Stream window is now live; unlock the main window so the user
+                                    // can immediately connect to additional hosts in parallel windows.
+                                    s.busy = false;
+                                    s.connecting = false;
+                                    s.progress = 0.0;
+                                    s.connection_text.clear();
+                                    s.active_cancel = None;
+                                } else {
+                                    s.connection_text = msg.clone();
+                                    s.progress = (s.progress + 0.14).min(0.9);
+                                    if s.modal == ModalKind::AuthPrompt
+                                        && s.pending_prompt
+                                            .as_ref()
+                                            .is_some_and(|p| p.prompt.kind == "authorize")
+                                        && msg != "正在等待主机确认…"
+                                    {
+                                        s.pending_prompt = None;
+                                        s.modal = ModalKind::None;
+                                    }
+                                }
+                            }
+                        }
+                        UiEvent::Activity(updated) => {
+                            let mut s = state.write();
+                            s.sync_active_stream_displays();
+                            if s.connecting && s.is_active_stream_ready() {
+                                s.busy = false;
+                                s.connecting = false;
+                                s.progress = 0.0;
+                                s.connection_text.clear();
+                                s.active_cancel = None;
+                            }
+                            if let Some(id) = updated.id.as_deref() {
+                                if let Some(existing) =
+                                    s.devices.iter_mut().find(|d| d.id.as_deref() == Some(id))
+                                {
+                                    existing.last_connected_at = updated.last_connected_at;
+                                    existing.recent_applications = updated.recent_applications;
+                                    existing.recent_apps = updated.recent_apps;
+                                }
+                            }
+                        }
+                        UiEvent::ReconfigureSaved(result) => {
+                            let message = state.write().finish_reconfigure_save(result);
+                            if !message.is_empty() {
+                                announce(state, message);
+                            }
+                        }
+                        UiEvent::StreamFinished { serial, result } => {
+                            let (is_current, matched_live) = {
+                                let r = state.read();
+                                (
+                                    r.connect_serial == serial,
+                                    r.live_streams.iter().any(|e| e.serial == serial),
+                                )
+                            };
+                            if !is_current && !matched_live {
+                                return;
+                            }
+                            let mut route_retry: Option<(Uuid, String)> = None;
+                            let mut notice: Option<String> = None;
+                            let mut restart: Option<(ActiveStreamTarget, StreamSettings, Option<String>, RecoveryPeer)> = None;
+                            {
+                                let mut s = state.write();
+                                let removed = s
+                                    .live_streams
+                                    .iter()
+                                    .position(|e| e.serial == serial)
+                                    .map(|idx| s.live_streams.remove(idx));
+                                let was_cancelled = removed
+                                    .as_ref()
+                                    .is_some_and(|e| e.cancel.load(Ordering::Acquire))
+                                    || (is_current
+                                        && s.active_cancel
+                                            .as_ref()
+                                            .is_some_and(|flag| flag.load(Ordering::Acquire)));
+                                let finished_dest = removed
+                                    .as_ref()
+                                    .map(|e| e.dest.clone())
+                                    .or_else(|| {
+                                        if is_current {
+                                            s.active_stream_dest.take()
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                if is_current {
+                                    s.active_stream_dest = None;
+                                    s.active_cancel = None;
+                                    s.active_reconfigure = None;
+                                    s.active_stream = None;
+                                    s.pending_prompt = None;
+                                    if s.modal == ModalKind::AuthPrompt {
+                                        s.navigate_back_home();
+                                    }
+                                    s.busy = false;
+                                    s.connecting = false;
+                                    s.progress = 0.0;
+                                    s.connection_text.clear();
+                                }
+                                match result {
+                                    Ok(Reply::StreamClosed) => {
+                                        s.pending_reconfigure = None;
+                                        notice = Some("串流会话已结束".to_string());
+                                    }
+                                    Ok(Reply::StreamReadyToReconfigure(peer)) => {
+                                        if let Some((dest, settings, display)) = s
+                                            .take_pending_reconfigure_restart(
+                                                finished_dest,
+                                                &peer,
+                                                was_cancelled,
+                                            )
+                                        {
+                                            restart = Some((dest, settings, display, peer));
+                                        } else {
+                                            notice = Some("串流配置已更新，请重新连接".to_string());
+                                        }
+                                    }
+                                    Ok(Reply::Cancelled) => {
+                                        s.pending_reconfigure = None;
+                                        notice = Some("已取消连接".to_string());
+                                    }
+                                    Ok(Reply::StreamRouteUnavailable(reason)) => {
+                                        s.pending_reconfigure = None;
+                                        let log_detail = reason.clone();
+                                        std::thread::spawn(move || {
+                                            settings::record_event_detail("connect.stream", log_detail);
+                                        });
+                                        if let Some(pid) = s
+                                            .selected_device()
+                                            .and_then(|d| d.id.as_deref())
+                                            .and_then(|id| id.parse::<Uuid>().ok())
+                                        {
+                                            route_retry = Some((pid, reason));
+                                        } else {
+                                            s.error = reason;
+                                        }
+                                    }
+                                    Ok(Reply::StreamInterrupted(_)) => {
+                                        s.pending_reconfigure = None;
+                                        std::thread::spawn(move || {
+                                            settings::record_event_detail("connect.stream", "stream interrupted");
+                                        });
+                                        s.error = "远端串流已中断".to_string();
+                                    }
+                                    Ok(_) => {
+                                        s.pending_reconfigure = None;
+                                    }
+                                    Err(err) => {
+                                        s.pending_reconfigure = None;
+                                        let log_detail = err.clone();
+                                        std::thread::spawn(move || {
+                                            settings::record_event_detail("connect.stream", log_detail);
+                                        });
+                                        s.error = err;
+                                    }
+                                }
+                            }
+                            if let Some((dest, settings, display, peer)) = restart {
+                                start_stream_inner(
+                                    state,
+                                    dest.target,
+                                    dest.app.name,
+                                    dest.app.id,
+                                    dest.route_id,
+                                    Some(dest.privacy),
+                                    Some(settings),
+                                    Some(display),
+                                    Some(peer),
+                                );
+                                return;
+                            }
+                            if let Some((pid, reason)) = route_retry {
+                                if let Ok(entries) = routes::connection_history(Some(pid)) {
+                                    let mut s = state.write();
+                                    s.history_entries = entries;
+                                    s.navigate_to_modal(ModalKind::HistoryRoutes {
+                                        profile_filter: Some(pid),
+                                        retry_reason: Some(reason),
+                                    });
+                                } else {
+                                    state.write().error = reason;
+                                }
+                            }
+                            if let Some(msg) = notice {
+                                announce(state, msg);
+                            }
+                            spawn_load_devices(state);
+                        }
+                        UiEvent::ActionFinished(serial, res) => {
+                            if state.read().connect_serial != serial { return; }
+                            let mut toast_msg: Option<String> = None;
+                            let mut refresh_devices = false;
+                            {
+                                let mut s = state.write();
+                                s.active_cancel = None;
+                                s.pending_prompt = None;
+                                if s.modal == ModalKind::AuthPrompt {
+                                    s.navigate_back_home();
+                                }
+                                s.busy = false;
+                                s.apps_loading = false;
+                                let apps_req_target = s.apps_request_target.take();
+                                s.displays_loading = false;
+                                match res {
+                                    Ok(Reply::Devices(devices)) => {
+                                        s.devices = devices;
+                                        s.sync_draft_from_selected();
+                                    }
+                                    Ok(Reply::Discovered(found)) => {
+                                        s.discovered = found;
+                                        s.navigate_to_modal(ModalKind::Discovered);
+                                    }
+                                    Ok(Reply::Saved(device)) => {
+                                        let target = device.target().to_owned();
+                                        if let Some(entry) =
+                                            s.devices.iter_mut().find(|d| d.id == device.id)
+                                        {
+                                            *entry = device;
+                                        } else {
+                                            s.devices.push(device);
+                                        }
+                                        s.selected_id = target;
+                                        s.sync_draft_from_selected();
+                                        s.new_invite_input.clear();
+                                        s.new_manual_port.clear();
+                                        s.new_advanced_open = false;
+                                        s.new_name_input.clear();
+                                        s.new_addr_input.clear();
+                                        s.new_addr_error.clear();
+                                        s.edit_error.clear();
+                                        clear_host_passwords(&mut s);
+                                        s.navigate_back_home();
+                                        refresh_devices = true;
+                                        toast_msg = Some("设备已保存".to_string());
+                                    }
+                                    Ok(Reply::Configured(device)) => {
+                                        if let Some(entry) =
+                                            s.devices.iter_mut().find(|d| d.id == device.id)
+                                        {
+                                            *entry = device;
+                                        }
+                                        s.sync_draft_from_selected();
+                                        toast_msg = Some("设置已保存".to_string());
+                                    }
+                                    Ok(Reply::Removed) => {
+                                        let sel = s.selected_id.clone();
+                                        s.devices.retain(|d| d.target() != sel);
+                                        s.selected_id = s
+                                            .devices
+                                            .first()
+                                            .map(|d| d.target().to_owned())
+                                            .unwrap_or_default();
+                                        s.sync_draft_from_selected();
+                                        s.navigate_back_home();
+                                        refresh_devices = true;
+                                        toast_msg = Some("已移除设备".to_string());
+                                    }
+                                    Ok(Reply::Apps { host_id, items }) => {
+                                        s.apply_apps_reply(apps_req_target, host_id, items);
+                                    }
+                                    Ok(Reply::AppFavoriteSaved { device, favorite }) => {
+                                        if let Some(entry) =
+                                            s.devices.iter_mut().find(|d| d.id == device.id)
+                                        {
+                                            *entry = device;
+                                        }
+                                        toast_msg = Some(if favorite {
+                                            "已收藏应用".to_string()
+                                        } else {
+                                            "已取消收藏".to_string()
+                                        });
+                                    }
+                                    Ok(Reply::Displays(displays)) => {
+                                        let req_target = s
+                                            .displays_request_target
+                                            .take()
+                                            .or_else(|| s.selected_device().map(|d| d.target().to_owned()));
+                                        if let Some(target) = req_target {
+                                            s.host_displays.insert(target, displays.clone());
+                                        }
+                                        s.displays = displays;
+                                        s.navigate_to_modal(ModalKind::Displays);
+                                    }
+                                    Ok(Reply::Woken) => {
+                                        toast_msg = Some("已发送网络唤醒魔术包".to_string());
+                                    }
+                                    Ok(Reply::ClosedRemoteApp) => {
+                                        toast_msg = Some("已关闭远端当前应用".to_string());
+                                    }
+                                    Ok(Reply::Cancelled) => {
+                                        toast_msg = Some("已取消操作".to_string());
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        match s.modal {
+                                            ModalKind::NewConnection => s.new_addr_error = err,
+                                            ModalKind::EditDevice | ModalKind::UnlockCredential => {
+                                                s.edit_error = err;
+                                            }
+                                            _ => {
+                                                s.error = err.clone();
+                                                toast_msg = Some(err);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if refresh_devices {
+                                spawn_load_devices(state);
+                            }
+                            if let Some(msg) = toast_msg {
+                                announce(state, msg);
+                            }
+                        }
+                        UiEvent::RouteOpFinished { serial, result } => {
+                            if state.read().route_op_serial != serial {
+                                return;
+                            }
+                            let mut reload_devices = false;
+                            let message = {
+                                let mut s = state.write();
+                                s.route_op_busy = false;
+                                s.route_op_cancel = None;
+                                match result {
+                                    Ok(RouteOpResult::Activated { routes, fixed }) => {
+                                        s.device_routes = routes;
+                                        s.device_routes_fixed = fixed;
+                                        reload_devices = true;
+                                        "已切换默认线路".to_string()
+                                    }
+                                    Ok(RouteOpResult::Removed { routes }) => {
+                                        s.device_routes = routes;
+                                        "备用线路已删除".to_string()
+                                    }
+                                    Ok(RouteOpResult::Added { routes }) => {
+                                        s.device_routes = routes;
+                                        s.route_add_addr.clear();
+                                        s.route_add_label.clear();
+                                        "已添加备用线路".to_string()
+                                    }
+                                    Ok(RouteOpResult::FixedChanged { fixed }) => {
+                                        s.device_routes_fixed = fixed;
+                                        "线路模式已更新".to_string()
+                                    }
+                                    Err(err) => err,
+                                }
+                            };
+                            if reload_devices {
+                                spawn_load_devices(state);
+                            }
+                            announce(state, message);
+                        }
+                        UiEvent::QrImported(res) => {
+                            state.write().qr_import_busy = false;
+                            match res {
+                                Ok(qr_import::Import::Invitation(addr)) => {
+                                    let mut st = state.write();
+                                    st.new_invite_input = (*addr).clone();
+                                    st.new_addr_input = (*addr).clone();
+                                    st.new_conn_tab = NewConnTab::Invite;
+                                    st.new_addr_error.clear();
+                                    drop(st);
+                                    announce(state, "已识别 PiuLink 邀请二维码");
+                                }
+                                Ok(qr_import::Import::Presentation { authority, address }) => {
+                                    spawn_open_url(address.as_str().to_owned());
+                                    announce(state, format!("已在浏览器打开 {authority} 演示页"));
+                                }
+                                Ok(qr_import::Import::Cancelled) => {}
+                                Err(err) => {
+                                    state.write().new_addr_error = err.to_string();
+                                    announce(state, err);
+                                }
+                            }
+                        }
+                        UiEvent::LocalHost { gen, poll } => {
+                            let mut s = state.write();
+                            if gen != s.local_host_gen {
+                                return;
+                            }
+                            if let LocalHostPoll::Ready(summary) | LocalHostPoll::Offline(summary) =
+                                poll
+                            {
+                                if !s.host_port_dirty {
+                                    let port = if summary.host_port == 0 {
+                                        crate::devices::DEFAULT_PORT
+                                    } else {
+                                        summary.host_port
+                                    };
+                                    s.host_port_custom_enabled =
+                                        port != crate::devices::DEFAULT_PORT;
+                                    s.host_port_input = port.to_string();
+                                }
+                                let new_approval = summary.approval_id.is_some()
+                                    && summary.approval_id != s.local_host.approval_id;
+                                s.local_host = summary;
+                                if new_approval {
+                                    #[cfg(windows)]
+                                    crate::tray::show_main_window(false);
+                                }
+                            }
+                        }
+                        UiEvent::LocalInviteUpdated { result, notice } => {
+                            let mut s = state.write();
+                            s.local_host_busy = false;
+                            match result {
+                                Ok(summary) => {
+                                    let active = summary.enabled || summary.link.is_some();
+                                    s.local_host_gen += 1;
+                                    s.local_host_gen_atomic
+                                        .store(s.local_host_gen, Ordering::Release);
+                                    let new_approval = summary.approval_id.is_some()
+                                    && summary.approval_id != s.local_host.approval_id;
+                                s.local_host = summary;
+                                if new_approval {
+                                    #[cfg(windows)]
+                                    crate::tray::show_main_window(false);
+                                }
+                                    s.local_host_error.clear();
+                                    drop(s);
+                                    if active || notice == "已关闭本机邀请链接" {
+                                        announce(state, notice);
+                                    }
+                                }
+                                Err(err) => {
+                                    let detail = err.clone();
+                                    std::thread::spawn(move || settings::record_event_detail("app.error", detail));
+                                    let localized = localize_host_error(&err, current_ui_locale(&s));
+                                    s.local_host_error = localized.clone();
+                                    s.public_toggle_rev = s.public_toggle_rev.saturating_add(1);
+                                    drop(s);
+                                    announce(state, localized);
+                                }
+                            }
+                        }
+                        UiEvent::LocalHostSettingsUpdated {
+                            kind,
+                            result,
+                            notice,
+                            clear_passwords,
+                        } => {
+                            let mut s = state.write();
+                            s.local_host_busy = false;
+                            match result {
+                                Ok(summary) => {
+                                    let port = if summary.host_port == 0 {
+                                        crate::devices::DEFAULT_PORT
+                                    } else {
+                                        summary.host_port
+                                    };
+                                    s.local_host_gen += 1;
+                                    s.local_host_gen_atomic
+                                        .store(s.local_host_gen, Ordering::Release);
+                                    let new_approval = summary.approval_id.is_some()
+                                    && summary.approval_id != s.local_host.approval_id;
+                                s.local_host = summary;
+                                if new_approval {
+                                    #[cfg(windows)]
+                                    crate::tray::show_main_window(false);
+                                }
+                                    s.local_host_error.clear();
+                                    s.host_pwd_error.clear();
+                                    s.host_port_error.clear();
+                                    s.host_port_dirty = false;
+                                    s.host_port_custom_enabled =
+                                        port != crate::devices::DEFAULT_PORT;
+                                    s.host_port_input = port.to_string();
+                                    if clear_passwords {
+                                        clear_host_passwords(&mut s);
+                                    }
+                                    drop(s);
+                                    announce(state, notice);
+                                }
+                                Err(err) => {
+                                    let detail = err.clone();
+                                    std::thread::spawn(move || settings::record_event_detail("app.error", detail));
+                                    let localized = localize_host_error(&err, current_ui_locale(&s));
+                                    match kind {
+                                        HostUpdateKind::Password => {
+                                            s.host_pwd_error = localized.clone();
+                                        }
+                                        HostUpdateKind::Public => {
+                                            s.public_toggle_rev =
+                                                s.public_toggle_rev.saturating_add(1);
+                                        }
+                                        HostUpdateKind::Port => {
+                                            s.host_port_error = localized.clone();
+                                            s.revert_host_port_controls();
+                                        }
+                                        HostUpdateKind::General => {}
+                                    }
+                                    s.local_host_error = localized.clone();
+                                    drop(s);
+                                    announce(state, localized);
+                                }
+                            }
+                        }
+                        UiEvent::AuthorizedDevicesLoaded { result, notice } => {
+                            let mut s = state.write();
+                            s.auth_devices_loading = false;
+                            match result {
+                                Ok(list) => {
+                                    s.local_host.authorized_device_count =
+                                        Some(u32::try_from(list.len()).unwrap_or(u32::MAX));
+                                    s.auth_devices = list;
+                                    s.auth_devices_error.clear();
+                                    drop(s);
+                                    if let Some(msg) = notice {
+                                        announce(state, msg);
+                                    }
+                                }
+                                Err(err) => {
+                                    let localized = localize_host_error(&err, current_ui_locale(&s));
+                                    s.auth_devices_error = localized;
+                                }
+                            }
+                        }
+                        UiEvent::HostLanguagesLoaded { result, notice } => match result {
+                            Ok(langs) => {
+                                state.write().host_languages = langs;
+                                if let Some(msg) = notice {
+                                    announce(state, msg);
+                                }
+                            }
+                            Err(err) => {
+                                let localized = {
+                                    let mut st = state.write();
+                                    let loc = localize_host_error(&err, current_ui_locale(&st));
+                                    st.local_host_error = loc.clone();
+                                    loc
+                                };
+                                announce(state, localized);
+                            }
+                        },
+                        UiEvent::FileStatus(request, msg) => {
+                            if state.read().is_current_receiver(&request) {
+                                announce(state, msg);
+                            }
+                        }
+                        UiEvent::FileProgress {
+                            id,
+                            progress,
+                            detail,
+                            status,
+                        } => {
+                            let mut s = state.write();
+                            if let Some(item) = s.transfers.iter_mut().find(|t| t.id == id) {
+                                item.progress = progress;
+                                item.detail = detail;
+                                item.status = status;
+                            }
+                        }
+                        UiEvent::ReceiverStarted {
+                            request,
+                            device_name,
+                            receiver,
+                        } => {
+                            let mut s = state.write();
+                            if s.is_current_receiver(&request) {
+                                s.receiver_port = Some(receiver.listener.port());
+                                s.receiver = Some(receiver);
+                                s.receiver_device = device_name;
+                            }
+                        }
+                        UiEvent::ReceiverError(request, err) => {
+                            if !state.read().is_current_receiver(&request) {
+                                return;
+                            }
+                            state.write().stop_receiver();
+                            if state.read().modal == ModalKind::Transfer {
+                                announce(state, err);
+                            }
+                        }
+                        UiEvent::SshOutput(session, text) => {
+                            let mut s = state.write();
+                            if session == s.ssh_serial {
+                                s.ssh_lines = text.lines().map(str::to_owned).collect();
+                            }
+                        }
+                        UiEvent::SshStatus {
+                            session,
+                            connected,
+                            message,
+                            trust_required,
+                        } => {
+                            let mut s = state.write();
+                            if session != s.ssh_serial {
+                                return;
+                            }
+                            s.ssh_connecting = false;
+                            s.ssh_connected = connected;
+                            s.ssh_status = message;
+                            s.ssh_pending_trust = trust_required;
+                            if !connected {
+                                s.ssh_input_tx = None;
+                            }
+                        }
+                        UiEvent::SshPublicKey(res) => match res {
+                            Ok(pub_key) => {
+                                if copy_text(&pub_key) {
+                                    announce(state, "已复制本机 SSH 公钥");
+                                } else {
+                                    announce(state, "无法写入剪贴板");
+                                }
+                            }
+                            Err(err) => announce(state, err),
+                        },
+                        UiEvent::LogsLoaded(res) => {
+                            let mut s = state.write();
+                            s.logs_loading = false;
+                            s.logs_text = match res {
+                                Ok(txt) if txt.trim().is_empty() => "暂无客户端日志。".to_string(),
+                                Ok(txt) => txt,
+                                Err(err) => err,
+                            };
+                        }
+                        UiEvent::DiagnosticsPreviewReady(description, res) => {
+                            let mut s = state.write();
+                            s.diag_busy = false;
+                            if s.diag_desc != description {
+                                return;
+                            }
+                            match res {
+                                Ok(preview) => {
+                                    s.diag_preview = preview;
+                                    s.diag_confirm_open = true;
+                                    s.diag_result.clear();
+                                }
+                                Err(err) => {
+                                    s.diag_confirm_open = false;
+                                    s.diag_result = err;
+                                }
+                            }
+                        }
+                        UiEvent::DiagnosticsUploaded(res) => {
+                            let mut s = state.write();
+                            s.diag_busy = false;
+                            s.diag_result = match res {
+                                Ok(receipt) => format!("诊断摘要已上传，回执编号：{receipt}"),
+                                Err(err) => err,
+                            };
+                        }
+                        UiEvent::HostCodecModesLoaded {
+                            device_key,
+                            codec_modes,
+                            gamepad_modes,
+                            displays,
+                        } => {
+                            let mut should_persist = false;
+                            {
+                                let mut s = state.write();
+                                s.host_gamepad_modes.insert(device_key.clone(), gamepad_modes);
+                                let is_selected = s
+                                    .selected_device()
+                                    .is_some_and(|d| d.target() == device_key);
+                                if let Some(list) = displays {
+                                    s.host_displays.insert(device_key.clone(), list.clone());
+                                    if is_selected {
+                                        s.displays = list;
+                                    }
+                                }
+                                if let Some(modes) = codec_modes {
+                                    s.host_codec_modes.insert(device_key.clone(), modes);
+                                    if is_selected {
+                                        let allowed = available_video_codecs(Some(modes));
+                                        if !allowed.contains(&s.draft_settings.video_codec.as_str()) {
+                                            s.draft_settings.video_codec = "auto".to_string();
+                                            should_persist = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if should_persist {
+                                persist_draft_settings(state);
+                            }
+                        }
+                        UiEvent::SkillExported(res) => {
+                            state.write().skill_export_busy = false;
+                            match res {
+                                Ok(Some(name)) => {
+                                    announce(state, format!("已导出 AI 诊断 Skill 包：{name}"));
+                                }
+                                Ok(None) => {}
+                                Err(err) => announce(state, err),
+                            }
+                        }
+                        UiEvent::TransferFilesPicked { target, paths } => {
+                            state.write().file_picker_busy = false;
+                            match paths {
+                                Ok(list) => start_send_paths(state, target, list),
+                                Err(err) => announce(state, err),
+                            }
+                        }
+                        UiEvent::UpdateChecked(res) => {
+                            let mut s = state.write();
+                            s.update_busy = false;
+                            s.prepared_update = None;
+                            match res {
+                                Ok(Some(rel)) => {
+                                    s.update_status = format!(
+                                        "发现新版本 {}（{:.1} MB）",
+                                        rel.version,
+                                        rel.bytes as f64 / 1_048_576.0
+                                    );
+                                    s.update_release = Some(rel);
+                                }
+                                Ok(None) => {
+                                    s.update_release = None;
+                                    s.update_status = "当前已是最新版本。".to_string();
+                                }
+                                Err(err) => {
+                                    s.update_status = err;
+                                }
+                            }
+                        }
+                        UiEvent::UpdateOpened(result) => {
+                            let mut s = state.write();
+                            s.update_busy = false;
+                            s.update_status = match result {
+                                Ok(()) => "已打开安装程序，请按向导完成升级。".into(),
+                                Err(err) => {
+                                    s.prepared_update = None;
+                                    err
+                                }
+                            };
+                        }
+                        UiEvent::UpdatePrepared(res) => {
+                            let mut s = state.write();
+                            s.update_busy = false;
+                            match res {
+                                Ok((msg, path)) => {
+                                    s.update_status = msg;
+                                    s.prepared_update = Some(path);
+                                }
+                                Err(err) => {
+                                    s.update_status = err;
+                                    s.prepared_update = None;
+                                }
+                            }
+                        }
+                    }
+}
