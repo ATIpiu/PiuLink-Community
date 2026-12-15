@@ -222,6 +222,11 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Outpu
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     let mut child = cmd.spawn().ok()?;
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
