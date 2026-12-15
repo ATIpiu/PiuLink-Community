@@ -311,11 +311,11 @@ pub(super) fn capture_windows_impl() -> Vec<WindowPlacementRecord> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
-        IsWindowVisible,
+        IsWindowVisible, IsZoomed,
     };
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
             return 1;
         }
         let title_len = GetWindowTextLengthW(hwnd);
@@ -326,7 +326,11 @@ pub(super) fn capture_windows_impl() -> Vec<WindowPlacementRecord> {
         if GetWindowRect(hwnd, &mut rect) == 0 {
             return 1;
         }
-        if rect.right - rect.left <= 0 || rect.bottom - rect.top <= 0 {
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        // Skip tiny helper/minimized-sentinel rects (e.g. 160x28 at -32000,-32000) so
+        // display recovery never shrinks normal app windows into a strip.
+        if w < 200 || h < 120 || rect.left <= -30000 || rect.top <= -30000 {
             return 1;
         }
         let mut buf = vec![0u16; (title_len as usize) + 1];
@@ -426,7 +430,7 @@ pub(super) fn gather_windows_impl() -> usize {
 pub(super) fn restore_windows_impl(records: &[WindowPlacementRecord]) -> usize {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IsWindow, IsWindowVisible, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+        IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
     };
 
     let mut restored = 0usize;
@@ -434,12 +438,14 @@ pub(super) fn restore_windows_impl(records: &[WindowPlacementRecord]) -> usize {
         let hwnd = rec.hwnd as usize as HWND;
         let w = rec.right - rec.left;
         let h = rec.bottom - rec.top;
-        if w <= 0 || h <= 0 {
+        if w < 200 || h < 120 || rec.left <= -30000 || rec.top <= -30000 {
             continue;
         }
         unsafe {
             if IsWindow(hwnd) != 0
                 && IsWindowVisible(hwnd) != 0
+                && IsIconic(hwnd) == 0
+                && IsZoomed(hwnd) == 0
                 && SetWindowPos(
                     hwnd,
                     std::ptr::null_mut(),
