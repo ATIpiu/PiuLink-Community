@@ -1,0 +1,217 @@
+use super::{client_area, state::State};
+use crate::{chrome::Button, ipc::MicrophoneState, stream_bar};
+use piulink_windows_player::Input;
+use std::ptr::null;
+use std::sync::{atomic::Ordering, Mutex};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    Graphics::Gdi::InvalidateRect,
+    UI::{
+        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
+        WindowsAndMessaging::{
+            IsZoomed, PostMessageW, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
+        },
+    },
+};
+
+impl State {
+    pub(super) unsafe fn local_button(&self, window: HWND, point: (i32, i32)) -> Button {
+        self.chrome
+            .borrow()
+            .as_ref()
+            .map_or(Button::None, |chrome| {
+                chrome.button(
+                    client_area(window),
+                    point,
+                    self.windowed.get().is_some(),
+                    !self.playing.get(),
+                    self.show_toolbar.get(),
+                )
+            })
+    }
+
+    pub(super) unsafe fn press_local(&self, window: HWND, button: Button) {
+        self.pressed.set(button);
+        SetCapture(window);
+        InvalidateRect(window, null(), 0);
+    }
+
+    pub(super) unsafe fn release_local(&self, window: HWND, point: (i32, i32)) -> bool {
+        let pressed = self.pressed.replace(Button::None);
+        if pressed == Button::None {
+            return false;
+        }
+        if GetCapture() == window {
+            ReleaseCapture();
+        }
+        InvalidateRect(window, null(), 0);
+        if self.local_button(window, point) == pressed {
+            self.click_local(window, pressed);
+        }
+        true
+    }
+
+    unsafe fn click_local(&self, window: HWND, button: Button) {
+        match button {
+            Button::None => {}
+            Button::Controls => self.open_menu(window),
+            Button::Minimize => {
+                ShowWindow(window, SW_MINIMIZE);
+            }
+            Button::Maximize => {
+                let restored_compact = self.restore_compact(window).is_some();
+                let command = if !restored_compact && IsZoomed(window) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                ShowWindow(window, command);
+            }
+            Button::Close | Button::Leave => {
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+
+    pub(super) unsafe fn open_menu(&self, window: HWND) {
+        self.pointer_lock_suspended.set(true);
+        self.release(window);
+        self.suspend_system_keys();
+        let controls = &self.controls;
+        let bitrate_supported = controls.rate_supported.load(Ordering::Acquire);
+        let state = stream_bar::MenuState {
+            chinese: true,
+            fullscreen: self.windowed.get().is_some(),
+            stats: controls.stats.load(Ordering::Relaxed),
+            muted: controls.muted.load(Ordering::Relaxed),
+            local_cursor_available: self.absolute.get(),
+            live_display: controls.live_display,
+            ceiling_kbps: if bitrate_supported {
+                controls.bitrate_ceiling
+            } else {
+                0
+            },
+            requested_kbps: controls.requested_bitrate.load(Ordering::Relaxed),
+            applied_kbps: controls.applied_bitrate.load(Ordering::Acquire),
+            can_restore_auto: controls.can_restore_auto && bitrate_supported,
+            auto_active: controls.auto_active.load(Ordering::Relaxed),
+        };
+        let mic = controls
+            .microphone
+            .as_ref()
+            .filter(|_| {
+                !controls.foundation_microphone
+                    || controls.microphone_port.load(Ordering::Acquire) != 0
+            })
+            .and_then(|mic| mic.lock().ok())
+            .map(|mic| mic.clone());
+        let microphone = mic.as_ref().map(|mic| stream_bar::MicrophoneMenu {
+            enabled: matches!(mic.state, MicrophoneState::Starting | MicrophoneState::On),
+            waiting: mic.state == MicrophoneState::Stopping,
+            detail: &mic.detail,
+        });
+        let area = client_area(window);
+        let anchor = self
+            .chrome
+            .borrow()
+            .as_ref()
+            .map_or((area.right / 2, 40), |chrome| {
+                chrome.menu_anchor(area, self.windowed.get().is_some())
+            });
+        let compact = Some(self.compact.get().is_some());
+        let view_only = Some(self.view_only());
+        let host_screen_off = Some(controls.host_screen_off.load(Ordering::Acquire));
+        self.menu_open.set(true);
+        let action = stream_bar::native_menu(
+            window,
+            &state,
+            anchor,
+            microphone,
+            compact,
+            view_only,
+            host_screen_off,
+        );
+        self.menu_open.set(false);
+        self.pointer_lock_suspended.set(false);
+        if self.pending_close.replace(false) {
+            PostMessageW(window, WM_CLOSE, 0, 0);
+            return;
+        }
+        self.update_system_keys(window);
+        match action.kind {
+            1 => self.toggle_fullscreen(window),
+            2 => {
+                controls.stats.fetch_xor(true, Ordering::Relaxed);
+            }
+            3 => {
+                controls.muted.fetch_xor(true, Ordering::Relaxed);
+            }
+            4 => {
+                ShowWindow(window, SW_MINIMIZE);
+            }
+            5 => self.toggle_cursor(),
+            6 => stream_bar::pl_client_stream_display_queue(action.value),
+            7 if action.value == -1 || (500..=controls.bitrate_ceiling).contains(&action.value) => {
+                let rate = if action.value == -1 {
+                    controls.bitrate_ceiling
+                } else {
+                    action.value
+                };
+                controls.requested_bitrate.store(rate, Ordering::Relaxed);
+                self.enqueue(Input::Extension {
+                    operation: 1,
+                    value: rate as u32,
+                });
+            }
+            7 if action.value == 0 => self.enqueue(Input::Extension {
+                operation: 2,
+                value: 2,
+            }),
+            8 => {
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
+            9 => {
+                let enable = mic.is_some_and(|mic| {
+                    matches!(mic.state, MicrophoneState::Off | MicrophoneState::Failed)
+                });
+                self.change_microphone(enable);
+            }
+            stream_bar::TOGGLE_COMPACT => self.toggle_compact(window),
+            stream_bar::TOGGLE_VIEW_ONLY => self.toggle_view_only(window),
+            stream_bar::TOGGLE_HOST_SCREEN_OFF => {
+                let next = !controls.host_screen_off.load(Ordering::Acquire);
+                self.enqueue(Input::Extension {
+                    operation: 6,
+                    value: u32::from(next),
+                });
+            }
+            _ => {}
+        }
+        self.update_pointer_lock(window);
+        InvalidateRect(window, null(), 0);
+    }
+
+    pub(super) fn change_microphone(&self, enable: bool) {
+        if self.controls.foundation_microphone
+            && self.controls.microphone_port.load(Ordering::Acquire) == 0
+        {
+            return;
+        }
+        let Some(Ok(mut mic)) = self.controls.microphone.as_ref().map(Mutex::lock) else {
+            return;
+        };
+        match (enable, mic.state) {
+            (true, MicrophoneState::Off | MicrophoneState::Failed) => {
+                mic.state = MicrophoneState::Starting;
+                mic.detail = "正在连接主机的麦克风通道…".into();
+                self.controls.microphone_intent.store(1, Ordering::Release);
+            }
+            (false, MicrophoneState::Starting | MicrophoneState::On) => {
+                mic.state = MicrophoneState::Stopping;
+                mic.detail = "正在关闭麦克风…".into();
+                self.controls.microphone_intent.store(-1, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+}

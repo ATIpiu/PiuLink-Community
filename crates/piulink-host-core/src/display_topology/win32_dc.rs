@@ -669,19 +669,39 @@ pub fn set_primary_by_windows_name_impl(target_win_name: &str) -> bool {
         return true;
     }
     shift_source_mode_positions(&mut modes, ox, oy);
+    // Never pass SDC_SAVE_TO_DATABASE here: stream recovery must restore runtime
+    // topology without overwriting the user's permanent Windows CCD database.
     let rc = unsafe {
         SetDisplayConfig(
             paths.len() as u32,
             paths.as_ptr(),
             modes.len() as u32,
             modes.as_ptr(),
-            SDC_USE_SUPPLIED_DISPLAY_CONFIG
-                | SDC_APPLY
-                | SDC_SAVE_TO_DATABASE
-                | SDC_ALLOW_CHANGES,
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_ALLOW_CHANGES,
         )
     };
     rc == 0
+}
+
+pub fn active_physical_monitor_paths_impl() -> Vec<String> {
+    let Some((paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for p in paths {
+        if !is_known_physical_path(&p) {
+            continue;
+        }
+        let (_, dev_path) = get_target_names(&p);
+        if !dev_path.is_empty()
+            && !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&dev_path))
+        {
+            out.push(dev_path);
+        }
+    }
+    out
 }
 
 pub fn has_inactive_available_physical_target_impl() -> bool {

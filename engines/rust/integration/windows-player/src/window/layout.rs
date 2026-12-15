@@ -1,0 +1,319 @@
+use super::{client_area, state::State};
+use crate::{
+    chrome::{self, Button, Chrome},
+    compact::CompactWindow,
+};
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::{
+    Foundation::{HWND, RECT},
+    Graphics::Gdi::{
+        GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST,
+    },
+    UI::{
+        HiDpi::GetDpiForSystem,
+        WindowsAndMessaging::{
+            GetWindowPlacement, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+            SystemParametersInfoW, GWL_STYLE, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOWPLACEMENT, WS_CLIPCHILDREN,
+            WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        },
+    },
+};
+
+impl State {
+    pub(super) unsafe fn viewport(&self, window: HWND) -> RECT {
+        let area = client_area(window);
+        self.chrome.borrow().as_ref().map_or(area, |chrome| {
+            chrome.viewport(area, self.windowed.get().is_some())
+        })
+    }
+
+    pub(super) unsafe fn video_point(&self, window: HWND, (x, y): (i32, i32)) -> bool {
+        if !self.playing.get() {
+            return false;
+        }
+        self.video_bounds(window).is_some_and(|video| {
+            (video.left..video.right).contains(&x) && (video.top..video.bottom).contains(&y)
+        }) && self.local_button(window, (x, y)) == Button::None
+    }
+
+    pub(super) unsafe fn video_bounds(&self, window: HWND) -> Option<RECT> {
+        let viewport = self.viewport(window);
+        self.picture
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|frame| letterbox(viewport, frame.width as i32, frame.height as i32))
+    }
+
+    pub(super) unsafe fn toggle_compact(&self, window: HWND) {
+        if let Some(was_fullscreen) = self.restore_compact(window) {
+            if was_fullscreen {
+                self.toggle_fullscreen(window);
+            }
+            return;
+        }
+        let Some(size) = self
+            .picture
+            .lock()
+            .ok()
+            .and_then(|frame| frame.as_ref().map(|frame| (frame.width, frame.height)))
+        else {
+            return;
+        };
+        let Some(bounds) = CompactWindow::bounds(window, size) else {
+            return;
+        };
+        let was_fullscreen = self.windowed.get().is_some();
+        let pointer_was_suspended = self.pointer_lock_suspended.replace(true);
+        if was_fullscreen {
+            self.toggle_fullscreen(window);
+        }
+        let Some(previous) = CompactWindow::save(window, was_fullscreen) else {
+            self.pointer_lock_suspended.set(pointer_was_suspended);
+            if was_fullscreen {
+                self.toggle_fullscreen(window);
+            }
+            return;
+        };
+        self.release(window);
+        self.compact.set(Some(previous));
+        self.update_system_keys(window);
+        let shown = CompactWindow::show(window, bounds);
+        self.pointer_lock_suspended.set(pointer_was_suspended);
+        if !shown {
+            self.restore_compact(window);
+            if was_fullscreen {
+                self.toggle_fullscreen(window);
+            }
+        }
+        InvalidateRect(window, null(), 0);
+    }
+
+    pub(super) unsafe fn restore_compact(&self, window: HWND) -> Option<bool> {
+        let previous = self.compact.take()?;
+        self.release(window);
+        previous.restore(window);
+        self.update_system_keys(window);
+        self.update_pointer_lock(window);
+        Some(previous.was_fullscreen)
+    }
+
+    pub(super) unsafe fn toggle_fullscreen(&self, window: HWND) {
+        self.restore_compact(window);
+        self.release(window);
+        self.show_toolbar.set(false);
+        if let Some(placement) = self.windowed.take() {
+            Chrome::set_fullscreen(window, false);
+            SetWindowLongPtrW(
+                window,
+                GWL_STYLE,
+                (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN) as isize,
+            );
+            SetWindowPlacement(window, &placement);
+            SetWindowPos(
+                window,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        } else {
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(window, &mut placement) == 0 {
+                return;
+            }
+            let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return;
+            }
+            self.windowed.set(Some(placement));
+            Chrome::set_fullscreen(window, true);
+            SetWindowLongPtrW(
+                window,
+                GWL_STYLE,
+                (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN) as isize,
+            );
+            let rect = info.rcMonitor;
+            SetWindowPos(
+                window,
+                null_mut(),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        }
+        self.update_system_keys(window);
+        self.update_pointer_lock(window);
+    }
+
+    unsafe fn monitor_rect_from_handle(monitor: HMONITOR) -> Option<RECT> {
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcMonitor)
+    }
+
+    unsafe fn monitor_rect(window: HWND) -> Option<RECT> {
+        Self::monitor_rect_from_handle(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST))
+    }
+
+    pub(super) unsafe fn monitor_rect_for_dpi_change(
+        window: HWND,
+        suggested: Option<RECT>,
+    ) -> Option<RECT> {
+        suggested
+            .and_then(|rect| {
+                Self::monitor_rect_from_handle(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST))
+            })
+            .or_else(|| Self::monitor_rect(window))
+    }
+
+    pub(super) unsafe fn fit_fullscreen_monitor(&self, window: HWND) {
+        if let Some(rect) = Self::monitor_rect(window) {
+            SetWindowPos(
+                window,
+                null_mut(),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+}
+
+pub(super) unsafe fn initial_size(render_width: u32, render_height: u32) -> (i32, i32) {
+    let dpi = GetDpiForSystem().max(96) as i32;
+    let mut work = RECT::default();
+    let bounds = (SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0)
+        != 0)
+        .then_some((work.right - work.left, work.bottom - work.top));
+    initial_size_for_work_area(render_width, render_height, dpi, bounds)
+}
+
+fn initial_size_for_work_area(
+    render_width: u32,
+    render_height: u32,
+    dpi: i32,
+    bounds: Option<(i32, i32)>,
+) -> (i32, i32) {
+    let title = chrome::title_height(dpi);
+    let min_width = chrome::scale(dpi, 620);
+    let min_height = chrome::scale(dpi, 430);
+    let mut width = (render_width.min(1440) as i32).max(min_width);
+    let mut height = (render_height.min(960) as i32 + title).max(min_height);
+    if let Some((work_width, work_height)) = bounds {
+        width = width.min(work_width.max(1));
+        height = height.min(work_height.max(1));
+    }
+    let viewport = chrome::rect(0, 0, width, (height - title).max(1));
+    let video = letterbox(
+        viewport,
+        render_width.clamp(1, 8192) as i32,
+        render_height.clamp(1, 8192) as i32,
+    );
+    (
+        (video.right - video.left).max(min_width).min(width),
+        (video.bottom - video.top + title)
+            .max(min_height)
+            .min(height),
+    )
+}
+
+pub(super) fn letterbox(area: RECT, width: i32, height: i32) -> RECT {
+    let wide = (area.right - area.left).max(1);
+    let tall = (area.bottom - area.top).max(1);
+    let (w, h) = if wide * height <= tall * width {
+        (wide, (wide * height / width).max(1))
+    } else {
+        ((tall * width / height).max(1), tall)
+    };
+    let x = area.left + (wide - w) / 2;
+    let y = area.top + (tall - h) / 2;
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+pub(super) fn target_rect_for_dpi_change(
+    fullscreen: bool,
+    monitor_rect: Option<RECT>,
+    suggested: Option<RECT>,
+) -> Option<RECT> {
+    if fullscreen {
+        monitor_rect
+    } else {
+        suggested
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn initial_window_fits_the_stream_without_unnecessary_letterbox_bands() {
+        assert_eq!(
+            initial_size_for_work_area(1920, 1080, 96, Some((1920, 1040))),
+            (1440, 854)
+        );
+        assert_eq!(
+            initial_size_for_work_area(3840, 2160, 96, Some((1280, 680))),
+            (1130, 680)
+        );
+        assert_eq!(
+            initial_size_for_work_area(3440, 1440, 144, Some((980, 650))),
+            (980, 645)
+        );
+        assert_eq!(
+            initial_size_for_work_area(8, 8, 96, Some((800, 650))),
+            (620, 430)
+        );
+    }
+
+    #[test]
+    fn fullscreen_dpi_change_uses_monitor_rect_instead_of_scaled_suggestion() {
+        let monitor = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let scaled_suggestion = RECT {
+            left: 1920,
+            top: 0,
+            right: 4480,
+            bottom: 1440,
+        };
+        let fs = target_rect_for_dpi_change(true, Some(monitor), Some(scaled_suggestion)).unwrap();
+        assert_eq!((fs.left, fs.top, fs.right, fs.bottom), (1920, 0, 3840, 1080));
+
+        let win =
+            target_rect_for_dpi_change(false, Some(monitor), Some(scaled_suggestion)).unwrap();
+        assert_eq!(
+            (win.left, win.top, win.right, win.bottom),
+            (1920, 0, 4480, 1440)
+        );
+    }
+}

@@ -1,0 +1,296 @@
+use crate::{
+    chrome::{self, Chrome},
+    frame_pacing::FramePacer,
+    mappings,
+    pads::Pads,
+    virtual_pad::VirtualPad,
+};
+use piulink_windows_player::{play, BitrateController, Input, VideoColor, VideoSurface};
+use std::{
+    io,
+    os::windows::ffi::OsStrExt,
+    ptr::{null, null_mut},
+    sync::{atomic::Ordering, mpsc, Arc},
+    thread,
+    time::Instant,
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, RECT},
+    Graphics::Gdi::UpdateWindow,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+        WindowsAndMessaging::*,
+    },
+};
+
+mod config;
+mod hooks;
+mod input;
+mod layout;
+mod local_clipboard;
+mod menu;
+mod render;
+mod state;
+mod wndproc;
+
+#[cfg(test)]
+use config::Config;
+#[cfg(test)]
+use input::physical_virtual_key;
+#[cfg(test)]
+use mappings::KeyMap;
+#[cfg(test)]
+use state::{new_state, Picture, PictureFormat, State};
+#[cfg(test)]
+use std::sync::OnceLock;
+#[cfg(test)]
+use crate::compact::CompactWindow;
+#[cfg(test)]
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RSHIFT, VK_SHIFT,
+};
+
+use config::Config as PlayerConfig;
+use hooks::Hooks;
+use layout::{initial_size, letterbox};
+use state::{new_state as create_state, FrameSlot, Picture as FramePicture};
+use wndproc::wndproc;
+
+const NEW_FRAME: u32 = WM_APP + 1;
+const SESSION_ENDED: u32 = WM_APP + 2;
+const STARTUP_PHASE: u32 = WM_APP + 3;
+const SPINNER: usize = 1;
+const FINISH_FOR_RECONNECT: usize = 2;
+const MOUSE_LEAVE: u32 = 0x02a3;
+
+#[link(name = "imm32")]
+extern "system" {
+    fn ImmAssociateContext(hwnd: HWND, himc: isize) -> isize;
+}
+
+fn show_picture(window: usize, frames: &FrameSlot, picture: Arc<FramePicture>) -> io::Result<()> {
+    *frames
+        .lock()
+        .map_err(|_| io::Error::other("Player frame queue unavailable"))? = Some(picture);
+    unsafe {
+        PostMessageW(window as HWND, NEW_FRAME, 0, 0);
+    }
+    Ok(())
+}
+
+pub fn run() -> io::Result<()> {
+    let config = PlayerConfig::read()?;
+    let name = std::env::var("PIULINK_ENGINE_PIPE").ok().filter(|name| {
+        (10..=160).contains(&name.len())
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    });
+    let (sender, inbox) = mpsc::channel();
+    let state = create_state(
+        &config,
+        sender,
+        mappings::load().unwrap_or_default(),
+        name.is_some(),
+    );
+    let controls = state.controls.clone();
+    let ceiling = controls.bitrate_ceiling as u32;
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = GetModuleHandleW(null());
+        let class_name = wide("PiuLinkRustPlayer");
+        let branded_icon = std::env::current_exe()
+            .ok()
+            .map(|path| {
+                let file = path.with_file_name("PiuLink.ico");
+                let icon_path: Vec<_> = file.as_os_str().encode_wide().chain([0]).collect();
+                LoadImageW(
+                    null_mut(),
+                    icon_path.as_ptr(),
+                    IMAGE_ICON,
+                    0,
+                    0,
+                    LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                ) as HICON
+            })
+            .filter(|icon| !icon.is_null());
+        let class = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance,
+            hIcon: branded_icon.unwrap_or_else(|| LoadIconW(null_mut(), IDI_APPLICATION)),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: class_name.as_ptr(),
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let (width, height) = initial_size(config.width, config.height);
+        let window = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            class_name.as_ptr(),
+            wide("PiuLink 串流").as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if window.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        ImmAssociateContext(window, 0);
+        let gamepad_input = if config.show_virtual_gamepad {
+            VirtualPad::create(window, false).ok().map(|pad| {
+                let input = pad.input();
+                state.virtual_pad.replace(Some(pad));
+                input
+            })
+        } else {
+            None
+        };
+        state.chrome.replace(Some(std::rc::Rc::new(Chrome::new(window))));
+        SetWindowLongPtrW(window, GWLP_USERDATA, (&*state as *const state::State) as isize);
+        Chrome::apply(window);
+        start_wait_animation(window);
+        ShowWindow(window, SW_SHOWNORMAL);
+        UpdateWindow(window);
+        let hdr_ready = if config.hdr {
+            let frame = letterbox(
+                state.viewport(window),
+                config.width.clamp(1, 8192) as i32,
+                config.height.clamp(1, 8192) as i32,
+            );
+            let color = if config.enable_yuv444 {
+                VideoColor::Hdr10444
+            } else {
+                VideoColor::Hdr10
+            };
+            if let Ok(surface) = VideoSurface::new(window, frame, color) {
+                state.surface.replace(Some(surface));
+                true
+            } else {
+                state.failure.set(Some(
+                    "当前显示器无法使用 HDR。请在 Windows 设置中开启 HDR，或关闭串流 HDR。",
+                ));
+                false
+            }
+        } else {
+            false
+        };
+        let stop = state.stop.clone();
+        let pacer = if config.frame_pacing {
+            let frames = state.picture.clone();
+            let window = window as usize;
+            FramePacer::start(config.fps, move |picture| {
+                let _ = show_picture(window, &frames, picture);
+            })
+            .ok()
+        } else {
+            None
+        };
+        let mut hooks = Hooks {
+            window: window as usize,
+            frames: state.picture.clone(),
+            pacer,
+            input: inbox,
+            telemetry: None,
+            telemetry_name: name,
+            first_reported: false,
+            last_startup_notice: Instant::now(),
+            measured: Instant::now(),
+            frame_count: 0,
+            controls,
+            pads: Pads::new(
+                config.multi_controller,
+                config.swap_gamepad_face_buttons,
+                config.gamepad_deadzone_percent,
+            ),
+            virtual_pad: gamepad_input,
+            background_gamepad: config.background_gamepad,
+            mute_on_focus_loss: config.mute_on_focus_loss,
+            hdr_ready,
+            sequence: 0,
+            rate: BitrateController::new(
+                config.auto_bitrate,
+                config.bitrate_kbps,
+                ceiling,
+                u32::from(config.fps),
+                config.hold_quality_on_loss,
+            ),
+            rate_started: Instant::now(),
+            rate_sampled: Instant::now(),
+        };
+        let _ = state.input.send(Input::Extension {
+            operation: 0,
+            value: 0,
+        });
+        state.sync_remote_cursor();
+        let worker = thread::spawn(move || {
+            let result = config
+                .setup()
+                .and_then(|request| play(&request, &stop, &mut hooks));
+            let detail = match result.as_ref().map_err(io::Error::kind) {
+                Ok(()) => 0,
+                Err(kind) if retryable(kind) => 1,
+                Err(io::ErrorKind::Unsupported) if config.enable_yuv444 => 4,
+                Err(io::ErrorKind::Unsupported) => 2,
+                Err(_) => 3,
+            };
+            PostMessageW(hooks.window as HWND, SESSION_ENDED, detail, 0);
+            result
+        });
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            if !(state.playing.get() && matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)) {
+                TranslateMessage(&message);
+            }
+            DispatchMessageW(&message);
+        }
+        state.stop.store(true, Ordering::Release);
+        let result = worker
+            .join()
+            .map_err(|_| io::Error::other("Player worker ended unexpectedly"))?;
+        if state.user_closed.get() {
+            return Ok(());
+        }
+        result
+    }
+}
+
+pub fn retryable(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        kind,
+        TimedOut
+            | BrokenPipe
+            | ConnectionReset
+            | ConnectionAborted
+            | NotConnected
+            | NetworkUnreachable
+            | HostUnreachable
+    )
+}
+
+unsafe fn start_wait_animation(window: HWND) {
+    if chrome::animations_enabled() {
+        SetTimer(window, SPINNER, 100, None);
+    }
+}
+
+unsafe fn client_area(window: HWND) -> RECT {
+    let mut area = RECT::default();
+    GetClientRect(window, &mut area);
+    area
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod shortcut_tests;

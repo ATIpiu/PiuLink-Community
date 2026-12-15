@@ -1,0 +1,761 @@
+use super::{
+    cursor, encoder_path, hdr,
+    source::{
+        order_capture_sources, secure_desktop_active, spawn_dxgi_sdr_helper, CaptureChild,
+        DesktopSource, DesktopWorker, EncoderInput, NativeFeed, CAPTURE_START_TIMEOUT,
+    },
+    Mode,
+};
+use crate::{
+    codec::{vendor_frames::VendorFrames, Codec},
+    colorspace::WgcMode,
+    encoded_frame::EncodedFrame,
+    encoder_policy::Backend,
+    video_control::RateRequest,
+};
+use anyhow::{ensure, Context, Result};
+use std::{
+    io::{BufReader, Write},
+    process::{Command, Stdio},
+    sync::{mpsc, Arc},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub(super) struct Capture {
+    pub(super) child: CaptureChild,
+    pub(super) last_sent: Option<crate::video_control::SentPictures>,
+    pub(super) rate_request: Option<(RateRequest, Instant, mpsc::Sender<Result<bool>>)>,
+    pub(super) desktop: Option<DesktopWorker>,
+    pub(super) shared: Option<NativeFeed>,
+    pub(super) hardware: Option<VendorFrames>,
+    pub(super) cursor_visible: bool,
+    pub(super) secure_desktop: bool,
+    pub(super) source: DesktopSource,
+    pub(super) output_id: Option<String>,
+    pub(super) hdr: Option<hdr::Metadata>,
+    pub(super) first: Option<EncodedFrame>,
+    pub(super) clock: Option<(Duration, Instant)>,
+    pub(super) frames: crate::capture_queue::Receiver,
+}
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if self.shared.is_some() {
+            self.child.stop_gracefully();
+        } else {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+impl Capture {
+    pub(super) fn sync_cursor(&mut self) {
+        let visible = cursor::visible();
+        if visible == self.cursor_visible {
+            return;
+        }
+        if let Some(feed) = &self.shared {
+            feed.publisher.set_cursor(visible);
+            self.cursor_visible = visible;
+            return;
+        }
+        let stdin = match &mut self.desktop {
+            Some(raw) => raw.0.stdin_mut(),
+            None => self.child.stdin_mut(),
+        };
+        if let Some(pipe) = stdin {
+            if let Err(error) = writeln!(pipe, "cursor {}", u8::from(visible)) {
+                eprintln!("Capture cursor update failed: {error}");
+            }
+        }
+        self.cursor_visible = visible;
+    }
+
+    pub(super) fn sent(&mut self, frame: &EncodedFrame, next_wire: u32) {
+        self.last_sent = frame.native_index.map(|index| {
+            crate::video_control::SentPictures::record(self.last_sent, next_wire - 1, index)
+        });
+    }
+    pub(super) fn native_rate(&self) -> bool {
+        matches!(self.source, DesktopSource::Native { .. })
+    }
+    pub(super) fn request_rate(&mut self, request: RateRequest, reply: mpsc::Sender<Result<bool>>) {
+        if !matches!(self.source, DesktopSource::Native { .. }) {
+            let _ = reply.send(Ok(false));
+            return;
+        }
+        let result = self
+            .child
+            .stdin_mut()
+            .context("missing NVENC control pipe")
+            .and_then(|pipe| {
+                Ok(match request {
+                    RateRequest::Manual(target) => writeln!(pipe, "rate {target}")?,
+                    RateRequest::Adaptive(on) => writeln!(pipe, "adaptive {}", u8::from(on))?,
+                })
+            });
+        match result {
+            Ok(()) => self.rate_request = Some((request, Instant::now(), reply)),
+            Err(err) => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+    pub(super) fn rate_applied(&mut self, ack: (RateRequest, u32), mode: &mut Mode) -> Result<()> {
+        let (request, _, reply) = self
+            .rate_request
+            .take()
+            .context("unexpected NVENC rate reply")?;
+        ensure!(
+            ack.0 == request && (ack.1 == 0 || ack.1 == request.confirmed()),
+            "mismatched NVENC rate reply"
+        );
+        if ack.1 != 0 {
+            match request {
+                RateRequest::Manual(kbps) => mode.set_bitrate(kbps),
+                RateRequest::Adaptive(on) => mode.adaptive = on,
+            }
+            let _ = reply.send(Ok(true));
+        } else {
+            let _ = reply.send(Err(anyhow::anyhow!("NVENC declined the target")));
+        }
+        Ok(())
+    }
+    pub(super) fn presentation_time(&mut self, pts: Option<Duration>) -> Option<Instant> {
+        let pts = pts?;
+        let now = Instant::now();
+        let (first, origin) = self.clock.get_or_insert((pts, now));
+        if pts < *first {
+            *first = pts;
+            *origin = now;
+            return Some(now);
+        }
+        let delta = pts - *first;
+        if let Some(candidate_origin) = now.checked_sub(delta) {
+            if candidate_origin < *origin {
+                *origin = candidate_origin;
+            } else if now.saturating_duration_since(*origin + delta) > Duration::from_millis(150) {
+                // Re-anchor when the upstream source produces fewer frames per second than requested.
+                *origin = candidate_origin;
+            }
+        }
+        Some(origin.checked_add(delta)?.min(now))
+    }
+
+    pub(super) fn start(
+        m: Mode,
+        output: Option<&str>,
+        capture: Option<&str>,
+        adapter: Option<&str>,
+        deadline: Option<Instant>,
+        feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
+    ) -> Result<(Self, crate::input::PointerTarget)> {
+        Self::start_with_notice(m, output, capture, adapter, deadline, true, feeds, |_| Ok(()))
+    }
+
+    pub(super) fn start_with_notice(
+        m: Mode,
+        output: Option<&str>,
+        capture: Option<&str>,
+        adapter: Option<&str>,
+        deadline: Option<Instant>,
+        wake_idle_desktop: bool,
+        feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
+        mut notify_hdr: impl FnMut(Option<hdr::Metadata>) -> Result<()>,
+    ) -> Result<(Self, crate::input::PointerTarget)> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Dxgi::{
+            Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, IDXGIOutput6,
+        };
+        if wake_idle_desktop {
+            crate::display_power::wake();
+            let _ = crate::secure_input_client::wake_display();
+        }
+        let mut target = crate::display::capture_target(output, adapter)?;
+        let wake_delay = Duration::from_millis(500);
+        if target.is_none()
+            && wake_idle_desktop
+            && deadline.is_none_or(|until| Instant::now() + wake_delay < until)
+        {
+            crate::display_power::wake();
+            let _ = crate::secure_input_client::wake_display();
+            thread::sleep(wake_delay);
+            target = crate::display::capture_target(output, adapter)?;
+        }
+        let (index, selected) = target.context("no active output matches the capture selection")?;
+        let desc = selected.desc;
+        let output_id = output.map(str::to_owned).or_else(|| {
+            let id = crate::display::unique_id_for_name(
+                &crate::capture_topology::utf16_text(&desc.DeviceName),
+            )?;
+            crate::capture_topology::ensure_current(&selected.factory).ok()?;
+            Some(id)
+        });
+        let space = selected.output
+            .cast::<IDXGIOutput6>()
+            .and_then(|o| unsafe { o.GetDesc1() })
+            .ok();
+        let hdr = space.filter(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        let pq = m.main10 && hdr.is_some();
+        let wgc_color = WgcMode::for_output(hdr.is_some(), m.main10);
+        let primary = DesktopSource::GraphicsCapture {
+            index,
+            monitor: desc.Monitor.0 as usize,
+            color: wgc_color,
+        };
+        ensure!(
+            !m.main10 || space.is_some(),
+            "display color space unavailable"
+        );
+        let duplication = DesktopSource::Duplication {
+            index,
+            monitor: desc.Monitor.0 as usize,
+            scrgb: hdr.is_some(),
+            pq,
+        };
+        let gdi = DesktopSource::Gdi {
+            monitor: desc.Monitor.0 as usize,
+            name: desc.DeviceName,
+        };
+        let secure_desktop = secure_desktop_active();
+        let automatic = [&primary, &duplication, &gdi];
+        let unknown = [&primary, &gdi];
+        let sources = match capture {
+            _ if secure_desktop => &automatic[1..],
+            None | Some("") if space.is_none() => &unknown[..],
+            None | Some("") => &automatic[..],
+            Some("ddx") => &automatic[1..2],
+            Some("wgc") => &automatic[..1],
+            Some(other) => anyhow::bail!("unsupported Windows capture setting: {other}"),
+        };
+        let native_wgc = DesktopSource::Native {
+            method: wgc_color.method(),
+            index,
+            monitor: desc.Monitor.0 as usize,
+        };
+        let native_duplication = DesktopSource::Native {
+            method: if m.main10 && hdr.is_some() {
+                "scrgb-pq"
+            } else if hdr.is_some() {
+                "scrgb"
+            } else {
+                "ddx"
+            },
+            index,
+            monitor: desc.Monitor.0 as usize,
+        };
+        let ordered = order_capture_sources(
+            sources,
+            m.encoder,
+            m.main10,
+            m.chroma444,
+            secure_desktop,
+            &native_wgc,
+            &native_duplication,
+        );
+        let metadata = hdr.filter(|_| m.main10).map(|desc| {
+            hdr::Metadata::from_luminance(
+                desc.MaxLuminance,
+                desc.MinLuminance,
+                desc.MaxFullFrameLuminance,
+            )
+        });
+        if m.control_v13 {
+            // Publish enabled or disabled before opening the encoder so the
+            // receiver can set its display mode before the first picture.
+            notify_hdr(metadata)?;
+        }
+        let mut capture = Self::try_sources(
+            m, &encoder_path()?, &ordered, deadline, wake_idle_desktop, secure_desktop, feeds,
+        )?;
+        eprintln!("Video capture output: {index}");
+        let effective_hdr = if matches!(capture.source, DesktopSource::Gdi { .. }) {
+            if m.control_v13 && metadata.is_some() {
+                let _ = notify_hdr(None);
+            }
+            None
+        } else {
+            metadata
+        };
+        capture.output_id = output_id;
+        capture.hdr = effective_hdr;
+        capture.secure_desktop = secure_desktop;
+        Ok((
+            capture,
+            crate::input::PointerTarget {
+                monitor: desc.Monitor.0 as usize,
+                video: [m.width, m.height],
+            },
+        ))
+    }
+
+    pub(super) fn try_sources(
+        m: Mode,
+        executable: &std::path::Path,
+        sources: &[&DesktopSource],
+        deadline: Option<Instant>,
+        wake_idle_desktop: bool,
+        secure_desktop: bool,
+        feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
+    ) -> Result<Self> {
+        let vendor = crate::codec::hardware_frames(
+            m.encoder, m.codec, m.main10, m.chroma444, m.encoder_options,
+        );
+        for (source_idx, &capture_source) in sources.iter().enumerate() {
+            // A live display change must preserve the client's confirmed encoder mode,
+            // except when falling back to GDI on a protected/secure desktop.
+            if m.adaptive
+                && !matches!(capture_source, DesktopSource::Native { .. })
+                && !(secure_desktop && matches!(capture_source, DesktopSource::Gdi { .. }))
+            {
+                continue;
+            }
+            let spawn_mode = if matches!(capture_source, DesktopSource::Gdi { .. }) && m.adaptive {
+                let mut non_adaptive = m;
+                non_adaptive.adaptive = false;
+                non_adaptive
+            } else {
+                m
+            };
+            let preferred = match capture_source {
+                DesktopSource::Native { .. } => (!secure_desktop)
+                    .then_some(feeds)
+                    .flatten()
+                    .map(EncoderInput::Shared),
+                DesktopSource::GraphicsCapture { .. } | DesktopSource::Duplication { .. } => {
+                    vendor.map(EncoderInput::Hardware)
+                }
+                DesktopSource::Gdi { .. } => None,
+            };
+            let has_later_source = source_idx + 1 < sources.len();
+            let max_attempts = if has_later_source && !matches!(capture_source, DesktopSource::Gdi { .. }) {
+                if secure_desktop || matches!(capture_source, DesktopSource::Native { .. }) {
+                    3
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
+            for attempt in 0..max_attempts {
+                if attempt > 0 {
+                    let min_remaining = if secure_desktop {
+                        Duration::from_millis(2000)
+                    } else {
+                        Duration::from_millis(1200)
+                    };
+                    if deadline.is_some_and(|end| end.saturating_duration_since(Instant::now()) <= min_remaining) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(if secure_desktop { 200 } else { 150 }));
+                }
+                for input in preferred.clone().into_iter().chain([EncoderInput::Standard]) {
+                    ensure!(
+                        deadline.is_none_or(|end| Instant::now() < end),
+                        "capture request expired"
+                    );
+                    let mut capture = match Self::spawn(
+                        spawn_mode, executable, capture_source, wake_idle_desktop, secure_desktop, input, deadline,
+                    ) {
+                        Ok(capture) => capture,
+                        Err(error) => {
+                            eprintln!("Starting desktop encoder: {error}");
+                            continue;
+                        }
+                    };
+                    let timeout = deadline.map_or(CAPTURE_START_TIMEOUT, |end| {
+                        let remaining = end.saturating_duration_since(Instant::now());
+                        let per_source = if secure_desktop && has_later_source {
+                            remaining
+                                .saturating_sub(Duration::from_millis(1200))
+                                .max(Duration::from_millis(800))
+                                .min(Duration::from_millis(2200))
+                        } else {
+                            CAPTURE_START_TIMEOUT
+                        };
+                        // Leave time to open the same source with legacy input if
+                        // this resolution fails despite a successful hardware probe.
+                        per_source.min(if matches!(input, EncoderInput::Hardware(_)) {
+                            remaining / 2
+                        } else {
+                            remaining
+                        })
+                    });
+                    if let Ok(frame) = capture.frames.recv_timeout(timeout) {
+                        capture.first = Some(frame);
+                        eprintln!("Video encoder selected: {} {}", m.encoder.name(), m.codec.format());
+                        let color = capture_source.color(m);
+                        eprintln!(
+                            "Video capture route: {} ({}) / {:?}, {}-bit, {} range",
+                            capture_source.route(),
+                            if matches!(input, EncoderInput::Shared(_)) {
+                                "shared GPU"
+                            } else if matches!(capture_source, DesktopSource::Native { .. }) {
+                                "local GPU"
+                            } else {
+                                "raw capture"
+                            },
+                            color.standard,
+                            color.bit_depth,
+                            if color.full_range { "full" } else { "limited" },
+                        );
+                        if let Some(hardware) = capture.hardware {
+                            eprintln!("FFmpeg hardware frame input: {hardware:?}");
+                        }
+                        return Ok(capture);
+                    }
+                }
+            }
+        }
+        anyhow::bail!(
+            "Windows screen capture could not start {} encoding",
+            m.codec.format()
+        )
+    }
+
+    pub(super) fn spawn(
+        m: Mode,
+        executable: &std::path::Path,
+        source: &DesktopSource,
+        wake_idle_desktop: bool,
+        secure_desktop: bool,
+        input: EncoderInput<'_>,
+        deadline: Option<Instant>,
+    ) -> Result<Self> {
+        let cursor_visible = cursor::visible();
+        if let DesktopSource::Native {
+            method,
+            index,
+            monitor,
+        } = source
+        {
+            ensure!(
+                matches!(m.encoder, Backend::Nvenc | Backend::AmdVce),
+                "native capture requires NVENC or AMF"
+            );
+            let helper = executable.with_file_name("piulink-dxgi-sdr.exe");
+            let shared = if let EncoderInput::Shared(registry) = input {
+                let output = crate::shared_capture::Output { method, index: *index, monitor: *monitor };
+                let start_limit = Instant::now() + CAPTURE_START_TIMEOUT;
+                let deadline = deadline.map_or(start_limit, |end| end.min(start_limit));
+                let publisher =
+                    registry.acquire(&helper, output, cursor_visible, wake_idle_desktop, deadline)?;
+                Some(NativeFeed { registry: registry.clone(), publisher })
+            } else {
+                None
+            };
+            let format = match m.codec {
+                Codec::Avc => "0",
+                Codec::Hevc => "1",
+                Codec::Av1 => "2",
+            };
+            let mut args = vec![
+                if m.encoder == Backend::AmdVce {
+                    "--amf".to_owned()
+                } else {
+                    "--nvenc".to_owned()
+                },
+                (*method).to_owned(),
+                index.to_string(),
+                monitor.to_string(),
+                m.width.to_string(),
+                m.height.to_string(),
+                m.rate.to_string(),
+                m.csc.to_string(),
+                format.to_owned(),
+                m.bitrate_kbps.to_string(),
+                m.reference_limit.to_string(),
+            ];
+            if m.main10 {
+                args.push("--main10".into());
+            }
+            if m.chroma444 {
+                args.push("--444".into());
+            }
+            if m.adaptive {
+                args.push("--adaptive".into());
+            }
+            let env = [
+                ("PIULINK_CAPTURE_CURSOR", if cursor_visible { "1" } else { "0" }),
+                ("PIULINK_CAPTURE_WAKE", if wake_idle_desktop { "1" } else { "0" }),
+                (
+                    "PIULINK_NVENC_REALTIME_HAGS",
+                    if m.encoder_options.nvenc_realtime_hags { "1" } else { "0" },
+                ),
+            ];
+            let child = spawn_dxgi_sdr_helper(
+                &helper,
+                &args,
+                &env,
+                secure_desktop,
+                shared.as_ref().map(|s| s.publisher.token()),
+                (m.encoder == Backend::Nvenc).then_some(m.encoder_options.nvenc),
+            )?;
+            let mut capture = Self::launch_child(child, m, source, None, cursor_visible, secure_desktop)?;
+            capture.shared = shared;
+            return Ok(capture);
+        }
+        let color = source.color(m);
+        let metadata = color.codec();
+        let range = if color.full_range { "pc" } else { "tv" };
+        let matrix = if metadata.swscale == 1 {
+            "bt709"
+        } else {
+            "smpte170m"
+        };
+        let mut command = Command::new(crate::codec::ffmpeg_for_backend(executable, m.encoder));
+        command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        if let EncoderInput::Hardware(vendor) = input {
+            vendor.device(&mut command);
+        }
+        let desktop = source.input(
+            &mut command,
+            m,
+            executable,
+            &metadata,
+            cursor_visible,
+            wake_idle_desktop,
+            secure_desktop,
+        )?;
+        command.args([
+            "-an",
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            "1:90000",
+        ]);
+        if let EncoderInput::Hardware(vendor) = input {
+            vendor.upload(&mut command);
+        } else if matches!(source, DesktopSource::Gdi { .. }) {
+            let pix_fmt = crate::codec::pixel_format(m.main10, m.chroma444);
+            let filter = format!(
+                "scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range={range}:out_color_matrix={matrix},format={pix_fmt},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                w=m.width, h=m.height
+            );
+            command.args(["-vf", &filter, "-pix_fmt", pix_fmt]);
+        } else if m.encoder == Backend::Software && m.codec == Codec::Av1 {
+            let format = if m.main10 { "yuv420p10le" } else { "yuv420p" };
+            command.args(["-pix_fmt", format]);
+        }
+        command.args([
+            "-color_range",
+            &metadata.range.to_string(),
+            "-colorspace",
+            &metadata.matrix.to_string(),
+            "-color_primaries",
+            &metadata.primaries.to_string(),
+            "-color_trc",
+            &metadata.transfer.to_string(),
+            "-g",
+            &m.fps.to_string(),
+            "-b:v",
+            &format!("{}k", m.bitrate_kbps),
+            "-maxrate",
+            &format!("{}k", m.bitrate_kbps),
+        ]);
+        ensure!(
+            m.encoder.configure(
+                &mut command, m.codec, m.bitrate_kbps, m.fps, m.reference_limit, m.encoder_options,
+            ),
+            "selected encoder does not support the requested codec"
+        );
+        command.args([
+            "-map",
+            "0:v:0",
+            "-stats_mux_pre",
+            "pipe:2",
+            "-stats_mux_pre_fmt",
+            "PLFRAME {size} {key} {pts} {tb}",
+            "-flush_packets",
+            "1",
+            "-f",
+            "data",
+            "pipe:1",
+        ]);
+        let mut capture = Self::launch(command, m, source, Some(desktop), cursor_visible, secure_desktop)?;
+        if let EncoderInput::Hardware(vendor) = input {
+            capture.hardware = Some(vendor);
+        }
+        Ok(capture)
+    }
+    pub(super) fn launch(
+        mut command: Command,
+        m: Mode,
+        source: &DesktopSource,
+        desktop: Option<DesktopWorker>,
+        cursor_visible: bool,
+        secure_desktop: bool,
+    ) -> Result<Self> {
+        command.stderr(Stdio::piped()).stdout(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let child = CaptureChild::Local(command.spawn()?);
+        Self::launch_child(child, m, source, desktop, cursor_visible, secure_desktop)
+    }
+
+    pub(super) fn launch_child(
+        mut child: CaptureChild,
+        m: Mode,
+        source: &DesktopSource,
+        desktop: Option<DesktopWorker>,
+        cursor_visible: bool,
+        secure_desktop: bool,
+    ) -> Result<Self> {
+        let mut output = child.take_stdout().context("capture pipe unavailable")?;
+        let mut meta = BufReader::new(
+            child
+                .take_stderr()
+                .context("capture metadata unavailable")?,
+        );
+        let queue_capacity = (m.fps as usize).div_ceil(8).clamp(6, 24);
+        let (tx, frames) = crate::capture_queue::channel(queue_capacity);
+        thread::spawn(move || {
+            let max = 4092 * (m.packet - 16) - 8;
+            loop {
+                match EncodedFrame::read(&mut meta, &mut output, max) {
+                    Ok(Some(frame)) => {
+                        if !tx.push(frame) {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        eprintln!("Reading encoded frame: {error}");
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            last_sent: None,
+            rate_request: None,
+            desktop,
+            shared: None,
+            hardware: None,
+            cursor_visible,
+            secure_desktop,
+            source: source.to_owned(),
+            output_id: None,
+            hdr: None,
+            frames,
+            first: None,
+            clock: None,
+        })
+    }
+}
+
+// The FFmpeg subprocess cannot invalidate references or force a picture type
+// on a queued frame. Race a fresh encoder's IDR against the active GOP. Keep
+// sending the active stream until an independently decodable picture is ready.
+#[derive(Default)]
+pub(super) struct Refresh {
+    pub(super) pending: Option<Capture>,
+    pub(super) attempted: Option<Instant>,
+    pub(super) range: Option<(i64, i64)>,
+    pub(super) last_invalidation: Option<u32>,
+}
+impl Refresh {
+    pub(super) fn invalidate(&mut self, first: i64, last: i64) {
+        self.range = Some(match self.range {
+            Some((a, b)) if a <= b && first <= last => (a.min(first), b.max(last)),
+            Some(_) => (1, 0),
+            None => (first, last),
+        });
+    }
+
+    pub(super) fn apply_range(&mut self, mode: Mode, active: &mut Capture) {
+        let Some((first, last)) = self.range else {
+            return;
+        };
+        if active.native_rate()
+            && active.last_sent.is_some()
+            && self.last_invalidation == active.last_sent.map(|p| p.wire)
+        {
+            return;
+        }
+        self.range = None;
+        if let Some((f, l)) = active.last_sent.and_then(|p| p.encoder_range(first, last)) {
+            if let Some(pipe) = active.child.stdin_mut() {
+                if writeln!(pipe, "invalidate {f} {l}").is_ok() {
+                    self.last_invalidation = active.last_sent.map(|p| p.wire);
+                    return;
+                }
+            }
+        }
+        self.client_request(mode, active);
+    }
+    pub(super) fn client_request(&mut self, mode: Mode, active: &mut Capture) {
+        if !matches!(active.source, DesktopSource::Native { .. }) {
+            self.request(mode, active);
+        } else if self.can_request() {
+            if let Some(pipe) = active.child.stdin_mut() {
+                self.request_native_idr(pipe);
+            }
+        }
+    }
+    pub(super) fn request_native_idr(&mut self, pipe: &mut (impl Write + ?Sized)) {
+        self.attempted = Some(Instant::now());
+        let _ = writeln!(pipe, "idr");
+    }
+    pub(super) fn recover_native_queue(
+        &mut self,
+        frames: &crate::capture_queue::Receiver,
+        pipe: &mut (impl Write + ?Sized),
+    ) {
+        // After overflow the queue discards every interframe until an IDR arrives.
+        // Request it once per gap. The native encoder already coalesces close IDRs.
+        if frames.take_keyframe_request() {
+            self.request_native_idr(pipe);
+        }
+    }
+    pub(super) fn can_request(&self) -> bool {
+        self.pending.is_none()
+            && self.attempted.is_none_or(|t| t.elapsed() >= Duration::from_millis(300))
+    }
+    pub(super) fn request(&mut self, mode: Mode, active: &Capture) {
+        if !self.can_request() {
+            return;
+        }
+        self.attempted = Some(Instant::now());
+        match encoder_path()
+            .and_then(|exe| {
+                let input = active.shared.as_ref().map(|feed| EncoderInput::Shared(&feed.registry))
+                    .or_else(|| active.hardware.map(EncoderInput::Hardware))
+                    .unwrap_or_default();
+                Capture::spawn(mode, &exe, &active.source, false, active.secure_desktop, input, None)
+            })
+        {
+            Ok(mut next) => {
+                next.output_id = active.output_id.clone();
+                next.hdr = active.hdr;
+                self.pending = Some(next);
+            }
+            Err(err) => eprintln!("Starting keyframe encoder: {err}"),
+        }
+    }
+
+    pub(super) fn poll(&mut self, active: &mut Capture) {
+        let Some(next) = self.pending.as_mut() else {
+            return;
+        };
+        match next.frames.try_recv() {
+            Ok(au) if au.key => {
+                next.first = Some(au);
+                std::mem::swap(active, next);
+            }
+            Ok(_) | Err(mpsc::TryRecvError::Empty)
+                if self
+                    .attempted
+                    .is_some_and(|t| t.elapsed() < CAPTURE_START_TIMEOUT) =>
+            {
+                return
+            }
+            _ => {}
+        }
+        self.pending.take();
+    }
+}

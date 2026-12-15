@@ -1,0 +1,364 @@
+use super::{
+    show_picture,
+    state::{Controls, FrameSlot, Picture, PictureFormat},
+    STARTUP_PHASE,
+};
+use crate::{
+    frame_pacing::FramePacer,
+    ipc::{Bridge, MicrophoneState},
+    pads::Pads,
+    stream_bar,
+    virtual_pad::VirtualPadInput,
+};
+use piulink_windows_player::{
+    BitrateController, BitrateSample, Input, Nv12Frame, P010Frame, Packed444Frame, PlaybackHooks,
+    StartupPhase, VideoProfile,
+};
+use std::{
+    io,
+    ptr::null,
+    sync::{atomic::Ordering, mpsc, Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    Graphics::Gdi::InvalidateRect,
+    UI::WindowsAndMessaging::{PostMessageW, HTCLIENT, WM_SETCURSOR},
+};
+
+pub(super) struct Hooks {
+    pub(super) window: usize,
+    pub(super) frames: FrameSlot,
+    pub(super) pacer: Option<FramePacer<Arc<Picture>>>,
+    pub(super) input: mpsc::Receiver<Input>,
+    pub(super) telemetry: Option<Bridge>,
+    pub(super) telemetry_name: Option<String>,
+    pub(super) first_reported: bool,
+    pub(super) last_startup_notice: Instant,
+    pub(super) measured: Instant,
+    pub(super) frame_count: u32,
+    pub(super) controls: Arc<Controls>,
+    pub(super) pads: Pads,
+    pub(super) virtual_pad: Option<VirtualPadInput>,
+    pub(super) background_gamepad: bool,
+    pub(super) mute_on_focus_loss: bool,
+    pub(super) hdr_ready: bool,
+    pub(super) sequence: u64,
+    pub(super) rate: BitrateController,
+    pub(super) rate_started: Instant,
+    pub(super) rate_sampled: Instant,
+}
+
+impl PlaybackHooks for Hooks {
+    fn startup(&mut self, phase: StartupPhase) {
+        unsafe {
+            PostMessageW(self.window as HWND, STARTUP_PHASE, phase as usize, 0);
+        }
+    }
+
+    fn wants_foundation_microphone(&self) -> bool {
+        self.controls.foundation_microphone
+    }
+
+    fn negotiated_microphone(&mut self, port: Option<u16>) {
+        self.controls
+            .microphone_port
+            .store(port.unwrap_or(0), Ordering::Release);
+    }
+
+    fn negotiated_video(&mut self, profile: VideoProfile) {
+        if let Ok(mut performance) = self.controls.performance.lock() {
+            performance.profile = Some(profile);
+        }
+        if self.controls.stats.load(Ordering::Relaxed) {
+            unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+        }
+    }
+
+    fn service_presentation(&mut self) -> io::Result<()> {
+        if self.first_reported || self.telemetry.is_none() {
+            return Ok(());
+        }
+        if self.controls.first_presented.load(Ordering::Acquire) {
+            self.report(0.0, true)?;
+            self.first_reported = true;
+        } else if self.last_startup_notice.elapsed() >= Duration::from_secs(1) {
+            self.report_pending_presentation()?;
+        }
+        Ok(())
+    }
+
+    fn frame(&mut self, frame: Nv12Frame) -> io::Result<()> {
+        self.publish_frame(
+            frame.width,
+            frame.height,
+            frame.bytes,
+            frame.timestamp,
+            PictureFormat::Nv12,
+        )
+    }
+
+    fn hdr_supported(&self) -> bool {
+        self.hdr_ready
+    }
+
+    fn yuv444_supported(&self) -> bool {
+        true
+    }
+
+    fn yuv444_frame(&mut self, frame: Packed444Frame) -> io::Result<()> {
+        self.publish_frame(
+            frame.width,
+            frame.height,
+            frame.bytes,
+            frame.timestamp,
+            PictureFormat::Chroma444(frame.format),
+        )
+    }
+
+    fn hdr_frame(&mut self, frame: P010Frame) -> io::Result<()> {
+        self.publish_frame(
+            frame.width,
+            frame.height,
+            frame.bytes,
+            frame.timestamp,
+            PictureFormat::P010,
+        )
+    }
+
+    fn input(&mut self) -> Option<Input> {
+        let fps = f64::from(self.controls.fps_milli.load(Ordering::Relaxed)) / 1000.0;
+        let mut applied_fps = None;
+        let bridge_input = if let Some(pipe) =
+            self.telemetry.as_mut().filter(|_| self.first_reported)
+        {
+            let microphone = self.controls.microphone_intent.swap(0, Ordering::AcqRel);
+            let sent = if microphone != 0 {
+                pipe.request_microphone(
+                    microphone > 0,
+                    self.controls.microphone_port.load(Ordering::Acquire),
+                )
+            } else {
+                Ok(())
+            };
+            match sent.and_then(|()| {
+                pipe.poll(
+                    fps,
+                    self.controls.live_display,
+                    self.controls.bitrate_ceiling,
+                    |status| {
+                        if let Some(Ok(mut mic)) =
+                            self.controls.microphone.as_ref().map(Mutex::lock)
+                        {
+                            let changed = mic.state != status.state;
+                            *mic = status;
+                            if changed {
+                                unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+                            }
+                        }
+                    },
+                    |new_fps| applied_fps = Some(new_fps),
+                )
+            }) {
+                Ok(input) => input,
+                Err(_) => {
+                    if let Some(Ok(mut mic)) = self.controls.microphone.as_ref().map(Mutex::lock) {
+                        mic.state = MicrophoneState::Failed;
+                        mic.detail = "串流控制通道已断开。".into();
+                        unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+                    }
+                    self.telemetry = None;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(new_fps) = applied_fps {
+            self.rate.set_fps(u32::from(new_fps));
+            if let Some(pacer) = &self.pacer {
+                pacer.set_fps(new_fps);
+            }
+        }
+        if let Some(input) = bridge_input.or_else(|| self.input.try_recv().ok()) {
+            match input {
+                Input::Extension {
+                    operation: 1,
+                    value,
+                } => {
+                    self.rate.select_manual(value);
+                }
+                Input::Extension {
+                    operation: 2,
+                    value: 2,
+                } => {
+                    self.rate.restore_auto();
+                }
+                _ => return Some(input),
+            }
+        }
+        self.publish_rate();
+        self.rate.poll(self.rate_time()).or_else(|| {
+            let allow_input = !self.controls.view_only.load(Ordering::Relaxed);
+            self.pads.next_with_virtual(
+                allow_input
+                    && (self.background_gamepad || self.controls.focused.load(Ordering::Relaxed)),
+                allow_input
+                    .then(|| self.virtual_pad.as_ref().and_then(VirtualPadInput::snapshot))
+                    .flatten(),
+            )
+        })
+    }
+
+    fn muted(&self) -> bool {
+        self.controls.muted.load(Ordering::Relaxed)
+            || (self.mute_on_focus_loss && !self.controls.focused.load(Ordering::Relaxed))
+    }
+
+    fn control(&mut self, kind: u16, payload: &[u8]) {
+        self.pads.feedback(kind, payload);
+        self.rate.acknowledge(kind, payload);
+        self.publish_rate();
+        if kind != 0x55a1 || payload.len() != 8 {
+            return;
+        }
+        let operation = u32::from_le_bytes(payload[..4].try_into().unwrap());
+        let value = i32::from_le_bytes(payload[4..].try_into().unwrap());
+        if operation == 0 {
+            self.controls
+                .rate_supported
+                .store(value & 1 != 0, Ordering::Release);
+        } else if operation == 5 {
+            let next_shape = value.max(0) as u32;
+            let prev = self
+                .controls
+                .remote_cursor_shape
+                .swap(next_shape, Ordering::AcqRel);
+            if prev != next_shape {
+                unsafe {
+                    PostMessageW(
+                        self.window as HWND,
+                        WM_SETCURSOR,
+                        self.window,
+                        HTCLIENT as isize,
+                    );
+                }
+            }
+        } else if operation == 6 {
+            if value == 2 {
+                self.controls.host_screen_off.store(true, Ordering::Release);
+                stream_bar::push_hot_apply_toast("被控端息屏 · 已开启");
+            } else if value == 1 {
+                self.controls.host_screen_off.store(false, Ordering::Release);
+                stream_bar::push_hot_apply_toast("被控端息屏 · 已关闭");
+            } else {
+                self.controls.host_screen_off.store(false, Ordering::Release);
+                stream_bar::push_hot_apply_toast("当前主机暂不支持被控端息屏");
+            }
+        }
+    }
+
+    fn bitrate_sample(&mut self, mut sample: BitrateSample) {
+        let elapsed = self.rate_sampled.elapsed().as_secs_f32();
+        self.rate_sampled = Instant::now();
+        if let Ok(mut render) = self.controls.render_measurement.lock() {
+            let (frames, time) = std::mem::take(&mut *render);
+            if elapsed > 0.0 && self.controls.painting.load(Ordering::Relaxed) {
+                sample.rendered_fps = Some(frames as f32 / elapsed);
+                sample.render_ms =
+                    (frames != 0).then(|| time.as_secs_f32() * 1000.0 / frames as f32);
+            }
+        }
+        self.rate.observe(self.rate_time(), sample);
+        self.publish_rate();
+        if let Ok(mut performance) = self.controls.performance.lock() {
+            performance.sample = Some(sample);
+        }
+        if self.controls.stats.load(Ordering::Relaxed) {
+            unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+        }
+    }
+}
+
+impl Hooks {
+    fn publish_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+        timestamp: Option<i64>,
+        format: PictureFormat,
+    ) -> io::Result<()> {
+        self.sequence += 1;
+        let picture = Arc::new(Picture {
+            width,
+            height,
+            bytes,
+            serial: self.sequence,
+            format,
+            bitmap: OnceLock::new(),
+        });
+        if let Some(pacer) = &self.pacer {
+            pacer.submit(timestamp, picture);
+        } else {
+            show_picture(self.window, &self.frames, picture)?;
+        }
+        self.frame_count += 1;
+        if let Some(name) = self.telemetry_name.take() {
+            self.telemetry = Some(Bridge::open(&name)?);
+            self.report_pending_presentation()?;
+        } else if self.measured.elapsed() >= Duration::from_secs(1) {
+            self.report(
+                f64::from(self.frame_count) / self.measured.elapsed().as_secs_f64(),
+                false,
+            )?;
+            self.measured = Instant::now();
+            self.frame_count = 0;
+        }
+        Ok(())
+    }
+
+    fn rate_time(&self) -> u64 {
+        self.rate_started.elapsed().as_millis() as u64
+    }
+
+    fn publish_rate(&self) {
+        let rate = self.rate.telemetry();
+        self.controls
+            .requested_bitrate
+            .store(rate.requested_kbps.unwrap_or(0) as i32, Ordering::Relaxed);
+        self.controls
+            .applied_bitrate
+            .store(rate.confirmed_kbps.unwrap_or(0) as i32, Ordering::Relaxed);
+        self.controls
+            .auto_active
+            .store(rate.auto_selected, Ordering::Relaxed);
+    }
+
+    fn report(&mut self, fps: f64, first: bool) -> io::Result<()> {
+        self.controls
+            .fps_milli
+            .store((fps * 1000.0) as i32, Ordering::Relaxed);
+        if let Some(pipe) = self
+            .telemetry
+            .as_mut()
+            .filter(|_| first || self.first_reported)
+        {
+            pipe.report(
+                fps,
+                first,
+                self.controls.live_display,
+                self.rate.telemetry(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn report_pending_presentation(&mut self) -> io::Result<()> {
+        if let Some(pipe) = &mut self.telemetry {
+            pipe.waiting_for_presentation(!self.controls.painting.load(Ordering::Relaxed))?;
+            self.last_startup_notice = Instant::now();
+        }
+        Ok(())
+    }
+}

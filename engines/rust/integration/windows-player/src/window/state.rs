@@ -1,0 +1,243 @@
+use super::{
+    config::Config,
+    render::{Bitmap, ChromeLayout, GpuPresentKey, PaintBuffer, SurfaceRetryState},
+};
+use crate::{
+    chrome::{Button, Chrome},
+    compact::CompactWindow,
+    ipc::MicrophoneStatus,
+    loading::Phase as WaitPhase,
+    mappings::KeyMap,
+    mouse::{AbsoluteClip, RelativeMouse},
+    performance::Performance,
+    stats_hud::StatsHud,
+    system_keys::{Policy as SystemKeyPolicy, SystemKeys},
+    virtual_pad::VirtualPad,
+};
+use piulink_windows_player::{Input, Packed444Format, VideoColor, VideoSurface};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32},
+        mpsc, Arc, Mutex, OnceLock,
+    },
+    time::Duration,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT;
+
+pub(super) type FrameSlot = Arc<Mutex<Option<Arc<Picture>>>>;
+
+pub(super) struct Picture {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) serial: u64,
+    pub(super) bytes: Vec<u8>,
+    pub(super) format: PictureFormat,
+    pub(super) bitmap: OnceLock<Bitmap>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum PictureFormat {
+    Nv12,
+    P010,
+    Chroma444(Packed444Format),
+}
+
+impl PictureFormat {
+    pub(super) fn hdr(self) -> bool {
+        matches!(self, Self::P010 | Self::Chroma444(Packed444Format::Y410))
+    }
+
+    pub(super) fn color(self, full: bool) -> VideoColor {
+        match (self, full) {
+            (Self::Nv12, false) => VideoColor::Bt709Limited,
+            (Self::Nv12, true) => VideoColor::Bt709Full,
+            (Self::P010, _) => VideoColor::Hdr10,
+            (Self::Chroma444(Packed444Format::Ayuv), false) => VideoColor::Bt709Limited444,
+            (Self::Chroma444(Packed444Format::Ayuv), true) => VideoColor::Bt709Full444,
+            (Self::Chroma444(Packed444Format::Y410), _) => VideoColor::Hdr10444,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum HotkeyAction {
+    Close,
+    Release,
+    OpenMenu,
+    ToggleFullscreen,
+}
+
+pub(super) struct State {
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) picture: FrameSlot,
+    pub(super) input: mpsc::Sender<Input>,
+    pub(super) keys: RefCell<BTreeSet<u8>>,
+    pub(super) shortcut_keys: RefCell<BTreeSet<u8>>,
+    pub(super) hotkey_keys: RefCell<BTreeMap<u8, HotkeyAction>>,
+    pub(super) mapping: RefCell<KeyMap>,
+    pub(super) buttons: RefCell<BTreeSet<u8>>,
+    pub(super) mouse: Cell<Option<(i32, i32)>>,
+    pub(super) relative_mouse: RelativeMouse,
+    pub(super) absolute_clip: AbsoluteClip,
+    pub(super) pointer_region_override: Cell<Option<bool>>,
+    pub(super) pointer_lock_suspended: Cell<bool>,
+    pub(super) menu_open: Cell<bool>,
+    pub(super) pending_close: Cell<bool>,
+    pub(super) fullscreen_pointer_lock: bool,
+    pub(super) pointer_video_size: Cell<Option<(u32, u32)>>,
+    pub(super) absolute: Cell<bool>,
+    pub(super) windowed: Cell<Option<WINDOWPLACEMENT>>,
+    pub(super) compact: Cell<Option<CompactWindow>>,
+    pub(super) controls: Arc<Controls>,
+    pub(super) chrome: RefCell<Option<std::rc::Rc<Chrome>>>,
+    pub(super) show_toolbar: Cell<bool>,
+    pub(super) hovered: Cell<Button>,
+    pub(super) pressed: Cell<Button>,
+    pub(super) phase: Cell<WaitPhase>,
+    pub(super) failure: Cell<Option<&'static str>>,
+    pub(super) tick: Cell<u8>,
+    pub(super) playing: Cell<bool>,
+    pub(super) auto_reconnect: bool,
+    pub(super) presented: Cell<u64>,
+    pub(super) user_closed: Cell<bool>,
+    pub(super) fullscreen_on_ready: Cell<bool>,
+    pub(super) virtual_pad: RefCell<Option<VirtualPad>>,
+    pub(super) surface: RefCell<Option<VideoSurface>>,
+    pub(super) stats_hud: RefCell<StatsHud>,
+    pub(super) surface_retry: Cell<SurfaceRetryState>,
+    pub(super) surface_monitor: Cell<isize>,
+    pub(super) last_gpu_present: Cell<Option<GpuPresentKey>>,
+    pub(super) last_chrome_layout: Cell<Option<ChromeLayout>>,
+    pub(super) paint_buffer: RefCell<PaintBuffer>,
+    pub(super) full_color_range: bool,
+    pub(super) enable_vsync: bool,
+    pub(super) key_policy: SystemKeyPolicy,
+    pub(super) system_keys: RefCell<Option<SystemKeys>>,
+}
+
+pub(super) struct Controls {
+    pub(super) live_display: bool,
+    pub(super) bitrate_ceiling: i32,
+    pub(super) requested_bitrate: AtomicI32,
+    pub(super) applied_bitrate: AtomicI32,
+    pub(super) rate_supported: AtomicBool,
+    pub(super) host_screen_off: AtomicBool,
+    pub(super) can_restore_auto: bool,
+    pub(super) auto_active: AtomicBool,
+    pub(super) painting: AtomicBool,
+    pub(super) first_presented: AtomicBool,
+    pub(super) render_measurement: Mutex<(u32, Duration)>,
+    pub(super) performance: Mutex<Performance>,
+    pub(super) muted: AtomicBool,
+    pub(super) view_only: AtomicBool,
+    pub(super) stats: AtomicBool,
+    pub(super) cursor_hidden: AtomicBool,
+    pub(super) remote_cursor_shape: AtomicU32,
+    pub(super) fps_milli: AtomicI32,
+    pub(super) focused: AtomicBool,
+    pub(super) microphone: Option<Mutex<MicrophoneStatus>>,
+    pub(super) microphone_intent: AtomicI32,
+    pub(super) foundation_microphone: bool,
+    pub(super) microphone_port: AtomicU16,
+}
+
+impl State {
+    pub(super) fn enqueue(&self, event: Input) {
+        let _ = self.input.send(event);
+    }
+}
+
+pub(super) fn new_state(
+    config: &Config,
+    input: mpsc::Sender<Input>,
+    mapping: KeyMap,
+    has_bridge: bool,
+) -> Box<State> {
+    let ceiling = config
+        .bitrate_ceiling_kbps
+        .unwrap_or(config.bitrate_kbps)
+        .min(150_000);
+    let controls = Arc::new(Controls {
+        live_display: std::env::var_os("PIULINK_SESSION_DISPLAY_CONTROL")
+            .is_some_and(|value| value == "1"),
+        bitrate_ceiling: ceiling as i32,
+        requested_bitrate: AtomicI32::new(0),
+        applied_bitrate: AtomicI32::new(0),
+        rate_supported: AtomicBool::new(false),
+        host_screen_off: AtomicBool::new(false),
+        can_restore_auto: config.auto_bitrate,
+        auto_active: AtomicBool::new(config.auto_bitrate),
+        painting: AtomicBool::new(true),
+        first_presented: AtomicBool::new(false),
+        render_measurement: Mutex::default(),
+        performance: Mutex::default(),
+        muted: AtomicBool::new(false),
+        view_only: AtomicBool::new(false),
+        stats: AtomicBool::new(config.show_performance_overlay),
+        cursor_hidden: AtomicBool::new(false),
+        remote_cursor_shape: AtomicU32::new(0),
+        fps_milli: AtomicI32::new(0),
+        focused: AtomicBool::new(false),
+        microphone: (has_bridge
+            && std::env::var_os("PIULINK_SESSION_MICROPHONE")
+                .is_some_and(|value| value == "1" || value == "foundation"))
+        .then(Mutex::default),
+        microphone_intent: AtomicI32::new(0),
+        foundation_microphone: std::env::var_os("PIULINK_SESSION_MICROPHONE")
+            .is_some_and(|value| value == "foundation"),
+        microphone_port: AtomicU16::new(0),
+    });
+    Box::new(State {
+        stop: Arc::new(AtomicBool::new(false)),
+        picture: Arc::new(Mutex::new(None)),
+        input,
+        keys: RefCell::new(BTreeSet::new()),
+        shortcut_keys: RefCell::new(BTreeSet::new()),
+        hotkey_keys: RefCell::new(BTreeMap::new()),
+        mapping: RefCell::new(mapping),
+        buttons: RefCell::new(BTreeSet::new()),
+        mouse: Cell::new(None),
+        relative_mouse: RelativeMouse::default(),
+        absolute_clip: AbsoluteClip::default(),
+        pointer_region_override: Cell::new(None),
+        pointer_lock_suspended: Cell::new(false),
+        menu_open: Cell::new(false),
+        pending_close: Cell::new(false),
+        fullscreen_pointer_lock: config.display_mode == "fullscreen",
+        pointer_video_size: Cell::new(None),
+        absolute: Cell::new(config.desktop_mouse_mode),
+        windowed: Cell::new(None),
+        compact: Cell::new(None),
+        controls,
+        chrome: RefCell::new(None),
+        show_toolbar: Cell::new(false),
+        hovered: Cell::new(Button::None),
+        pressed: Cell::new(Button::None),
+        phase: Cell::new(WaitPhase::Preparing),
+        failure: Cell::new(None),
+        tick: Cell::new(4),
+        playing: Cell::new(false),
+        auto_reconnect: std::env::var_os("PIULINK_SESSION_RECONNECT")
+            .is_some_and(|value| value == "1"),
+        presented: Cell::new(0),
+        user_closed: Cell::new(false),
+        virtual_pad: RefCell::new(None),
+        surface: RefCell::new(None),
+        stats_hud: RefCell::new(StatsHud::default()),
+        surface_retry: Cell::new(SurfaceRetryState::default()),
+        surface_monitor: Cell::new(0),
+        last_gpu_present: Cell::new(None),
+        last_chrome_layout: Cell::new(None),
+        paint_buffer: RefCell::new(PaintBuffer::default()),
+        full_color_range: config.color_range == "full",
+        enable_vsync: config.enable_vsync.unwrap_or(true),
+        key_policy: SystemKeyPolicy::from_setting(&config.capture_system_keys),
+        system_keys: RefCell::new(None),
+        fullscreen_on_ready: Cell::new(matches!(
+            config.display_mode.as_str(),
+            "fullscreen" | "borderless"
+        )),
+    })
+}

@@ -334,6 +334,27 @@ pub(crate) fn expected_restore_monitor_paths<'a>(entry: &'a DisplayRecoveryEntry
     expected_paths
 }
 
+/// Returns `true` if any currently active physical monitor was NOT present in the
+/// pre-stream recovery snapshot (for example, a KVM-switched or sleeping primary
+/// monitor reconnected while streaming). In that case, Windows has already restored
+/// the user's multi-monitor CCD topology and PiuLink must not overwrite primary with
+/// a single-monitor snapshot.
+pub(crate) fn has_unexpected_new_physical_monitor(
+    active_paths: &[String],
+    expected_paths: &[&str],
+) -> bool {
+    if expected_paths.is_empty() {
+        return false;
+    }
+    active_paths.iter().any(|active| {
+        let trimmed = active.trim();
+        !trimmed.is_empty()
+            && !expected_paths
+                .iter()
+                .any(|exp| exp.eq_ignore_ascii_case(trimmed))
+    })
+}
+
 /// Returns `true` when restoring from a `DisplayRecoveryEntry` should tear down / disable
 /// the managed virtual display (never tearing down a pre-existing virtual display).
 pub(crate) fn should_teardown_vdd_on_journal_restore(entry: &DisplayRecoveryEntry) -> bool {
@@ -406,6 +427,16 @@ pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usiz
         }
 
         let apply_primary = || -> bool {
+            // If a physical monitor that was offline/asleep/KVM-switched when the stream
+            // started has since reconnected, Windows has already loaded the user's saved
+            // multi-monitor CCD topology. Never overwrite that primary monitor with a
+            // single-monitor snapshot recorded while the real primary was offline.
+            if !expected_paths.is_empty() {
+                let active_phys = win32_dc::active_physical_monitor_paths_impl();
+                if has_unexpected_new_physical_monitor(&active_phys, &expected_paths) {
+                    return false;
+                }
+            }
             if let Some(ref primary_path) = entry.primary_monitor_path {
                 for attempt in 0..6 {
                     if let Some(current_win_name) =
