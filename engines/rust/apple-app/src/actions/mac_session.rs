@@ -1,0 +1,509 @@
+use super::{AppleAppController, DispatchResult};
+use crate::state::{default_rendezvous_servers, HistoryItem};
+use serde_json::Value;
+
+impl AppleAppController {
+    pub(super) fn try_dispatch_mac_session(
+        &mut self,
+        action: &str,
+        payload: &Value,
+    ) -> Option<DispatchResult> {
+        Some(match action {
+            // --- Streaming / Connection / Auth / Wake / SSH / Files ---
+            "connect" | "open-app" => {
+                #[allow(unused_variables)]
+                let app_name = payload
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Desktop")
+                    .to_owned();
+                let Some(dev_clone) = self.selected_device_mut().cloned() else {
+                    return Some(DispatchResult::err(action, "请先选择要连接的设备。"));
+                };
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    if let Err(err) = rt.launch_stream(
+                        &dev_clone,
+                        &app_name,
+                        &self.state.stream,
+                        &self.state.rendezvous_servers,
+                    ) {
+                        self.state.form_error = Some(err.clone());
+                        self.state.status = err.clone();
+                        return Some(DispatchResult::err(action, err));
+                    }
+                }
+                let dev_name = dev_clone.name.clone();
+                let addr = dev_clone.address.clone();
+                if let Some(dev) = self.selected_device_mut() {
+                    if !dev.history.contains(&addr) {
+                        dev.history.push(addr.clone());
+                    }
+                }
+                self.state.history.retain(|h| h.detail != addr);
+                self.state.history.insert(
+                    0,
+                    HistoryItem {
+                        name: dev_name,
+                        detail: addr,
+                        available: true,
+                    },
+                );
+                if self.state.history.len() > 20 {
+                    self.state.history.truncate(20);
+                }
+                self.state.live_stream.active = true;
+                self.state.live_stream.available = true;
+                self.state.connecting = false;
+                self.state.modal = None;
+                self.state.menu = None;
+                self.state.status = "串流已连接。".into();
+                DispatchResult::ok(action, "串流已连接。")
+            }
+            "disconnect-stream" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    rt.stop_stream();
+                }
+                self.state.live_stream.active = false;
+                self.state.live_stream.available = false;
+                if self.state.modal.as_deref() == Some("live-stream") {
+                    self.state.modal = None;
+                }
+                self.state.menu = None;
+                self.state.status = "已断开串流。".into();
+                DispatchResult::ok(action, "已断开串流。")
+            }
+            "disconnect-p2p" => {
+                self.state.p2p_connected = false;
+                self.state.menu = None;
+                self.state.status = "已断开 P2P 隧道。".into();
+                DispatchResult::ok(action, "已断开 P2P 隧道。")
+            }
+            "answer-confirm" | "answer-once" | "answer-password" => {
+                self.state.awaiting_access = false;
+                self.state.modal = None;
+                self.state.prompt = None;
+                self.state.status = "已提交访问验证。".into();
+                DispatchResult::ok(action, "已提交访问验证。")
+            }
+            "discover" => {
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    self.state.discovered = crate::mac_runtime::discover_lan_hosts();
+                }
+                self.state.modal = Some("discovered".into());
+                self.state.status = "已完成局域网扫描。".into();
+                DispatchResult::ok(action, "已完成局域网扫描。")
+            }
+            "refresh-apps" | "refresh-displays" => {
+                #[cfg(target_os = "macos")]
+                if action == "refresh-apps" {
+                    let selected = self.selected_device_mut().cloned();
+                    if let (Some(ref rt), Some(dev)) = (self.mac_rt.as_ref(), selected) {
+                        if let Ok(apps) = rt.refresh_apps(&dev) {
+                            if let Some(d) = self.selected_device_mut() {
+                                d.apps = apps;
+                            }
+                        }
+                    }
+                }
+                self.state.status = format!("已完成 {action}。");
+                DispatchResult::ok(action, format!("已完成 {action}。"))
+            }
+            "select-display" => {
+                let selected_id = payload
+                    .get("displayId")
+                    .or_else(|| payload.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                self.state.selected_display_id = selected_id.clone();
+                self.state.stream.display_id = selected_id.unwrap_or_default();
+                for disp in &mut self.state.displays {
+                    disp.selected =
+                        Some(disp.id.as_str()) == self.state.selected_display_id.as_deref();
+                }
+                DispatchResult::ok(action, "已选择目标显示器。")
+            }
+            "save-settings" | "pick-engine" | "reset-engine" => {
+                if action == "reset-engine" {
+                    self.state.engine_path.clear();
+                    self.state.stream.engine_path.clear();
+                } else if let Some(path) = payload.get("enginePath").and_then(Value::as_str) {
+                    self.state.engine_path = path.to_owned();
+                    self.state.stream.engine_path = path.to_owned();
+                } else if let Some(draft) = payload.get("draft") {
+                    let read_str = |k: &str| -> Option<String> {
+                        draft.get(k).and_then(|v| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                        })
+                    };
+                    let read_u32 = |k: &str| -> Option<u32> {
+                        draft.get(k).and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                        }).and_then(|n| u32::try_from(n).ok())
+                    };
+                    let read_bool = |k: &str| -> Option<bool> {
+                        draft.get(k).and_then(|v| {
+                            v.as_bool().or_else(|| match v.as_str() {
+                                Some("true") | Some("1") => Some(true),
+                                Some("false") | Some("0") => Some(false),
+                                _ => None,
+                            })
+                        })
+                    };
+                    if let Some(p) = read_str("enginePath") {
+                        self.state.engine_path = p.clone();
+                        self.state.stream.engine_path = p;
+                    }
+                    if let Some(v) = read_str("resolution") {
+                        self.state.stream.resolution = v;
+                    }
+                    if let Some(v) = read_str("fps") {
+                        self.state.stream.fps = v;
+                    }
+                    if let Some(v) = read_u32("bitrate") {
+                        self.state.stream.bitrate = v.clamp(500, 150_000);
+                    }
+                    if let Some(v) = read_str("bitrateMode") {
+                        self.state.stream.bitrate_mode = v;
+                    }
+                    if let Some(v) = read_str("hostGamepad") {
+                        self.state.stream.host_gamepad = v;
+                    }
+                    if let Some(v) = read_str("hostMicrophone") {
+                        self.state.stream.host_microphone = v;
+                    }
+                    if let Some(v) = read_str("codec") {
+                        self.state.stream.codec = v;
+                    }
+                    if let Some(v) = read_str("displayMode") {
+                        self.state.stream.display_mode = v;
+                    }
+                    if let Some(v) = read_str("audioMode") {
+                        self.state.stream.audio_mode = v;
+                    }
+                    if let Some(v) = read_bool("hdr") {
+                        self.state.stream.hdr = v;
+                    }
+                    if let Some(v) = read_bool("yuv444") {
+                        self.state.stream.yuv444 = v;
+                    }
+                    if let Some(v) = read_str("colorRange") {
+                        self.state.stream.color_range = v;
+                    }
+                    if let Some(v) = read_u32("displayScalePercent") {
+                        if matches!(
+                            v,
+                            0 | 100 | 125 | 150 | 175 | 200 | 225 | 250 | 300 | 350 | 400 | 450 | 500
+                        ) {
+                            self.state.stream.display_scale_percent = v;
+                        }
+                    }
+                    if let Some(v) = read_bool("contentAdaptive") {
+                        self.state.stream.content_adaptive = v;
+                    }
+                    if let Some(v) = read_bool("holdQualityOnLoss") {
+                        self.state.stream.hold_quality_on_loss = v;
+                    }
+                    if let Some(v) = read_bool("gatherWindows") {
+                        self.state.stream.gather_windows = v;
+                    }
+                    if let Some(v) = read_bool("desktopMouse") {
+                        self.state.stream.desktop_mouse = v;
+                    }
+                    if let Some(v) = read_bool("vsync") {
+                        self.state.stream.vsync = v;
+                    }
+                    if let Some(v) = read_bool("framePacing") {
+                        self.state.stream.frame_pacing = v;
+                    }
+                    if let Some(v) = read_bool("audioOnHost") {
+                        self.state.stream.audio_on_host = v;
+                    }
+                    if let Some(v) = read_bool("muteOnBlur") {
+                        self.state.stream.mute_on_blur = v;
+                    }
+                    if let Some(v) = read_bool("multipleGamepads") {
+                        self.state.stream.multiple_gamepads = v;
+                    }
+                    if let Some(v) = read_str("captureSystemKeys") {
+                        self.state.stream.capture_system_keys = v;
+                    }
+                    if let Some(v) = read_bool("autoMicrophoneOnDemand") {
+                        self.state.stream.auto_microphone_on_demand = v;
+                    }
+                    if let Some(v) = read_bool("backgroundGamepad") {
+                        self.state.stream.background_gamepad = v;
+                    }
+                    if let Some(v) = read_bool("swapGamepadFaceButtons") {
+                        self.state.stream.swap_gamepad_face_buttons = v;
+                    }
+                    if let Some(v) = read_u32("gamepadDeadzonePercent") {
+                        self.state.stream.gamepad_deadzone_percent = v.min(50);
+                    }
+                    if let Some(v) = read_bool("macClipboard") {
+                        self.state.stream.mac_clipboard = v;
+                    }
+                    if let Some(v) = read_bool("shareClipboard") {
+                        self.state.stream.share_clipboard = v;
+                    }
+                    if let Some(v) = read_bool("clipboardPrivacyFilter") {
+                        self.state.stream.clipboard_privacy_filter = v;
+                    }
+                    if let Some(v) = read_bool("virtualFileDrag") {
+                        self.state.stream.virtual_file_drag = v;
+                    }
+                    if let Some(v) = read_bool("sharedRust") {
+                        self.state.stream.shared_rust = v;
+                    }
+                    if let Some(v) = read_str("displayId") {
+                        self.state.stream.display_id = v.clone();
+                        self.state.selected_display_id = (!v.is_empty()).then_some(v);
+                    }
+                }
+                self.state.status = "设置已保存。".into();
+                DispatchResult::ok(action, "设置已保存。")
+            }
+            "saveRendezvousServers" | "save-rendezvous-servers" => {
+                self.handle_save_rendezvous_servers(action, payload)
+            }
+            "resetRendezvousServers" | "reset-rendezvous-servers" => {
+                self.apply_rendezvous_servers_action(action, default_rendezvous_servers(), true)
+            }
+            "save-custom-port" => {
+                let enabled = payload.get("enabled").and_then(Value::as_bool);
+                if enabled == Some(false) {
+                    self.state.custom_port = None;
+                    return Some(DispatchResult::ok(action, "已恢复默认发现端口 48989。"));
+                }
+                let port_val = payload.get("port");
+                if enabled.is_none() && (port_val.is_none() || matches!(port_val, Some(Value::Null))) {
+                    self.state.custom_port = None;
+                    return Some(DispatchResult::ok(action, "已恢复默认发现端口 48989。"));
+                }
+                let port_opt = port_val.and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                });
+                match port_opt {
+                    Some(p) if p <= u16::MAX as u64 && Self::host_port_valid(p as u16) => {
+                        self.state.custom_port = Some(p as u16);
+                        DispatchResult::ok(action, format!("已保存自定义发现端口 {p}。"))
+                    }
+                    _ => {
+                        self.state.form_error = Some("请输入 1029–65514 之间且不与服务冲突的端口。".into());
+                        DispatchResult::err(action, "端口无效。")
+                    }
+                }
+            }
+            "save-wake-mac" => {
+                let mac = payload.get("mac").and_then(Value::as_str).unwrap_or("").trim();
+                let Some(dev) = self.selected_device_mut() else {
+                    return Some(DispatchResult::err(action, "未选中设备。"));
+                };
+                dev.mac_address = (!mac.is_empty()).then_some(mac.to_owned());
+                self.state.status = "已保存唤醒 MAC 地址。".into();
+                DispatchResult::ok(action, "已保存唤醒 MAC 地址。")
+            }
+            "read-wake-mac" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let Some(dev) = self.selected_device().cloned() else {
+                        return Some(DispatchResult::err(action, "未选中设备。"));
+                    };
+                    match rt.read_device_mac(&dev) {
+                        Ok(mac) => {
+                            if let Some(d) = self.selected_device_mut() {
+                                d.mac_address = Some(mac.clone());
+                            }
+                            let msg = format!("已读取主机 MAC 地址：{mac}");
+                            self.state.status = msg.clone();
+                            return Some(DispatchResult::ok(action, msg));
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return Some(DispatchResult::err(action, err));
+                        }
+                    }
+                }
+                if let Some(dev) = self.selected_device_mut() {
+                    if dev.mac_address.is_none() {
+                        dev.mac_address = Some("AA:BB:CC:DD:EE:FF".into());
+                    }
+                }
+                self.state.status = "已读取主机 MAC 地址。".into();
+                DispatchResult::ok(action, "已读取主机 MAC 地址。")
+            }
+            "wake" => {
+                self.state.menu = None;
+                let Some(dev) = self.device_by_id_or_selected(payload).cloned() else {
+                    return Some(DispatchResult::err(action, "未选中设备。"));
+                };
+                let mac = dev.mac_address.as_deref().unwrap_or("").trim();
+                if mac.is_empty() {
+                    let msg = "请先保存主机网卡的 MAC 地址。";
+                    self.state.status = msg.into();
+                    self.state.toast = Some(msg.into());
+                    return Some(DispatchResult::err(action, msg));
+                }
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    if let Err(err) = Self::send_wol_magic_packet(mac) {
+                        self.state.status = err.clone();
+                        self.state.toast = Some(err.clone());
+                        return Some(DispatchResult::err(action, err));
+                    }
+                }
+                let msg = format!("已向「{}」发送唤醒包。", dev.name);
+                self.state.status = msg.clone();
+                self.state.toast = Some(msg.clone());
+                DispatchResult::ok(action, msg)
+            }
+            "ssh" => {
+                self.state.menu = None;
+                let Some(dev) = self.device_by_id_or_selected(payload) else {
+                    return Some(DispatchResult::err(action, "未选中设备。"));
+                };
+                let preferred_addr = dev
+                    .preferred_route_id
+                    .as_deref()
+                    .and_then(|rid| dev.routes.iter().find(|r| r.id == rid))
+                    .map(|r| r.address.as_str());
+                let Some(url) = preferred_addr
+                    .and_then(Self::format_ssh_url)
+                    .or_else(|| Self::format_ssh_url(&dev.address))
+                else {
+                    return Some(DispatchResult::err(action, "当前线路不支持 SSH。"));
+                };
+                self.state.last_ssh_url = Some(url.clone());
+                let mut res = DispatchResult::ok(action, "已生成 SSH 连接地址。");
+                res.ssh_url = Some(url);
+                res
+            }
+            "transfer" | "transfer-folder" | "host-send-files" => {
+                self.state.menu = None;
+                let _path = payload.get("path").and_then(Value::as_str).unwrap_or("");
+                let _is_dir = action == "transfer-folder"
+                    || payload.get("directory").and_then(Value::as_bool) == Some(true);
+                #[cfg(target_os = "macos")]
+                if let Some(rt) = self.mac_rt.as_mut() {
+                    if !_path.is_empty() {
+                        match rt.send_host_files(_path, _is_dir) {
+                            Ok(msg) => {
+                                self.state.status = msg.clone();
+                                return Some(DispatchResult::ok(action, msg));
+                            }
+                            Err(err) => {
+                                self.state.form_error = Some(err.clone());
+                                return Some(DispatchResult::err(action, err));
+                            }
+                        }
+                    }
+                }
+                self.state.status = "已发起文件传输。".into();
+                DispatchResult::ok(action, "已发起文件传输。")
+            }
+            "host-refresh" => {
+                #[cfg(target_os = "macos")]
+                if let Some(rt) = self.mac_rt.as_mut() {
+                    rt.refresh_on_wake(&mut self.state);
+                }
+                DispatchResult::ok(action, "已刷新主机与显示状态。")
+            }
+
+            // --- Logs / Updates / Community ---
+            "refresh-logs" | "copy-logs" | "open-log-dir" | "export-skill" | "open-updates"
+            | "check-updates" | "choose-update-base" | "open-website" => {
+                let mut res = DispatchResult::ok(action, format!("已执行 {action}。"));
+                if (action == "open-updates" || action == "check-updates") && !self.state.app_store {
+                    self.state.modal = Some("settings".into());
+                    self.state.settings_scope = "client".into();
+                    self.state.settings_tab = "updates".into();
+                    #[cfg(target_os = "macos")]
+                    if let Some(rt) = self.mac_rt.as_ref() {
+                        match rt.check_updates("0.1.33") {
+                            Ok(msg) => {
+                                self.state.status = msg.clone();
+                                res.message = msg;
+                            }
+                            Err(err) => {
+                                self.state.status = err.clone();
+                                res.message = err;
+                            }
+                        }
+                    }
+                } else if action == "refresh-logs" {
+                    #[cfg(target_os = "macos")]
+                    if let Some(rt) = self.mac_rt.as_ref() {
+                        self.state.logs_text = rt.read_recent_logs();
+                    }
+                } else if action == "open-log-dir" {
+                    #[cfg(target_os = "macos")]
+                    if let Some(rt) = self.mac_rt.as_ref() {
+                        let _ = rt.ensure_host_log_file();
+                        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                        res.external_url = Some(format!("file://{home}/Library/Logs/PiuLink"));
+                    }
+                } else if action == "export-skill" {
+                    #[cfg(target_os = "macos")]
+                    if let Some(rt) = self.mac_rt.as_ref() {
+                        match rt.export_diagnostics_report(&self.state) {
+                            Ok(path) => {
+                                let msg = format!("已导出 AI 诊断报告：{}", path.display());
+                                self.state.toast = Some(msg.clone());
+                                res.message = msg;
+                                if let Some(parent) = path.parent() {
+                                    res.external_url = Some(format!("file://{}", parent.display()));
+                                }
+                            }
+                            Err(err) => {
+                                self.state.toast = Some(err.clone());
+                                return Some(DispatchResult::err(action, err));
+                            }
+                        }
+                    }
+                } else if action == "open-website" {
+                    let url = "https://blog.atipiu.org/piulink/";
+                    self.state.last_external_url = Some(url.into());
+                    res.external_url = Some(url.into());
+                }
+                res
+            }
+            "clear-logs" => {
+                self.state.logs_text.clear();
+                DispatchResult::ok(action, "已清空日志。")
+            }
+
+            // --- Live Stream Commands (`live-cmd` / `live-command` / `live-apply-mode`) ---
+            "live-apply-mode" => {
+                let spec = payload.get("mode").and_then(Value::as_str).unwrap_or("");
+                let Some((w, h, fps)) = Self::parse_live_mode(spec) else {
+                    self.state.form_error = Some("画面分辨率或帧率格式无效。".into());
+                    return Some(DispatchResult::err(action, "画面分辨率或帧率格式无效。"));
+                };
+                self.state.live_stream.current_width = w;
+                self.state.live_stream.current_height = h;
+                if let Some(f) = fps {
+                    self.state.live_stream.current_fps = f;
+                }
+                let msg = format!("已热切换画面 {w}x{h}@{} FPS", self.state.live_stream.current_fps);
+                self.state.toast = Some(msg.clone());
+                DispatchResult::ok(action, msg)
+            }
+            "live-cmd" | "live-command" => {
+                let cmd = payload.get("cmd").and_then(Value::as_str).unwrap_or("");
+                let res = self.dispatch_live_or_host_cmd(cmd, payload);
+                if res.ok && !res.message.is_empty() {
+                    self.state.toast = Some(res.message.clone());
+                }
+                res
+            }
+            _ => return None,
+        })
+    }
+}

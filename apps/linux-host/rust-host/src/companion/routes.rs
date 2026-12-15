@@ -1,0 +1,830 @@
+use super::approvals::{ApprovalDecision, PendingApprovalQueue};
+use super::auth::{authorize_http_route_with_transport, canonical_peer_ip};
+use super::lease::{
+    acquire_display_lease, release_display_lease, renew_display_lease, ActiveDisplayLease,
+};
+use super::transport::{
+    read_body_with_deadline, read_headers_with_deadline, write_http_json, CompanionIo,
+};
+use super::{
+    CompanionServerConfig, DisplayRefresherCell, LeaseCell, LockStateProbeCell,
+    UnlockControllerCell, MAX_BODY_BYTES,
+};
+use crate::auto_unlock::{is_screen_locked, is_valid_credential, trigger_unlock, AutoUnlockController};
+use crate::display::{
+    build_companion_inventory, validate_selection, DisplayRestoreJournal, LinuxDisplay,
+};
+use crate::host_state::{HostStateData, PairedDevice, FILE_TRANSFER_PORT};
+use crate::microphone::MicrophoneManager;
+use crate::ssh_approval::{compute_openssh_fingerprint, SshApprovalManager};
+use anyhow::Result;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use piulink_client_app::DisplaySelectionRequest;
+use rand::RngCore;
+use serde::Deserialize;
+use std::io::BufReader;
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+use uuid::Uuid;
+use zeroize::Zeroize;
+
+pub(super) fn refresh_displays_if_configured(
+    state: &Arc<RwLock<CompanionServerConfig>>,
+    refresher: &DisplayRefresherCell,
+    fallback: &[LinuxDisplay],
+) -> Vec<LinuxDisplay> {
+    let cb = refresher.read().ok().and_then(|g| g.clone());
+    let Some(cb) = cb else {
+        return fallback.to_vec();
+    };
+    let fresh = cb();
+    if let Ok(mut guard) = state.write() {
+        guard.displays = fresh.clone();
+    }
+    fresh
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SshAuthorizeBody {
+    #[serde(alias = "key")]
+    public_key: String,
+    #[serde(default)]
+    device: Option<String>,
+}
+
+pub fn handle_http_request(
+    stream: &mut TcpStream,
+    first_byte: u8,
+    peer: SocketAddr,
+    authenticated_tls: bool,
+    snapshot: &CompanionServerConfig,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let state = Arc::new(RwLock::new(snapshot.clone()));
+    let owner = if authenticated_tls {
+        Some("authenticated-tls")
+    } else {
+        None
+    };
+    let leases: LeaseCell = Arc::new(Mutex::new(None));
+    let approvals = PendingApprovalQueue::default();
+    let refresher: DisplayRefresherCell = Arc::new(RwLock::new(None));
+    let lock_probe: LockStateProbeCell = Arc::new(RwLock::new(None));
+    let unlock_ctrl: UnlockControllerCell =
+        Arc::new(Mutex::new(AutoUnlockController::default()));
+    handle_http_request_io(
+        stream,
+        first_byte,
+        peer,
+        authenticated_tls,
+        owner,
+        &state,
+        &leases,
+        &approvals,
+        &refresher,
+        &lock_probe,
+        &unlock_ctrl,
+        deadline,
+        deadline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_http_request_io<S: CompanionIo>(
+    stream: &mut S,
+    first_byte: u8,
+    peer: SocketAddr,
+    is_tls: bool,
+    owner: Option<&str>,
+    state: &Arc<RwLock<CompanionServerConfig>>,
+    leases: &LeaseCell,
+    approvals: &PendingApprovalQueue,
+    refresher: &DisplayRefresherCell,
+    lock_probe: &LockStateProbeCell,
+    unlock_ctrl: &UnlockControllerCell,
+    header_deadline: Instant,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let authenticated_tls = owner.is_some();
+    let mut reader = BufReader::new(stream);
+    let header_bytes = match read_headers_with_deadline(&mut reader, first_byte, header_deadline) {
+        Ok(bytes) => bytes,
+        Err((status, reason, code)) => {
+            let resp = serde_json::json!({ "error": code });
+            return write_http_json(
+                reader.into_inner(),
+                status,
+                reason,
+                &serde_json::to_vec(&resp).unwrap_or_default(),
+            );
+        }
+    };
+
+    let Ok(header_text) = std::str::from_utf8(&header_bytes) else {
+        let resp = serde_json::json!({ "error": "invalid_utf8_headers" });
+        return write_http_json(
+            reader.into_inner(),
+            400,
+            "Bad Request",
+            &serde_json::to_vec(&resp).unwrap_or_default(),
+        );
+    };
+
+    let header_block = header_text.strip_suffix("\r\n\r\n").unwrap_or(header_text);
+    let mut lines = header_block.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let req_parts: Vec<&str> = request_line.split_whitespace().collect();
+    if req_parts.len() != 3 || !req_parts[2].starts_with("HTTP/1.") {
+        let resp = serde_json::json!({ "error": "malformed_request_line" });
+        return write_http_json(
+            reader.into_inner(),
+            400,
+            "Bad Request",
+            &serde_json::to_vec(&resp).unwrap_or_default(),
+        );
+    }
+    let method = req_parts[0];
+    let path = req_parts[1];
+
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            let resp = serde_json::json!({ "error": "malformed_header" });
+            return write_http_json(
+                reader.into_inner(),
+                400,
+                "Bad Request",
+                &serde_json::to_vec(&resp).unwrap_or_default(),
+            );
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("Transfer-Encoding") {
+            let resp = serde_json::json!({ "error": "transfer_encoding_not_supported" });
+            return write_http_json(
+                reader.into_inner(),
+                400,
+                "Bad Request",
+                &serde_json::to_vec(&resp).unwrap_or_default(),
+            );
+        }
+        if key.eq_ignore_ascii_case("Content-Length") {
+            if content_length.is_some() {
+                let resp = serde_json::json!({ "error": "duplicate_content_length" });
+                return write_http_json(
+                    reader.into_inner(),
+                    400,
+                    "Bad Request",
+                    &serde_json::to_vec(&resp).unwrap_or_default(),
+                );
+            }
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                let resp = serde_json::json!({ "error": "invalid_content_length" });
+                return write_http_json(
+                    reader.into_inner(),
+                    400,
+                    "Bad Request",
+                    &serde_json::to_vec(&resp).unwrap_or_default(),
+                );
+            }
+            let parsed = match val.parse::<usize>() {
+                Ok(n) => n,
+                Err(_) => {
+                    let resp = serde_json::json!({ "error": "invalid_content_length" });
+                    return write_http_json(
+                        reader.into_inner(),
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap_or_default(),
+                    );
+                }
+            };
+            if parsed > MAX_BODY_BYTES {
+                let resp = serde_json::json!({ "error": "payload_too_large" });
+                return write_http_json(
+                    reader.into_inner(),
+                    413,
+                    "Payload Too Large",
+                    &serde_json::to_vec(&resp).unwrap_or_default(),
+                );
+            }
+            content_length = Some(parsed);
+        }
+    }
+
+    let snapshot = match state.read() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return Ok(()),
+    };
+
+    if let Err((status, reason, code)) = authorize_http_route_with_transport(
+        peer,
+        is_tls,
+        authenticated_tls,
+        method,
+        path,
+        &snapshot,
+    ) {
+        let resp = serde_json::json!({ "error": code });
+        return write_http_json(
+            reader.into_inner(),
+            status,
+            reason,
+            &serde_json::to_vec(&resp).unwrap_or_default(),
+        );
+    }
+
+    let body_len = content_length.unwrap_or(0);
+    let body = if body_len > 0 {
+        match read_body_with_deadline(&mut reader, body_len, deadline) {
+            Ok(b) => b,
+            Err((status, reason, code)) => {
+                let resp = serde_json::json!({ "error": code });
+                return write_http_json(
+                    reader.into_inner(),
+                    status,
+                    reason,
+                    &serde_json::to_vec(&resp).unwrap_or_default(),
+                );
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let stream = reader.into_inner();
+    match (method, path) {
+        ("GET", "/v1/approvals/pending") => {
+            let pending = approvals.list();
+            let resp = serde_json::json!({ "pending": pending });
+            write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+        }
+        ("POST", "/v1/approvals/decide") => {
+            match serde_json::from_slice::<serde_json::Value>(&body) {
+                Ok(val) => {
+                    let id = val.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let raw_dec = val
+                        .get("decision")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let parsed_dec = match raw_dec {
+                        "allowOnce" | "allow_once" | "allow" => Some(ApprovalDecision::AllowOnce),
+                        "deny" | "reject" => Some(ApprovalDecision::Deny),
+                        _ => None,
+                    };
+                    if id.is_empty() || parsed_dec.is_none() {
+                        let resp = serde_json::json!({
+                            "error": "invalid_approval_decision",
+                            "allowed": ["allowOnce", "deny"]
+                        });
+                        write_http_json(
+                            stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )?;
+                    } else {
+                        let resolved = approvals.decide(id, parsed_dec.unwrap());
+                        let resp = serde_json::json!({
+                            "ok": true,
+                            "resolved": resolved,
+                            "id": id,
+                            "decision": raw_dec
+                        });
+                        write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+                    }
+                }
+                Err(_) => {
+                    let resp = serde_json::json!({ "error": "invalid_request" });
+                    write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+            }
+        }
+        ("GET", "/v1/displays") => {
+            let displays = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+            let inv = build_companion_inventory(
+                &displays,
+                snapshot.selected_display_id.as_deref(),
+            );
+            let payload = serde_json::to_vec(&inv).unwrap_or_default();
+            write_http_json(stream, 200, "OK", &payload)?;
+        }
+        ("POST", "/v1/displays/select") => {
+            let parsed: Result<DisplaySelectionRequest, _> = serde_json::from_slice(&body);
+            match parsed {
+                Ok(sel) => {
+                    let displays =
+                        refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                    let target = displays
+                        .iter()
+                        .find(|d| {
+                            sel.device_id
+                                .as_deref()
+                                .map(|id| d.device_id == id)
+                                .unwrap_or(d.is_primary)
+                        })
+                        .or_else(|| displays.first())
+                        .cloned();
+                    match target {
+                        Some(disp) if validate_selection(&disp, &sel).is_ok() => {
+                            let req_request_id = serde_json::from_slice::<serde_json::Value>(&body)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("requestId")
+                                        .or_else(|| v.get("request_id"))
+                                        .and_then(|id| id.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                });
+                            let mut journal_written = false;
+                            let mut conflict = false;
+                            let mut acquired_lease: Option<ActiveDisplayLease> = None;
+                            if let Some(caller) = owner {
+                                match acquire_display_lease(
+                                    leases,
+                                    caller,
+                                    req_request_id.as_deref(),
+                                    Instant::now(),
+                                ) {
+                                    Some(lease) => acquired_lease = Some(lease),
+                                    None => conflict = true,
+                                }
+                            }
+                            if !conflict {
+                                if let Ok(mut guard) = state.write() {
+                                    let prev_displays = guard.displays.clone();
+                                    guard.selected_display_id = Some(disp.device_id.clone());
+                                    if let Some(ref journal_path) = guard.display_journal_path {
+                                        let journal =
+                                            DisplayRestoreJournal::new(journal_path.clone());
+                                        if journal
+                                            .begin_session(disp.backend, prev_displays)
+                                            .is_ok()
+                                        {
+                                            journal_written = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if conflict {
+                                let resp = serde_json::json!({ "error": "stream_active" });
+                                write_http_json(
+                                    stream,
+                                    409,
+                                    "Conflict",
+                                    &serde_json::to_vec(&resp).unwrap(),
+                                )?;
+                            } else {
+                                let mut resp = serde_json::json!({
+                                    "status": "ready",
+                                    "selectedDeviceId": disp.device_id,
+                                    "journalWritten": journal_written,
+                                });
+                                if let Some(lease) = acquired_lease {
+                                    resp["leaseId"] = serde_json::Value::String(lease.lease_id);
+                                    resp["leaseGeneration"] =
+                                        serde_json::Value::Number(lease.generation.into());
+                                    if let Some(req_id) = lease.request_id {
+                                        resp["requestId"] = serde_json::Value::String(req_id);
+                                    }
+                                }
+                                write_http_json(
+                                    stream,
+                                    200,
+                                    "OK",
+                                    &serde_json::to_vec(&resp).unwrap(),
+                                )?;
+                            }
+                        }
+                        Some(_) => {
+                            let resp = serde_json::json!({ "error": "display_mode_unavailable" });
+                            write_http_json(
+                                stream,
+                                409,
+                                "Conflict",
+                                &serde_json::to_vec(&resp).unwrap(),
+                            )?;
+                        }
+                        None => {
+                            let resp = serde_json::json!({ "error": "display_unavailable" });
+                            write_http_json(
+                                stream,
+                                503,
+                                "Service Unavailable",
+                                &serde_json::to_vec(&resp).unwrap(),
+                            )?;
+                        }
+                    }
+                }
+                Err(_) => {
+                    let resp = serde_json::json!({ "error": "invalid_request" });
+                    write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+            }
+        }
+        ("POST", "/v1/displays/lease") => {
+            let mut released: Option<bool> = None;
+            let mut renewed: Option<bool> = None;
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) {
+                if let Some(caller) = owner {
+                    let req_lease_id = val
+                        .get("leaseId")
+                        .or_else(|| val.get("lease_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let req_generation = val
+                        .get("leaseGeneration")
+                        .or_else(|| val.get("generation"))
+                        .and_then(|v| v.as_u64());
+                    let req_request_id = val
+                        .get("requestId")
+                        .or_else(|| val.get("request_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let now = Instant::now();
+                    match val.get("action").and_then(|v| v.as_str()) {
+                        Some("release") | Some("abort") => {
+                            released = Some(release_display_lease(
+                                leases,
+                                caller,
+                                req_lease_id,
+                                req_generation,
+                                req_request_id,
+                                now,
+                            ));
+                        }
+                        Some("keepalive") | Some("renew") => {
+                            renewed = Some(renew_display_lease(
+                                leases,
+                                caller,
+                                req_lease_id,
+                                req_generation,
+                                req_request_id,
+                                now,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut resp = serde_json::json!({ "status": "accepted" });
+            if let Some(did_release) = released {
+                resp["released"] = serde_json::Value::Bool(did_release);
+            }
+            if let Some(did_renew) = renewed {
+                resp["renewed"] = serde_json::Value::Bool(did_renew);
+            }
+            write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+        }
+        ("GET", "/v1/lock-state") => {
+            let locked = probe_lock_state(lock_probe);
+            let resp = serde_json::json!({ "locked": locked });
+            write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+        }
+        ("POST", "/piulink/auto-unlock") => {
+            const MAX_UNLOCK_BODY: usize = 1024;
+            let mut body_copy = body;
+            if body_copy.is_empty() || body_copy.len() > MAX_UNLOCK_BODY {
+                body_copy.zeroize();
+                let resp = serde_json::json!({ "status": "invalid" });
+                write_http_json(stream, 400, "Bad Request", &serde_json::to_vec(&resp).unwrap())?;
+            } else {
+                let credential = serde_json::from_slice::<serde_json::Value>(&body_copy)
+                    .ok()
+                    .and_then(|v| v.get("credential").and_then(|c| c.as_str()).map(str::to_string));
+                body_copy.zeroize();
+                match credential {
+                    Some(mut cred) if is_valid_credential(&cred) => {
+                        let locked = probe_lock_state(lock_probe);
+                        let status = trigger_unlock(unlock_ctrl, &cred, Some(locked));
+                        cred.zeroize();
+                        let resp = serde_json::json!({ "status": status.as_str() });
+                        write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+                    }
+                    other => {
+                        if let Some(mut cred) = other {
+                            cred.zeroize();
+                        }
+                        let resp = serde_json::json!({ "status": "invalid" });
+                        write_http_json(
+                            stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )?;
+                    }
+                }
+            }
+        }
+        ("POST", "/v1/transfer/pair") => {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body);
+            match parsed {
+                Ok(val) => {
+                    let transport = val.get("transport").and_then(|v| v.as_str()).unwrap_or("");
+                    if transport != "tls-v2" {
+                        let resp = serde_json::json!({ "error": "transfer_update_required" });
+                        write_http_json(
+                            stream,
+                            409,
+                            "Conflict",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )?;
+                    } else {
+                        let device_id =
+                            val.get("deviceId").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let device_name = val
+                            .get("deviceName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        let valid_id = (8..=128).contains(&device_id.len())
+                            && device_id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+                        let valid_name = (1..=80).contains(&device_name.len())
+                            && !device_name.chars().any(|c| c.is_control());
+                        if !valid_id || !valid_name {
+                            let resp = serde_json::json!({ "error": "invalid_request" });
+                            write_http_json(
+                                stream,
+                                400,
+                                "Bad Request",
+                                &serde_json::to_vec(&resp).unwrap(),
+                            )?;
+                        } else {
+                            let token = pair_transfer_peer(
+                                snapshot.host_state_path.as_deref(),
+                                owner.unwrap_or(device_id),
+                                device_id,
+                                device_name,
+                                canonical_peer_ip(peer.ip()),
+                            );
+                            let resp = serde_json::json!({
+                                "status": "ready",
+                                "token": token,
+                                "port": FILE_TRANSFER_PORT,
+                            });
+                            write_http_json(
+                                stream,
+                                200,
+                                "OK",
+                                &serde_json::to_vec(&resp).unwrap(),
+                            )?;
+                        }
+                    }
+                }
+                Err(_) => {
+                    let resp = serde_json::json!({ "error": "invalid_request" });
+                    write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+            }
+        }
+        ("POST", "/v1/displays/input-status") => {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body);
+            match parsed {
+                Ok(val)
+                    if val.get("action").and_then(|v| v.as_str())
+                        == Some("virtualMicrophoneUse")
+                        && val
+                            .get("sessionId")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| Uuid::parse_str(s).ok())
+                            .is_some() =>
+                {
+                    let status = snapshot
+                        .microphone_state_path
+                        .as_ref()
+                        .and_then(|p| MicrophoneManager::open(p.clone()).ok())
+                        .map(|mgr| mgr.query_live_status())
+                        .unwrap_or_else(|| {
+                            MicrophoneManager::open(PathBuf::from("microphone-state.json"))
+                                .map(|mgr| mgr.query_live_status())
+                                .unwrap_or(crate::microphone::MicrophoneStatus {
+                                    supported: false,
+                                    in_use: false,
+                                    sink: crate::microphone::DEFAULT_MIC_SINK.to_string(),
+                                    source: crate::microphone::DEFAULT_MIC_SOURCE.to_string(),
+                                })
+                        });
+                    let resp = serde_json::json!({
+                        "supported": status.supported,
+                        "active": status.in_use,
+                    });
+                    write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+                }
+                Ok(_) => {
+                    let resp = serde_json::json!({ "error": "feature_unavailable" });
+                    write_http_json(
+                        stream,
+                        501,
+                        "Not Implemented",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+                Err(_) => {
+                    let resp = serde_json::json!({ "error": "invalid_request" });
+                    write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+            }
+        }
+        ("GET", "/v1/ssh") => {
+            let resp = serde_json::json!({
+                "username": snapshot.username,
+                "port": snapshot.ssh_port,
+                "platform": "linux"
+            });
+            write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+        }
+        ("POST", "/v1/ssh/authorize") => {
+            let parsed: Result<SshAuthorizeBody, _> = serde_json::from_slice(&body);
+            match parsed {
+                Ok(req_body) => {
+                    let device_name = req_body
+                        .device
+                        .as_deref()
+                        .filter(|d| !d.trim().is_empty())
+                        .or(owner)
+                        .unwrap_or("paired-client");
+                    if let (Some(pending_path), Some(auth_keys_path)) = (
+                        snapshot.ssh_pending_path.as_ref(),
+                        snapshot.ssh_authorized_keys_path.as_ref(),
+                    ) {
+                        let mgr = SshApprovalManager::new(
+                            pending_path.clone(),
+                            auth_keys_path.clone(),
+                        );
+                        match mgr.create_request(
+                            &req_body.public_key,
+                            device_name,
+                            &peer.ip().to_string(),
+                        ) {
+                            Ok(pending) => {
+                                let resp = serde_json::json!({
+                                    "status": "pending",
+                                    "id": pending.id,
+                                    "fingerprint": pending.fingerprint,
+                                    "expiresAtEpochSecs": pending.expires_at_epoch_secs,
+                                });
+                                write_http_json(
+                                    stream,
+                                    200,
+                                    "OK",
+                                    &serde_json::to_vec(&resp).unwrap(),
+                                )?;
+                            }
+                            Err(_) => {
+                                let resp = serde_json::json!({ "error": "invalid_ssh_key" });
+                                write_http_json(
+                                    stream,
+                                    400,
+                                    "Bad Request",
+                                    &serde_json::to_vec(&resp).unwrap(),
+                                )?;
+                            }
+                        }
+                    } else {
+                        match compute_openssh_fingerprint(&req_body.public_key) {
+                            Ok(fp) => {
+                                let resp = serde_json::json!({
+                                    "status": "pending",
+                                    "fingerprint": fp,
+                                });
+                                write_http_json(
+                                    stream,
+                                    200,
+                                    "OK",
+                                    &serde_json::to_vec(&resp).unwrap(),
+                                )?;
+                            }
+                            Err(_) => {
+                                let resp = serde_json::json!({ "error": "invalid_ssh_key" });
+                                write_http_json(
+                                    stream,
+                                    400,
+                                    "Bad Request",
+                                    &serde_json::to_vec(&resp).unwrap(),
+                                )?;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    let resp = serde_json::json!({ "error": "invalid_request" });
+                    write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
+            }
+        }
+        _ => {
+            let resp = serde_json::json!({ "error": "not_found" });
+            write_http_json(
+                stream,
+                404,
+                "Not Found",
+                &serde_json::to_vec(&resp).unwrap(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn probe_lock_state(lock_probe: &LockStateProbeCell) -> bool {
+    if let Some(cb) = lock_probe.read().ok().and_then(|g| g.clone()) {
+        return cb();
+    }
+    is_screen_locked()
+}
+
+fn pair_transfer_peer(
+    host_state_path: Option<&std::path::Path>,
+    owner_fingerprint: &str,
+    device_id: &str,
+    device_name: &str,
+    peer_ip: IpAddr,
+) -> String {
+    let mut raw_token = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut raw_token);
+    let fresh_token = BASE64_STANDARD.encode(raw_token);
+    let peer_addr = peer_ip.to_string();
+
+    let Some(path) = host_state_path else {
+        return fresh_token;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return fresh_token;
+    };
+    let Ok(mut data) = serde_json::from_str::<HostStateData>(&raw) else {
+        return fresh_token;
+    };
+
+    let fp_upper = owner_fingerprint.trim().to_ascii_uppercase();
+    let token = if let Some(existing) = data
+        .devices
+        .iter_mut()
+        .find(|d| d.fingerprint.eq_ignore_ascii_case(&fp_upper))
+    {
+        let tok = existing
+            .transfer_token
+            .clone()
+            .filter(|t| t.len() >= 32)
+            .unwrap_or_else(|| fresh_token.clone());
+        existing.uuid = device_id.to_string();
+        existing.name = device_name.to_string();
+        existing.transfer_token = Some(tok.clone());
+        if !existing.addresses.iter().any(|a| a == &peer_addr) {
+            existing.addresses.insert(0, peer_addr);
+            existing.addresses.truncate(8);
+        }
+        tok
+    } else {
+        data.devices.push(PairedDevice {
+            uuid: device_id.to_string(),
+            name: device_name.to_string(),
+            fingerprint: fp_upper,
+            trusted: false,
+            addresses: vec![peer_addr],
+            transfer_token: Some(fresh_token.clone()),
+        });
+        fresh_token
+    };
+
+    if let Ok(bytes) = serde_json::to_vec_pretty(&data) {
+        let _ = crate::host_state::write_atomic_private(path, &bytes);
+    }
+    token
+}

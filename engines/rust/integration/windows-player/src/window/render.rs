@@ -1,0 +1,640 @@
+use super::{
+    client_area,
+    layout::letterbox,
+    state::{Picture, PictureFormat, State},
+};
+use crate::{chrome::Chrome, ipc::MicrophoneState};
+use piulink_windows_player::{Packed444Format, VideoSurface};
+use std::{
+    ptr::null_mut,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, RECT},
+    Graphics::Gdi::{
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+        EndPaint, MonitorFromWindow, SelectObject, SetStretchBltMode, StretchDIBits, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+        MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
+    },
+    UI::WindowsAndMessaging::IsZoomed,
+};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct ChromeLayout {
+    client: [i32; 4],
+    viewport: [i32; 4],
+    target: Option<[i32; 4]>,
+    overlays: [Option<[i32; 4]>; 3],
+    fullscreen: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct GpuPresentKey {
+    serial: u64,
+    target: [i32; 4],
+    overlays: [Option<[i32; 4]>; 3],
+    monitor: isize,
+}
+
+fn rect_key(r: RECT) -> [i32; 4] {
+    [r.left, r.top, r.right, r.bottom]
+}
+
+pub(super) struct PaintBuffer {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl Default for PaintBuffer {
+    fn default() -> Self {
+        Self {
+            dc: null_mut(),
+            bitmap: null_mut(),
+            previous: null_mut(),
+            width: 0,
+            height: 0,
+        }
+    }
+}
+
+impl PaintBuffer {
+    unsafe fn acquire(&mut self, target_dc: HDC, width: i32, height: i32) -> HDC {
+        if width <= 0 || height <= 0 {
+            return target_dc;
+        }
+        if self.dc.is_null() || self.width != width || self.height != height {
+            self.release();
+            let mem_dc = CreateCompatibleDC(target_dc);
+            if mem_dc.is_null() {
+                return target_dc;
+            }
+            let bmp = CreateCompatibleBitmap(target_dc, width, height);
+            if bmp.is_null() {
+                DeleteDC(mem_dc);
+                return target_dc;
+            }
+            let previous = SelectObject(mem_dc, bmp);
+            self.dc = mem_dc;
+            self.bitmap = bmp;
+            self.previous = previous;
+            self.width = width;
+            self.height = height;
+        }
+        self.dc
+    }
+
+    pub(super) unsafe fn release(&mut self) {
+        if !self.dc.is_null() {
+            if !self.previous.is_null() {
+                SelectObject(self.dc, self.previous);
+            }
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+            DeleteDC(self.dc);
+            self.dc = null_mut();
+            self.bitmap = null_mut();
+            self.previous = null_mut();
+            self.width = 0;
+            self.height = 0;
+        }
+    }
+}
+
+impl Drop for PaintBuffer {
+    fn drop(&mut self) {
+        unsafe { self.release() };
+    }
+}
+
+impl State {
+    pub(super) fn reset_surface_retry(&self) {
+        let mut retry = self.surface_retry.get();
+        retry.reset();
+        self.surface_retry.set(retry);
+        self.last_gpu_present.set(None);
+        self.surface_monitor.set(0);
+    }
+
+    pub(super) fn reset_surface_retry_if_failed(&self) {
+        let retry = self.surface_retry.get();
+        if retry.consecutive_failures > 0 || retry.permanently_failed {
+            self.reset_surface_retry();
+        }
+    }
+
+    unsafe fn draw_surface(
+        &self,
+        window: HWND,
+        picture: &Picture,
+        area: RECT,
+        overlays: [Option<RECT>; 3],
+    ) -> bool {
+        if area.right <= area.left || area.bottom <= area.top {
+            return false;
+        }
+        let now = Instant::now();
+        let mut retry = self.surface_retry.get();
+        if !retry.can_attempt(now) {
+            return false;
+        }
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) as isize;
+        let key = GpuPresentKey {
+            serial: picture.serial,
+            target: rect_key(area),
+            overlays: overlays.map(|o| o.map(rect_key)),
+            monitor,
+        };
+        if self.surface.borrow().is_some() && self.last_gpu_present.get() == Some(key) {
+            return true;
+        }
+        let Ok(mut surface) = self.surface.try_borrow_mut() else {
+            return false;
+        };
+        if surface.is_none() {
+            let color = picture.format.color(self.full_color_range);
+            *surface = VideoSurface::new(window, area, color).ok();
+        }
+        let moved = should_reconfigure_monitor(self.surface_monitor.replace(monitor), monitor);
+        let succeeded = surface.as_mut().is_some_and(|surface| {
+            let frame = (picture.width, picture.height);
+            (!moved || surface.monitor_changed().is_ok())
+                && surface.clip_overlays(area, overlays).is_ok()
+                && surface
+                    .present_with_vsync(&picture.bytes, frame, area, self.enable_vsync)
+                    .is_ok()
+        });
+        if !succeeded {
+            surface.take();
+            self.last_gpu_present.set(None);
+            retry.record_failure(now);
+            self.surface_retry.set(retry);
+        } else {
+            retry.record_success();
+            self.surface_retry.set(retry);
+            self.last_gpu_present.set(Some(key));
+        }
+        succeeded
+    }
+
+    pub(super) unsafe fn present_new_frame_needs_paint(&self, window: HWND) -> bool {
+        if !self.controls.painting.load(Ordering::Relaxed) {
+            return false;
+        }
+        if !self.surface_retry.get().can_attempt(Instant::now()) {
+            return true;
+        }
+        let Some(frame) = self.picture.lock().ok().and_then(|slot| slot.clone()) else {
+            return false;
+        };
+        let rect = client_area(window);
+        let chrome = self.chrome.borrow().clone();
+        let fullscreen = self.windowed.get().is_some();
+        let viewport = chrome
+            .as_ref()
+            .map_or(rect, |skin| skin.viewport(rect, fullscreen));
+        let toolbar = chrome
+            .as_ref()
+            .filter(|_| fullscreen && self.show_toolbar.get())
+            .map(|skin| skin.fullscreen_panel(viewport));
+        let stats_panel = self
+            .controls
+            .stats
+            .load(Ordering::Relaxed)
+            .then(|| chrome.as_ref()?.performance_panel(viewport, toolbar))
+            .flatten();
+        let mic_panel = self
+            .controls
+            .microphone
+            .as_ref()
+            .and_then(|status| status.lock().ok())
+            .and_then(|status| match status.state {
+                MicrophoneState::Starting | MicrophoneState::On | MicrophoneState::Stopping => {
+                    chrome.as_ref().map(|skin| skin.microphone_panel(viewport))
+                }
+                _ => None,
+            });
+        let target = letterbox(viewport, frame.width as i32, frame.height as i32);
+        if let (Some(skin), Some(panel)) = (chrome.as_ref(), stats_panel) {
+            if let Ok(info) = self.controls.performance.lock() {
+                let lines = info.lines(frame.width, frame.height);
+                if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
+                    let _ = hud.update(window, skin, panel, &lines);
+                }
+            }
+        } else if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
+            hud.hide();
+        }
+        let overlays = [toolbar, None, mic_panel];
+        let layout = ChromeLayout {
+            client: rect_key(rect),
+            viewport: rect_key(viewport),
+            target: Some(rect_key(target)),
+            overlays: overlays.map(|o| o.map(rect_key)),
+            fullscreen,
+        };
+        drop(chrome);
+        let now = Instant::now();
+        let on_gpu = self.draw_surface(window, &frame, target, overlays);
+        if !on_gpu {
+            return true;
+        }
+        if frame.serial != self.presented.replace(frame.serial) {
+            self.controls.first_presented.store(true, Ordering::Release);
+            if let Ok(mut render) = self.controls.render_measurement.lock() {
+                render.0 = render.0.saturating_add(1);
+                render.1 += now.elapsed();
+            }
+        }
+        self.last_chrome_layout.get() != Some(layout)
+    }
+
+    pub(super) unsafe fn paint(&self, window: HWND, print_dc: HDC) {
+        let rect = client_area(window);
+        let chrome = self.chrome.borrow().clone();
+        let fullscreen = self.windowed.get().is_some();
+        let viewport = chrome
+            .as_ref()
+            .map_or(rect, |skin| skin.viewport(rect, fullscreen));
+        let mut frame = if self.playing.get() && self.failure.get().is_none() {
+            self.picture.lock().ok().and_then(|slot| slot.clone())
+        } else {
+            None
+        };
+        let toolbar = chrome
+            .as_ref()
+            .filter(|_| fullscreen && self.show_toolbar.get())
+            .map(|skin| skin.fullscreen_panel(viewport));
+        let stats = self
+            .controls
+            .stats
+            .load(Ordering::Relaxed)
+            .then(|| {
+                let skin = chrome.as_ref()?;
+                let frame = frame.as_ref()?;
+                let info = *self.controls.performance.lock().ok()?;
+                let panel = skin.performance_panel(viewport, toolbar)?;
+                Some((panel, info.lines(frame.width, frame.height)))
+            })
+            .flatten();
+        let microphone = self
+            .controls
+            .microphone
+            .as_ref()
+            .and_then(|status| status.lock().ok())
+            .and_then(|status| match status.state {
+                MicrophoneState::Starting => Some("正在开启麦克风"),
+                MicrophoneState::On => Some("麦克风正在共享"),
+                MicrophoneState::Stopping => Some("正在停止共享麦克风"),
+                _ => None,
+            });
+        let microphone =
+            microphone.zip(chrome.as_ref().map(|skin| skin.microphone_panel(viewport)));
+        let target = frame
+            .as_ref()
+            .map(|frame| letterbox(viewport, frame.width as i32, frame.height as i32));
+        let mut hud_rendered = false;
+        if print_dc.is_null() {
+            if let (Some(skin), Some((panel, lines))) = (chrome.as_deref(), stats.as_ref()) {
+                if self.controls.painting.load(Ordering::Relaxed) {
+                    if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
+                        hud_rendered = hud.update(window, skin, *panel, lines);
+                    }
+                } else if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
+                    hud.hide();
+                }
+            } else if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
+                hud.hide();
+            }
+        }
+        let overlays = [
+            toolbar,
+            if hud_rendered {
+                None
+            } else {
+                stats.as_ref().map(|(panel, _)| *panel)
+            },
+            microphone.map(|(_, rect)| rect),
+        ];
+        let now = Instant::now();
+        let presenting = print_dc.is_null() && self.controls.painting.load(Ordering::Relaxed);
+        let on_gpu = match (frame.as_ref(), target) {
+            (Some(frame), Some(target)) if presenting => {
+                self.draw_surface(window, frame, target, overlays)
+            }
+            _ => false,
+        };
+        if presenting
+            && !on_gpu
+            && target.is_some_and(|area| area.right > area.left && area.bottom > area.top)
+            && self.surface_retry.get().is_permanently_unavailable()
+            && frame.as_ref().is_some_and(|frame| frame.format.hdr())
+        {
+            self.failure.set(Some(
+                "无法继续 HDR 播放。请检查当前显示器的 Windows HDR 设置。",
+            ));
+            self.stop.store(true, Ordering::Release);
+            frame = None;
+        }
+        let mut update = PAINTSTRUCT::default();
+        let screen_dc = if print_dc.is_null() {
+            BeginPaint(window, &mut update)
+        } else {
+            print_dc
+        };
+        if screen_dc.is_null() {
+            return;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        let Ok(mut buffer) = self.paint_buffer.try_borrow_mut() else {
+            if print_dc.is_null() {
+                EndPaint(window, &update);
+            }
+            return;
+        };
+        let dc = buffer.acquire(screen_dc, width, height);
+        if let Some(skin) = chrome.as_ref().filter(|_| !fullscreen) {
+            skin.paint_title(
+                dc,
+                rect,
+                self.hovered.get(),
+                self.pressed.get(),
+                IsZoomed(window) != 0,
+                self.playing.get(),
+            );
+        }
+        if let (Some(frame), Some(target)) = (frame, target) {
+            if !print_dc.is_null()
+                || on_gpu
+                || target.left != viewport.left
+                || target.top != viewport.top
+                || target.right != viewport.right
+                || target.bottom != viewport.bottom
+            {
+                Chrome::paint_video_matte(dc, viewport);
+            }
+            let painted = on_gpu
+                || (!frame.format.hdr()
+                    && frame
+                        .bitmap
+                        .get_or_init(|| Bitmap::from_frame(&frame, self.full_color_range))
+                        .draw(dc, target));
+            if presenting && painted && frame.serial != self.presented.replace(frame.serial) {
+                self.controls.first_presented.store(true, Ordering::Release);
+                if let Ok(mut render) = self.controls.render_measurement.lock() {
+                    render.0 = render.0.saturating_add(1);
+                    render.1 += now.elapsed();
+                }
+            }
+            if let Some(skin) = chrome.as_ref() {
+                if toolbar.is_some() {
+                    skin.paint_fullscreen_controls(dc, viewport, self.hovered.get());
+                }
+                if !hud_rendered {
+                    if let Some((panel, lines)) = stats {
+                        skin.paint_performance(dc, panel, &lines);
+                    }
+                }
+                if let Some((label, panel)) = microphone {
+                    skin.paint_microphone(dc, panel, label);
+                }
+            }
+            if print_dc.is_null() {
+                self.last_chrome_layout.set(Some(ChromeLayout {
+                    client: rect_key(rect),
+                    viewport: rect_key(viewport),
+                    target: Some(rect_key(target)),
+                    overlays: overlays.map(|o| o.map(rect_key)),
+                    fullscreen,
+                }));
+            }
+        } else {
+            if let Some(skin) = chrome.as_ref() {
+                skin.paint_wait(
+                    dc,
+                    viewport,
+                    self.phase.get(),
+                    self.failure.get(),
+                    self.tick.get(),
+                    self.hovered.get(),
+                );
+            }
+            if print_dc.is_null() {
+                self.last_chrome_layout.set(None);
+            }
+        }
+        if dc != screen_dc {
+            BitBlt(screen_dc, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+        }
+        drop(buffer);
+        if print_dc.is_null() {
+            EndPaint(window, &update);
+        }
+    }
+}
+
+pub(super) struct Bitmap {
+    width: i32,
+    height: i32,
+    pixels: Vec<u32>,
+}
+
+impl Bitmap {
+    unsafe fn draw(&self, dc: HDC, rect: RECT) -> bool {
+        let bitmap = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: self.width,
+                biHeight: -self.height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        SetStretchBltMode(dc, COLORONCOLOR);
+        StretchDIBits(
+            dc,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            0,
+            0,
+            self.width,
+            self.height,
+            self.pixels.as_ptr().cast(),
+            &bitmap,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        ) > 0
+    }
+
+    fn from_frame(frame: &Picture, full_range: bool) -> Self {
+        let width = frame.width as usize;
+        let height = frame.height as usize;
+        let mut pixels = Vec::with_capacity(width * height);
+        let (offset, gain, red, green_cb, green_cr, blue) = if full_range {
+            (0, 256, 403, 48, 120, 475)
+        } else {
+            (16, 298, 459, 55, 136, 541)
+        };
+        let convert = |y: u8, u: u8, v: u8| {
+            let cb = i32::from(u) - 128;
+            let cr = i32::from(v) - 128;
+            let luma = gain * (i32::from(y) - offset).max(0);
+            let clamp = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u32;
+            let r = clamp(luma + red * cr);
+            let g = clamp(luma - green_cb * cb - green_cr * cr);
+            let b = clamp(luma + blue * cb);
+            b | g << 8 | r << 16
+        };
+        match frame.format {
+            PictureFormat::Nv12 => {
+                let y_len = width.saturating_mul(height);
+                if frame.bytes.len() >= y_len {
+                    let (y, uv) = frame.bytes.split_at(y_len);
+                    let chroma_rows = if width > 0 { uv.len() / width } else { 0 };
+                    if chroma_rows > 0 {
+                        for (row, luma) in y.chunks_exact(width).enumerate() {
+                            let chroma_row = (row / 2).min(chroma_rows - 1);
+                            let chroma = &uv[chroma_row * width..(chroma_row + 1) * width];
+                            for (pair, uv) in luma.chunks_exact(2).zip(chroma.chunks_exact(2)) {
+                                pixels.extend(pair.iter().map(|&y| convert(y, uv[0], uv[1])));
+                            }
+                        }
+                    }
+                }
+            }
+            PictureFormat::Chroma444(Packed444Format::Ayuv) => {
+                pixels.extend(
+                    frame
+                        .bytes
+                        .chunks_exact(4)
+                        .map(|ayuv| convert(ayuv[2], ayuv[1], ayuv[0])),
+                );
+            }
+            _ => unreachable!("HDR frames are drawn with D3D11"),
+        }
+        Self {
+            width: frame.width as i32,
+            height: frame.height as i32,
+            pixels,
+        }
+    }
+}
+
+fn should_reconfigure_monitor(previous_monitor: isize, current_monitor: isize) -> bool {
+    previous_monitor != current_monitor
+}
+
+const GPU_SURFACE_MAX_RETRIES: u32 = 5;
+const GPU_SURFACE_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SurfaceRetryState {
+    pub(super) consecutive_failures: u32,
+    retry_after: Option<Instant>,
+    pub(super) permanently_failed: bool,
+}
+
+impl SurfaceRetryState {
+    fn can_attempt(&self, now: Instant) -> bool {
+        !self.permanently_failed && self.retry_after.is_none_or(|until| now >= until)
+    }
+
+    fn is_permanently_unavailable(&self) -> bool {
+        self.permanently_failed
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.retry_after = None;
+        self.permanently_failed = false;
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= GPU_SURFACE_MAX_RETRIES {
+            self.permanently_failed = true;
+            self.retry_after = None;
+        } else {
+            self.retry_after = Some(now + GPU_SURFACE_RETRY_BACKOFF);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.retry_after = None;
+        self.permanently_failed = false;
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn gpu_surface_retry_backs_off_without_permanent_latch_and_resets_on_display_change() {
+        let mut retry = SurfaceRetryState::default();
+        let t0 = Instant::now();
+        assert!(retry.can_attempt(t0));
+        assert!(!retry.is_permanently_unavailable());
+
+        // Single GPU TDR / display-switch failure enters backoff without latching permanently.
+        retry.record_failure(t0);
+        assert!(!retry.is_permanently_unavailable());
+        assert!(!retry.can_attempt(t0 + Duration::from_millis(100)));
+        assert!(retry.can_attempt(t0 + GPU_SURFACE_RETRY_BACKOFF));
+
+        // Success clears failure count.
+        retry.record_success();
+        assert_eq!(retry.consecutive_failures, 0);
+        assert!(!retry.is_permanently_unavailable());
+
+        // Exhausting bounded retries marks permanently unavailable until display change / resize resets it.
+        let mut now = t0;
+        for _ in 0..GPU_SURFACE_MAX_RETRIES {
+            retry.record_failure(now);
+            now += GPU_SURFACE_RETRY_BACKOFF;
+        }
+        assert!(retry.is_permanently_unavailable());
+        assert!(!retry.can_attempt(now + Duration::from_secs(10)));
+
+        retry.reset();
+        assert!(!retry.is_permanently_unavailable());
+        assert!(retry.can_attempt(now));
+    }
+
+    #[test]
+    fn display_change_monitor_reset_reconfigures_same_monitor() {
+        let monitor_handle: isize = 0x10001;
+        let surface_monitor = Cell::new(monitor_handle);
+
+        // Steady state on the same monitor does not reconfigure.
+        assert!(!should_reconfigure_monitor(
+            surface_monitor.replace(monitor_handle),
+            monitor_handle
+        ));
+
+        // Resetting surface_monitor to 0 on WM_DISPLAYCHANGE (e.g. Win+Alt+B HDR toggle)
+        // forces reconfigure on the next draw_surface() even on the same HMONITOR.
+        surface_monitor.set(0);
+        assert!(should_reconfigure_monitor(
+            surface_monitor.replace(monitor_handle),
+            monitor_handle
+        ));
+        assert!(!should_reconfigure_monitor(
+            surface_monitor.replace(monitor_handle),
+            monitor_handle
+        ));
+    }
+}

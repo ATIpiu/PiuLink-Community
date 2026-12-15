@@ -1,0 +1,259 @@
+use super::{AppleAppController, DispatchResult};
+use crate::state::MenuPosition;
+use serde_json::Value;
+
+impl AppleAppController {
+    pub(super) fn try_dispatch_mac_navigation(
+        &mut self,
+        action: &str,
+        payload: &Value,
+    ) -> Option<DispatchResult> {
+        Some(match action {
+            // --- Navigation / Modals / Window Chrome ---
+            "close" | "home-view" | "answer-cancel" | "cancel-startup" => {
+                self.state.modal = None;
+                self.state.active_view = "home".into();
+                self.state.menu = None;
+                self.state.prompt = None;
+                self.state.awaiting_access = false;
+                self.state.connecting = false;
+                DispatchResult::ok(action, if action == "home-view" { "已返回设备主页。" } else { "已关闭弹窗或取消当前操作。" })
+            }
+            "menu" => {
+                let x = payload.get("x").and_then(Value::as_f64).unwrap_or(200.0);
+                let y = payload.get("y").and_then(Value::as_f64).unwrap_or(140.0);
+                self.state.menu = Some(MenuPosition { x, y });
+                DispatchResult::ok(action, "已打开设备菜单。")
+            }
+            "minimize" | "maximize" | "quit" => {
+                DispatchResult::ok(action, format!("已执行窗口动作 {action}。"))
+            }
+            "about" | "history" | "new" | "apps" | "displays" | "routes" | "edit-address"
+            | "remark" => {
+                self.state.menu = None;
+                self.state.modal = Some(action.to_owned());
+                DispatchResult::ok(action, format!("已打开 {action}。"))
+            }
+            "back-routes" => {
+                self.state.modal = Some("routes".into());
+                DispatchResult::ok(action, "已返回连接线路。")
+            }
+            "host-invite-view" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    if self.state.host_settings.invite_enabled
+                        && self.state.host_settings.invite_link.is_none()
+                    {
+                        let _ = rt.refresh_invite_state(&mut self.state);
+                    }
+                }
+                self.state.modal = Some("host-invite".into());
+                DispatchResult::ok(action, "已打开主机邀请。")
+            }
+            "live-drawer" => {
+                self.state.modal = Some("live-stream".into());
+                DispatchResult::ok(action, "已打开串流控制。")
+            }
+            "host-trusted-devices" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let _ = rt.refresh_device_access(&mut self.state);
+                }
+                self.state.modal = Some("host-trusted".into());
+                DispatchResult::ok(action, "已打开受控端信任设备。")
+            }
+            "host-access" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let _ = rt.refresh_device_access(&mut self.state);
+                }
+                self.state.modal = Some("settings".into());
+                self.state.settings_scope = "host".into();
+                self.state.host_tab = "security".into();
+                DispatchResult::ok(action, "已打开安全密码与授权设置。")
+            }
+            "host-displays" => {
+                self.state.modal = Some("settings".into());
+                self.state.settings_scope = "host".into();
+                self.state.host_tab = "display".into();
+                DispatchResult::ok(action, "已打开被控端显示设置。")
+            }
+            "diagnostics" | "logs" | "updates" | "link" | "qr" | "key-mappings"
+            | "native-settings" | "live-stream-mode" => {
+                let mut res = DispatchResult::ok(action, format!("已执行 {action}。"));
+                if action == "diagnostics" || action == "logs" {
+                    let already_diag = self.state.modal.as_deref() == Some("settings")
+                        && self.state.settings_scope == "client"
+                        && self.state.settings_tab == "diagnostics";
+                    self.state.modal = Some("settings".into());
+                    self.state.settings_scope = "client".into();
+                    self.state.settings_tab = "diagnostics".into();
+                    #[cfg(target_os = "macos")]
+                    if let Some(rt) = self.mac_rt.as_mut() {
+                        rt.refresh_diagnostics_summary(&mut self.state);
+                        self.state.logs_text = rt.read_recent_logs();
+                        if action == "logs" && already_diag {
+                            let log_file = rt.ensure_host_log_file();
+                            res.external_url = Some(format!("file://{}", log_file.display()));
+                            self.state.toast = Some("已在系统默认应用中打开主机日志文件。".into());
+                        } else if action == "diagnostics" && already_diag {
+                            let report = rt.export_diagnostics_report(&self.state);
+                            if let Ok(path) = report {
+                                res.external_url = Some(format!("file://{}", path.display()));
+                                self.state.toast = Some(format!("已生成脱敏诊断摘要：{}", path.display()));
+                            }
+                        }
+                    }
+                } else if action == "updates" {
+                    self.state.modal = Some("settings".into());
+                    self.state.settings_scope = "client".into();
+                    self.state.settings_tab = "updates".into();
+                } else if action == "link" {
+                    const COMMUNITY_LINKS: &[&str] = &[
+                        "https://github.com/ATIpiu/PiuLink-Community",
+                        "https://blog.atipiu.org/community/",
+                        "https://github.com/ATIpiu/PiuLink-Community/issues/new/choose",
+                        "https://blog.atipiu.org/",
+                        "https://space.bilibili.com/113593166",
+                        "https://www.xiaohongshu.com/user/profile/63610722000000001f01b8ac",
+                        "https://www.douyin.com/user/MS4wLjABAAAAd4xTU3Y2zf-oWyxOcxvolhVusGsPYqmAVfRIlDwt38hJ6WEefz0eEJCE34MAHEtr",
+                    ];
+                    let idx = payload
+                        .get("index")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                        })
+                        .unwrap_or(0) as usize;
+                    let url = payload
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                        .unwrap_or_else(|| {
+                            COMMUNITY_LINKS
+                                .get(idx)
+                                .copied()
+                                .unwrap_or(COMMUNITY_LINKS[0])
+                        });
+                    self.state.last_external_url = Some(url.to_owned());
+                    res.external_url = Some(url.to_owned());
+                }
+                res
+            }
+            "settings" | "host-settings" | "host" => {
+                self.state.menu = None;
+                self.state.modal = Some("settings".into());
+                let requested_tab = payload
+                    .get("tab")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stream");
+                self.state.settings_tab = if self.state.app_store && requested_tab == "updates" {
+                    "stream"
+                } else {
+                    requested_tab
+                }
+                .to_owned();
+                self.state.host_tab = payload
+                    .get("hostTab")
+                    .or_else(|| payload.get("tab"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("security")
+                    .to_owned();
+                if !self.state.app_store
+                    && (action == "host-settings"
+                        || action == "host"
+                        || payload.get("scope").and_then(Value::as_str) == Some("host"))
+                {
+                    self.state.settings_scope = "host".into();
+                } else {
+                    self.state.settings_scope = "client".into();
+                }
+                DispatchResult::ok(action, "已打开设置。")
+            }
+            "settings-scope" => {
+                let scope = payload
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("client");
+                self.state.settings_scope = if !self.state.app_store && scope == "host" {
+                    "host"
+                } else {
+                    "client"
+                }
+                .into();
+                DispatchResult::ok(action, format!("设置范围切换为 {}。", self.state.settings_scope))
+            }
+            "settings-tab" => {
+                if let Some(tab) = payload.get("tab").and_then(Value::as_str) {
+                    if self.state.app_store && tab == "updates" {
+                        return Some(DispatchResult::err(action, "App Store 版本不支持应用内更新。"));
+                    }
+                    self.state.settings_tab = tab.to_owned();
+                }
+                DispatchResult::ok(action, "已切换设置标签。")
+            }
+            "host-tab" => {
+                if let Some(tab) = payload.get("tab").and_then(Value::as_str) {
+                    self.state.host_tab = tab.to_owned();
+                }
+                DispatchResult::ok(action, "已切换被控端标签。")
+            }
+            "host-edit-pwd" => DispatchResult::ok(action, "已切换连接密码编辑区。"),
+            "new-mode" | "app-filter" => DispatchResult::ok(action, "已更新界面筛选模式。"),
+
+            // --- Theme & Appearance ---
+            "set-theme" | "appearance" => {
+                if let Some(key) = payload.get("key").and_then(Value::as_str) {
+                    match key {
+                        "theme" => {
+                            if let Some(t) = payload.get("value").and_then(Value::as_str) {
+                                if matches!(t, "light" | "dark" | "system") {
+                                    self.state.theme = t.to_owned();
+                                }
+                            }
+                        }
+                        "transparent" => {
+                            if let Some(v) = payload.get("value").and_then(Value::as_bool) {
+                                self.state.user_transparent = v;
+                            }
+                        }
+                        "systemReduceTransparency" => {
+                            if let Some(v) = payload.get("value").and_then(Value::as_bool) {
+                                self.state.system_reduce_transparency = v;
+                            }
+                        }
+                        "reducedMotion" => {
+                            if let Some(v) = payload.get("value").and_then(Value::as_bool) {
+                                self.state.user_reduced_motion = v;
+                            }
+                        }
+                        "systemReducedMotion" => {
+                            if let Some(v) = payload.get("value").and_then(Value::as_bool) {
+                                self.state.system_reduced_motion = v;
+                            }
+                        }
+                        "language" => {
+                            if let Some(v) = payload.get("value").and_then(Value::as_str) {
+                                self.state.prefs.insert("language".into(), Value::String(v.to_owned()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(theme) = payload.get("theme").or_else(|| payload.get("tab")).and_then(Value::as_str) {
+                    if matches!(theme, "light" | "dark" | "system") {
+                        self.state.theme = theme.to_owned();
+                    }
+                }
+                if let Some(v) = payload.get("transparent").and_then(Value::as_bool) {
+                    self.state.user_transparent = v;
+                }
+                if let Some(v) = payload.get("reducedMotion").and_then(Value::as_bool) {
+                    self.state.user_reduced_motion = v;
+                }
+                DispatchResult::ok(action, "已保存外观设置。")
+            }
+            _ => return None,
+        })
+    }
+}
