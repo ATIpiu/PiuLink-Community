@@ -481,6 +481,7 @@ struct HostShared {
     needs_device_refresh: bool,
     awdl_suppress_enabled: bool,
     awdl_paused: bool,
+    awdl_keep_down: Arc<AtomicBool>,
     last_invite_renew: Instant,
 }
 
@@ -501,6 +502,7 @@ impl Default for HostShared {
             needs_device_refresh: false,
             awdl_suppress_enabled: false,
             awdl_paused: false,
+            awdl_keep_down: Arc::new(AtomicBool::new(false)),
             last_invite_renew: Instant::now(),
         }
     }
@@ -947,6 +949,7 @@ impl MacRuntime {
             let c = g.child.take();
             let was_paused = g.awdl_paused;
             g.awdl_paused = false;
+            g.awdl_keep_down.store(false, Ordering::Release);
             g.ready = false;
             g.pending_req = None;
             g.pending_approval = None;
@@ -1071,7 +1074,7 @@ impl MacRuntime {
             g.awdl_suppress_enabled = true;
             if g.active_session_peer.is_some() && !g.awdl_paused {
                 g.awdl_paused = true;
-                spawn_awdl_toggle(false);
+                start_awdl_keep_down(&g.awdl_keep_down);
             }
             Ok(true)
         } else {
@@ -1079,6 +1082,7 @@ impl MacRuntime {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             g.awdl_suppress_enabled = false;
             g.awdl_paused = false;
+            g.awdl_keep_down.store(false, Ordering::Release);
             spawn_awdl_toggle(true);
             Ok(false)
         }
@@ -1880,7 +1884,7 @@ fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &str) {
         g.needs_device_refresh = true;
         if g.awdl_suppress_enabled && !g.awdl_paused {
             g.awdl_paused = true;
-            spawn_awdl_toggle(false);
+            start_awdl_keep_down(&g.awdl_keep_down);
         }
         g.dirty = true;
         return;
@@ -1888,7 +1892,7 @@ fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &str) {
     if line.starts_with("Streaming to ") {
         if g.awdl_suppress_enabled && !g.awdl_paused {
             g.awdl_paused = true;
-            spawn_awdl_toggle(false);
+            start_awdl_keep_down(&g.awdl_keep_down);
         }
         return;
     }
@@ -1901,6 +1905,7 @@ fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &str) {
         g.active_session_peer = None;
         if g.awdl_paused {
             g.awdl_paused = false;
+            g.awdl_keep_down.store(false, Ordering::Release);
             spawn_awdl_toggle(true);
         }
         g.dirty = true;
@@ -2359,6 +2364,40 @@ fn authorize_awdl_sudoers() -> Result<(), String> {
         return Err("未完成管理员授权，无法开启 Wi-Fi 低抖动模式。".into());
     }
     Ok(())
+}
+
+fn start_awdl_keep_down(flag: &Arc<AtomicBool>) {
+    if flag.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let keep = Arc::clone(flag);
+    thread::spawn(move || {
+        // macOS airportd/sharingd automatically brings awdl0 back UP within ~1s after
+        // a single `ifconfig awdl0 down`; keep enforcing it while streaming is active.
+        let mut first = true;
+        while keep.load(Ordering::Acquire) {
+            let status = Command::new("/usr/bin/sudo")
+                .args(["-n", "/sbin/ifconfig", "awdl0", "down"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if first {
+                first = false;
+                append_disk_log("host.log", &format!("[awdl] keep-down active -> {status:?}"));
+                if !status.is_ok_and(|s| s.success()) {
+                    keep.store(false, Ordering::Release);
+                    break;
+                }
+            }
+            for _ in 0..8 {
+                if !keep.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    });
 }
 
 fn spawn_awdl_toggle(up: bool) {
