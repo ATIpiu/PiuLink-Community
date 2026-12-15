@@ -56,7 +56,6 @@ final class DisplayInventoryClient {
         final boolean virtual;
         final int width;
         final int height;
-        int refreshRate;
         DesktopLayout.Bounds bounds;
         boolean managedVirtual;
         int refreshRate;
