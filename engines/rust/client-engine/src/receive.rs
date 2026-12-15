@@ -136,6 +136,10 @@ impl VideoReceiver {
 
     pub fn expire_pending(&mut self) -> bool {
         if self.frame.take().is_some() {
+            self.frame = self.next_frame.take();
+            self.needs_keyframe = true;
+            true
+        } else if self.next_frame.take().is_some() {
             self.needs_keyframe = true;
             true
         } else {
@@ -704,5 +708,53 @@ mod tests {
             }
             other => panic!("expected frame 4 via pop_ready(), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn expire_pending_promotes_next_frame_without_inverting_window() {
+        let packet_size = 64u32;
+        let mut rx = VideoReceiver::for_codec(None, packet_size, [7, 1, 450, -1], Codec::H264)
+            .expect("receiver");
+
+        // Frame 1 completes cleanly as initial IDR.
+        let mut f1 = make_modern_shard(1, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65, 1]);
+        assert!(matches!(rx.push(&mut f1), ReceiveEvent::Frame(u) if u.number == 1 && u.keyframe));
+
+        // Frame 2 loses shard 1 (stuck in `frame`), while Frame 3 (complete IDR) sits in `next_frame`.
+        let mut f2_s0 = make_modern_shard(2, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41, 2]);
+        let mut f3_idr = make_modern_shard(3, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65, 3]);
+        assert!(matches!(rx.push(&mut f2_s0), ReceiveEvent::Pending));
+        assert!(matches!(rx.push(&mut f3_idr), ReceiveEvent::Pending));
+        assert_eq!(rx.pending_frame_number(), Some(2));
+
+        // Expiring stalled Frame 2 must promote Frame 3 to `frame` so pop_ready() emits the IDR.
+        assert!(rx.expire_pending());
+        assert_eq!(rx.pending_frame_number(), Some(3));
+        match rx.pop_ready() {
+            Some(ReceiveEvent::Frame(u)) => {
+                assert_eq!(u.number, 3);
+                assert!(u.keyframe);
+            }
+            other => panic!("expected promoted IDR frame 3 via pop_ready(), got {other:?}"),
+        }
+        assert_eq!(rx.pending_frame_number(), None);
+
+        // Next: Frame 4 and Frame 5 are both incomplete; expiring Frame 4 promotes Frame 5,
+        // and arriving Frame 6 (IDR) must stay in `next_frame` (ordered: 5 < 6, never inverted).
+        let mut f4_s0 = make_modern_shard(4, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41, 4]);
+        let mut f5_s0 = make_modern_shard(5, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41, 5]);
+        let mut f6_idr = make_modern_shard(6, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65, 6]);
+        let mut f7_p = make_modern_shard(7, 1, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x41, 7]);
+        assert!(matches!(rx.push(&mut f4_s0), ReceiveEvent::Pending));
+        assert!(matches!(rx.push(&mut f5_s0), ReceiveEvent::Pending));
+        assert!(rx.expire_pending());
+        assert_eq!(rx.pending_frame_number(), Some(5));
+        assert!(matches!(rx.push(&mut f6_idr), ReceiveEvent::Pending));
+        assert_eq!(rx.pending_frame_number(), Some(5));
+
+        // Expiring Frame 5 promotes Frame 6 (IDR), which emits cleanly and unlocks Frame 7.
+        assert!(rx.expire_pending());
+        assert!(matches!(rx.pop_ready(), Some(ReceiveEvent::Frame(u)) if u.number == 6 && u.keyframe));
+        assert!(matches!(rx.push(&mut f7_p), ReceiveEvent::Frame(u) if u.number == 7 && !u.keyframe));
     }
 }

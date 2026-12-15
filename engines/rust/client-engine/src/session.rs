@@ -1021,14 +1021,38 @@ fn run_video_loop(
                         .pending_frame_number()
                         .map(|num| (num, Instant::now()));
                 } else if since.elapsed() >= Duration::from_millis(120) {
-                    partial_frame_since = None;
                     if receiver.expire_pending() {
                         needs_idr = true;
-                        if last_idr_req.elapsed() >= Duration::from_millis(120) {
+                        let recv_ms = monotonic_millis();
+                        let mut disconnected = false;
+                        let mut next_ev = receiver.pop_ready();
+                        while let Some(ev) = next_ev.take() {
+                            next_ev = handle_receive_event(
+                                ev,
+                                receiver,
+                                &mut needs_idr,
+                                recv_ms,
+                                &decode_tx,
+                                &cmd_tx,
+                                &mut last_idr_req,
+                                &stopped,
+                                &mut disconnected,
+                            );
+                            if disconnected {
+                                break;
+                            }
+                        }
+                        if disconnected {
+                            break;
+                        }
+                        if needs_idr && last_idr_req.elapsed() >= Duration::from_millis(120) {
                             let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
                             last_idr_req = Instant::now();
                         }
                     }
+                    partial_frame_since = receiver
+                        .pending_frame_number()
+                        .map(|num| (num, Instant::now()));
                 }
             }
             None => {
@@ -1178,7 +1202,7 @@ fn handle_receive_event(
                 let next_ev = receiver.pop_ready();
                 let next_is_idr = matches!(&next_ev, Some(ReceiveEvent::Frame(u)) if u.keyframe);
                 if !next_is_idr && last_idr_req.elapsed() >= Duration::from_millis(120) {
-                    let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+                    let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
                     *last_idr_req = Instant::now();
                 }
                 return next_ev;
@@ -1190,7 +1214,7 @@ fn handle_receive_event(
             let next_ev = receiver.pop_ready();
             let next_is_idr = matches!(&next_ev, Some(ReceiveEvent::Frame(u)) if u.keyframe);
             if !next_is_idr && last_idr_req.elapsed() >= Duration::from_millis(120) {
-                let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+                let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
                 *last_idr_req = Instant::now();
             }
             next_ev
@@ -2384,6 +2408,69 @@ mod tests {
             sending_text.as_ref().map(|(_, cursor)| *cursor),
             Some(0),
             "cursor must not advance past failed leading chunk"
+        );
+    }
+
+    #[test]
+    fn request_idr_bypasses_motion_backlog_limit_in_handle_receive_event() {
+        use super::{
+            handle_receive_event, CommandSender, DecodeJob, ReceiveEvent, SessionCommand,
+            VideoReceiver,
+        };
+        use crate::Codec;
+        use std::sync::{atomic::AtomicBool, mpsc};
+        use std::time::{Duration, Instant};
+
+        let packet_size = 64u32;
+        let mut receiver =
+            VideoReceiver::for_codec(None, packet_size, [7, 1, 450, -1], Codec::H264).unwrap();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel::<DecodeJob>(4);
+        let (cmd_tx, cmd_rx) = CommandSender::channel();
+        for _ in 0..512 {
+            cmd_tx
+                .try_send(SessionCommand::Input {
+                    bytes: vec![0; 4],
+                    channel: 0,
+                    reliable: false,
+                })
+                .unwrap();
+        }
+        assert!(cmd_tx
+            .try_send(SessionCommand::Input {
+                bytes: vec![0; 4],
+                channel: 0,
+                reliable: false,
+            })
+            .is_err());
+
+        let mut needs_idr = false;
+        let mut last_idr_req = Instant::now() - Duration::from_secs(1);
+        let stopped = AtomicBool::new(false);
+        let mut disconnected = false;
+
+        let next = handle_receive_event(
+            ReceiveEvent::NeedKeyframe,
+            &mut receiver,
+            &mut needs_idr,
+            100,
+            &decode_tx,
+            &cmd_tx,
+            &mut last_idr_req,
+            &stopped,
+            &mut disconnected,
+        );
+        assert!(next.is_none());
+        assert!(needs_idr);
+
+        let mut saw_idr = false;
+        while let Ok(cmd) = cmd_rx.receiver.try_recv() {
+            if matches!(cmd, SessionCommand::RequestIdr) {
+                saw_idr = true;
+            }
+        }
+        assert!(
+            saw_idr,
+            "RequestIdr must still be enqueued even when high-frequency input fills the 512 backlog"
         );
     }
 }
