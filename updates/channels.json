@@ -40,12 +40,12 @@
     "mapSha256": "f39e7ef47d0d942fc632d070233d9d04794278115879968d360c79e0ad5f04e9"
   },
   "mac-arm64": {
-    "version": "0.1.38",
-    "tag": "macos-0.1.38",
-    "name": "PiuLink-Mac-0.1.38-osx-arm64-unsigned.zip",
-    "bytes": 7528730,
-    "sha256": "8fd4c13d34de722e077e55bcfc18711d1d09ed60a45a1fd511f603f399832d2b",
-    "mapSha256": "e06c7e073bcfc98be9dd5652fff888b91e080871f9d83b5b1f5f4dd5e32ad0fa"
+    "version": "0.1.39",
+    "tag": "macos-0.1.39",
+    "name": "PiuLink-Mac-0.1.39-osx-arm64-unsigned.zip",
+    "bytes": 7675867,
+    "sha256": "7132203749f8101530a1596b74189b82386a086e9a956afb2f7d5fcf8f3b788a",
+    "mapSha256": "ac759f2060eb0da9f1eeeb9f948f560f4ce16b2dbe24d982bcca3f84b999338e"
   },
   "mac-x64": {
     "version": "0.1.36",
@@ -136,11 +136,11 @@
     "mapSha256": "5955b6e615b25d986d554dd062644b54706f2cc5210d23c95713345431d54628"
   },
   "linux-suite": {
-    "version": "0.2.0",
-    "tag": "linux-suite-0.2.0",
-    "name": "piulink-suite_0.2.0_amd64.deb",
-    "bytes": 4637060,
-    "sha256": "7656e45ec05a69c78a5c61a52e3384d84699798c4b5fac9f5a2fd100a58fa1ed",
-    "mapSha256": "9b18290fe3c2d90020e766bf12c0d8a2757bbeb0f93710188c0251f733300e21"
+    "version": "0.2.1",
+    "tag": "linux-suite-0.2.1",
+    "name": "piulink-suite_0.2.1_amd64.deb",
+    "bytes": 3182628,
+    "sha256": "c4527c504b7d4ce8aa428c56bc4cab92495ebed67ed5ede1b4438a3e4347723b",
+    "mapSha256": "e8118253797f5df003ac538c895cd5e138b1088d0ddad1c5969e8cfc93b7c43a"
   }
 }
