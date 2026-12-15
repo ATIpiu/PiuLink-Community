@@ -30,7 +30,7 @@ import okhttp3.Response;
 
 /** Constructs a report from selected diagnostics. Never serialize the original log record. */
 public final class DiagnosticReport {
-    private static final String URL = "https://atipiu.org:8443/piulink/v1/diagnostics";
+    private static final String URL = "https://47.93.41.226:8443/piulink/v1/diagnostics";
     private static final Pattern EVENT = Pattern.compile("diag\\.start|legacy\\.(message|warning|severe|debug)|(?:stream|transfer)\\.android\\.[a-z_]{1,40}");
     private static final Pattern SYMBOL = Pattern.compile("[A-Za-z_$][A-Za-z0-9_.$]{0,158}");
     private static AtomicFile crashFile(Context ctx) {

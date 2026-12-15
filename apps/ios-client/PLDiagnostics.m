@@ -288,7 +288,7 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
         NSMutableDictionary *payload = [@{@"schema":@1, @"platform":@"ios", @"version":version, @"events":events} mutableCopy];
         payload[@"description"] = descriptionWithEnvironment(description);
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:
-            [NSURL URLWithString:@"https://atipiu.org:8443/piulink/v1/diagnostics"]];
+            [NSURL URLWithString:@"https://47.93.41.226:8443/piulink/v1/diagnostics"]];
         req.HTTPMethod = @"POST";
         req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
         while (req.HTTPBody && req.HTTPBody.length > 16384 && events.count > 1) {
