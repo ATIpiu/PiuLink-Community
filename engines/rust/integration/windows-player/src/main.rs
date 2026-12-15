@@ -23,7 +23,7 @@ mod performance;
 #[cfg(windows)]
 mod stats_hud;
 #[cfg(windows)]
-#[path = "client_stream_bar.rs"]
+#[path = "client_stream_bar/mod.rs"]
 mod stream_bar;
 #[cfg(windows)]
 mod system_keys;

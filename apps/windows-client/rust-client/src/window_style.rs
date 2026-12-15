@@ -1,4 +1,4 @@
-#[path = "window_style/controls.rs"]
+#[path = "window_style/controls/mod.rs"]
 pub(crate) mod controls;
 #[path = "window_style/popovers.rs"]
 pub(crate) mod popovers;

@@ -1,0 +1,244 @@
+use std::{
+    ffi::{c_char, CStr},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+pub(super) const WIDTH: i32 = 316;
+pub(super) const HEIGHT: i32 = 42;
+pub(super) const BUTTONS: [(i32, i32, &str, &str); 2] = [
+    (85, 206, "Stream controls", "串流控制"),
+    (212, 308, "Disconnect", "断开串流"),
+];
+
+// Plan B · Mist-Teal IDE Glass (Deep Mist-Teal L0/L2/L4 + Glacier #8EC5D0 Accent)
+#[allow(dead_code)]
+pub const PLAN_B_SURFACE_DEEP: u32 = 0xff0e151b;
+pub const PLAN_B_BAR_BG: u32 = 0xff16222b;
+pub const PLAN_B_CARD_BG: u32 = 0xff1c2a33;
+/// Pre-blended 1px `#24FFFFFF` rim over `#16222B` Mist-Teal glass.
+pub const PLAN_B_BAR_EDGE: u32 = 0xff374149;
+#[allow(dead_code)]
+pub const PLAN_B_GLASS_RIM_ARGB: u32 = 0x24ffffff;
+#[allow(dead_code)]
+pub const PLAN_B_HAIRLINE_ARGB: u32 = 0x18ffffff;
+pub const PLAN_B_ACCENT_GLACIER: u32 = 0xff8ec5d0;
+pub const PLAN_B_ON_GLACIER: u32 = 0xff0f1c22;
+pub const PLAN_B_DANGER_BG: u32 = 0xff392e36;
+pub const PLAN_B_DANGER_RIM: u32 = 0xff5a3a41;
+pub const PLAN_B_DANGER_TEXT: u32 = 0xfff87171;
+pub const PLAN_B_TEXT_PRIMARY: u32 = 0xfff1f5f9;
+#[allow(dead_code)]
+pub const PLAN_B_TEXT_SECONDARY: u32 = 0xffb8cbd9;
+pub const PLAN_B_HAIRLINE: u32 = 0xff2e3c45;
+#[allow(dead_code)]
+pub const PLAN_B_TOAST_BG: u32 = 0xff0e151b;
+#[allow(dead_code)]
+pub const PLAN_B_TOAST_EDGE: u32 = 0xff374149;
+pub const PLAN_B_DRAWER_RADIUS_PX: i32 = 22;
+pub const PLAN_B_DRAWER_MIN_WIDTH_PX: i32 = 420;
+pub const PLAN_B_DRAWER_MAX_WIDTH_PX: i32 = 560;
+pub const PLAN_B_DRAWER_WIDTH_PERCENT: i32 = 42;
+#[allow(dead_code)]
+pub const PLAN_B_SHORTCUT_RAIL_WIDTH_PX: i32 = 64;
+pub const PLAN_B_TOAST_DURATION_MS: u64 = 2200;
+
+/// Compact 4-action quick strip (`键盘`, `切屏`, `HUD`, `触控板`) shared across the Mist-Teal cockpit.
+#[allow(dead_code)]
+pub const PLAN_B_QUICK_ACTIONS: [(&str, &str, &str); 4] = [
+    ("keyboard", "键盘", "Keyboard"),
+    ("switch_display", "切屏", "Display"),
+    ("hud", "HUD", "HUD"),
+    ("touchpad", "触控板", "Touchpad"),
+];
+
+/// Structured 4-tab Bento groups (`屏幕 / 输入 / 连接 / 会话`).
+#[allow(dead_code)]
+pub const PLAN_B_COCKPIT_TABS: [(&str, &str, &str); 4] = [
+    ("screen", "屏幕", "Screen"),
+    ("input", "输入", "Input"),
+    ("connection", "连接", "Connection"),
+    ("session", "会话", "Session"),
+];
+
+pub(super) const SIZE_EDGES: [i32; 4] = [1280, 1920, 2560, 3840];
+pub(super) const FRAME_RATES: [i32; 8] = [24, 30, 45, 60, 90, 120, 144, 165];
+pub(super) const BITRATES: [i32; 10] = [
+    2000, 5000, 8000, 10000, 15000, 20000, 35000, 50000, 80000, 100000,
+];
+
+#[allow(dead_code)]
+pub(super) const TOGGLE_FULLSCREEN: i32 = 1;
+#[allow(dead_code)]
+pub(super) const TOGGLE_STATS: i32 = 2;
+#[allow(dead_code)]
+pub(super) const TOGGLE_MUTE: i32 = 3;
+#[allow(dead_code)]
+pub(super) const MINIMIZE: i32 = 4;
+#[allow(dead_code)]
+pub(super) const TOGGLE_CURSOR: i32 = 5;
+pub(super) const DISPLAY_MODE: i32 = 6;
+pub(super) const BITRATE: i32 = 7;
+pub(super) const DISCONNECT: i32 = 8;
+pub(super) const TOGGLE_MICROPHONE: i32 = 9;
+pub(crate) const TOGGLE_COMPACT: i32 = 10;
+pub(super) const COMPACT_MENU_ITEM: usize = 43;
+pub(crate) const TOGGLE_VIEW_ONLY: i32 = 11;
+pub(super) const VIEW_ONLY_MENU_ITEM: usize = 44;
+pub(crate) const TOGGLE_HOST_SCREEN_OFF: i32 = 12;
+pub(super) const HOST_SCREEN_OFF_MENU_ITEM: usize = 45;
+
+pub(super) const DISPLAY_PENDING: i32 = 1;
+pub(super) const DISPLAY_APPLIED: i32 = 2;
+pub(super) const DISPLAY_FAILED: i32 = 3;
+pub(super) const REFRESH_DISPLAY_MENU: i32 = -1;
+pub(super) const FIRST_DISPLAY_TOKEN: i32 = 1000;
+pub(super) const MAX_DISPLAY_ITEMS: usize = 128;
+pub(super) const MAX_DISPLAY_TITLE_BYTES: usize = 160;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct DrawerLayout {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub radius: i32,
+    pub margin: i32,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveToast {
+    message: String,
+    created_at: Instant,
+    duration_ms: u64,
+}
+
+static ACTIVE_TOAST: Mutex<Option<ActiveToast>> = Mutex::new(None);
+
+/// Computes the Plan B left-side floating Mist-Teal IDE glass drawer geometry:
+/// - Operation logic: Left = menu/drawer, Right = shortcut rail.
+/// - Standard/ultrawide desktop (`>= 920px`): 42% width clamped to `420..=560px`,
+///   `22px` corner radius, `16px` floating margin (`20px` margin on `>= 1920px`).
+/// - Narrow window (`< 920px`): 75% width with `12px` margin so controls stay readable.
+pub fn compute_drawer_layout(window_width: i32, window_height: i32) -> DrawerLayout {
+    let w = window_width.max(320);
+    let h = window_height.max(240);
+    let margin = if w >= 1920 {
+        20
+    } else if w < 920 {
+        12
+    } else {
+        16
+    };
+    let drawer_w = if w < 920 {
+        ((w * 75) / 100).min(w - margin * 2).max(260)
+    } else {
+        ((w * PLAN_B_DRAWER_WIDTH_PERCENT) / 100)
+            .clamp(PLAN_B_DRAWER_MIN_WIDTH_PX, PLAN_B_DRAWER_MAX_WIDTH_PX)
+            .min((w - margin * 2).max(PLAN_B_DRAWER_MIN_WIDTH_PX))
+    };
+    let drawer_h = (h - margin * 2).max(200);
+    DrawerLayout {
+        x: margin,
+        y: margin,
+        width: drawer_w,
+        height: drawer_h,
+        radius: PLAN_B_DRAWER_RADIUS_PX,
+        margin,
+    }
+}
+
+/// Computes the right-side shortcut rail geometry paired with the left-side menu drawer.
+#[allow(dead_code)]
+pub fn compute_shortcut_rail_layout(window_width: i32, window_height: i32) -> DrawerLayout {
+    let w = window_width.max(320);
+    let h = window_height.max(240);
+    let margin = if w >= 1920 {
+        20
+    } else if w < 920 {
+        12
+    } else {
+        16
+    };
+    let rail_w = PLAN_B_SHORTCUT_RAIL_WIDTH_PX.min((w - margin * 2).max(44));
+    let rail_h = (h / 2).clamp(180, (h - margin * 2).max(180));
+    DrawerLayout {
+        x: (w - rail_w - margin).max(margin),
+        y: ((h - rail_h) / 2).max(margin),
+        width: rail_w,
+        height: rail_h,
+        radius: 16,
+        margin,
+    }
+}
+
+pub fn push_hot_apply_toast(message: impl Into<String>) {
+    let msg = message.into();
+    if msg.trim().is_empty() {
+        return;
+    }
+    *ACTIVE_TOAST
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(ActiveToast {
+        message: msg,
+        created_at: Instant::now(),
+        duration_ms: PLAN_B_TOAST_DURATION_MS,
+    });
+}
+
+pub fn current_hot_apply_toast() -> Option<String> {
+    let mut guard = ACTIVE_TOAST
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let active = guard.as_ref()?;
+    if active.created_at.elapsed() <= Duration::from_millis(active.duration_ms) {
+        Some(active.message.clone())
+    } else {
+        *guard = None;
+        None
+    }
+}
+
+/// Computes and writes the Plan B left-side floating Mist-Teal IDE glass drawer layout.
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_drawer_layout(
+    window_width: i32,
+    window_height: i32,
+    out: *mut DrawerLayout,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    *out = compute_drawer_layout(window_width, window_height);
+    true
+}
+
+/// Pushes a non-disconnecting hot-apply top toast pill (`2.2s` auto-fade).
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_toast_push(message_utf8: *const c_char) -> bool {
+    if message_utf8.is_null() {
+        return false;
+    }
+    let msg = CStr::from_ptr(message_utf8).to_string_lossy().into_owned();
+    if msg.trim().is_empty() {
+        return false;
+    }
+    push_hot_apply_toast(msg);
+    true
+}
+
+/// Copies the active `2.2s` hot-apply toast pill message into `buf`, returning byte length (0 if none/expired).
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_toast_active(buf: *mut c_char, buf_len: usize) -> usize {
+    let Some(msg) = current_hot_apply_toast() else {
+        return 0;
+    };
+    let bytes = msg.as_bytes();
+    if !buf.is_null() && buf_len > 0 {
+        let copy_len = bytes.len().min(buf_len - 1);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), copy_len);
+        *buf.add(copy_len) = 0;
+    }
+    bytes.len()
+}
