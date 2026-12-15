@@ -366,6 +366,8 @@ fn sha256_hex(input: &[u8]) -> Option<String> {
 #[serde(rename_all = "camelCase")]
 struct HostTrustedDeviceJson {
     fingerprint: String,
+    #[serde(default)]
+    cert_fingerprint: String,
     name: String,
 }
 
@@ -1060,11 +1062,15 @@ impl MacRuntime {
             .cloned()
             .collect();
         for td in settings.trusted_devices {
-            if let Some(existing) = merged
-                .iter_mut()
-                .find(|d| d.fingerprint.eq_ignore_ascii_case(&td.fingerprint))
-            {
+            if let Some(existing) = merged.iter_mut().find(|d| {
+                (!d.fingerprint.is_empty()
+                    && (d.fingerprint.eq_ignore_ascii_case(&td.fingerprint)
+                        || (!td.cert_fingerprint.is_empty()
+                            && d.fingerprint.eq_ignore_ascii_case(&td.cert_fingerprint))))
+                    || (!d.name.is_empty() && d.name == td.name)
+            }) {
                 existing.trusted = true;
+                existing.fingerprint = td.fingerprint;
                 existing.name = td.name;
             } else {
                 merged.push(AuthorizedDevice {

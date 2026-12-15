@@ -256,8 +256,10 @@ struct Device {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct TrustedDevice {
     fingerprint: String,
+    cert_fingerprint: String,
     name: String,
 }
 
@@ -766,6 +768,7 @@ impl Authority {
             .filter(|device| device.trusted)
             .map(|device| TrustedDevice {
                 fingerprint: device.key.clone(),
+                cert_fingerprint: hex::encode_upper(device.certificate),
                 name: device.name.clone(),
             })
             .collect();
