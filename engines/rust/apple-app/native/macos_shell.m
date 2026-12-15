@@ -797,7 +797,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
                 alert.window.initialFirstResponder = pwdField;
                 [NSApp activateIgnoringOtherApps:YES];
                 if ([alert runModal] == NSAlertFirstButtonReturn && pwdField.stringValue.length > 0) {
-                    NSString *retryAction = ([act isEqualToString:@"host-paired-trust"])
+                    NSString *retryAction = ([inDict[@"action"] isEqualToString:@"host-paired-trust"])
                         ? @"host-paired-trust"
                         : @"host-approval-trust";
                     NSMutableDictionary *retry = [@{
@@ -805,8 +805,8 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
                         @"passwordVerified": @YES,
                         @"password": pwdField.stringValue
                     } mutableCopy];
-                    if (payload[@"id"]) {
-                        retry[@"id"] = payload[@"id"];
+                    if (inDict[@"id"]) {
+                        retry[@"id"] = inDict[@"id"];
                     }
                     NSData *rd = [NSJSONSerialization dataWithJSONObject:retry options:0 error:nil];
                     if (rd) {
