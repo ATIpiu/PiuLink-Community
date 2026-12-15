@@ -18,6 +18,8 @@ pub struct ComponentHealth {
     pub state: ComponentState,
     pub summary: String,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 impl ComponentHealth {
@@ -32,7 +34,13 @@ impl ComponentHealth {
             state,
             summary: summary.into(),
             detail,
+            code: None,
         }
+    }
+
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
     }
 
     pub fn is_ready(&self) -> bool {

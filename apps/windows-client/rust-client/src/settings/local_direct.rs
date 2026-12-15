@@ -128,6 +128,62 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                     std::thread::sleep(Duration::from_millis(600));
                     run_sc(&["start", "PiuLinkRustStream"])?;
                 }
+                "wingetVdd" => {
+                    let status = std::process::Command::new("cmd")
+                        .args([
+                            "/C",
+                            "start",
+                            "PiuLink Virtual Display Driver",
+                            "powershell",
+                            "-NoExit",
+                            "-Command",
+                            "winget install --id MikeTheTech.VirtualDisplayDriver -e --accept-package-agreements --accept-source-agreements",
+                        ])
+                        .spawn()
+                        .map_err(|e| format!("启动 WinGet 安装虚拟屏驱动失败：{e}"))?;
+                    let _ = status;
+                }
+                "openVddReleases" => {
+                    let _ = std::process::Command::new("cmd")
+                        .args([
+                            "/C",
+                            "start",
+                            "",
+                            "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases",
+                        ])
+                        .spawn()
+                        .map_err(|e| format!("打开 MttVDD 下载页失败：{e}"))?;
+                }
+                "openSoundSettings" => {
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", "ms-settings:sound"])
+                        .spawn()
+                        .map_err(|e| format!("打开 Windows 声音设置失败：{e}"))?;
+                }
+                "openHostLogs" => {
+                    let dir = std::env::var_os("LOCALAPPDATA")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join("ATIPiu Labs")
+                        .join("PiuLink Host")
+                        .join("logs");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                }
+                "openInbox" => {
+                    let dir = std::env::var_os("USERPROFILE")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join("Downloads")
+                        .join("PiuLink");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                }
+                "createVdd" | "disableVdd" | "recoverWindows" | "repairDesktop" | "installMic"
+                | "enableSsh" | "disableSsh" | "disconnectStream" | "openWebAccess"
+                | "openSendFiles" | "openHostConsole" => {
+                    return Err("请先启动 PiuLink Host 后再执行此操作。".to_string());
+                }
                 _ => return Err(format!("不支持的服务操作：{action}")),
             }
             Ok(build_state())

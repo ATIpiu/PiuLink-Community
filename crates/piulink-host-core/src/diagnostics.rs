@@ -594,27 +594,143 @@ fn parse_json_string_list(val: &serde_json::Value) -> Vec<String> {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FirewallProbeSummary {
+    allow: Vec<String>,
+    block: Vec<String>,
+    companion_allow: Vec<String>,
+    companion_block: Vec<String>,
+    firewall_disabled: bool,
+    third_party: Vec<String>,
+}
+
 fn parse_firewall_rule_summary(json: &str) -> (Vec<String>, Vec<String>) {
+    let summary = parse_firewall_probe_summary(json);
+    (summary.allow, summary.block)
+}
+
+fn parse_firewall_probe_summary(json: &str) -> FirewallProbeSummary {
     let trimmed = json.trim();
     if trimmed.is_empty() {
-        return (Vec::new(), Vec::new());
+        return FirewallProbeSummary::default();
     }
     let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return (Vec::new(), Vec::new());
+        return FirewallProbeSummary::default();
     };
     if let Some(obj) = val.as_object() {
-        let allow = obj
-            .get("allow")
-            .map(parse_json_string_list)
-            .unwrap_or_default();
-        let block = obj
-            .get("block")
-            .map(parse_json_string_list)
-            .unwrap_or_default();
-        (allow, block)
+        FirewallProbeSummary {
+            allow: obj.get("allow").map(parse_json_string_list).unwrap_or_default(),
+            block: obj.get("block").map(parse_json_string_list).unwrap_or_default(),
+            companion_allow: obj
+                .get("companionAllow")
+                .map(parse_json_string_list)
+                .unwrap_or_default(),
+            companion_block: obj
+                .get("companionBlock")
+                .map(parse_json_string_list)
+                .unwrap_or_default(),
+            firewall_disabled: obj
+                .get("firewallDisabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            third_party: obj
+                .get("thirdParty")
+                .map(parse_json_string_list)
+                .unwrap_or_default(),
+        }
     } else {
-        (parse_json_string_list(&val), Vec::new())
+        FirewallProbeSummary {
+            allow: parse_json_string_list(&val),
+            ..Default::default()
+        }
     }
+}
+
+fn evaluate_firewall_health(summary: &FirewallProbeSummary, has_companion_exe: bool) -> ComponentHealth {
+    let mut all_blocks = summary.block.clone();
+    all_blocks.extend(summary.companion_block.iter().cloned());
+    if !all_blocks.is_empty() {
+        return ComponentHealth::new(
+            "Windows Firewall",
+            ComponentState::NeedsAttention,
+            format!("Blocked by {} inbound rule(s)", all_blocks.len()),
+            Some(all_blocks.join(", ")),
+        )
+        .with_code("FIREWALL_BLOCKED");
+    }
+    if !summary.third_party.is_empty() {
+        let products = summary.third_party.join(", ");
+        let missing_note = if has_companion_exe && summary.companion_allow.is_empty() {
+            " (TCP 48011 allow rule also missing)"
+        } else {
+            ""
+        };
+        return ComponentHealth::new(
+            "Windows Firewall",
+            ComponentState::NeedsAttention,
+            format!("Third-party security/firewall active: {products}{missing_note}"),
+            Some(format!(
+                "Detected {products}. Ensure inbound TCP 48011/48989 and UDP 48998-49000 are allowed."
+            )),
+        )
+        .with_code("FIREWALL_THIRD_PARTY_CONTROLLED");
+    }
+    if summary.firewall_disabled {
+        return ComponentHealth::new(
+            "Windows Firewall",
+            ComponentState::Ready,
+            "Windows Firewall is disabled on active profile(s)",
+            Some("Inbound LAN ports are not filtered by Windows Defender Firewall.".to_string()),
+        )
+        .with_code("FIREWALL_DISABLED");
+    }
+    if summary.allow.is_empty() {
+        return ComponentHealth::new(
+            "Windows Firewall",
+            ComponentState::NeedsAttention,
+            "No enabled inbound allow rule for this engine path",
+            Some("Check the active profile, port-specific rules and blocking rules.".to_string()),
+        )
+        .with_code("FIREWALL_MISSING_ENGINE");
+    }
+    if has_companion_exe && summary.companion_allow.is_empty() {
+        return ComponentHealth::new(
+            "Windows Firewall",
+            ComponentState::NeedsAttention,
+            "Missing inbound allow rule for PiuLink Host (TCP 48011)",
+            Some("Display discovery / pairing uses TCP 48011; allow PiuLink.Host.exe on active network profile.".to_string()),
+        )
+        .with_code("FIREWALL_MISSING_48011");
+    }
+    let mut all_allows = summary.allow.clone();
+    all_allows.extend(summary.companion_allow.iter().cloned());
+    ComponentHealth::new(
+        "Windows Firewall",
+        ComponentState::Ready,
+        format!("{} enabled PiuLink/Sunshine inbound rule(s)", all_allows.len()),
+        Some(all_allows.join(", ")),
+    )
+    .with_code("FIREWALL_OK")
+}
+
+fn find_host_companion_binary() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("PiuLink.Host.exe"))
+        {
+            return Some(exe);
+        }
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("PiuLink.Host.exe");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    let default = std::path::PathBuf::from(r"C:\Program Files\ATIPiu Labs\PiuLink Host\PiuLink.Host.exe");
+    default.is_file().then_some(default)
 }
 
 fn probe_firewall(http_port: u16) -> ComponentHealth {
@@ -634,28 +750,47 @@ fn probe_firewall(http_port: u16) -> ComponentHealth {
             None,
         );
     };
-    let escaped = engine_path.to_string_lossy().replace('\'', "''");
+    let companion_path = find_host_companion_binary();
+    let escaped_engine = engine_path.to_string_lossy().replace('\'', "''");
+    let escaped_companion = companion_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
     let script = format!(
-        "$engine = [IO.Path]::GetFullPath('{escaped}'); \
+        "$engine = [IO.Path]::GetFullPath('{escaped_engine}'); \
+         $companion = if ('{escaped_companion}') {{ [IO.Path]::GetFullPath('{escaped_companion}') }} else {{ '' }}; \
          $ErrorActionPreference = 'Stop'; \
          $activeProfiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object {{ \
              if ($_.NetworkCategory -eq 'DomainAuthenticated') {{ 'Domain' }} else {{ $_.NetworkCategory.ToString() }} \
          }} | Select-Object -Unique); \
-         $filters = Get-NetFirewallApplicationFilter -PolicyStore ActiveStore | Where-Object {{ \
-             -not [string]::IsNullOrWhiteSpace($_.Program) -and \
-             [Environment]::ExpandEnvironmentVariables($_.Program) -eq $engine \
+         $fwProfiles = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue | Where-Object {{ $activeProfiles.Count -eq 0 -or $activeProfiles -contains $_.Name }}); \
+         $fwDisabled = ($fwProfiles.Count -gt 0) -and (@($fwProfiles | Where-Object {{ $_.Enabled -eq 'True' }}).Count -eq 0); \
+         $tpMap = @{{ 'HipsDaemon'='火绒安全'; 'HipsTray'='火绒安全'; 'HRService'='火绒安全'; \
+                      '360Tray'='360安全卫士'; 'ZhuDongFangYu'='360安全卫士'; '360Safe'='360安全卫士'; \
+                      'QQPCTray'='腾讯电脑管家'; 'QQPCRTP'='腾讯电脑管家'; \
+                      'avp'='Kaspersky'; 'ekrn'='ESET'; 'NortonSecurity'='Norton'; 'mfemms'='McAfee'; 'vsserv'='Bitdefender'; 'AvastSvc'='Avast' }}; \
+         $procs = @(Get-Process -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName); \
+         $thirdParty = @($tpMap.Keys | Where-Object {{ $procs -contains $_ }} | ForEach-Object {{ $tpMap[$_] }} | Select-Object -Unique); \
+         function Get-AppRules([string]$targetPath) {{ \
+             if (-not $targetPath) {{ return @{{ allow = @(); block = @() }} }}; \
+             $filters = Get-NetFirewallApplicationFilter -PolicyStore ActiveStore | Where-Object {{ \
+                 -not [string]::IsNullOrWhiteSpace($_.Program) -and \
+                 [Environment]::ExpandEnvironmentVariables($_.Program) -eq $targetPath \
+             }}; \
+             $rules = @(foreach ($filter in $filters) {{ Get-NetFirewallRule -AssociatedNetFirewallApplicationFilter $filter }}); \
+             $matching = @($rules | Where-Object {{ \
+                 $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and ( \
+                     $activeProfiles.Count -eq 0 -or \
+                     $_.Profile -eq 'Any' -or \
+                     (@($_.Profile.ToString().Split(',') | ForEach-Object {{ $_.Trim() }} | Where-Object {{ $activeProfiles -contains $_ }}).Count -gt 0) \
+                 ) \
+             }}); \
+             @{{ allow = @($matching | Where-Object {{ $_.Action -eq 'Allow' }} | Select-Object -ExpandProperty DisplayName -Unique); \
+                 block = @($matching | Where-Object {{ $_.Action -eq 'Block' }} | Select-Object -ExpandProperty DisplayName -Unique) }} \
          }}; \
-         $rules = @(foreach ($filter in $filters) {{ Get-NetFirewallRule -AssociatedNetFirewallApplicationFilter $filter }}); \
-         $matching = @($rules | Where-Object {{ \
-             $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and ( \
-                 $activeProfiles.Count -eq 0 -or \
-                 $_.Profile -eq 'Any' -or \
-                 (@($_.Profile.ToString().Split(',') | ForEach-Object {{ $_.Trim() }} | Where-Object {{ $activeProfiles -contains $_ }}).Count -gt 0) \
-             ) \
-         }}); \
-         $blocked = @($matching | Where-Object {{ $_.Action -eq 'Block' }} | Select-Object -ExpandProperty DisplayName -Unique); \
-         $allowed = @($matching | Where-Object {{ $_.Action -eq 'Allow' }} | Select-Object -ExpandProperty DisplayName -Unique); \
-         @{{ allow = $allowed; block = $blocked }} | ConvertTo-Json -Compress"
+         $eng = Get-AppRules $engine; \
+         $cmp = Get-AppRules $companion; \
+         @{{ allow = $eng.allow; block = $eng.block; companionAllow = $cmp.allow; companionBlock = $cmp.block; firewallDisabled = $fwDisabled; thirdParty = $thirdParty }} | ConvertTo-Json -Compress"
     );
     let mut cmd = Command::new(system_powershell_exe());
     cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script]);
@@ -665,7 +800,8 @@ fn probe_firewall(http_port: u16) -> ComponentHealth {
             ComponentState::Unknown,
             "Rule inspection timed out",
             None,
-        );
+        )
+        .with_code("FIREWALL_INSPECT_TIMEOUT");
     };
     if !output.status.success() {
         let stderr_text = String::from_utf8_lossy(&output.stderr);
@@ -680,33 +816,12 @@ fn probe_firewall(http_port: u16) -> ComponentHealth {
             ComponentState::Unknown,
             "Rule inspection failed",
             Some(detail),
-        );
+        )
+        .with_code("FIREWALL_INSPECT_FAILED");
     }
     let stdout_text = String::from_utf8_lossy(&output.stdout);
-    let (allow_rules, block_rules) = parse_firewall_rule_summary(&stdout_text);
-    if !block_rules.is_empty() {
-        return ComponentHealth::new(
-            "Windows Firewall",
-            ComponentState::NeedsAttention,
-            format!("Blocked by {} inbound rule(s)", block_rules.len()),
-            Some(block_rules.join(", ")),
-        );
-    }
-    if !allow_rules.is_empty() {
-        ComponentHealth::new(
-            "Windows Firewall",
-            ComponentState::Ready,
-            format!("{} enabled PiuLink/Sunshine inbound rule(s)", allow_rules.len()),
-            Some(allow_rules.join(", ")),
-        )
-    } else {
-        ComponentHealth::new(
-            "Windows Firewall",
-            ComponentState::NeedsAttention,
-            "No enabled inbound allow rule for this engine path",
-            Some("Check the active profile, port-specific rules and blocking rules.".to_string()),
-        )
-    }
+    let summary = parse_firewall_probe_summary(&stdout_text);
+    evaluate_firewall_health(&summary, companion_path.is_some())
 }
 
 #[cfg(test)]
@@ -785,5 +900,53 @@ mod tests {
             Ipv4Addr::new(10, 0, 0, 8),
         ]);
         assert_eq!(filtered, vec!["192.168.1.42", "10.0.0.8", "100.64.1.9"]);
+    }
+
+    #[test]
+    fn firewall_health_emits_structured_status_codes() {
+        let ok = evaluate_firewall_health(
+            &parse_firewall_probe_summary(
+                r#"{"allow":["PiuLink stream discovery"],"block":[],"companionAllow":["PiuLink display discovery"],"companionBlock":[],"firewallDisabled":false,"thirdParty":[]}"#,
+            ),
+            true,
+        );
+        assert_eq!(ok.code.as_deref(), Some("FIREWALL_OK"));
+        assert_eq!(ok.state, ComponentState::Ready);
+
+        let missing_48011 = evaluate_firewall_health(
+            &parse_firewall_probe_summary(
+                r#"{"allow":["PiuLink stream discovery"],"block":[],"companionAllow":[],"companionBlock":[],"firewallDisabled":false,"thirdParty":[]}"#,
+            ),
+            true,
+        );
+        assert_eq!(missing_48011.code.as_deref(), Some("FIREWALL_MISSING_48011"));
+        assert_eq!(missing_48011.state, ComponentState::NeedsAttention);
+
+        let huorong = evaluate_firewall_health(
+            &parse_firewall_probe_summary(
+                r#"{"allow":["PiuLink stream discovery"],"block":[],"companionAllow":[],"companionBlock":[],"firewallDisabled":true,"thirdParty":["火绒安全"]}"#,
+            ),
+            true,
+        );
+        assert_eq!(huorong.code.as_deref(), Some("FIREWALL_THIRD_PARTY_CONTROLLED"));
+        assert_eq!(huorong.state, ComponentState::NeedsAttention);
+
+        let disabled = evaluate_firewall_health(
+            &parse_firewall_probe_summary(
+                r#"{"allow":[],"block":[],"companionAllow":[],"companionBlock":[],"firewallDisabled":true,"thirdParty":[]}"#,
+            ),
+            true,
+        );
+        assert_eq!(disabled.code.as_deref(), Some("FIREWALL_DISABLED"));
+        assert_eq!(disabled.state, ComponentState::Ready);
+
+        let blocked = evaluate_firewall_health(
+            &parse_firewall_probe_summary(
+                r#"{"allow":[],"block":[],"companionAllow":[],"companionBlock":["Block 48011"],"firewallDisabled":false,"thirdParty":[]}"#,
+            ),
+            true,
+        );
+        assert_eq!(blocked.code.as_deref(), Some("FIREWALL_BLOCKED"));
+        assert_eq!(blocked.state, ComponentState::NeedsAttention);
     }
 }
