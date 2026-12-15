@@ -478,6 +478,7 @@ struct HostShared {
     last_error: Option<String>,
     logs: Vec<String>,
     dirty: bool,
+    needs_device_refresh: bool,
     last_invite_renew: Instant,
 }
 
@@ -495,6 +496,7 @@ impl Default for HostShared {
             last_error: None,
             logs: Vec::new(),
             dirty: false,
+            needs_device_refresh: false,
             last_invite_renew: Instant::now(),
         }
     }
@@ -549,25 +551,41 @@ impl MacRuntime {
     }
 
     pub fn sync_from_shared(&self, state: &mut AppleAppState) {
-        let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        state.host_settings.running = g.ready;
-        if let Some(ref err) = g.last_error {
-            state.host_summary.error = Some(err.clone());
-        } else if g.ready {
-            state.host_summary.error = None;
-        }
-        state.host_settings.pending_approval = g.pending_approval.clone();
-        state.host_summary.pending_approval_can_trust =
-            state.host_settings.has_password && g.pending_approval_can_trust;
-        if g.ready {
-            state.host_settings.active_session_peer = g.active_session_peer.clone();
-            state.host_settings.active_stream_count = usize::from(g.active_session_peer.is_some());
-        } else {
-            state.host_settings.active_session_peer = None;
-            state.host_settings.active_stream_count = 0;
-        }
-        if !g.logs.is_empty() {
-            state.logs_text = g.logs.join("\n") + "\n";
+        let should_refresh = {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            state.host_settings.running = g.ready;
+            if let Some(ref err) = g.last_error {
+                state.host_summary.error = Some(err.clone());
+            } else if g.ready {
+                state.host_summary.error = None;
+            }
+            state.host_settings.pending_approval = g.pending_approval.clone();
+            state.host_summary.pending_approval_can_trust =
+                state.host_settings.has_password && g.pending_approval_can_trust;
+            if g.ready {
+                state.host_settings.active_session_peer = g.active_session_peer.clone();
+                state.host_settings.active_stream_count =
+                    usize::from(g.active_session_peer.is_some());
+            } else {
+                state.host_settings.active_session_peer = None;
+                state.host_settings.active_stream_count = 0;
+            }
+            if !g.logs.is_empty() {
+                state.logs_text = g.logs.join("\n") + "\n";
+            }
+            let refresh = g.ready && g.needs_device_refresh;
+            g.needs_device_refresh = false;
+            refresh
+        };
+        if should_refresh {
+            if let Ok(access_json) = self.send_ipc("Device access reply ", |id| {
+                format!("device-access {id}")
+            }) {
+                let _ = self.apply_access_reply(&access_json, state);
+            }
+            if let Ok(dev_json) = self.send_ipc("Device reply ", |id| format!("devices {id}")) {
+                self.apply_device_reply(&dev_json, state);
+            }
         }
     }
 
@@ -1818,6 +1836,12 @@ fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &str) {
         .or_else(|| line.strip_prefix("Client paired: "))
     {
         g.active_session_peer = Some(peer.trim().to_owned());
+        g.needs_device_refresh = true;
+        g.dirty = true;
+        return;
+    }
+    if line.starts_with("Client pairing verified:") {
+        g.needs_device_refresh = true;
         g.dirty = true;
         return;
     }
@@ -1832,8 +1856,9 @@ fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &str) {
             .is_some_and(|p| p.id.eq_ignore_ascii_case(ended_id.trim()))
         {
             g.pending_approval = None;
-            g.dirty = true;
         }
+        g.needs_device_refresh = true;
+        g.dirty = true;
         return;
     }
     if let Some(json_part) = line.strip_prefix("Device access approval ") {
