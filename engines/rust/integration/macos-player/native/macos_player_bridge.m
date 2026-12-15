@@ -100,6 +100,9 @@ struct PLWindowHandle {
     int32_t ev_tail;
     int32_t width;
     int32_t height;
+    int32_t video_width;
+    int32_t video_height;
+    int32_t cursor_shape;
     bool mouse_captured;
     bool fullscreen;
     uint32_t last_flags;
@@ -142,13 +145,47 @@ static int32_t pl_modifiers_from_flags(NSEventModifierFlags flags) {
     self.owner->width = (int32_t)bounds.size.width;
     self.owner->height = (int32_t)bounds.size.height;
     if (self.owner->view.hudLayer) {
-        self.owner->view.hudLayer.frame = CGRectMake(12, bounds.size.height - 34, 480, 24);
+        self.owner->view.hudLayer.frame = CGRectMake(12, 12, 480, 24);
     }
     if (self.owner->view.barController) {
         [self.owner->view.barController layoutInBounds:bounds];
     }
     PLWindowEvent ev = { PL_EV_RESIZED, self.owner->width, self.owner->height, 0, 0 };
     pl_push_event(self.owner, ev);
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification *)notification {
+    (void)notification;
+    if (!self.owner) return;
+    self.owner->fullscreen = true;
+    if (self.owner->view.barController) {
+        [self.owner->view.barController syncLabels];
+        [self.owner->view.barController layoutInBounds:self.owner->view.bounds];
+    }
+}
+
+- (void)windowDidExitFullScreen:(NSNotification *)notification {
+    (void)notification;
+    if (!self.owner) return;
+    self.owner->fullscreen = false;
+    if (self.owner->view.barController) {
+        [self.owner->view.barController syncLabels];
+        [self.owner->view.barController layoutInBounds:self.owner->view.bounds];
+    }
+}
+
+- (void)windowDidResignKey:(NSNotification *)notification {
+    (void)notification;
+    if (!self.owner || !self.owner->mouse_captured) return;
+    self.owner->mouse_captured = false;
+    if (self.owner->view) {
+        self.owner->view.mouseCaptured = NO;
+    }
+    CGAssociateMouseAndMouseCursorPosition(true);
+    [NSCursor unhide];
+    if (self.owner->view && self.owner->view.barController) {
+        [self.owner->view.barController syncLabels];
+    }
 }
 @end
 
@@ -189,7 +226,7 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     f.size.height = 24.0;
     btn.frame = f;
     [btn setTranslatesAutoresizingMaskIntoConstraints:NO];
-    [btn.widthAnchor constraintEqualToConstant:f.size.width].active = YES;
+    [btn.widthAnchor constraintGreaterThanOrEqualToConstant:f.size.width].active = YES;
     [btn.heightAnchor constraintEqualToConstant:24.0].active = YES;
     return btn;
 }
@@ -288,7 +325,7 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 
 - (void)layoutInBounds:(NSRect)bounds {
     _actionsStack.hidden = !_expanded;
-    CGFloat barW = _expanded ? 470.0 : 108.0;
+    CGFloat barW = _expanded ? 496.0 : 108.0;
     CGFloat barH = 34.0;
     CGFloat x = floor((bounds.size.width - barW) * 0.5);
     CGFloat y = bounds.size.height - barH - 10.0;
@@ -333,7 +370,7 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         [self.barController layoutInBounds:self.bounds];
     }
     if (self.hudLayer) {
-        self.hudLayer.frame = CGRectMake(12, self.bounds.size.height - 34, 480, 24);
+        self.hudLayer.frame = CGRectMake(12, 12, 480, 24);
     }
 }
 
@@ -361,19 +398,54 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 
 - (void)flagsChanged:(NSEvent *)event {
     if (!self.owner) return;
-    uint32_t cur = (uint32_t)event.modifierFlags;
+    NSEventModifierFlags flags = event.modifierFlags;
+    uint32_t cur = (uint32_t)(flags & NSEventModifierFlagDeviceIndependentFlagsMask);
     uint32_t prev = self.owner->last_flags;
     self.owner->last_flags = cur;
-    // Determine if this modifier key was pressed or released
-    int32_t down = (cur > prev) ? 1 : 0;
+    int32_t down = 0;
+    switch (event.keyCode) {
+        case 56: case 60: down = (flags & NSEventModifierFlagShift) ? 1 : 0; break;
+        case 59: case 62: down = (flags & NSEventModifierFlagControl) ? 1 : 0; break;
+        case 58: case 61: down = (flags & NSEventModifierFlagOption) ? 1 : 0; break;
+        case 55: case 54: down = (flags & NSEventModifierFlagCommand) ? 1 : 0; break;
+        case 57: down = (flags & NSEventModifierFlagCapsLock) ? 1 : 0; break;
+        default: down = (cur > prev) ? 1 : 0; break;
+    }
     PLWindowEvent ev = {
         PL_EV_KEY,
         (int32_t)event.keyCode,
         down,
-        pl_modifiers_from_flags(event.modifierFlags),
+        pl_modifiers_from_flags(flags),
         0
     };
     pl_push_event(self.owner, ev);
+}
+
+static NSCursor *pl_cursor_for_shape(int32_t shape) {
+    switch (shape) {
+        case 1: return [NSCursor IBeamCursor];
+        case 2: return [NSCursor pointingHandCursor];
+        case 3: return [NSCursor resizeUpDownCursor];
+        case 4: return [NSCursor resizeLeftRightCursor];
+        case 7: return [NSCursor openHandCursor];
+        case 10: return [NSCursor crosshairCursor];
+        case 11: return [NSCursor operationNotAllowedCursor];
+        default: return [NSCursor arrowCursor];
+    }
+}
+
+- (NSRect)videoContentRect {
+    NSRect b = self.bounds;
+    double bw = b.size.width > 1.0 ? b.size.width : 1.0;
+    double bh = b.size.height > 1.0 ? b.size.height : 1.0;
+    double vw = (self.owner && self.owner->video_width > 0) ? (double)self.owner->video_width : bw;
+    double vh = (self.owner && self.owner->video_height > 0) ? (double)self.owner->video_height : bh;
+    double scale = fmin(bw / vw, bh / vh);
+    double rw = vw * scale;
+    double rh = vh * scale;
+    double rx = (bw - rw) * 0.5;
+    double ry = (bh - rh) * 0.5;
+    return NSMakeRect(rx, ry, rw > 1.0 ? rw : 1.0, rh > 1.0 ? rh : 1.0);
 }
 
 - (void)emitMouseMove:(NSEvent *)event {
@@ -383,16 +455,24 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         pl_push_event(self.owner, ev);
     } else {
         NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
-        NSRect b = self.bounds;
-        int32_t w = (int32_t)(b.size.width > 1.0 ? b.size.width : 1.0);
-        int32_t h = (int32_t)(b.size.height > 1.0 ? b.size.height : 1.0);
-        int32_t x = (int32_t)loc.x;
-        int32_t y = h - (int32_t)loc.y;
-        if (x < 0) x = 0;
-        if (x >= w) x = w - 1;
-        if (y < 0) y = 0;
-        if (y >= h) y = h - 1;
-        PLWindowEvent ev = { PL_EV_MOUSE_ABS, x, y, w, h };
+        if (self.barController && self.barController.barView &&
+            NSPointInRect(loc, self.barController.barView.frame)) {
+            [[NSCursor arrowCursor] set];
+            return;
+        }
+        [pl_cursor_for_shape(self.owner->cursor_shape) set];
+        NSRect vr = [self videoContentRect];
+        double nx = (loc.x - vr.origin.x) / vr.size.width;
+        double ny = 1.0 - ((loc.y - vr.origin.y) / vr.size.height);
+        if (nx < 0.0) nx = 0.0;
+        if (nx > 1.0) nx = 1.0;
+        if (ny < 0.0) ny = 0.0;
+        if (ny > 1.0) ny = 1.0;
+        int32_t ref_w = self.owner->video_width > 0 ? self.owner->video_width : (int32_t)vr.size.width;
+        int32_t ref_h = self.owner->video_height > 0 ? self.owner->video_height : (int32_t)vr.size.height;
+        int32_t x = (int32_t)llround(nx * (double)(ref_w - 1));
+        int32_t y = (int32_t)llround(ny * (double)(ref_h - 1));
+        PLWindowEvent ev = { PL_EV_MOUSE_ABS, x, y, ref_w, ref_h };
         pl_push_event(self.owner, ev);
     }
 }
@@ -402,41 +482,50 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 - (void)rightMouseDragged:(NSEvent *)event { [self emitMouseMove:event]; }
 - (void)otherMouseDragged:(NSEvent *)event { [self emitMouseMove:event]; }
 
+- (BOOL)isEventInToolbar:(NSEvent *)event {
+    if (self.mouseCaptured || !self.barController || !self.barController.barView) return NO;
+    NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
+    return NSPointInRect(loc, self.barController.barView.frame);
+}
+
 - (void)mouseDown:(NSEvent *)event {
-    (void)event;
+    if ([self isEventInToolbar:event]) return;
     PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, 1, 1, 0, 0 };
     pl_push_event(self.owner, ev);
 }
 - (void)mouseUp:(NSEvent *)event {
-    (void)event;
+    if ([self isEventInToolbar:event]) return;
     PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, 1, 0, 0, 0 };
     pl_push_event(self.owner, ev);
 }
 - (void)rightMouseDown:(NSEvent *)event {
-    (void)event;
+    if ([self isEventInToolbar:event]) return;
     PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, 3, 1, 0, 0 };
     pl_push_event(self.owner, ev);
 }
 - (void)rightMouseUp:(NSEvent *)event {
-    (void)event;
+    if ([self isEventInToolbar:event]) return;
     PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, 3, 0, 0, 0 };
     pl_push_event(self.owner, ev);
 }
 - (void)otherMouseDown:(NSEvent *)event {
+    if ([self isEventInToolbar:event]) return;
     int32_t btn = (event.buttonNumber == 2) ? 2 : (event.buttonNumber == 3 ? 4 : 5);
     PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, btn, 1, 0, 0 };
     pl_push_event(self.owner, ev);
 }
 - (void)otherMouseUp:(NSEvent *)event {
+    if ([self isEventInToolbar:event]) return;
     int32_t btn = (event.buttonNumber == 2) ? 2 : (event.buttonNumber == 3 ? 4 : 5);
     PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, btn, 0, 0, 0 };
     pl_push_event(self.owner, ev);
 }
 
 - (void)scrollWheel:(NSEvent *)event {
+    if ([self isEventInToolbar:event]) return;
     double mult = event.hasPreciseScrollingDeltas ? 4.0 : 120.0;
     int32_t dy = (int32_t)(event.scrollingDeltaY * mult);
-    int32_t dx = (int32_t)(event.scrollingDeltaX * mult);
+    int32_t dx = (int32_t)(-event.scrollingDeltaX * mult);
     if (dy != 0 || dx != 0) {
         PLWindowEvent ev = { PL_EV_SCROLL, dx, dy, 0, 0 };
         pl_push_event(self.owner, ev);
@@ -459,6 +548,9 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         pthread_mutex_init(&h->lock, NULL);
         h->width = width > 0 ? width : 1280;
         h->height = height > 0 ? height : 720;
+        h->video_width = h->width;
+        h->video_height = h->height;
+        h->cursor_shape = 0;
         h->mouse_captured = !desktop_mouse;
         h->fullscreen = fullscreen;
 
@@ -483,10 +575,10 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         view.layer.contentsGravity = kCAGravityResizeAspect;
 
         CATextLayer *hud = [CATextLayer layer];
-        hud.frame = CGRectMake(12, h->height - 34, 480, 24);
+        hud.frame = CGRectMake(12, 12, 480, 24);
         hud.fontSize = 14.0;
         hud.foregroundColor = CGColorGetConstantColor(kCGColorWhite);
-        hud.backgroundColor = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 0.55);
+        hud.backgroundColor = [[NSColor colorWithWhite:0.0 alpha:0.55] CGColor];
         hud.cornerRadius = 4.0;
         hud.hidden = YES;
         hud.contentsScale = win.backingScaleFactor > 0 ? win.backingScaleFactor : 2.0;
@@ -555,6 +647,12 @@ int32_t pl_window_poll_events(PLWindowHandle *h, PLWindowEvent *out_buf, int32_t
 
 void pl_window_present_pixelbuffer(PLWindowHandle *h, CVPixelBufferRef pb) {
     if (!h || !h->view || !pb) return;
+    int32_t pw = (int32_t)CVPixelBufferGetWidth(pb);
+    int32_t ph = (int32_t)CVPixelBufferGetHeight(pb);
+    if (pw > 0 && ph > 0) {
+        h->video_width = pw;
+        h->video_height = ph;
+    }
     CVPixelBufferRetain(pb);
     PLPlayerView *view = h->view;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -588,9 +686,21 @@ void pl_window_set_hud(PLWindowHandle *h, const char *text_utf8) {
     });
 }
 
+void pl_window_set_cursor_shape(PLWindowHandle *h, int32_t shape) {
+    if (!h || !h->view) return;
+    if (h->cursor_shape == shape) return;
+    h->cursor_shape = shape;
+    if (!h->mouse_captured) {
+        [pl_cursor_for_shape(shape) set];
+    }
+}
+
+bool pl_window_is_mouse_captured(PLWindowHandle *h) {
+    return h ? h->mouse_captured : false;
+}
+
 void pl_window_toggle_fullscreen(PLWindowHandle *h) {
     if (!h || !h->window) return;
-    h->fullscreen = !h->fullscreen;
     [h->window toggleFullScreen:nil];
 }
 
@@ -604,6 +714,10 @@ void pl_window_toggle_mouse_capture(PLWindowHandle *h) {
     } else {
         CGAssociateMouseAndMouseCursorPosition(true);
         [NSCursor unhide];
+        [pl_cursor_for_shape(h->cursor_shape) set];
+    }
+    if (h->view.barController) {
+        [h->view.barController syncLabels];
     }
 }
 
@@ -617,6 +731,15 @@ void pl_window_destroy(PLWindowHandle *h) {
         if (h->has_sleep_assertion) {
             IOPMAssertionRelease(h->sleep_assertion);
             h->has_sleep_assertion = false;
+        }
+        if (h->view) {
+            if (h->view.barController) {
+                h->view.barController.owner = NULL;
+            }
+            h->view.owner = NULL;
+        }
+        if (h->delegate) {
+            h->delegate.owner = NULL;
         }
         if (h->window) {
             [h->window setDelegate:nil];
@@ -709,7 +832,7 @@ int32_t pl_gamepads_poll(PLGamepadState *out_buf, int32_t max_count, bool swap_f
 // -----------------------------------------------------------------------------
 
 #define PL_AUDIO_BUFFERS 8
-#define PL_AUDIO_BUF_BYTES 8192
+#define PL_AUDIO_BUF_BYTES 16384
 
 typedef struct PLAudioHandle {
     AudioQueueRef queue;
@@ -897,6 +1020,7 @@ static void pl_vt_reset_session(PLVtDecoder *dec) {
 
 static bool pl_vt_ensure_session(PLVtDecoder *dec) {
     if (dec->session && dec->fmt_desc) return true;
+    @autoreleasepool {
 
     CMVideoFormatDescriptionRef desc = NULL;
     OSStatus st = -1;
@@ -970,6 +1094,7 @@ static bool pl_vt_ensure_session(PLVtDecoder *dec) {
     dec->fmt_desc = desc;
     dec->session = sess;
     return true;
+    }
 }
 
 static bool pl_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *src, size_t len) {

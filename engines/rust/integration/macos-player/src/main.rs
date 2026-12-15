@@ -190,8 +190,18 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut last_fps_frames = 0u64;
     let mut measured_fps = 0.0f64;
     let mut first_frame_sent = false;
+    let mut host_cursor_hidden_sent = false;
+    let mut last_cursor_shape = 0i32;
     let mut last_ipc_tick = Instant::now();
     let mut exit_code = ExitCode::SUCCESS;
+
+    // In desktop mouse mode, hide the remote host cursor so only the pixel-aligned Mac cursor is drawn.
+    if let Some(ref win) = window {
+        if !win.is_mouse_captured() {
+            let _ = session::send_piulink_control(2, 1);
+            host_cursor_hidden_sent = true;
+        }
+    }
 
     loop {
         if let Some(code) = bridge.terminated_code() {
@@ -213,9 +223,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     IpcCommand::SetBitrateKbps(kbps) => {
                         let _ = session::send_piulink_control(1, kbps);
                     }
-                    IpcCommand::SetDisplay(idx) => {
-                        let _ = session::send_piulink_control(2, idx);
-                    }
+                    IpcCommand::SetDisplay(_idx) => {}
                     IpcCommand::Stop => stop_requested = true,
                 }
             }
@@ -261,12 +269,27 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                     PlayerHotkey::Quit => quit = true,
                                     PlayerHotkey::ToggleStats => {
                                         show_stats = !show_stats;
-                                        if !show_stats {
+                                        if show_stats {
+                                            let (w, h) = bridge.dimensions();
+                                            let hud = format!(
+                                                " FPS: {:.0} | RTT: {} ms | {}x{} ",
+                                                measured_fps,
+                                                current_rtt_ms(),
+                                                w,
+                                                h
+                                            );
+                                            win.set_hud(Some(&hud));
+                                        } else {
                                             win.set_hud(None);
                                         }
                                     }
                                     PlayerHotkey::ToggleFullscreen => win.toggle_fullscreen(),
-                                    PlayerHotkey::ToggleMouseCapture => win.toggle_mouse_capture(),
+                                    PlayerHotkey::ToggleMouseCapture => {
+                                        win.toggle_mouse_capture();
+                                        let hide = !win.is_mouse_captured();
+                                        let _ = session::send_piulink_control(2, if hide { 1 } else { 0 });
+                                        host_cursor_hidden_sent = hide;
+                                    }
                                 }
                                 continue;
                             }
@@ -302,15 +325,30 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     }
                     EV_TOOLBAR => match ev.a {
                         TOOLBAR_FULLSCREEN => win.toggle_fullscreen(),
-                        TOOLBAR_MOUSE_CAPTURE => win.toggle_mouse_capture(),
+                        TOOLBAR_MOUSE_CAPTURE => {
+                            win.toggle_mouse_capture();
+                            let hide = !win.is_mouse_captured();
+                            let _ = session::send_piulink_control(2, if hide { 1 } else { 0 });
+                            host_cursor_hidden_sent = hide;
+                        }
                         TOOLBAR_HUD => {
                             show_stats = !show_stats;
-                            if !show_stats {
+                            if show_stats {
+                                let (w, h) = bridge.dimensions();
+                                let hud = format!(
+                                    " FPS: {:.0} | RTT: {} ms | {}x{} ",
+                                    measured_fps,
+                                    current_rtt_ms(),
+                                    w,
+                                    h
+                                );
+                                win.set_hud(Some(&hud));
+                            } else {
                                 win.set_hud(None);
                             }
                         }
                         TOOLBAR_IDR => {
-                            let _ = session::send_piulink_control(0, 0);
+                            session::request_idr();
                         }
                         TOOLBAR_DISCONNECT => quit = true,
                         _ => {}
@@ -320,6 +358,23 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
             }
             if quit {
                 break;
+            }
+
+            let should_hide_host_cursor = !win.is_mouse_captured();
+            if should_hide_host_cursor != host_cursor_hidden_sent {
+                let _ = session::send_piulink_control(
+                    2,
+                    if should_hide_host_cursor { 1 } else { 0 },
+                );
+                host_cursor_hidden_sent = should_hide_host_cursor;
+            }
+
+            if host_cursor_hidden_sent {
+                let shape = session::get_piulink_ack(5);
+                if shape >= 0 && shape != last_cursor_shape {
+                    last_cursor_shape = shape;
+                    win.set_cursor_shape(shape);
+                }
             }
 
             // Poll connected macOS GameControllers
@@ -389,6 +444,10 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     }
 
     let snap = bridge.snapshot(current_rtt_ms());
+    if host_cursor_hidden_sent {
+        let _ = session::send_piulink_control(2, 0);
+        thread::sleep(Duration::from_millis(20));
+    }
     session::stop_connection();
 
     if cfg.json_stats {

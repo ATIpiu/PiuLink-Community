@@ -54,6 +54,7 @@ pub struct AppleAppController {
     #[cfg(target_os = "macos")]
     mac_rt: Option<crate::mac_runtime::MacRuntime>,
     pending_connect_app: Option<String>,
+    pending_connect_device_id: Option<String>,
 }
 
 impl AppleAppController {
@@ -74,26 +75,33 @@ impl AppleAppController {
             #[cfg(target_os = "macos")]
             mac_rt,
             pending_connect_app: None,
+            pending_connect_device_id: None,
         }
     }
 
     pub fn poll_background_updates(&mut self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            let stream_exited = self
+            if let Some(exit_err) = self
                 .mac_rt
                 .as_mut()
-                .is_some_and(|rt| rt.check_stream_exited());
-            if stream_exited && (self.state.live_stream.active || self.state.live_stream.available)
+                .and_then(|rt| rt.check_stream_exited())
             {
-                self.state.live_stream.active = false;
-                self.state.live_stream.available = false;
-                if self.state.modal.as_deref() == Some("live-stream") {
-                    self.state.modal = None;
+                if self.state.live_stream.active || self.state.live_stream.available {
+                    self.state.live_stream.active = false;
+                    self.state.live_stream.available = false;
+                    if self.state.modal.as_deref() == Some("live-stream") {
+                        self.state.modal = None;
+                    }
+                    if let Some(err) = exit_err {
+                        self.state.form_error = Some(err.clone());
+                        self.state.status = err;
+                    } else {
+                        self.state.status = "串流已断开。".into();
+                    }
+                    self.state.sync_projections();
+                    return true;
                 }
-                self.state.status = "串流已断开。".into();
-                self.state.sync_projections();
-                return true;
             }
             let dirty = self.mac_rt.as_ref().is_some_and(|rt| rt.poll_dirty());
             if dirty {
@@ -112,11 +120,16 @@ impl AppleAppController {
                                     .pending_connect_app
                                     .take()
                                     .unwrap_or_else(|| "Desktop".into());
+                                let target_dev_id = self.pending_connect_device_id.take();
                                 self.state.awaiting_access = false;
                                 self.state.modal = None;
                                 self.state.prompt = None;
                                 self.state.form_error = None;
-                                if let Some(dev_clone) = self.selected_device_mut().cloned() {
+                                let target_dev = target_dev_id
+                                    .as_deref()
+                                    .and_then(|id| self.state.devices.iter().find(|d| d.id == id).cloned())
+                                    .or_else(|| self.selected_device_mut().cloned());
+                                if let Some(dev_clone) = target_dev {
                                     if let Some(ref mut rt) = self.mac_rt {
                                         if let Err(err) = rt.launch_stream(
                                             &dev_clone,
@@ -179,6 +192,7 @@ impl AppleAppController {
             && matches!(
                 action,
                 "save-new"
+                    | "save-found"
                     | "delete"
                     | "remove"
                     | "save-remark"

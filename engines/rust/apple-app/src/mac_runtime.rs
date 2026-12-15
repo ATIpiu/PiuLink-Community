@@ -485,6 +485,7 @@ struct HostShared {
     awdl_keep_down: Arc<AtomicBool>,
     last_invite_renew: Instant,
     approval_auth_result: Option<Result<AccessAuthOutcome, String>>,
+    stream_last_error: Option<String>,
 }
 
 impl Default for HostShared {
@@ -507,6 +508,7 @@ impl Default for HostShared {
             awdl_keep_down: Arc::new(AtomicBool::new(false)),
             last_invite_renew: Instant::now(),
             approval_auth_result: None,
+            stream_last_error: None,
         }
     }
 }
@@ -522,6 +524,7 @@ pub struct MacRuntime {
     live_ipc: Option<LiveStreamIpc>,
     p2p_client_child: Option<Child>,
     approval_child: Option<Child>,
+    approval_cancel: Arc<AtomicBool>,
     pub stream_child: Option<Child>,
 }
 
@@ -538,6 +541,7 @@ impl MacRuntime {
             live_ipc: None,
             p2p_client_child: None,
             approval_child: None,
+            approval_cancel: Arc::new(AtomicBool::new(false)),
             stream_child: None,
         }
     }
@@ -1672,18 +1676,10 @@ impl MacRuntime {
         if raw_target.starts_with("https://") || raw_target.starts_with("http://") {
             return Err("invite-target".into());
         }
-        let host_only = if raw_target.starts_with('[') {
-            raw_target
-                .split(']')
-                .next()
-                .unwrap_or(raw_target)
-                .trim_start_matches('[')
-        } else {
-            raw_target.rsplit_once(':').map(|(h, _)| h).unwrap_or(raw_target)
-        };
+        let host_only = extract_host_from_target(raw_target);
         let mut cmd = Command::new(&self.paths.stream_bin);
         cmd.arg("--piulink-access-authorize")
-            .arg(format!("{host_only}:48011"))
+            .arg(format_host_port(host_only, 48011))
             .env("PIULINK_QT_HEADLESS", "1");
         if request_approval {
             cmd.arg("--request-approval");
@@ -1725,6 +1721,7 @@ impl MacRuntime {
     }
 
     pub fn cancel_background_approval(&mut self) {
+        self.approval_cancel.store(true, Ordering::Release);
         if let Some(mut child) = self.approval_child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1733,22 +1730,42 @@ impl MacRuntime {
         g.approval_auth_result = None;
     }
 
-    pub fn check_stream_exited(&mut self) -> bool {
+    pub fn check_stream_exited(&mut self) -> Option<Option<String>> {
         if let Some(ref mut child) = self.stream_child {
-            if matches!(child.try_wait(), Ok(Some(_))) {
+            if let Ok(Some(status)) = child.try_wait() {
                 self.stream_child = None;
                 if let Some(mut ipc) = self.live_ipc.take() {
                     ipc.stop();
                 }
-                return true;
+                if let Some(mut p2p) = self.p2p_client_child.take() {
+                    let _ = p2p.kill();
+                    let _ = p2p.wait();
+                }
+                let err = if status.success() {
+                    None
+                } else {
+                    let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    g.stream_last_error
+                        .clone()
+                        .or_else(|| Some(format!("串流进程异常退出（{status}）。")))
+                };
+                return Some(err);
             }
         }
-        false
+        None
     }
 
     pub fn take_approval_auth_result(&mut self) -> Option<Result<AccessAuthOutcome, String>> {
-        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        g.approval_auth_result.take()
+        let res = {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.approval_auth_result.take()
+        };
+        if res.is_some() {
+            if let Some(mut child) = self.approval_child.take() {
+                let _ = child.wait();
+            }
+        }
+        res
     }
 
     pub fn start_background_approval(&mut self, device: &DeviceEntry) {
@@ -1769,18 +1786,12 @@ impl MacRuntime {
         {
             return;
         }
-        let host_only = if raw_target.starts_with('[') {
-            raw_target
-                .split(']')
-                .next()
-                .unwrap_or(raw_target)
-                .trim_start_matches('[')
-        } else {
-            raw_target.rsplit_once(':').map(|(h, _)| h).unwrap_or(raw_target)
-        };
+        let host_only = extract_host_from_target(raw_target);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.approval_cancel = Arc::clone(&cancel);
         let Ok(mut child) = Command::new(&self.paths.stream_bin)
             .arg("--piulink-access-authorize")
-            .arg(format!("{host_only}:48011"))
+            .arg(format_host_port(host_only, 48011))
             .arg("--request-approval")
             .env("PIULINK_QT_HEADLESS", "1")
             .stdin(Stdio::null())
@@ -1803,35 +1814,44 @@ impl MacRuntime {
             if let Some(mut err) = stderr {
                 let _ = err.read_to_end(&mut err_bytes);
             }
-            if out_bytes.is_empty() {
+            if cancel.load(Ordering::Acquire) {
                 return;
             }
-            let parsed = serde_json::from_slice::<Value>(&out_bytes)
-                .map(|val| AccessAuthOutcome {
-                    status: val
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Unavailable")
-                        .to_owned(),
-                    launch_permit: val
-                        .get("launchPermit")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned),
-                    host_fingerprint: val
-                        .get("hostFingerprint")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
+            let parsed = if out_bytes.is_empty() {
+                let s = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+                Err(if s.is_empty() {
+                    "等待主机确认连接已中断，请输入连接密码。".into()
+                } else {
+                    s
                 })
-                .map_err(|e| {
-                    let s = String::from_utf8_lossy(&err_bytes).trim().to_owned();
-                    if s.is_empty() {
-                        format!("解析主机批准结果失败：{e}")
-                    } else {
-                        s
-                    }
-                });
+            } else {
+                serde_json::from_slice::<Value>(&out_bytes)
+                    .map(|val| AccessAuthOutcome {
+                        status: val
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Unavailable")
+                            .to_owned(),
+                        launch_permit: val
+                            .get("launchPermit")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned),
+                        host_fingerprint: val
+                            .get("hostFingerprint")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    })
+                    .map_err(|e| {
+                        let s = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+                        if s.is_empty() {
+                            format!("解析主机批准结果失败：{e}")
+                        } else {
+                            s
+                        }
+                    })
+            };
             let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
             g.approval_auth_result = Some(parsed);
             g.dirty = true;
@@ -1892,11 +1912,7 @@ impl MacRuntime {
             return Err("请选择有效的应用。".into());
         }
 
-        let host_only = target
-            .split(':')
-            .next()
-            .unwrap_or(target.as_str())
-            .trim_matches(|c| c == '[' || c == ']');
+        let host_only = extract_host_from_target(&target);
         let req_disp = (!stream.display_id.is_empty()).then_some(stream.display_id.as_str());
         let lease = request_companion_lease(host_only, 48011, req_disp);
 
@@ -1959,6 +1975,10 @@ impl MacRuntime {
         if !stream.host_gamepad.is_empty() && stream.host_gamepad != "default" {
             cmd.env("PIULINK_HOST_GAMEPAD", &stream.host_gamepad);
         }
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.stream_last_error = None;
+        }
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1966,10 +1986,14 @@ impl MacRuntime {
             .spawn()
             .map_err(|e| format!("启动 PiuLinkStream 失败：{e}"))?;
         if let Some(stderr) = child.stderr.take() {
+            let shared = Arc::clone(&self.shared);
             thread::spawn(move || {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    if !line.trim().is_empty() {
-                        append_disk_log("stream.log", &line);
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        append_disk_log("stream.log", trimmed);
+                        let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        g.stream_last_error = Some(trimmed.to_owned());
                     }
                 }
             });
@@ -2241,15 +2265,9 @@ fn local_all_interface_ips() -> BTreeSet<IpAddr> {
     ips
 }
 
-pub fn is_self_host_address(raw_target: &str) -> bool {
+pub fn extract_host_from_target(raw_target: &str) -> &str {
     let trimmed = raw_target.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("http://")
-    {
-        return false;
-    }
-    let host_part = if trimmed.starts_with('[') {
+    if trimmed.starts_with('[') {
         trimmed
             .split(']')
             .next()
@@ -2259,14 +2277,35 @@ pub fn is_self_host_address(raw_target: &str) -> bool {
         trimmed.rsplit_once(':').map(|(h, _)| h).unwrap_or(trimmed)
     } else {
         trimmed
-    };
-    if host_part.eq_ignore_ascii_case("localhost") {
+    }
+}
+
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let bare = host.trim().trim_matches(['[', ']']);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
+pub fn is_self_host_address(raw_target: &str) -> bool {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+    {
+        return false;
+    }
+    let host_part = extract_host_from_target(trimmed);
+    let host_no_zone = host_part.split('%').next().unwrap_or(host_part);
+    if host_no_zone.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    let Ok(ip) = host_part.parse::<IpAddr>() else {
+    let Ok(ip) = host_no_zone.parse::<IpAddr>() else {
         return false;
     };
-    if ip.is_loopback() {
+    if ip.is_loopback() || ip.is_unspecified() {
         return true;
     }
     local_all_interface_ips().contains(&ip)
@@ -2288,6 +2327,7 @@ pub fn discover_lan_hosts() -> Vec<DiscoveredHost> {
     }
 
     let mut seen_addrs = BTreeSet::new();
+    let mut seen_uids = BTreeSet::new();
     let mut discovered = Vec::new();
     for instance in instances.into_iter().take(16) {
         let lookup_out = run_dns_sd_bounded(
@@ -2326,6 +2366,9 @@ pub fn discover_lan_hosts() -> Vec<DiscoveredHost> {
                                     .as_deref()
                                     .is_some_and(|uid| !uid.is_empty() && uid.eq_ignore_ascii_case(&info.uniqueid))
                                 {
+                                    break;
+                                }
+                                if !info.uniqueid.is_empty() && !seen_uids.insert(info.uniqueid.to_ascii_lowercase()) {
                                     break;
                                 }
                                 let name = if info.hostname.is_empty() {

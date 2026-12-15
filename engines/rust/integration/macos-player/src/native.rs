@@ -110,6 +110,8 @@ mod ffi {
             max_count: i32,
         ) -> i32;
         pub fn pl_window_set_hud(win: *mut c_void, text_utf8: *const c_char);
+        pub fn pl_window_set_cursor_shape(win: *mut c_void, shape: i32);
+        pub fn pl_window_is_mouse_captured(win: *mut c_void) -> bool;
         pub fn pl_window_toggle_fullscreen(win: *mut c_void);
         pub fn pl_window_toggle_mouse_capture(win: *mut c_void);
         pub fn pl_window_destroy(win: *mut c_void);
@@ -244,6 +246,28 @@ impl NativeWindow {
         #[cfg(target_os = "macos")]
         unsafe {
             ffi::pl_window_toggle_mouse_capture(self.raw as *mut std::ffi::c_void);
+        }
+    }
+
+    pub fn is_mouse_captured(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::pl_window_is_mouse_captured(self.raw as *mut std::ffi::c_void)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    pub fn set_cursor_shape(&self, shape: i32) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::pl_window_set_cursor_shape(self.raw as *mut std::ffi::c_void, shape);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = shape;
         }
     }
 }

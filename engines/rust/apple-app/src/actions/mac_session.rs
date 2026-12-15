@@ -42,6 +42,7 @@ impl AppleAppController {
                             }
                             "PasswordRequired" | "ApprovalRequired" | "InvalidPassword" => {
                                 self.pending_connect_app = Some(app_name.clone());
+                                self.pending_connect_device_id = Some(dev_clone.id.clone());
                                 self.state.awaiting_access = true;
                                 self.state.connecting = false;
                                 self.state.form_error = None;
@@ -123,6 +124,15 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已断开串流。")
             }
             "disconnect-p2p" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    rt.cancel_background_approval();
+                    rt.stop_stream();
+                }
+                self.pending_connect_app = None;
+                self.pending_connect_device_id = None;
+                self.state.live_stream.active = false;
+                self.state.live_stream.available = false;
                 self.state.p2p_connected = false;
                 self.state.menu = None;
                 self.state.status = "已断开 P2P 隧道。".into();
@@ -160,6 +170,7 @@ impl AppleAppController {
                                 rt.cancel_background_approval();
                             }
                             self.pending_connect_app = None;
+                            self.pending_connect_device_id = None;
                             self.state.awaiting_access = false;
                             self.state.modal = None;
                             self.state.prompt = None;
