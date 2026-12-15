@@ -1,0 +1,586 @@
+use std::{
+    io,
+    net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket},
+    sync::{
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::Duration,
+};
+
+use socket2::{Domain, Protocol, Socket, Type};
+
+use crate::{
+    audio::AudioReceiver,
+    control::ControlStream,
+    live_bitrate::LiveBitrate,
+    net_utils::{
+        STAGE_AUDIO_STREAM_INIT, STAGE_AUDIO_STREAM_START, STAGE_CONTROL_STREAM_INIT,
+        STAGE_CONTROL_STREAM_START, STAGE_INPUT_STREAM_INIT, STAGE_INPUT_STREAM_START,
+        STAGE_NAME_RESOLUTION, STAGE_PLATFORM_INIT, STAGE_RTSP_HANDSHAKE, STAGE_VIDEO_STREAM_INIT,
+        STAGE_VIDEO_STREAM_START,
+    },
+    platform,
+    receive::VideoReceiver,
+    rtsp::{negotiate, AndroidRtspRequest, Channel},
+};
+
+use super::{
+    control::run_control_loop,
+    media::{run_audio_loop, run_video_loop, send_media_ping},
+    network_handle, set_active_session,
+    state::{AbsolutePointer, ActiveSession, CommandSender, SharedTelemetry, StartState},
+    stop_active_session, StartParams,
+};
+
+fn parse_version_quad(version: &str) -> Option<[i32; 4]> {
+    let mut parts = version.trim().split('.');
+    Some([
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+    ])
+}
+
+fn resolve_peer_addrs(host: &str) -> io::Result<Vec<SocketAddr>> {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, 0)]);
+    }
+    let resolved: Vec<SocketAddr> = if trimmed.contains('%') {
+        if let Ok(v6) = format!("[{trimmed}]:0").parse::<std::net::SocketAddrV6>() {
+            vec![SocketAddr::V6(v6)]
+        } else {
+            (trimmed, 48989u16).to_socket_addrs()?.collect()
+        }
+    } else {
+        (trimmed, 48989u16).to_socket_addrs()?.collect()
+    };
+    let mut addrs = Vec::with_capacity(resolved.len());
+    for mut addr in resolved {
+        addr.set_port(0);
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Host resolution returned empty",
+        ));
+    }
+    Ok(addrs)
+}
+
+fn open_media_udp(channel: &Channel, network_handle: u64) -> io::Result<UdpSocket> {
+    let domain = if channel.peer.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = crate::bind_socket_to_network(&sock, network_handle);
+    let _ = sock.set_recv_buffer_size(1024 * 1024);
+    let bind_addr = if channel.peer.is_ipv4() {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    } else {
+        SocketAddr::from(([0u16; 8], 0))
+    };
+    sock.bind(&bind_addr.into())?;
+    sock.connect(&channel.peer.into())?;
+    let udp: UdpSocket = sock.into();
+    udp.set_read_timeout(Some(Duration::from_millis(25)))?;
+    Ok(udp)
+}
+
+fn classify_rtsp_error(error: &io::Error) -> i32 {
+    let msg = error.to_string();
+    if let Some(rest) = msg.split("failed with status ").nth(1) {
+        if let Some(code_str) = rest.split_whitespace().next() {
+            if let Ok(code) = code_str.parse::<i32>() {
+                if (100..=599).contains(&code) {
+                    return -code;
+                }
+            }
+        }
+    }
+    match error.kind() {
+        io::ErrorKind::TimedOut => -408,
+        io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable => -410,
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe => -411,
+        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported => {
+            if msg.contains("auth failed") || msg.contains("replay") {
+                -401
+            } else {
+                -412
+            }
+        }
+        _ => -400,
+    }
+}
+
+fn classify_control_error(error: &io::Error) -> i32 {
+    match error.kind() {
+        io::ErrorKind::TimedOut => -508,
+        io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::UnexpectedEof => -501,
+        io::ErrorKind::PermissionDenied
+        | io::ErrorKind::AddrInUse
+        | io::ErrorKind::AddrNotAvailable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::HostUnreachable => -502,
+        _ => -500,
+    }
+}
+
+pub(super) fn start_session(
+    mut params: StartParams,
+    tuning: Option<i32>,
+    stopped: &Arc<AtomicBool>,
+) -> i32 {
+    if stopped.load(Ordering::Acquire) {
+        return -4;
+    }
+    let net_handle = network_handle();
+
+    if params.width > 1 && params.width & 1 != 0 {
+        params.width &= !1;
+    }
+    if params.height > 1 && params.height & 1 != 0 {
+        params.height &= !1;
+    }
+    let Some(version) = parse_version_quad(&params.app_version) else {
+        platform::cl_stage_starting(STAGE_PLATFORM_INIT);
+        platform::cl_stage_failed(STAGE_PLATFORM_INIT, -1);
+        return -1;
+    };
+
+    // Stage 1: Platform init
+    platform::cl_stage_starting(STAGE_PLATFORM_INIT);
+    platform::cl_stage_complete(STAGE_PLATFORM_INIT);
+
+    // Stage 2: Name resolution
+    platform::cl_stage_starting(STAGE_NAME_RESOLUTION);
+    let peer_addrs = match resolve_peer_addrs(&params.address) {
+        Ok(addrs) => addrs,
+        Err(_) => {
+            platform::cl_stage_failed(STAGE_NAME_RESOLUTION, -2);
+            return -2;
+        }
+    };
+    platform::cl_stage_complete(STAGE_NAME_RESOLUTION);
+
+    let is_local_lan = peer_addrs
+        .first()
+        .is_some_and(|addr| crate::rtsp::is_local_lan_route(params.streaming_remotely, addr.ip()));
+    let slash_initial = !is_local_lan;
+    let live_bitrate = tuning.filter(|_| version[3] < 0).and_then(|tuning| {
+        LiveBitrate::new_for_route(
+            params.width,
+            params.height,
+            params.fps,
+            params.bitrate_kbps,
+            tuning,
+            slash_initial,
+        )
+    });
+    if let Some(rate) = live_bitrate.as_ref() {
+        params.bitrate_kbps = rate.initial();
+        eprintln!("PiuLink live bitrate starting at {} kbps", params.bitrate_kbps);
+    }
+
+    // Stage 3: Audio stream init
+    platform::cl_stage_starting(STAGE_AUDIO_STREAM_INIT);
+    platform::cl_stage_complete(STAGE_AUDIO_STREAM_INIT);
+
+    // Stage 4: RTSP handshake
+    platform::cl_stage_starting(STAGE_RTSP_HANDSHAKE);
+    let mut last_rtsp_err = None;
+    let mut setup_ok = None;
+    for peer_addr in peer_addrs {
+        let rtsp_req = AndroidRtspRequest {
+            peer_addr,
+            session_url: params.rtsp_session_url.as_deref(),
+            key: &params.ri_aes_key,
+            version,
+            width: params.width,
+            height: params.height,
+            fps: params.fps,
+            bitrate_kbps: params.bitrate_kbps,
+            packet_size: params.packet_size,
+            streaming_remotely: params.streaming_remotely,
+            audio_configuration: params.audio_configuration,
+            supported_video_formats: params.supported_video_formats,
+            server_codec_modes: params.server_codec_modes,
+            client_refresh_rate_x100: params.client_refresh_rate_x100,
+            video_capabilities: params.video_capabilities,
+            color_space: params.color_space,
+            color_range: params.color_range,
+            client_encryption_flags: 0xFFFF_FFFF, // Modern ARM64/x86_64 devices have hardware AES
+            network_handle: net_handle,
+        };
+        match negotiate(&rtsp_req, stopped) {
+            Ok(s) => {
+                setup_ok = Some(s);
+                break;
+            }
+            Err(error) => {
+                eprintln!("Rust client RTSP negotiation failed for {peer_addr}: {error}");
+                last_rtsp_err = Some(error);
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        }
+    }
+    let setup = match setup_ok {
+        Some(s) => s,
+        None => {
+            let err = if stopped.load(Ordering::Acquire) {
+                -4
+            } else {
+                last_rtsp_err
+                    .as_ref()
+                    .map_or(-1, classify_rtsp_error)
+            };
+            platform::cl_stage_failed(STAGE_RTSP_HANDSHAKE, err);
+            return err;
+        }
+    };
+    platform::cl_stage_complete(STAGE_RTSP_HANDSHAKE);
+
+    // Stage 5, 6, 7: Control / Video / Input stream init
+    for stage in [
+        STAGE_CONTROL_STREAM_INIT,
+        STAGE_VIDEO_STREAM_INIT,
+        STAGE_INPUT_STREAM_INIT,
+    ] {
+        platform::cl_stage_starting(stage);
+        platform::cl_stage_complete(stage);
+    }
+
+    let video_sock = match open_media_udp(&setup.video, net_handle) {
+        Ok(s) => s,
+        Err(_) => {
+            platform::cl_stage_starting(STAGE_VIDEO_STREAM_START);
+            platform::cl_stage_failed(STAGE_VIDEO_STREAM_START, -600);
+            return -600;
+        }
+    };
+    let audio_sock = match open_media_udp(&setup.audio, net_handle) {
+        Ok(s) => s,
+        Err(_) => {
+            platform::cl_stage_starting(STAGE_AUDIO_STREAM_START);
+            platform::cl_stage_failed(STAGE_AUDIO_STREAM_START, -700);
+            return -700;
+        }
+    };
+
+    let mut v_ping_seq = 0u32;
+    let mut a_ping_seq = 0u32;
+    send_media_ping(&video_sock, setup.video.ping.as_ref(), &mut v_ping_seq);
+    send_media_ping(&audio_sock, setup.audio.ping.as_ref(), &mut a_ping_seq);
+
+    // Stage 8: Control stream start overlapped with MediaCodec/AudioTrack setup
+    platform::cl_stage_starting(STAGE_CONTROL_STREAM_START);
+    let video_key = (setup.encryption_enabled & 2 != 0).then_some(&params.ri_aes_key);
+    let audio_key =
+        (setup.encryption_enabled & 4 != 0).then_some((&params.ri_aes_key, params.ri_key_id));
+    let (ctrl_res, video_res, audio_res) = thread::scope(|scope| {
+        let ctrl_handle = scope.spawn(|| {
+            ControlStream::connect(
+                setup.control,
+                setup.control_data,
+                &params.ri_aes_key,
+                params.ri_key_id,
+                version,
+                setup.encryption_enabled,
+                net_handle,
+                stopped,
+            )
+        });
+
+        let video_res = match VideoReceiver::for_codec(video_key, setup.packet_size, version, setup.codec) {
+            Some(receiver) => {
+                let dr_rc = platform::dr_setup(
+                    setup.negotiated_video_format,
+                    params.width,
+                    params.height,
+                    params.fps,
+                );
+                if dr_rc != 0 {
+                    Err(dr_rc)
+                } else {
+                    platform::dr_start();
+                    Ok(receiver)
+                }
+            }
+            None => Err(-601),
+        };
+
+        let audio_res = if video_res.is_ok() {
+            match AudioReceiver::open(&setup.opus, audio_key) {
+                Ok(receiver) => {
+                    let ar_rc = platform::ar_init(
+                        params.audio_configuration,
+                        setup.opus.sample_rate as i32,
+                        setup.opus.samples_per_frame as i32,
+                    );
+                    if ar_rc != 0 {
+                        Err(ar_rc)
+                    } else {
+                        platform::ar_start();
+                        Ok(receiver)
+                    }
+                }
+                Err(_) => Err(-701),
+            }
+        } else {
+            Err(0)
+        };
+
+        let ctrl_res = match ctrl_handle.join() {
+            Ok(res) => res,
+            Err(_) => Err(io::Error::other("Control connect worker panicked")),
+        };
+        (ctrl_res, video_res, audio_res)
+    });
+
+    let mut control = match ctrl_res {
+        Ok(c) => {
+            platform::cl_stage_complete(STAGE_CONTROL_STREAM_START);
+            c
+        }
+        Err(error) => {
+            if audio_res.is_ok() {
+                platform::ar_stop();
+                platform::ar_cleanup();
+            }
+            if video_res.is_ok() {
+                platform::dr_stop();
+                platform::dr_cleanup();
+            }
+            eprintln!("Rust client control connection failed: {error}");
+            let err = if stopped.load(Ordering::Acquire) {
+                -4
+            } else {
+                classify_control_error(&error)
+            };
+            platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, err);
+            return err;
+        }
+    };
+
+    // Stage 9: Video stream start (configure MediaCodec)
+    platform::cl_stage_starting(STAGE_VIDEO_STREAM_START);
+    let mut video_receiver = match video_res {
+        Ok(receiver) => {
+            platform::cl_stage_complete(STAGE_VIDEO_STREAM_START);
+            receiver
+        }
+        Err(err) => {
+            platform::cl_stage_failed(STAGE_VIDEO_STREAM_START, err);
+            return err;
+        }
+    };
+
+    // Stage 10: Audio stream start (configure AudioTrack + Opus decoder)
+    platform::cl_stage_starting(STAGE_AUDIO_STREAM_START);
+    let mut audio_receiver = match audio_res {
+        Ok(receiver) => {
+            platform::cl_stage_complete(STAGE_AUDIO_STREAM_START);
+            receiver
+        }
+        Err(err) => {
+            platform::dr_stop();
+            platform::dr_cleanup();
+            platform::cl_stage_failed(STAGE_AUDIO_STREAM_START, err);
+            return err;
+        }
+    };
+
+    // Stage 11: Input stream start
+    platform::cl_stage_starting(STAGE_INPUT_STREAM_START);
+    platform::cl_stage_complete(STAGE_INPUT_STREAM_START);
+
+    if stopped.load(Ordering::Acquire) {
+        platform::dr_stop();
+        platform::ar_stop();
+        platform::dr_cleanup();
+        platform::ar_cleanup();
+        return -4;
+    }
+
+    let (cmd_tx, cmd_rx) = CommandSender::channel();
+    let telemetry = Arc::new(SharedTelemetry {
+        video_progress: Mutex::new(None),
+        rtt_packed: AtomicU64::new(u64::MAX),
+        piulink_acks: [
+            AtomicI32::new(-1),
+            AtomicI32::new(-1),
+            AtomicI32::new(-1),
+            AtomicI32::new(-1),
+            AtomicI32::new(-1),
+            AtomicI32::new(0),
+            AtomicI32::new(-1),
+        ],
+        video_frames_seen: AtomicU32::new(0),
+        video_frames_decoded: AtomicU32::new(0),
+        decode_needs_idr: AtomicBool::new(false),
+        bitrate_sample: live_bitrate.as_ref().map(|_| Mutex::new(None)),
+        sunshine: version[3] < 0,
+        modern_gen5: version[0] >= 5,
+        feature_flags: setup.sunshine_feature_flags,
+        pen_buttons: Mutex::new(0),
+        pad_state: Mutex::new([(0, 0, false); 16]),
+        absolute_pointer: Mutex::new(AbsolutePointer::default()),
+    });
+    let terminated_latch = Arc::new(AtomicBool::new(false));
+    let start_gate = Arc::new((Mutex::new(StartState::Pending), std::sync::Condvar::new()));
+
+    // Spawn Video Receiver Thread
+    let video_stop = Arc::clone(stopped);
+    let video_cmd = cmd_tx.clone();
+    let video_tel = Arc::clone(&telemetry);
+    let video_term = Arc::clone(&terminated_latch);
+    let video_gate = Arc::clone(&start_gate);
+    let v_ping_token = setup.video.ping;
+    let codec = setup.codec;
+    let is_hdr_stream = (setup.negotiated_video_format & 0x2200) != 0;
+    let video_thread = match thread::Builder::new()
+        .name("pl-video-rx".into())
+        .spawn(move || {
+            run_video_loop(
+                video_sock,
+                v_ping_token,
+                v_ping_seq,
+                &mut video_receiver,
+                codec,
+                is_hdr_stream,
+                video_stop,
+                video_cmd,
+                video_tel,
+                video_term,
+                video_gate,
+            );
+        }) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("pl-client-engine: failed to spawn pl-video-rx: {err}");
+            stopped.store(true, Ordering::Release);
+            {
+                let mut state = start_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                *state = StartState::Aborted;
+                start_gate.1.notify_all();
+            }
+            platform::dr_stop();
+            platform::dr_cleanup();
+            platform::ar_stop();
+            platform::ar_cleanup();
+            return -10;
+        }
+    };
+
+    // Spawn Audio Receiver Thread
+    let audio_stop = Arc::clone(stopped);
+    let a_ping_token = setup.audio.ping;
+    let pcm_samples_cap = setup.opus.samples_per_frame * setup.opus.channels;
+    let audio_thread = match thread::Builder::new()
+        .name("pl-audio-rx".into())
+        .spawn(move || {
+            run_audio_loop(
+                audio_sock,
+                a_ping_token,
+                a_ping_seq,
+                &mut audio_receiver,
+                pcm_samples_cap,
+                audio_stop,
+            );
+        }) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("pl-client-engine: failed to spawn pl-audio-rx: {err}");
+            stopped.store(true, Ordering::Release);
+            {
+                let mut state = start_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                *state = StartState::Aborted;
+                start_gate.1.notify_all();
+            }
+            let _ = video_thread.join();
+            platform::dr_stop();
+            platform::dr_cleanup();
+            platform::ar_stop();
+            platform::ar_cleanup();
+            return -10;
+        }
+    };
+
+    // Spawn Control & Input Worker Thread
+    let ctrl_stop = Arc::clone(stopped);
+    let ctrl_tel = Arc::clone(&telemetry);
+    let ctrl_term = Arc::clone(&terminated_latch);
+    let ctrl_gate = Arc::clone(&start_gate);
+    let control_thread = match thread::Builder::new()
+        .name("pl-control".into())
+        .spawn(move || {
+            run_control_loop(
+                &mut control,
+                cmd_rx,
+                ctrl_stop,
+                ctrl_tel,
+                ctrl_term,
+                ctrl_gate,
+                live_bitrate,
+            );
+        }) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("pl-client-engine: failed to spawn pl-control: {err}");
+            stopped.store(true, Ordering::Release);
+            {
+                let mut state = start_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                *state = StartState::Aborted;
+                start_gate.1.notify_all();
+            }
+            let _ = video_thread.join();
+            let _ = audio_thread.join();
+            platform::dr_stop();
+            platform::dr_cleanup();
+            platform::ar_stop();
+            platform::ar_cleanup();
+            return -10;
+        }
+    };
+
+    set_active_session(ActiveSession {
+        stopped: Arc::clone(stopped),
+        cmd_tx,
+        telemetry,
+        control_thread: Some(control_thread),
+        video_thread: Some(video_thread),
+        audio_thread: Some(audio_thread),
+    });
+
+    if stopped.load(Ordering::Acquire) {
+        if let Ok(mut state) = start_gate.0.lock() {
+            *state = StartState::Aborted;
+            start_gate.1.notify_all();
+        }
+        stop_active_session();
+        return -4;
+    }
+    platform::cl_connection_started();
+    if let Ok(mut state) = start_gate.0.lock() {
+        *state = StartState::Started;
+        start_gate.1.notify_all();
+    }
+    0
+}

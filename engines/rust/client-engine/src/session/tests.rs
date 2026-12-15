@@ -1,0 +1,458 @@
+#[test]
+fn queued_key_transitions_survive_motion_backlog_in_order() {
+    use super::state::CommandSender;
+    use super::SessionCommand;
+    let (tx, rx) = CommandSender::channel();
+    for _ in 0..512 { tx.try_send(SessionCommand::RequestIdr).unwrap(); }
+    assert!(tx.try_send(SessionCommand::RequestIdr).is_err());
+    for marker in [1, 2] {
+        tx.enqueue(SessionCommand::Input { bytes: vec![marker], channel: 2, reliable: true }, true).unwrap();
+    }
+    let keys: Vec<_> = rx.receiver.try_iter().filter_map(|cmd| match cmd {
+        SessionCommand::Input { bytes, .. } => Some(bytes[0]),
+        _ => None,
+    }).collect();
+    assert_eq!(keys, [1, 2]);
+}
+
+#[test]
+fn long_paste_and_following_key_stay_ordered_under_motion_load() {
+    use super::input::utf8_input_packet;
+    use super::state::CommandSender;
+    use super::SessionCommand;
+    let (tx, rx) = CommandSender::channel();
+    for _ in 0..512 { tx.try_send(SessionCommand::RequestIdr).unwrap(); }
+    let pasted = "Room 12: 中文🎮\n".repeat(2200);
+    tx.enqueue(SessionCommand::Utf8Text(pasted.clone()), true).unwrap();
+    tx.enqueue(SessionCommand::Input { bytes: vec![13], channel: 2, reliable: true }, true).unwrap();
+    let mut queued = rx.receiver.try_iter().skip(512);
+    let Some(SessionCommand::Utf8Text(text)) = queued.next() else { panic!("paste missing") };
+    let mut cursor = 0;
+    let mut received = String::new();
+    let mut frames = 0;
+    while cursor < text.len() {
+        let packet = utf8_input_packet(&text, &mut cursor);
+        assert_eq!(u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize, packet.len() - 4);
+        assert_eq!(&packet[4..8], &0x17u32.to_le_bytes());
+        assert!((1..=32).contains(&(packet.len() - 8)));
+        received.push_str(std::str::from_utf8(&packet[8..]).unwrap());
+        frames += 1;
+    }
+    assert!(frames > 512);
+    assert_eq!(received, pasted);
+    assert!(matches!(queued.next(), Some(SessionCommand::Input { bytes, .. }) if bytes == [13]));
+    assert!(queued.next().is_none());
+}
+
+#[test]
+fn frame_progress_handles_fragmentation_gaps_and_wrap() {
+    let mut progress = super::state::VideoFrameProgress::default();
+    assert!(progress.update(u32::MAX - 1, None));
+    assert!(!progress.update(u32::MAX - 1, None));
+    assert!(progress.update(0, None));
+    assert!(!progress.update(u32::MAX, None));
+    assert!(progress.update(0, Some(0)));
+    assert!(!progress.update(0, Some(0)));
+    assert_eq!((progress.observed, progress.assembled), (3, 1));
+    assert!(progress.update(601, Some(0)));
+    assert!(progress.update(602, Some(602)));
+    assert_eq!((progress.observed, progress.assembled), (605, 2));
+}
+
+use super::state::{AbsolutePointer, AbsolutePointerInput::*};
+
+fn absolute_words(packet: [u8; 18]) -> [i16; 5] {
+    assert_eq!(packet[..8], [0, 0, 0, 14, 5, 0, 0, 0]);
+    [8, 10, 12, 14, 16].map(|index| i16::from_be_bytes([packet[index], packet[index + 1]]))
+}
+
+#[test]
+fn relative_motion_in_absolute_mode_accumulates_from_session_center() {
+    let mut pointer = AbsolutePointer::default();
+    for (delta, expected) in [([8, -4], [58, 21]), ([-3, 2], [55, 23]), ([0, -1], [55, 22])] {
+        let result = pointer.packet(Delta(delta), [100, 50]).unwrap();
+        assert_eq!(absolute_words(result), [expected[0], expected[1], 0, 99, 49]);
+    }
+}
+
+#[test]
+fn absolute_position_anchors_later_deltas_across_reference_sizes_and_edges() {
+    let mut pointer = AbsolutePointer::default();
+    let anchor = pointer.packet(Position([20, 30]), [101, 51]).unwrap();
+    assert_eq!(absolute_words(anchor), [20, 30, 0, 100, 50]);
+    assert!(pointer.packet(Delta([8, 8]), [1, 51]).is_none());
+    let resized = pointer.packet(Delta([-5, 5]), [201, 101]).unwrap();
+    assert_eq!(absolute_words(resized), [35, 65, 0, 200, 100]);
+    let clamped = pointer.packet(Delta([i16::MAX, i16::MIN]), [201, 101]).unwrap();
+    assert_eq!(absolute_words(clamped), [200, 0, 0, 200, 100]);
+    let inward = pointer.packet(Delta([-1, 1]), [201, 101]).unwrap();
+    assert_eq!(absolute_words(inward), [199, 1, 0, 200, 100]);
+}
+
+#[test]
+fn gamepad_button_and_neutral_transitions_bypass_motion_cap() {
+    use super::input::pad_state_transition;
+    use super::state::CommandSender;
+    use super::SessionCommand;
+    use piulink_wire::gamepad::Pad;
+    use std::sync::Mutex;
+
+    let state = Mutex::new([(0u16, 0u32, false); 16]);
+    let (tx, _rx) = CommandSender::channel();
+    for _ in 0..512 {
+        tx.try_send(SessionCommand::RequestIdr).unwrap();
+    }
+    // First arrival / mask change is a transition.
+    let p_mask = Pad { slot: 0, mask: 1, buttons: 0, lt: 0, rt: 0, axes: [0; 4] };
+    assert!(pad_state_transition(&state, 0, &p_mask));
+    // Continuous analog motion is NOT a transition (sheddable under backlog).
+    let p_move1 = Pad { slot: 0, mask: 1, buttons: 0, lt: 10, rt: 0, axes: [500, 0, 0, 0] };
+    assert!(!pad_state_transition(&state, 0, &p_move1));
+    assert!(tx.enqueue(SessionCommand::Input { bytes: vec![1], channel: 0x10, reliable: true }, false).is_err());
+    // Button press & release ARE transitions (delivered under backlog).
+    let p_btn = Pad { slot: 0, mask: 1, buttons: 0x1000, lt: 10, rt: 0, axes: [500, 0, 0, 0] };
+    assert!(pad_state_transition(&state, 0, &p_btn));
+    assert!(tx.enqueue(SessionCommand::Input { bytes: vec![2], channel: 0x10, reliable: true }, true).is_ok());
+    let p_rel = Pad { slot: 0, mask: 1, buttons: 0, lt: 10, rt: 0, axes: [500, 0, 0, 0] };
+    assert!(pad_state_transition(&state, 0, &p_rel));
+    // Returning analog sticks/triggers to neutral IS a transition.
+    let p_zero = Pad { slot: 0, mask: 1, buttons: 0, lt: 0, rt: 0, axes: [0; 4] };
+    assert!(pad_state_transition(&state, 0, &p_zero));
+    // Repeated idle zero is NOT a transition.
+    assert!(!pad_state_transition(&state, 0, &p_zero));
+}
+
+fn make_modern_video_shard(
+    frame_number: u32,
+    frame_type: u8,
+    shard_index: u8,
+    total_shards: u8,
+    packet_size: usize,
+    payload: &[u8],
+) -> Vec<u8> {
+    let shard_size = packet_size + 12 + 4;
+    let mut buf = vec![0u8; shard_size];
+    buf[0] = 0x90;
+    let seq = (frame_number as u16)
+        .wrapping_mul(16)
+        .wrapping_add(shard_index as u16);
+    buf[2..4].copy_from_slice(&seq.to_be_bytes());
+    buf[4..8].copy_from_slice(&(frame_number * 3000).to_be_bytes());
+    let mut flags = 0u8;
+    if shard_index == 0 {
+        flags |= 0x04;
+    }
+    if shard_index + 1 == total_shards {
+        flags |= 0x02;
+    }
+    let fec_info: u32 = ((shard_index as u32) << 12) | ((total_shards as u32) << 22);
+    buf[20..24].copy_from_slice(&frame_number.to_le_bytes());
+    buf[24] = flags;
+    buf[26] = 0x10;
+    buf[28..32].copy_from_slice(&fec_info.to_le_bytes());
+    let mut cursor = 32;
+    if shard_index == 0 {
+        buf[cursor] = 0x01;
+        buf[cursor + 3] = frame_type;
+        cursor += 8;
+    }
+    let copy_len = payload.len().min(buf.len() - cursor);
+    buf[cursor..cursor + copy_len].copy_from_slice(&payload[..copy_len]);
+    buf
+}
+
+#[test]
+fn full_decode_queue_on_pframe_defers_pop_ready_so_promoted_idr_clears_receiver_needs_keyframe()
+{
+    use super::media::{handle_receive_event, DecodeJob};
+    use super::state::CommandSender;
+    use crate::receive::{AccessUnit, ReceiveEvent, VideoReceiver};
+    use crate::Codec;
+    use std::sync::{atomic::AtomicBool, mpsc};
+    use std::time::{Duration, Instant};
+
+    let packet_size = 64u32;
+    let mut receiver =
+        VideoReceiver::for_codec(None, packet_size, [7, 1, 450, -1], Codec::H264).unwrap();
+    let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(1);
+    let (cmd_tx, cmd_rx) = CommandSender::channel();
+    let stopped = AtomicBool::new(false);
+    let mut needs_idr = false;
+    let mut last_idr_req = Instant::now() - Duration::from_secs(1);
+    let mut disconnected = false;
+
+    // Frame 1: initial IDR establishes receiver baseline (needs_keyframe = false).
+    let mut f1 = make_modern_video_shard(1, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65]);
+    assert!(matches!(receiver.push(&mut f1), ReceiveEvent::Frame(u) if u.keyframe));
+
+    // Frame 2 (2-shard P-frame) shard 0 arrives; then Frame 3 (1-shard IDR) arrives in next_frame.
+    let mut f2_s0 =
+        make_modern_video_shard(2, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41]);
+    assert!(matches!(receiver.push(&mut f2_s0), ReceiveEvent::Pending));
+    let mut f3_idr =
+        make_modern_video_shard(3, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65]);
+    assert!(matches!(receiver.push(&mut f3_idr), ReceiveEvent::Pending));
+
+    // Fill decode_tx so P-frame 2 hits TrySendError::Full.
+    decode_tx
+        .try_send(DecodeJob {
+            unit: AccessUnit {
+                number: 0,
+                timestamp_90khz: 0,
+                host_latency_100us: 0,
+                keyframe: false,
+                bytes: vec![],
+            },
+            recv_ms: 0,
+        })
+        .unwrap();
+
+    // Frame 2 shard 1 completes P-frame 2 and promotes ready IDR 3 to receiver.frame.
+    let mut f2_s1 = make_modern_video_shard(2, 1, 1, 2, packet_size as usize, &[0xaa]);
+    let ev2 = receiver.push(&mut f2_s1);
+    assert!(matches!(&ev2, ReceiveEvent::Frame(u) if u.number == 2 && !u.keyframe));
+
+    let next = handle_receive_event(
+        ev2,
+        &mut receiver,
+        &mut needs_idr,
+        10,
+        &decode_tx,
+        &cmd_tx,
+        &mut last_idr_req,
+        &stopped,
+        &mut disconnected,
+    );
+    // Deferred pop_ready() yields promoted IDR 3 AFTER require_keyframe(), clearing receiver.needs_keyframe.
+    assert!(matches!(&next, Some(ReceiveEvent::Frame(u)) if u.number == 3 && u.keyframe));
+    assert!(
+        cmd_rx.receiver.try_recv().is_err(),
+        "no spurious RequestIdr when IDR 3 is already ready"
+    );
+
+    // Free decode_tx slot and process promoted IDR 3.
+    let _ = decode_rx.recv().unwrap();
+    let after_idr = handle_receive_event(
+        next.unwrap(),
+        &mut receiver,
+        &mut needs_idr,
+        11,
+        &decode_tx,
+        &cmd_tx,
+        &mut last_idr_req,
+        &stopped,
+        &mut disconnected,
+    );
+    assert!(after_idr.is_none());
+    assert!(!needs_idr);
+    let decoded_idr = decode_rx.recv().unwrap();
+    assert_eq!(decoded_idr.unit.number, 3);
+    assert!(decoded_idr.unit.keyframe);
+
+    // Subsequent P-frame 4 must NOT be dropped as NeedKeyframe!
+    let mut f4 = make_modern_video_shard(4, 1, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x41]);
+    assert!(matches!(receiver.push(&mut f4), ReceiveEvent::Frame(u) if u.number == 4));
+}
+
+#[test]
+fn need_keyframe_drains_ready_promoted_idr_without_spurious_request_idr() {
+    use super::media::{handle_receive_event, DecodeJob};
+    use super::state::CommandSender;
+    use crate::receive::{ReceiveEvent, VideoReceiver};
+    use crate::Codec;
+    use std::sync::{atomic::AtomicBool, mpsc};
+    use std::time::{Duration, Instant};
+
+    let packet_size = 64u32;
+    let mut receiver =
+        VideoReceiver::for_codec(None, packet_size, [7, 1, 450, -1], Codec::H264).unwrap();
+    let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(4);
+    let (cmd_tx, cmd_rx) = CommandSender::channel();
+    let stopped = AtomicBool::new(false);
+    let mut needs_idr = true;
+    let mut last_idr_req = Instant::now() - Duration::from_secs(1);
+    let mut disconnected = false;
+
+    // Receiver starts needing a keyframe. P-frame 1 shard 0 arrives, then complete IDR 2 arrives in next_frame.
+    let mut f1_s0 =
+        make_modern_video_shard(1, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41]);
+    assert!(matches!(receiver.push(&mut f1_s0), ReceiveEvent::Pending));
+    let mut f2_idr =
+        make_modern_video_shard(2, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65]);
+    assert!(matches!(receiver.push(&mut f2_idr), ReceiveEvent::Pending));
+
+    // P-frame 1 shard 1 completes P-frame 1 -> emits NeedKeyframe and promotes ready IDR 2 to receiver.frame.
+    let mut f1_s1 = make_modern_video_shard(1, 1, 1, 2, packet_size as usize, &[0xbb]);
+    let ev1 = receiver.push(&mut f1_s1);
+    assert!(matches!(ev1, ReceiveEvent::NeedKeyframe));
+
+    let next = handle_receive_event(
+        ev1,
+        &mut receiver,
+        &mut needs_idr,
+        20,
+        &decode_tx,
+        &cmd_tx,
+        &mut last_idr_req,
+        &stopped,
+        &mut disconnected,
+    );
+    assert!(matches!(&next, Some(ReceiveEvent::Frame(u)) if u.number == 2 && u.keyframe));
+    assert!(
+        cmd_rx.receiver.try_recv().is_err(),
+        "must not emit spurious RequestIdr when pop_ready() yields an IDR"
+    );
+
+    let after_idr = handle_receive_event(
+        next.unwrap(),
+        &mut receiver,
+        &mut needs_idr,
+        21,
+        &decode_tx,
+        &cmd_tx,
+        &mut last_idr_req,
+        &stopped,
+        &mut disconnected,
+    );
+    assert!(after_idr.is_none());
+    assert!(!needs_idr);
+    let queued = decode_rx.recv().unwrap();
+    assert_eq!(queued.unit.number, 2);
+    assert!(queued.unit.keyframe);
+}
+
+#[test]
+fn utf8_send_queue_error_propagates_fatal_without_dropping_leading_chunk() {
+    use super::control::{drain_control_commands, ControlCommandSink};
+    use super::state::CommandSender;
+    use super::SessionCommand;
+    use std::io;
+
+    struct FailingFirstChunkSink {
+        attempts: usize,
+        delivered: Vec<String>,
+    }
+
+    impl ControlCommandSink for FailingFirstChunkSink {
+        fn send_input(&mut self, body: &[u8], _channel: u8, _reliable: bool) -> io::Result<()> {
+            self.attempts += 1;
+            if self.attempts == 1 {
+                return Err(io::Error::other("enet peer channel closed"));
+            }
+            self.delivered
+                .push(std::str::from_utf8(&body[8..]).unwrap().to_string());
+            Ok(())
+        }
+
+        fn send_piulink_control(&mut self, _op: i32, _val: i32) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn request_idr(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (tx, rx) = CommandSender::channel();
+    let text = "LEADING-CHUNK-0123456789-ABCDEFG|TRAILING-CHUNK-9876543210".to_string();
+    tx.enqueue(SessionCommand::Utf8Text(text.clone()), true)
+        .unwrap();
+
+    let mut sink = FailingFirstChunkSink {
+        attempts: 0,
+        delivered: Vec::new(),
+    };
+    let mut pending_cmd = None;
+    let mut sending_text = None;
+    let mut manual_op1_seen = false;
+    let mut manual_op2_inflight = 0usize;
+
+    let (flushed, send_fatal) = drain_control_commands(
+        &mut sink,
+        &rx,
+        &mut pending_cmd,
+        &mut sending_text,
+        &mut manual_op1_seen,
+        &mut manual_op2_inflight,
+    );
+
+    assert!(
+        send_fatal,
+        "non-BrokenPipe io::ErrorKind::Other queue error must surface as fatal connection failure"
+    );
+    assert!(!flushed);
+    assert_eq!(sink.attempts, 1, "must abort immediately after failing first chunk");
+    assert!(
+        sink.delivered.is_empty(),
+        "trailing chunks must not be sent after first chunk fails: {:?}",
+        sink.delivered
+    );
+    assert_eq!(
+        sending_text.as_ref().map(|(_, cursor)| *cursor),
+        Some(0),
+        "cursor must not advance past failed leading chunk"
+    );
+}
+
+#[test]
+fn request_idr_bypasses_motion_backlog_limit_in_handle_receive_event() {
+    use super::media::{handle_receive_event, DecodeJob};
+    use super::state::CommandSender;
+    use super::SessionCommand;
+    use crate::receive::{ReceiveEvent, VideoReceiver};
+    use crate::Codec;
+    use std::sync::{atomic::AtomicBool, mpsc};
+    use std::time::{Duration, Instant};
+
+    let packet_size = 64u32;
+    let mut receiver =
+        VideoReceiver::for_codec(None, packet_size, [7, 1, 450, -1], Codec::H264).unwrap();
+    let (decode_tx, _decode_rx) = mpsc::sync_channel::<DecodeJob>(4);
+    let (cmd_tx, cmd_rx) = CommandSender::channel();
+    for _ in 0..512 {
+        cmd_tx
+            .try_send(SessionCommand::Input {
+                bytes: vec![0; 4],
+                channel: 0,
+                reliable: false,
+            })
+            .unwrap();
+    }
+    assert!(cmd_tx
+        .try_send(SessionCommand::Input {
+            bytes: vec![0; 4],
+            channel: 0,
+            reliable: false,
+        })
+        .is_err());
+
+    let mut needs_idr = false;
+    let mut last_idr_req = Instant::now() - Duration::from_secs(1);
+    let stopped = AtomicBool::new(false);
+    let mut disconnected = false;
+
+    let next = handle_receive_event(
+        ReceiveEvent::NeedKeyframe,
+        &mut receiver,
+        &mut needs_idr,
+        100,
+        &decode_tx,
+        &cmd_tx,
+        &mut last_idr_req,
+        &stopped,
+        &mut disconnected,
+    );
+    assert!(next.is_none());
+    assert!(needs_idr);
+
+    let mut saw_idr = false;
+    while let Ok(cmd) = cmd_rx.receiver.try_recv() {
+        if matches!(cmd, SessionCommand::RequestIdr) {
+            saw_idr = true;
+        }
+    }
+    assert!(
+        saw_idr,
+        "RequestIdr must still be enqueued even when high-frequency input fills the 512 backlog"
+    );
+}

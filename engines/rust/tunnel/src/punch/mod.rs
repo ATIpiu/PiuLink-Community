@@ -1,0 +1,21 @@
+mod conn;
+mod frame;
+mod loop_runner;
+mod rendezvous;
+mod strategies;
+#[cfg(test)]
+mod tests;
+
+pub use conn::{Path, RendezvousOutcome};
+pub use frame::{MAGIC_BYTE, PUNCH_FRAME_LEN, PUNCH_MAGIC};
+pub use rendezvous::{rendezvous_v3, rendezvous_v3_with_deps, PunchOptions};
+pub use strategies::stratified_random_ports;
+
+use conn::{IncomingPacket, PunchedConn, SocketPool};
+use frame::{FrameKind, PunchCrypto, PunchFrame};
+use loop_runner::run_punch_loop;
+use rendezvous::{path_bonus, WinResult, WonCandidate};
+use strategies::{
+    best_v4_srflx, birthday_params, compute_start_after, has_plausible_lan, launch_birthday_side,
+    launch_cone_predict_sweep, launch_dual_predict_side, launch_sym_easy_side, refresh_for_kind,
+};

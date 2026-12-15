@@ -1,0 +1,897 @@
+use super::runtime::HostRuntimeState;
+use super::shell::{
+    autostart_command_line, launch_shell_target, pick_files_to_send_dialog, set_windows_autostart,
+    supported_languages, AUTOSTART_VALUE_NAME,
+};
+use super::wire::{
+    RedactedFileTransferConfig, WireReply, WireRequest, MAX_APPROVAL_LABEL_UTF16,
+};
+use crate::access_authority::DeviceOutcome;
+use crate::diagnostics::HostDiagnosticsService;
+use crate::file_transfer::{send_file_to_paired_peers, send_text_to_paired_peers};
+use crate::official_links::VIRTUAL_DISPLAY_DRIVER_RELEASES;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use uuid::Uuid;
+
+impl HostRuntimeState {
+    pub fn handle_request(&mut self, req: WireRequest) -> WireReply {
+        if req.version != 1 {
+            return WireReply::err("Unsupported LocalAccess protocol version.");
+        }
+        self.lock_authority().reload_from_disk();
+
+        match req.command.as_str() {
+            "status" => WireReply::ok(self.snapshot_state(false, false, None, false)),
+            "revealPassword" => {
+                if !self.lock_authority().has_password() {
+                    return WireReply::err("No host password is configured.");
+                }
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
+                    return WireReply::err(err);
+                }
+                if self.lock_authority().reveal_password().is_none() {
+                    return WireReply::err(
+                        "Host password is not available in plaintext; set a new password to change it.",
+                    );
+                }
+                WireReply::ok(self.snapshot_state(false, false, None, true))
+            }
+            "language" => WireReply::ok(self.snapshot_state(true, false, None, false)),
+            "setLanguage" => {
+                let Some(code) = req.language_code.as_deref() else {
+                    return WireReply::err("Missing languageCode.");
+                };
+                let Some(canonical) = supported_languages()
+                    .into_iter()
+                    .find(|opt| opt.code.eq_ignore_ascii_case(code))
+                else {
+                    return WireReply::err("Unsupported language code.");
+                };
+                self.preferences.language = canonical.code;
+                if let Err(err) = self.config.save_preferences(&self.preferences) {
+                    return WireReply::err(format!("Failed to save language: {err}"));
+                }
+                WireReply::ok(self.snapshot_state(true, false, None, false))
+            }
+            "devices" => WireReply::ok(self.snapshot_state(false, true, None, false)),
+            "registerDevice" => {
+                let Some(fp) = req.device_fingerprint.as_deref() else {
+                    return WireReply::err("Missing deviceFingerprint.");
+                };
+                let name = req.name.as_deref().unwrap_or("Remote Device");
+                let trusted = req.device_trusted.unwrap_or(false);
+                if trusted {
+                    if let Err(err) =
+                        self.require_verified_password(req.password.as_deref())
+                    {
+                        return WireReply::err(err);
+                    }
+                }
+                if let Err(err) = self.lock_authority().register_device(fp, name, trusted) {
+                    return WireReply::err(err.to_string());
+                }
+                WireReply::ok(self.snapshot_state(
+                    false,
+                    true,
+                    Some(DeviceOutcome::Changed),
+                    false,
+                ))
+            }
+            "trustDevice" | "revokeDeviceTrust" | "removeDevice" => {
+                if req.command == "trustDevice" {
+                    if let Err(err) =
+                        self.require_verified_password(req.password.as_deref())
+                    {
+                        return WireReply::err(err);
+                    }
+                } else if let Err(err) =
+                    self.verify_optional_local_password(req.password.as_deref())
+                {
+                    return WireReply::err(err);
+                }
+                let Some(fp) = req.device_fingerprint.as_deref() else {
+                    return WireReply::err("Missing deviceFingerprint.");
+                };
+                let outcome = {
+                    let mut auth = self.lock_authority();
+                    match req.command.as_str() {
+                        "trustDevice" => auth.trust_device(fp, true),
+                        "revokeDeviceTrust" => auth.trust_device(fp, false),
+                        "removeDevice" => auth.remove_device(fp),
+                        _ => unreachable!(),
+                    }
+                };
+                match outcome {
+                    Ok(out) => WireReply::ok(self.snapshot_state(false, true, Some(out), false)),
+                    Err(err) => WireReply::err(err.to_string()),
+                }
+            }
+            "setPublic" => {
+                let Some(enabled) = req.public_enabled else {
+                    return WireReply::err("Missing publicEnabled.");
+                };
+                if enabled {
+                    if let Err(err) =
+                        self.require_password_for_remote_exposure(req.password.as_deref())
+                    {
+                        return WireReply::err(err);
+                    }
+                } else if let Err(err) =
+                    self.verify_optional_local_password(req.password.as_deref())
+                {
+                    return WireReply::err(err);
+                }
+                self.preferences.public_enabled = enabled;
+                if let Err(err) = self.config.save_preferences(&self.preferences) {
+                    return WireReply::err(err.to_string());
+                }
+                WireReply::ok(self.snapshot_state(false, false, None, false))
+            }
+            "setPassword" => {
+                let Some(new_pwd) = req.new_password.as_deref() else {
+                    return WireReply::err("Missing newPassword.");
+                };
+                let res = {
+                    let mut auth = self.lock_authority();
+                    match req.password.as_deref().filter(|p| !p.is_empty()) {
+                        Some(cur) => auth.set_password(Some(cur), new_pwd),
+                        None => auth.set_password_local(new_pwd),
+                    }
+                };
+                if let Err(err) = res {
+                    return WireReply::err(err.to_string());
+                }
+                // Resetting or changing the host password must disconnect any active stream session.
+                if self.allow_shell_launch {
+                    let admin_port = self.config.derived_ports().admin;
+                    let _ = crate::stream_admin::close_active_app(Some(admin_port), None);
+                }
+                self.active_stream_count = 0;
+                WireReply::ok(self.snapshot_state(false, false, None, false))
+            }
+            "clearPassword" => {
+                {
+                    let mut auth = self.lock_authority();
+                    if let Err(err) = auth.clear_password(req.password.as_deref()) {
+                        return WireReply::err(err.to_string());
+                    }
+                    let _ = auth.disable_invite();
+                }
+                self.sync_invite_bridge();
+                if self.preferences.public_enabled {
+                    self.preferences.public_enabled = false;
+                    if let Err(err) = self.config.save_preferences(&self.preferences) {
+                        return WireReply::err(err.to_string());
+                    }
+                }
+                WireReply::ok(self.snapshot_state(false, false, None, false))
+            }
+            "setHostPort" => {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
+                    return WireReply::err(err);
+                }
+                let port = req.host_port.filter(|p| *p != 0);
+                if let Err(err) = self.config.set_configured_http_port(port) {
+                    return WireReply::err(err.to_string());
+                }
+                WireReply::ok(self.snapshot_state(false, false, None, false))
+            }
+            "setHostPref" => {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
+                    return WireReply::err(err);
+                }
+                let (Some(name), Some(value)) = (req.pref_name.as_deref(), req.pref_value) else {
+                    return WireReply::err("Missing prefName or prefValue.");
+                };
+                match name {
+                    "autoStart" => {
+                        if self.allow_registry_autostart {
+                            let cmd = autostart_command_line();
+                            if let Err(err) =
+                                set_windows_autostart(AUTOSTART_VALUE_NAME, value, &cmd)
+                            {
+                                return WireReply::err(format!(
+                                    "Failed to update Windows startup entry: {err}"
+                                ));
+                            }
+                        }
+                        self.preferences.auto_start = value;
+                    }
+                    "silentStart" => self.preferences.silent_start = value,
+                    "recoverWindows" => self.preferences.recover_windows = value,
+                    "sessionGuardian" => self.preferences.session_guardian = value,
+                    "exclusiveDisplay" => {
+                        self.preferences.exclusive_display = value;
+                    }
+                    "smartDisplay" => {
+                        self.preferences.smart_display = value;
+                        self.preferences.recover_windows = value;
+                    }
+                    "staticLowHz" => {
+                        self.preferences.static_low_hz = value;
+                    }
+                    other => return WireReply::err(format!("Unknown preference: {other}")),
+                }
+                if let Err(err) = self.config.save_preferences(&self.preferences) {
+                    return WireReply::err(err.to_string());
+                }
+                WireReply::ok(self.snapshot_state(false, false, None, false))
+            }
+            "enableInvite" => {
+                if let Err(err) =
+                    self.require_password_for_remote_exposure(req.password.as_deref())
+                {
+                    return WireReply::err(err);
+                }
+                let res = self.lock_authority().enable_invite();
+                match res {
+                    Ok(_) => {
+                        self.sync_invite_bridge();
+                        WireReply::ok(self.snapshot_state(false, false, None, false))
+                    }
+                    Err(err) => WireReply::err(err.to_string()),
+                }
+            }
+            "rotateInvite" => {
+                if let Err(err) =
+                    self.require_password_for_remote_exposure(req.password.as_deref())
+                {
+                    return WireReply::err(err);
+                }
+                let res = self.lock_authority().rotate_invite();
+                match res {
+                    Ok(_) => {
+                        self.sync_invite_bridge();
+                        WireReply::ok(self.snapshot_state(false, false, None, false))
+                    }
+                    Err(err) => WireReply::err(err.to_string()),
+                }
+            }
+            "disableInvite" => {
+                let res = self.lock_authority().disable_invite();
+                match res {
+                    Ok(()) => {
+                        self.sync_invite_bridge();
+                        WireReply::ok(self.snapshot_state(false, false, None, false))
+                    }
+                    Err(err) => WireReply::err(err.to_string()),
+                }
+            }
+            "setRendezvousServers" => {
+                let servers = req.rendezvous_servers.unwrap_or_default();
+                let res = self.lock_authority().set_rendezvous_servers(servers);
+                match res {
+                    Ok(_) => {
+                        self.sync_invite_bridge();
+                        WireReply::ok(self.snapshot_state(false, false, None, false))
+                    }
+                    Err(err) => WireReply::err(err.to_string()),
+                }
+            }
+            "createApproval" => {
+                let raw_label = req
+                    .approval_label
+                    .as_deref()
+                    .or(req.name.as_deref())
+                    .unwrap_or("Incoming Device Request");
+                let label = raw_label.trim();
+                if label.is_empty()
+                    || label.encode_utf16().count() > MAX_APPROVAL_LABEL_UTF16
+                    || label.chars().any(char::is_control)
+                {
+                    return WireReply::err(
+                        "Invalid approval label (must be 1..=140 UTF-16 code units without control characters).",
+                    );
+                }
+                self.lock_authority().set_pending_approval(label);
+                WireReply::ok(self.snapshot_state(false, false, None, false))
+            }
+            "approve" => {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
+                    return WireReply::err(err);
+                }
+                let Some(id_str) = req.approval.as_deref() else {
+                    return WireReply::err("Missing approval id.");
+                };
+                let Ok(id) = Uuid::parse_str(id_str) else {
+                    return WireReply::err("Invalid approval id.");
+                };
+                if !self.lock_authority().approve(id) {
+                    return WireReply::err("No matching pending approval.");
+                }
+                WireReply::ok(self.snapshot_state(false, false, None, false))
+            }
+            "rejectApproval" => {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
+                    return WireReply::err(err);
+                }
+                let Some(id_str) = req.approval.as_deref() else {
+                    return WireReply::err("Missing approval id.");
+                };
+                let Ok(id) = Uuid::parse_str(id_str) else {
+                    return WireReply::err("Invalid approval id.");
+                };
+                if !self.lock_authority().reject_approval(id) {
+                    return WireReply::err("No matching pending approval.");
+                }
+                WireReply::ok(self.snapshot_state(false, false, None, false))
+            }
+            "virtualDevices" => {
+                let vdev = self.virtual_devices.probe();
+                self.cached_vdev = vdev.clone();
+                let mut reply = WireReply::ok(self.snapshot_state(false, false, None, false));
+                reply.virtual_devices = Some(vdev);
+                reply
+            }
+            "sshKeys" => match self.ssh.list_keys() {
+                Ok(keys) => {
+                    let mut reply = WireReply::ok(self.snapshot_state(false, false, None, false));
+                    reply.ssh_keys = Some(keys);
+                    reply
+                }
+                Err(err) => WireReply::err(err.to_string()),
+            },
+            "addSshKey" => {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
+                    return WireReply::err(err);
+                }
+                let Some(key) = req.ssh_key.as_deref() else {
+                    return WireReply::err("Missing sshKey.");
+                };
+                if let Err(err) = self.ssh.add_key(key) {
+                    return WireReply::err(err.to_string());
+                }
+                match self.ssh.list_keys() {
+                    Ok(keys) => {
+                        let mut reply =
+                            WireReply::ok(self.snapshot_state(false, false, None, false));
+                        reply.ssh_keys = Some(keys);
+                        reply
+                    }
+                    Err(err) => WireReply::err(err.to_string()),
+                }
+            }
+            "removeSshKey" => {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
+                    return WireReply::err(err);
+                }
+                let Some(key) = req.ssh_key.as_deref() else {
+                    return WireReply::err("Missing sshKey.");
+                };
+                match self.ssh.remove_key(key) {
+                    Ok(true) => match self.ssh.list_keys() {
+                        Ok(keys) => {
+                            let mut reply =
+                                WireReply::ok(self.snapshot_state(false, false, None, false));
+                            reply.ssh_keys = Some(keys);
+                            reply
+                        }
+                        Err(err) => WireReply::err(err.to_string()),
+                    },
+                    Ok(false) => WireReply::err("SSH key not found."),
+                    Err(err) => WireReply::err(err.to_string()),
+                }
+            }
+            "fileTransferConfig" => match self.file_transfer.load_or_create() {
+                Ok(cfg) => {
+                    let staged = self.file_transfer.list_staged_files().unwrap_or_default();
+                    let mut reply = WireReply::ok(self.snapshot_state(false, false, None, false));
+                    reply.file_transfer = Some(RedactedFileTransferConfig::from(&cfg));
+                    reply.staged_files = Some(staged);
+                    reply
+                }
+                Err(err) => WireReply::err(err.to_string()),
+            },
+            "setFileInbox" => {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
+                    return WireReply::err(err);
+                }
+                let Some(dir) = req.file_inbox.as_deref() else {
+                    return WireReply::err("Missing fileInbox.");
+                };
+                match self.file_transfer.set_inbox_dir(&PathBuf::from(dir)) {
+                    Ok(cfg) => {
+                        self.preferences.file_inbox = cfg.inbox_dir.clone();
+                        let _ = self.config.save_preferences(&self.preferences);
+                        let mut reply =
+                            WireReply::ok(self.snapshot_state(false, false, None, false));
+                        reply.file_transfer = Some(RedactedFileTransferConfig::from(&cfg));
+                        reply
+                    }
+                    Err(err) => WireReply::err(err.to_string()),
+                }
+            }
+            "rotateFileToken" => {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
+                    return WireReply::err(err);
+                }
+                match self.file_transfer.rotate_token() {
+                    Ok(cfg) => {
+                        let mut reply =
+                            WireReply::ok(self.snapshot_state(false, false, None, false));
+                        reply.file_transfer = Some(RedactedFileTransferConfig::from(&cfg));
+                        reply
+                    }
+                    Err(err) => WireReply::err(err.to_string()),
+                }
+            }
+            "sendFiles" => {
+                let Some(paths) = req.send_files.as_ref().filter(|p| !p.is_empty()) else {
+                    return WireReply::err("Missing sendFiles.");
+                };
+                let mut sent_total = 0usize;
+                let mut staged_total = 0usize;
+                for raw in paths {
+                    let path = std::path::Path::new(raw);
+                    if !path.is_file() {
+                        return WireReply::err(format!("File not found: {}", path.display()));
+                    }
+                    let (sent, _errs) =
+                        send_file_to_paired_peers(&self.file_transfer, &self.config.root_dir, path);
+                    if sent > 0 {
+                        sent_total += 1;
+                    } else {
+                        match self.file_transfer.stage_file(path) {
+                            Ok(_) => staged_total += 1,
+                            Err(err) => return WireReply::err(err.to_string()),
+                        }
+                    }
+                }
+                WireReply::ok_with_message(
+                    self.snapshot_state(false, false, None, false),
+                    format!("Sent {sent_total} file(s), staged {staged_total} file(s)."),
+                )
+            }
+            "sendSharedText" => {
+                let Some(id_str) = req.shared_text_id.as_deref() else {
+                    return WireReply::err("Missing sharedTextId.");
+                };
+                let Ok(id) = Uuid::parse_str(id_str) else {
+                    return WireReply::err("Invalid sharedTextId.");
+                };
+                let text = match crate::shared_text::read_shared_text(id) {
+                    Ok(t) => t,
+                    Err(err) => return WireReply::err(err.to_string()),
+                };
+                let file_name = format!("piulink-shared-text-{}.txt", id.simple());
+                let (sent, _errs) = send_text_to_paired_peers(
+                    &self.file_transfer,
+                    &self.config.root_dir,
+                    &file_name,
+                    &text,
+                );
+                if sent > 0 {
+                    crate::shared_text::delete_shared_text(id);
+                    WireReply::ok_with_message(
+                        self.snapshot_state(false, false, None, false),
+                        format!("Sent shared text ({} bytes) to {sent} peer(s).", text.len()),
+                    )
+                } else {
+                    WireReply::ok_with_message(
+                        self.snapshot_state(false, false, None, false),
+                        format!(
+                            "Loaded shared text ({} bytes); retained until a paired peer is available.",
+                            text.len()
+                        ),
+                    )
+                }
+            }
+            "diagnostics" => {
+                let snapshot = HostDiagnosticsService::new(self.config.clone()).check();
+                let mut reply = WireReply::ok(self.snapshot_state(false, false, None, false));
+                reply.diagnostics = Some(snapshot);
+                reply
+            }
+            "hostAction" => {
+                let action = req.action_name.as_deref().unwrap_or_default();
+                let is_privileged = matches!(
+                    action,
+                    "enableSsh"
+                        | "disableSsh"
+                        | "disableVdd"
+                        | "wingetVdd"
+                        | "openHostConsole"
+                        | "createVdd"
+                        | "installMic"
+                        | "endStream"
+                        | "disconnectStream"
+                        | "repairDesktop"
+                        | "recoverWindows"
+                        | "shutdown"
+                        | "exit"
+                );
+                if is_privileged {
+                    if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
+                        return WireReply::err(err);
+                    }
+                }
+                match action {
+                    "refreshStatus" => {
+                        self.refresh_probes();
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            "Host status refreshed.",
+                        )
+                    }
+                    "repairDesktop" => match self.recovery.repair_desktop() {
+                        Ok(report) => WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            report.message,
+                        ),
+                        Err(err) => WireReply::err(err.to_string()),
+                    },
+                    "recoverWindows" => {
+                        let report = match self.recovery.repair_desktop() {
+                            Ok(report) => report,
+                            Err(err) => return WireReply::err(err.to_string()),
+                        };
+                        let msg = if self.allow_shell_launch && !report.had_pending_journal {
+                            let moved = crate::display_topology::gather_windows_to_primary();
+                            format!("Recovered {moved} window(s) onto the primary display.")
+                        } else {
+                            report.message
+                        };
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            msg,
+                        )
+                    }
+                    "endStream" | "disconnectStream" => {
+                        let msg = if self.allow_shell_launch {
+                            let admin_port = self.config.derived_ports().admin;
+                            match crate::stream_admin::close_active_app(Some(admin_port), None) {
+                                Ok(_) => {
+                                    self.active_stream_count = 0;
+                                    "Streaming session disconnected.".to_string()
+                                }
+                                Err(err) => {
+                                    self.active_stream_count =
+                                        crate::stream_admin::get_stream_state_on_port(
+                                            admin_port, None,
+                                        )
+                                        .map(|s| s.active_streams)
+                                        .unwrap_or(0);
+                                    if self.active_stream_count == 0 {
+                                        "No active streaming session to disconnect.".to_string()
+                                    } else {
+                                        return WireReply::err(format!(
+                                            "Failed to disconnect streaming session: {err}"
+                                        ));
+                                    }
+                                }
+                            }
+                        } else {
+                            self.active_stream_count = 0;
+                            "Streaming session disconnected.".to_string()
+                        };
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            msg,
+                        )
+                    }
+                    "createVdd" => {
+                        self.preferences.exclusive_display = true;
+                        let _ = self.config.save_preferences(&self.preferences);
+                        if self.allow_shell_launch {
+                            let req_id = Uuid::new_v4().to_string();
+                            let owner = self.lock_authority().host_fingerprint().to_string();
+                            let enabled_via_service =
+                                crate::stream_admin::virtual_display_enable(None, &req_id, &owner)
+                                    .is_ok_and(|s| s.enabled);
+                            if !enabled_via_service {
+                                if let Err(err) =
+                                    crate::virtual_devices::set_vdd_enabled_elevated(true)
+                                {
+                                    self.cached_vdev = self.virtual_devices.probe();
+                                    return WireReply::err(format!(
+                                        "Failed to enable virtual display: {err}"
+                                    ));
+                                }
+                            }
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "Virtual display enabled (live status: {}).",
+                                    self.cached_vdev.vdd_status
+                                ),
+                            )
+                        } else {
+                            self.cached_vdev = self.virtual_devices.probe();
+                            let msg = if self.cached_vdev.vdd_installed {
+                                format!(
+                                    "Virtual display driver detected; toggling active state requires elevated driver control (live status: {}).",
+                                    self.cached_vdev.vdd_status
+                                )
+                            } else {
+                                format!(
+                                    "Virtual display driver is not installed; install MttVDD first (live status: {}).",
+                                    self.cached_vdev.vdd_status
+                                )
+                            };
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                msg,
+                            )
+                        }
+                    }
+                    "disableVdd" => {
+                        self.preferences.exclusive_display = false;
+                        let _ = self.config.save_preferences(&self.preferences);
+                        if self.allow_shell_launch {
+                            let disabled_via_service =
+                                crate::stream_admin::virtual_display_disable(None)
+                                    .is_ok_and(|s| !s.enabled);
+                            if !disabled_via_service {
+                                if let Err(err) =
+                                    crate::virtual_devices::set_vdd_enabled_elevated(false)
+                                {
+                                    self.cached_vdev = self.virtual_devices.probe();
+                                    return WireReply::err(format!(
+                                        "Failed to disable virtual display: {err}"
+                                    ));
+                                }
+                            }
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "Virtual display disabled (live status: {}).",
+                                    self.cached_vdev.vdd_status
+                                ),
+                            )
+                        } else {
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "Virtual display preference disabled (live status: {}).",
+                                    self.cached_vdev.vdd_status
+                                ),
+                            )
+                        }
+                    }
+                    "wingetVdd" => {
+                        if self.allow_shell_launch {
+                            if let Err(err) = crate::virtual_devices::install_vdd_from_winget() {
+                                self.cached_vdev = self.virtual_devices.probe();
+                                return WireReply::err(format!(
+                                    "WinGet virtual display install failed: {err}"
+                                ));
+                            }
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "Virtual display driver installed via WinGet (live status: {}).",
+                                    self.cached_vdev.vdd_status
+                                ),
+                            )
+                        } else {
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "winget install MikeTheTech.VirtualDisplayDriver (live status: {})",
+                                    self.cached_vdev.vdd_status
+                                ),
+                            )
+                        }
+                    }
+                    "openVddReleases" => {
+                        if self.allow_shell_launch {
+                            if let Err(err) = launch_shell_target(VIRTUAL_DISPLAY_DRIVER_RELEASES) {
+                                return WireReply::err(format!(
+                                    "Failed to open VDD releases URL: {err}"
+                                ));
+                            }
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            VIRTUAL_DISPLAY_DRIVER_RELEASES,
+                        )
+                    }
+                    "installMic" => {
+                        if self.allow_shell_launch {
+                            let direct = self
+                                .virtual_devices
+                                .dispatch_flag_with_os("--msi-install-microphone", true);
+                            if let Err(first_err) = direct {
+                                let elevated = std::env::current_exe().ok().and_then(|exe| {
+                                    crate::virtual_devices::run_elevated_executable(
+                                        &exe,
+                                        "--msi-install-microphone",
+                                        exe.parent(),
+                                        true,
+                                    )
+                                    .ok()
+                                });
+                                if elevated != Some(0) {
+                                    self.cached_vdev = self.virtual_devices.probe();
+                                    return WireReply::err(format!(
+                                        "Virtual microphone installation failed: {first_err}"
+                                    ));
+                                }
+                            }
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "Virtual microphone setup completed (live status: {}).",
+                                    self.cached_vdev.mic_status
+                                ),
+                            )
+                        } else {
+                            let _ = self
+                                .virtual_devices
+                                .dispatch_flag("--msi-install-microphone");
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "Virtual microphone setup requires elevated driver installation (live status: {}).",
+                                    self.cached_vdev.mic_status
+                                ),
+                            )
+                        }
+                    }
+                    "openSoundSettings" => {
+                        if self.allow_shell_launch {
+                            if let Err(err) = launch_shell_target("ms-settings:sound") {
+                                return WireReply::err(format!(
+                                    "Failed to open Windows Sound settings: {err}"
+                                ));
+                            }
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            "ms-settings:sound",
+                        )
+                    }
+                    "enableSsh" => {
+                        if self.allow_shell_launch {
+                            if let Err(err) = crate::ssh::set_openssh_enabled(true) {
+                                self.cached_ssh = self.ssh.probe_status();
+                                return WireReply::err(format!(
+                                    "Failed to enable OpenSSH Server: {err}"
+                                ));
+                            }
+                            self.cached_ssh = self.ssh.probe_status();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!("OpenSSH Server enabled (live status: {}).", self.cached_ssh.status),
+                            )
+                        } else {
+                            self.cached_ssh = self.ssh.probe_status();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "OpenSSH service control requires elevated SCM privileges (live status: {}).",
+                                    self.cached_ssh.status
+                                ),
+                            )
+                        }
+                    }
+                    "disableSsh" => {
+                        if self.allow_shell_launch {
+                            if let Err(err) = crate::ssh::set_openssh_enabled(false) {
+                                self.cached_ssh = self.ssh.probe_status();
+                                return WireReply::err(format!(
+                                    "Failed to disable OpenSSH Server: {err}"
+                                ));
+                            }
+                            self.cached_ssh = self.ssh.probe_status();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!("OpenSSH Server disabled (live status: {}).", self.cached_ssh.status),
+                            )
+                        } else {
+                            self.cached_ssh = self.ssh.probe_status();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "OpenSSH service control requires elevated SCM privileges (live status: {}).",
+                                    self.cached_ssh.status
+                                ),
+                            )
+                        }
+                    }
+                    "openWebAccess" => {
+                        let url = format!(
+                            "http://127.0.0.1:{}",
+                            self.config.get_configured_http_port()
+                        );
+                        if self.allow_shell_launch {
+                            if let Err(err) = launch_shell_target(&url) {
+                                return WireReply::err(format!("Failed to open Web Access: {err}"));
+                            }
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            url,
+                        )
+                    }
+                    "openSendFiles" => {
+                        if self.allow_shell_launch {
+                            let ft = self.file_transfer.clone();
+                            let root_dir = self.config.root_dir.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("piulink-send-files-dialog".to_string())
+                                .spawn(move || {
+                                    if let Ok(paths) = pick_files_to_send_dialog() {
+                                        for path in paths {
+                                            let (sent, _errs) =
+                                                send_file_to_paired_peers(&ft, &root_dir, &path);
+                                            if sent == 0 {
+                                                let _ = ft.stage_file(&path);
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            "Send files dialog opened.",
+                        )
+                    }
+                    "openInbox" => {
+                        let inbox = PathBuf::from(&self.preferences.file_inbox);
+                        let _ = std::fs::create_dir_all(&inbox);
+                        let inbox_str = inbox.to_string_lossy().to_string();
+                        if self.allow_shell_launch {
+                            if let Err(err) = launch_shell_target(&inbox_str) {
+                                return WireReply::err(format!(
+                                    "Failed to open inbox folder: {err}"
+                                ));
+                            }
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            inbox_str,
+                        )
+                    }
+                    "openHostLogs" => {
+                        let logs_dir = self.config.root_dir.join("logs");
+                        let _ = std::fs::create_dir_all(&logs_dir);
+                        let logs_str = logs_dir.to_string_lossy().to_string();
+                        if self.allow_shell_launch {
+                            if let Err(err) = launch_shell_target(&logs_str) {
+                                return WireReply::err(format!(
+                                    "Failed to open host logs folder: {err}"
+                                ));
+                            }
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            logs_str,
+                        )
+                    }
+                    "openHostConsole" => {
+                        self.open_console_requested.store(true, Ordering::SeqCst);
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            "Host status console signaled.",
+                        )
+                    }
+                    "shutdown" | "exit" => {
+                        self.shutdown_requested.store(true, Ordering::SeqCst);
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            "Host shutdown requested.",
+                        )
+                    }
+                    other => WireReply::err(format!("Unsupported hostAction: {other}")),
+                }
+            }
+            "exit" => {
+                if let Err(err) = self.verify_optional_local_password(req.password.as_deref()) {
+                    return WireReply::err(err);
+                }
+                self.shutdown_requested.store(true, Ordering::SeqCst);
+                WireReply::ok(self.snapshot_state(false, false, None, false))
+            }
+            other => WireReply::err(format!("Unknown command: {other}")),
+        }
+    }
+}
