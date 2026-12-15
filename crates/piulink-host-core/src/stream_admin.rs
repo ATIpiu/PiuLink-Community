@@ -434,6 +434,31 @@ pub fn live_video_mode(
     Ok((aw, ah, af))
 }
 
+/// Pauses (or clears when `hold_ms == 0`) automatic capture reopen on `piulink-stream-host`
+/// during an intentional display topology transition so DXGI churn does not trigger
+/// redundant WGC/NVENC rebuilds or premature session termination.
+pub fn live_topology_hold(
+    expected_spki_upper: Option<&str>,
+    session_id: &str,
+    peer_fp_upper: &str,
+    hold_ms: u32,
+) -> Result<()> {
+    let auth_header = auth_header_from_credentials()?;
+    let _ = post_admin_json_response(
+        STREAM_ADMIN_PORT,
+        expected_spki_upper,
+        &auth_header,
+        "/api/piulink/prepared",
+        &serde_json::json!({
+            "requestId": session_id.to_ascii_lowercase(),
+            "owner": peer_fp_upper.to_ascii_lowercase(),
+            "action": "topology-hold",
+            "holdMs": hold_ms,
+        }),
+    )?;
+    Ok(())
+}
+
 /// Switches the live capture output on `piulink-stream-host` (`48990`).
 pub fn live_switch_capture(
     expected_spki_upper: Option<&str>,

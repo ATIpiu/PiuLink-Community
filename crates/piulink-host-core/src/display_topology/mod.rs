@@ -43,8 +43,9 @@ pub use selection::{
 };
 pub use super_screen::{
     enter_super_screen, enter_super_screen_with_preexisting, exit_super_screen,
-    finalize_physical_return, prepare_physical_return, should_teardown_virtual_on_super_screen_exit,
-    snapshot_physical_recovery_if_missing, teardown_virtual_display,
+    finalize_physical_return, prepare_physical_return, prepare_physical_return_ex,
+    should_teardown_virtual_on_super_screen_exit, snapshot_physical_recovery_if_missing,
+    teardown_virtual_display,
 };
 pub use types::{
     DesktopModeSnapshot, DisplayScaleInfo, DisplaySelectionOutcome, DisplaySelectionRequest,

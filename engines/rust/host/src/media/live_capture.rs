@@ -17,6 +17,7 @@ pub(crate) struct LiveCapture {
     opened: Mutex<Option<Opened>>,
     changes: mpsc::SyncSender<Change>,
     changing: Mutex<()>,
+    topology_hold_until: Mutex<Option<Instant>>,
 }
 
 pub(crate) enum Change {
@@ -44,9 +45,37 @@ impl LiveCapture {
                 opened: Mutex::new(None),
                 changes,
                 changing: Mutex::new(()),
+                topology_hold_until: Mutex::new(None),
             }),
             receive,
         )
+    }
+
+    pub fn set_topology_hold(&self, duration: Option<Duration>) {
+        let until = duration
+            .filter(|d| !d.is_zero())
+            .map(|d| Instant::now() + d.min(Duration::from_secs(8)));
+        *self.topology_hold_until.lock().unwrap() = until;
+    }
+
+    pub fn clear_topology_hold(&self) -> bool {
+        self.topology_hold_until
+            .lock()
+            .unwrap()
+            .take()
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn topology_hold_active(&self) -> bool {
+        let mut guard = self.topology_hold_until.lock().unwrap();
+        match *guard {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                *guard = None;
+                false
+            }
+            None => false,
+        }
     }
 
     pub(super) fn initialized(
@@ -155,13 +184,14 @@ impl LiveCapture {
             "invalid encoder dimensions"
         );
         ensure!(fps == 0 || (15..=240).contains(&fps), "invalid encoder frame rate");
+        let was_held = self.clear_topology_hold();
         let _change = self.lock_change(Duration::from_secs(4))?;
         let mut opened = self.current_within(Duration::from_secs(3))?;
         let output_changed = opened.output.as_deref() != Some(output);
         let size_changed = width > 0 && height > 0
             && (opened.mode.width != width || opened.mode.height != height);
         let fps_changed = fps > 0 && opened.mode.fps != fps;
-        if output_changed || size_changed || fps_changed {
+        if was_held || output_changed || size_changed || fps_changed {
             opened.output = Some(output.to_owned());
             if width > 0 && height > 0 {
                 opened.mode.width = width;
@@ -210,6 +240,9 @@ impl LiveCapture {
     }
 
     pub(super) fn recover(&self, deadline: Instant, display_changed: bool) -> Result<()> {
+        if self.topology_hold_active() {
+            return Ok(());
+        }
         let _change = self
             .changing
             .try_lock()

@@ -795,6 +795,19 @@ fn handle<R: BufRead>(
             })?;
             return Ok((200, json!({"status":true,"width":width,"height":height,"fps":fps})).into());
         }
+        if obj["action"] == "topology-hold" {
+            let id = get("requestId")?;
+            let hold_ms = obj
+                .get("holdMs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(6000)
+                .min(8000);
+            host.sessions.with_live_capture(id, &owner, |live| {
+                live.set_topology_hold((hold_ms > 0).then(|| std::time::Duration::from_millis(hold_ms)));
+                Ok(())
+            })?;
+            return Ok((200, json!({"status": true})).into());
+        }
         if obj["action"] == "capture" {
             let id = get("requestId")?;
             let output = get("output")?;

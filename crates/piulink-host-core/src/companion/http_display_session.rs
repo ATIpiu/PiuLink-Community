@@ -493,6 +493,10 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 *ctx.super_screen_virtual_preexisting
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = virtual_was_preexisting;
+                let hold_active = peer_fp.is_some_and(|fp| {
+                    crate::stream_admin::live_topology_hold(host_fp, &cmd.session_id, fp, 7000)
+                        .is_ok()
+                });
                 let admin_enabled = peer_fp.is_some_and(|fp| {
                     crate::stream_admin::virtual_display_enable(
                         host_fp,
@@ -515,58 +519,59 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 }
                 // Wait briefly for Windows to attach the newly enabled MttVDD virtual display.
                 if vdd_enable_attempted_ok && !has_available_mttvdd_target() {
-                    for _ in 0..40 {
-                        std::thread::sleep(Duration::from_millis(50));
+                    for _ in 0..50 {
+                        std::thread::sleep(Duration::from_millis(40));
                         if has_available_mttvdd_target() {
                             break;
                         }
                     }
                 }
-                // 3-step zero-disconnect Enter Super Screen:
-                // 1. Activate MttVDD in CCD WHILE keeping physical monitors alive so DXGI sees it.
-                // 2. Live hot-switch capture onto MttVDD FIRST (zero capture loss).
-                // 3. ONLY AFTER capture is on MttVDD, turn off physical monitors exclusively.
-                if has_available_mttvdd_target() {
-                    let _ = crate::display_topology::activate_virtual_display_keeping_physical();
-                }
+                // When stream host supports `topology-hold`, it pauses old-output recovery while
+                // we switch directly to exclusive MttVDD + target mode, so we only open WGC+NVENC
+                // ONCE instead of 4-5 times. Fall back to 3-step extend-first for older stream hosts.
                 let mut pre_switched_id: Option<String> = None;
-                if let Some(fp) = peer_fp {
-                    let pre_displays = enumerate_displays();
-                    let pre_virt = pre_displays
-                        .iter()
-                        .find(|d| {
-                            d.is_virtual && {
-                                let lower = d.name.to_ascii_lowercase();
-                                !lower.contains("gameviewer")
-                                    && !lower.contains("mumu")
-                                    && (lower.contains("piulink")
-                                        || lower.contains("mttvdd")
-                                        || lower.contains("mtt1337")
-                                        || lower.contains("vdd by mtt")
-                                        || lower.contains("virtual display"))
-                            }
-                        })
-                        .or_else(|| {
-                            pre_displays.iter().find(|d| {
-                                d.is_virtual
-                                    && !d.name.to_ascii_lowercase().contains("gameviewer")
-                                    && !d.name.to_ascii_lowercase().contains("mumu")
+                if !hold_active {
+                    if has_available_mttvdd_target() {
+                        let _ = crate::display_topology::activate_virtual_display_keeping_physical();
+                    }
+                    if let Some(fp) = peer_fp {
+                        let pre_displays = enumerate_displays();
+                        let pre_virt = pre_displays
+                            .iter()
+                            .find(|d| {
+                                d.is_virtual && {
+                                    let lower = d.name.to_ascii_lowercase();
+                                    !lower.contains("gameviewer")
+                                        && !lower.contains("mumu")
+                                        && (lower.contains("piulink")
+                                            || lower.contains("mttvdd")
+                                            || lower.contains("mtt1337")
+                                            || lower.contains("vdd by mtt")
+                                            || lower.contains("virtual display"))
+                                }
                             })
-                        });
-                    if let Some(pre_virt) = pre_virt {
-                        let pre_mode = match (cmd.width, cmd.height) {
-                            (Some(w), Some(h)) => Some((w, h, cmd.fps.unwrap_or(pre_virt.refresh_rate.max(60)))),
-                            _ => None,
-                        };
-                        if let Ok(v) = live_switch_capture_with_retry(
-                            host_fp,
-                            &cmd.session_id,
-                            fp,
-                            &pre_virt.device_id,
-                            pre_mode,
-                        ) {
-                            encoded_video = Some(v);
-                            pre_switched_id = Some(pre_virt.device_id.clone());
+                            .or_else(|| {
+                                pre_displays.iter().find(|d| {
+                                    d.is_virtual
+                                        && !d.name.to_ascii_lowercase().contains("gameviewer")
+                                        && !d.name.to_ascii_lowercase().contains("mumu")
+                                })
+                            });
+                        if let Some(pre_virt) = pre_virt {
+                            let pre_mode = match (cmd.width, cmd.height) {
+                                (Some(w), Some(h)) => Some((w, h, cmd.fps.unwrap_or(pre_virt.refresh_rate.max(60)))),
+                                _ => None,
+                            };
+                            if let Ok(v) = live_switch_capture_with_retry(
+                                host_fp,
+                                &cmd.session_id,
+                                fp,
+                                &pre_virt.device_id,
+                                pre_mode,
+                            ) {
+                                encoded_video = Some(v);
+                                pre_switched_id = Some(pre_virt.device_id.clone());
+                            }
                         }
                     }
                 }
@@ -634,6 +639,16 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         }
                     }
                     Err(err) => {
+                        if hold_active {
+                            if let Some(fp) = peer_fp {
+                                let _ = crate::stream_admin::live_topology_hold(
+                                    host_fp,
+                                    &cmd.session_id,
+                                    fp,
+                                    0,
+                                );
+                            }
+                        }
                         return write_json_response(
                             reader.into_inner(),
                             409,
@@ -651,14 +666,25 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     .super_screen_virtual_preexisting
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                // 3-step zero-disconnect order:
-                // 1. Activate physical display(s) WHILE keeping virtual display alive; pick physical target.
-                match prepare_physical_return(
+                let teardown_virtual = should_teardown_virtual_on_super_screen_exit(
+                    virtual_was_preexisting,
+                    pending_before_exit.as_ref(),
+                );
+                let hold_active = peer_fp.is_some_and(|fp| {
+                    crate::stream_admin::live_topology_hold(host_fp, &cmd.session_id, fp, 7000)
+                        .is_ok()
+                });
+                // When `topology-hold` is active and we are tearing down the virtual display,
+                // wake physical displays + detach virtual in ONE atomic SetDisplayConfig call
+                // so capture rebuilds ONCE instead of twice.
+                let detach_now = hold_active && teardown_virtual;
+                match crate::display_topology::prepare_physical_return_ex(
                     cmd.key.as_deref(),
                     cmd.width,
                     cmd.height,
                     cmd.fps,
                     ctx.recovery.as_ref(),
+                    detach_now,
                 ) {
                     Ok(mut outcome) => {
                         if let (Some(w), Some(h)) = (cmd.width, cmd.height) {
@@ -728,18 +754,16 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                             .cloned();
                         active_override =
                             Some((outcome.width, outcome.height, outcome.fps));
-                        let teardown_virtual = should_teardown_virtual_on_super_screen_exit(
-                            virtual_was_preexisting,
-                            pending_before_exit.as_ref(),
-                        );
                         if teardown_virtual {
                             *ctx.virtual_extension_active
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner()) = false;
-                            // Detach virtual path from CCD synchronously so the HTTP response
-                            // immediately reflects physical-only displays, then disable the PnP
-                            // virtual display driver and settle saved modes asynchronously.
-                            let _ = crate::display_topology::restore_available_physical_displays();
+                            if !detach_now {
+                                // Detach virtual path from CCD synchronously so the HTTP response
+                                // immediately reflects physical-only displays, then disable the PnP
+                                // virtual display driver and settle saved modes asynchronously.
+                                let _ = crate::display_topology::restore_available_physical_displays();
+                            }
                         }
                         let bg_host_fp = ctx.host_fingerprint.clone();
                         let bg_exclusive = ctx.exclusive_display.clone();

@@ -204,8 +204,26 @@ pub fn prepare_physical_return(
     fps: Option<u32>,
     journal: Option<&DisplayRecoveryJournal>,
 ) -> Result<SuperScreenOutcome> {
+    prepare_physical_return_ex(target_physical_id, width, height, fps, journal, false)
+}
+
+/// Same as [`prepare_physical_return`], with `detach_virtual_now = true` when the stream host
+/// is holding capture during the topology transition so physical restore + virtual detach
+/// happen in a single atomic `SetDisplayConfig` call (1 capture rebuild instead of 2).
+pub fn prepare_physical_return_ex(
+    target_physical_id: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+    journal: Option<&DisplayRecoveryJournal>,
+    detach_virtual_now: bool,
+) -> Result<SuperScreenOutcome> {
     let pending = journal.and_then(|j| j.load_pending());
-    let _ = activate_physical_displays_keeping_virtual();
+    if detach_virtual_now {
+        let _ = restore_available_physical_displays();
+    } else {
+        let _ = activate_physical_displays_keeping_virtual();
+    }
 
     let mut displays = enumerate_displays();
     if !displays.iter().any(|d| !d.is_virtual) {

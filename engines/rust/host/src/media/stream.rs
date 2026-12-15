@@ -438,7 +438,9 @@ pub fn stream(
                 last_sent_cursor_shape = None;
             }
             if capture_generation != display_generation {
-                capture_recovery.schedule(&live, Instant::now() + Duration::from_secs(8), true)?;
+                if !live.topology_hold_active() {
+                    capture_recovery.schedule(&live, Instant::now() + Duration::from_secs(8), true)?;
+                }
                 drop(generation_guard);
                 loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
                 continue;
@@ -503,39 +505,47 @@ pub fn stream(
                     continue;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    let wait = Duration::from_secs(if secure_desktop_active() { 15 } else { 8 });
-                    let deadline = received_frame + wait;
-                    if !first_sent || capture.output_id.is_none() {
-                        ensure!(Instant::now() < deadline, "desktop capture did not recover");
-                        refresh.request(mode, capture);
+                    if live.topology_hold_active() {
+                        received_frame = Instant::now();
                     } else {
-                        capture_recovery.schedule(&live, deadline, false)?;
+                        let wait = Duration::from_secs(if secure_desktop_active() { 15 } else { 8 });
+                        let deadline = received_frame + wait;
+                        if !first_sent || capture.output_id.is_none() {
+                            ensure!(Instant::now() < deadline, "desktop capture did not recover");
+                            refresh.request(mode, capture);
+                        } else {
+                            capture_recovery.schedule(&live, deadline, false)?;
+                        }
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    // WGC may emit nothing on a completely stationary desktop.
-                    // Obtain a fresh keyframe before the client's video timeout.
-                    if capture.rate_request.is_none()
-                        && received_frame.elapsed() >= Duration::from_secs(3)
-                    {
-                        if capture.native_rate() && !stall_idr_requested {
-                            if let Some(pipe) = capture.child.stdin_mut() {
-                                refresh.request_native_idr(pipe);
-                                stall_idr_requested = true;
-                            } else {
+                    if live.topology_hold_active() {
+                        received_frame = Instant::now();
+                    } else {
+                        // WGC may emit nothing on a completely stationary desktop.
+                        // Obtain a fresh keyframe before the client's video timeout.
+                        if capture.rate_request.is_none()
+                            && received_frame.elapsed() >= Duration::from_secs(3)
+                        {
+                            if capture.native_rate() && !stall_idr_requested {
+                                if let Some(pipe) = capture.child.stdin_mut() {
+                                    refresh.request_native_idr(pipe);
+                                    stall_idr_requested = true;
+                                } else {
+                                    refresh.request(mode, capture);
+                                }
+                            } else if !stall_idr_requested
+                                || received_frame.elapsed() >= Duration::from_secs(5)
+                            {
                                 refresh.request(mode, capture);
                             }
-                        } else if !stall_idr_requested
-                            || received_frame.elapsed() >= Duration::from_secs(5)
-                        {
-                            refresh.request(mode, capture);
                         }
+                        let timeout = Duration::from_secs(if secure_desktop_active() { 15 } else { 10 });
+                        ensure!(
+                            received_frame.elapsed() < timeout,
+                            "desktop capture timed out"
+                        );
                     }
-                    let timeout = Duration::from_secs(if secure_desktop_active() { 15 } else { 10 });
-                    ensure!(
-                        received_frame.elapsed() < timeout,
-                        "desktop capture timed out"
-                    );
                 }
             }
         }
