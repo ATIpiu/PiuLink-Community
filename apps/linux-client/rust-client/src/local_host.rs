@@ -324,3 +324,56 @@ pub fn local_host_set_peer_trust(fingerprint: &str, trusted: bool) -> Result<ser
     let verb = if trusted { "trust" } else { "untrust" };
     run_host_cli(&["peers", verb, fingerprint])
 }
+
+/// Returns `true` if `raw_target` points to this Linux machine itself (localhost,
+/// loopback, unspecified, or any local interface IPv4/IPv6).
+pub fn is_self_host_address(raw_target: &str) -> bool {
+    if cfg!(test) || std::env::var("PIULINK_ALLOW_SELF_CONNECT").as_deref() == Ok("1") {
+        return false;
+    }
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        return false;
+    }
+    let host_part = if trimmed.starts_with('[') {
+        trimmed
+            .split(']')
+            .next()
+            .unwrap_or(trimmed)
+            .trim_start_matches('[')
+    } else if trimmed.matches(':').count() == 1 {
+        trimmed.rsplit_once(':').map(|(h, _)| h).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let host_no_zone = host_part.split('%').next().unwrap_or(host_part);
+    if host_no_zone.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Ok(ip) = host_no_zone.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    if let Ok(out) = Command::new("ip").args(["-o", "addr", "show"]).output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            while let Some(tok) = it.next() {
+                if tok == "inet" || tok == "inet6" {
+                    if let Some(cidr) = it.next() {
+                        let bare = cidr.split('/').next().unwrap_or(cidr);
+                        if bare.parse::<std::net::IpAddr>().ok() == Some(ip) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}

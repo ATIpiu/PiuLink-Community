@@ -28,6 +28,7 @@ struct Interface {
 pub(super) fn discover(cancelled: &AtomicBool) -> Result<Vec<Device>, String> {
     let interfaces =
         ipv4_interfaces().map_err(|error| format!("无法读取本机网络接口（{error}）。"))?;
+    let self_uid = local_host_uniqueid();
     let addresses = candidates(&interfaces);
     let scan_port = configured_default_port();
     let agent = direct_http(Duration::from_millis(450));
@@ -76,13 +77,74 @@ pub(super) fn discover(cancelled: &AtomicBool) -> Result<Vec<Device>, String> {
     let mut devices = Vec::with_capacity(entries.len());
     for (unique_id, device) in entries {
         if let Some(id) = unique_id.map(|id| id.to_ascii_lowercase()) {
+            if self_uid.as_deref() == Some(id.as_str()) {
+                continue;
+            }
             if !seen_hosts.insert(id) {
                 continue;
             }
         }
+        if is_self_host_address(&device.address) {
+            continue;
+        }
         devices.push(device);
     }
     Ok(devices)
+}
+
+fn local_host_uniqueid() -> Option<String> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    let path = std::path::PathBuf::from(base)
+        .join("PiuLink")
+        .join("RustHost")
+        .join("state.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("root")
+        .and_then(|r| r.get("uniqueid"))
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn is_self_host_address(raw_target: &str) -> bool {
+    if cfg!(test) || std::env::var("PIULINK_ALLOW_SELF_CONNECT").as_deref() == Ok("1") {
+        return false;
+    }
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        return false;
+    }
+    let host_part = if trimmed.starts_with('[') {
+        trimmed
+            .split(']')
+            .next()
+            .unwrap_or(trimmed)
+            .trim_start_matches('[')
+    } else if trimmed.matches(':').count() == 1 {
+        trimmed.rsplit_once(':').map(|(h, _)| h).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let host_no_zone = host_part.split('%').next().unwrap_or(host_part);
+    if host_no_zone.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Ok(ip) = host_no_zone.parse::<IpAddr>() else {
+        return false;
+    };
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => ipv4_interfaces()
+            .map(|ifaces| ifaces.iter().any(|i| i.address == v4))
+            .unwrap_or(false),
+        IpAddr::V6(_) => false,
+    }
 }
 
 fn candidates(interfaces: &[Interface]) -> Vec<Ipv4Addr> {

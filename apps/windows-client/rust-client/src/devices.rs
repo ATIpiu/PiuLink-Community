@@ -539,6 +539,9 @@ fn save_device(name: &str, input: &str, cancelled: &AtomicBool) -> Result<Reply,
     } else {
         Endpoint::parse(input)?
     };
+    if network::is_self_host_address(&endpoint.host) {
+        return Err(SaveError::Other("不能连接本机作为远程主机。".into()));
+    }
     store_device(name, &endpoint, link, cancelled).map_err(Into::into)
 }
 
@@ -636,6 +639,9 @@ pub(crate) fn edit(
             .map_err(|_| repository::MISSING.to_owned())?;
         let name = validate_name(name)?;
         let raw_address = address.trim();
+        if network::is_self_host_address(raw_address) {
+            return Err("不能连接本机作为远程主机。".into());
+        }
         Repository::local()?.mutate(cancelled, |profiles| {
             edit_profile(profiles, id, name, raw_address).map(Reply::Saved)
         })

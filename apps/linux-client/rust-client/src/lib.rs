@@ -391,6 +391,9 @@ pub fn authorize_and_connect_host_with_options(
         .preferred_address()
         .map(str::to_owned)
         .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no reachable address"))?;
+    if local_host::is_self_host_address(&host) {
+        anyhow::bail!("不能连接本机作为远程主机。");
+    }
     let probe_timeout = timeout.min(Duration::from_secs(8));
     let probe = probe_companion_fingerprint(&host, companion_port, probe_timeout)?;
 

@@ -357,6 +357,9 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             if name.is_empty() || address.is_empty() {
                 anyhow::bail!("host name and address are required");
             }
+            if local_host::is_self_host_address(address) {
+                anyhow::bail!("不能连接本机作为远程主机。");
+            }
             let uuid = body["uuid"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -503,6 +506,9 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let host = rec
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("host has no address"))?;
+            if local_host::is_self_host_address(host) {
+                anyhow::bail!("不能连接本机作为远程主机。");
+            }
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
             let apps = gamestream::fetch_app_list(
                 host,
@@ -523,6 +529,9 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let host = rec
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("host has no address"))?;
+            if local_host::is_self_host_address(host) {
+                anyhow::bail!("不能连接本机作为远程主机。");
+            }
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
             let inv = companion::fetch_companion_displays_mtls(
                 host,
@@ -550,6 +559,9 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let host = rec
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("host has no address"))?;
+            if local_host::is_self_host_address(host) {
+                anyhow::bail!("不能连接本机作为远程主机。");
+            }
             let prefs = load_prefs(&state.paths)?;
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
             let prepared_id =

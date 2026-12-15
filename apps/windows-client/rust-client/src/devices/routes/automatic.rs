@@ -69,6 +69,9 @@ pub(crate) fn resolve_for_stream(
     cancelled: &AtomicBool,
 ) -> Result<StreamRoute, String> {
     check_cancelled(cancelled)?;
+    if !target.trim().contains("://") && crate::devices::network::is_self_host_address(target) {
+        return Err("不能连接本机作为远程主机。".into());
+    }
     if target.trim().contains("://") {
         return resolve_current(crate::devices::target_metadata(target)?, None, cancelled);
     }
@@ -113,6 +116,9 @@ pub(crate) fn resolve_explicit_for_stream(
     cancelled: &AtomicBool,
 ) -> Result<StreamRoute, String> {
     check_cancelled(cancelled)?;
+    if !target.trim().contains("://") && crate::devices::network::is_self_host_address(target) {
+        return Err("不能连接本机作为远程主机。".into());
+    }
     let repository = Repository::local()?;
     let profiles = repository.load()?;
     let profile = repository::find(&profiles, target)?.ok_or(MISSING)?;
