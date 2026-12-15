@@ -15,6 +15,13 @@ pub const EV_MOUSE_ABS: i32 = 4;
 pub const EV_MOUSE_REL: i32 = 5;
 pub const EV_SCROLL: i32 = 6;
 pub const EV_RESIZED: i32 = 7;
+pub const EV_TOOLBAR: i32 = 8;
+
+pub const TOOLBAR_FULLSCREEN: i32 = 1;
+pub const TOOLBAR_MOUSE_CAPTURE: i32 = 2;
+pub const TOOLBAR_HUD: i32 = 3;
+pub const TOOLBAR_IDR: i32 = 4;
+pub const TOOLBAR_DISCONNECT: i32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

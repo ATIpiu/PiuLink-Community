@@ -28,6 +28,7 @@ typedef enum {
     PL_EV_MOUSE_REL = 5,
     PL_EV_SCROLL = 6,
     PL_EV_RESIZED = 7,
+    PL_EV_TOOLBAR = 8,
 } PLWindowEventKind;
 
 typedef struct {
@@ -65,9 +66,23 @@ enum {
 
 typedef struct PLWindowHandle PLWindowHandle;
 
+@interface PLStreamBarController : NSObject
+@property (nonatomic, assign) PLWindowHandle *owner;
+@property (nonatomic, strong) NSVisualEffectView *barView;
+@property (nonatomic, strong) NSButton *toggleBtn;
+@property (nonatomic, strong) NSStackView *actionsStack;
+@property (nonatomic, strong) NSButton *fullscreenBtn;
+@property (nonatomic, strong) NSButton *mouseBtn;
+@property (nonatomic, strong) NSButton *hudBtn;
+@property (nonatomic, assign) BOOL expanded;
+- (void)layoutInBounds:(NSRect)bounds;
+- (void)syncLabels;
+@end
+
 @interface PLPlayerView : NSView
 @property (nonatomic, assign) PLWindowHandle *owner;
 @property (nonatomic, strong) CATextLayer *hudLayer;
+@property (nonatomic, strong) PLStreamBarController *barController;
 @property (nonatomic, assign) BOOL mouseCaptured;
 @end
 
@@ -129,9 +144,183 @@ static int32_t pl_modifiers_from_flags(NSEventModifierFlags flags) {
     if (self.owner->view.hudLayer) {
         self.owner->view.hudLayer.frame = CGRectMake(12, bounds.size.height - 34, 480, 24);
     }
+    if (self.owner->view.barController) {
+        [self.owner->view.barController layoutInBounds:bounds];
+    }
     PLWindowEvent ev = { PL_EV_RESIZED, self.owner->width, self.owner->height, 0, 0 };
     pl_push_event(self.owner, ev);
 }
+@end
+
+static NSImage *pl_load_app_icon(void) {
+    NSBundle *main = [NSBundle mainBundle];
+    NSString *icnsPath = [main pathForResource:@"PiuLink" ofType:@"icns"];
+    if (!icnsPath) {
+        NSString *parentIcns = [[main.bundlePath stringByAppendingPathComponent:@"../../Resources/PiuLink.icns"] stringByStandardizingPath];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:parentIcns]) {
+            icnsPath = parentIcns;
+        }
+    }
+    if (icnsPath) {
+        NSImage *img = [[NSImage alloc] initWithContentsOfFile:icnsPath];
+        if (img) return img;
+    }
+    return nil;
+}
+
+static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOOL danger) {
+    NSButton *btn = [NSButton buttonWithTitle:title target:target action:action];
+    btn.bezelStyle = NSBezelStyleRecessed;
+    btn.bordered = NO;
+    btn.wantsLayer = YES;
+    btn.layer.cornerRadius = 11.0;
+    btn.layer.backgroundColor = danger
+        ? [[NSColor colorWithRed:0.86 green:0.22 blue:0.22 alpha:0.88] CGColor]
+        : [[NSColor colorWithWhite:1.0 alpha:0.13] CGColor];
+    btn.contentTintColor = [NSColor whiteColor];
+    NSAttributedString *attr = [[NSAttributedString alloc] initWithString:title attributes:@{
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+    }];
+    btn.attributedTitle = attr;
+    [btn sizeToFit];
+    NSRect f = btn.frame;
+    f.size.width += 14.0;
+    f.size.height = 24.0;
+    btn.frame = f;
+    [btn setTranslatesAutoresizingMaskIntoConstraints:NO];
+    [btn.widthAnchor constraintEqualToConstant:f.size.width].active = YES;
+    [btn.heightAnchor constraintEqualToConstant:24.0].active = YES;
+    return btn;
+}
+
+@implementation PLStreamBarController
+- (instancetype)initWithOwner:(PLWindowHandle *)owner icon:(NSImage *)icon {
+    self = [super init];
+    if (!self) return nil;
+    _owner = owner;
+    _expanded = YES;
+
+    NSVisualEffectView *bar = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 420, 34)];
+    bar.material = NSVisualEffectMaterialHUDWindow;
+    bar.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    bar.state = NSVisualEffectStateActive;
+    bar.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+    bar.wantsLayer = YES;
+    bar.layer.cornerRadius = 17.0;
+    bar.layer.borderWidth = 1.0;
+    bar.layer.borderColor = [[NSColor colorWithWhite:1.0 alpha:0.18] CGColor];
+    bar.layer.masksToBounds = YES;
+    _barView = bar;
+
+    NSStackView *root = [[NSStackView alloc] initWithFrame:bar.bounds];
+    root.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    root.alignment = NSLayoutAttributeCenterY;
+    root.spacing = 6.0;
+    root.edgeInsets = NSEdgeInsetsMake(4, 10, 4, 10);
+    root.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar addSubview:root];
+    [NSLayoutConstraint activateConstraints:@[
+        [root.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
+        [root.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
+        [root.topAnchor constraintEqualToAnchor:bar.topAnchor],
+        [root.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor],
+    ]];
+
+    NSButton *toggle = [NSButton buttonWithTitle:@"" target:self action:@selector(onToggleExpand:)];
+    toggle.bordered = NO;
+    toggle.imagePosition = NSImageLeft;
+    toggle.translatesAutoresizingMaskIntoConstraints = NO;
+    if (icon) {
+        NSImage *small = [icon copy];
+        small.size = NSMakeSize(18, 18);
+        toggle.image = small;
+    }
+    toggle.attributedTitle = [[NSAttributedString alloc] initWithString:@" PiuLink ▾" attributes:@{
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
+    }];
+    [toggle.heightAnchor constraintEqualToConstant:24.0].active = YES;
+    _toggleBtn = toggle;
+    [root addArrangedSubview:toggle];
+
+    NSStackView *actions = [[NSStackView alloc] initWithFrame:NSZeroRect];
+    actions.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    actions.alignment = NSLayoutAttributeCenterY;
+    actions.spacing = 6.0;
+    actions.translatesAutoresizingMaskIntoConstraints = NO;
+    _actionsStack = actions;
+
+    _fullscreenBtn = pl_make_pill_button(@"全屏", self, @selector(onFullscreen:), NO);
+    _mouseBtn = pl_make_pill_button(@"桌面鼠标", self, @selector(onMouseMode:), NO);
+    _hudBtn = pl_make_pill_button(@"性能HUD", self, @selector(onHud:), NO);
+    NSButton *idrBtn = pl_make_pill_button(@"刷新画面", self, @selector(onIdr:), NO);
+    NSButton *discBtn = pl_make_pill_button(@"断开", self, @selector(onDisconnect:), YES);
+
+    [actions addArrangedSubview:_fullscreenBtn];
+    [actions addArrangedSubview:_mouseBtn];
+    [actions addArrangedSubview:_hudBtn];
+    [actions addArrangedSubview:idrBtn];
+    [actions addArrangedSubview:discBtn];
+    [root addArrangedSubview:actions];
+    [self syncLabels];
+    return self;
+}
+
+- (void)syncLabels {
+    if (!_owner) return;
+    NSString *fsTitle = _owner->fullscreen ? @"退出全屏" : @"全屏";
+    _fullscreenBtn.attributedTitle = [[NSAttributedString alloc] initWithString:fsTitle attributes:@{
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+    }];
+    NSString *mTitle = _owner->mouse_captured ? @"锁定鼠标" : @"桌面鼠标";
+    _mouseBtn.attributedTitle = [[NSAttributedString alloc] initWithString:mTitle attributes:@{
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+    }];
+    NSString *tTitle = _expanded ? @" PiuLink ▾" : @" PiuLink ▸";
+    _toggleBtn.attributedTitle = [[NSAttributedString alloc] initWithString:tTitle attributes:@{
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
+    }];
+}
+
+- (void)layoutInBounds:(NSRect)bounds {
+    _actionsStack.hidden = !_expanded;
+    CGFloat barW = _expanded ? 470.0 : 108.0;
+    CGFloat barH = 34.0;
+    CGFloat x = floor((bounds.size.width - barW) * 0.5);
+    CGFloat y = bounds.size.height - barH - 10.0;
+    if (x < 8.0) x = 8.0;
+    if (y < 8.0) y = 8.0;
+    _barView.frame = NSMakeRect(x, y, barW, barH);
+}
+
+- (void)onToggleExpand:(id)sender {
+    (void)sender;
+    _expanded = !_expanded;
+    [self syncLabels];
+    if (_owner && _owner->view) {
+        [self layoutInBounds:_owner->view.bounds];
+        [_owner->window makeFirstResponder:_owner->view];
+    }
+}
+
+- (void)emitAction:(int32_t)code {
+    if (!_owner) return;
+    PLWindowEvent ev = { PL_EV_TOOLBAR, code, 0, 0, 0 };
+    pl_push_event(_owner, ev);
+    if (_owner->window && _owner->view) {
+        [_owner->window makeFirstResponder:_owner->view];
+    }
+}
+
+- (void)onFullscreen:(id)sender { (void)sender; [self emitAction:1]; }
+- (void)onMouseMode:(id)sender { (void)sender; [self emitAction:2]; }
+- (void)onHud:(id)sender { (void)sender; [self emitAction:3]; }
+- (void)onIdr:(id)sender { (void)sender; [self emitAction:4]; }
+- (void)onDisconnect:(id)sender { (void)sender; [self emitAction:5]; }
 @end
 
 @implementation PLPlayerView
@@ -249,6 +438,10 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        NSImage *appIcon = pl_load_app_icon();
+        if (appIcon) {
+            [NSApp setApplicationIconImage:appIcon];
+        }
         [NSApp finishLaunching];
 
         PLWindowHandle *h = (PLWindowHandle *)calloc(1, sizeof(PLWindowHandle));
@@ -289,6 +482,11 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         hud.contentsScale = win.backingScaleFactor > 0 ? win.backingScaleFactor : 2.0;
         [view.layer addSublayer:hud];
         view.hudLayer = hud;
+
+        PLStreamBarController *barCtrl = [[PLStreamBarController alloc] initWithOwner:h icon:appIcon];
+        view.barController = barCtrl;
+        [view addSubview:barCtrl.barView];
+        [barCtrl layoutInBounds:view.bounds];
 
         PLWindowDelegate *del = [[PLWindowDelegate alloc] init];
         del.owner = h;

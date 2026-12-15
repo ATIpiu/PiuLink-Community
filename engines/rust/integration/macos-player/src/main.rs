@@ -13,7 +13,8 @@ use piulink_macos_player::{
     keymap::{detect_hotkey, mac_keycode_to_moonlight_vk, PlayerHotkey},
     native::{
         poll_gamepads, probe_native_capabilities, NativeWindow, EV_CLOSE, EV_KEY, EV_MOUSE_ABS,
-        EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_SCROLL,
+        EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_SCROLL, EV_TOOLBAR, TOOLBAR_DISCONNECT,
+        TOOLBAR_FULLSCREEN, TOOLBAR_HUD, TOOLBAR_IDR, TOOLBAR_MOUSE_CAPTURE,
     },
 };
 use serde::Serialize;
@@ -299,6 +300,21 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             session::send_high_res_hscroll(ev.a.clamp(-32000, 32000) as i16);
                         }
                     }
+                    EV_TOOLBAR => match ev.a {
+                        TOOLBAR_FULLSCREEN => win.toggle_fullscreen(),
+                        TOOLBAR_MOUSE_CAPTURE => win.toggle_mouse_capture(),
+                        TOOLBAR_HUD => {
+                            show_stats = !show_stats;
+                            if !show_stats {
+                                win.set_hud(None);
+                            }
+                        }
+                        TOOLBAR_IDR => {
+                            let _ = session::send_piulink_control(0, 0);
+                        }
+                        TOOLBAR_DISCONNECT => quit = true,
+                        _ => {}
+                    },
                     _ => {}
                 }
             }

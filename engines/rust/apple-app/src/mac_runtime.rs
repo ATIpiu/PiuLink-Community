@@ -1666,6 +1666,9 @@ impl MacRuntime {
         if raw_target.is_empty() {
             return Err("设备地址为空。".into());
         }
+        if is_self_host_address(raw_target) {
+            return Err("不能连接本机作为远程主机。".into());
+        }
         if raw_target.starts_with("https://") || raw_target.starts_with("http://") {
             return Err("invite-target".into());
         }
@@ -1728,6 +1731,19 @@ impl MacRuntime {
         }
         let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         g.approval_auth_result = None;
+    }
+
+    pub fn check_stream_exited(&mut self) -> bool {
+        if let Some(ref mut child) = self.stream_child {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                self.stream_child = None;
+                if let Some(mut ipc) = self.live_ipc.take() {
+                    ipc.stop();
+                }
+                return true;
+            }
+        }
+        false
     }
 
     pub fn take_approval_auth_result(&mut self) -> Option<Result<AccessAuthOutcome, String>> {
@@ -1846,6 +1862,9 @@ impl MacRuntime {
             .trim();
         if raw_target.is_empty() {
             return Err("设备地址为空。".into());
+        }
+        if is_self_host_address(raw_target) {
+            return Err("不能连接本机作为远程主机。".into());
         }
 
         let mut target = raw_target.to_owned();
@@ -2184,7 +2203,78 @@ fn run_dns_sd_bounded(args: &[&str], budget: Duration) -> String {
     out
 }
 
+pub fn local_host_uniqueid() -> Option<String> {
+    let raw = fs::read_to_string(host_profile_dir().join("state.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.get("root")
+        .and_then(|r| r.get("uniqueid"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn local_all_interface_ips() -> BTreeSet<IpAddr> {
+    let mut ips = BTreeSet::new();
+    for v4 in local_rfc1918_ipv4s() {
+        ips.insert(IpAddr::V4(v4));
+    }
+    if let Ok(out) = Command::new("/sbin/ifconfig").output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("inet ") {
+                if let Some(tok) = rest.split_whitespace().next() {
+                    if let Ok(ip) = tok.parse::<IpAddr>() {
+                        ips.insert(ip);
+                    }
+                }
+            } else if let Some(rest) = t.strip_prefix("inet6 ") {
+                if let Some(tok) = rest.split_whitespace().next() {
+                    let clean = tok.split('%').next().unwrap_or(tok);
+                    if let Ok(ip) = clean.parse::<IpAddr>() {
+                        ips.insert(ip);
+                    }
+                }
+            }
+        }
+    }
+    ips
+}
+
+pub fn is_self_host_address(raw_target: &str) -> bool {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+    {
+        return false;
+    }
+    let host_part = if trimmed.starts_with('[') {
+        trimmed
+            .split(']')
+            .next()
+            .unwrap_or(trimmed)
+            .trim_start_matches('[')
+    } else if trimmed.matches(':').count() == 1 {
+        trimmed.rsplit_once(':').map(|(h, _)| h).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    if host_part.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Ok(ip) = host_part.parse::<IpAddr>() else {
+        return false;
+    };
+    if ip.is_loopback() {
+        return true;
+    }
+    local_all_interface_ips().contains(&ip)
+}
+
 pub fn discover_lan_hosts() -> Vec<DiscoveredHost> {
+    let self_ips = local_all_interface_ips();
+    let self_uid = local_host_uniqueid();
     let browse_out = run_dns_sd_bounded(&["-B", "_nvstream._tcp", "local."], Duration::from_millis(700));
     let mut instances = BTreeSet::new();
     for line in browse_out.lines() {
@@ -2219,6 +2309,7 @@ pub fn discover_lan_hosts() -> Vec<DiscoveredHost> {
                         sorted.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
                         for sa in sorted {
                             if sa.ip().is_loopback()
+                                || self_ips.contains(&sa.ip())
                                 || matches!(sa.ip(), IpAddr::V4(v4) if is_clash_tun_ipv4(v4))
                             {
                                 continue;
@@ -2231,6 +2322,12 @@ pub fn discover_lan_hosts() -> Vec<DiscoveredHost> {
                                 continue;
                             }
                             if let Some(info) = fetch_serverinfo(sa.ip(), port) {
+                                if self_uid
+                                    .as_deref()
+                                    .is_some_and(|uid| !uid.is_empty() && uid.eq_ignore_ascii_case(&info.uniqueid))
+                                {
+                                    break;
+                                }
                                 let name = if info.hostname.is_empty() {
                                     instance.clone()
                                 } else {

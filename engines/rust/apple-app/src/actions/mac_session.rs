@@ -22,6 +22,18 @@ impl AppleAppController {
                 };
                 #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
+                    let check_target = dev_clone
+                        .routes
+                        .iter()
+                        .find(|r| r.active)
+                        .map(|r| r.address.as_str())
+                        .unwrap_or(dev_clone.address.as_str());
+                    if crate::mac_runtime::is_self_host_address(check_target) {
+                        let msg = "不能连接本机作为远程主机。".to_owned();
+                        self.state.form_error = Some(msg.clone());
+                        self.state.status = msg.clone();
+                        return Some(DispatchResult::err(action, msg));
+                    }
                     let mut permit: Option<String> = None;
                     if let Ok(auth) = rt.authorize_stream_host(&dev_clone, None, false) {
                         match auth.status.as_str() {
