@@ -214,6 +214,8 @@ impl PortableHost {
                 "<MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>",
                 "<mac>{}</mac>",
                 "<LocalIP>{}</LocalIP>",
+                "<PiuLinkDeviceAccess>1</PiuLinkDeviceAccess>",
+                "<piulink_control>1</piulink_control>",
                 "<ServerCodecModeSupport>{}</ServerCodecModeSupport>",
                 "<PairStatus>{}</PairStatus>",
                 "<currentgame>{}</currentgame>",
