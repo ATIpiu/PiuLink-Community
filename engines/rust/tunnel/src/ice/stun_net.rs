@@ -1,11 +1,13 @@
 #[cfg(windows)]
 use super::disable_udp_connreset;
 use super::{ice_debug_log, usable, STUN_PROBE_DELAYS_MS};
+#[cfg(not(windows))]
+use crate::net_iface::is_global_ipv6;
 use crate::SocketBinder;
 use rand::RngCore;
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::Arc,
     time::Duration,
 };

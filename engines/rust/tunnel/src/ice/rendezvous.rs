@@ -1,7 +1,9 @@
+#[cfg(windows)]
+use super::setup_windows_physical_mux;
 use super::{
     ensure_bound_interface_net, first_physical_ipv4, generate_ice_token, ice_debug_log,
     marshal_srflx_candidate, resolve_ipv4_via_direct_dns, resolve_stun_ipv4, setup_bound_ipv4,
-    setup_bound_ipv6, setup_windows_physical_mux, single_ip_net, summarize_candidate_line,
+    setup_bound_ipv6, single_ip_net, summarize_candidate_line,
     summarize_candidates_by_kind, usable, AgentSlot, Description, Exchange, Path,
     ResilientUdpSocket, SlotConfig, DEFAULT_SERVICE, MAX_CANDIDATES, MAX_SIGNAL_BODY,
 };
