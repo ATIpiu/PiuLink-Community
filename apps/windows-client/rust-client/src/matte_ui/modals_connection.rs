@@ -158,6 +158,16 @@ pub(super) fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
 
 #[component]
 pub(super) fn HostApprovalModal(mut state: Signal<MatteUiState>) -> Element {
+    // On Windows, `PiuLink.Host.exe` already presents a dedicated topmost native
+    // Win32 approval card (`approval_dialog.rs`) that works regardless of whether
+    // `PiuLink.Client.Rust` is open, minimized, or closed. Suppressing the
+    // duplicate in-app modal avoids showing two approval popups simultaneously.
+    let _ = state;
+    rsx! {}
+}
+
+#[allow(dead_code)]
+fn _legacy_host_approval_modal_unused(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
     let Some(aid) = s.local_host.approval_id else {
         return rsx! {};
