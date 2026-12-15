@@ -127,11 +127,11 @@ pub fn enter_super_screen_with_preexisting(
         } else {
             let _ = set_vdd_monitor_count(1);
         }
-        for _ in 0..12 {
+        for _ in 0..60 {
             if has_available_virtual_target() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
 
@@ -166,18 +166,30 @@ pub fn enter_super_screen_with_preexisting(
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("output_unavailable: no virtual display available for Super Screen"))?;
 
-    let (actual_w, actual_h, actual_fps) = if let (Some(w), Some(h)) = (width, height) {
-        resize_display_mode(&virt.windows_name, w, h, fps)
-            .unwrap_or((virt.width, virt.height, fps.unwrap_or(virt.refresh_rate)))
+    let (actual_w, actual_h, actual_fps, resized) = if let (Some(w), Some(h)) = (width, height) {
+        let already_same = virt.width == w
+            && virt.height == h
+            && fps.is_none_or(|f| virt.refresh_rate == f);
+        if already_same {
+            (virt.width, virt.height, virt.refresh_rate, false)
+        } else {
+            let (aw, ah, af) = resize_display_mode(&virt.windows_name, w, h, fps)
+                .unwrap_or((virt.width, virt.height, fps.unwrap_or(virt.refresh_rate)));
+            (aw, ah, af, true)
+        }
     } else {
-        (virt.width, virt.height, virt.refresh_rate)
+        (virt.width, virt.height, virt.refresh_rate, false)
     };
 
     if let Some(scale) = scale_percent {
         let _ = set_display_scale(&virt.windows_name, scale);
     }
 
-    let mut updated = enumerate_displays();
+    let mut updated = if resized {
+        enumerate_displays()
+    } else {
+        displays_isolated
+    };
     for d in &mut updated {
         d.is_selected = d.device_id == virt.device_id || d.windows_name == virt.windows_name;
     }

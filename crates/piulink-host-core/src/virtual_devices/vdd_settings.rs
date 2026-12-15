@@ -70,8 +70,8 @@ pub fn set_vdd_monitor_count(target_count: u32) -> Result<()> {
         bail!("MttVDD monitor count {target_count} exceeds maximum (16)");
     }
     send_vdd_pipe_command(&format!("SETDISPLAYCOUNT {target_count}"))?;
-    for _ in 0..12 {
-        std::thread::sleep(std::time::Duration::from_millis(250));
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(40));
         if get_vdd_monitor_count() == Some(target_count) {
             return Ok(());
         }

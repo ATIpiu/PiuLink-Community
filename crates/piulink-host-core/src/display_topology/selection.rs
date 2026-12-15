@@ -398,6 +398,17 @@ pub fn select_physical_target(
 }
 
 /// Returns `(windows_name, output_key)` pairs for all active DisplayConfig paths.
+pub fn active_monitor_friendly_names() -> Vec<(String, String)> {
+    #[cfg(windows)]
+    {
+        win32_dc::active_monitor_friendly_names_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 pub fn active_session_output_keys() -> Vec<(String, String)> {
     #[cfg(windows)]
     {

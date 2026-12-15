@@ -484,6 +484,25 @@ pub fn has_known_physical_display_impl() -> bool {
     paths.iter().any(is_known_physical_path)
 }
 
+pub fn active_monitor_friendly_names_impl() -> Vec<(String, String)> {
+    let Some((paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+        return Vec::new();
+    };
+    paths
+        .iter()
+        .filter_map(|p| {
+            let src = get_source_name(p);
+            let (friendly, _) = get_target_names(p);
+            let trimmed = friendly.trim();
+            if src.is_empty() || trimmed.is_empty() {
+                None
+            } else {
+                Some((src, trimmed.to_string()))
+            }
+        })
+        .collect()
+}
+
 pub fn active_session_output_keys_impl() -> Vec<(String, String)> {
     let Some((paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
         return Vec::new();

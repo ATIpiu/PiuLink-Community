@@ -1,6 +1,6 @@
 use super::types::*;
 use crate::display_topology::{
-    active_session_output_keys, get_display_scale,
+    active_monitor_friendly_names, active_session_output_keys, get_display_scale,
 };
 use anyhow::Result;
 
@@ -169,6 +169,7 @@ fn enumerate_windows_displays() -> Vec<CompanionDisplay> {
     };
 
     let output_keys = active_session_output_keys();
+    let friendly_names = active_monitor_friendly_names();
     let mut displays = Vec::new();
     let mut dev_num: u32 = 0;
 
@@ -235,18 +236,32 @@ fn enumerate_windows_displays() -> Vec<CompanionDisplay> {
         };
 
         let short_win_name = windows_name.trim_start_matches(r"\\.\");
-        let name = if !monitor_name.is_empty()
-            && !monitor_name.eq_ignore_ascii_case("Generic PnP Monitor")
-        {
+        let is_generic_monitor = |s: &str| {
+            let t = s.trim();
+            t.is_empty()
+                || t.eq_ignore_ascii_case("Generic PnP Monitor")
+                || t.eq_ignore_ascii_case("Generic Non-PnP Monitor")
+                || t.eq_ignore_ascii_case("Generic Monitor")
+                || t == "通用即插即用监视器"
+                || t == "通用非即插即用监视器"
+                || t == "通用监视器"
+        };
+        let ccd_friendly = friendly_names
+            .iter()
+            .find(|(src, _)| src.eq_ignore_ascii_case(&windows_name))
+            .map(|(_, fname)| fname.as_str())
+            .filter(|s| !is_generic_monitor(s));
+        let is_primary = (flags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+        let is_virtual = is_virtual_display_descriptor(&adapter_name, &monitor_name, &device_id);
+        let name = if let Some(friendly) = ccd_friendly {
+            friendly.to_string()
+        } else if !is_generic_monitor(&monitor_name) {
             monitor_name.clone()
-        } else if !adapter_name.is_empty() {
+        } else if is_virtual && !adapter_name.is_empty() {
             format!("{short_win_name} ({adapter_name})")
         } else {
             short_win_name.to_string()
         };
-
-        let is_primary = (flags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
-        let is_virtual = is_virtual_display_descriptor(&adapter_name, &monitor_name, &device_id);
 
         // Enumerate unique supported modes (deduplicated, capped at 32, always including current).
         let mut mode_set: BTreeSet<(u32, u32, u32)> = BTreeSet::new();

@@ -774,12 +774,25 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
                             if still_physical {
-                                finalize_physical_return(
-                                    Some(bg_host_fp.as_str()),
-                                    teardown_virtual,
-                                    bg_pending.as_ref(),
-                                    bg_recovery.as_ref(),
-                                );
+                                if detach_now {
+                                    // `restore_available_physical_displays()` has already detached the
+                                    // virtual display from the active Windows CCD desktop. Keep the
+                                    // MttVDD adapter PnP-enabled (detached/warm) for the rest of this
+                                    // active stream so there is ZERO 2nd DXGI topology reset / output
+                                    // renumbering during Exit, and re-entering Super Screen skips the
+                                    // ~2s PnP cold-start. Full PnP disable still runs automatically
+                                    // via `repair_desktop()` when the stream ends.
+                                    if let Some(entry) = bg_pending.as_ref() {
+                                        let _ = crate::display_topology::restore_primary_scales_and_windows(entry);
+                                    }
+                                } else {
+                                    finalize_physical_return(
+                                        Some(bg_host_fp.as_str()),
+                                        teardown_virtual,
+                                        bg_pending.as_ref(),
+                                        bg_recovery.as_ref(),
+                                    );
+                                }
                             }
                         });
                     }

@@ -122,7 +122,24 @@ impl Capture {
         let winrt: IDirect3DDevice =
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor)? };
+        let mut item = None;
+        let mut last_err = None;
+        for attempt in 0..6 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            match unsafe { interop.CreateForMonitor(monitor) } {
+                Ok(created) => {
+                    item = Some(created);
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        let item: GraphicsCaptureItem = match item {
+            Some(created) => created,
+            None => return Err(last_err.unwrap().into()),
+        };
         let size = item.Size()?;
         ensure!(size.Width > 0 && size.Height > 0, "WGC output is empty");
         let format = if linear {
