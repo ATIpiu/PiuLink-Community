@@ -1033,7 +1033,11 @@ impl MacRuntime {
         let res = self.apply_access_reply(&json_str, state);
         if res.is_err() {
             // Sync UI with current host state even if trust was already inactive/revoked.
-            let _ = self.refresh_access_state(state);
+            if let Ok(fresh) = self.send_ipc("Device access reply ", |id| {
+                format!("device-access {id}")
+            }) {
+                let _ = self.apply_access_reply(&fresh, state);
+            }
         }
         res
     }
