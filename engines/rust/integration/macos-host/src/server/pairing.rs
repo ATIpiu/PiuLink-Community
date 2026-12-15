@@ -69,18 +69,29 @@ impl Host {
             .context("Invalid pairing list")?;
         Ok(rows
             .iter()
-            .map(|device| {
-                let fp = device["uuid"]
+            .filter_map(|device| {
+                let digest = device["uuid"]
                     .as_str()
                     .and_then(|uuid| paired_clients::find_by_uuid(&state, uuid).ok().flatten())
-                    .map(|(_, cert)| hex::encode_upper(Sha256::digest(cert.as_ref())))
-                    .unwrap_or_default();
-                json!({
+                    .map(|(_, cert)| {
+                        let hash = Sha256::digest(cert.as_ref());
+                        let mut bytes = [0u8; 32];
+                        bytes.copy_from_slice(&hash);
+                        bytes
+                    });
+                if digest
+                    .as_ref()
+                    .is_some_and(|owner| self.authority.is_once_owner(owner))
+                {
+                    return None;
+                }
+                let fp = digest.map(hex::encode_upper).unwrap_or_default();
+                Some(json!({
                     "id": device["uuid"],
                     "name": device["name"],
                     "enabled": device["enabled"],
                     "fingerprint": fp,
-                })
+                }))
             })
             .collect())
     }
