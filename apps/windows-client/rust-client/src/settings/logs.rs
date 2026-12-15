@@ -17,7 +17,7 @@ const LOG_LIMIT: u64 = 256 * 1024;
 const SEGMENT_LIMIT: u64 = 8 * 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 const DIAGNOSTIC_EVENTS: &str = include_str!("../../../../../services/diagnostics/events.txt");
-const ENDPOINT: &str = "https://atipiu.org:8443/piulink/v1/diagnostics";
+const ENDPOINT: &str = "https://47.93.41.226:8443/piulink/v1/diagnostics";
 
 pub(super) fn directory() -> Result<PathBuf, String> {
     Ok(system::local_app_data()?
@@ -644,6 +644,6 @@ mod tests {
 
     #[test]
     fn diagnostics_endpoint_uses_canonical_rendezvous_origin() {
-        assert_eq!(ENDPOINT, "https://atipiu.org:8443/piulink/v1/diagnostics");
+        assert_eq!(ENDPOINT, "https://47.93.41.226:8443/piulink/v1/diagnostics");
     }
 }

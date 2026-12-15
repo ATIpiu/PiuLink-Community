@@ -15,7 +15,7 @@ namespace PiuLink.Diagnostics;
 
 internal static class DiagnosticUpload
 {
-    private const string Endpoint = "https://atipiu.org:8443/piulink/v1/diagnostics";
+    private const string Endpoint = "https://47.93.41.226:8443/piulink/v1/diagnostics";
     private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
         { Timeout = TimeSpan.FromSeconds(18) };
     private static readonly Regex Symbol = new(@"^[A-Za-z_$][A-Za-z0-9_.$]{0,158}$");
