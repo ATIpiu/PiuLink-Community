@@ -425,7 +425,7 @@ async fn resolve_stun_ipv4_apple_iface(
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-async fn setup_apple_physical_mux(stun_host: Option<&str>) -> Result<AppleMuxSetup, String> {
+pub(super) async fn setup_apple_physical_mux(stun_host: Option<&str>) -> Result<AppleMuxSetup, String> {
     use std::os::fd::AsRawFd;
     let phys = crate::net_iface::enumerate_physical_interfaces();
     let v4_candidates: Vec<(String, Ipv4Addr, u32)> = phys

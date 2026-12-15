@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use super::platform_mux::setup_apple_physical_mux;
 #[cfg(windows)]
 use super::setup_windows_physical_mux;
 use super::{
