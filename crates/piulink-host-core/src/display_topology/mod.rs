@@ -35,7 +35,8 @@ pub use recovery::{
 };
 pub use selection::{
     activate_exclusive_display, activate_physical_displays_keeping_virtual,
-    active_session_output_keys, apply_display_selection, disable_display,
+    activate_virtual_display_keeping_physical, active_session_output_keys, apply_display_selection,
+    disable_display,
     has_available_mttvdd_target, has_available_virtual_target, has_known_physical_display,
     plan_disable_display, restore_available_physical_displays, select_physical_target,
     validate_selection_request, windows_name_for_monitor_path,

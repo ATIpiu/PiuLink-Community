@@ -308,6 +308,17 @@ pub fn restore_available_physical_displays() -> bool {
 /// Activates all available physical displays via `SetDisplayConfig` WHILE keeping
 /// currently active virtual display path(s) attached so active DXGI capture never
 /// drops before `live_switch_capture` migrates to the physical output.
+pub fn activate_virtual_display_keeping_physical() -> bool {
+    #[cfg(windows)]
+    {
+        win32_dc::activate_virtual_display_keeping_physical_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 pub fn activate_physical_displays_keeping_virtual() -> bool {
     #[cfg(windows)]
     {

@@ -94,9 +94,10 @@ pub(super) fn live_switch_capture_with_retry(
     desired: Option<(u32, u32, u32)>,
 ) -> Result<(u32, u32, u32)> {
     let mut last_err = anyhow::anyhow!("not_attempted");
-    for attempt in 0..10 {
+    for attempt in 0..16 {
         if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(200));
+            let delay_ms = if attempt < 8 { 60 } else { 120 };
+            std::thread::sleep(Duration::from_millis(delay_ms));
         }
         match crate::stream_admin::live_switch_capture(
             host_fp,

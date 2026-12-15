@@ -827,6 +827,105 @@ pub fn restore_available_physical_displays_impl() -> bool {
 /// Activates all available physical displays WHILE preserving currently active
 /// virtual display path(s), so DXGI capture on the virtual output stays alive
 /// until `live_switch_capture` switches to the physical display.
+pub fn activate_virtual_display_keeping_physical_impl() -> bool {
+    let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
+        .map(|(paths, _)| paths)
+        .unwrap_or_default();
+    if active_paths.iter().any(is_mttvdd_path) {
+        return true;
+    }
+    let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
+        return false;
+    };
+    let Some(vdd_path) = all_paths
+        .into_iter()
+        .find(|p| p.target.target_available != 0 && is_mttvdd_path(p))
+    else {
+        return false;
+    };
+
+    let mut route: Vec<PathInfo> = Vec::new();
+    let mut seen_targets: Vec<String> = Vec::new();
+    let mut used_sources: Vec<(u32, i32, u32)> = Vec::new();
+
+    let mut push_path = |mut p: PathInfo| {
+        let (_, dev_path) = get_target_names(&p);
+        if !dev_path.is_empty()
+            && seen_targets
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&dev_path))
+        {
+            return;
+        }
+        let src_key = (
+            p.source.adapter_id.low_part,
+            p.source.adapter_id.high_part,
+            p.source.id,
+        );
+        if used_sources.contains(&src_key) {
+            return;
+        }
+        if !dev_path.is_empty() {
+            seen_targets.push(dev_path);
+        }
+        used_sources.push(src_key);
+        p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        route.push(p);
+    };
+
+    // 1. Keep currently active physical paths alive so DXGI capture never drops mid-switch.
+    for p in active_paths.iter().copied().filter(is_known_physical_path) {
+        push_path(p);
+    }
+    // 2. Attach the MttVDD virtual path alongside them.
+    push_path(vdd_path);
+
+    if route.is_empty() {
+        return false;
+    }
+    let val = unsafe {
+        SetDisplayConfig(
+            route.len() as u32,
+            route.as_ptr(),
+            0,
+            std::ptr::null(),
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE | SDC_ALLOW_CHANGES,
+        )
+    };
+    if val != 0 {
+        return false;
+    }
+    let app = unsafe {
+        SetDisplayConfig(
+            route.len() as u32,
+            route.as_ptr(),
+            0,
+            std::ptr::null(),
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                | SDC_APPLY
+                | SDC_NO_OPTIMIZATION
+                | SDC_ALLOW_CHANGES,
+        )
+    };
+    if app != 0 {
+        return false;
+    }
+    for attempt in 0..20 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if read_topology(QDC_ONLY_ACTIVE_PATHS)
+            .map(|(paths, _)| paths.iter().any(is_mttvdd_path))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn activate_physical_displays_keeping_virtual_impl() -> bool {
     let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
         .map(|(paths, _)| paths)

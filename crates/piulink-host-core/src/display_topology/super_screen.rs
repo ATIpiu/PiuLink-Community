@@ -209,8 +209,8 @@ pub fn prepare_physical_return(
 
     let mut displays = enumerate_displays();
     if !displays.iter().any(|d| !d.is_virtual) {
-        for _ in 0..8 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        for _ in 0..16 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
             displays = enumerate_displays();
             if displays.iter().any(|d| !d.is_virtual) {
                 break;
@@ -295,10 +295,10 @@ pub fn teardown_virtual_display(host_fp: Option<&str>) -> bool {
         // Remove virtual path(s) from CCD topology while keeping all physical displays active.
         let _ = restore_available_physical_displays();
         disable_mttvdd_cleanly(host_fp);
-        std::thread::sleep(std::time::Duration::from_millis(350));
+        std::thread::sleep(std::time::Duration::from_millis(120));
         if enumerate_displays().iter().any(|d| d.is_virtual) {
             let _ = restore_available_physical_displays();
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::thread::sleep(std::time::Duration::from_millis(120));
         }
         !has_available_mttvdd_target()
             || !enumerate_displays().iter().any(|d| d.is_virtual)
