@@ -1,0 +1,463 @@
+use super::*;
+use crate::companion::{enumerate_displays, CompanionDisplay};
+#[cfg(windows)]
+use crate::display_topology::mode_ops::apply_win32_display_mode;
+use crate::recovery::DisplayRecoveryJournal;
+use crate::virtual_devices::{
+    ensure_vdd_curated_settings, ensure_vdd_custom_mode, inspect_vdd, set_vdd_enabled,
+    set_vdd_monitor_count,
+};
+use anyhow::{bail, Result};
+
+/// Validates a `DisplaySelectionRequest` before mutating topology.
+pub fn validate_selection_request(req: &DisplaySelectionRequest) -> Result<()> {
+    match (req.width, req.height) {
+        (Some(w), Some(h)) => {
+            if !(320..=16384).contains(&w) || !(320..=16384).contains(&h) {
+                bail!("Invalid display dimensions: {w}x{h}");
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            bail!("width and height must be provided together");
+        }
+        (None, None) => {}
+    }
+    if let Some(hz) = req.refresh_rate {
+        if !(10..=480).contains(&hz) {
+            bail!("Invalid refresh rate: {hz}");
+        }
+    }
+    if let Some(scale) = req.scale_percent {
+        if !DPI_SCALE_PERCENTS.contains(&scale) {
+            bail!("Unsupported Windows display scale: {scale}");
+        }
+    }
+    Ok(())
+}
+
+/// Applies a validated display selection request, recording a recovery journal
+/// entry before mutating topology on Windows.
+pub fn apply_display_selection(
+    req: &DisplaySelectionRequest,
+    journal: Option<&DisplayRecoveryJournal>,
+) -> Result<DisplaySelectionOutcome> {
+    validate_selection_request(req)?;
+
+    let mut displays = enumerate_displays();
+    let requested_id = req
+        .display_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let wants_managed_vdd = requested_id
+        .map(|id| id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID))
+        .unwrap_or(false);
+
+    if wants_managed_vdd && req.exclusive_display == Some(false) {
+        bail!("invalid_display: managed virtual display requires exclusive mode");
+    }
+
+    let vdd_before = inspect_vdd(None);
+
+    // Record recovery journal before mutating topology or enabling MttVDD.
+    if let Some(j) = journal {
+        if j.load_pending().is_none() {
+            let mut physical_displays_sorted: Vec<&CompanionDisplay> =
+                displays.iter().filter(|d| !d.is_virtual).collect();
+            // Always place the original primary physical monitor first.
+            physical_displays_sorted.sort_by_key(|d| !d.is_primary);
+            let physical: Vec<String> = physical_displays_sorted
+                .iter()
+                .map(|d| d.windows_name.clone())
+                .collect();
+            let placements = capture_window_placements();
+            let scales: Vec<(String, u32)> = displays
+                .iter()
+                .filter(|d| !d.is_virtual && !d.windows_name.is_empty())
+                .filter_map(|d| get_display_scale(&d.windows_name).map(|s| (d.windows_name.clone(), s.current_percent)))
+                .collect();
+            #[cfg(windows)]
+            let (primary_monitor_path, monitor_scales) = {
+                let primary_win = physical_displays_sorted
+                    .iter()
+                    .find(|d| d.is_primary)
+                    .map(|d| d.windows_name.as_str());
+                win32_dc::capture_hardware_monitor_scales_impl(primary_win)
+            };
+            #[cfg(not(windows))]
+            let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
+                (None, Vec::new());
+            let monitor_modes = capture_physical_monitor_modes(&displays);
+            let _ = j.begin_session_with_hardware_details(
+                physical,
+                wants_managed_vdd || req.enable_virtual_display.unwrap_or(false),
+                placements,
+                if vdd_before.installed {
+                    Some(if wants_managed_vdd {
+                        false
+                    } else {
+                        detect_active_virtual_display(&displays)
+                    })
+                } else {
+                    None
+                },
+                scales,
+                wants_managed_vdd && req.exclusive_display.unwrap_or(false),
+                primary_monitor_path,
+                monitor_scales,
+                monitor_modes,
+            );
+        }
+    }
+
+    // Enable MttVDD if requested or if Super Screen / managed VDD is targeted while disabled.
+    if (req.enable_virtual_display == Some(true) || wants_managed_vdd)
+        && vdd_before.installed
+    {
+        let _ = ensure_vdd_curated_settings();
+        if let (Some(w), Some(h)) = (req.width, req.height) {
+            let _ = ensure_vdd_custom_mode(w, h, req.refresh_rate);
+        }
+        if !has_available_mttvdd_target() {
+            if !vdd_before.enabled {
+                let _ = set_vdd_enabled(true);
+            } else {
+                let _ = set_vdd_monitor_count(1);
+            }
+            for _ in 0..20 {
+                if has_available_mttvdd_target() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+    }
+
+    let mut already_isolated = false;
+    if wants_managed_vdd && req.exclusive_display == Some(true) {
+        if !activate_exclusive_display("", true)? {
+            bail!("Managed virtual display could not be isolated exclusively");
+        }
+        already_isolated = true;
+        displays = enumerate_displays();
+    }
+
+    let target = match requested_id {
+        Some(id) if id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID) => displays
+            .iter()
+            .find(|d| {
+                d.is_virtual && {
+                    let lower = d.name.to_ascii_lowercase();
+                    !lower.contains("gameviewer")
+                        && !lower.contains("mumu")
+                        && (lower.contains("piulink")
+                            || lower.contains("mttvdd")
+                            || lower.contains("mtt1337")
+                            || lower.contains("vdd by mtt")
+                            || lower.contains("virtual display"))
+                }
+            })
+            .or_else(|| {
+                displays.iter().find(|d| {
+                    d.is_virtual
+                        && !d.name.to_ascii_lowercase().contains("gameviewer")
+                        && !d.name.to_ascii_lowercase().contains("mumu")
+                })
+            })
+            .or_else(|| displays.iter().find(|d| d.is_virtual))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Managed virtual display is not active"))?,
+        Some(id) => displays
+            .iter()
+            .find(|d| d.device_id == id || d.windows_name == id || d.name == id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Requested display '{id}' not found"))?,
+        None => displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| displays.first())
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("No active displays available"))?,
+    };
+
+    if !already_isolated && req.exclusive_display == Some(true) && target.device_id != "headless-fallback" {
+        if !activate_exclusive_display(&target.windows_name, target.is_virtual)? {
+            bail!("Failed to isolate selected display exclusively");
+        }
+    }
+
+    let applied_mode = apply_windows_mode_if_requested(&target, req)?;
+    let applied_scale_percent = if let Some(scale) = req.scale_percent {
+        if target.device_id != "headless-fallback" && set_display_scale(&target.windows_name, scale)? {
+            Some(scale)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let gathered_windows = if req.gather_windows.unwrap_or(false) && !req.exclusive_display.unwrap_or(false) {
+        gather_windows_to_primary()
+    } else {
+        0
+    };
+
+    let mut updated = enumerate_displays();
+    for d in &mut updated {
+        d.is_selected = d.device_id == target.device_id || d.windows_name == target.windows_name;
+    }
+
+    Ok(DisplaySelectionOutcome {
+        selected_display_id: target.device_id,
+        gathered_windows,
+        applied_mode,
+        applied_scale_percent,
+        displays: updated,
+    })
+}
+
+pub(super) fn apply_windows_mode_if_requested(
+    target: &CompanionDisplay,
+    req: &DisplaySelectionRequest,
+) -> Result<bool> {
+    let (Some(width), Some(height)) = (req.width, req.height) else {
+        return Ok(false);
+    };
+    if !(320..=16384).contains(&width) || !(320..=16384).contains(&height) {
+        bail!("Invalid display dimensions: {width}x{height}");
+    }
+    if let Some(hz) = req.refresh_rate {
+        if !(10..=480).contains(&hz) {
+            bail!("Invalid refresh rate: {hz}");
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if target.device_id == "headless-fallback" {
+            return Ok(false);
+        }
+        if target.is_virtual {
+            let _ = ensure_vdd_custom_mode(width, height, req.refresh_rate);
+        }
+        return apply_win32_display_mode(
+            &target.windows_name,
+            width,
+            height,
+            req.refresh_rate,
+            false,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        Ok(false)
+    }
+}
+
+/// Returns `true` if any available DisplayConfig target is a virtual display.
+pub fn has_available_virtual_target() -> bool {
+    #[cfg(windows)]
+    {
+        win32_dc::has_available_virtual_target_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns `true` if any active DisplayConfig path is a known physical display.
+pub fn has_known_physical_display() -> bool {
+    #[cfg(windows)]
+    {
+        win32_dc::has_known_physical_display_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Restores available physical displays via `SetDisplayConfig` so the local user
+/// is never left on a black screen.
+pub fn has_available_mttvdd_target() -> bool {
+    #[cfg(windows)]
+    {
+        win32_dc::has_available_mttvdd_target_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn restore_available_physical_displays() -> bool {
+    #[cfg(windows)]
+    {
+        win32_dc::restore_available_physical_displays_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Activates all available physical displays via `SetDisplayConfig` WHILE keeping
+/// currently active virtual display path(s) attached so active DXGI capture never
+/// drops before `live_switch_capture` migrates to the physical output.
+pub fn activate_physical_displays_keeping_virtual() -> bool {
+    #[cfg(windows)]
+    {
+        win32_dc::activate_physical_displays_keeping_virtual_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Resolves an immutable hardware `monitor_device_path` to its current Windows GDI
+/// display name (`\\.\DISPLAYx`).
+pub fn windows_name_for_monitor_path(monitor_path: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        win32_dc::windows_name_for_monitor_path_impl(monitor_path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = monitor_path;
+        None
+    }
+}
+
+/// Picks the best active physical display target from `displays`, NEVER returning a virtual display.
+pub fn select_physical_target(
+    displays: &[CompanionDisplay],
+    target_physical_id: Option<&str>,
+    preferred_primary_windows_name: Option<&str>,
+    saved_physical_names: &[String],
+) -> Option<CompanionDisplay> {
+    let physical: Vec<&CompanionDisplay> = displays.iter().filter(|d| !d.is_virtual).collect();
+    if physical.is_empty() {
+        return None;
+    }
+
+    if let Some(id) = target_physical_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = physical.iter().find(|d| {
+            d.device_id.eq_ignore_ascii_case(id)
+                || d.windows_name.eq_ignore_ascii_case(id)
+                || d.name.eq_ignore_ascii_case(id)
+                || d.session_output_key
+                    .as_deref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case(id))
+        }) {
+            return Some((*found).clone());
+        }
+    }
+
+    if let Some(primary_win) = preferred_primary_windows_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(found) = physical
+            .iter()
+            .find(|d| d.windows_name.eq_ignore_ascii_case(primary_win))
+        {
+            return Some((*found).clone());
+        }
+    }
+
+    for saved_name in saved_physical_names {
+        if let Some(found) = physical
+            .iter()
+            .find(|d| d.windows_name.eq_ignore_ascii_case(saved_name))
+        {
+            return Some((*found).clone());
+        }
+    }
+
+    physical
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| physical.first())
+        .map(|d| (*d).clone())
+}
+
+/// Returns `(windows_name, output_key)` pairs for all active DisplayConfig paths.
+pub fn active_session_output_keys() -> Vec<(String, String)> {
+    #[cfg(windows)]
+    {
+        win32_dc::active_session_output_keys_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Filters `active_items` to exclude the display matching `target_windows_name`,
+/// refusing if the target is not found or is the last remaining active display.
+pub fn plan_disable_display<T, F>(
+    active_items: Vec<T>,
+    target_windows_name: &str,
+    mut windows_name_of: F,
+) -> Result<Vec<T>>
+where
+    F: FnMut(&T) -> String,
+{
+    let target = target_windows_name.trim();
+    if target.is_empty() {
+        bail!("output_unavailable: display name is empty");
+    }
+    let mut matched = false;
+    let mut remaining = Vec::with_capacity(active_items.len());
+    for item in active_items {
+        if windows_name_of(&item).eq_ignore_ascii_case(target) {
+            matched = true;
+        } else {
+            remaining.push(item);
+        }
+    }
+    if !matched {
+        bail!("output_unavailable: display '{target}' is not active");
+    }
+    if remaining.is_empty() {
+        bail!("output_protected: cannot disable the last remaining active display");
+    }
+    Ok(remaining)
+}
+
+/// Disables *only* the specified display (`windows_name`) via `SetDisplayConfig`,
+/// keeping all other active displays enabled and refusing to disable the last
+/// remaining active display.
+pub fn disable_display(windows_name: &str) -> Result<bool> {
+    if windows_name.trim().is_empty() {
+        bail!("output_unavailable: display name is empty");
+    }
+    #[cfg(windows)]
+    {
+        win32_dc::disable_display_impl(windows_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = windows_name;
+        Ok(false)
+    }
+}
+
+/// Activates *only* the specified display (`windows_name`) via `SetDisplayConfig`,
+/// detaching all other monitors from the desktop.
+pub fn activate_exclusive_display(windows_name: &str, virtual_only: bool) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        win32_dc::activate_exclusive_display_impl(windows_name, virtual_only)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (windows_name, virtual_only);
+        Ok(false)
+    }
+}

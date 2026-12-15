@@ -1,0 +1,799 @@
+use dioxus::prelude::*;
+use std::sync::atomic::AtomicBool;
+
+use crate::settings::{self};
+
+use super::actions::*;
+use super::modals_info::*;
+use super::settings_host::*;
+use super::state::*;
+use super::types::*;
+
+pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let exe_path = s.exe_path.clone();
+    let tx = s.tx.clone();
+    let host = s.local_host.clone();
+    let host_langs = s.host_languages.clone();
+    let audio_exclude_input = s.host_audio_exclude_input.clone();
+    let engine_cfg = s.host_engine_cfg.clone();
+    let busy = s.local_host_busy;
+    drop(s);
+    rsx! {
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "启动行为与会话保护" }
+                    label { class: "p-setting-row",
+                        span {
+                            "开机自动就绪"
+                            small { "登录 Windows 后自动在后台准备被控服务" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.ready,
+                            checked: host.auto_start,
+                            onchange: move |e| {
+                                spawn_host_pref(state, "autoStart", e.checked(), "已更新开机自启设置");
+                            },
+                        }
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "静默驻留托盘"
+                            small { "启动时不自动弹出被控端窗口" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.ready,
+                            checked: host.silent_start,
+                            onchange: move |e| {
+                                spawn_host_pref(state, "silentStart", e.checked(), "已更新静默托盘设置");
+                            },
+                        }
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "离线窗口自动归位"
+                            small { "断开虚拟屏或副屏时自动把应用窗口移回主桌面" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.ready,
+                            checked: host.recover_windows,
+                            onchange: move |e| {
+                                spawn_host_pref(state, "recoverWindows", e.checked(), "已更新窗口归位设置");
+                            },
+                        }
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "残留会话自动守护"
+                            small { "客户端异常断连后自动清理编码器与会话占用" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.ready,
+                            checked: host.session_guardian,
+                            onchange: move |e| {
+                                spawn_host_pref(state, "sessionGuardian", e.checked(), "已更新会话守护设置");
+                            },
+                        }
+                    }
+                }
+
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "超级隐私虚拟屏 (MttVDD) 与桌面修复" }
+                    p { class: "p-note", style: "margin-top: 0;",
+                        "状态：{host.vdd_status}。因微软尚未签发 WHQL 目录签名，整合安装包不强制静默写入未经签名验证的虚拟显示驱动；你可下方一键安装或启用。"
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "独占虚拟屏（超级屏）策略"
+                            small { "串流时优先切至虚拟屏并临时屏蔽物理显示器输出" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.ready,
+                            checked: host.vdd_enabled,
+                            onchange: move |e| {
+                                spawn_host_pref(state, "exclusiveDisplay", e.checked(), "已更新独占虚拟屏策略");
+                            },
+                        }
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "智能显示切换与窗口迁移"
+                            small { "进入虚拟屏时自动将活动窗口迁移至虚拟屏，断开后自动归位" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.ready,
+                            checked: host.recover_windows,
+                            onchange: move |e| {
+                                spawn_host_pref(state, "smartDisplay", e.checked(), "已更新智能显示切换策略");
+                            },
+                        }
+                    }
+                    div { class: "p-inline-actions", style: "margin-top: 8px;",
+                        if host.vdd_installed {
+                            button {
+                                r#type: "button",
+                                class: if host.vdd_enabled { "p-btn p-secondary" } else { "p-btn p-primary" },
+                                disabled: busy || !host.ready,
+                                onclick: move |_| {
+                                    let act = if host.vdd_enabled { "disableVdd" } else { "createVdd" };
+                                    let msg = if host.vdd_enabled { "已关闭超级隐私虚拟屏" } else { "已创建超级隐私虚拟屏" };
+                                    spawn_host_action(state, act, msg);
+                                },
+                                if host.vdd_enabled { "关闭虚拟屏" } else { "创建虚拟屏" }
+                            }
+                        } else {
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-primary",
+                                disabled: busy || !host.ready,
+                                onclick: move |_| { spawn_host_action(state, "wingetVdd", "已打开 winget 安装虚拟屏驱动"); },
+                                "一键安装 VDD (winget)"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "openVddReleases", "已打开官方 MttVDD 下载页"); },
+                            "官方驱动页"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "recoverWindows", "已将屏幕外窗口移回主桌面"); },
+                            "找回窗口"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "repairDesktop", "已执行桌面布局修复"); },
+                            "修复桌面拓扑"
+                        }
+                        if host.active_stream_count > 0 {
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-danger",
+                                disabled: busy || !host.ready,
+                                onclick: move |_| { spawn_host_action(state, "disconnectStream", "已断开当前远端串流会话"); },
+                                "断开当前串流"
+                            }
+                        }
+                    }
+                }
+
+                section { class: "p-modal-group p-bento-span-2",
+                    div { class: "p-modal-group-title", "串流音频与虚拟外设" }
+                    label { class: "p-setting-row",
+                        span {
+                            "启用串流音频采集 (stream_audio)"
+                            small { "关闭后仅串流画面，不采集并回传被控端系统声音" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            "data-act": "host-engine-stream-audio",
+                            checked: engine_cfg.stream_audio,
+                            onchange: move |e| {
+                                let checked = e.checked();
+                                state.write().host_engine_cfg.stream_audio = checked;
+                                let cfg = state.read().host_engine_cfg.clone();
+                                match settings::save_host_engine_config(&cfg) {
+                                    Ok(()) => announce(
+                                        state,
+                                        if checked { "已开启串流音频采集" } else { "已关闭串流音频采集" },
+                                    ),
+                                    Err(err) => announce(state, format!("保存失败：{err}")),
+                                }
+                            },
+                        }
+                    }
+                    label { class: "p-form-field", "声音屏蔽（按进程排除语音回声）" }
+                    p { class: "p-note", style: "margin-top: 0;",
+                        "多个进程名用逗号分隔。只有一个目标进程树运行时，主机会从串流音频中排除它；多个独立目标同时运行或排除录音无法启动时暂时静音，条件恢复后自动继续。"
+                    }
+                    input {
+                        class: "p-field",
+                        r#type: "text",
+                        placeholder: "例如：QQ.exe, WeChat.exe, Discord.exe, KOOK.exe",
+                        value: "{audio_exclude_input}",
+                        oninput: move |e| {
+                            state.write().host_audio_exclude_input = e.value();
+                        },
+                    }
+                    div { class: "p-inline-actions", style: "margin-top: 8px; flex-wrap: wrap;",
+                        for preset in ["QQ.exe", "WeChat.exe", "Discord.exe", "KOOK.exe"] {
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-ghost",
+                                onclick: move |_| {
+                                    let mut st = state.write();
+                                    let mut items: Vec<String> = st
+                                        .host_audio_exclude_input
+                                        .split([',', ';', '\n'])
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .collect();
+                                    if let Some(pos) = items.iter().position(|x| x.eq_ignore_ascii_case(preset)) {
+                                        items.remove(pos);
+                                    } else {
+                                        items.push(preset.to_string());
+                                    }
+                                    st.host_audio_exclude_input = items.join(", ");
+                                },
+                                "+ {preset}"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-primary",
+                            onclick: move |_| {
+                                let val = state.read().host_audio_exclude_input.clone();
+                                match save_audio_exclude_processes(&val) {
+                                    Ok(()) => announce(state, "声音屏蔽进程已保存（串流中自动生效）"),
+                                    Err(err) => announce(state, format!("保存失败：{err}")),
+                                }
+                            },
+                            "保存屏蔽列表"
+                        }
+                    }
+                    div { class: "p-setting-row", style: "margin-top: 8px;",
+                        span {
+                            "虚拟麦克风 (PiuLinkMic · WASAPI)"
+                            small { "状态：{host.mic_status}。安装后可在远端通话中直接回传控制端语音。" }
+                        }
+                        div { class: "p-inline-actions", style: "margin-top: 0;",
+                            if host.mic_has_package && !host.mic_ready {
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-primary",
+                                    disabled: busy || !host.ready,
+                                    onclick: move |_| { spawn_host_action(state, "installMic", "已完成虚拟麦克风安装"); },
+                                    "安装 PiuLinkMic"
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-secondary",
+                                disabled: busy || !host.ready,
+                                onclick: move |_| { spawn_host_action(state, "openSoundSettings", "已打开 Windows 声音设置"); },
+                                "Windows 声音设置"
+                            }
+                        }
+                    }
+                    div { class: "p-setting-row",
+                        span {
+                            "ViGEmBus 虚拟游戏手柄驱动"
+                            small { "用于将远端 Xbox / DualShock 手柄输入透传至本机游戏" }
+                        }
+                        span {
+                            class: if host.ready { "p-badge" } else { "p-badge p-badge-warn" },
+                            if host.ready { "ViGEm 就绪" } else { "等待服务" }
+                        }
+                    }
+                }
+
+    }
+}
+
+pub(super) fn render_host_network_tab(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let exe_path = s.exe_path.clone();
+    let tx = s.tx.clone();
+    let host = s.local_host.clone();
+    let engine_cfg = s.host_engine_cfg.clone();
+    let engine_fec_input = s.host_engine_fec_input.clone();
+    let engine_ping_input = s.host_engine_ping_input.clone();
+    let engine_err = s.host_engine_error.clone();
+    let busy = s.local_host_busy;
+    let host_port_custom = s.host_port_custom_enabled;
+    let public_rev = s.public_toggle_rev;
+    let port_rev = s.host_port_toggle_rev;
+    let host_port_input = s.host_port_input.clone();
+    let host_port_err = s.host_port_error.clone();
+    drop(s);
+    let exe_pub = exe_path.clone();
+    let tx_pub = tx.clone();
+    let exe_port_reset = exe_path.clone();
+    let exe_port_save = exe_path.clone();
+    let tx_port_reset = tx.clone();
+    let tx_port_save = tx.clone();
+    let addr_text = if host.addresses.is_empty() {
+        "局域网自动获取".to_string()
+    } else {
+        host.addresses.join(" · ")
+    };
+    rsx! {
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "本机网络、公网直连与被控端口" }
+                    p { class: "p-note", style: "margin-top: 0;", "局域网 IP：{addr_text}" }
+                    p { class: "p-note", style: "margin-top: 4px;",
+                        if let Some(ip) = host.tailscale_ip.as_deref().filter(|_| host.tailscale_ready) {
+                            "Tailscale 私有组网已连接：{ip}"
+                        } else {
+                            "Tailscale 未连接或未安装（跨网自动通过 P2P 打洞直连）。"
+                        }
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "允许公网直连"
+                            small { "允许从其他网络发起 P2P 或公网连接请求" }
+                        }
+                        for _k in [format!("{public_rev}-{}", host.public_enabled)] {
+                            {
+                                let exe_pub = exe_pub.clone();
+                                let tx_pub = tx_pub.clone();
+                                rsx! {
+                                    input {
+                                        key: "{_k}",
+                                        class: "p-switch",
+                                        r#type: "checkbox",
+                                        disabled: busy || !host.ready,
+                                        checked: host.public_enabled,
+                                        onchange: move |e| {
+                                            let desired = e.checked();
+                                            if desired && !host.has_password {
+                                                prompt_set_host_password_first(state, false);
+                                                return;
+                                            }
+                                            let pwd = effective_host_action_password(&state.read());
+                                            state.write().local_host_busy = true;
+                                            let exe = exe_pub.clone();
+                                            let tx = tx_pub.clone();
+                                            std::thread::spawn(move || {
+                                                let stop = AtomicBool::new(false);
+                                                let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
+                                                let result = settings::set_local_public(&exe, desired, pwd_opt, &stop);
+                                                let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                                    kind: HostUpdateKind::Public,
+                                                    result,
+                                                    notice: if desired { "已开启公网直连" } else { "已关闭公网直连" },
+                                                    clear_passwords: false,
+                                                });
+                                            });
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "启用高级自定义被控端口"
+                            small { "默认端口 {crate::devices::DEFAULT_PORT}，修改后会重启本机串流服务" }
+                        }
+                        for _k in [format!("{port_rev}-{host_port_custom}")] {
+                            {
+                                let exe_port_reset = exe_port_reset.clone();
+                                let tx_port_reset = tx_port_reset.clone();
+                                rsx! {
+                                    input {
+                                        key: "{_k}",
+                                        class: "p-switch",
+                                        r#type: "checkbox",
+                                        disabled: busy || !host.ready,
+                                        checked: host_port_custom,
+                                        onchange: move |e| {
+                                            let on = e.checked();
+                                            if !on {
+                                                let pwd = effective_host_action_password(&state.read());
+                                                {
+                                                    let mut st = state.write();
+                                                    st.host_port_custom_enabled = false;
+                                                    st.host_port_dirty = true;
+                                                    st.host_port_error.clear();
+                                                    st.local_host_busy = true;
+                                                }
+                                                let exe = exe_port_reset.clone();
+                                                let tx = tx_port_reset.clone();
+                                                std::thread::spawn(move || {
+                                                    let stop = AtomicBool::new(false);
+                                                    let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
+                                                    let result = settings::set_local_host_port(&exe, None, pwd_opt, &stop);
+                                                    let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                                        kind: HostUpdateKind::Port,
+                                                        result,
+                                                        notice: "已恢复默认被控端口，正在重启串流服务",
+                                                        clear_passwords: false,
+                                                    });
+                                                });
+                                            } else {
+                                                let mut st = state.write();
+                                                st.host_port_custom_enabled = true;
+                                                st.host_port_dirty = true;
+                                                st.host_port_error.clear();
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if host_port_custom {
+                        div { class: "p-port-row",
+                            input {
+                                class: "p-field",
+                                placeholder: "{crate::devices::DEFAULT_PORT}",
+                                value: "{host_port_input}",
+                                oninput: move |e| {
+                                    let mut st = state.write();
+                                    st.host_port_input = e.value();
+                                    st.host_port_dirty = true;
+                                    st.host_port_error.clear();
+                                },
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-secondary",
+                                disabled: busy || !host.ready,
+                                onclick: move |_| {
+                                    let (raw, pwd) = {
+                                        let st = state.read();
+                                        (
+                                            st.host_port_input.trim().to_string(),
+                                            effective_host_action_password(&st),
+                                        )
+                                    };
+                                    let Ok(port) = raw.parse::<u16>() else {
+                                        state.write().host_port_error = "请输入有效的数字端口。".to_string();
+                                        return;
+                                    };
+                                    if !is_valid_host_base_port(port) {
+                                        state.write().host_port_error = format!(
+                                            "被控端口须在 {} 到 {} 之间，且派生端口不能与保留端口 48011-48013 冲突。",
+                                            crate::devices::MIN_CUSTOM_PORT,
+                                            crate::devices::MAX_CUSTOM_PORT
+                                        );
+                                        return;
+                                    }
+                                    state.write().local_host_busy = true;
+                                    let exe = exe_port_save.clone();
+                                    let tx = tx_port_save.clone();
+                                    std::thread::spawn(move || {
+                                        let stop = AtomicBool::new(false);
+                                        let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
+                                        let result = settings::set_local_host_port(&exe, Some(port), pwd_opt, &stop);
+                                        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                            kind: HostUpdateKind::Port,
+                                            result,
+                                            notice: "被控端口已保存，正在重启串流服务",
+                                            clear_passwords: false,
+                                        });
+                                    });
+                                },
+                                "应用端口"
+                            }
+                        }
+                    }
+                    if !host_port_err.is_empty() {
+                        p { class: "p-form-error", "{host_port_err}" }
+                    }
+                }
+
+                { render_rendezvous_servers_section(state) }
+
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "引擎传输调优" }
+                    p { class: "p-note", style: "margin-top: 0;",
+                        "配置底层 Rust 串流引擎的 UPnP 自动端口映射、前向纠错 (FEC) 冗余比例与心跳超时。"
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "UPnP 自动端口映射 (upnp)"
+                            small { "尝试通过路由器 UPnP/IGD 自动开放串流端口" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            "data-act": "host-engine-upnp",
+                            checked: engine_cfg.upnp,
+                            onchange: move |e| {
+                                state.write().host_engine_cfg.upnp = e.checked();
+                            },
+                        }
+                    }
+                    label { class: "p-form-field", "FEC 前向纠错冗余比例（1–255%，默认 20）" }
+                    input {
+                        class: "p-field",
+                        r#type: "number",
+                        min: "1",
+                        max: "255",
+                        placeholder: "20",
+                        value: "{engine_fec_input}",
+                        oninput: move |e| {
+                            let mut st = state.write();
+                            st.host_engine_fec_input = e.value();
+                            st.host_engine_error.clear();
+                        },
+                    }
+                    label { class: "p-form-field", "心跳超时 Ping Timeout（毫秒，-1 表示默认 20 秒）" }
+                    input {
+                        class: "p-field",
+                        r#type: "number",
+                        min: "-1",
+                        placeholder: "-1",
+                        value: "{engine_ping_input}",
+                        oninput: move |e| {
+                            let mut st = state.write();
+                            st.host_engine_ping_input = e.value();
+                            st.host_engine_error.clear();
+                        },
+                    }
+                    if !engine_err.is_empty() {
+                        p { class: "p-form-error", "{engine_err}" }
+                    }
+                    div { class: "p-inline-actions", style: "margin-top: 10px;",
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-primary",
+                            "data-act": "host-save-engine-net",
+                            onclick: move |_| {
+                                let (fec_raw, ping_raw) = {
+                                    let st = state.read();
+                                    (
+                                        st.host_engine_fec_input.trim().to_string(),
+                                        st.host_engine_ping_input.trim().to_string(),
+                                    )
+                                };
+                                let Ok(fec) = fec_raw.parse::<u32>() else {
+                                    state.write().host_engine_error = "FEC 冗余比例须为 1 到 255 之间的整数。".to_string();
+                                    return;
+                                };
+                                if !(1..=255).contains(&fec) {
+                                    state.write().host_engine_error = "FEC 冗余比例须在 1 到 255 之间。".to_string();
+                                    return;
+                                }
+                                let Ok(ping) = ping_raw.parse::<i32>() else {
+                                    state.write().host_engine_error = "心跳超时须为 -1 或非负整数（毫秒）。".to_string();
+                                    return;
+                                };
+                                if ping < -1 {
+                                    state.write().host_engine_error = "心跳超时须大于或等于 -1（-1 表示默认 20 秒）。".to_string();
+                                    return;
+                                }
+                                let cfg = {
+                                    let mut st = state.write();
+                                    st.host_engine_cfg.fec_percentage = fec;
+                                    st.host_engine_cfg.ping_timeout = ping;
+                                    st.host_engine_error.clear();
+                                    st.host_engine_cfg.clone()
+                                };
+                                match settings::save_host_engine_config(&cfg) {
+                                    Ok(()) => announce(state, "引擎传输调优已保存至 sunshine.conf"),
+                                    Err(err) => {
+                                        state.write().host_engine_error = err.clone();
+                                        announce(state, format!("保存失败：{err}"));
+                                    }
+                                }
+                            },
+                            "保存传输调优"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.installed,
+                            onclick: move |_| {
+                                spawn_refresh_host_all(state);
+                                announce(state, "已刷新本机网络与 Tailscale 状态");
+                            },
+                            "刷新网络状态"
+                        }
+                    }
+                }
+
+                section { class: "p-modal-group p-bento-span-2",
+                    div { class: "p-modal-group-title", "OpenSSH 远程终端与密钥管理" }
+                    p { class: "p-note", style: "margin-top: 0;",
+                        if host.ssh_username.trim().is_empty() {
+                            "{host.ssh_status} · 端口 {host.ssh_port}"
+                        } else {
+                            "{host.ssh_status} · 账户 {host.ssh_username} · 端口 {host.ssh_port}"
+                        }
+                    }
+                    p { class: "p-note", style: "margin-top: 4px;",
+                        "仅信任已配对控制端的 Ed25519 公钥（authorized_keys 自动与已授权设备同步，禁用弱口令登录）。"
+                    }
+                    div { class: "p-inline-actions", style: "margin-top: 8px;",
+                        button {
+                            r#type: "button",
+                            class: if host.ssh_running { "p-btn p-secondary" } else { "p-btn p-primary" },
+                            disabled: busy || !host.ready,
+                            onclick: move |_| {
+                                let (act, msg) = if host.ssh_running {
+                                    ("disableSsh", "已停止 OpenSSH 服务")
+                                } else {
+                                    ("enableSsh", "已启用 OpenSSH 远端终端服务")
+                                };
+                                spawn_host_action(state, act, msg);
+                            },
+                            if host.ssh_running { "停止 OpenSSH" } else { "启用 OpenSSH" }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| {
+                                state.write().set_host_tab(HostSettingsTab::Security);
+                                spawn_load_authorized_devices(state);
+                            },
+                            "管理已授权公钥设备…"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "openWebAccess", "已打开网页投屏窗口"); },
+                            "网页免安装访问…"
+                        }
+                    }
+                }
+
+    }
+}
+
+pub(super) fn render_host_files_service_tab(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let exe_path = s.exe_path.clone();
+    let host = s.local_host.clone();
+    let host_langs = s.host_languages.clone();
+    let file_inbox_input = if s.host_file_inbox_dirty || !s.host_file_inbox_input.is_empty() {
+        s.host_file_inbox_input.clone()
+    } else {
+        host.file_inbox.clone()
+    };
+    let file_inbox_err = s.host_file_inbox_error.clone();
+    let skill_export_busy = s.skill_export_busy;
+    let busy = s.local_host_busy;
+    drop(s);
+    rsx! {
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "文件收发与自定义收件目录" }
+                    p { class: "p-note", style: "margin-top: 0;",
+                        "伴随服务(48011)：",
+                        if host.companion_listening { "监听中" } else { "待机" },
+                        " · 文件传输(48012)：",
+                        if host.file_transfer_listening { "监听中" } else { "待机" }
+                    }
+                    label { class: "p-form-field", "自定义收件目录 (file_inbox)" }
+                    div { class: "p-inline-actions", style: "margin-top: 0;",
+                        input {
+                            class: "p-field",
+                            style: "flex: 1; min-width: 180px;",
+                            r#type: "text",
+                            placeholder: "例如：C:\\Users\\你的用户名\\Downloads\\PiuLink",
+                            value: "{file_inbox_input}",
+                            oninput: move |e| {
+                                let mut st = state.write();
+                                st.host_file_inbox_input = e.value();
+                                st.host_file_inbox_dirty = true;
+                                st.host_file_inbox_error.clear();
+                            },
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            "data-act": "host-save-file-inbox",
+                            onclick: move |_| {
+                                let raw = {
+                                    let st = state.read();
+                                    if st.host_file_inbox_dirty || !st.host_file_inbox_input.is_empty() {
+                                        st.host_file_inbox_input.clone()
+                                    } else {
+                                        st.local_host.file_inbox.clone()
+                                    }
+                                };
+                                match settings::save_local_file_inbox(&raw) {
+                                    Ok(saved) => {
+                                        let mut st = state.write();
+                                        st.host_file_inbox_input = saved.clone();
+                                        st.local_host.file_inbox = saved;
+                                        st.host_file_inbox_dirty = false;
+                                        st.host_file_inbox_error.clear();
+                                        drop(st);
+                                        announce(state, "自定义收件目录已保存");
+                                    }
+                                    Err(err) => {
+                                        state.write().host_file_inbox_error = err.clone();
+                                        announce(state, format!("保存失败：{err}"));
+                                    }
+                                }
+                            },
+                            "保存收件目录"
+                        }
+                    }
+                    if !file_inbox_err.is_empty() {
+                        p { class: "p-form-error", "{file_inbox_err}" }
+                    }
+                    div { class: "p-inline-actions", style: "margin-top: 10px;",
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-primary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "openSendFiles", "正在打开文件发送窗口"); },
+                            "发送文件到设备…"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "openInbox", "已打开收件目录"); },
+                            "打开收件目录"
+                        }
+                    }
+                }
+
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "服务控制、语言与诊断" }
+                    label { class: "p-setting-row",
+                        span {
+                            "被控端界面语言"
+                            small { "支持简体中文、English 等界面语言，切换后即时同步本机托盘与服务" }
+                        }
+                        if !host_langs.options.is_empty() {
+                            select {
+                                class: "p-field",
+                                value: "{host_langs.selected}",
+                                onchange: move |e| { spawn_set_host_language(state, e.value()); },
+                                for opt in host_langs.options.iter() {
+                                    option {
+                                        value: "{opt.code}",
+                                        selected: opt.code == host_langs.selected,
+                                        "{opt.display_name}"
+                                    }
+                                }
+                            }
+                        } else {
+                            select {
+                                class: "p-field",
+                                disabled: true,
+                                option { value: "zh-CN", selected: true, "简体中文（默认）" }
+                            }
+                        }
+                    }
+                    div { class: "p-inline-actions", style: "margin-top: 10px; flex-wrap: wrap;",
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-primary",
+                            "data-act": "host-restart-engine",
+                            disabled: busy || !host.installed,
+                            onclick: move |_| {
+                                spawn_restart_host_engine(state, "已请求重启本机串流引擎");
+                            },
+                            "重启串流引擎"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "openHostLogs", "已打开被控端日志目录"); },
+                            "打开被控端日志"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: skill_export_busy,
+                            onclick: move |_| { trigger_export_skill(state); },
+                            if skill_export_busy { "正在导出诊断 Skill…" } else { "导出诊断 Skill" }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-ghost",
+                            onclick: move |_| open_diagnostics_upload(state, String::new()),
+                            "上传诊断日志"
+                        }
+                    }
+                }
+    }
+}

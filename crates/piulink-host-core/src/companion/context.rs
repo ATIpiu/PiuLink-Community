@@ -1,0 +1,288 @@
+use super::enumeration::enumerate_displays;
+use super::types::*;
+use crate::access_authority::DeviceAccessAuthority;
+use crate::file_transfer::FileTransferManager;
+use crate::recovery::DisplayRecoveryJournal;
+use crate::ssh::SshManager;
+use crate::tls_identity::{compute_cert_sha256_upper, HostTlsIdentity};
+use rustls::ServerConfig;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+pub struct CompanionContext {
+    pub host_fingerprint: String,
+    pub authority: Option<Arc<Mutex<DeviceAccessAuthority>>>,
+    pub paired_state_path: Option<std::path::PathBuf>,
+    pub recovery: Option<DisplayRecoveryJournal>,
+    pub file_transfer: Option<FileTransferManager>,
+    pub ssh: Option<SshManager>,
+    pub tls_config: Option<Arc<ServerConfig>>,
+    pub allow_os_clipboard: bool,
+    pub(super) clipboard_reader:
+        Option<Arc<dyn Fn() -> anyhow::Result<ClipboardReadOutcome> + Send + Sync>>,
+    pub(super) clipboard_writer: Option<Arc<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>>,
+    pub(super) clipboard_state: Arc<Mutex<ClipboardSnapshotState>>,
+    pub(super) display_enumerator: Option<Arc<dyn Fn() -> Vec<CompanionDisplay> + Send + Sync>>,
+    pub(super) display_disabler: Option<Arc<dyn Fn(&str) -> anyhow::Result<bool> + Send + Sync>>,
+    pub(super) terminal_handler: Option<TerminalRouteHandler>,
+    pub approval_callback: Option<Arc<dyn Fn(&str, &str) -> ApprovalDecision + Send + Sync>>,
+    pub approval_wait_timeout: Duration,
+    pub last_input_status: Arc<Mutex<Option<serde_json::Value>>>,
+    pub last_session_displays: Arc<Mutex<Option<serde_json::Value>>>,
+    pub(super) lease: Arc<Mutex<Option<ActiveDisplayLease>>>,
+    pub(super) selected_display_id: Arc<Mutex<Option<String>>>,
+    pub(super) exclusive_display: Arc<Mutex<bool>>,
+    pub(super) virtual_extension_active: Arc<Mutex<bool>>,
+    pub(super) super_screen_virtual_preexisting: Arc<Mutex<bool>>,
+    pub(super) session_displays_lock: Arc<Mutex<()>>,
+    pub(super) microphone_active: Arc<AtomicBool>,
+    pub(super) microphone_backends: Option<Vec<String>>,
+    pub(super) microphone_selected_backend: Arc<Mutex<Option<String>>>,
+    pub(super) authorized_peers: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl CompanionContext {
+    pub fn new(host_fingerprint: impl Into<String>) -> Self {
+        let tls_config = HostTlsIdentity::generate()
+            .ok()
+            .and_then(|id| id.build_server_config().ok());
+        Self {
+            host_fingerprint: host_fingerprint.into(),
+            authority: None,
+            paired_state_path: None,
+            recovery: None,
+            file_transfer: None,
+            ssh: None,
+            tls_config,
+            allow_os_clipboard: false,
+            clipboard_reader: None,
+            clipboard_writer: None,
+            clipboard_state: Arc::new(Mutex::new(ClipboardSnapshotState::default())),
+            display_enumerator: None,
+            display_disabler: None,
+            terminal_handler: None,
+            approval_callback: None,
+            approval_wait_timeout: Duration::ZERO,
+            last_input_status: Arc::new(Mutex::new(None)),
+            last_session_displays: Arc::new(Mutex::new(None)),
+            lease: Arc::new(Mutex::new(None)),
+            selected_display_id: Arc::new(Mutex::new(None)),
+            exclusive_display: Arc::new(Mutex::new(false)),
+            virtual_extension_active: Arc::new(Mutex::new(false)),
+            super_screen_virtual_preexisting: Arc::new(Mutex::new(false)),
+            session_displays_lock: Arc::new(Mutex::new(())),
+            microphone_active: Arc::new(AtomicBool::new(false)),
+            microphone_backends: None,
+            microphone_selected_backend: Arc::new(Mutex::new(None)),
+            authorized_peers: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_os_clipboard(mut self, enabled: bool) -> Self {
+        self.allow_os_clipboard = enabled;
+        self
+    }
+
+    pub fn with_clipboard_reader<F>(mut self, reader: F) -> Self
+    where
+        F: Fn() -> anyhow::Result<ClipboardReadOutcome> + Send + Sync + 'static,
+    {
+        self.clipboard_reader = Some(Arc::new(reader));
+        self
+    }
+
+    pub fn with_clipboard_writer<F>(mut self, writer: F) -> Self
+    where
+        F: Fn(&str) -> anyhow::Result<()> + Send + Sync + 'static,
+    {
+        self.clipboard_writer = Some(Arc::new(writer));
+        self
+    }
+
+    pub fn with_display_enumerator<F>(mut self, enumerator: F) -> Self
+    where
+        F: Fn() -> Vec<CompanionDisplay> + Send + Sync + 'static,
+    {
+        self.display_enumerator = Some(Arc::new(enumerator));
+        self
+    }
+
+    pub fn with_display_disabler<F>(mut self, disabler: F) -> Self
+    where
+        F: Fn(&str) -> anyhow::Result<bool> + Send + Sync + 'static,
+    {
+        self.display_disabler = Some(Arc::new(disabler));
+        self
+    }
+
+    pub fn with_terminal_handler<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(TerminalHttpRequest<'_>, &mut dyn TerminalHttpStream) -> std::io::Result<()>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.terminal_handler = Some(Arc::new(handler));
+        self
+    }
+
+    pub(super) fn current_displays(&self) -> Vec<CompanionDisplay> {
+        if let Some(enumerator) = &self.display_enumerator {
+            enumerator()
+        } else {
+            enumerate_displays()
+        }
+    }
+
+    pub fn with_microphone_backends(mut self, backends: Vec<String>) -> Self {
+        self.microphone_backends = Some(backends);
+        self
+    }
+
+    pub(super) fn resolved_microphone_backends(&self) -> Vec<String> {
+        self.microphone_backends
+            .clone()
+            .unwrap_or_else(default_microphone_backends)
+    }
+
+    pub(super) fn microphone_capability_json(&self) -> serde_json::Value {
+        let backends = self.resolved_microphone_backends();
+        let supported = !backends.is_empty();
+        let active = self.microphone_active.load(Ordering::Acquire);
+        let selected = self
+            .microphone_selected_backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|b| backends.iter().any(|item| item == b))
+            .or_else(|| backends.first().cloned());
+        serde_json::json!({
+            "supported": supported,
+            "active": active,
+            "backends": backends,
+            "selectedBackend": selected,
+            "backend": selected,
+            "accepted": true,
+            "status": "accepted",
+        })
+    }
+
+    pub fn with_approval_callback<F>(mut self, cb: F) -> Self
+    where
+        F: Fn(&str, &str) -> ApprovalDecision + Send + Sync + 'static,
+    {
+        self.approval_callback = Some(Arc::new(cb));
+        self
+    }
+
+    pub fn with_approval_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.approval_wait_timeout = timeout;
+        self
+    }
+
+    pub fn with_authority(mut self, authority: Arc<Mutex<DeviceAccessAuthority>>) -> Self {
+        self.authority = Some(authority);
+        self
+    }
+
+    pub fn with_paired_state_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.paired_state_path = Some(path.into());
+        self
+    }
+
+    pub fn with_recovery(mut self, recovery: DisplayRecoveryJournal) -> Self {
+        self.recovery = Some(recovery);
+        self
+    }
+
+    pub fn with_file_transfer(mut self, ft: FileTransferManager) -> Self {
+        self.file_transfer = Some(ft);
+        self
+    }
+
+    pub fn with_ssh(mut self, ssh: SshManager) -> Self {
+        self.ssh = Some(ssh);
+        self
+    }
+
+    pub fn with_tls_identity(mut self, identity: &HostTlsIdentity) -> Self {
+        if let Ok(cfg) = identity.build_server_config() {
+            self.tls_config = Some(cfg);
+        }
+        self
+    }
+
+    pub(super) fn is_paired_in_state_json(&self, fingerprint: &str) -> bool {
+        let Some(path) = &self.paired_state_path else {
+            return false;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        let Some(devices) = json
+            .get("root")
+            .and_then(|r| r.get("named_devices"))
+            .and_then(|d| d.as_array())
+        else {
+            return false;
+        };
+        for dev in devices {
+            let Some(pem) = dev.get("cert").and_then(|c| c.as_str()) else {
+                continue;
+            };
+            let mut cursor = std::io::Cursor::new(pem.as_bytes());
+            let first_cert = rustls_pemfile::certs(&mut cursor).next();
+            if let Some(Ok(cert)) = first_cert {
+                if compute_cert_sha256_upper(&cert).eq_ignore_ascii_case(fingerprint) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn is_paired_peer(&self, fingerprint: &str) -> bool {
+        let mut present_in_authority = false;
+        if let Some(auth) = &self.authority {
+            let mut guard = auth.lock().unwrap_or_else(|e| e.into_inner());
+            guard.reload_from_disk();
+            if let Some(existing) = guard
+                .devices()
+                .iter()
+                .find(|d| d.fingerprint.eq_ignore_ascii_case(fingerprint))
+            {
+                present_in_authority = true;
+                if existing.trusted {
+                    return true;
+                }
+            }
+        }
+        // Devices that just passed password auth or AllowOnce approval in this Host process
+        // (trusted = false) are authorized for companion display/session APIs until removed
+        // from DeviceAccessAuthority or expired.
+        if present_in_authority {
+            let key = fingerprint.to_ascii_uppercase();
+            let mut grants = self
+                .authorized_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&granted_at) = grants.get(&key) {
+                if granted_at.elapsed() < Duration::from_secs(7200) {
+                    return true;
+                }
+                grants.remove(&key);
+            }
+        }
+        // Devices approved once (trusted = false) are still enrolled in state.json for the
+        // active pairing; fall through so companion display/session APIs do not reject them
+        // with 403 paired_tls_required while the stream host considers them paired.
+        self.is_paired_in_state_json(fingerprint)
+    }
+}
+

@@ -1,0 +1,514 @@
+use super::context::CompanionContext;
+use super::http_aux::{
+    handle_displays_clipboard_route, handle_displays_microphone_route,
+    handle_input_status_route, handle_microphone_route, handle_ssh_authorize_route,
+    handle_ssh_route, handle_transfer_pair_route,
+};
+use super::http_display_session::handle_displays_session_route;
+use super::inventory::{build_inventory_with_context, utc_rfc3339_plus_secs};
+use super::types::*;
+use crate::display_topology::{
+    apply_display_selection, ensure_physical_display_not_undersized,
+    has_available_mttvdd_target, validate_selection_request,
+    DisplaySelectionRequest, MANAGED_VIRTUAL_DISPLAY_ID,
+};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<String> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if byte[0] != b'\r' {
+                    if buf.len() >= max_bytes {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidData,
+                            "HTTP line too long",
+                        ));
+                    }
+                    buf.push(byte[0]);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
+}
+
+pub(super) fn write_json_response<W: Write>(
+    writer: &mut W,
+    status: u16,
+    body: &serde_json::Value,
+) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    writer.write_all(header.as_bytes())?;
+    writer.write_all(&payload)?;
+    writer.flush()
+}
+
+pub(super) fn handle_http_request<S: TerminalHttpStream>(
+    stream: &mut S,
+    peer_ip: IpAddr,
+    peer_fp: Option<&str>,
+    paired_tls: bool,
+    ctx: &CompanionContext,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let request_line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)?;
+    if request_line.is_empty() {
+        return Ok(());
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if !(version == "HTTP/1.1" || version == "HTTP/1.0") {
+        return write_json_response(
+            reader.into_inner(),
+            400,
+            &serde_json::json!({"error": "invalid_request"}),
+        );
+    }
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for _ in 0..MAX_HEADER_LINES {
+        let line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    // /v1/displays* and /v1/terminal* require paired mTLS.
+    if (path.starts_with("/v1/displays") || path.starts_with("/v1/terminal")) && !paired_tls {
+        if content_length > 0 && content_length <= MAX_HTTP_BODY_BYTES {
+            let mut drain = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut drain);
+        }
+        return write_json_response(
+            reader.into_inner(),
+            403,
+            &serde_json::json!({"error": "paired_tls_required"}),
+        );
+    }
+
+    if path.starts_with("/v1/terminal") {
+        let Some(handler) = &ctx.terminal_handler else {
+            return write_json_response(
+                reader.into_inner(),
+                404,
+                &serde_json::json!({"error": "terminal_unavailable"}),
+            );
+        };
+        if content_length > MAX_HTTP_BODY_BYTES {
+            return write_json_response(
+                reader.into_inner(),
+                400,
+                &serde_json::json!({"error": "invalid_request", "message": "Request body too large."}),
+            );
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body)?;
+        }
+        let initial_stream_bytes = reader.buffer().to_vec();
+        let req = TerminalHttpRequest {
+            method,
+            raw_target: path,
+            headers: &headers,
+            body,
+            initial_stream_bytes,
+        };
+        return handler(req, reader.into_inner());
+    }
+
+    match (method, path) {
+        ("GET", "/v1/displays") => {
+            let inv = build_inventory_with_context(ctx, None);
+            let body = serde_json::to_value(inv).unwrap_or_default();
+            write_json_response(reader.into_inner(), 200, &body)
+        }
+        ("POST", "/v1/displays/select") => {
+            if content_length < 2 || content_length > 4096 {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            }
+            let mut buf = vec![0u8; content_length];
+            reader.read_exact(&mut buf)?;
+            let Ok(mut req) = serde_json::from_slice::<DisplaySelectionRequest>(&buf) else {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_json"}),
+                );
+            };
+            if let Err(err) = validate_selection_request(&req) {
+                let msg = err.to_string();
+                let code = if msg.contains("scale") {
+                    "invalid_display_scale"
+                } else if msg.contains("dimensions") || msg.contains("width and height") {
+                    "invalid_resolution"
+                } else {
+                    "invalid_request"
+                };
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": code, "detail": msg}),
+                );
+            }
+            let exclusive = req.exclusive_display.unwrap_or(false);
+            let device_id_trimmed = req
+                .display_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if req.gather_windows.unwrap_or(false) && (exclusive || device_id_trimmed.is_none()) {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_window_target"}),
+                );
+            }
+            if !exclusive
+                && device_id_trimmed
+                    .is_some_and(|id| id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID))
+            {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_display"}),
+                );
+            }
+            if exclusive && device_id_trimmed.is_none() {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "exclusive_requires_display"}),
+                );
+            }
+            if req.scale_percent.is_some() && device_id_trimmed.is_none() {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_display_scale"}),
+                );
+            }
+            if !exclusive && req.width.is_some() {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_resolution"}),
+                );
+            }
+
+            let request_id = req
+                .request_id
+                .as_deref()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                .map(|u| u.to_string())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            req.request_id = Some(request_id.clone());
+
+            let mode_str = match (req.width, req.height) {
+                (Some(w), Some(h)) => Some(format!("{w}x{h}x{}", req.refresh_rate.unwrap_or(60))),
+                _ => None,
+            };
+
+            let host_fp = Some(ctx.host_fingerprint.as_str());
+            if let Some(fp) = peer_fp {
+                let wants_managed_vdd = req.enable_virtual_display.unwrap_or(false)
+                    || req
+                        .display_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID));
+                let allow_shared = !req.exclusive_display.unwrap_or(false) && !wants_managed_vdd;
+                let _ = crate::stream_admin::arm_stream_launch(host_fp, &request_id, fp, peer_ip);
+                let mut joined_shared = false;
+                match crate::stream_admin::prepare_display_lease_shared(
+                    host_fp,
+                    &request_id,
+                    fp,
+                    false,
+                    None,
+                    mode_str.as_deref(),
+                    allow_shared,
+                ) {
+                    Ok(joined) => {
+                        joined_shared = joined;
+                    }
+                    Err(err) => {
+                        if err.to_string().contains("409") {
+                            return write_json_response(
+                                reader.into_inner(),
+                                409,
+                                &serde_json::json!({"error": "stream_active", "retrySamePermit": true}),
+                            );
+                        }
+                    }
+                }
+                if joined_shared {
+                    let _ = crate::stream_admin::prepare_display_lease_shared(
+                        host_fp,
+                        &request_id,
+                        fp,
+                        true,
+                        None,
+                        mode_str.as_deref(),
+                        true,
+                    );
+                    let selected_display_id = ctx
+                        .selected_display_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_default();
+                    let body = serde_json::json!({
+                        "status": "ready",
+                        "requestId": request_id,
+                        "expiresAt": utc_rfc3339_plus_secs(45),
+                        "selectedDisplayId": selected_display_id,
+                        "joinedShared": true,
+                    });
+                    return write_json_response(reader.into_inner(), 200, &body);
+                }
+                if wants_managed_vdd {
+                    let _ = crate::stream_admin::virtual_display_enable(host_fp, &request_id, fp);
+                    if !has_available_mttvdd_target() {
+                        for _ in 0..30 {
+                            std::thread::sleep(Duration::from_millis(100));
+                            if has_available_mttvdd_target() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            match apply_display_selection(&req, ctx.recovery.as_ref()) {
+                Ok(outcome) => {
+                    if let (Some(w), Some(h)) = (req.width, req.height) {
+                        if let Some(selected) = outcome
+                            .displays
+                            .iter()
+                            .find(|d| d.device_id == outcome.selected_display_id)
+                        {
+                            let _ = ensure_physical_display_not_undersized(
+                                selected,
+                                w,
+                                h,
+                                req.refresh_rate,
+                            );
+                        }
+                    }
+                    *ctx.selected_display_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some(outcome.selected_display_id.clone());
+                    *ctx.exclusive_display
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        req.exclusive_display.unwrap_or(false);
+
+                    if let Some(fp) = peer_fp {
+                        if crate::stream_admin::prepare_display_lease(
+                            host_fp,
+                            &request_id,
+                            fp,
+                            true,
+                            Some(&outcome.selected_display_id),
+                            mode_str.as_deref(),
+                        )
+                        .is_err()
+                        {
+                            let _ = crate::stream_admin::prepare_display_lease(
+                                host_fp,
+                                &request_id,
+                                fp,
+                                true,
+                                None,
+                                mode_str.as_deref(),
+                            );
+                        }
+                    }
+
+                    let body = serde_json::json!({
+                        "status": "ready",
+                        "requestId": request_id,
+                        "expiresAt": utc_rfc3339_plus_secs(45),
+                        "selectedDisplayId": outcome.selected_display_id,
+                    });
+                    write_json_response(reader.into_inner(), 200, &body)
+                }
+                Err(err) => {
+                    if let Some(fp) = peer_fp {
+                        let _ =
+                            crate::stream_admin::abort_stream_prepared(host_fp, &request_id, fp);
+                    }
+                    let detail = err.to_string();
+                    let lower = detail.to_ascii_lowercase();
+                    let (status_code, err_code) = if lower.contains("does not support")
+                        || lower.contains("unsupported")
+                    {
+                        (409, "unsupported_display_mode")
+                    } else if lower.contains("recovering") {
+                        (409, "display_recovering")
+                    } else if lower.contains("recovery") {
+                        (409, "display_recovery_failed")
+                    } else if lower.contains("retained") {
+                        (409, "retained_application")
+                    } else {
+                        (503, "display_prepare_failed")
+                    };
+                    write_json_response(
+                        reader.into_inner(),
+                        status_code,
+                        &serde_json::json!({"error": err_code, "detail": detail}),
+                    )
+                }
+            }
+        }
+        ("POST", "/v1/displays/lease") => {
+            if content_length < 2 || content_length > 1024 {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_lease"}),
+                );
+            }
+            let mut buf = vec![0u8; content_length];
+            reader.read_exact(&mut buf)?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct LeaseReq {
+                request_id: String,
+                action: String,
+            }
+            let Ok(req) = serde_json::from_slice::<LeaseReq>(&buf) else {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_lease"}),
+                );
+            };
+            let owner = peer_fp.unwrap_or("unknown").to_string();
+            let now = Instant::now();
+            let mut guard = ctx.lease.lock().unwrap_or_else(|e| e.into_inner());
+            let ok = match req.action.as_str() {
+                "acquire" | "renew" | "switch" | "keepalive" | "commit" => {
+                    let conflict = guard
+                        .as_ref()
+                        .is_some_and(|l| l.expires_at > now && l.owner != owner);
+                    if conflict {
+                        false
+                    } else {
+                        *guard = Some(ActiveDisplayLease {
+                            owner: owner.clone(),
+                            expires_at: now + DISPLAY_LEASE_TTL,
+                        });
+                        if let Some(fp) = peer_fp {
+                            let _ = crate::stream_admin::arm_stream_launch(
+                                Some(&ctx.host_fingerprint),
+                                &req.request_id,
+                                fp,
+                                peer_ip,
+                            );
+                        }
+                        true
+                    }
+                }
+                "release" | "abort" => {
+                    if guard.as_ref().is_some_and(|l| l.owner == owner) {
+                        *guard = None;
+                    }
+                    if let Some(fp) = peer_fp {
+                        let _ = crate::stream_admin::abort_stream_prepared(
+                            Some(&ctx.host_fingerprint),
+                            &req.request_id,
+                            fp,
+                        );
+                    }
+                    let active_streams = crate::stream_admin::get_stream_state(Some(&ctx.host_fingerprint))
+                        .map(|s| s.active_streams > 0)
+                        .unwrap_or(false);
+                    if !active_streams {
+                        if let Some(r) = ctx.recovery.as_ref() {
+                            let _ = r.repair_desktop();
+                        }
+                    }
+                    true
+                }
+                _ => {
+                    let _ = req.request_id;
+                    return write_json_response(
+                        reader.into_inner(),
+                        400,
+                        &serde_json::json!({"error": "invalid_lease"}),
+                    );
+                }
+            };
+            write_json_response(
+                reader.into_inner(),
+                if ok { 200 } else { 409 },
+                &serde_json::json!({"status": if ok { "accepted" } else { "conflict" }}),
+            )
+        }
+        ("POST", "/v1/displays/session") => {
+            handle_displays_session_route(ctx, reader, content_length, peer_fp)
+        }
+        ("POST", "/v1/displays/input-status") => {
+            handle_input_status_route(ctx, reader, content_length)
+        }
+        ("GET", "/v1/displays/microphone") | ("POST", "/v1/displays/microphone") => {
+            handle_displays_microphone_route(ctx, method, reader, content_length)
+        }
+        ("GET", "/v1/displays/clipboard") | ("POST", "/v1/displays/clipboard") => {
+            handle_displays_clipboard_route(ctx, method, reader, content_length)
+        }
+        ("GET", "/v1/microphone") => handle_microphone_route(ctx, reader, paired_tls, &headers),
+        ("GET", "/v1/ssh") => handle_ssh_route(ctx, reader, paired_tls, peer_ip),
+        ("POST", "/v1/ssh/authorize") => {
+            handle_ssh_authorize_route(ctx, reader, content_length, paired_tls, peer_ip)
+        }
+        ("POST", "/v1/transfer/pair") => {
+            handle_transfer_pair_route(ctx, reader, content_length, paired_tls, peer_ip, peer_fp)
+        }
+        _ => write_json_response(
+            reader.into_inner(),
+            404,
+            &serde_json::json!({"error": "not_found"}),
+        ),
+    }
+}

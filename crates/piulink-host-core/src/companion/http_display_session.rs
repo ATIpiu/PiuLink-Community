@@ -1,0 +1,943 @@
+use super::context::CompanionContext;
+use super::enumeration::{
+    detect_preexisting_virtual_display, enumerate_displays, live_switch_capture_with_retry,
+};
+use super::http::write_json_response;
+use super::inventory::{build_inventory_with_context, capture_key_hex};
+use super::types::*;
+use crate::display_topology::{
+    activate_exclusive_display,
+    capture_desktop_mode, disable_display, ensure_physical_display_not_undersized,
+    enter_super_screen_with_preexisting, finalize_physical_return,
+    has_available_mttvdd_target, has_available_virtual_target, prepare_physical_return,
+    resize_display_mode, should_teardown_virtual_on_super_screen_exit,
+    snapshot_physical_recovery_if_missing, MANAGED_VIRTUAL_DISPLAY_ID,
+};
+use crate::virtual_devices::{create_vdd_output, inspect_vdd, set_vdd_enabled, set_vdd_monitor_count};
+use serde::Deserialize;
+use std::io::{BufReader, Read};
+use std::time::Duration;
+
+pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
+    ctx: &CompanionContext,
+    mut reader: BufReader<&mut S>,
+    content_length: usize,
+    peer_fp: Option<&str>,
+) -> std::io::Result<()> {
+        if content_length < 2 || content_length > MAX_HTTP_BODY_BYTES {
+            return write_json_response(
+                reader.into_inner(),
+                400,
+                &serde_json::json!({"error": "invalid_request"}),
+            );
+        }
+        let mut buf = vec![0u8; content_length];
+        reader.read_exact(&mut buf)?;
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SessionDisplayCmd {
+            session_id: String,
+            action: String,
+            #[serde(default)]
+            key: Option<String>,
+            #[serde(default)]
+            expected_count: Option<i32>,
+            #[serde(default)]
+            width: Option<u32>,
+            #[serde(default)]
+            height: Option<u32>,
+            #[serde(default)]
+            fps: Option<u32>,
+        }
+        let Ok(cmd) = serde_json::from_slice::<SessionDisplayCmd>(&buf) else {
+            return write_json_response(
+                reader.into_inner(),
+                400,
+                &serde_json::json!({"error": "invalid_request"}),
+            );
+        };
+        if uuid::Uuid::parse_str(cmd.session_id.trim()).is_err() {
+            return write_json_response(
+                reader.into_inner(),
+                400,
+                &serde_json::json!({"error": "invalid_request"}),
+            );
+        }
+
+        let is_valid_hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let valid_action_params = match cmd.action.as_str() {
+            "list" | "extend-virtual" | "close-virtual-extension" => {
+                cmd.key.is_none()
+                    && cmd.expected_count.is_none()
+                    && cmd.width.is_none()
+                    && cmd.height.is_none()
+                    && cmd.fps.is_none()
+            }
+            "capture" => {
+                cmd.key.as_deref().is_some_and(|k| !k.trim().is_empty())
+                    && cmd.expected_count.is_none()
+                    && cmd.width.is_none()
+                    && cmd.height.is_none()
+                    && cmd.fps.is_none()
+            }
+            "enter-super-screen" | "exit-super-screen" => {
+                let dims_ok = match (cmd.width, cmd.height) {
+                    (None, None) => true,
+                    (Some(w), Some(h)) => {
+                        (320..=8192).contains(&w)
+                            && (320..=8192).contains(&h)
+                            && w % 2 == 0
+                            && h % 2 == 0
+                    }
+                    _ => false,
+                };
+                let fps_ok = cmd.fps.is_none_or(|f| (15..=480).contains(&f));
+                dims_ok && fps_ok && cmd.expected_count.is_none()
+            }
+            "stream-mode" => {
+                cmd.key.as_deref().is_some_and(is_valid_hex64)
+                    && cmd.width.is_some_and(|w| (320..=8192).contains(&w) && w % 2 == 0)
+                    && cmd.height.is_some_and(|h| (320..=8192).contains(&h) && h % 2 == 0)
+                    && cmd.fps.is_some_and(|f| (15..=480).contains(&f))
+                    && cmd.expected_count.is_none()
+            }
+            "resize" | "resize-stream" | "resize-display-stream" => {
+                cmd.key.as_deref().is_some_and(|k| !k.trim().is_empty())
+                    && cmd.width.is_some_and(|w| w > 0)
+                    && cmd.height.is_some_and(|h| h > 0)
+                    && cmd.fps.is_none_or(|f| (15..=480).contains(&f))
+                    && cmd.expected_count.is_none()
+            }
+            "enable" | "disable" => {
+                cmd.key.as_deref().is_some_and(is_valid_hex64)
+                    && cmd.expected_count.is_none()
+                    && cmd.width.is_none()
+                    && cmd.height.is_none()
+                    && cmd.fps.is_none()
+            }
+            "create" => {
+                cmd.key.is_none()
+                    && cmd.expected_count.is_some_and(|c| (0..16).contains(&c))
+                    && cmd.width.is_none()
+                    && cmd.height.is_none()
+                    && cmd.fps.is_none()
+            }
+            _ => false,
+        };
+        if !valid_action_params {
+            return write_json_response(
+                reader.into_inner(),
+                400,
+                &serde_json::json!({"error": "invalid_request"}),
+            );
+        }
+
+        let Ok(_gate_guard) = ctx.session_displays_lock.try_lock() else {
+            return write_json_response(
+                reader.into_inner(),
+                409,
+                &serde_json::json!({"error": "outputs_changed"}),
+            );
+        };
+
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) {
+            *ctx.last_session_displays
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(val);
+        }
+
+        let displays_now = ctx.current_displays();
+        let selected_now = ctx
+            .selected_display_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let display_key_for = |d: &CompanionDisplay| -> String {
+            d.session_output_key
+                .clone()
+                .unwrap_or_else(|| capture_key_hex(&d.windows_name))
+        };
+        let target_by_key = cmd.key.as_deref().and_then(|k| {
+            displays_now.iter().find(|d| {
+                d.device_id.eq_ignore_ascii_case(k)
+                    || d.windows_name.eq_ignore_ascii_case(k)
+                    || display_key_for(d).eq_ignore_ascii_case(k)
+                    || capture_key_hex(&d.windows_name).eq_ignore_ascii_case(k)
+            })
+        });
+        let mut active_display = target_by_key
+            .or_else(|| {
+                selected_now.as_deref().and_then(|sel| {
+                    displays_now.iter().find(|d| {
+                        d.device_id.eq_ignore_ascii_case(sel)
+                            || d.windows_name.eq_ignore_ascii_case(sel)
+                    })
+                })
+            })
+            .or_else(|| displays_now.iter().find(|d| d.is_selected))
+            .or_else(|| displays_now.iter().find(|d| d.is_primary))
+            .or_else(|| displays_now.first())
+            .cloned();
+
+        let super_screen_active = *ctx
+            .exclusive_display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            || ctx
+                .recovery
+                .as_ref()
+                .and_then(|r| r.load_pending())
+                .is_some_and(|e| e.super_screen_active);
+
+        let mut encoded_video: Option<(u32, u32, u32)> = None;
+        let mut active_override: Option<(u32, u32, u32)> = None;
+        let host_fp = Some(ctx.host_fingerprint.as_str());
+
+        match cmd.action.as_str() {
+            "list" => {
+                if let Some(fp) = peer_fp {
+                    encoded_video = crate::stream_admin::live_video_mode(
+                        host_fp,
+                        &cmd.session_id,
+                        fp,
+                        None,
+                    )
+                    .ok();
+                }
+            }
+            "stream-mode" => {
+                let (Some(w), Some(h), Some(f)) = (cmd.width, cmd.height, cmd.fps) else {
+                    return write_json_response(
+                        reader.into_inner(),
+                        400,
+                        &serde_json::json!({"error": "invalid_request"}),
+                    );
+                };
+                if let Some(target) = active_display.as_ref() {
+                    if let Some(applied) =
+                        ensure_physical_display_not_undersized(target, w, h, Some(f))
+                    {
+                        active_override = Some(applied);
+                    }
+                }
+                if let Some(fp) = peer_fp {
+                    match crate::stream_admin::live_video_mode(
+                        host_fp,
+                        &cmd.session_id,
+                        fp,
+                        Some((w, h, f)),
+                    ) {
+                        Ok(v) => encoded_video = Some(v),
+                        Err(_) => {
+                            return write_json_response(
+                                reader.into_inner(),
+                                409,
+                                &serde_json::json!({"error": "display_mode_unavailable"}),
+                            );
+                        }
+                    }
+                }
+            }
+            "resize" | "resize-stream" | "resize-display-stream" => {
+                let (Some(w), Some(h)) = (cmd.width, cmd.height) else {
+                    return write_json_response(
+                        reader.into_inner(),
+                        400,
+                        &serde_json::json!({"error": "invalid_request"}),
+                    );
+                };
+                let Some(target) = active_display.as_ref() else {
+                    return write_json_response(
+                        reader.into_inner(),
+                        409,
+                        &serde_json::json!({"error": "output_unavailable"}),
+                    );
+                };
+                let before = (target.width, target.height, target.refresh_rate);
+                if !target.is_virtual {
+                    snapshot_physical_recovery_if_missing(ctx.recovery.as_ref());
+                }
+                let prev_video = peer_fp.and_then(|fp| {
+                    crate::stream_admin::live_video_mode(host_fp, &cmd.session_id, fp, None)
+                        .ok()
+                });
+                match resize_display_mode(&target.windows_name, w, h, cmd.fps) {
+                    Ok(applied) => active_override = Some(applied),
+                    Err(_) => {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({"error": "display_mode_unavailable"}),
+                        );
+                    }
+                }
+                if cmd.action != "resize" {
+                    if let Some(fp) = peer_fp {
+                        let target_fps = cmd
+                            .fps
+                            .unwrap_or(active_override.map(|a| a.2).unwrap_or(before.2));
+                        match crate::stream_admin::live_video_mode(
+                            host_fp,
+                            &cmd.session_id,
+                            fp,
+                            Some((w, h, target_fps)),
+                        ) {
+                            Ok(v) => encoded_video = Some(v),
+                            Err(_) => {
+                                let _ = resize_display_mode(
+                                    &target.windows_name,
+                                    before.0,
+                                    before.1,
+                                    Some(before.2),
+                                );
+                                if let Some(pv) = prev_video {
+                                    let _ = crate::stream_admin::live_video_mode(
+                                        host_fp,
+                                        &cmd.session_id,
+                                        fp,
+                                        Some(pv),
+                                    );
+                                }
+                                return write_json_response(
+                                    reader.into_inner(),
+                                    409,
+                                    &serde_json::json!({"error": "display_mode_unavailable"}),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "capture" => {
+                if super_screen_active {
+                    return write_json_response(
+                        reader.into_inner(),
+                        409,
+                        &serde_json::json!({"error": "output_protected"}),
+                    );
+                }
+                let Some(target) = active_display.as_ref() else {
+                    return write_json_response(
+                        reader.into_inner(),
+                        409,
+                        &serde_json::json!({"error": "outputs_changed"}),
+                    );
+                };
+                *ctx.selected_display_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(target.device_id.clone());
+                if let Some(fp) = peer_fp {
+                    match crate::stream_admin::live_switch_capture(
+                        host_fp,
+                        &cmd.session_id,
+                        fp,
+                        &target.device_id,
+                        None,
+                    ) {
+                        Ok(v) => encoded_video = Some(v),
+                        Err(err) => {
+                            if err.to_string().contains("failed with HTTP")
+                                || crate::stream_admin::get_stream_state(host_fp).is_ok()
+                            {
+                                return write_json_response(
+                                    reader.into_inner(),
+                                    409,
+                                    &serde_json::json!({
+                                        "error": "outputs_changed",
+                                        "detail": err.to_string(),
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "extend-virtual" => {
+                snapshot_physical_recovery_if_missing(ctx.recovery.as_ref());
+                let vdd = inspect_vdd(None);
+                let via_admin = peer_fp.is_some_and(|fp| {
+                    crate::stream_admin::virtual_display_enable(host_fp, &cmd.session_id, fp)
+                        .is_ok()
+                });
+                if !via_admin {
+                    if vdd.installed && !vdd.enabled {
+                        if set_vdd_enabled(true).is_err() {
+                            return write_json_response(
+                                reader.into_inner(),
+                                409,
+                                &serde_json::json!({"error": "output_unavailable"}),
+                            );
+                        }
+                    } else if !vdd.installed && !has_available_virtual_target() {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({"error": "output_unavailable"}),
+                        );
+                    }
+                }
+                if !has_available_mttvdd_target() && inspect_vdd(None).enabled {
+                    let _ = set_vdd_monitor_count(1);
+                }
+                if !has_available_mttvdd_target() {
+                    for _ in 0..15 {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if has_available_mttvdd_target() {
+                            break;
+                        }
+                    }
+                }
+                *ctx.virtual_extension_active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = true;
+            }
+            "close-virtual-extension" => {
+                let pending_before_close =
+                    ctx.recovery.as_ref().and_then(|r| r.load_pending());
+                let currently_capturing_virtual =
+                    active_display.as_ref().is_some_and(|d| d.is_virtual);
+                let has_active_physical = displays_now.iter().any(|d| !d.is_virtual);
+
+                // 3-step zero-disconnect order when capture is on the virtual display
+                // or no physical display is currently active:
+                // 1. Wake physical display(s) WHILE keeping virtual display alive; pick physical target.
+                // 2. Live hot-switch capture onto the physical display FIRST.
+                // 3. ONLY AFTER live_switch_capture succeeds, detach/disable virtual display.
+                if currently_capturing_virtual || !has_active_physical {
+                    let outcome = match prepare_physical_return(
+                        None,
+                        None,
+                        None,
+                        None,
+                        ctx.recovery.as_ref(),
+                    ) {
+                        Ok(o) => o,
+                        Err(err) => {
+                            return write_json_response(
+                                reader.into_inner(),
+                                409,
+                                &serde_json::json!({
+                                    "error": "output_restore_pending",
+                                    "detail": err.to_string(),
+                                }),
+                            );
+                        }
+                    };
+                    if let Some(fp) = peer_fp {
+                        match live_switch_capture_with_retry(
+                            host_fp,
+                            &cmd.session_id,
+                            fp,
+                            &outcome.active_display_id,
+                            Some((outcome.width, outcome.height, outcome.fps)),
+                        ) {
+                            Ok(v) => encoded_video = Some(v),
+                            Err(err) => {
+                                if err.to_string().contains("failed with HTTP")
+                                    || crate::stream_admin::get_stream_state(host_fp).is_ok()
+                                {
+                                    return write_json_response(
+                                        reader.into_inner(),
+                                        409,
+                                        &serde_json::json!({
+                                            "error": "outputs_changed",
+                                            "detail": err.to_string(),
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    *ctx.selected_display_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some(outcome.active_display_id.clone());
+                    active_display = outcome
+                        .displays
+                        .iter()
+                        .find(|d| {
+                            d.device_id == outcome.active_display_id
+                                || d.windows_name == outcome.windows_name
+                        })
+                        .cloned();
+                    active_override = Some((outcome.width, outcome.height, outcome.fps));
+                }
+
+                *ctx.virtual_extension_active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = false;
+                *ctx.exclusive_display
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = false;
+                *ctx.super_screen_virtual_preexisting
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = false;
+                finalize_physical_return(
+                    host_fp,
+                    true,
+                    pending_before_close.as_ref(),
+                    ctx.recovery.as_ref(),
+                );
+            }
+            "enter-super-screen" => {
+                let virtual_was_preexisting = detect_preexisting_virtual_display(
+                    *ctx.virtual_extension_active
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                    &ctx.current_displays(),
+                    crate::stream_admin::virtual_display_status(host_fp)
+                        .ok()
+                        .is_some_and(|s| s.enabled),
+                    inspect_vdd(None).enabled,
+                );
+                *ctx.super_screen_virtual_preexisting
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = virtual_was_preexisting;
+                let admin_enabled = peer_fp.is_some_and(|fp| {
+                    crate::stream_admin::virtual_display_enable(
+                        host_fp,
+                        &cmd.session_id,
+                        fp,
+                    )
+                    .is_ok()
+                });
+                if !admin_enabled && !has_available_mttvdd_target() {
+                    let vdd = inspect_vdd(None);
+                    if vdd.installed && !vdd.enabled {
+                        let _ = set_vdd_enabled(true);
+                    }
+                }
+                if !has_available_mttvdd_target() && inspect_vdd(None).enabled {
+                    let _ = set_vdd_monitor_count(1);
+                }
+                // Wait briefly for Windows to attach the newly enabled MttVDD virtual display.
+                if !has_available_mttvdd_target() {
+                    for _ in 0..30 {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if has_available_mttvdd_target() {
+                            break;
+                        }
+                    }
+                }
+                // Pre-switch live capture to the MttVDD virtual display BEFORE turning off
+                // physical monitors so DXGI never loses its active output mid-switch.
+                if let Some(fp) = peer_fp {
+                    if let Some(pre_virt) = enumerate_displays()
+                        .into_iter()
+                        .find(|d| d.is_virtual)
+                    {
+                        let pre_mode = match (cmd.width, cmd.height) {
+                            (Some(w), Some(h)) => Some((w, h, cmd.fps.unwrap_or(pre_virt.refresh_rate.max(60)))),
+                            _ => None,
+                        };
+                        if let Ok(v) = live_switch_capture_with_retry(
+                            host_fp,
+                            &cmd.session_id,
+                            fp,
+                            &pre_virt.device_id,
+                            pre_mode,
+                        ) {
+                            encoded_video = Some(v);
+                        }
+                    }
+                }
+                match enter_super_screen_with_preexisting(
+                    cmd.width,
+                    cmd.height,
+                    cmd.fps,
+                    None,
+                    ctx.recovery.as_ref(),
+                    Some(virtual_was_preexisting),
+                ) {
+                    Ok(outcome) => {
+                        *ctx.exclusive_display
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = true;
+                        *ctx.selected_display_id
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some(outcome.active_display_id.clone());
+                        active_display = outcome
+                            .displays
+                            .iter()
+                            .find(|d| {
+                                d.device_id == outcome.active_display_id
+                                    || d.windows_name == outcome.windows_name
+                            })
+                            .cloned();
+                        active_override =
+                            Some((outcome.width, outcome.height, outcome.fps));
+                        if let Some(fp) = peer_fp {
+                            match live_switch_capture_with_retry(
+                                host_fp,
+                                &cmd.session_id,
+                                fp,
+                                &outcome.active_display_id,
+                                Some((outcome.width, outcome.height, outcome.fps)),
+                            ) {
+                                Ok(v) => encoded_video = Some(v),
+                                Err(err) => {
+                                    if err.to_string().contains("failed with HTTP")
+                                        || crate::stream_admin::get_stream_state(host_fp).is_ok()
+                                    {
+                                        return write_json_response(
+                                            reader.into_inner(),
+                                            409,
+                                            &serde_json::json!({
+                                                "error": "outputs_changed",
+                                                "detail": err.to_string(),
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({
+                                "error": "output_unavailable",
+                                "detail": err.to_string(),
+                            }),
+                        );
+                    }
+                }
+            }
+            "exit-super-screen" => {
+                let pending_before_exit = ctx.recovery.as_ref().and_then(|r| r.load_pending());
+                let virtual_was_preexisting = *ctx
+                    .super_screen_virtual_preexisting
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                // 3-step zero-disconnect order:
+                // 1. Activate physical display(s) WHILE keeping virtual display alive; pick physical target.
+                match prepare_physical_return(
+                    cmd.key.as_deref(),
+                    cmd.width,
+                    cmd.height,
+                    cmd.fps,
+                    ctx.recovery.as_ref(),
+                ) {
+                    Ok(mut outcome) => {
+                        if let (Some(w), Some(h)) = (cmd.width, cmd.height) {
+                            if outcome.width < w || outcome.height < h {
+                                if let Some(target) = outcome.displays.iter().find(|d| {
+                                    d.device_id == outcome.active_display_id
+                                        || d.windows_name == outcome.windows_name
+                                }) {
+                                    if let Some((nw, nh, nfps)) =
+                                        ensure_physical_display_not_undersized(
+                                            target, w, h, cmd.fps,
+                                        )
+                                    {
+                                        outcome.width = nw;
+                                        outcome.height = nh;
+                                        outcome.fps = nfps;
+                                    }
+                                }
+                            }
+                        }
+                        // 2. Live hot-switch capture onto the physical display FIRST
+                        //    (with brief retry while DXGI enumerates newly woken outputs).
+                        if let Some(fp) = peer_fp {
+                            match live_switch_capture_with_retry(
+                                host_fp,
+                                &cmd.session_id,
+                                fp,
+                                &outcome.active_display_id,
+                                Some((outcome.width, outcome.height, outcome.fps)),
+                            ) {
+                                Ok(v) => encoded_video = Some(v),
+                                Err(err) => {
+                                    if err.to_string().contains("failed with HTTP")
+                                        || crate::stream_admin::get_stream_state(host_fp).is_ok()
+                                    {
+                                        return write_json_response(
+                                            reader.into_inner(),
+                                            409,
+                                            &serde_json::json!({
+                                                "error": "outputs_changed",
+                                                "detail": err.to_string(),
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        // 3. ONLY AFTER live_switch_capture succeeds, detach/disable virtual
+                        //    display (unless preexisting) and restore saved primary/DPI scales.
+                        *ctx.exclusive_display
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = false;
+                        *ctx.super_screen_virtual_preexisting
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = false;
+                        *ctx.selected_display_id
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some(outcome.active_display_id.clone());
+                        active_display = outcome
+                            .displays
+                            .iter()
+                            .find(|d| {
+                                d.device_id == outcome.active_display_id
+                                    || d.windows_name == outcome.windows_name
+                            })
+                            .cloned();
+                        active_override =
+                            Some((outcome.width, outcome.height, outcome.fps));
+                        let teardown_virtual = should_teardown_virtual_on_super_screen_exit(
+                            virtual_was_preexisting,
+                            pending_before_exit.as_ref(),
+                        );
+                        finalize_physical_return(
+                            host_fp,
+                            teardown_virtual,
+                            pending_before_exit.as_ref(),
+                            ctx.recovery.as_ref(),
+                        );
+                        if teardown_virtual {
+                            *ctx.virtual_extension_active
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = false;
+                        }
+                    }
+                    Err(err) => {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({
+                                "error": "output_restore_pending",
+                                "detail": err.to_string(),
+                            }),
+                        );
+                    }
+                }
+            }
+            "enable" => {
+                if super_screen_active {
+                    return write_json_response(
+                        reader.into_inner(),
+                        409,
+                        &serde_json::json!({"error": "output_protected"}),
+                    );
+                }
+                let Some(target) = active_display.as_ref() else {
+                    return write_json_response(
+                        reader.into_inner(),
+                        409,
+                        &serde_json::json!({"error": "output_unavailable"}),
+                    );
+                };
+                if let Err(err) = activate_exclusive_display(&target.windows_name, false) {
+                    return write_json_response(
+                        reader.into_inner(),
+                        409,
+                        &serde_json::json!({
+                            "error": "output_unavailable",
+                            "detail": err.to_string(),
+                        }),
+                    );
+                }
+            }
+            "disable" => {
+                let Some(target) = target_by_key else {
+                    return write_json_response(
+                        reader.into_inner(),
+                        409,
+                        &serde_json::json!({"error": "output_unavailable"}),
+                    );
+                };
+                if displays_now.len() <= 1 {
+                    return write_json_response(
+                        reader.into_inner(),
+                        409,
+                        &serde_json::json!({
+                            "error": "output_protected",
+                            "detail": "cannot disable the last remaining active display",
+                        }),
+                    );
+                }
+                if target.is_virtual && inspect_vdd(None).installed {
+                    let _ = set_vdd_enabled(false);
+                } else {
+                    let disable_res = if let Some(disabler) = &ctx.display_disabler {
+                        disabler(&target.windows_name)
+                    } else {
+                        disable_display(&target.windows_name)
+                    };
+                    if let Err(err) = disable_res {
+                        let err_msg = err.to_string();
+                        let err_code = if err_msg.contains("output_protected") {
+                            "output_protected"
+                        } else {
+                            "output_unavailable"
+                        };
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({
+                                "error": err_code,
+                                "detail": err_msg,
+                            }),
+                        );
+                    }
+                }
+                let mut sel_guard = ctx
+                    .selected_display_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if sel_guard.as_deref().is_some_and(|sel| {
+                    sel.eq_ignore_ascii_case(&target.device_id)
+                        || sel.eq_ignore_ascii_case(&target.windows_name)
+                }) {
+                    *sel_guard = None;
+                }
+            }
+            "create" => {
+                let vdd = inspect_vdd(None);
+                if vdd.installed {
+                    return write_json_response(
+                        reader.into_inner(),
+                        409,
+                        &serde_json::json!({"error": "output_protected"}),
+                    );
+                }
+                let expected = cmd.expected_count.unwrap_or(0) as u32;
+                let res = if expected == 0 {
+                    create_vdd_output().map(|_| ())
+                } else {
+                    set_vdd_monitor_count(expected + 1)
+                };
+                if res.is_err() {
+                    return write_json_response(
+                        reader.into_inner(),
+                        409,
+                        &serde_json::json!({"error": "creation_unconfirmed"}),
+                    );
+                }
+            }
+            _ => {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            }
+        }
+
+        let updated_displays = ctx.current_displays();
+        let inv = build_inventory_with_context(ctx, None);
+        let capture_disp = active_display
+            .as_ref()
+            .and_then(|ad| {
+                updated_displays
+                    .iter()
+                    .find(|d| d.device_id == ad.device_id || d.windows_name == ad.windows_name)
+            })
+            .or_else(|| updated_displays.iter().find(|d| d.is_selected))
+            .or_else(|| updated_displays.iter().find(|d| d.is_primary))
+            .or_else(|| updated_displays.first());
+
+        let capture_key = capture_disp.map(display_key_for);
+        let outputs: Vec<serde_json::Value> = updated_displays
+            .iter()
+            .map(|d| {
+                let k = display_key_for(d);
+                let is_cap = capture_key.as_deref() == Some(k.as_str());
+                serde_json::json!({
+                    "key": k,
+                    "name": d.name,
+                    "active": true,
+                    "virtual": d.is_virtual,
+                    "capture": is_cap,
+                })
+            })
+            .collect();
+
+        let capture_desktop = capture_disp.map(|d| {
+            let (cw, ch, cf, modes) = match capture_desktop_mode(&d.windows_name) {
+                Ok(snap) => {
+                    let (w, h, f) = active_override.unwrap_or((snap.width, snap.height, snap.fps));
+                    let ms: Vec<CompanionDisplayMode> = snap
+                        .modes
+                        .into_iter()
+                        .map(|(mw, mh, mf)| CompanionDisplayMode {
+                            width: mw,
+                            height: mh,
+                            fps: mf,
+                        })
+                        .collect();
+                    (w, h, f, ms)
+                }
+                Err(_) => {
+                    let (w, h, f) =
+                        active_override.unwrap_or((d.width, d.height, d.refresh_rate));
+                    (w, h, f, d.modes.clone())
+                }
+            };
+            serde_json::json!({
+                "key": display_key_for(d),
+                "current": { "width": cw, "height": ch, "fps": cf },
+                "modes": modes,
+            })
+        });
+        let virtual_desktop = capture_disp
+            .filter(|d| d.is_virtual)
+            .and(capture_desktop.clone());
+        let encoded_json = encoded_video
+            .or_else(|| {
+                capture_disp.map(|d| {
+                    active_override.unwrap_or((d.width, d.height, d.refresh_rate))
+                })
+            })
+            .map(|(w, h, f)| serde_json::json!({ "width": w, "height": h, "fps": f }));
+
+        let vdd_managed = inv.managed_virtual_display.is_some();
+        let super_screen_now = *ctx
+            .exclusive_display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            || ctx
+                .recovery
+                .as_ref()
+                .and_then(|r| r.load_pending())
+                .is_some_and(|e| e.super_screen_active);
+        let virtual_ext_active = *ctx
+            .virtual_extension_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            || (!super_screen_now && updated_displays.iter().any(|d| d.is_virtual))
+            || updated_displays
+                .iter()
+                .any(|d| d.is_virtual && !capture_disp.is_some_and(|c| c.windows_name == d.windows_name));
+
+        let mut resp = serde_json::json!({
+            "status": "accepted",
+            "outputs": outputs,
+            "virtualCount": if vdd_managed { serde_json::Value::Null } else { serde_json::json!(updated_displays.iter().filter(|d| d.is_virtual).count()) },
+            "createStatus": if vdd_managed { "managed" } else { "ready" },
+            "virtualDesktop": virtual_desktop,
+            "captureDesktop": capture_desktop,
+            "encodedVideo": encoded_json,
+            "displays": inv.displays,
+            "virtualResolutions": inv.virtual_resolutions,
+            "virtualRefreshRates": inv.virtual_refresh_rates,
+        });
+        if vdd_managed {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert(
+                    "virtualExtension".to_string(),
+                    serde_json::json!({
+                        "available": true,
+                        "active": virtual_ext_active,
+                        "capture": capture_disp.is_some_and(|d| d.is_virtual),
+                        "deviceId": MANAGED_VIRTUAL_DISPLAY_ID,
+                    }),
+                );
+            }
+        }
+        write_json_response(reader.into_inner(), 200, &resp)
+}
