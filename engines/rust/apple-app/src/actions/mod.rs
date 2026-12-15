@@ -53,6 +53,7 @@ pub struct AppleAppController {
     pub state: AppleAppState,
     #[cfg(target_os = "macos")]
     mac_rt: Option<crate::mac_runtime::MacRuntime>,
+    pending_connect_app: Option<String>,
 }
 
 impl AppleAppController {
@@ -72,6 +73,7 @@ impl AppleAppController {
             state,
             #[cfg(target_os = "macos")]
             mac_rt,
+            pending_connect_app: None,
         }
     }
 

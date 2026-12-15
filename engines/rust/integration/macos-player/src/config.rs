@@ -169,6 +169,10 @@ pub enum CliAction {
         nonce: String,
         stream_pin: String,
     },
+    AccessAuthorize {
+        target: String,
+        request_approval: bool,
+    },
     ListApps {
         target: String,
     },
@@ -409,6 +413,17 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 host_pin: args[1].clone(),
                 nonce: args[2].clone(),
                 stream_pin: args[3].clone(),
+            });
+        }
+        "--piulink-access-authorize" => {
+            let target = args
+                .get(1)
+                .ok_or("--piulink-access-authorize requires <host[:port]>")?
+                .to_string();
+            let request_approval = args.iter().skip(2).any(|a| a == "--request-approval");
+            return Ok(CliAction::AccessAuthorize {
+                target,
+                request_approval,
             });
         }
         "list" => {

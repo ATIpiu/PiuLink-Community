@@ -100,6 +100,7 @@ cs("--identifier", "labs.atipiu.piulink.mac.microphone", BIN + "/PiuLinkMicropho
 cs("--identifier", "labs.atipiu.piulink.mac.virtual-display", BIN + "/PiuLinkVirtualDisplay")
 cs(BIN + "/libSvtAv1Enc.dylib")
 cs(HOST)
+cs(APP + "/Contents/Helpers/PiuLinkStream.app")
 cs(APP + "/Contents/Helpers/piulink-direct")
 cs(APP)
 subprocess.run(["codesign", "--verify", "--deep", "--strict", APP], check=True)

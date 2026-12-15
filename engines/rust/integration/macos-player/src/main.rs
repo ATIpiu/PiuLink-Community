@@ -6,8 +6,8 @@ use piulink_macos_player::{
     bridge::{is_retryable_error, MacPlatformBridge},
     config::{parse_cli_args, CliAction, PlayerConfig},
     gamestream::{
-        fetch_app_list, negotiate_stream_session, quit_remote_app, sign_device_access_proof,
-        ClientIdentity,
+        authorize_device_access, fetch_app_list, negotiate_stream_session, quit_remote_app,
+        sign_device_access_proof, ClientIdentity,
     },
     ipc::{IpcBridge, IpcCommand, TelemetryMessage},
     keymap::{detect_hotkey, mac_keycode_to_moonlight_vk, PlayerHotkey},
@@ -434,6 +434,39 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(CliAction::AccessAuthorize {
+            target,
+            request_approval,
+        }) => {
+            let (host, port) = if let Some((h, p)) = target.rsplit_once(':') {
+                if let Ok(port_num) = p.parse::<u16>() {
+                    (h.trim_matches(['[', ']']).to_owned(), port_num)
+                } else {
+                    (target.trim_matches(['[', ']']).to_owned(), 48011)
+                }
+            } else {
+                (target.trim_matches(['[', ']']).to_owned(), 48011)
+            };
+            let password = std::env::var("PIULINK_ACCESS_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty());
+            match authorize_device_access(
+                &host,
+                port,
+                password.as_deref(),
+                request_approval,
+                Duration::from_secs(6),
+            ) {
+                Ok(val) => {
+                    println!("{val}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("PiuLinkStream: access-authorize failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Ok(CliAction::ListApps { target }) => match fetch_app_list(&target, Duration::from_secs(5)) {
             Ok(apps) => {
                 for app in apps {

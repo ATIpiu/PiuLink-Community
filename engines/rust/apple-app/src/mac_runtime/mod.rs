@@ -29,6 +29,7 @@ pub use persistence::{
     load_hosts_json, load_rendezvous_servers, read_host_port, save_hosts_json,
     save_rendezvous_servers, write_host_port,
 };
+pub use stream::AccessAuthOutcome;
 
 pub fn is_enabled() -> bool {
     std::env::var("PIULINK_MAC_REAL_HOST").as_deref() == Ok("1")
