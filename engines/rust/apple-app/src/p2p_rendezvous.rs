@@ -328,24 +328,27 @@ fn curl_post_json(
 }
 
 fn b64_decode_bytes(b64: &str) -> Option<Vec<u8>> {
-    let out = Command::new("/usr/bin/base64")
-        .arg("-d")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()
-        .and_then(|mut child| {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(b64.as_bytes());
-            }
-            child.wait_with_output().ok()
-        })?;
-    if out.status.success() {
-        Some(out.stdout)
-    } else {
-        None
+    let mut out = Vec::with_capacity((b64.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in b64.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
     }
+    Some(out)
 }
 
 fn b64url_nopad(bytes: &[u8]) -> String {

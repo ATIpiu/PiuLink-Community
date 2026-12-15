@@ -291,7 +291,7 @@ pub async fn probe_nat_profile(
                         spawned_v6 += 1;
                         let iface_c = v6_iface.clone();
                         set.spawn(async move {
-                            let mapped = probe_binding(sock.as_ref(), stun6, &[200, 350]).await;
+                            let mapped = probe_binding(sock.as_ref(), stun6, &[150, 250]).await;
                             (idx, sock, iface_c, local, mapped)
                         });
                     }

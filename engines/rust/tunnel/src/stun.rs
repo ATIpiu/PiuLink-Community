@@ -14,15 +14,15 @@ pub const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 pub const DEFAULT_STUN_DELAYS_MS: &[u64] = &[150, 250, 350];
 
 const DOMESTIC_STUN_FALLBACKS: &[(&str, u16)] = &[
-    ("stun.miwifi.com", 3478),
     ("stun.chat.bilibili.com", 3478),
+    ("stun.miwifi.com", 3478),
 ];
 
 const IPV6_STUN_FALLBACKS: &[(&str, u16)] = &[
+    ("stun.chat.bilibili.com", 3478),
+    ("stun.miwifi.com", 3478),
     ("stun.cloudflare.com", 3478),
     ("stun.l.google.com", 19302),
-    ("stun.miwifi.com", 3478),
-    ("stun.chat.bilibili.com", 3478),
 ];
 
 pub fn build_binding_request(txid: [u8; 12]) -> [u8; 20] {
@@ -140,8 +140,12 @@ pub async fn probe_stun_batch(
         if !sent_any {
             break;
         }
+        let has_enough = |res: &[Option<SocketAddr>]| -> bool {
+            res.iter().all(Option::is_some)
+                || (targets.len() >= 2 && res[0].is_some() && res[1..].iter().any(Option::is_some))
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
-        while results.iter().any(Option::is_none) {
+        while !has_enough(&results) {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;
@@ -166,8 +170,7 @@ pub async fn probe_stun_batch(
                 Ok(Err(_)) | Err(_) => break,
             }
         }
-        if results.iter().all(Option::is_some)
-            || (targets.len() >= 2 && results[0].is_some() && results[1..].iter().any(Option::is_some))
+        if has_enough(&results)
             || (attempt_idx >= 1 && results.iter().any(Option::is_some))
         {
             break;

@@ -321,8 +321,6 @@ pub async fn rendezvous(
 ) -> Result<Path, String> {
     let stun_host = if allow_loopback_test {
         None
-    } else if base == DEFAULT_SERVICE {
-        Some("172.245.182.117".to_owned())
     } else {
         Some(
             ureq::http::Uri::try_from(base)

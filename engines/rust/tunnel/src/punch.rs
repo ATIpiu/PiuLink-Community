@@ -352,13 +352,9 @@ pub async fn rendezvous_v3(
     bound: Option<(&str, &Arc<SocketBinder>)>,
     stopping: Arc<AtomicBool>,
 ) -> Result<RendezvousOutcome, String> {
-    let stun_host = if base == crate::ice::DEFAULT_SERVICE {
-        Some("172.245.182.117".to_owned())
-    } else {
-        ureq::http::Uri::try_from(base)
-            .ok()
-            .and_then(|uri| uri.host().map(str::to_owned))
-    };
+    let stun_host = ureq::http::Uri::try_from(base)
+        .ok()
+        .and_then(|uri| uri.host().map(str::to_owned));
     let factory: Arc<dyn UdpSocketFactory> = Arc::new(OsSocketFactory::new(
         bound.map(|(iface, b)| (iface.to_owned(), b.clone())),
     ));
