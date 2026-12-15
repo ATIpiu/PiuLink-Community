@@ -845,18 +845,24 @@ impl Authority {
 
     /// Revokes future passwordless grants without changing the stream certificate binding.
     pub fn revoke_trust(&self, fingerprint: &str) -> Result<[u8; 32]> {
-        ensure!(is_token(fingerprint), "Invalid trusted device fingerprint");
+        let normalized = fingerprint.trim().to_ascii_uppercase();
+        ensure!(is_token(&normalized), "Invalid trusted device fingerprint");
         let mut state = self.state.lock().unwrap();
         let mut next = state.settings.clone();
         let device = next
             .devices
             .iter_mut()
-            .find(|device| device.key == fingerprint && device.trusted)
+            .find(|device| {
+                device.key.eq_ignore_ascii_case(&normalized)
+                    || hex::encode_upper(device.certificate) == normalized
+            })
             .context("Device trust is no longer active")?;
-        device.trusted = false;
         let owner = device.certificate;
-        self.save_settings(&next)?;
-        state.settings = next;
+        if device.trusted {
+            device.trusted = false;
+            self.save_settings(&next)?;
+            state.settings = next;
+        }
         state.clear_owner_grants(owner);
         Ok(owner)
     }

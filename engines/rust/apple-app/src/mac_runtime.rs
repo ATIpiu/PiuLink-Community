@@ -1026,11 +1026,16 @@ impl MacRuntime {
     }
 
     pub fn revoke_trusted(&self, fingerprint: &str, state: &mut AppleAppState) -> Result<(), String> {
-        let fp = fingerprint.to_ascii_uppercase();
+        let fp = fingerprint.trim().to_ascii_uppercase();
         let json_str = self.send_ipc("Device access reply ", |id| {
             format!("device-access-revoke-trust {id} {fp}")
         })?;
-        self.apply_access_reply(&json_str, state)
+        let res = self.apply_access_reply(&json_str, state);
+        if res.is_err() {
+            // Sync UI with current host state even if trust was already inactive/revoked.
+            let _ = self.refresh_access_state(state);
+        }
+        res
     }
 
     pub fn grant_device_trust(&self, device_id: &str, state: &mut AppleAppState) -> Result<(), String> {
