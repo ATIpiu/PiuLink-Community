@@ -14,9 +14,7 @@ const SDC_USE_SUPPLIED_DISPLAY_CONFIG: u32 = 0x20;
 const SDC_VALIDATE: u32 = 0x40;
 const SDC_APPLY: u32 = 0x80;
 const SDC_NO_OPTIMIZATION: u32 = 0x100;
-const SDC_SAVE_TO_DATABASE: u32 = 0x200;
 const SDC_ALLOW_CHANGES: u32 = 0x400;
-const SDC_FORCE_MODE_ENUMERATION: u32 = 0x1000;
 
 const DEVICE_INFO_GET_SOURCE_NAME: u32 = 1;
 const DEVICE_INFO_GET_TARGET_NAME: u32 = 2;
@@ -618,10 +616,7 @@ pub fn activate_exclusive_display_impl(
                 route.as_ptr(),
                 0,
                 std::ptr::null(),
-                SDC_USE_SUPPLIED_DISPLAY_CONFIG
-                    | SDC_APPLY
-                    | SDC_ALLOW_CHANGES
-                    | SDC_FORCE_MODE_ENUMERATION,
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_ALLOW_CHANGES,
             )
         };
         if app != 0 {
