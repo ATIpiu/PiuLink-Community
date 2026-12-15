@@ -90,6 +90,14 @@ fn is_virtual_overlay_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+pub(crate) fn is_local_lan_route(streaming_remotely: i32, ip: std::net::IpAddr) -> bool {
+    match streaming_remotely {
+        0 => !is_virtual_overlay_ip(ip),
+        1 => false,
+        _ => is_private_ip(ip) && !is_virtual_overlay_ip(ip) && !ip.is_loopback(),
+    }
+}
+
 pub fn negotiate(
     req: &AndroidRtspRequest<'_>,
     stopped: &AtomicBool,

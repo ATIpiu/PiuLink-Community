@@ -520,6 +520,35 @@ fn deliver<T>(frames: Vec<T>, mut present: impl FnMut(T) -> io::Result<()>) -> i
     Ok(ready)
 }
 
+#[cfg(windows)]
+fn set_udp_recv_buffer(socket: &UdpSocket, bytes: i32) {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+    }
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_RCVBUF: i32 = 0x1002;
+    unsafe {
+        let _ = setsockopt(
+            socket.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_RCVBUF,
+            (&bytes as *const i32).cast::<u8>(),
+            std::mem::size_of::<i32>() as i32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn set_udp_recv_buffer(_socket: &UdpSocket, _bytes: i32) {}
+
 struct MediaSocket {
     socket: UdpSocket,
     payload: Option<[u8; 16]>,
@@ -529,6 +558,9 @@ struct MediaSocket {
 impl MediaSocket {
     fn open(channel: Channel, nonblocking: bool) -> io::Result<Self> {
         let socket = UdpSocket::bind(wildcard(channel.peer))?;
+        // Windows defaults UDP SO_RCVBUF to 64 KiB, which overflows on LAN IDR bursts
+        // while the playback loop is decoding/presenting a frame.
+        set_udp_recv_buffer(&socket, if nonblocking { 4 * 1024 * 1024 } else { 512 * 1024 });
         socket.connect(channel.peer)?;
         if nonblocking {
             socket.set_nonblocking(true)?;

@@ -920,7 +920,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
     }
 }
 
-const MAX_SETTLE_REFINEMENTS: u8 = 3;
+const MAX_SETTLE_REFINEMENTS: u8 = 6;
 
 fn next_settle_refinements(fresh: bool, remaining: u8, last_qp: u32, codec: u32) -> u8 {
     // Allow up to 3 rapid refinement frames after desktop motion stops whenever

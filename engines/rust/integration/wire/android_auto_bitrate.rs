@@ -235,7 +235,7 @@ fn feedback_step(
     };
     let carrying_video = (received as f32) >= (applied as f32) * 0.55_f32;
     let elevated = sustained_queue_delay(s, rtt_ms, carrying_video);
-    let low_rtt_lan = s.local_lan && rtt_ms > 0 && rtt_ms < 40 && !elevated && !severe_stall;
+    let low_rtt_lan = s.local_lan && rtt_ms >= 0 && rtt_ms < 40 && !elevated && !severe_stall;
     if loss >= 0.03 || elevated || applied >= s.encoder_ceiling {
         s.probing_startup = false;
     }

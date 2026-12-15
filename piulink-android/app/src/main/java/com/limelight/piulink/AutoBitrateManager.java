@@ -238,7 +238,7 @@ public final class AutoBitrateManager {
                 return 0;
             }
 
-            boolean lowRttLan = localLan && rttMs > 0 && rttMs < 40 && !elevatedRtt && !severeStall;
+            boolean lowRttLan = localLan && rttMs >= 0 && rttMs < 40 && !elevatedRtt && !severeStall;
             int minFloor = lowRttLan
                     ? (ceilingKbps >= 45_000 ? 16_000
                     : ceilingKbps >= 20_000 ? 12_000

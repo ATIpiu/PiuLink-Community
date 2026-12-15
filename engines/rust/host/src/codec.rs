@@ -171,7 +171,7 @@ impl Backend {
                     "-rc",
                     "cbr",
                     "-bufsize",
-                    &format!("{}k", (kbps / fps).max(1)),
+                    &format!("{}k", (kbps / 20).max(kbps / fps).max(1)),
                     "-refs",
                     "1",
                 ]);

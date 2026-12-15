@@ -303,7 +303,13 @@ impl ControlStream {
         let rtt = u32::try_from(peer.round_trip_time().as_millis()).ok()?;
         let var = u32::try_from(peer.round_trip_time_variance().as_millis()).ok()?;
         let default = rusty_enet::consts::PEER_DEFAULT_ROUND_TRIP_TIME;
-        (rtt != 0 && (rtt != default || var != 0)).then_some((rtt, var))
+        // ENet initializes round_trip_time to PEER_DEFAULT_ROUND_TRIP_TIME (500ms).
+        // A 0ms value means a real sub-millisecond LAN RTT was measured; clamp to 1ms
+        // so downstream callers that treat 0 as "unknown" keep LAN protections active.
+        if rtt == default && var == 0 {
+            return None;
+        }
+        Some((rtt.max(1), var))
     }
 
     pub fn service(&mut self, mut on_event: impl FnMut(IncomingControl)) -> io::Result<()> {

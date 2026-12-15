@@ -182,12 +182,13 @@ fn configure(
     config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::CBR;
     config.rcParams.averageBitRate = settings.kbps * 1000;
     config.rcParams.maxBitRate = config.rcParams.averageBitRate;
-    // A single-frame budget starves IDRs at high refresh rates and makes fine text flash.
-    // Allow up to three frame budgets, capping the extra headroom at 25 ms of bitrate.
+    // A single-frame budget starves IDRs and sudden desktop motion (Alt-Tab / scrolling),
+    // spiking QP and blurring fine text. Allow up to four frame budgets capped at 50 ms
+    // of bitrate — pure rate-control headroom with zero lookahead or reorder latency.
     let bitrate = u64::from(config.rcParams.averageBitRate);
     let frames_per_second = u64::from(settings.numerator.div_ceil(settings.denominator));
     let frame_budget = bitrate / frames_per_second;
-    let refresh_budget = (bitrate * 3 / frames_per_second).min(bitrate / 40);
+    let refresh_budget = (bitrate * 4 / frames_per_second).min(bitrate / 20);
     config.rcParams.vbvBufferSize = frame_budget.max(refresh_budget) as u32;
     config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
     config.rcParams.set_zeroReorderDelay(1);

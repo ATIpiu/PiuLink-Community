@@ -75,7 +75,7 @@ impl Default for StreamSettings {
         Self {
             resolution: "1920x1080".into(),
             frames_per_second: 60,
-            bitrate_kbps: 20_000,
+            bitrate_kbps: 35_000,
             auto_bitrate: true,
             auto_bitrate_preference: "balanced".into(),
             video_codec: "auto".into(),

@@ -310,8 +310,6 @@ impl Encoder {
     fn configure_initial(&self, settings: &Settings, ten_bit: bool) -> Result<()> {
         let c = self.component;
         let bps = i64::from(settings.kbps) * 1000;
-        let den = u64::from(settings.denominator.max(1));
-        let fps = ((u64::from(settings.numerator) + den / 2) / den).max(1) as i64;
         let rate = AmfVariant::rate(settings.numerator.max(1), settings.denominator.max(1));
         let full_range = settings.color.range == 2;
         let color_profile: i64 = match (settings.color.matrix, full_range) {
@@ -340,12 +338,10 @@ impl Encoder {
                     let _ = set_prop(c, &wide("FrameRate"), rate);
                     let _ = set_prop(c, &wide("TargetBitrate"), AmfVariant::int64(bps));
                     let _ = set_prop(c, &wide("PeakBitrate"), AmfVariant::int64(bps));
-                    let _ = set_prop(c, &wide("IDRPeriod"), AmfVariant::int64(fps));
-                    let _ = set_prop(
-                        c,
-                        &wide("HeaderInsertionSpacing"),
-                        AmfVariant::int64(fps.min(1000)),
-                    );
+                    // Native stream requests IDRs explicitly on startup/recovery; infinite GOP
+                    // (0) avoids periodic 1-second blur flashes on static desktops.
+                    let _ = set_prop(c, &wide("IDRPeriod"), AmfVariant::int64(0));
+                    let _ = set_prop(c, &wide("HeaderInsertionSpacing"), AmfVariant::int64(0));
                     if settings.refs > 0 {
                         let _ = set_prop(
                             c,
@@ -382,7 +378,7 @@ impl Encoder {
                     let _ = set_prop(c, &wide("HevcFrameRate"), rate);
                     let _ = set_prop(c, &wide("HevcTargetBitrate"), AmfVariant::int64(bps));
                     let _ = set_prop(c, &wide("HevcPeakBitrate"), AmfVariant::int64(bps));
-                    let _ = set_prop(c, &wide("HevcGOPSize"), AmfVariant::int64(fps));
+                    let _ = set_prop(c, &wide("HevcGOPSize"), AmfVariant::int64(0));
                     let _ = set_prop(c, &wide("HevcHeaderInsertionMode"), AmfVariant::int64(2)); // IDR_ALIGNED
                     if ten_bit {
                         let _ = set_prop(c, &wide("HevcProfile"), AmfVariant::int64(2)); // MAIN_10
@@ -429,7 +425,7 @@ impl Encoder {
                     let _ = set_prop(c, &wide("Av1FrameRate"), rate);
                     let _ = set_prop(c, &wide("Av1TargetBitrate"), AmfVariant::int64(bps));
                     let _ = set_prop(c, &wide("Av1PeakBitrate"), AmfVariant::int64(bps));
-                    let _ = set_prop(c, &wide("Av1GOPSize"), AmfVariant::int64(fps));
+                    let _ = set_prop(c, &wide("Av1GOPSize"), AmfVariant::int64(0));
                     let _ = set_prop(c, &wide("Av1HeaderInsertionMode"), AmfVariant::int64(2)); // KEY_FRAME_ALIGNED
                     if ten_bit {
                         let _ = set_prop(c, &wide("Av1ColorBitDepth"), AmfVariant::int64(AMF_COLOR_BIT_DEPTH_10));

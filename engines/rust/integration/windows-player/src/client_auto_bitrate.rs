@@ -305,14 +305,23 @@ impl AutoBitrate {
         // video is sufficient evidence of receiver-side overload. Requiring
         // transport loss or RTT growth here delays the corrective trial when
         // packets arrive normally but decode/render cannot keep up.
+        // When received_fps is known and the client is rendering virtually every
+        // frame the host actually sent (e.g. 10 Hz static desktop keepalives or
+        // 30 fps desktop video), low rendered_fps is host cadence, not decode overload.
+        let receiver_keeping_up = received_fps > 0.0 && rendered_fps >= received_fps * 0.85;
         let emergency = processing_ms > frame_ms * 1.5
-            || ((if self.hold_quality_on_loss {
-                incoming_video || processing_ms > frame_ms * 0.85
-            } else {
-                transport_pressure || carrying_video || incoming_video
-            }) && rendered_fps < self.fps as f32 * 0.35);
+            || (!receiver_keeping_up
+                && (if self.hold_quality_on_loss {
+                    incoming_video || processing_ms > frame_ms * 0.85
+                } else {
+                    transport_pressure || carrying_video || incoming_video
+                })
+                && rendered_fps < self.fps as f32 * 0.35);
         let pressure = emergency
-            || (!hold_loss_window && carrying_video && rendered_fps < self.fps as f32 * 0.88)
+            || (!hold_loss_window
+                && !receiver_keeping_up
+                && carrying_video
+                && rendered_fps < self.fps as f32 * 0.88)
             || (transport_loss && !self.hold_quality_on_loss)
             || processing_ms > frame_ms * 0.85;
         self.pressure.push_back(pressure);
@@ -355,8 +364,11 @@ impl AutoBitrate {
             }
         }
 
-        let low_motion_recovery =
-            self.target < self.initial && received > 0 && rendered_fps >= self.fps as f32 * 0.5;
+        // Allow static desktop keepalives (~10 Hz) to recover bitrate back toward
+        // the initial budget once loss and queue delay have cleared.
+        let low_motion_recovery = self.target < self.initial
+            && received > 0
+            && (rendered_fps >= 5.0 || rendered_fps >= self.fps as f32 * 0.5);
         if !pressure && !delayed && !hold_loss_window && (carrying_video || low_motion_recovery) {
             self.healthy = self.healthy.saturating_add(1);
         } else {
@@ -407,29 +419,29 @@ pub extern "C" fn pl_client_auto_bitrate_startup(
     let base = match (route, preference) {
         (1, 0) => {
             if pixels_per_second >= p4k {
-                25_000
+                45_000
             } else if pixels_per_second >= p1440 {
-                20_000
+                30_000
             } else if pixels_per_second >= p1080 {
-                15_000
+                22_000
             } else {
-                10_000
+                15_000
             }
         }
         (1, 1) => {
             if pixels_per_second >= p1080 {
-                10_000
+                12_000
             } else {
                 8_000
             }
         }
         (1, 2) => {
             if pixels_per_second >= p4k {
-                35_000
+                60_000
             } else if pixels_per_second >= p1440 {
-                25_000
+                40_000
             } else {
-                18_000
+                28_000
             }
         }
         // Managed overlay / virtual LAN (e.g. Tailscale/EasyTier/ZeroTier 100.x).
@@ -557,15 +569,15 @@ mod tests {
     fn startup_caps_are_conservative_and_respect_manual_ceiling() {
         assert_eq!(
             pl_client_auto_bitrate_startup(2560, 1440, 60, 1, 0, 45000),
-            20000
+            30000
         );
         assert_eq!(
             pl_client_auto_bitrate_startup(1920, 1080, 60, 1, 0, 45000),
-            15000
+            22000
         );
         assert_eq!(
             pl_client_auto_bitrate_startup(3840, 2160, 60, 1, 0, 45000),
-            25000
+            45000
         );
         assert_eq!(
             pl_client_auto_bitrate_startup(2560, 1440, 60, 0, 2, 45000),
@@ -667,7 +679,7 @@ mod tests {
     fn conservative_45mbps_start_retains_cap_and_reduces_again_on_late_loss() {
         let configured_cap = 45_000;
         let initial = pl_client_auto_bitrate_startup(2560, 1440, 60, 1, 0, configured_cap);
-        assert_eq!(initial, 20_000);
+        assert_eq!(initial, 30_000);
         let mut state = AutoBitrate::new(initial, configured_cap, 60).unwrap();
 
         // Good startup telemetry is not permission to immediately jump back
@@ -676,15 +688,15 @@ mod tests {
         for second in 0..RECOVERY_WINDOWS - 1 {
             assert_eq!(sample(&mut state, u64::from(second) * 1000, initial, 60.0, 0.0, 0.0, 2.0, 2.0), 0);
         }
-        assert_eq!(sample(&mut state, 14_000, initial, 60.0, 0.0, 0.0, 2.0, 2.0), 22_000);
-        assert_eq!(sample(&mut state, 15_000, 22_000, 60.0, 0.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(sample(&mut state, 14_000, initial, 60.0, 0.0, 0.0, 2.0, 2.0), 33_000);
+        assert_eq!(sample(&mut state, 15_000, 33_000, 60.0, 0.0, 0.0, 2.0, 2.0), 0);
         assert_eq!(state.ceiling, configured_cap);
 
         // A later poor-delivery/late-frame window with output below 35% FPS
         // triggers the existing emergency trial after its normal cooldown.
         assert_eq!(
-            state.observe(20_000, 22_000, 2_000, 8.0, 5.0, 4.0, 2.0, 2.0, 20),
-            8_000
+            state.observe(20_000, 33_000, 2_000, 8.0, 5.0, 4.0, 2.0, 2.0, 20),
+            8_250
         );
     }
 

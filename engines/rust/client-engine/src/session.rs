@@ -480,7 +480,10 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
     };
     platform::cl_stage_complete(STAGE_NAME_RESOLUTION);
 
-    let slash_initial = params.streaming_remotely != 0;
+    let is_local_lan = peer_addrs
+        .first()
+        .is_some_and(|addr| crate::rtsp::is_local_lan_route(params.streaming_remotely, addr.ip()));
+    let slash_initial = !is_local_lan;
     let live_bitrate = tuning.filter(|_| version[3] < 0).and_then(|tuning| {
         LiveBitrate::new_for_route(
             params.width,
@@ -1011,20 +1014,27 @@ fn run_video_loop(
             receiver.require_keyframe();
             last_idr_req = Instant::now();
         }
-        if let Some((pending_num, since)) = partial_frame_since {
-            if receiver.pending_frame_number() != Some(pending_num) {
+        match partial_frame_since {
+            Some((pending_num, since)) => {
+                if receiver.pending_frame_number() != Some(pending_num) {
+                    partial_frame_since = receiver
+                        .pending_frame_number()
+                        .map(|num| (num, Instant::now()));
+                } else if since.elapsed() >= Duration::from_millis(120) {
+                    partial_frame_since = None;
+                    if receiver.expire_pending() {
+                        needs_idr = true;
+                        if last_idr_req.elapsed() >= Duration::from_millis(120) {
+                            let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
+                            last_idr_req = Instant::now();
+                        }
+                    }
+                }
+            }
+            None => {
                 partial_frame_since = receiver
                     .pending_frame_number()
                     .map(|num| (num, Instant::now()));
-            } else if since.elapsed() >= Duration::from_millis(50) {
-                partial_frame_since = None;
-                if receiver.expire_pending() {
-                    needs_idr = true;
-                    if last_idr_req.elapsed() >= Duration::from_millis(120) {
-                        let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
-                        last_idr_req = Instant::now();
-                    }
-                }
             }
         }
         if let Some(sample) = &telemetry.bitrate_sample {
@@ -1090,7 +1100,6 @@ fn run_video_loop(
                         ev,
                         receiver,
                         &mut needs_idr,
-                        &mut window_bytes,
                         recv_ms,
                         &decode_tx,
                         &cmd_tx,
@@ -1122,7 +1131,6 @@ fn handle_receive_event(
     ev: ReceiveEvent,
     receiver: &mut VideoReceiver,
     needs_idr: &mut bool,
-    window_bytes: &mut u64,
     recv_ms: i64,
     decode_tx: &mpsc::SyncSender<DecodeJob>,
     cmd_tx: &CommandSender,
@@ -1132,7 +1140,6 @@ fn handle_receive_event(
 ) -> Option<ReceiveEvent> {
     match ev {
         ReceiveEvent::Frame(unit) => {
-            *window_bytes += unit.bytes.len() as u64;
             let is_keyframe = unit.keyframe;
             if is_keyframe {
                 *needs_idr = false;
@@ -2167,7 +2174,6 @@ mod tests {
         let (cmd_tx, cmd_rx) = CommandSender::channel();
         let stopped = AtomicBool::new(false);
         let mut needs_idr = false;
-        let mut window_bytes = 0u64;
         let mut last_idr_req = Instant::now() - Duration::from_secs(1);
         let mut disconnected = false;
 
@@ -2206,7 +2212,6 @@ mod tests {
             ev2,
             &mut receiver,
             &mut needs_idr,
-            &mut window_bytes,
             10,
             &decode_tx,
             &cmd_tx,
@@ -2227,7 +2232,6 @@ mod tests {
             next.unwrap(),
             &mut receiver,
             &mut needs_idr,
-            &mut window_bytes,
             11,
             &decode_tx,
             &cmd_tx,
@@ -2261,7 +2265,6 @@ mod tests {
         let (cmd_tx, cmd_rx) = CommandSender::channel();
         let stopped = AtomicBool::new(false);
         let mut needs_idr = true;
-        let mut window_bytes = 0u64;
         let mut last_idr_req = Instant::now() - Duration::from_secs(1);
         let mut disconnected = false;
 
@@ -2282,7 +2285,6 @@ mod tests {
             ev1,
             &mut receiver,
             &mut needs_idr,
-            &mut window_bytes,
             20,
             &decode_tx,
             &cmd_tx,
@@ -2300,7 +2302,6 @@ mod tests {
             next.unwrap(),
             &mut receiver,
             &mut needs_idr,
-            &mut window_bytes,
             21,
             &decode_tx,
             &cmd_tx,
