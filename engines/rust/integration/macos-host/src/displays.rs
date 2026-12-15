@@ -327,6 +327,7 @@ impl Inventory {
                     "supportsExclusiveCapture": false,
                     "width": display.width,
                     "height": display.height,
+                    "refreshRate": 60,
                     "isSelected": selected == Some(display.id),
                 })
             })

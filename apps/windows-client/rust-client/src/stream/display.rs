@@ -93,6 +93,8 @@ pub(crate) struct Display {
     supports_exclusive_capture: Option<bool>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    #[serde(default)]
+    pub refresh_rate: Option<f64>,
     pub session_output_key: Option<String>,
     #[serde(default)]
     is_selected: bool,

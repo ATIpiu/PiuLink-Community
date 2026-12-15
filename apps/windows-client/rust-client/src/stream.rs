@@ -372,6 +372,28 @@ fn run_stream(
     (request.on_progress)("正在准备主机显示器…");
     let inventory = Inventory::read(host, port, Instant::now() + Duration::from_secs(15), cancel)
         .inspect_err(|err| log_failure(cancel, "connect.control", format!("inventory: {err}")))?;
+    let mut mode = mode;
+    if request.settings.resolution == "1920x1080" && request.settings.frames_per_second == 60 {
+        if let Some(target) = inventory
+            .displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| inventory.displays.first())
+        {
+            if let (Some(w), Some(h)) = (target.width, target.height) {
+                if (640..=7680).contains(&w) && (480..=4320).contains(&h) {
+                    mode.width = w;
+                    mode.height = h;
+                    if let Some(rr) = target.refresh_rate {
+                        let rounded = rr.round() as u32;
+                        if (30..=240).contains(&rounded) {
+                            mode.fps = rounded as u16;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let prepare = |permit: Option<&str>| {
         Lease::prepare(
             host,

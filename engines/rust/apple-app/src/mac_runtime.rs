@@ -435,6 +435,8 @@ struct HostDeviceJson {
     id: String,
     name: String,
     enabled: bool,
+    #[serde(default)]
+    fingerprint: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -556,10 +558,8 @@ impl MacRuntime {
         state.host_summary.pending_approval_can_trust =
             state.host_settings.has_password && g.pending_approval_can_trust;
         if g.ready {
-            if let Some(ref peer) = g.active_session_peer {
-                state.host_settings.active_session_peer = Some(peer.clone());
-                state.host_settings.active_stream_count = 1;
-            }
+            state.host_settings.active_session_peer = g.active_session_peer.clone();
+            state.host_settings.active_stream_count = u32::from(g.active_session_peer.is_some());
         } else {
             state.host_settings.active_session_peer = None;
             state.host_settings.active_stream_count = 0;
@@ -1091,18 +1091,32 @@ impl MacRuntime {
             return;
         }
         for dev in reply.devices {
-            if !state
+            if let Some(existing) = state
                 .host_settings
                 .authorized_devices
-                .iter()
-                .any(|d| d.id == dev.id || d.paired_id == dev.id)
+                .iter_mut()
+                .find(|d| {
+                    d.id == dev.id
+                        || d.paired_id == dev.id
+                        || (!dev.fingerprint.is_empty()
+                            && d.fingerprint.eq_ignore_ascii_case(&dev.fingerprint))
+                })
             {
+                existing.paired_id = dev.id;
+                existing.enabled = dev.enabled;
+                if existing.fingerprint.is_empty() && !dev.fingerprint.is_empty() {
+                    existing.fingerprint = dev.fingerprint;
+                }
+                if existing.name.is_empty() && !dev.name.is_empty() {
+                    existing.name = dev.name;
+                }
+            } else {
                 state.host_settings.authorized_devices.push(AuthorizedDevice {
                     id: dev.id.clone(),
                     key: format!("paired:{}", dev.id),
                     kind: "paired".into(),
                     paired_id: dev.id,
-                    fingerprint: String::new(),
+                    fingerprint: dev.fingerprint,
                     name: dev.name,
                     enabled: dev.enabled,
                     trusted: false,
@@ -1453,7 +1467,10 @@ impl MacRuntime {
             format!("device-access-reveal-password {id}")
         })?;
         let val: Value = serde_json::from_str(&json_str).unwrap_or(Value::Null);
-        val.get("password")
+        val.get("settings")
+            .and_then(|s| s.get("currentPassword"))
+            .or_else(|| val.get("currentPassword"))
+            .or_else(|| val.get("password"))
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
             .ok_or_else(|| "主机未设置连接密码。".to_owned())
@@ -1781,8 +1798,16 @@ fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &str) {
         g.dirty = true;
         return;
     }
-    if let Some(addr) = line.strip_prefix("Client paired: ") {
-        g.active_session_peer = Some(addr.trim().to_owned());
+    if let Some(peer) = line
+        .strip_prefix("Client session active: ")
+        .or_else(|| line.strip_prefix("Client paired: "))
+    {
+        g.active_session_peer = Some(peer.trim().to_owned());
+        g.dirty = true;
+        return;
+    }
+    if line.starts_with("Client session ended") {
+        g.active_session_peer = None;
         g.dirty = true;
         return;
     }

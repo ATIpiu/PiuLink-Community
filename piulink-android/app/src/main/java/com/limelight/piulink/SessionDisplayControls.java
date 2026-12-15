@@ -877,7 +877,10 @@ public final class SessionDisplayControls {
         for (int offset = choices.length - 2; offset > 0; offset -= 2) {
             labels.add(formatResolutionSpec(choices[offset], choices[offset + 1]));
         }
-        String readout = checked < 0 ? "—" : (currentWidth + " × " + currentHeight);
+        int vidW = video.optInt("width"), vidH = video.optInt("height");
+        String readout = (currentWidth > 0 && currentHeight > 0)
+                ? (currentWidth + " × " + currentHeight)
+                : (vidW > 0 && vidH > 0 ? (vidW + " × " + vidH) : "—");
         return buildBentoModeTile(R.string.stream_session_resolution, readout, R.string.stream_session_resolution_explained,
                 R.drawable.ic_computer, labels, checked < 0 ? -1 : labels.size() - 1 - checked, which -> {
                     int offset = choices.length - 2 - 2 * which;

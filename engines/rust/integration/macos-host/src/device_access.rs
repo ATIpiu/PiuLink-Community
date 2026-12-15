@@ -803,6 +803,43 @@ impl Authority {
         Ok(())
     }
 
+    /// Grants permanent passwordless trust to an already-paired client by its
+    /// TLS certificate SHA-256, enrolling a device-access record if none exists yet.
+    pub fn grant_trust_for_paired(&self, certificate: [u8; 32], name: &str) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        ensure!(
+            state.settings.password.is_some(),
+            "未设置连接密码时无法永久信任设备。"
+        );
+        let fp = hex::encode_upper(certificate);
+        let mut next = state.settings.clone();
+        if let Some(device) = next
+            .devices
+            .iter_mut()
+            .find(|d| d.certificate == certificate || d.key.eq_ignore_ascii_case(&fp))
+        {
+            if !device.trusted {
+                device.trusted = true;
+                self.save_settings(&next)?;
+                state.settings = next;
+            }
+            return Ok(());
+        }
+        next.devices.push(Device {
+            key: fp,
+            certificate,
+            name: if name.trim().is_empty() {
+                "已配对设备".to_owned()
+            } else {
+                name.trim().to_owned()
+            },
+            trusted: true,
+        });
+        self.save_settings(&next)?;
+        state.settings = next;
+        Ok(())
+    }
+
     /// Revokes future passwordless grants without changing the stream certificate binding.
     pub fn revoke_trust(&self, fingerprint: &str) -> Result<[u8; 32]> {
         ensure!(is_token(fingerprint), "Invalid trusted device fingerprint");

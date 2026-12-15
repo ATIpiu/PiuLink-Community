@@ -86,8 +86,8 @@ public class PreferenceConfiguration {
     private static final String SHORTCUT_RAIL_ACTIONS_PREF_STRING = "multiselect_shortcut_rail_actions";
     public static final String RENDEZVOUS_SERVERS_PREF_STRING = "rendezvous_servers";
 
-    static final String DEFAULT_RESOLUTION = "1280x720";
-    static final String DEFAULT_FPS = "30";
+    static final String DEFAULT_RESOLUTION = "1920x1080";
+    static final String DEFAULT_FPS = "60";
     private static final boolean DEFAULT_STRETCH = false;
     private static final boolean DEFAULT_AUTO_BITRATE = true;
     private static final boolean DEFAULT_SMART_DISPLAY = true;

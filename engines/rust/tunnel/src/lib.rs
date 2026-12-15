@@ -46,7 +46,9 @@ pub const DEFAULT_UDP_PORTS: [u16; 4] = [48998, 48999, 49000, 49010];
 const QUIC_QUEUE: usize = 512;
 const MEDIA_IN_QUEUE: usize = 512;
 const PRIORITY_OUT_QUEUE: usize = 256;
-const VIDEO_OUT_QUEUE: usize = 256;
+// 2K/4K keyframes + 20% FEC can burst 300-600 shards; 256 overflowed locally and
+// caused DroppedDatagrams + periodic stalls on P2P links.
+const VIDEO_OUT_QUEUE: usize = 1024;
 
 pub type SocketBinder = dyn Fn(i32) -> io::Result<()> + Send + Sync;
 

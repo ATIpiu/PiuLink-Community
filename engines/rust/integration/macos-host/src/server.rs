@@ -659,7 +659,15 @@ fn codec_support(output: &[u8]) -> CodecSupport {
         } else {
             2
         },
-        av1: if supports(b"av1") { 2 } else { 1 },
+        // macOS has no AV1 hardware encoder; advertising SVT-AV1 software encoding causes
+        // auto-negotiation to pick 84%-CPU SW AV1 over 2.6%-CPU VideoToolbox HW HEVC.
+        av1: if supports(b"av1")
+            && std::env::var("PIULINK_MACOS_ENABLE_SW_AV1").as_deref() == Ok("1")
+        {
+            2
+        } else {
+            1
+        },
         yuv444: [false, hevc && supports(b"hevc-444"), false],
         yuv444_10: [false, hevc && supports(b"hevc-444-main10"), false],
         ..CodecSupport::AVC_ONLY
@@ -1989,7 +1997,21 @@ impl Host {
                 }
             }
             "device-access-grant-trust" => {
-                self.authority.grant_trust(payload)?;
+                if let Err(err) = self.authority.grant_trust(payload) {
+                    let state = self.identity.state()?;
+                    let trimmed = payload.trim();
+                    if let Some((name, cert)) = paired_clients::find_by_uuid(&state, trimmed)? {
+                        let cert_hash: [u8; 32] = Sha256::digest(cert.as_ref()).into();
+                        self.authority.grant_trust_for_paired(cert_hash, &name)?;
+                    } else if let Some((name, cert)) =
+                        self.find_paired_by_fingerprint(&state, trimmed)?
+                    {
+                        let cert_hash: [u8; 32] = Sha256::digest(cert.as_ref()).into();
+                        self.authority.grant_trust_for_paired(cert_hash, &name)?;
+                    } else {
+                        return Err(err);
+                    }
+                }
             }
             "device-access-revoke-trust" => {
                 let owner = self.authority.revoke_trust(payload)?;
@@ -2309,18 +2331,50 @@ impl Host {
         }
     }
 
+    fn find_paired_by_fingerprint(
+        &self,
+        state: &Value,
+        fp: &str,
+    ) -> Result<Option<(String, rustls::pki_types::CertificateDer<'static>)>> {
+        let target = fp.trim().to_ascii_uppercase();
+        if target.len() != 64 {
+            return Ok(None);
+        }
+        let listing = paired_clients::list(state)?;
+        let Some(rows) = listing["named_certs"].as_array() else {
+            return Ok(None);
+        };
+        for row in rows {
+            if let Some(uuid) = row["uuid"].as_str() {
+                if let Some((name, cert)) = paired_clients::find_by_uuid(state, uuid)? {
+                    if hex::encode_upper(Sha256::digest(cert.as_ref())) == target {
+                        return Ok(Some((name, cert)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn paired_devices(&self) -> Result<Vec<Value>> {
-        let listing = paired_clients::list(&self.identity.state()?)?;
+        let state = self.identity.state()?;
+        let listing = paired_clients::list(&state)?;
         let rows = listing["named_certs"]
             .as_array()
             .context("Invalid pairing list")?;
         Ok(rows
             .iter()
             .map(|device| {
+                let fp = device["uuid"]
+                    .as_str()
+                    .and_then(|uuid| paired_clients::find_by_uuid(&state, uuid).ok().flatten())
+                    .map(|(_, cert)| hex::encode_upper(Sha256::digest(cert.as_ref())))
+                    .unwrap_or_default();
                 json!({
                     "id": device["uuid"],
                     "name": device["name"],
                     "enabled": device["enabled"],
+                    "fingerprint": fp,
                 })
             })
             .collect())
@@ -3614,6 +3668,13 @@ impl Host {
             ("/launch" | "/resume", Some(cert)) => {
                 let (launch_code, launch_body, launch_message) =
                     self.launch(cert, local, remote, args, path == "/resume")?;
+                if launch_code == 200 {
+                    if let Ok(state) = self.identity.state() {
+                        if let Ok(Some(name)) = paired_clients::name_for_cert(&state, cert) {
+                            println!("Client session active: {name}");
+                        }
+                    }
+                }
                 status_message = launch_message;
                 (launch_code, launch_body)
             }
@@ -3631,6 +3692,9 @@ impl Host {
                 };
                 if let Some(stopping) = stopping {
                     stopping.join();
+                }
+                if cancelled {
+                    println!("Client session ended");
                 }
                 (
                     if cancelled { 200 } else { 403 },

@@ -43,6 +43,34 @@ pub fn list(state: &Value) -> Result<Value> {
     Ok(json!({"status": true, "named_certs": clients}))
 }
 
+#[allow(dead_code)]
+pub fn find_by_uuid(state: &Value, id: &str) -> Result<Option<(String, CertificateDer<'static>)>> {
+    for device in entries(&state["root"]["named_devices"])? {
+        if device["uuid"]
+            .as_str()
+            .is_some_and(|uuid| uuid.eq_ignore_ascii_case(id))
+        {
+            let name = device["name"]
+                .as_str()
+                .unwrap_or("已配对设备")
+                .to_owned();
+            let cert = device_certificate(device)?;
+            return Ok(Some((name, cert)));
+        }
+    }
+    Ok(None)
+}
+
+#[allow(dead_code)]
+pub fn name_for_cert(state: &Value, cert: &[u8]) -> Result<Option<String>> {
+    for device in entries(&state["root"]["named_devices"])? {
+        if device_certificate(device)?.as_ref() == cert {
+            return Ok(device["name"].as_str().map(ToOwned::to_owned));
+        }
+    }
+    Ok(None)
+}
+
 fn device_certificate(device: &Value) -> Result<CertificateDer<'static>> {
     certificate(
         device["cert"]

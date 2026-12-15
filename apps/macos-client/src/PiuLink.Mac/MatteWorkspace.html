@@ -123,7 +123,11 @@ const findFocus = (node, key) => key && [...node.querySelectorAll(focusable)].fi
 function paint(selector, html, force = false) {
   const node = $(selector);
   if (!force && seen.get(node) === html) return;
-  const active = node.contains(document.activeElement) ? focusKey(document.activeElement) : '';
+  const activeEl = node.contains(document.activeElement) ? document.activeElement : null;
+  const active = activeEl ? focusKey(activeEl) : '';
+  if (!force && (active === 'p-host-pwd-input' || active === 'p-trust-pwd-input' || active === 'p-auth-password')) {
+    return;
+  }
   const body = node.querySelector('.p-modal-body');
   const prevScroll = body ? body.scrollTop : 0;
   node.innerHTML = html;
@@ -528,7 +532,7 @@ function renderHostSettingsBody() {
   const deviceRows = devices.length
     ? devices.map(d => {
         const isOnline = !!d.enabled && (hs.activeSessionPeer === d.name || d.trusted);
-        const trustId = d.pairedId || d.id || d.key;
+        const trustId = d.fingerprint || d.pairedId || d.id || d.key;
         const revokeId = d.fingerprint || d.id || d.key;
         const showTrustPrompt = !d.trusted && trustPwdTargetId && trustPwdTargetId === trustId;
         return '<div class="p-device-status-row" style="flex-wrap:wrap">' +
@@ -1148,6 +1152,16 @@ window.PiuLinkRender = next => {
     } else if (nextMenu) $('#p-context [role=menuitem]')?.focus({preventScroll:true});
     else if (!inSettingsView) (findFocus($('#p-window'),opener)||$('#p-feature-menu')||$('#p-titlebar [data-act=new]'))?.focus({preventScroll:true});
   }
+  const showLocalToast = text => {
+    const el = $('#p-toast');
+    if (!el || !text) return;
+    clearTimeout(toastTimeout);
+    el.hidden = false;
+    el.classList.add('is-visible');
+    el.textContent = text;
+    toastTimeout = setTimeout(() => { el.hidden = true; el.classList.remove('is-visible'); }, 2600);
+  };
+  window.toast = showLocalToast;
   const nextToast=state.toast||'';
   if (nextToast!==seenToast) {
     seenToast=nextToast;

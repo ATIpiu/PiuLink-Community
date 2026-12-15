@@ -56,6 +56,7 @@ final class DisplayInventoryClient {
         final boolean virtual;
         final int width;
         final int height;
+        int refreshRate;
         DesktopLayout.Bounds bounds;
         boolean managedVirtual;
         int refreshRate;
@@ -340,6 +341,9 @@ final class DisplayInventoryClient {
                         value.optInt("width", 0), value.optInt("height", 0),
                         value.optBoolean("isSelected"), scalePercent, scaleOptions));
                 Display display = displays.get(displays.size() - 1);
+                double parsedRefresh = value.optDouble("refreshRate", 0.0);
+                display.refreshRate = (parsedRefresh >= 15.0 && parsedRefresh <= 240.0)
+                        ? (int) Math.round(parsedRefresh) : 0;
                 display.sessionOutputKey = value.isNull("sessionOutputKey") ? "" : value.optString("sessionOutputKey").trim();
                 display.supportsExclusiveCapture = value.optBoolean("supportsExclusiveCapture", true);
                 // Earlier macOS Hosts list only active Quartz displays and omit desktop coordinates.

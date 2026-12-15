@@ -96,7 +96,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 @property(nonatomic, weak) PLRustMacShell *owner;
 @end
 
-@interface PLRustMacShell : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate>
+@interface PLRustMacShell : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
 @property(nonatomic, assign) PlAppleApp *app;
 @property(nonatomic, copy) NSString *markup;
 @property(nonatomic, strong) NSWindow *window;
@@ -352,6 +352,7 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     self.webView = [[PLRustMacWebView alloc] initWithFrame:self.vibrancyView.bounds configuration:cfg];
     self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.webView.navigationDelegate = self;
+    self.webView.UIDelegate = self;
     self.webView.hidden = YES;
     if (@available(macOS 12.0, *)) {
         self.webView.underPageBackgroundColor = NSColor.clearColor;
@@ -670,6 +671,33 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     [pb setString:text forType:NSPasteboardTypeString];
 }
 
+- (void)webView:(WKWebView *)webView
+    runJavaScriptAlertPanelWithMessage:(NSString *)message
+                      initiatedByFrame:(WKFrameInfo *)frame
+                     completionHandler:(void (^)(void))completionHandler {
+    (void)webView; (void)frame;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"PiuLink";
+    alert.informativeText = message ?: @"";
+    [alert addButtonWithTitle:@"好"];
+    [alert runModal];
+    completionHandler();
+}
+
+- (void)webView:(WKWebView *)webView
+    runJavaScriptConfirmPanelWithMessage:(NSString *)message
+                        initiatedByFrame:(WKFrameInfo *)frame
+                       completionHandler:(void (^)(BOOL result))completionHandler {
+    (void)webView; (void)frame;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"确认操作";
+    alert.informativeText = message ?: @"";
+    [alert addButtonWithTitle:@"确定"];
+    [alert addButtonWithTitle:@"取消"];
+    BOOL ok = ([alert runModal] == NSAlertFirstButtonReturn);
+    completionHandler(ok);
+}
+
 - (void)handleScriptMessage:(WKScriptMessage *)message {
     if (self.tornDown || !self.app || !message.frameInfo.mainFrame || ![message.body isKindOfClass:NSString.class]) return;
     NSString *json = (NSString *)message.body;
@@ -765,12 +793,21 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
                 [alert addButtonWithTitle:@"取消"];
                 NSSecureTextField *pwdField = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 240, 24)];
                 alert.accessoryView = pwdField;
+                [alert layout];
+                alert.window.initialFirstResponder = pwdField;
+                [NSApp activateIgnoringOtherApps:YES];
                 if ([alert runModal] == NSAlertFirstButtonReturn && pwdField.stringValue.length > 0) {
-                    NSDictionary *retry = @{
-                        @"action": @"host-approval-trust",
+                    NSString *retryAction = ([act isEqualToString:@"host-paired-trust"])
+                        ? @"host-paired-trust"
+                        : @"host-approval-trust";
+                    NSMutableDictionary *retry = [@{
+                        @"action": retryAction,
                         @"passwordVerified": @YES,
                         @"password": pwdField.stringValue
-                    };
+                    } mutableCopy];
+                    if (payload[@"id"]) {
+                        retry[@"id"] = payload[@"id"];
+                    }
                     NSData *rd = [NSJSONSerialization dataWithJSONObject:retry options:0 error:nil];
                     if (rd) {
                         NSString *rs = [[NSString alloc] initWithData:rd encoding:NSUTF8StringEncoding];

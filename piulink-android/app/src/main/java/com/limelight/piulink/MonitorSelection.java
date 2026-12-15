@@ -279,6 +279,17 @@ public final class MonitorSelection {
                 if (width > 0 && height > 0) return new DisplayInventoryClient.Mode(width, height, fps);
             }
             if (!prefs.smartDisplay) return new DisplayInventoryClient.Mode(prefs.width, prefs.height, fps);
+            // On first connect without an explicit per-host override, match the Host's default
+            // physical resolution and refresh rate so the stream doesn't downscale or show "—".
+            if (display.width > 0 && display.height > 0) {
+                int hostFps = display.refreshRate > 0 ? Math.min(display.refreshRate, 120) : fps;
+                if (savedFpsRevision != null && revision.equals(savedFpsRevision) && saved.contains(key + "fps")) {
+                    hostFps = fps;
+                }
+                DisplayInventoryClient.Mode stream = new DisplayInventoryClient.Mode(display.width, display.height, hostFps);
+                if (!prefs.autoBitrate || !com.limelight.utils.UiHelper.isTelevision(activity)) return stream;
+                return AutoBitratePolicy.fitTvOutput(stream, panelModes(activity));
+            }
             DisplayInventoryClient.Mode stream = AutoBitratePolicy.physicalMode(AutoBitrateManager.routeFor(activity, address),
                     display.width, display.height, prefs.fps, prefs.autoBitrate, prefs.autoBitrateMode, prefs.saveDataOnMeteredNetwork);
             if (fps != prefs.fps && fps > 0) {
