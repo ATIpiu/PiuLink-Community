@@ -1,5 +1,5 @@
 use super::{AppleAppController, DispatchResult};
-use crate::state::{default_rendezvous_servers, HistoryItem};
+use crate::state::{default_rendezvous_servers, HistoryItem, PromptState};
 use serde_json::Value;
 
 impl AppleAppController {
@@ -22,11 +22,46 @@ impl AppleAppController {
                 };
                 #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
+                    let mut permit: Option<String> = None;
+                    if let Ok(auth) = rt.authorize_stream_host(&dev_clone, None, false) {
+                        match auth.status.as_str() {
+                            "Authorized" => {
+                                permit = auth.launch_permit;
+                            }
+                            "PasswordRequired" | "ApprovalRequired" | "InvalidPassword" => {
+                                self.pending_connect_app = Some(app_name.clone());
+                                self.state.awaiting_access = true;
+                                self.state.connecting = false;
+                                self.state.form_error = None;
+                                self.state.modal = Some("authorization".into());
+                                self.state.prompt = Some(PromptState {
+                                    title: "连接授权".into(),
+                                    waiting: false,
+                                    host: dev_clone.name.clone(),
+                                    fingerprint: auth.host_fingerprint,
+                                    message: "请输入目标主机的连接密码以完成授权。".into(),
+                                    can_request_owner: false,
+                                    confirm: "确认".into(),
+                                    error: None,
+                                    remaining_attempts: None,
+                                });
+                                self.state.status = "需要输入主机连接密码以完成授权。".into();
+                                return Some(DispatchResult::ok(action, "请输入主机连接密码。"));
+                            }
+                            other => {
+                                let msg = format!("主机未接受设备授权：{other}");
+                                self.state.form_error = Some(msg.clone());
+                                self.state.status = msg.clone();
+                                return Some(DispatchResult::err(action, msg));
+                            }
+                        }
+                    }
                     if let Err(err) = rt.launch_stream(
                         &dev_clone,
                         &app_name,
                         &self.state.stream,
                         &self.state.rendezvous_servers,
+                        permit.as_deref(),
                     ) {
                         self.state.form_error = Some(err.clone());
                         self.state.status = err.clone();
@@ -80,7 +115,87 @@ impl AppleAppController {
                 self.state.status = "已断开 P2P 隧道。".into();
                 DispatchResult::ok(action, "已断开 P2P 隧道。")
             }
-            "answer-confirm" | "answer-once" | "answer-password" => {
+            "answer-password" => {
+                let pwd = payload
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    if pwd.is_empty() {
+                        if let Some(ref mut p) = self.state.prompt {
+                            p.error = Some("请输入主机连接密码。".into());
+                        }
+                        return Some(DispatchResult::err(action, "请输入主机连接密码。"));
+                    }
+                    let Some(dev_clone) = self.selected_device_mut().cloned() else {
+                        return Some(DispatchResult::err(action, "请先选择要连接的设备。"));
+                    };
+                    let app_name = self
+                        .pending_connect_app
+                        .clone()
+                        .unwrap_or_else(|| "Desktop".into());
+                    let auth_res = self
+                        .mac_rt
+                        .as_ref()
+                        .unwrap()
+                        .authorize_stream_host(&dev_clone, Some(pwd), false);
+                    match auth_res {
+                        Ok(auth) if auth.status == "Authorized" => {
+                            self.pending_connect_app = None;
+                            self.state.awaiting_access = false;
+                            self.state.modal = None;
+                            self.state.prompt = None;
+                            self.state.form_error = None;
+                            if let Some(ref mut rt) = self.mac_rt {
+                                if let Err(err) = rt.launch_stream(
+                                    &dev_clone,
+                                    &app_name,
+                                    &self.state.stream,
+                                    &self.state.rendezvous_servers,
+                                    auth.launch_permit.as_deref(),
+                                ) {
+                                    self.state.form_error = Some(err.clone());
+                                    self.state.status = err.clone();
+                                    return Some(DispatchResult::err(action, err));
+                                }
+                            }
+                            self.state.live_stream.active = true;
+                            self.state.live_stream.available = true;
+                            self.state.connecting = false;
+                            self.state.status = "授权通过，正在连接串流。".into();
+                            return Some(DispatchResult::ok(action, "授权通过，正在连接串流。"));
+                        }
+                        Ok(auth) => {
+                            let msg = match auth.status.as_str() {
+                                "InvalidPassword" => "主机连接密码错误，请重试。",
+                                "RateLimited" => "密码尝试次数过多，请稍后再试。",
+                                "Declined" => "主机拒绝了本次连接。",
+                                _ => "主机未通过授权验证，请重试。",
+                            };
+                            if let Some(ref mut p) = self.state.prompt {
+                                p.error = Some(msg.into());
+                            }
+                            self.state.form_error = Some(msg.into());
+                            return Some(DispatchResult::err(action, msg));
+                        }
+                        Err(err) => {
+                            if let Some(ref mut p) = self.state.prompt {
+                                p.error = Some(err.clone());
+                            }
+                            self.state.form_error = Some(err.clone());
+                            return Some(DispatchResult::err(action, err));
+                        }
+                    }
+                }
+                self.state.awaiting_access = false;
+                self.state.modal = None;
+                self.state.prompt = None;
+                self.state.status = "已提交访问验证。".into();
+                DispatchResult::ok(action, "已提交访问验证。")
+            }
+            "answer-confirm" | "answer-once" => {
                 self.state.awaiting_access = false;
                 self.state.modal = None;
                 self.state.prompt = None;

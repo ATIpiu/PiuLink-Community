@@ -1640,12 +1640,90 @@ impl MacRuntime {
         client_companion::read_companion_fingerprint_tcp(host, companion_port)
     }
 
+    pub fn authorize_stream_host(
+        &self,
+        device: &DeviceEntry,
+        password: Option<&str>,
+        request_approval: bool,
+    ) -> Result<AccessAuthOutcome, String> {
+        if !self.paths.stream_bin.exists() {
+            return Err(format!(
+                "未找到 PiuLinkStream：{}",
+                self.paths.stream_bin.display()
+            ));
+        }
+        let raw_target = device
+            .routes
+            .iter()
+            .find(|r| r.active)
+            .map(|r| r.address.as_str())
+            .unwrap_or(device.address.as_str())
+            .trim();
+        if raw_target.is_empty() {
+            return Err("设备地址为空。".into());
+        }
+        if raw_target.starts_with("https://") || raw_target.starts_with("http://") {
+            return Err("invite-target".into());
+        }
+        let host_only = if raw_target.starts_with('[') {
+            raw_target
+                .split(']')
+                .next()
+                .unwrap_or(raw_target)
+                .trim_start_matches('[')
+        } else {
+            raw_target.rsplit_once(':').map(|(h, _)| h).unwrap_or(raw_target)
+        };
+        let mut cmd = Command::new(&self.paths.stream_bin);
+        cmd.arg("--piulink-access-authorize")
+            .arg(format!("{host_only}:48011"))
+            .env("PIULINK_QT_HEADLESS", "1");
+        if request_approval {
+            cmd.arg("--request-approval");
+        }
+        if let Some(pwd) = password.filter(|p| !p.is_empty()) {
+            cmd.env("PIULINK_ACCESS_PASSWORD", pwd);
+        }
+        let out = cmd
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("调用设备授权组件失败：{e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if err.is_empty() {
+                "无法连接主机设备授权服务。".into()
+            } else {
+                err
+            });
+        }
+        let val: Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| format!("解析设备授权响应失败：{e}"))?;
+        Ok(AccessAuthOutcome {
+            status: val
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("Unavailable")
+                .to_owned(),
+            launch_permit: val
+                .get("launchPermit")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            host_fingerprint: val
+                .get("hostFingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        })
+    }
+
     pub fn launch_stream(
         &mut self,
         device: &DeviceEntry,
         app_name: &str,
         stream: &StreamSettingsState,
         configured_servers: &[String],
+        launch_permit: Option<&str>,
     ) -> Result<(), String> {
         self.stop_stream();
         if !self.paths.stream_bin.exists() {
@@ -1748,18 +1826,39 @@ impl MacRuntime {
         if let Some(ref l) = lease {
             cmd.env("PIULINK_DISPLAY_LEASE", l);
         }
+        if let Some(permit) = launch_permit.filter(|p| !p.is_empty()) {
+            cmd.env("PIULINK_LAUNCH_PERMIT", permit);
+        }
+        if !stream.display_id.is_empty() {
+            cmd.env("PIULINK_DISPLAY_ID", &stream.display_id);
+        }
         if !stream.host_gamepad.is_empty() && stream.host_gamepad != "default" {
             cmd.env("PIULINK_HOST_GAMEPAD", &stream.host_gamepad);
         }
-        let child = cmd
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("启动 PiuLinkStream 失败：{e}"))?;
+        if let Some(stderr) = child.stderr.take() {
+            thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if !line.trim().is_empty() {
+                        append_disk_log("stream.log", &line);
+                    }
+                }
+            });
+        }
         self.stream_child = Some(child);
         Ok(())
     }
+}
+
+pub struct AccessAuthOutcome {
+    pub status: String,
+    pub launch_permit: Option<String>,
+    pub host_fingerprint: String,
 }
 
 impl Drop for MacRuntime {

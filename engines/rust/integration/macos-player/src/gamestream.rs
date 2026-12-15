@@ -470,11 +470,55 @@ pub fn negotiate_stream_session(cfg: &mut PlayerConfig, timeout: Duration) -> Re
     let surround = (mask << 16) | u32::from(channels);
     let hdr_q = if cfg.hdr { "&hdrMode=1" } else { "" };
     let local_audio = if cfg.audio_on_host { 1 } else { 0 };
-    let lease_q = std::env::var("PIULINK_DISPLAY_LEASE")
+    let lease_q = match std::env::var("PIULINK_DISPLAY_LEASE")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|id| format!("&piulinkprepared={}", id.trim()))
-        .unwrap_or_default();
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => format!("&piulinkprepared={id}"),
+        None => {
+            let companion_port = 48011u16;
+            let permit = std::env::var("PIULINK_LAUNCH_PERMIT")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    authorize_device_access(&host, companion_port, None, false, timeout)
+                        .ok()
+                        .and_then(|v| {
+                            if v.get("status").and_then(|s| s.as_str()) == Some("Authorized") {
+                                v.get("launchPermit")
+                                    .and_then(|p| p.as_str())
+                                    .map(ToOwned::to_owned)
+                            } else {
+                                None
+                            }
+                        })
+                });
+            if let Some(permit) = permit {
+                let req_disp = std::env::var("PIULINK_DISPLAY_ID")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                match prepare_companion_display(
+                    &host,
+                    companion_port,
+                    req_disp.as_deref(),
+                    &permit,
+                    &identity,
+                    timeout,
+                ) {
+                    Ok(prepared_id) => format!("&piulinkprepared={prepared_id}"),
+                    Err(err) => {
+                        eprintln!("PiuLinkStream: companion display prepare failed: {err}");
+                        String::new()
+                    }
+                }
+            } else {
+                String::new()
+            }
+        }
+    };
 
     let path = format!(
         "/{verb}?uniqueid={CLIENT_UNIQUE_ID}&uuid={}&appid={app_id}&mode={}x{}x{}&additionalStates=1&sops=1&rikey={key_hex}&rikeyid={ri_key_id}{hdr_q}&localAudioPlayMode={local_audio}&continuousAudio=1&surroundAudioInfo={surround}&remoteControllersBitmap=1&gcmap=1&gcpersist=1&corever=1{lease_q}",
@@ -518,4 +562,179 @@ pub fn negotiate_stream_session(cfg: &mut PlayerConfig, timeout: Duration) -> Re
         }
     }
     Ok(())
+}
+
+fn read_access_frame(stream: &mut impl Read) -> Result<serde_json::Value> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).context("read access frame length")?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > 16384 {
+        bail!("invalid access frame length: {len}");
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).context("read access frame body")?;
+    serde_json::from_slice(&body).context("parse access frame JSON")
+}
+
+fn write_access_frame(stream: &mut impl Write, val: &serde_json::Value) -> Result<()> {
+    let bytes = serde_json::to_vec(val)?;
+    let len = u32::try_from(bytes.len()).context("access frame too large")?;
+    stream.write_all(&len.to_be_bytes())?;
+    stream.write_all(&bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn read_companion_host_pin(host: &str, companion_port: u16, timeout: Duration) -> Result<String> {
+    let mut tcp = connect_with_timeout(host, companion_port, timeout)?;
+    tcp.set_read_timeout(Some(timeout))?;
+    tcp.set_write_timeout(Some(timeout))?;
+    tcp.write_all(&[0x02])?;
+    tcp.flush()?;
+    let mut buf = [0u8; 64];
+    tcp.read_exact(&mut buf).context("read companion host fingerprint")?;
+    let fp = String::from_utf8(buf.to_vec()).context("companion fingerprint not UTF-8")?;
+    if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid companion host fingerprint");
+    }
+    Ok(fp.to_ascii_uppercase())
+}
+
+fn local_machine_name() -> String {
+    std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Mac 客户端".to_owned())
+}
+
+pub fn authorize_device_access(
+    host: &str,
+    companion_port: u16,
+    password: Option<&str>,
+    request_approval: bool,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
+    let host_pin = read_companion_host_pin(host, companion_port, timeout)?;
+    let identity = ClientIdentity::load_or_create()?;
+    let tls_cfg = identity.rustls_config()?;
+
+    let mut tcp = connect_with_timeout(host, companion_port, timeout)?;
+    let wait_timeout = if request_approval {
+        Duration::from_secs(65)
+    } else {
+        timeout
+    };
+    tcp.set_read_timeout(Some(wait_timeout))?;
+    tcp.set_write_timeout(Some(timeout))?;
+    tcp.write_all(&[0x01])?;
+    tcp.flush()?;
+
+    let server_name = ServerName::try_from("localhost".to_owned())
+        .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
+    let conn = rustls::ClientConnection::new(tls_cfg, server_name)?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+
+    let challenge = read_access_frame(&mut tls)?;
+    let nonce = challenge
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("host returned empty device access nonce"))?;
+
+    let proof_json_str = sign_device_access_proof(&host_pin, nonce, &identity.fingerprint)?;
+    let proof_pair: serde_json::Value = serde_json::from_str(&proof_json_str)?;
+    let key_b64 = proof_pair["key"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing signed key"))?;
+    let sig_b64 = proof_pair["signature"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing signature"))?;
+
+    let mut payload = serde_json::json!({
+        "key": key_b64,
+        "signature": sig_b64,
+        "name": local_machine_name(),
+        "requestApproval": request_approval,
+        "directAddress": true,
+    });
+    if let Some(pwd) = password.filter(|p| !p.is_empty()) {
+        payload["password"] = serde_json::Value::String(pwd.to_owned());
+    }
+    write_access_frame(&mut tls, &payload)?;
+
+    let mut reply = read_access_frame(&mut tls)?;
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert(
+            "hostFingerprint".to_owned(),
+            serde_json::Value::String(host_pin),
+        );
+    }
+    Ok(reply)
+}
+
+pub fn prepare_companion_display(
+    host: &str,
+    companion_port: u16,
+    display_id: Option<&str>,
+    access_permit: &str,
+    identity: &ClientIdentity,
+    timeout: Duration,
+) -> Result<String> {
+    let tls_cfg = identity.rustls_config()?;
+    let tcp = connect_with_timeout(host, companion_port, timeout)?;
+    tcp.set_read_timeout(Some(timeout))?;
+    tcp.set_write_timeout(Some(timeout))?;
+
+    let server_name = ServerName::try_from("localhost".to_owned())
+        .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
+    let conn = rustls::ClientConnection::new(tls_cfg, server_name)?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let mut body_val = serde_json::json!({
+        "requestId": request_id,
+        "exclusive": false,
+        "accessPermit": access_permit,
+    });
+    if let Some(disp) = display_id.filter(|s| !s.is_empty()) {
+        body_val["deviceId"] = serde_json::Value::String(disp.to_owned());
+    }
+    let body = body_val.to_string();
+    let req = format!(
+        "POST /v1/displays/prepare HTTP/1.1\r\nHost: {host}:{companion_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    tls.write_all(req.as_bytes())?;
+    tls.flush()?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match tls.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len() + n > 65536 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let status_line = text.lines().next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        bail!("companion /v1/displays/prepare failed ({status_code}): {status_line}");
+    }
+    Ok(request_id)
 }
