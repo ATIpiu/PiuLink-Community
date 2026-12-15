@@ -1,5 +1,6 @@
 use super::discovery::{extract_host_from_target, format_host_port, is_self_host_address};
-use super::paths::{app_support_dir, append_disk_log};
+use super::host_ipc::append_disk_log;
+use super::paths::app_support_dir;
 use super::MacRuntime;
 use crate::client_companion::{
     self, fetch_applist_via_stream, request_companion_lease, resolve_p2p_invite_client,
