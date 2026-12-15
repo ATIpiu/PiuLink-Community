@@ -24,8 +24,8 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.308](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.308) |
-| macOS | [Apple Silicon / Intel DMG](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.37](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.37) |
+| Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.309](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.309) |
+| macOS | [Apple Silicon / Intel DMG](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.38](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.38) |
 | Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.2.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-suite-0.2.0) |
 | Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.393](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.393) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.20](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.20) |
