@@ -461,7 +461,7 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                 .get("requestApproval")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let auth_timeout = if password.is_none() && invitation.is_none() && request_approval {
+            let auth_timeout = if password.is_none() && request_approval {
                 // No short timeout while waiting for interactive host owner approval.
                 Duration::from_secs(3600)
             } else {

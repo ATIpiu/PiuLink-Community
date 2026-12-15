@@ -2577,7 +2577,7 @@ impl Host {
         let channel = observed_channel(&certificate, local, remote, protocol);
         let challenge = self
             .authority
-            .begin(channel, protocol == Protocol::Companion);
+            .begin(channel, protocol.is_companion());
         let response = write_frame(
             &mut stream,
             &ChallengeResponse {

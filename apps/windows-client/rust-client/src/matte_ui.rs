@@ -2806,7 +2806,13 @@ fn App() -> Element {
                                         port != crate::devices::DEFAULT_PORT;
                                     s.host_port_input = port.to_string();
                                 }
+                                let new_approval = summary.approval_id.is_some()
+                                    && summary.approval_id != s.local_host.approval_id;
                                 s.local_host = summary;
+                                if new_approval {
+                                    #[cfg(windows)]
+                                    crate::tray::show_main_window(false);
+                                }
                             }
                         }
                         UiEvent::LocalInviteUpdated { result, notice } => {
@@ -2818,7 +2824,13 @@ fn App() -> Element {
                                     s.local_host_gen += 1;
                                     s.local_host_gen_atomic
                                         .store(s.local_host_gen, Ordering::Release);
-                                    s.local_host = summary;
+                                    let new_approval = summary.approval_id.is_some()
+                                    && summary.approval_id != s.local_host.approval_id;
+                                s.local_host = summary;
+                                if new_approval {
+                                    #[cfg(windows)]
+                                    crate::tray::show_main_window(false);
+                                }
                                     s.local_host_error.clear();
                                     drop(s);
                                     if active || notice == "已关闭本机邀请链接" {
@@ -2854,7 +2866,13 @@ fn App() -> Element {
                                     s.local_host_gen += 1;
                                     s.local_host_gen_atomic
                                         .store(s.local_host_gen, Ordering::Release);
-                                    s.local_host = summary;
+                                    let new_approval = summary.approval_id.is_some()
+                                    && summary.approval_id != s.local_host.approval_id;
+                                s.local_host = summary;
+                                if new_approval {
+                                    #[cfg(windows)]
+                                    crate::tray::show_main_window(false);
+                                }
                                     s.local_host_error.clear();
                                     s.host_pwd_error.clear();
                                     s.host_port_error.clear();

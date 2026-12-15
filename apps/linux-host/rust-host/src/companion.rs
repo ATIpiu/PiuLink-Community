@@ -1467,23 +1467,11 @@ fn handle_device_access_v1(
         } else {
             "PasswordRejected"
         }
-    } else if let Some(inv) = proof.invitation.as_deref().filter(|s| !s.trim().is_empty()) {
-        match disk_state.as_ref() {
-            Some(st) if has_password_configured && st.allow_public_direct && st.invite.enabled => {
-                if let Some(owner_token) = st.invite.owner_token.as_deref() {
-                    if crate::invite::verify_invite_access_secret(inv, owner_token, &st.host_id) {
-                        approvals.cancel_for_fingerprint(&client_fp);
-                        "Authorized"
-                    } else {
-                        "ProofRejected"
-                    }
-                } else {
-                    "RouteDisabled"
-                }
-            }
-            _ => "RouteDisabled",
-        }
     } else if proof.request_approval {
+        // Never auto-authorize from `proof.invitation` alone: always require either host password
+        // (above) or explicit interactive owner approval. If an invitation secret was supplied while
+        // public-direct is disabled or secret mismatched, still allow owner approval rather than
+        // blocking or bypassing authorization.
         // Real interactive approval queue: NO loopback auto-authorize shortcut and NO short 10s deadline.
         // Wait until owner decides (AllowOnce / Deny), concurrent password cancels, server stops, or client disconnects.
         let (approval_id, cell) =
@@ -1516,7 +1504,7 @@ fn handle_device_access_v1(
                 from_approval = true;
                 "Authorized"
             }
-            ApprovalDecision::Deny => "Denied",
+            ApprovalDecision::Deny => "Declined",
             ApprovalDecision::CancelledByPassword => "Cancelled",
         }
     } else {

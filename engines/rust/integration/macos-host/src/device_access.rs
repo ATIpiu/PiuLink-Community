@@ -870,7 +870,8 @@ impl Authority {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
         state.purge(now);
-        let allow_approval = allow_approval && channel.route == ChannelRoute::Lan;
+        let allow_approval = allow_approval
+            && matches!(channel.route, ChannelRoute::Lan | ChannelRoute::Tunnel);
         if !state.settings.enabled
             || !state.route_enabled(channel, now)
             || state.entries.len() >= MAX_PENDING

@@ -659,7 +659,7 @@ pub fn render_app_html(
               : `Incorrect password (${{left}} attempt(s) left before abort).`;
             document.getElementById('auth-password-input').value = '';
           }}
-        }} else if (res.status === 'Denied') {{
+        }} else if (res.status === 'Declined' || res.status === 'Denied') {{
           closeAuthModal();
           toast(isZh ? '主机已拒绝此次连接请求。' : 'Host denied the connection request.', true);
         }} else {{
@@ -698,7 +698,7 @@ pub fn render_app_html(
           closeAuthModal();
           toast((isZh ? '已授权 ' : 'Authorized ') + res.name);
           await refreshHosts();
-        }} else if (res.status === 'Denied') {{
+        }} else if (res.status === 'Declined' || res.status === 'Denied') {{
           closeAuthModal();
           toast(isZh ? '主机已拒绝此次连接请求。' : 'Host denied the connection request.', true);
         }} else if (res.status === 'PasswordRequired') {{

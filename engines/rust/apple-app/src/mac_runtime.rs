@@ -591,6 +591,9 @@ impl MacRuntime {
                 state.host_settings.running = true;
                 let _ = self.refresh_device_access(state);
                 let _ = self.refresh_invite_state(state);
+                if state.host_settings.has_password && !state.host_settings.invite_enabled {
+                    let _ = self.create_invite(state);
+                }
             }
         } else {
             state.host_settings.running = false;
@@ -1101,7 +1104,7 @@ impl MacRuntime {
 
     pub fn create_invite(&mut self, state: &mut AppleAppState) -> Result<(), String> {
         let local_ips = local_rfc1918_ipv4s();
-        let target = if state.host_settings.allow_public_direct || local_ips.is_empty() {
+        let target = if state.host_settings.has_password || local_ips.is_empty() {
             "p2p".to_owned()
         } else {
             local_ips[0].to_string()
