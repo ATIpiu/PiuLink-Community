@@ -386,6 +386,7 @@ struct State {
     current_password: Option<Zeroizing<String>>,
     entries: HashMap<Uuid, Entry>,
     permits: HashMap<String, Permit>,
+    once_devices: HashMap<[u8; 32], Device>,
     failed_passwords: VecDeque<Instant>,
     failed_local_passwords: VecDeque<Instant>,
     verifying_passwords: usize,
@@ -575,6 +576,7 @@ impl Authority {
                 current_password,
                 entries: HashMap::new(),
                 permits: HashMap::new(),
+                once_devices: HashMap::new(),
                 failed_passwords: VecDeque::new(),
                 failed_local_passwords: VecDeque::new(),
                 verifying_passwords: 0,
@@ -589,6 +591,10 @@ impl Authority {
 
     pub fn enabled(&self) -> bool {
         true
+    }
+
+    pub fn is_once_owner(&self, owner: &[u8; 32]) -> bool {
+        self.state.lock().unwrap().once_devices.contains_key(owner)
     }
 
     pub fn has_password(&self) -> bool {
@@ -791,18 +797,30 @@ impl Authority {
             "未设置连接密码时无法永久信任设备。"
         );
         let mut next = state.settings.clone();
-        let device = next
-            .devices
-            .iter_mut()
-            .find(|device| {
+        if let Some(device) = next.devices.iter_mut().find(|device| {
+            device.key == normalized || hex::encode_upper(device.certificate) == normalized
+        }) {
+            if !device.trusted {
+                device.trusted = true;
+                self.save_settings(&next)?;
+                state.settings = next;
+            }
+            return Ok(());
+        }
+        let once_owner = state
+            .once_devices
+            .iter()
+            .find(|(_, device)| {
                 device.key == normalized || hex::encode_upper(device.certificate) == normalized
             })
+            .map(|(owner, _)| *owner)
             .context("Device is not registered")?;
-        if !device.trusted {
-            device.trusted = true;
-            self.save_settings(&next)?;
-            state.settings = next;
-        }
+        let mut promoted = state.once_devices.get(&once_owner).unwrap().clone();
+        promoted.trusted = true;
+        next.devices.push(promoted);
+        self.save_settings(&next)?;
+        state.once_devices.remove(&once_owner);
+        state.settings = next;
         Ok(())
     }
 
@@ -814,6 +832,7 @@ impl Authority {
             state.settings.password.is_some(),
             "未设置连接密码时无法永久信任设备。"
         );
+        state.once_devices.remove(&certificate);
         let fp = hex::encode_upper(certificate);
         let mut next = state.settings.clone();
         if let Some(device) = next
@@ -890,6 +909,7 @@ impl Authority {
         let mut state = self.state.lock().unwrap();
         state.clear_pending();
         state.close_invitation();
+        state.once_devices.clear();
         if !state.settings.devices.is_empty() {
             let mut settings = state.settings.clone();
             settings.devices.clear();
@@ -1142,6 +1162,7 @@ impl Authority {
         if !state.entry_invitation_valid(&entry, now) {
             return Ok(Reply::new("InviteRequired"));
         }
+        let is_once = method == "once" && !device.trusted;
         let replaced_owners: Vec<[u8; 32]> = state
             .settings
             .devices
@@ -1149,13 +1170,26 @@ impl Authority {
             .filter(|item| item.key == device.key || item.certificate == device.certificate)
             .map(|item| item.certificate)
             .collect();
-        let mut settings = state.settings.clone();
-        settings
-            .devices
-            .retain(|item| item.key != device.key && item.certificate != device.certificate);
-        settings.devices.push(device);
-        self.save_settings(&settings)?;
-        state.settings = settings;
+        if is_once {
+            if !replaced_owners.is_empty() {
+                let mut settings = state.settings.clone();
+                settings
+                    .devices
+                    .retain(|item| item.key != device.key && item.certificate != device.certificate);
+                self.save_settings(&settings)?;
+                state.settings = settings;
+            }
+            state.once_devices.insert(device.certificate, device);
+        } else {
+            state.once_devices.remove(&device.certificate);
+            let mut settings = state.settings.clone();
+            settings
+                .devices
+                .retain(|item| item.key != device.key && item.certificate != device.certificate);
+            settings.devices.push(device);
+            self.save_settings(&settings)?;
+            state.settings = settings;
+        }
         for owner in replaced_owners {
             state
                 .permits
@@ -1737,6 +1771,7 @@ mod tests {
             reloaded.trusted_devices(),
             [TrustedDevice {
                 fingerprint: other_fingerprint,
+                cert_fingerprint: hex::encode_upper(other.owner),
                 name: "Mac 客户端".into(),
             }]
         );
