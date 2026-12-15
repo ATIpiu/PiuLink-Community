@@ -300,13 +300,18 @@ impl Encoder {
             )
         };
         ensure!(res == AMF_OK, "AMF encoder Init failed: {res}");
+        eprintln!(
+            "AMF: created encoder codec={} {}x{} {}kbps",
+            settings.codec, settings.width, settings.height, settings.kbps
+        );
         Ok(encoder)
     }
 
     fn configure_initial(&self, settings: &Settings, ten_bit: bool) -> Result<()> {
         let c = self.component;
         let bps = i64::from(settings.kbps) * 1000;
-        let fps = settings.numerator.max(1) as i64;
+        let den = u64::from(settings.denominator.max(1));
+        let fps = ((u64::from(settings.numerator) + den / 2) / den).max(1) as i64;
         let rate = AmfVariant::rate(settings.numerator.max(1), settings.denominator.max(1));
         let full_range = settings.color.range == 2;
         let color_profile: i64 = match (settings.color.matrix, full_range) {
@@ -336,6 +341,11 @@ impl Encoder {
                     let _ = set_prop(c, &wide("TargetBitrate"), AmfVariant::int64(bps));
                     let _ = set_prop(c, &wide("PeakBitrate"), AmfVariant::int64(bps));
                     let _ = set_prop(c, &wide("IDRPeriod"), AmfVariant::int64(fps));
+                    let _ = set_prop(
+                        c,
+                        &wide("HeaderInsertionSpacing"),
+                        AmfVariant::int64(fps.min(1000)),
+                    );
                     if settings.refs > 0 {
                         let _ = set_prop(
                             c,
@@ -407,8 +417,10 @@ impl Encoder {
                 2 => {
                     // AV1
                     let _ = set_prop(c, &wide("Av1Usage"), AmfVariant::int64(2)); // ULTRA_LOW_LATENCY
+                    let _ = set_prop(c, &wide("Av1EncodingLatencyMode"), AmfVariant::int64(3)); // LOWEST_LATENCY
                     let _ = set_prop(c, &wide("Av1BPicturesPattern"), AmfVariant::int64(0));
                     let _ = set_prop(c, &wide("Av1EnablePreAnalysis"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("Av1RateControlPreEncode"), AmfVariant::bool(false));
                     let _ = set_prop(c, &wide("Av1RateControlMethod"), AmfVariant::int64(3)); // CBR
                     let _ = set_prop(c, &wide("Av1RateControlSkipFrameEnable"), AmfVariant::bool(false));
                     let _ = set_prop(c, &wide("Av1EnforceHRD"), AmfVariant::bool(false));
@@ -520,35 +532,29 @@ impl Encoder {
         );
         let _surface_guard = ComPtr(surface);
 
-        if idr {
-            unsafe {
-                match self.codec {
-                    0 => {
-                        let _ = set_prop(surface, &wide("ForcePictureType"), AmfVariant::int64(2));
-                        let _ = set_prop(surface, &wide("InsertSPS"), AmfVariant::bool(true));
-                        let _ = set_prop(surface, &wide("InsertPPS"), AmfVariant::bool(true));
-                    }
-                    1 => {
-                        let _ = set_prop(
-                            surface,
-                            &wide("HevcForcePictureType"),
-                            AmfVariant::int64(2),
-                        );
-                    }
-                    _ => {
-                        let _ = set_prop(
-                            surface,
-                            &wide("Av1ForceFrameType"),
-                            AmfVariant::int64(1),
-                        );
-                        let _ = set_prop(
-                            surface,
-                            &wide("Av1ForceInsertSequenceHeader"),
-                            AmfVariant::bool(true),
-                        );
-                    }
+        let force_idr_props = |surf: *mut AmfObject, codec: u32| unsafe {
+            match codec {
+                0 => {
+                    let _ = set_prop(surf, &wide("ForcePictureType"), AmfVariant::int64(2));
+                    let _ = set_prop(surf, &wide("InsertSPS"), AmfVariant::bool(true));
+                    let _ = set_prop(surf, &wide("InsertPPS"), AmfVariant::bool(true));
+                }
+                1 => {
+                    let _ = set_prop(surf, &wide("HevcForcePictureType"), AmfVariant::int64(2));
+                }
+                _ => {
+                    let _ = set_prop(surf, &wide("Av1ForceFrameType"), AmfVariant::int64(1));
+                    let _ = set_prop(
+                        surf,
+                        &wide("Av1ForceInsertSequenceHeader"),
+                        AmfVariant::bool(true),
+                    );
                 }
             }
+        };
+
+        if idr {
+            force_idr_props(surface, self.codec);
         }
 
         // AMFComponentVtbl: SubmitInput is slot 24, QueryOutput is slot 25.
@@ -558,6 +564,7 @@ impl Encoder {
             unsafe { slot(self.component, 25) };
 
         let mut submitted = false;
+        let mut drained_stale = false;
         let deadline = Instant::now() + Duration::from_millis(500);
         while !submitted {
             let res = unsafe { submit(self.component, surface) };
@@ -568,6 +575,12 @@ impl Encoder {
                     let _ = unsafe { query(self.component, &mut stale) };
                     if !stale.is_null() {
                         unsafe { release(stale) };
+                        // Dropping a queued encoded frame can break the decoder DPB;
+                        // force this submitted frame to be an IDR so decoding recovers cleanly.
+                        if !drained_stale {
+                            drained_stale = true;
+                            force_idr_props(surface, self.codec);
+                        }
                     } else {
                         thread::sleep(Duration::from_micros(200));
                     }

@@ -32,6 +32,8 @@ impl EncodedFrame {
                 return Ok(None);
             }
             if line.starts_with("NVENC: created encoder preset ")
+                || line.starts_with("AMF: ")
+                || line.starts_with("Native Desktop Duplication")
                 || line.starts_with("Desktop capture requested an initial cursor wake")
             {
                 eprint!("{line}");

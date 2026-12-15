@@ -223,22 +223,36 @@ impl Backend {
                     "1",
                     "-rc",
                     options.amf_rate.unwrap_or("cbr"),
-                    "-skip_frame",
-                    "false",
                     "-enforce_hrd",
                     "false",
+                    "-filler_data",
+                    "false",
+                    "-async_depth",
+                    "1",
                 ]);
                 if let Some(quality) = options.amf_quality {
                     command.args(["-quality", quality]);
                 }
-                if codec == Codec::Avc {
-                    command.args(["-bf", "0"]);
-                    if let Some(coder) = options.amf_coder {
-                        command.args(["-coder", coder]);
+                match codec {
+                    Codec::Avc => {
+                        command.args(["-frame_skipping", "false", "-bf", "0"]);
+                        if let Some(coder) = options.amf_coder {
+                            command.args(["-coder", coder]);
+                        }
                     }
-                }
-                if codec == Codec::Hevc {
-                    command.args(["-header_insertion_mode", "idr"]);
+                    Codec::Hevc => {
+                        command.args(["-skip_frame", "false", "-header_insertion_mode", "idr"]);
+                    }
+                    Codec::Av1 => {
+                        command.args([
+                            "-skip_frame",
+                            "false",
+                            "-bf",
+                            "0",
+                            "-header_insertion_mode",
+                            "gop",
+                        ]);
+                    }
                 }
             }
             Self::MediaFoundation => {
@@ -781,7 +795,7 @@ fn run_probe(command: &mut Command) -> bool {
     else {
         return false;
     };
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         match probe.try_wait() {
             Ok(Some(status)) => return status.success(),
@@ -857,11 +871,26 @@ mod option_tests {
         };
         let has = |args: &[String], option, value| args.windows(2).any(|pair| pair == [option, value]);
         let amf = args(Backend::AmdVce, Codec::Avc);
-        for (option, value) in [("-usage", "webcam"), ("-quality", "quality"), ("-rc", "vbr_latency"), ("-coder", "cabac")] {
+        for (option, value) in [
+            ("-usage", "webcam"),
+            ("-quality", "quality"),
+            ("-rc", "vbr_latency"),
+            ("-coder", "cabac"),
+            ("-frame_skipping", "false"),
+            ("-filler_data", "false"),
+            ("-async_depth", "1"),
+        ] {
             assert!(has(&amf, option, value));
         }
+        assert!(!amf.iter().any(|arg| arg == "-skip_frame"));
         let amf_hevc = args(Backend::AmdVce, Codec::Hevc);
         assert!(!amf_hevc.iter().any(|arg| arg == "-coder"));
+        assert!(has(&amf_hevc, "-skip_frame", "false"));
+        assert!(has(&amf_hevc, "-async_depth", "1"));
+        let amf_av1 = args(Backend::AmdVce, Codec::Av1);
+        assert!(has(&amf_av1, "-skip_frame", "false"));
+        assert!(has(&amf_av1, "-bf", "0"));
+        assert!(has(&amf_av1, "-header_insertion_mode", "gop"));
 
         let qsv = args(Backend::QuickSync, Codec::Avc);
         assert!(has(&qsv, "-preset", "faster") && has(&qsv, "-cavlc", "1"));
