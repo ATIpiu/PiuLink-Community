@@ -501,17 +501,20 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     )
                     .is_ok()
                 });
+                let mut vdd_enable_attempted_ok = admin_enabled;
                 if !admin_enabled && !has_available_mttvdd_target() {
                     let vdd = inspect_vdd(None);
                     if vdd.installed && !vdd.enabled {
-                        let _ = set_vdd_enabled(true);
+                        vdd_enable_attempted_ok = set_vdd_enabled(true).is_ok();
+                    } else if vdd.enabled {
+                        vdd_enable_attempted_ok = true;
                     }
                 }
-                if !has_available_mttvdd_target() && inspect_vdd(None).enabled {
+                if vdd_enable_attempted_ok && !has_available_mttvdd_target() && inspect_vdd(None).enabled {
                     let _ = set_vdd_monitor_count(1);
                 }
                 // Wait briefly for Windows to attach the newly enabled MttVDD virtual display.
-                if !has_available_mttvdd_target() {
+                if vdd_enable_attempted_ok && !has_available_mttvdd_target() {
                     for _ in 0..30 {
                         std::thread::sleep(Duration::from_millis(100));
                         if has_available_mttvdd_target() {
@@ -522,10 +525,29 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 // Pre-switch live capture to the MttVDD virtual display BEFORE turning off
                 // physical monitors so DXGI never loses its active output mid-switch.
                 if let Some(fp) = peer_fp {
-                    if let Some(pre_virt) = enumerate_displays()
-                        .into_iter()
-                        .find(|d| d.is_virtual)
-                    {
+                    let pre_displays = enumerate_displays();
+                    let pre_virt = pre_displays
+                        .iter()
+                        .find(|d| {
+                            d.is_virtual && {
+                                let lower = d.name.to_ascii_lowercase();
+                                !lower.contains("gameviewer")
+                                    && !lower.contains("mumu")
+                                    && (lower.contains("piulink")
+                                        || lower.contains("mttvdd")
+                                        || lower.contains("mtt1337")
+                                        || lower.contains("vdd by mtt")
+                                        || lower.contains("virtual display"))
+                            }
+                        })
+                        .or_else(|| {
+                            pre_displays.iter().find(|d| {
+                                d.is_virtual
+                                    && !d.name.to_ascii_lowercase().contains("gameviewer")
+                                    && !d.name.to_ascii_lowercase().contains("mumu")
+                            })
+                        });
+                    if let Some(pre_virt) = pre_virt {
                         let pre_mode = match (cmd.width, cmd.height) {
                             (Some(w), Some(h)) => Some((w, h, cmd.fps.unwrap_or(pre_virt.refresh_rate.max(60)))),
                             _ => None,

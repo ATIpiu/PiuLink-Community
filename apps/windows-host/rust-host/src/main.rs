@@ -2,6 +2,8 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod approval_dialog;
+#[cfg(windows)]
 mod cli;
 mod terminal;
 
@@ -513,6 +515,65 @@ fn run() -> Result<()> {
     }
 
     let recovery_exit = recovery.clone();
+    #[cfg(windows)]
+    if real_host_mode {
+        let stop_approve = stop.clone();
+        let auth_approve = shared_authority.clone();
+        std::thread::spawn(move || {
+            let mut last_prompted: Option<uuid::Uuid> = None;
+            while !stop_approve.load(std::sync::atomic::Ordering::Relaxed) {
+                let pending = auth_approve
+                    .lock()
+                    .ok()
+                    .and_then(|a| a.pending_approval());
+                if let Some(req) = pending {
+                    if last_prompted != Some(req.id) {
+                        last_prompted = Some(req.id);
+                        let (dev_name, dev_fp) = match req.label.rsplit_once(" (") {
+                            Some((name, rest)) => (
+                                name.trim().to_string(),
+                                rest.trim_end_matches(')').trim().to_string(),
+                            ),
+                            None => (req.label.clone(), String::new()),
+                        };
+                        let auth_check = auth_approve.clone();
+                        let stop_check = stop_approve.clone();
+                        let req_id = req.id;
+                        if let Some(decision) = approval_dialog::prompt_windows_owner_approval_cancellable(
+                            &dev_name,
+                            &dev_fp,
+                            move || {
+                                if stop_check.load(std::sync::atomic::Ordering::Relaxed) {
+                                    return true;
+                                }
+                                auth_check
+                                    .lock()
+                                    .ok()
+                                    .and_then(|a| a.pending_approval())
+                                    .map(|p| p.id)
+                                    != Some(req_id)
+                            },
+                        ) {
+                            if let Ok(mut auth) = auth_approve.lock() {
+                                match decision {
+                                    piulink_host_core::companion::ApprovalDecision::Deny => {
+                                        let _ = auth.reject_approval(req_id);
+                                    }
+                                    piulink_host_core::companion::ApprovalDecision::AllowOnce
+                                    | piulink_host_core::companion::ApprovalDecision::Trust => {
+                                        let _ = auth.approve(req_id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    last_prompted = None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+    }
     if real_host_mode {
         let stop_watch = stop.clone();
         let recovery_watch = recovery;

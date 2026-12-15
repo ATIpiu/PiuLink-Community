@@ -19,14 +19,14 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SPI_GETWORKAREA, SWP_SHOWWINDOW, SW_SHOWNORMAL,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SPI_GETWORKAREA,
+    SWP_SHOWWINDOW, SW_SHOWNORMAL, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 const VK_RETURN: u16 = 0x0D;
@@ -100,6 +100,8 @@ struct DialogState {
     pressed: HitTarget,
     tracking_leave: bool,
     decision: ApprovalDecision,
+    cancelled: bool,
+    should_cancel: Option<Box<dyn Fn() -> bool>>,
     rect_close: RECT,
     rect_deny: RECT,
     rect_allow: RECT,
@@ -132,7 +134,20 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[allow(dead_code)]
 pub fn prompt_windows_owner_approval(device_name: &str, device_fp: &str) -> ApprovalDecision {
+    prompt_windows_owner_approval_cancellable(device_name, device_fp, || false)
+        .unwrap_or(ApprovalDecision::Deny)
+}
+
+pub fn prompt_windows_owner_approval_cancellable<F>(
+    device_name: &str,
+    device_fp: &str,
+    should_cancel: F,
+) -> Option<ApprovalDecision>
+where
+    F: Fn() -> bool + 'static,
+{
     let short_fp = device_fp[..12.min(device_fp.len())].to_string();
     let dpi = unsafe {
         let d = GetDpiForSystem() as i32;
@@ -181,6 +196,8 @@ pub fn prompt_windows_owner_approval(device_name: &str, device_fp: &str) -> Appr
         pressed: HitTarget::None,
         tracking_leave: false,
         decision: ApprovalDecision::Deny,
+        cancelled: false,
+        should_cancel: Some(Box::new(should_cancel)),
         rect_close,
         rect_deny,
         rect_allow,
@@ -232,7 +249,7 @@ pub fn prompt_windows_owner_approval(device_name: &str, device_fp: &str) -> Appr
             null_mut(),
         );
         if hwnd.is_null() {
-            return ApprovalDecision::Deny;
+            return None;
         }
 
         let state_ptr: *mut DialogState = &mut *state;
@@ -256,17 +273,24 @@ pub fn prompt_windows_owner_approval(device_name: &str, device_fp: &str) -> Appr
 
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
         ShowWindow(hwnd, SW_SHOWNORMAL);
+        BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
         InvalidateRect(hwnd, null(), 0);
+        SetTimer(hwnd, 1, 200, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        KillTimer(hwnd, 1);
     }
 
-    state.decision
+    if state.cancelled {
+        None
+    } else {
+        Some(state.decision)
+    }
 }
 
 unsafe fn get_state<'a>(hwnd: HWND) -> Option<&'a mut DialogState> {
@@ -630,6 +654,15 @@ unsafe extern "system" fn wnd_proc(
                     state.decision = ApprovalDecision::Deny;
                     DestroyWindow(hwnd);
                     return 0;
+                }
+            }
+            0
+        }
+        WM_TIMER => {
+            if let Some(state) = get_state(hwnd) {
+                if state.should_cancel.as_ref().is_some_and(|f| f()) {
+                    state.cancelled = true;
+                    DestroyWindow(hwnd);
                 }
             }
             0

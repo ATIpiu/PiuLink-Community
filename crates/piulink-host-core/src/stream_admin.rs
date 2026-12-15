@@ -34,8 +34,24 @@ pub fn der_to_pem_certificate(der: &[u8]) -> String {
 
 #[derive(Debug)]
 struct LoopbackSpkiVerifier {
-    expected_spki_upper: Option<String>,
+    allowed_spkis_upper: Vec<String>,
     provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+fn read_stream_host_cert_spki_upper() -> Option<String> {
+    let base = std::env::var_os("PIULINK_PROFILE_LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        })?;
+    let pem_path = base.join("PiuLink").join("RustHost").join("host.pem");
+    let pem_bytes = std::fs::read(&pem_path).ok()?;
+    let mut reader = std::io::BufReader::new(pem_bytes.as_slice());
+    let cert = rustls_pemfile::certs(&mut reader).next()?.ok()?;
+    compute_spki_sha256_upper(&cert).ok()
 }
 
 impl ServerCertVerifier for LoopbackSpkiVerifier {
@@ -47,10 +63,14 @@ impl ServerCertVerifier for LoopbackSpkiVerifier {
         _ocsp: &[u8],
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        if let Some(expected) = &self.expected_spki_upper {
+        if !self.allowed_spkis_upper.is_empty() {
             let actual = compute_spki_sha256_upper(end_entity)
                 .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-            if actual.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() != 1 {
+            let matched = self.allowed_spkis_upper.iter().any(|expected| {
+                actual.as_bytes().len() == expected.as_bytes().len()
+                    && actual.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() == 1
+            });
+            if !matched {
                 return Err(rustls::Error::InvalidCertificate(
                     rustls::CertificateError::BadSignature,
                 ));
@@ -164,8 +184,20 @@ fn send_admin_request(
 ) -> Result<(u16, serde_json::Value)> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut allowed_spkis_upper = Vec::new();
+    if let Some(expected) = expected_spki_upper {
+        let up = expected.to_ascii_uppercase();
+        if !up.is_empty() {
+            allowed_spkis_upper.push(up);
+        }
+        if let Some(stream_spki) = read_stream_host_cert_spki_upper() {
+            if !allowed_spkis_upper.iter().any(|s| s == &stream_spki) {
+                allowed_spkis_upper.push(stream_spki);
+            }
+        }
+    }
     let verifier = Arc::new(LoopbackSpkiVerifier {
-        expected_spki_upper: expected_spki_upper.map(|s| s.to_ascii_uppercase()),
+        allowed_spkis_upper,
         provider: provider.clone(),
     });
     let cfg = Arc::new(

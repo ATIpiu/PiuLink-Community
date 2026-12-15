@@ -125,17 +125,21 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
 
-fn owns_properties(ids: &[u16], name: &[u16]) -> bool {
+fn has_allowed_hardware_id(ids: &[u16]) -> bool {
     let Some(ids) = ids.strip_suffix(&[0, 0]) else {
         return false;
     };
-    name.strip_suffix(&[0]).is_some_and(|name| {
-        name.iter()
-            .copied()
-            .eq(FRIENDLY_NAME.bytes().map(u16::from))
-    }) && ids
-        .split(|&unit| unit == 0)
+    ids.split(|&unit| unit == 0)
         .any(|id| String::from_utf16(id).is_ok_and(|id| id.eq_ignore_ascii_case(HARDWARE_ID)))
+}
+
+fn owns_properties(ids: &[u16], name: &[u16]) -> bool {
+    has_allowed_hardware_id(ids)
+        && name.strip_suffix(&[0]).is_some_and(|name| {
+            name.iter()
+                .copied()
+                .eq(FRIENDLY_NAME.bytes().map(u16::from))
+        })
 }
 
 fn property<'a>(
@@ -170,33 +174,7 @@ fn classify_status(flags: u32, problem: u32) -> DeviceState {
     }
 }
 
-fn inspect() -> (Option<u32>, DeviceState) {
-    let mut device = 0;
-    let instance = wide(INSTANCE);
-    match unsafe { CM_Locate_DevNodeW(&mut device, instance.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) } {
-        CR_SUCCESS => {}
-        CR_NO_SUCH_DEVNODE => return (None, DeviceState::Absent),
-        _ => return (None, DeviceState::Unhealthy),
-    }
-    let mut ids = [0; 256];
-    let mut name = [0; 128];
-    let owned = property(
-        device,
-        &DEVPKEY_Device_HardwareIds,
-        DEVPROP_TYPE_STRING_LIST,
-        &mut ids,
-    )
-    .zip(property(
-        device,
-        &DEVPKEY_Device_FriendlyName,
-        DEVPROP_TYPE_STRING,
-        &mut name,
-    ))
-    .is_some_and(|(ids, name)| owns_properties(ids, name));
-    if !owned {
-        return (None, DeviceState::Unhealthy);
-    }
-
+fn inspect_devnode_status(device: u32) -> (Option<u32>, DeviceState) {
     let mut flags = 0;
     let mut problem = 0;
     let result = unsafe { CM_Get_DevNode_Status(&mut flags, &mut problem, device, 0) };
@@ -204,6 +182,60 @@ fn inspect() -> (Option<u32>, DeviceState) {
         return (None, DeviceState::Unhealthy);
     }
     (Some(device), classify_status(flags, problem))
+}
+
+fn inspect() -> (Option<u32>, DeviceState) {
+    let mut device = 0;
+    let instance = wide(INSTANCE);
+    match unsafe { CM_Locate_DevNodeW(&mut device, instance.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) } {
+        CR_SUCCESS => {
+            let mut ids = [0; 256];
+            let mut name = [0; 128];
+            let owned = property(
+                device,
+                &DEVPKEY_Device_HardwareIds,
+                DEVPROP_TYPE_STRING_LIST,
+                &mut ids,
+            )
+            .zip(property(
+                device,
+                &DEVPKEY_Device_FriendlyName,
+                DEVPROP_TYPE_STRING,
+                &mut name,
+            ))
+            .is_some_and(|(ids, name)| owns_properties(ids, name));
+            if !owned {
+                return (None, DeviceState::Unhealthy);
+            }
+            return inspect_devnode_status(device);
+        }
+        CR_NO_SUCH_DEVNODE => {}
+        _ => return (None, DeviceState::Unhealthy),
+    }
+
+    // Fallback: allow-listed user-installed MikeTheTech Virtual Display Driver
+    // under ROOT\DISPLAY\<4-hex> whose HardwareID matches ROOT\MttVDD.
+    for index in 0u32..32 {
+        let candidate = wide(&format!(r"ROOT\DISPLAY\{index:04X}"));
+        let mut dev = 0;
+        if unsafe { CM_Locate_DevNodeW(&mut dev, candidate.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) }
+            != CR_SUCCESS
+        {
+            continue;
+        }
+        let mut ids = [0; 256];
+        let is_mttvdd = property(
+            dev,
+            &DEVPKEY_Device_HardwareIds,
+            DEVPROP_TYPE_STRING_LIST,
+            &mut ids,
+        )
+        .is_some_and(has_allowed_hardware_id);
+        if is_mttvdd {
+            return inspect_devnode_status(dev);
+        }
+    }
+    (None, DeviceState::Absent)
 }
 
 struct LocalAllocation(*mut c_void);
