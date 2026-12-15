@@ -70,6 +70,7 @@ typedef struct PLWindowHandle PLWindowHandle;
 @property (nonatomic, assign) PLWindowHandle *owner;
 @property (nonatomic, strong) NSVisualEffectView *barView;
 @property (nonatomic, strong) NSView *handlePill;
+@property (nonatomic, strong) NSTextField *hintLabel;
 @property (nonatomic, strong) NSStackView *rootStack;
 @property (nonatomic, strong) NSButton *toggleBtn;
 @property (nonatomic, strong) NSStackView *actionsStack;
@@ -78,9 +79,14 @@ typedef struct PLWindowHandle PLWindowHandle;
 @property (nonatomic, strong) NSButton *hudBtn;
 @property (nonatomic, assign) BOOL expanded;
 @property (nonatomic, assign) BOOL pinned;
+@property (nonatomic, assign) BOOL showingHint;
+@property (nonatomic, assign) uint64_t hintGeneration;
+@property (nonatomic, assign) CFAbsoluteTime keepExpandedUntil;
 - (void)layoutInBounds:(NSRect)bounds animated:(BOOL)animated;
 - (void)layoutInBounds:(NSRect)bounds;
 - (void)setExpanded:(BOOL)expanded animated:(BOOL)animated;
+- (void)expandTemporarily:(NSTimeInterval)seconds;
+- (void)showCaptureHint:(NSString *)text duration:(NSTimeInterval)seconds;
 - (void)updateForMousePoint:(NSPoint)loc inBounds:(NSRect)bounds;
 - (void)syncLabels;
 @end
@@ -112,6 +118,8 @@ struct PLWindowHandle {
     int32_t cursor_shape;
     bool mouse_captured;
     bool fullscreen;
+    bool ungrab_chord_armed;
+    bool ungrab_chord_tainted;
     uint32_t last_flags;
     IOPMAssertionID sleep_assertion;
     bool has_sleep_assertion;
@@ -308,6 +316,20 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     ]];
     _handlePill = handle;
 
+    // Brief capture hint shown when entering locked/native mouse mode
+    NSTextField *hint = [NSTextField labelWithString:@"已锁定鼠标 · 轻按 ⌃⌥ 释放并打开设置"];
+    hint.textColor = [NSColor colorWithWhite:0.96 alpha:1.0];
+    hint.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    hint.alignment = NSTextAlignmentCenter;
+    hint.translatesAutoresizingMaskIntoConstraints = NO;
+    hint.hidden = YES;
+    [bar addSubview:hint];
+    [NSLayoutConstraint activateConstraints:@[
+        [hint.centerXAnchor constraintEqualToAnchor:bar.centerXAnchor],
+        [hint.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+    ]];
+    _hintLabel = hint;
+
     NSStackView *root = [[NSStackView alloc] initWithFrame:bar.bounds];
     root.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     root.alignment = NSLayoutAttributeCenterY;
@@ -393,19 +415,21 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 
 - (void)layoutInBounds:(NSRect)bounds animated:(BOOL)animated {
     BOOL showFull = _expanded || _pinned;
-    CGFloat barW = showFull ? 446.0 : 56.0;
-    CGFloat barH = showFull ? 34.0 : 12.0;
-    CGFloat topMargin = showFull ? 10.0 : 4.0;
+    BOOL showHint = !showFull && _showingHint;
+    CGFloat barW = showFull ? 446.0 : (showHint ? 256.0 : 56.0);
+    CGFloat barH = showFull ? 34.0 : (showHint ? 26.0 : 12.0);
+    CGFloat topMargin = (showFull || showHint) ? 10.0 : 4.0;
     CGFloat x = floor((bounds.size.width - barW) * 0.5);
     CGFloat y = bounds.size.height - barH - topMargin;
     if (x < 8.0) x = 8.0;
     if (y < 4.0) y = 4.0;
     NSRect targetFrame = NSMakeRect(x, y, barW, barH);
-    CGFloat targetRadius = showFull ? 17.0 : 6.0;
-    CGFloat targetAlpha = showFull ? 0.98 : 0.58;
+    CGFloat targetRadius = showFull ? 17.0 : (showHint ? 13.0 : 6.0);
+    CGFloat targetAlpha = showFull ? 0.98 : (showHint ? 0.92 : 0.58);
 
     _rootStack.hidden = !showFull;
-    _handlePill.hidden = showFull;
+    _hintLabel.hidden = !showHint;
+    _handlePill.hidden = (showFull || showHint);
 
     if (animated) {
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
@@ -425,9 +449,42 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 - (void)setExpanded:(BOOL)expanded animated:(BOOL)animated {
     if (_expanded == expanded) return;
     _expanded = expanded;
+    if (expanded) {
+        _showingHint = NO;
+    }
     if (_owner && _owner->view) {
         [self layoutInBounds:_owner->view.bounds animated:animated];
     }
+}
+
+- (void)expandTemporarily:(NSTimeInterval)seconds {
+    _showingHint = NO;
+    _keepExpandedUntil = CFAbsoluteTimeGetCurrent() + seconds;
+    _expanded = YES;
+    if (_owner && _owner->view) {
+        [self layoutInBounds:_owner->view.bounds animated:YES];
+    }
+}
+
+- (void)showCaptureHint:(NSString *)text duration:(NSTimeInterval)seconds {
+    _hintLabel.stringValue = text;
+    _showingHint = YES;
+    _expanded = NO;
+    _pinned = NO;
+    uint64_t gen = ++_hintGeneration;
+    if (_owner && _owner->view) {
+        [self layoutInBounds:_owner->view.bounds animated:YES];
+    }
+    __weak PLStreamBarController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        PLStreamBarController *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.hintGeneration != gen) return;
+        strongSelf.showingHint = NO;
+        if (strongSelf.owner && strongSelf.owner->view) {
+            [strongSelf layoutInBounds:strongSelf.owner->view.bounds animated:YES];
+        }
+    });
 }
 
 - (void)updateForMousePoint:(NSPoint)loc inBounds:(NSRect)bounds {
@@ -446,7 +503,9 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         }
     } else {
         NSRect hotZone = NSInsetRect(_barView.frame, -14.0, -14.0);
-        if (!NSPointInRect(loc, hotZone)) {
+        if (NSPointInRect(loc, hotZone)) {
+            _keepExpandedUntil = 0;
+        } else if (CFAbsoluteTimeGetCurrent() >= _keepExpandedUntil) {
             [self setExpanded:NO animated:YES];
         }
     }
@@ -513,6 +572,9 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 }
 
 - (void)keyDown:(NSEvent *)event {
+    if (self.owner) {
+        self.owner->ungrab_chord_tainted = true;
+    }
     PLWindowEvent ev = {
         PL_EV_KEY,
         (int32_t)event.keyCode,
@@ -534,12 +596,44 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     pl_push_event(self.owner, ev);
 }
 
+static void pl_release_mouse_capture(PLWindowHandle *h, bool openToolbar);
+
 - (void)flagsChanged:(NSEvent *)event {
     if (!self.owner) return;
     NSEventModifierFlags flags = event.modifierFlags;
     uint32_t cur = (uint32_t)(flags & NSEventModifierFlagDeviceIndependentFlagsMask);
     uint32_t prev = self.owner->last_flags;
     self.owner->last_flags = cur;
+
+    // Standard macOS ungrab chord: tap Ctrl+Option (⌃⌥) without pressing other keys
+    // to release captured/native mouse and pop open the top control bar.
+    if (self.mouseCaptured) {
+        BOOL hasCtrl = (flags & NSEventModifierFlagControl) != 0;
+        BOOL hasOpt = (flags & NSEventModifierFlagOption) != 0;
+        BOOL hasOther = (flags & (NSEventModifierFlagShift | NSEventModifierFlagCommand)) != 0;
+        if (hasCtrl && hasOpt && !hasOther) {
+            if (!self.owner->ungrab_chord_armed) {
+                self.owner->ungrab_chord_armed = true;
+                self.owner->ungrab_chord_tainted = false;
+            }
+        } else if (self.owner->ungrab_chord_armed) {
+            if (hasOther) {
+                self.owner->ungrab_chord_tainted = true;
+            }
+            if (!hasCtrl && !hasOpt) {
+                bool shouldUngrab = !self.owner->ungrab_chord_tainted;
+                self.owner->ungrab_chord_armed = false;
+                self.owner->ungrab_chord_tainted = false;
+                if (shouldUngrab) {
+                    pl_release_mouse_capture(self.owner, true);
+                }
+            }
+        }
+    } else {
+        self.owner->ungrab_chord_armed = false;
+        self.owner->ungrab_chord_tainted = false;
+    }
+
     int32_t down = 0;
     switch (event.keyCode) {
         case 56: case 60: down = (flags & NSEventModifierFlagShift) ? 1 : 0; break;
@@ -630,6 +724,7 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
 }
 
 - (void)mouseDown:(NSEvent *)event {
+    if (self.owner) self.owner->ungrab_chord_tainted = true;
     if ([self isEventInToolbar:event]) return;
     PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, 1, 1, 0, 0 };
     pl_push_event(self.owner, ev);
@@ -755,6 +850,7 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         if (h->mouse_captured) {
             CGAssociateMouseAndMouseCursorPosition(false);
             [NSCursor hide];
+            [barCtrl showCaptureHint:@"已锁定鼠标 · 轻按 ⌃⌥ 释放并打开设置" duration:3.2];
         }
         if (keep_awake) {
             IOReturn rc = IOPMAssertionCreateWithName(
@@ -861,24 +957,38 @@ void pl_window_toggle_fullscreen(PLWindowHandle *h) {
     [h->window toggleFullScreen:nil];
 }
 
+static void pl_release_mouse_capture(PLWindowHandle *h, bool openToolbar) {
+    if (!h || !h->view || !h->mouse_captured) return;
+    h->mouse_captured = false;
+    h->ungrab_chord_armed = false;
+    h->ungrab_chord_tainted = false;
+    h->view.mouseCaptured = NO;
+    CGAssociateMouseAndMouseCursorPosition(true);
+    [NSCursor unhide];
+    [pl_cursor_for_shape(h->cursor_shape) set];
+    if (h->view.barController) {
+        [h->view.barController syncLabels];
+        if (openToolbar) {
+            [h->view.barController expandTemporarily:3.5];
+        }
+    }
+}
+
 void pl_window_toggle_mouse_capture(PLWindowHandle *h) {
     if (!h || !h->view) return;
-    h->mouse_captured = !h->mouse_captured;
-    h->view.mouseCaptured = h->mouse_captured;
     if (h->mouse_captured) {
+        pl_release_mouse_capture(h, true);
+    } else {
+        h->mouse_captured = true;
+        h->ungrab_chord_armed = false;
+        h->ungrab_chord_tainted = false;
+        h->view.mouseCaptured = YES;
         CGAssociateMouseAndMouseCursorPosition(false);
         [NSCursor hide];
-    } else {
-        CGAssociateMouseAndMouseCursorPosition(true);
-        [NSCursor unhide];
-        [pl_cursor_for_shape(h->cursor_shape) set];
-    }
-    if (h->view.barController) {
-        if (h->mouse_captured) {
-            h->view.barController.pinned = NO;
-            [h->view.barController setExpanded:NO animated:YES];
+        if (h->view.barController) {
+            [h->view.barController syncLabels];
+            [h->view.barController showCaptureHint:@"已锁定鼠标 · 轻按 ⌃⌥ 释放并打开设置" duration:3.2];
         }
-        [h->view.barController syncLabels];
     }
 }
 
