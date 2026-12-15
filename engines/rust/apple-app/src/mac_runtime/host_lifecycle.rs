@@ -1,0 +1,465 @@
+use super::awdl::{awdl_flag_path, spawn_awdl_toggle};
+use super::host_ipc::{append_disk_log, handle_host_stdout_line, CaptureDisplayJson};
+use super::paths::{
+    file_inbox_dir, home_dir, host_profile_dir, local_machine_name, local_rfc1918_ipv4s,
+    run_bounded_cmd,
+};
+use super::persistence::{load_hosts_json, load_rendezvous_servers, read_host_port};
+use super::MacRuntime;
+use crate::state::AppleAppState;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+impl MacRuntime {
+    pub fn init_state(&mut self, state: &mut AppleAppState) {
+        let name = local_machine_name();
+        state.machine_name = name.clone();
+        state.host_summary.machine_name = name;
+        state.host_settings.installed = self.paths.host_bin.exists();
+        state.host_summary.available = self.paths.host_bin.exists();
+        state.host_summary.can_start = self.paths.host_bin.exists() && self.paths.capture_bin.exists();
+        state.host_settings.inbox_path = file_inbox_dir().display().to_string();
+
+        let port = read_host_port(&host_profile_dir());
+        state.host_settings.port = port;
+        state.host_settings.custom_port_enabled = port != 48989;
+        state.host_settings.custom_port = (port != 48989).then_some(port);
+        let awdl_flag = awdl_flag_path().exists();
+        state.host_settings.awdl_suppress_enabled = awdl_flag;
+        if let Ok(mut g) = self.shared.lock() {
+            g.awdl_suppress_enabled = awdl_flag;
+        }
+
+        let local_ips = local_rfc1918_ipv4s();
+        if !local_ips.is_empty() {
+            state.host_settings.addresses = local_ips.iter().map(|ip| format!("{ip}:{port}")).collect();
+        }
+
+        // Probe helpers (non-fatal if absent or denied)
+        self.probe_helpers(state);
+
+        // Load persisted hosts.json and rendezvous_servers.json
+        load_hosts_json(state);
+        state.rendezvous_servers = load_rendezvous_servers();
+
+        // Auto-start PiuLinkHost if available
+        if state.host_summary.can_start {
+            if let Err(e) = self.start_host(port, &state.machine_name) {
+                state.host_summary.error = Some(e);
+                state.host_settings.running = false;
+            } else {
+                state.host_summary.error = None;
+                state.host_settings.running = true;
+                let _ = self.refresh_device_access(state);
+                let _ = self.refresh_invite_state(state);
+                if state.host_settings.has_password && !state.host_settings.invite_enabled {
+                    let _ = self.create_invite(state);
+                }
+            }
+        } else {
+            state.host_settings.running = false;
+            state.host_summary.error = Some("未找到 PiuLinkHost 或 PiuLinkCapture 组件。".into());
+        }
+    }
+
+    pub fn check_screen_access(&self, prompt: bool, state: &mut AppleAppState) -> bool {
+        let arg = if prompt { "--screen-access-request" } else { "--screen-access" };
+        let allowed = run_bounded_cmd(&self.paths.capture_bin, &[arg], Duration::from_secs(4))
+            .map(|out| out.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        state.host_settings.screen_access_allowed = allowed;
+        state.host_settings.screen_access_status = if allowed {
+            "已授权".into()
+        } else {
+            "未授权".into()
+        };
+        allowed
+    }
+
+    pub fn check_input_access(&mut self, prompt: bool, state: &mut AppleAppState) -> bool {
+        let was_allowed = state.host_settings.input_access_allowed;
+        // Always probe via a fresh PiuLinkHost subprocess so macOS SkyLight does not return
+        // a stale in-process cached `false` from CGPreflightPostEventAccess() after the user
+        // grants Accessibility permission while PiuLinkHost is already running.
+        let allowed = self.probe_input_access_cli(prompt);
+        state.host_settings.input_access_allowed = allowed;
+        state.host_settings.input_access_status = if allowed {
+            "已授权".into()
+        } else {
+            "未授权（仅可观看）".into()
+        };
+        if allowed && !was_allowed {
+            let running = self
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ready;
+            if running {
+                let port = state.host_settings.port;
+                let machine_name = state.machine_name.clone();
+                self.stop_host();
+                if self.start_host(port, &machine_name).is_ok() {
+                    state.host_settings.running = true;
+                    state.host_summary.error = None;
+                }
+            }
+        }
+        allowed
+    }
+
+    fn probe_input_access_cli(&self, prompt: bool) -> bool {
+        let arg = if prompt { "--input-access-request" } else { "--input-access" };
+        run_bounded_cmd(&self.paths.host_bin, &[arg], Duration::from_secs(4))
+            .map(|out| out.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }
+
+    pub fn refresh_diagnostics_summary(&self, state: &mut AppleAppState) {
+        let host_state = if state.host_settings.running {
+            format!("运行中 (端口 {})", state.host_settings.port)
+        } else if let Some(ref err) = state.host_summary.error {
+            format!("未运行 ({err})")
+        } else {
+            "未运行".into()
+        };
+        let screen = if state.host_settings.screen_access_allowed { "已授权" } else { "未授权" };
+        let input = if state.host_settings.input_access_allowed { "已授权" } else { "未授权" };
+        state.diagnostics_summary = format!(
+            "macOS 主机：{host_state} · 录屏权限：{screen} · 辅助功能：{input}"
+        );
+    }
+
+    pub fn ensure_host_log_file(&self) -> PathBuf {
+        let dir = home_dir().join("Library/Logs/PiuLink");
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("host.log");
+        if !file.exists() {
+            let _ = fs::write(&file, "");
+        }
+        file
+    }
+
+    pub fn export_diagnostics_report(&self, state: &AppleAppState) -> Result<PathBuf, String> {
+        let out_dir = home_dir().join("Downloads");
+        let _ = fs::create_dir_all(&out_dir);
+        let out_path = out_dir.join("PiuLink-Diagnostics-Skill.md");
+        let logs = self.read_recent_logs();
+        let report = format!(
+            "# PiuLink macOS 脱敏诊断摘要\n\n             - 机器名称：{}\n             - 主机状态：{}\n             - 监听端口：{}\n             - 录屏权限：{}\n             - 辅助功能：{}\n             - 最近错误：{}\n\n             ## 最近日志\n\n```text\n{}\n```\n",
+            state.machine_name,
+            if state.host_settings.running { "运行中" } else { "未运行" },
+            state.host_settings.port,
+            state.host_settings.screen_access_status,
+            state.host_settings.input_access_status,
+            state.host_summary.error.as_deref().unwrap_or("无"),
+            if logs.trim().is_empty() { "（暂无日志）" } else { logs.trim() },
+        );
+        fs::write(&out_path, report).map_err(|e| format!("导出诊断报告失败：{e}"))?;
+        Ok(out_path)
+    }
+
+    pub fn probe_helpers(&mut self, state: &mut AppleAppState) {
+        let screen_allowed = self.check_screen_access(false, state);
+        if screen_allowed {
+            if let Ok(out) = run_bounded_cmd(&self.paths.capture_bin, &["--list-displays"], Duration::from_secs(4)) {
+                if let Ok(displays) = serde_json::from_str::<Vec<CaptureDisplayJson>>(out.trim()) {
+                    if !displays.is_empty() {
+                        state.host_settings.screen_access_status = format!("已授权（{} 个显示器）", displays.len());
+                    }
+                }
+            }
+        }
+        let _ = self.check_input_access(false, state);
+        if let Ok(out) = run_bounded_cmd(&self.paths.virtual_display_bin, &["--check"], Duration::from_secs(3)) {
+            let available = !out.contains("\"available\":false");
+            state.host_settings.can_create_virtual_display = available;
+            state.host_settings.virtual_display_status = if available {
+                "支持虚拟显示器（最高 240Hz）".into()
+            } else {
+                "当前系统不支持虚拟显示器".into()
+            };
+        }
+        if let Ok(out) = run_bounded_cmd(&self.paths.microphone_bin, &["--list"], Duration::from_secs(3)) {
+            state.live_stream.mic_available = true;
+            state.host_settings.microphone_status = if out.trim().starts_with('[') {
+                "就绪".into()
+            } else {
+                out.trim().to_owned()
+            };
+        }
+        self.refresh_diagnostics_summary(state);
+    }
+
+    pub fn start_host(&mut self, port: u16, machine_name: &str) -> Result<(), String> {
+        {
+            let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if g.child.is_some() && g.ready {
+                return Ok(());
+            }
+        }
+        self.stop_host();
+
+        if !self.paths.host_bin.exists() {
+            return Err("未找到 PiuLinkHost 可执行文件。".into());
+        }
+        let profile = host_profile_dir();
+        let inbox = file_inbox_dir();
+        let _ = fs::create_dir_all(&profile);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&profile, fs::Permissions::from_mode(0o700));
+        }
+        let inbox_bg = inbox.clone();
+        thread::spawn(move || {
+            let _ = fs::create_dir_all(&inbox_bg);
+        });
+        append_disk_log("host.log", &format!("starting PiuLinkHost on port {port}"));
+
+        let cleaned: String = machine_name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let mut host_name = String::new();
+        for ch in cleaned.chars() {
+            if host_name.len() + ch.len_utf8() > 63 {
+                break;
+            }
+            host_name.push(ch);
+        }
+        let host_name = if host_name.is_empty() { "Mac".to_owned() } else { host_name };
+
+        let mut child = Command::new(&self.paths.host_bin)
+            .current_dir(&self.paths.host_dir)
+            .args([
+                "--profile",
+                &profile.display().to_string(),
+                "--capture",
+                &self.paths.capture_bin.display().to_string(),
+                "--bind",
+                "::",
+                "--port",
+                &port.to_string(),
+                "--managed-ports",
+                "--name",
+                &host_name,
+                "--file-inbox",
+                &inbox.display().to_string(),
+                "--clipboard",
+                "true",
+                "--session-guardian-default",
+                "true",
+                "--virtual-displays",
+                "true",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("启动 PiuLinkHost 失败：{e}"))?;
+
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.child = Some(child);
+            g.stdin = stdin;
+            g.ready = false;
+            g.last_error = None;
+            g.pending_approval = None;
+            g.dirty = true;
+        }
+
+        if let Some(out) = stdout {
+            let shared = Arc::clone(&self.shared);
+            thread::spawn(move || {
+                let reader = BufReader::new(out);
+                for line in reader.lines().map_while(Result::ok) {
+                    append_disk_log("host.log", &line);
+                    handle_host_stdout_line(&shared, &line);
+                }
+                let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                g.ready = false;
+                g.active_session_peer = None;
+                if g.last_error.is_none() {
+                    if let Some(err_line) = g.logs.iter().rev().find(|l| l.starts_with("Error:")).cloned() {
+                        g.last_error = Some(err_line);
+                    }
+                }
+                g.dirty = true;
+            });
+        }
+        if let Some(err) = stderr {
+            let shared = Arc::clone(&self.shared);
+            thread::spawn(move || {
+                let reader = BufReader::new(err);
+                for line in reader.lines().map_while(Result::ok) {
+                    append_disk_log("host.log", &format!("[stderr] {line}"));
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if line.starts_with("Error:") {
+                        g.last_error = Some(line.clone());
+                    }
+                    if g.logs.len() >= 400 {
+                        g.logs.remove(0);
+                    }
+                    g.logs.push(line);
+                    g.dirty = true;
+                }
+            });
+        }
+
+        // Wait up to 4 seconds for `Host ready:`
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            {
+                let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if g.ready {
+                    return Ok(());
+                }
+                if let Some(ref err) = g.last_error {
+                    return Err(err.clone());
+                }
+                if let Some(ref mut child) = g.child {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        let msg = g
+                            .last_error
+                            .clone()
+                            .unwrap_or_else(|| format!("PiuLinkHost 启动后立即退出（{status}）。"));
+                        g.last_error = Some(msg.clone());
+                        g.ready = false;
+                        g.dirty = true;
+                        return Err(msg);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        let (is_ready, err_msg) = {
+            let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                g.ready,
+                g.last_error
+                    .clone()
+                    .unwrap_or_else(|| "PiuLinkHost 启动超时，未收到就绪信号。".into()),
+            )
+        };
+        if is_ready {
+            Ok(())
+        } else {
+            self.stop_host();
+            Err(err_msg)
+        }
+    }
+
+    pub fn stop_host(&mut self) {
+        if let Some(mut p2p) = self.p2p_runner.take() {
+            p2p.stop();
+        }
+        self.active_p2p_servers.clear();
+        let (stdin_opt, child_opt, restore_awdl) = {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let s = g.stdin.take();
+            let c = g.child.take();
+            let was_paused = g.awdl_paused;
+            g.awdl_paused = false;
+            g.awdl_keep_down.store(false, Ordering::Release);
+            g.ready = false;
+            g.pending_req = None;
+            g.pending_approval = None;
+            g.dirty = true;
+            (s, c, was_paused)
+        };
+        if restore_awdl {
+            spawn_awdl_toggle(true);
+        }
+        if let Some(mut stdin) = stdin_opt {
+            let _ = stdin.write_all(b"quit\n");
+            let _ = stdin.flush();
+            drop(stdin);
+        }
+        if let Some(mut child) = child_opt {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(30)),
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn read_recent_logs(&self) -> String {
+        let log_dir = home_dir().join("Library/Logs/PiuLink");
+        let host_log = log_dir.join("host.log");
+        if let Ok(content) = fs::read_to_string(&host_log) {
+            if !content.trim().is_empty() {
+                let lines: Vec<&str> = content.lines().collect();
+                let start = lines.len().saturating_sub(200);
+                return lines[start..].join("\n");
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&log_dir) {
+            let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let path = e.path();
+                    if !path.is_file() {
+                        return None;
+                    }
+                    let modified = e.metadata().ok()?.modified().ok()?;
+                    Some((modified, path))
+                })
+                .collect();
+            files.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some((_, newest)) = files.first() {
+                if let Ok(content) = fs::read_to_string(newest) {
+                    if !content.trim().is_empty() {
+                        let lines: Vec<&str> = content.lines().collect();
+                        let start = lines.len().saturating_sub(200);
+                        return lines[start..].join("\n");
+                    }
+                }
+            }
+        }
+        let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.logs.join("\n")
+    }
+
+    pub fn set_auto_start(&self, enabled: bool) -> Result<(), String> {
+        let plist_dir = home_dir().join("Library/LaunchAgents");
+        let _ = fs::create_dir_all(&plist_dir);
+        let plist_path = plist_dir.join("labs.atipiu.piulink.mac.plist");
+        if enabled {
+            let exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "/Applications/PiuLink.app/Contents/MacOS/piulink-mac".into());
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+                 <plist version=\"1.0\"><dict>\n\
+                 <key>Label</key><string>labs.atipiu.piulink.mac</string>\n\
+                 <key>ProgramArguments</key><array><string>{exe}</string></array>\n\
+                 <key>RunAtLoad</key><true/>\n\
+                 </dict></plist>\n"
+            );
+            fs::write(&plist_path, plist).map_err(|e| format!("写入开机自启配置失败：{e}"))?;
+        } else if plist_path.exists() {
+            let _ = fs::remove_file(&plist_path);
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,319 @@
+use super::wire::LanguageOption;
+use anyhow::{bail, Result};
+use std::path::PathBuf;
+
+pub fn supported_languages() -> Vec<LanguageOption> {
+    [
+        ("system", "System"),
+        ("zh-CN", "简体中文"),
+        ("en-US", "English"),
+        ("zh-TW", "繁體中文"),
+        ("ja-JP", "日本語"),
+        ("ko-KR", "한국어"),
+        ("de-DE", "Deutsch"),
+        ("fr-FR", "Français"),
+        ("es-419", "Español"),
+        ("pt-BR", "Português"),
+        ("ru-RU", "Русский"),
+        ("pl-PL", "Polski"),
+        ("tr-TR", "Türkçe"),
+    ]
+    .into_iter()
+    .map(|(code, display_name)| LanguageOption {
+        code: code.to_string(),
+        display_name: display_name.to_string(),
+    })
+    .collect()
+}
+
+pub(super) fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub const AUTOSTART_VALUE_NAME: &str = "PiuLinkHost";
+
+#[cfg(windows)]
+const AUTOSTART_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+pub(super) fn autostart_command_line() -> String {
+    match std::env::current_exe() {
+        Ok(exe) => format!("\"{}\" --silent", exe.display()),
+        Err(_) => "PiuLink.Host.exe --silent".to_string(),
+    }
+}
+
+/// Launches a Windows shell target (folder path, `ms-settings:*` URI, or `https://` URL)
+/// via Win32 `ShellExecuteW("open", target)`.
+pub fn launch_shell_target(target: &str) -> Result<()> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        bail!("Empty shell launch target.");
+    }
+    #[cfg(windows)]
+    {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op = wide("open");
+        let file = wide(trimmed);
+        let result = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result as isize) <= 32 {
+            bail!(
+                "ShellExecuteW failed for '{}' (code {})",
+                trimmed,
+                result as isize
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = trimmed;
+        bail!("Shell launch is only supported on Windows.");
+    }
+}
+
+/// Parses the double-NUL-terminated UTF-16 buffer returned by Win32 `GetOpenFileNameW`
+/// (`OFN_ALLOWMULTISELECT | OFN_EXPLORER`).
+/// - Single selection: `["C:\\dir\\file.txt", ""]` -> `[C:\dir\file.txt]`
+/// - Multi selection: `["C:\\dir", "a.txt", "b.txt", ""]` -> `[C:\dir\a.txt, C:\dir\b.txt]`
+pub(crate) fn parse_open_file_name_buffer(buf: &[u16]) -> Vec<PathBuf> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let end = buf[start..]
+            .iter()
+            .position(|&c| c == 0)
+            .map(|rel| start + rel)
+            .unwrap_or(buf.len());
+        if end == start {
+            break;
+        }
+        parts.push(String::from_utf16_lossy(&buf[start..end]));
+        start = end + 1;
+    }
+    match parts.len() {
+        0 => Vec::new(),
+        1 => vec![PathBuf::from(&parts[0])],
+        _ => {
+            let dir = PathBuf::from(&parts[0]);
+            parts[1..].iter().map(|name| dir.join(name)).collect()
+        }
+    }
+}
+
+/// Opens a native Win32 multi-file picker dialog (`GetOpenFileNameW` from `comdlg32.dll`).
+pub fn pick_files_to_send_dialog() -> Result<Vec<PathBuf>> {
+    #[cfg(not(windows))]
+    {
+        bail!("File picker dialog is only supported on Windows.");
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::ptr::{null, null_mut};
+
+        #[repr(C)]
+        struct OpenFileNameW {
+            l_struct_size: u32,
+            hwnd_owner: *mut c_void,
+            h_instance: *mut c_void,
+            lpstr_filter: *const u16,
+            lpstr_custom_filter: *mut u16,
+            n_max_cust_filter: u32,
+            n_filter_index: u32,
+            lpstr_file: *mut u16,
+            n_max_file: u32,
+            lpstr_file_title: *mut u16,
+            n_max_file_title: u32,
+            lpstr_initial_dir: *const u16,
+            lpstr_title: *const u16,
+            flags: u32,
+            n_file_offset: u16,
+            n_file_extension: u16,
+            lpstr_def_ext: *const u16,
+            l_cust_data: isize,
+            lpfn_hook: *const c_void,
+            lp_template_name: *const u16,
+            pv_reserved: *mut c_void,
+            dw_reserved: u32,
+            flags_ex: u32,
+        }
+
+        #[link(name = "comdlg32")]
+        extern "system" {
+            fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        }
+
+        const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
+        const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+        const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+        const OFN_EXPLORER: u32 = 0x0008_0000;
+        const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+        let filter: Vec<u16> = "All Files (*.*)\0*.*\0\0".encode_utf16().collect();
+        let title = wide("Send Files via PiuLink");
+        let mut file_buf = vec![0u16; 32 * 1024];
+
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: null_mut(),
+            h_instance: null_mut(),
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: null(),
+            lpstr_title: title.as_ptr(),
+            flags: OFN_ALLOWMULTISELECT
+                | OFN_EXPLORER
+                | OFN_FILEMUSTEXIST
+                | OFN_PATHMUSTEXIST
+                | OFN_NOCHANGEDIR,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: null(),
+            l_cust_data: 0,
+            lpfn_hook: null(),
+            lp_template_name: null(),
+            pv_reserved: null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(parse_open_file_name_buffer(&file_buf))
+    }
+}
+
+/// Queries whether `value_name` is registered under
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+pub fn query_windows_autostart(value_name: &str) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        };
+
+        let subkey = wide(AUTOSTART_RUN_SUBKEY);
+        let mut hkey: HKEY = null_mut();
+        let open_res = unsafe {
+            RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey)
+        };
+        if open_res == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if open_res != ERROR_SUCCESS {
+            bail!("RegOpenKeyExW(Run) failed with Win32 error {open_res}");
+        }
+        let val_w = wide(value_name);
+        let mut reg_type = 0u32;
+        let mut size = 0u32;
+        let query_res = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                null_mut(),
+                &mut reg_type,
+                null_mut(),
+                &mut size,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+        match query_res {
+            ERROR_SUCCESS => Ok(size > 2),
+            ERROR_FILE_NOT_FOUND => Ok(false),
+            other => bail!("RegQueryValueExW({value_name}) failed with Win32 error {other}"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = value_name;
+        Ok(false)
+    }
+}
+
+/// Registers or removes `value_name` under
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+pub fn set_windows_autostart(value_name: &str, enabled: bool, command_line: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY,
+            HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        };
+
+        let subkey = wide(AUTOSTART_RUN_SUBKEY);
+        let mut hkey: HKEY = null_mut();
+        let create_res = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                null_mut(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                null_mut(),
+                &mut hkey,
+                null_mut(),
+            )
+        };
+        if create_res != ERROR_SUCCESS {
+            bail!("RegCreateKeyExW(Run) failed with Win32 error {create_res}");
+        }
+
+        let val_w = wide(value_name);
+        let res = if enabled {
+            let data_w = wide(command_line);
+            let byte_len = (data_w.len() * std::mem::size_of::<u16>()) as u32;
+            unsafe {
+                RegSetValueExW(
+                    hkey,
+                    val_w.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data_w.as_ptr().cast(),
+                    byte_len,
+                )
+            }
+        } else {
+            let del = unsafe { RegDeleteValueW(hkey, val_w.as_ptr()) };
+            if del == ERROR_FILE_NOT_FOUND {
+                ERROR_SUCCESS
+            } else {
+                del
+            }
+        };
+        unsafe { RegCloseKey(hkey) };
+        if res != ERROR_SUCCESS {
+            bail!("Failed to update HKCU Run value '{value_name}' (Win32 error {res})");
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (value_name, enabled, command_line);
+        Ok(())
+    }
+}

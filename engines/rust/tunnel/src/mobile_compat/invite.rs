@@ -1,0 +1,340 @@
+use super::load_pem_identity;
+use crate::{service_base, Config, InputConfig, Lease, Role, TunnelSession};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
+use rand::{rngs::OsRng, RngCore};
+use rsa::{
+    pkcs1::DecodeRsaPrivateKey,
+    pkcs8::{DecodePrivateKey, DecodePublicKey},
+    traits::PublicKeyParts,
+    Oaep, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+use x509_parser::parse_x509_certificate;
+use zeroize::Zeroizing;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessInvite {
+    pub host_id: String,
+    pub host_key: String,
+    pub secret: String,
+    pub hints: String,
+    #[serde(default)]
+    pub lan_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessGrant {
+    pub status: String,
+    pub method: String,
+    #[serde(with = "b64_bytes")]
+    pub certificate: Vec<u8>,
+    pub permit: String,
+}
+
+mod b64_bytes {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Vec<u8>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(v))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let txt = String::deserialize(d)?;
+        if txt.is_empty() {
+            return Ok(Vec::new());
+        }
+        STANDARD.decode(txt).map_err(serde::de::Error::custom)
+    }
+}
+
+pub fn hex_upper(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02X}");
+    }
+    s
+}
+
+pub(super) fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+pub fn valid_pin(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+}
+
+pub(super) fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+pub fn certificate_pin(der: &[u8]) -> Result<String, String> {
+    let (_, cert) = parse_x509_certificate(der)
+        .map_err(|_| "invalid saved Host certificate".to_string())?;
+    Ok(hex_upper(&Sha256::digest(cert.public_key().raw)))
+}
+
+pub(super) fn parse_local_hint(hint: &str) -> Option<bool> {
+    if hint.contains('%') {
+        return None;
+    }
+    let (ip, explicit_port) = match hint.parse::<IpAddr>() {
+        Ok(ip) => (ip, false),
+        Err(_) => {
+            let address: SocketAddr = hint.parse().ok()?;
+            if !(1024..=65514).contains(&address.port()) {
+                return None;
+            }
+            (address.ip(), true)
+        }
+    };
+    let local = match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private() || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_none() && v6.is_unique_local(),
+    };
+    local.then_some(explicit_port)
+}
+
+pub fn parse_access_invite(link: &str) -> Result<AccessInvite, String> {
+    let (prefix, fragment) = link
+        .split_once("join#")
+        .ok_or_else(|| "invalid Host invitation".to_string())?;
+    if prefix.is_empty() {
+        return Err("invalid Host invitation".into());
+    }
+    service_base(prefix, false).map_err(|_| "invalid Host invitation".to_string())?;
+    let parts: Vec<&str> = fragment.splitn(5, '.').collect();
+    if parts.len() != 2 && parts.len() != 5 {
+        return Err("invalid invitation format".into());
+    }
+    let room = parts[0];
+    if room.len() != 64 || !room.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("invalid invitation format".into());
+    }
+    let host_uuid = Uuid::parse_str(parts[1]).map_err(|_| "invalid invitation format".to_string())?;
+    if parts.len() == 2 {
+        return Ok(AccessInvite {
+            host_id: host_uuid.to_string(),
+            host_key: String::new(),
+            secret: String::new(),
+            hints: String::new(),
+            lan_only: false,
+        });
+    }
+    if !valid_pin(parts[2]) || !valid_pin(parts[3]) || parts[4].len() > 192 {
+        return Err("invalid device invitation".into());
+    }
+    let mut lan_only = false;
+    if !parts[4].is_empty() {
+        for (index, hint) in parts[4].split('~').enumerate() {
+            if index >= 4 {
+                return Err("invalid device invitation".into());
+            }
+            lan_only |= parse_local_hint(hint).ok_or("invalid local address hint")?;
+        }
+    }
+    Ok(AccessInvite {
+        host_id: host_uuid.to_string(),
+        host_key: parts[2].to_owned(),
+        secret: parts[3].to_owned(),
+        hints: parts[4].to_owned(),
+        lan_only,
+    })
+}
+
+pub fn start_invite(
+    link: &str,
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    pinned_der: &[u8],
+) -> Result<TunnelSession, String> {
+    let (prefix, fragment) = link
+        .split_once("join#")
+        .ok_or_else(|| "invalid PiuLink invitation".to_string())?;
+    let base = service_base(prefix, false).map_err(|_| "invalid PiuLink invitation".to_string())?;
+    let details = parse_access_invite(link).map_err(|_| "invalid PiuLink invitation".to_string())?;
+    if details.lan_only {
+        return Err("This invitation is for a direct local connection only".into());
+    }
+    let room = fragment
+        .split('.')
+        .next()
+        .ok_or_else(|| "invalid PiuLink invitation".to_string())?;
+
+    let (client_cert_der, _) = load_pem_identity(cert_pem, key_pem)?;
+    let key_str = std::str::from_utf8(key_pem).map_err(|_| "invalid Moonlight identity".to_string())?;
+    let signer = RsaPrivateKey::from_pkcs8_pem(key_str)
+        .or_else(|_| RsaPrivateKey::from_pkcs1_pem(key_str))
+        .map_err(|_| "Moonlight identity must use RSA".to_string())?;
+
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    let auth_hdr = format!("Bearer {room}");
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PeerIdentity {
+        #[serde(with = "b64_bytes")]
+        cert: Vec<u8>,
+        #[serde(default)]
+        public_direct: Option<String>,
+    }
+    let map_invite_error = |err: ureq::Error| -> String {
+        match err {
+            ureq::Error::StatusCode(403) => {
+                "主机的公网入口未开启。请在被控电脑开启「允许公网直连」，也可以连接到同一局域网后重试".to_string()
+            }
+            ureq::Error::StatusCode(404) => {
+                "邀请已关闭、已过期或主机离线。请在被控电脑检查邀请状态".to_string()
+            }
+            ureq::Error::StatusCode(429) => {
+                "主机正在建立其他直连，请稍后重试".to_string()
+            }
+            _ => "could not contact the invitation service".to_string(),
+        }
+    };
+    let peer: PeerIdentity = client
+        .post(&format!("{base}v2/identity"))
+        .header("Authorization", &auth_hdr)
+        .send_empty()
+        .map_err(&map_invite_error)?
+        .into_body()
+        .into_with_config()
+        .limit(8192)
+        .read_json()
+        .map_err(|_| "invalid invitation response".to_string())?;
+
+    if pinned_der.is_empty() && details.host_key.is_empty() {
+        return Err("Host invitation is missing a verified Host certificate pin".into());
+    }
+    if !pinned_der.is_empty() && pinned_der != peer.cert.as_slice() {
+        return Err("Host certificate differs from the saved pairing".into());
+    }
+    let (rest, parsed_cert) =
+        parse_x509_certificate(&peer.cert).map_err(|_| "invalid Host certificate".to_string())?;
+    if !rest.is_empty() {
+        return Err("invalid Host certificate".into());
+    }
+    if !details.host_key.is_empty()
+        && hex_upper(&Sha256::digest(parsed_cert.public_key().raw)) != details.host_key
+    {
+        return Err("Host certificate differs from the invitation".into());
+    }
+    if peer.public_direct.as_deref() == Some("disabled") {
+        return Err("主机的公网入口未开启。请在被控电脑开启「允许公网直连」，也可以连接到同一局域网后重试".into());
+    }
+    let host_pub = RsaPublicKey::from_public_key_der(parsed_cert.public_key().raw)
+        .map_err(|_| "invalid Host public key".to_string())?;
+    if !(256..=512).contains(&host_pub.size()) {
+        return Err("invalid Host public key".into());
+    }
+
+    let mut key = Zeroizing::new([0u8; 32]);
+    let mut id_bytes = [0u8; 16];
+    OsRng.fill_bytes(key.as_mut());
+    OsRng.fill_bytes(&mut id_bytes);
+    let wrapped = host_pub
+        .encrypt(&mut OsRng, Oaep::new::<Sha256>(), key.as_ref())
+        .map_err(|_| "encrypt session key failed".to_string())?;
+    let request_id = hex_lower(&id_bytes);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock error".to_string())?
+        .as_secs();
+    let wrapped_b64 = STANDARD.encode(&wrapped);
+    let digest = Sha256::digest(
+        format!("piulink-punch-v2\n{room}\n{request_id}\n{now}\n{wrapped_b64}").as_bytes(),
+    );
+    let sig = signer
+        .sign(Pkcs1v15Sign::new::<Sha256>(), &digest)
+        .map_err(|_| "sign punch request failed".to_string())?;
+
+    let offer = serde_json::to_vec(&serde_json::json!({
+        "id": request_id,
+        "time": now,
+        "wrapped": wrapped_b64,
+        "cert": STANDARD.encode(client_cert_der.as_ref()),
+        "signature": STANDARD.encode(&sig),
+    }))
+    .map_err(|e| e.to_string())?;
+
+    #[derive(Deserialize)]
+    struct OpenReply {
+        ticket: String,
+    }
+    let reply: OpenReply = client
+        .post(&format!("{base}v2/open"))
+        .header("Authorization", &auth_hdr)
+        .content_type("application/json")
+        .send(offer.as_slice())
+        .map_err(&map_invite_error)?
+        .into_body()
+        .into_with_config()
+        .limit(8192)
+        .read_json()
+        .map_err(|_| "invalid invitation response".to_string())?;
+
+    let cfg = Config::from_input(
+        InputConfig {
+            lease: Lease {
+                service_base: base,
+                lease_id: request_id,
+                ticket: reply.ticket,
+                transport_key: URL_SAFE_NO_PAD.encode(key.as_ref()),
+                source_client_id: "source".into(),
+                host_client_id: "host".into(),
+                expires_at: None,
+            },
+            client_id: "source".into(),
+            role: Role::Source,
+            listen_host: "127.0.0.1".into(),
+            forward_host: "127.0.0.1".into(),
+            private_companion: false,
+            private_file_transfer_port: 0,
+            ephemeral_file_port: false,
+            reverse_file_target_port: 0,
+            tcp_ports: Vec::new(),
+            udp_ports: Vec::new(),
+            reverse_file_transfer: false,
+        },
+        true,
+        0,
+    );
+
+    TunnelSession::start(cfg, None).map_err(|_| {
+        if !details.host_key.is_empty() && peer.public_direct.as_deref() == Some("enabled") {
+            "主机报告公网入口已开启，但本次 P2P 打洞未成功。请尝试切换网络，并检查当前网络是否允许 UDP".into()
+        } else {
+            "本次 P2P 打洞未成功，暂时无法确认主机公网入口状态。请在被控电脑检查「允许公网直连」".into()
+        }
+    })
+}

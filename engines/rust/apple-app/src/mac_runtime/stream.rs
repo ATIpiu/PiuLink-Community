@@ -1,0 +1,309 @@
+use super::paths::app_support_dir;
+use super::MacRuntime;
+use crate::client_companion::{
+    self, fetch_applist_via_stream, request_companion_lease, resolve_p2p_invite_client,
+    LiveStreamIpc,
+};
+use crate::state::{DeviceEntry, StreamSettingsState};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use uuid::Uuid;
+
+impl MacRuntime {
+    pub fn send_host_files(&mut self, path_str: &str, is_dir: bool) -> Result<String, String> {
+        let src = Path::new(path_str);
+        if !src.exists() {
+            return Err(format!("路径不存在：{}", src.display()));
+        }
+        let peers_json = self.send_ipc("File peers reply ", |id| format!("file-peers {id}"))?;
+        let peers_val: Value = serde_json::from_str(&peers_json)
+            .map_err(|e| format!("解析收件设备列表失败：{e}"))?;
+        let peer_id = peers_val
+            .get("peers")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|p| p.get("transferReady").and_then(Value::as_bool) == Some(true))
+                    .and_then(|p| p.get("id").and_then(Value::as_str))
+            })
+            .ok_or_else(|| "当前没有已就绪的收件设备（请先在手机/另一端连接本机）。".to_owned())?
+            .to_owned();
+
+        let send_path = if is_dir {
+            if !self.paths.directory_transfer_bin.exists() {
+                return Err("未找到 PiuLinkDirectoryTransfer 打包组件。".into());
+            }
+            let tmp_tar = std::env::temp_dir().join(format!("piulink-dir-{}.tar", Uuid::new_v4().simple()));
+            let out = Command::new(&self.paths.directory_transfer_bin)
+                .arg("pack")
+                .arg(src)
+                .arg(&tmp_tar)
+                .output()
+                .map_err(|e| format!("打包目录失败：{e}"))?;
+            if !out.status.success() {
+                return Err("目录打包失败，请检查权限或路径。".into());
+            }
+            tmp_tar.display().to_string()
+        } else {
+            src.display().to_string()
+        };
+
+        let body = json!({ "peerId": peer_id, "path": send_path }).to_string();
+        let _ = self.send_ipc("File send reply ", |id| format!("file-send {id} {body}"));
+        Ok(format!("已发起发送：{}", src.file_name().and_then(|n| n.to_str()).unwrap_or(path_str)))
+    }
+
+    pub fn probe_companion_fingerprint(&self, host: &str, companion_port: u16) -> Result<String, String> {
+        let addr = format!("{host}:{companion_port}")
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or_else(|| format!("无法解析伴随端口地址 {host}:{companion_port}"))?;
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+            .map_err(|e| format!("连接伴随端口 {companion_port} 失败：{e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        stream
+            .write_all(&[0x02])
+            .map_err(|e| format!("写入伴随握手字节失败：{e}"))?;
+        let mut buf = [0u8; 64];
+        stream
+            .read_exact(&mut buf)
+            .map_err(|e| format!("读取伴随主机指纹失败：{e}"))?;
+        Ok(String::from_utf8_lossy(&buf).to_string())
+    }
+
+    pub fn check_updates(&self, installed: &str) -> Result<String, String> {
+        let Some(ref bin) = self.paths.direct_bin else {
+            return Err("未找到更新组件 piulink-direct。".into());
+        };
+        let out = Command::new(bin)
+            .args(["update", "check", "mac-arm64", installed])
+            .output()
+            .map_err(|e| format!("执行更新检查失败：{e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() {
+            return Err(format!("检查更新返回退出码 {}", out.status));
+        }
+        let _val: Value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
+        if let Ok((ver, _name)) = self.check_updates_json(installed) {
+            if ver != installed {
+                return Ok(format!("发现新版本 {ver}（当前 {installed}）。"));
+            }
+        }
+        Ok(format!("当前已是最新版本（{installed}）。"))
+    }
+
+    pub fn check_updates_json(&self, installed: &str) -> Result<(String, String), String> {
+        let Some(ref bin) = self.paths.direct_bin else {
+            return Err("未找到更新组件 piulink-direct。".into());
+        };
+        let channel = if cfg!(target_arch = "aarch64") { "mac-arm64" } else { "mac-x64" };
+        let out = Command::new(bin)
+            .args(["update", "check", channel, installed])
+            .output()
+            .map_err(|e| format!("执行更新检查失败：{e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() {
+            return Err(format!("检查更新返回退出码 {}", out.status));
+        }
+        let val: Value = serde_json::from_str(stdout.trim())
+            .map_err(|e| format!("解析更新响应失败：{e}"))?;
+        let ver = val.get("version").and_then(Value::as_str).unwrap_or(installed).to_owned();
+        let name = val.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+        Ok((ver, name))
+    }
+
+    pub fn prepare_update(&self, installed: &str, version: &str, sha256: &str) -> Result<String, String> {
+        let Some(ref bin) = self.paths.direct_bin else {
+            return Err("未找到更新组件 piulink-direct。".into());
+        };
+        let channel = if cfg!(target_arch = "aarch64") { "mac-arm64" } else { "mac-x64" };
+        let cache = app_support_dir().join("Updates");
+        let _ = fs::create_dir_all(&cache);
+        let out = Command::new(bin)
+            .args([
+                "update",
+                "prepare-confirmed",
+                channel,
+                installed,
+                &cache.display().to_string(),
+                "",
+                version,
+                sha256,
+            ])
+            .output()
+            .map_err(|e| format!("下载更新失败：{e}"))?;
+        if !out.status.success() {
+            return Err("准备安装包失败。".into());
+        }
+        let val: Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| format!("解析下载结果失败：{e}"))?;
+        val.get("path")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "更新包路径无效。".to_owned())
+    }
+
+    pub fn stop_stream(&mut self) {
+        if let Some(mut ipc) = self.live_ipc.take() {
+            ipc.stop();
+        }
+        if let Some(mut p2p) = self.p2p_client_child.take() {
+            let _ = p2p.kill();
+            let _ = p2p.wait();
+        }
+        if let Some(mut child) = self.stream_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    pub fn refresh_apps(&self, device: &DeviceEntry) -> Result<Vec<String>, String> {
+        let target = device
+            .routes
+            .iter()
+            .find(|r| r.active)
+            .map(|r| r.address.as_str())
+            .unwrap_or(device.address.as_str())
+            .trim();
+        if target.is_empty() {
+            return Err("设备地址为空。".into());
+        }
+        fetch_applist_via_stream(&self.paths.stream_bin, target)
+    }
+
+    pub fn authorize_remote_companion(
+        &self,
+        host: &str,
+        companion_port: u16,
+    ) -> Result<String, String> {
+        let _ = client_companion::run_stream_access_init(&self.paths.stream_bin)?;
+        client_companion::read_companion_fingerprint_tcp(host, companion_port)
+    }
+
+    pub fn launch_stream(
+        &mut self,
+        device: &DeviceEntry,
+        app_name: &str,
+        stream: &StreamSettingsState,
+        configured_servers: &[String],
+    ) -> Result<(), String> {
+        self.stop_stream();
+        if !self.paths.stream_bin.exists() {
+            return Err(format!(
+                "未找到 PiuLinkStream：{}",
+                self.paths.stream_bin.display()
+            ));
+        }
+        let raw_target = device
+            .routes
+            .iter()
+            .find(|r| r.active)
+            .map(|r| r.address.as_str())
+            .unwrap_or(device.address.as_str())
+            .trim();
+        if raw_target.is_empty() {
+            return Err("设备地址为空。".into());
+        }
+
+        let mut target = raw_target.to_owned();
+        if raw_target.starts_with("https://") || raw_target.starts_with("http://") {
+            if let (Some(frag), Some(direct)) = (raw_target.split('#').nth(1), self.paths.direct_bin.as_ref()) {
+                let parts: Vec<&str> = frag.split('.').collect();
+                if parts.len() >= 2 {
+                    let candidates = crate::state::build_candidate_rendezvous_servers(
+                        raw_target,
+                        configured_servers,
+                    );
+                    if let Ok(resolved) =
+                        resolve_p2p_invite_client(direct, candidates, parts[0], parts[1])
+                    {
+                        if let Some(first) = resolved.addresses.first() {
+                            target = first.clone();
+                        }
+                    }
+                }
+            }
+        }
+
+        let app = app_name.trim();
+        if app.is_empty() || app.starts_with('-') {
+            return Err("请选择有效的应用。".into());
+        }
+
+        let host_only = target
+            .split(':')
+            .next()
+            .unwrap_or(target.as_str())
+            .trim_matches(|c| c == '[' || c == ']');
+        let req_disp = (!stream.display_id.is_empty()).then_some(stream.display_id.as_str());
+        let lease = request_companion_lease(host_only, 48011, req_disp);
+
+        let ipc = LiveStreamIpc::start(|_line| {});
+        let ipc_path = ipc.as_ref().map(|i| i.socket_path().display().to_string());
+        self.live_ipc = ipc;
+
+        let args: Vec<String> = vec![
+            "stream".into(),
+            "--resolution".into(),
+            stream.resolution.clone(),
+            "--fps".into(),
+            stream.fps.clone(),
+            "--bitrate".into(),
+            stream.bitrate.to_string(),
+            "--display-mode".into(),
+            stream.display_mode.clone(),
+            "--video-codec".into(),
+            stream.codec.clone(),
+            "--audio-config".into(),
+            stream.audio_mode.clone(),
+            "--keep-awake".into(),
+            "--game-optimization".into(),
+            if stream.vsync { "--vsync" } else { "--no-vsync" }.into(),
+            if stream.frame_pacing { "--frame-pacing" } else { "--no-frame-pacing" }.into(),
+            if stream.multiple_gamepads { "--multi-controller" } else { "--no-multi-controller" }.into(),
+            if stream.audio_on_host { "--audio-on-host" } else { "--no-audio-on-host" }.into(),
+            if stream.mute_on_blur { "--mute-on-focus-loss" } else { "--no-mute-on-focus-loss" }.into(),
+            if stream.background_gamepad { "--background-gamepad" } else { "--no-background-gamepad" }.into(),
+            if stream.swap_gamepad_face_buttons { "--swap-gamepad-buttons" } else { "--no-swap-gamepad-buttons" }.into(),
+            if stream.yuv444 { "--yuv444" } else { "--no-yuv444" }.into(),
+            "--capture-system-keys".into(),
+            stream.capture_system_keys.clone(),
+            "--no-performance-overlay".into(),
+            if stream.hdr { "--hdr" } else { "--no-hdr" }.into(),
+            if stream.desktop_mouse { "--absolute-mouse" } else { "--no-absolute-mouse" }.into(),
+            target,
+            app.to_owned(),
+        ];
+
+        let mut cmd = Command::new(&self.paths.stream_bin);
+        cmd.args(&args)
+            .env("PIULINK_QT_HEADLESS", "1")
+            .env("PIULINK_MAC_RUST_CLIENT", "1")
+            .env("PIULINK_REPORT_LIVE_STREAM_MODE", "1")
+            .env("PIULINK_AUTO_BITRATE", if stream.bitrate_mode == "manual" { "0" } else { "1" })
+            .env("PIULINK_AUTO_BITRATE_HOLD_QUALITY_ON_LOSS", if stream.hold_quality_on_loss { "1" } else { "0" });
+        if let Some(ref sock) = ipc_path {
+            cmd.env("PIULINK_STREAM_IPC", sock);
+        }
+        if let Some(ref l) = lease {
+            cmd.env("PIULINK_DISPLAY_LEASE", l);
+        }
+        if !stream.host_gamepad.is_empty() && stream.host_gamepad != "default" {
+            cmd.env("PIULINK_HOST_GAMEPAD", &stream.host_gamepad);
+        }
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动 PiuLinkStream 失败：{e}"))?;
+        self.stream_child = Some(child);
+        Ok(())
+    }
+}

@@ -1,0 +1,139 @@
+#![cfg(target_os = "macos")]
+
+mod awdl;
+mod device_access;
+mod discovery;
+mod host_ipc;
+mod host_lifecycle;
+mod invite;
+mod paths;
+mod persistence;
+mod stream;
+
+use crate::client_companion::LiveStreamIpc;
+use crate::p2p_rendezvous::P2pRendezvousRunner;
+use crate::state::AppleAppState;
+use host_ipc::HostShared;
+use std::io::Write;
+use std::process::Child;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+pub use discovery::{discover_lan_hosts, parse_serverinfo_xml, ServerInfo};
+pub use paths::{
+    app_support_dir, file_inbox_dir, host_profile_dir, hosts_json_path, local_machine_name,
+    local_rfc1918_ipv4s, rendezvous_servers_json_path, HelperPaths,
+};
+pub use persistence::{
+    load_hosts_json, load_rendezvous_servers, read_host_port, save_hosts_json,
+    save_rendezvous_servers, write_host_port,
+};
+
+pub fn is_enabled() -> bool {
+    std::env::var("PIULINK_MAC_REAL_HOST").as_deref() == Ok("1")
+}
+
+pub struct MacRuntime {
+    pub paths: HelperPaths,
+    pub(super) shared: Arc<Mutex<HostShared>>,
+    pub(super) active_invitation_id: Option<String>,
+    pub(super) active_invite_secret: Option<String>,
+    pub(super) active_p2p_owner: Option<String>,
+    pub(super) active_p2p_servers: Vec<String>,
+    pub(super) p2p_runner: Option<P2pRendezvousRunner>,
+    pub(super) live_ipc: Option<LiveStreamIpc>,
+    pub(super) p2p_client_child: Option<Child>,
+    pub stream_child: Option<Child>,
+}
+
+impl MacRuntime {
+    pub fn new() -> Self {
+        Self {
+            paths: HelperPaths::locate(),
+            shared: Arc::new(Mutex::new(HostShared::default())),
+            active_invitation_id: None,
+            active_invite_secret: None,
+            active_p2p_owner: None,
+            active_p2p_servers: Vec::new(),
+            p2p_runner: None,
+            live_ipc: None,
+            p2p_client_child: None,
+            stream_child: None,
+        }
+    }
+
+    pub fn poll_dirty(&self) -> bool {
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if g.ready {
+            if let Some(ref inv_id) = self.active_invitation_id {
+                if g.last_invite_renew.elapsed() >= Duration::from_secs(50) {
+                    if let Some(ref mut stdin) = g.stdin {
+                        let req_id = Uuid::new_v4();
+                        let _ = writeln!(stdin, "invite-renew {req_id} {inv_id}");
+                        let _ = stdin.flush();
+                        g.last_invite_renew = Instant::now();
+                    }
+                }
+            }
+        }
+        let was = g.dirty;
+        g.dirty = false;
+        was
+    }
+
+    pub fn sync_from_shared(&self, state: &mut AppleAppState) {
+        let should_refresh = {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            state.host_settings.running = g.ready;
+            if let Some(ref err) = g.last_error {
+                state.host_summary.error = Some(err.clone());
+            } else if g.ready {
+                state.host_summary.error = None;
+            }
+            state.host_settings.pending_approval = g.pending_approval.clone();
+            state.host_summary.pending_approval_can_trust =
+                state.host_settings.has_password && g.pending_approval_can_trust;
+            if g.ready {
+                state.host_settings.active_session_peer = g.active_session_peer.clone();
+                state.host_settings.active_stream_count =
+                    usize::from(g.active_session_peer.is_some());
+            } else {
+                state.host_settings.active_session_peer = None;
+                state.host_settings.active_stream_count = 0;
+            }
+            if !g.logs.is_empty() {
+                state.logs_text = g.logs.join("\n") + "\n";
+            }
+            let refresh = g.ready && g.needs_device_refresh;
+            g.needs_device_refresh = false;
+            refresh
+        };
+        if should_refresh {
+            if let Ok(access_json) = self.send_ipc("Device access reply ", |id| {
+                format!("device-access {id}")
+            }) {
+                let _ = self.apply_access_reply(&access_json, state);
+            }
+            if let Ok(dev_json) = self.send_ipc("Device reply ", |id| format!("devices {id}")) {
+                self.apply_device_reply(&dev_json, state);
+            }
+        }
+    }
+
+    pub fn refresh_on_wake(&mut self, state: &mut AppleAppState) {
+        self.probe_helpers(state);
+        self.sync_from_shared(state);
+        if state.host_settings.running {
+            let _ = self.refresh_device_access(state);
+            let _ = self.refresh_invite_state(state);
+        }
+    }
+}
+
+impl Drop for MacRuntime {
+    fn drop(&mut self) {
+        self.stop_stream();
+        self.stop_host();
+    }
+}

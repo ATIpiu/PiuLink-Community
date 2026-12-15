@@ -1,0 +1,292 @@
+use super::paths::{hosts_json_path, rendezvous_servers_json_path};
+use crate::state::{AppleAppState, DeviceEntry, RouteEntry, StreamSettingsState};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use uuid::Uuid;
+
+pub fn load_rendezvous_servers() -> Vec<String> {
+    let path = rendezvous_servers_json_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return crate::state::default_rendezvous_servers();
+    };
+    if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+        return crate::state::normalize_rendezvous_server_list(&list);
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+        if let Some(arr) = val.get("servers").and_then(Value::as_array) {
+            let list: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect();
+            return crate::state::normalize_rendezvous_server_list(&list);
+        }
+    }
+    crate::state::default_rendezvous_servers()
+}
+
+pub fn save_rendezvous_servers(servers: &[String]) -> Result<(), String> {
+    let normalized = crate::state::normalize_rendezvous_server_list(servers);
+    let path = rendezvous_servers_json_path();
+    let Some(parent) = path.parent() else {
+        return Err("无效的打洞服务器配置路径。".into());
+    };
+    fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
+    let serialized = serde_json::to_string_pretty(&normalized)
+        .map_err(|e| format!("序列化打洞服务器列表失败：{e}"))?;
+    let tmp = parent.join(format!(".rendezvous_servers.{}.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, serialized + "\n").map_err(|e| format!("写入打洞服务器配置失败：{e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("保存打洞服务器配置失败：{e}")
+    })
+}
+
+pub fn read_host_port(profile: &Path) -> u16 {
+    let path = profile.join("sunshine.conf");
+    let Ok(contents) = fs::read_to_string(path) else {
+        return 48989;
+    };
+    for line in contents.lines() {
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("port") {
+                if let Ok(port) = v.trim().parse::<u16>() {
+                    if crate::actions::AppleAppController::host_port_valid(port) {
+                        return port;
+                    }
+                }
+            }
+        }
+    }
+    48989
+}
+
+pub fn write_host_port(profile: &Path, port: Option<u16>) -> Result<(), String> {
+    let path = profile.join("sunshine.conf");
+    let mut lines: Vec<String> = if path.exists() {
+        fs::read_to_string(&path)
+            .map_err(|e| format!("read sunshine.conf failed: {e}"))?
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start_matches('\u{feff}').trim();
+                !t.split_once('=')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("port"))
+            })
+            .map(str::to_owned)
+            .collect()
+    } else {
+        if port.is_none() {
+            return Ok(());
+        }
+        Vec::new()
+    };
+    if let Some(p) = port {
+        lines.push(format!("port = {p}"));
+    }
+    fs::create_dir_all(profile).map_err(|e| format!("create profile dir failed: {e}"))?;
+    let tmp = profile.join(format!(".sunshine.{}.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, lines.join("\n") + "\n").map_err(|e| format!("write temp conf failed: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename conf failed: {e}")
+    })
+}
+
+// --- hosts.json Persistence ---
+
+pub fn load_hosts_json(state: &mut AppleAppState) {
+    let path = hosts_json_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+
+    let mut devices = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let id = obj.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+        let host_name = obj.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+        let address = obj.get("address").and_then(Value::as_str).unwrap_or("").to_owned();
+        if id.is_empty() || host_name.is_empty() || address.is_empty() {
+            continue;
+        }
+        let remark = obj.get("remark").and_then(Value::as_str).unwrap_or("").to_owned();
+        let display_name = if remark.is_empty() { host_name.clone() } else { remark.clone() };
+        let invite_link = obj.get("inviteLink").and_then(Value::as_str).map(str::to_owned);
+        let mac_address = obj.get("macAddress").and_then(Value::as_str).map(str::to_owned);
+        let favorite = obj
+            .get("isFavorite")
+            .or_else(|| obj.get("favorite"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let auth_req = obj
+            .get("appAuthorizationRequired")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let paired = obj
+            .get("accessHostKey")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let preferred_route_id = obj
+            .get("preferredRouteId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let apps = obj
+            .get("recentApplications")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["Desktop".into()]);
+        let history: Vec<String> = obj
+            .get("connectionHistory")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|h| h.get("address").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        devices.push(DeviceEntry {
+            id,
+            name: display_name,
+            host_name,
+            remark,
+            address: address.clone(),
+            favorite,
+            paired,
+            recent: !history.is_empty(),
+            authorization_required: auth_req,
+            invite: invite_link.is_some(),
+            can_disconnect_p2p: false,
+            mac_address,
+            invite_link,
+            access_marker: false,
+            preferred_route_id,
+            routes: vec![RouteEntry {
+                id: "direct".into(),
+                label: "直连".into(),
+                address,
+                detail: "保存的地址".into(),
+                active: true,
+                invite: false,
+                use_p2p: false,
+            }],
+            history,
+            apps,
+        });
+    }
+
+    if !devices.is_empty() {
+        state.selected_device_id = Some(devices[0].id.clone());
+        state.devices = devices;
+    }
+}
+
+pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
+    let path = hosts_json_path();
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let _ = fs::create_dir_all(parent);
+
+    let existing_by_id: BTreeMap<String, Map<String, Value>> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| {
+                    let obj = v.as_object()?.clone();
+                    let id = obj.get("id")?.as_str()?.to_owned();
+                    Some((id, obj))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut out_arr = Vec::with_capacity(devices.len());
+    for dev in devices {
+        let mut obj = existing_by_id.get(&dev.id).cloned().unwrap_or_default();
+        obj.insert("id".into(), json!(dev.id));
+        obj.insert(
+            "name".into(),
+            json!(if dev.host_name.is_empty() { &dev.name } else { &dev.host_name }),
+        );
+        obj.insert("address".into(), json!(dev.address));
+        obj.insert(
+            "remark".into(),
+            if dev.remark.is_empty() { Value::Null } else { json!(dev.remark) },
+        );
+        obj.insert(
+            "macAddress".into(),
+            dev.mac_address.as_ref().map(|s| json!(s)).unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "inviteLink".into(),
+            dev.invite_link.as_ref().map(|s| json!(s)).unwrap_or(Value::Null),
+        );
+        obj.insert("isFavorite".into(), json!(dev.favorite));
+        obj.insert("appAuthorizationRequired".into(), json!(dev.authorization_required));
+        obj.insert("recentApplications".into(), json!(dev.apps));
+        if !stream.display_id.is_empty() {
+            obj.insert("displayId".into(), json!(stream.display_id));
+        }
+        obj.insert(
+            "streamSettings".into(),
+            json!({
+                "resolution": stream.resolution,
+                "framesPerSecond": stream.fps.parse::<u32>().unwrap_or(60),
+                "bitrateKbps": stream.bitrate,
+                "displayMode": stream.display_mode,
+                "videoCodec": stream.codec,
+                "enableHdr": stream.hdr,
+                "desktopMouseMode": stream.desktop_mouse,
+                "gatherWindows": stream.gather_windows,
+                "autoBitrate": stream.bitrate_mode != "manual",
+                "contentAdaptive": stream.content_adaptive,
+                "showPerformanceOverlay": false,
+                "enableVsync": stream.vsync,
+                "framePacing": stream.frame_pacing,
+                "audioConfiguration": stream.audio_mode,
+                "multiController": stream.multiple_gamepads,
+                "playAudioOnHost": stream.audio_on_host,
+                "muteOnFocusLoss": stream.mute_on_blur,
+                "backgroundGamepad": stream.background_gamepad,
+                "swapGamepadFaceButtons": stream.swap_gamepad_face_buttons,
+                "enableYuv444": stream.yuv444,
+                "captureSystemKeys": stream.capture_system_keys,
+                "colorRange": stream.color_range,
+                "gamepadDeadzonePercent": stream.gamepad_deadzone_percent,
+                "displayScalePercent": stream.display_scale_percent,
+                "shareClipboard": stream.share_clipboard,
+                "autoBitratePreference": stream.bitrate_mode,
+                "holdQualityOnLoss": stream.hold_quality_on_loss,
+                "hostGamepad": stream.host_gamepad,
+                "hostMicrophone": stream.host_microphone,
+                "macSharedRustReceiver": stream.shared_rust,
+            }),
+        );
+        out_arr.push(Value::Object(obj));
+    }
+
+    if let Ok(serialized) = serde_json::to_string_pretty(&Value::Array(out_arr)) {
+        let tmp = parent.join(format!(".hosts.{}.tmp", Uuid::new_v4().simple()));
+        if fs::write(&tmp, serialized).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}

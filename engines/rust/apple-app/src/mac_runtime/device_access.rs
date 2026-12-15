@@ -1,0 +1,268 @@
+use super::host_ipc::{AccessReplyJson, DeviceReplyJson, PasswordVerifyReplyJson};
+use super::MacRuntime;
+use crate::state::{AppleAppState, AuthorizedDevice};
+use serde_json::{json, Value};
+
+impl MacRuntime {
+    pub fn refresh_device_access(&self, state: &mut AppleAppState) -> Result<(), String> {
+        let json_str = self.send_ipc("Device access reply ", |id| format!("device-access {id}"))?;
+        self.apply_access_reply(&json_str, state)?;
+        if let Ok(dev_json) = self.send_ipc("Device reply ", |id| format!("devices {id}")) {
+            self.apply_device_reply(&dev_json, state);
+        }
+        Ok(())
+    }
+
+    pub fn save_device_access(&self, enabled: bool, password: Option<&str>, state: &mut AppleAppState) -> Result<(), String> {
+        let payload = serde_json::to_string(&json!({ "enabled": enabled, "password": password }))
+            .map_err(|e| e.to_string())?;
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("device-access-set {id} {payload}")
+        })?;
+        self.apply_access_reply(&json_str, state)
+    }
+
+    pub fn verify_password(&self, password: &str) -> Result<(), String> {
+        let payload = serde_json::to_string(&json!({ "password": password }))
+            .map_err(|e| e.to_string())?;
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("device-access-verify-password {id} {payload}")
+        })?;
+        let reply: PasswordVerifyReplyJson =
+            serde_json::from_str(&json_str).map_err(|e| format!("解析密码验证响应失败：{e}"))?;
+        if reply.ok {
+            Ok(())
+        } else {
+            Err(reply.error.unwrap_or_else(|| "连接密码不正确。".into()))
+        }
+    }
+
+    pub fn decide_approval(&self, approval_id: &str, decision: &str, state: &mut AppleAppState) -> Result<(), String> {
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("device-access-decide {id} {approval_id} {decision}")
+        })?;
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending_approval = None;
+        }
+        state.host_settings.pending_approval = None;
+        self.apply_access_reply(&json_str, state)
+    }
+
+    pub fn revoke_trusted(&self, fingerprint: &str, state: &mut AppleAppState) -> Result<(), String> {
+        let fp = fingerprint.trim().to_ascii_uppercase();
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("device-access-revoke-trust {id} {fp}")
+        })?;
+        let res = self.apply_access_reply(&json_str, state);
+        if res.is_err() {
+            // Sync UI with current host state even if trust was already inactive/revoked.
+            if let Ok(fresh) = self.send_ipc("Device access reply ", |id| {
+                format!("device-access {id}")
+            }) {
+                let _ = self.apply_access_reply(&fresh, state);
+            }
+        }
+        res
+    }
+
+    pub fn grant_device_trust(&self, device_id: &str, state: &mut AppleAppState) -> Result<(), String> {
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("device-access-grant-trust {id} {device_id}")
+        })?;
+        self.apply_access_reply(&json_str, state)
+    }
+
+    pub(super) fn apply_access_reply(&self, json_str: &str, state: &mut AppleAppState) -> Result<(), String> {
+        apply_access_reply_json(json_str, state)
+    }
+
+    pub(super) fn apply_device_reply(&self, json_str: &str, state: &mut AppleAppState) {
+        apply_device_reply_json(json_str, state);
+    }
+
+    pub fn reveal_device_access_password(&self) -> Result<String, String> {
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("device-access-reveal-password {id}")
+        })?;
+        let val: Value = serde_json::from_str(&json_str).unwrap_or(Value::Null);
+        val.get("settings")
+            .and_then(|s| s.get("currentPassword"))
+            .or_else(|| val.get("currentPassword"))
+            .or_else(|| val.get("password"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "主机未设置连接密码。".to_owned())
+    }
+
+    pub fn set_device_enabled(&self, dev_id: &str, enabled: bool) -> Result<(), String> {
+        let _ = self.send_ipc("Device reply ", |id| {
+            format!("device-enabled {id} {dev_id} {}", if enabled { "true" } else { "false" })
+        })?;
+        Ok(())
+    }
+
+    pub fn unpair_device(&self, dev_id: &str) -> Result<(), String> {
+        let _ = self.send_ipc("Device reply ", |id| format!("unpair {id} {dev_id}"))?;
+        Ok(())
+    }
+
+    pub fn unpair_all_devices(&self) -> Result<(), String> {
+        let _ = self.send_ipc("Device reply ", |id| format!("unpair-all {id}"))?;
+        Ok(())
+    }
+
+    pub fn set_session_guardian(&self, enabled: bool) -> Result<(), String> {
+        let _ = self.send_ipc("Session guardian reply ", |id| {
+            format!("session-guardian {id} {}", if enabled { "true" } else { "false" })
+        })?;
+        Ok(())
+    }
+
+    pub fn disconnect_session(&self) -> Result<(), String> {
+        let _ = self.send_ipc("Disconnect reply ", |id| format!("disconnect-session {id}"))?;
+        Ok(())
+    }
+}
+
+fn cert_fp_matches(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+fn cert_fps_conflict(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && !a.eq_ignore_ascii_case(b)
+}
+
+fn apply_access_reply_json(json_str: &str, state: &mut AppleAppState) -> Result<(), String> {
+    let reply: AccessReplyJson =
+        serde_json::from_str(json_str).map_err(|e| format!("解析设备授权响应失败：{e}"))?;
+    if !reply.ok {
+        return Err(reply.error.unwrap_or_else(|| "主机未接受设备授权操作。".into()));
+    }
+    let Some(settings) = reply.settings else {
+        return Ok(());
+    };
+    state.host_settings.password_enabled = settings.enabled;
+    state.host_settings.has_password = settings.has_password;
+    state.host_settings.password_hash_set = settings.has_password;
+    state.host_settings.fingerprint = settings.host_fingerprint;
+
+    let mut merged: Vec<AuthorizedDevice> = state
+        .host_settings
+        .authorized_devices
+        .iter()
+        .filter(|d| !d.paired_id.is_empty())
+        .cloned()
+        .map(|mut d| {
+            d.trusted = false;
+            d.kind = "paired".into();
+            d.id = d.paired_id.clone();
+            d.key = format!("paired:{}", d.paired_id);
+            if !d.cert_fingerprint.is_empty() {
+                d.fingerprint = d.cert_fingerprint.clone();
+            }
+            d
+        })
+        .collect();
+
+    for td in settings.trusted_devices {
+        if let Some(existing) = merged.iter_mut().find(|d| {
+            cert_fp_matches(&d.fingerprint, &td.fingerprint)
+                || cert_fp_matches(&d.cert_fingerprint, &td.cert_fingerprint)
+                || cert_fp_matches(&d.fingerprint, &td.cert_fingerprint)
+                || (!d.name.is_empty()
+                    && d.name == td.name
+                    && !cert_fps_conflict(&d.cert_fingerprint, &td.cert_fingerprint))
+        }) {
+            existing.trusted = true;
+            existing.fingerprint = td.fingerprint;
+            if !td.cert_fingerprint.is_empty() {
+                existing.cert_fingerprint = td.cert_fingerprint;
+            }
+            if !td.name.is_empty() {
+                existing.name = td.name;
+            }
+        } else {
+            merged.push(AuthorizedDevice {
+                id: td.fingerprint.clone(),
+                key: format!("trusted:{}", td.fingerprint),
+                kind: "trusted".into(),
+                paired_id: String::new(),
+                fingerprint: td.fingerprint,
+                cert_fingerprint: td.cert_fingerprint,
+                name: td.name,
+                enabled: true,
+                trusted: true,
+            });
+        }
+    }
+    state.host_settings.authorized_devices = merged;
+    Ok(())
+}
+
+fn apply_device_reply_json(json_str: &str, state: &mut AppleAppState) {
+    let Ok(reply) = serde_json::from_str::<DeviceReplyJson>(json_str) else {
+        return;
+    };
+    if !reply.ok {
+        return;
+    }
+    let live_ids: std::collections::HashSet<&str> =
+        reply.devices.iter().map(|d| d.id.as_str()).collect();
+    state.host_settings.authorized_devices.retain_mut(|d| {
+        if !d.paired_id.is_empty() && !live_ids.contains(d.paired_id.as_str()) {
+            if d.trusted {
+                d.paired_id.clear();
+                d.kind = "trusted".into();
+                d.id = d.fingerprint.clone();
+                d.key = format!("trusted:{}", d.fingerprint);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    });
+
+    for dev in reply.devices {
+        if let Some(existing) = state
+            .host_settings
+            .authorized_devices
+            .iter_mut()
+            .find(|d| {
+                d.id == dev.id
+                    || d.paired_id == dev.id
+                    || cert_fp_matches(&d.cert_fingerprint, &dev.fingerprint)
+                    || cert_fp_matches(&d.fingerprint, &dev.fingerprint)
+                    || (!d.name.is_empty()
+                        && d.name == dev.name
+                        && !cert_fps_conflict(&d.cert_fingerprint, &dev.fingerprint))
+            })
+        {
+            existing.paired_id = dev.id;
+            existing.enabled = dev.enabled;
+            if !dev.fingerprint.is_empty() {
+                existing.cert_fingerprint = dev.fingerprint.clone();
+            }
+            if existing.fingerprint.is_empty() && !dev.fingerprint.is_empty() {
+                existing.fingerprint = dev.fingerprint;
+            }
+            if existing.name.is_empty() && !dev.name.is_empty() {
+                existing.name = dev.name;
+            }
+        } else {
+            state.host_settings.authorized_devices.push(AuthorizedDevice {
+                id: dev.id.clone(),
+                key: format!("paired:{}", dev.id),
+                kind: "paired".into(),
+                paired_id: dev.id,
+                fingerprint: dev.fingerprint.clone(),
+                cert_fingerprint: dev.fingerprint,
+                name: dev.name,
+                enabled: dev.enabled,
+                trusted: false,
+            });
+        }
+    }
+}

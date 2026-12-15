@@ -1,0 +1,352 @@
+
+html, body, #main {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: #0E151B;
+  color: #F1F5F9;
+  font-family: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  user-select: none;
+}
+
+#piulink-demo,
+#piulink-app {
+  color-scheme: light;
+  --piu-bg: #eef2f0;
+  --piu-bg-cool: #bcd1d7;
+  --piu-bg-warm: #f4f1ea;
+  --piu-glass-l0: radial-gradient(ellipse at 24% 18%, #dce9ec 0%, #eef2f0 72%);
+  --piu-glass-l1: rgba(255, 255, 255, 0.72);
+  --piu-glass-l2: rgba(22, 30, 36, 0.78);
+  --piu-glass-l3: rgba(255, 255, 255, 0.88);
+  --piu-glass-l4: rgba(20, 28, 34, 0.72);
+  --piu-blur-l1: 32px;
+  --piu-blur-l2: 36px;
+  --piu-blur-l3: 28px;
+  --piu-blur-l4: 20px;
+  --piu-edge-l1: rgba(255, 255, 255, 0.65);
+  --piu-edge-l2: rgba(255, 255, 255, 0.16);
+  --piu-edge-l3: rgba(255, 255, 255, 0.78);
+  --piu-edge-l4: rgba(255, 255, 255, 0.12);
+  --piu-shadow-l1: 0 24px 64px rgba(30, 58, 65, 0.12);
+  --piu-shadow-l2: 0 20px 56px rgba(0, 0, 0, 0.55);
+  --piu-shadow-l3: 0 16px 40px rgba(30, 58, 65, 0.16);
+  --piu-shadow-l4: 0 8px 24px rgba(0, 0, 0, 0.35);
+  --piu-accent-glacier: #234B53;
+  --piu-on-glacier: #ffffff;
+  --piu-surface-control: rgba(35, 75, 83, 0.08);
+  --piu-border-hairline: rgba(35, 75, 83, 0.12);
+  --piu-text-primary: #1F3238;
+  --piu-text-secondary: #566B73;
+  --piu-ok: #15803D;
+  --piu-ok-bg: rgba(74, 222, 128, 0.16);
+  --piu-warn: #B45309;
+  --piu-warn-bg: rgba(251, 191, 36, 0.16);
+  --piu-danger: #DC2626;
+  --piu-danger-bg: rgba(248, 113, 113, 0.16);
+  --ink: var(--piu-text-primary);
+  --muted: var(--piu-text-secondary);
+  --line: var(--piu-border-hairline);
+  --accent: var(--piu-accent-glacier);
+  --piu-primary: #234B53;
+  --piu-primary-hover: #1B3B42;
+  --piu-on-primary: #ffffff;
+  --piu-glass: var(--piu-glass-l1);
+  --piu-glass-soft: rgba(255, 255, 255, 0.56);
+  --piu-glass-hover: rgba(255, 255, 255, 0.84);
+  --piu-glass-edge: var(--piu-edge-l1);
+  --piu-surface-elevated: var(--piu-glass-l3);
+  --piu-input-bg: rgba(255, 255, 255, 0.72);
+  --piu-input-border: rgba(35, 75, 83, 0.22);
+  --piu-btn-secondary-bg: var(--piu-surface-control);
+  --piu-btn-secondary-hover: rgba(35, 75, 83, 0.15);
+  --piu-btn-secondary-border: rgba(35, 75, 83, 0.20);
+  --piu-error: var(--piu-danger);
+  --piu-error-bg: var(--piu-danger-bg);
+  --piu-error-border: rgba(220, 38, 38, 0.28);
+  --piu-focus: #234B53;
+  --piu-disabled-bg: #d2e1e5;
+  --piu-disabled-text: #4d646d;
+  --piu-shadow: var(--piu-shadow-l1);
+  --piu-shadow-soft: 0 6px 18px rgba(30, 58, 65, 0.06);
+  --piu-window-wash: linear-gradient(135deg, rgba(255, 255, 255, 0.62) 0%, rgba(247, 250, 248, 0.52) 45%, rgba(238, 245, 244, 0.46) 100%);
+  --piu-solid-window: #edf3f3;
+  --piu-solid-card: #f4f8f7;
+  --piu-solid-modal: #f5f9f8;
+  --piu-solid-overlay: rgba(24, 42, 52, 0.45);
+  --piu-radius-panel: 24px;
+  --piu-radius-drawer: 22px;
+  --piu-radius-modal: 20px;
+  --piu-radius-tile: 18px;
+  --piu-radius-popover: 16px;
+  --piu-radius-menu: 16px;
+  --piu-radius-control: 12px;
+  --piu-radius-pill: 999px;
+  --piu-blur: var(--piu-blur-l1);
+  --piu-max-content: 1120px;
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  color: var(--ink);
+  font: 13px/1.5 Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  outline: none;
+}
+
+#piulink-demo[data-piu-theme="dark"],
+#piulink-app[data-piu-theme="dark"] {
+  color-scheme: dark;
+  --piu-bg: #0E151B;
+  --piu-bg-cool: #16222B;
+  --piu-bg-warm: #121D24;
+  --piu-glass-l0: radial-gradient(ellipse at 24% 18%, #16222B 0%, #0E151B 72%);
+  --piu-glass-l1: rgba(22, 34, 43, 0.78);
+  --piu-glass-l2: rgba(22, 34, 43, 0.86);
+  --piu-glass-l3: rgba(28, 42, 51, 0.90);
+  --piu-glass-l4: rgba(14, 21, 27, 0.78);
+  --piu-blur-l1: 32px;
+  --piu-blur-l2: 36px;
+  --piu-blur-l3: 28px;
+  --piu-blur-l4: 20px;
+  --piu-edge-l1: rgba(255, 255, 255, 0.14);
+  --piu-edge-l2: rgba(255, 255, 255, 0.14);
+  --piu-edge-l3: rgba(255, 255, 255, 0.18);
+  --piu-edge-l4: rgba(255, 255, 255, 0.14);
+  --piu-shadow-l1: 0 24px 64px rgba(0, 0, 0, 0.45);
+  --piu-shadow-l2: 0 20px 56px rgba(0, 0, 0, 0.55);
+  --piu-shadow-l3: 0 16px 40px rgba(0, 0, 0, 0.60);
+  --piu-shadow-l4: 0 8px 24px rgba(0, 0, 0, 0.35);
+  --piu-accent-glacier: #8EC5D0;
+  --piu-on-glacier: #0F1C22;
+  --piu-surface-control: rgba(28, 42, 51, 0.76);
+  --piu-border-hairline: rgba(255, 255, 255, 0.094);
+  --piu-text-primary: #F1F5F9;
+  --piu-text-secondary: #B8CBD9;
+  --piu-ok: #4ADE80;
+  --piu-ok-bg: rgba(74, 222, 128, 0.14);
+  --piu-warn: #FBBF24;
+  --piu-warn-bg: rgba(251, 191, 36, 0.14);
+  --piu-danger: #F87171;
+  --piu-danger-bg: rgba(248, 113, 113, 0.16);
+  --ink: var(--piu-text-primary);
+  --muted: var(--piu-text-secondary);
+  --line: var(--piu-border-hairline);
+  --accent: var(--piu-accent-glacier);
+  --piu-primary: var(--piu-accent-glacier);
+  --piu-primary-hover: #A5D5DF;
+  --piu-on-primary: var(--piu-on-glacier);
+  --piu-glass: var(--piu-glass-l1);
+  --piu-glass-soft: rgba(24, 32, 38, 0.62);
+  --piu-glass-hover: rgba(34, 46, 55, 0.84);
+  --piu-glass-edge: var(--piu-edge-l1);
+  --piu-surface-elevated: var(--piu-glass-l3);
+  --piu-input-bg: rgba(14, 21, 27, 0.72);
+  --piu-input-border: rgba(255, 255, 255, 0.14);
+  --piu-btn-secondary-bg: var(--piu-surface-control);
+  --piu-btn-secondary-hover: rgba(255, 255, 255, 0.14);
+  --piu-btn-secondary-border: rgba(255, 255, 255, 0.14);
+  --piu-error: var(--piu-danger);
+  --piu-error-bg: var(--piu-danger-bg);
+  --piu-error-border: rgba(248, 113, 113, 0.28);
+  --piu-focus: var(--piu-accent-glacier);
+  --piu-disabled-bg: #263540;
+  --piu-disabled-text: #7A90A0;
+  --piu-shadow: var(--piu-shadow-l1);
+  --piu-shadow-soft: 0 8px 24px rgba(0, 0, 0, 0.28);
+  --piu-window-wash: var(--piu-glass-l0);
+  --piu-solid-window: #0E151B;
+  --piu-solid-card: #16222B;
+  --piu-solid-modal: #1C2A33;
+  --piu-solid-overlay: rgba(8, 14, 18, 0.64);
+}
+
+@media (prefers-color-scheme: dark) {
+  #piulink-demo[data-piu-theme="system"],
+  #piulink-app[data-piu-theme="system"] {
+    color-scheme: dark;
+    --piu-bg: #0E151B;
+    --piu-bg-cool: #16222B;
+    --piu-bg-warm: #121D24;
+    --piu-glass-l0: radial-gradient(ellipse at 24% 18%, #16222B 0%, #0E151B 72%);
+    --piu-glass-l1: rgba(22, 34, 43, 0.78);
+    --piu-glass-l2: rgba(22, 34, 43, 0.86);
+    --piu-glass-l3: rgba(28, 42, 51, 0.90);
+    --piu-glass-l4: rgba(14, 21, 27, 0.78);
+    --piu-blur-l1: 32px;
+    --piu-blur-l2: 36px;
+    --piu-blur-l3: 28px;
+    --piu-blur-l4: 20px;
+    --piu-edge-l1: rgba(255, 255, 255, 0.14);
+    --piu-edge-l2: rgba(255, 255, 255, 0.14);
+    --piu-edge-l3: rgba(255, 255, 255, 0.18);
+    --piu-edge-l4: rgba(255, 255, 255, 0.14);
+    --piu-shadow-l1: 0 24px 64px rgba(0, 0, 0, 0.45);
+    --piu-shadow-l2: 0 20px 56px rgba(0, 0, 0, 0.55);
+    --piu-shadow-l3: 0 16px 40px rgba(0, 0, 0, 0.60);
+    --piu-shadow-l4: 0 8px 24px rgba(0, 0, 0, 0.35);
+    --piu-accent-glacier: #8EC5D0;
+    --piu-on-glacier: #0F1C22;
+    --piu-surface-control: rgba(28, 42, 51, 0.76);
+    --piu-border-hairline: rgba(255, 255, 255, 0.094);
+    --piu-text-primary: #F1F5F9;
+    --piu-text-secondary: #B8CBD9;
+    --piu-ok: #4ADE80;
+    --piu-ok-bg: rgba(74, 222, 128, 0.14);
+    --piu-warn: #FBBF24;
+    --piu-warn-bg: rgba(251, 191, 36, 0.14);
+    --piu-danger: #F87171;
+    --piu-danger-bg: rgba(248, 113, 113, 0.16);
+    --ink: var(--piu-text-primary);
+    --muted: var(--piu-text-secondary);
+    --line: var(--piu-border-hairline);
+    --accent: var(--piu-accent-glacier);
+    --piu-primary: var(--piu-accent-glacier);
+    --piu-primary-hover: #A5D5DF;
+    --piu-on-primary: var(--piu-on-glacier);
+    --piu-glass: var(--piu-glass-l1);
+    --piu-glass-soft: rgba(24, 32, 38, 0.62);
+    --piu-glass-hover: rgba(34, 46, 55, 0.84);
+    --piu-glass-edge: var(--piu-edge-l1);
+    --piu-surface-elevated: var(--piu-glass-l3);
+    --piu-input-bg: rgba(14, 21, 27, 0.72);
+    --piu-input-border: rgba(255, 255, 255, 0.14);
+    --piu-btn-secondary-bg: var(--piu-surface-control);
+    --piu-btn-secondary-hover: rgba(255, 255, 255, 0.14);
+    --piu-btn-secondary-border: rgba(255, 255, 255, 0.14);
+    --piu-error: var(--piu-danger);
+    --piu-error-bg: var(--piu-danger-bg);
+    --piu-error-border: rgba(248, 113, 113, 0.28);
+    --piu-focus: var(--piu-accent-glacier);
+    --piu-disabled-bg: #263540;
+    --piu-disabled-text: #7A90A0;
+    --piu-shadow: var(--piu-shadow-l1);
+    --piu-shadow-soft: 0 8px 24px rgba(0, 0, 0, 0.28);
+    --piu-window-wash: var(--piu-glass-l0);
+    --piu-solid-window: #0E151B;
+    --piu-solid-card: #16222B;
+    --piu-solid-modal: #1C2A33;
+    --piu-solid-overlay: rgba(8, 14, 18, 0.64);
+  }
+}
+
+@media (min-width: 1920px) {
+  #piulink-demo,
+  #piulink-app {
+    --piu-max-content: 1200px;
+  }
+}
+
+#piulink-demo *, #piulink-demo *::before, #piulink-demo *::after {
+  box-sizing: border-box;
+}
+
+#piulink-demo [hidden] { display: none !important; }
+#piulink-demo button, #piulink-demo input, #piulink-demo select, #piulink-demo textarea { font: inherit; color: inherit; }
+:where(#piulink-demo button) {
+  min-height: 36px;
+  border-radius: var(--piu-radius-control);
+  border: 0;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  cursor: pointer;
+  color: inherit;
+  transition: background .14s cubic-bezier(.2, 0, 0, 1), transform .14s cubic-bezier(.2, 0, 0, 1), box-shadow .18s cubic-bezier(.2, 0, 0, 1), border-color .14s ease;
+}
+#piulink-demo button:disabled { cursor: not-allowed; opacity: .78; }
+#piulink-demo button:active:not(:disabled) { transform: scale(.982); }
+#piulink-demo :focus { outline: none; }
+#piulink-demo :focus-visible { outline: 2px solid var(--piu-focus); outline-offset: 2px; }
+#piulink-demo svg { stroke-width: 1.7; flex: none; vertical-align: middle; }
+#piulink-demo h1, #piulink-demo h2, #piulink-demo h3, #piulink-demo p { margin: 0; }
+#piulink-demo h3 { font-size: 15px; }
+#piulink-demo small { font-size: 11.5px; }
+
+#p-stage {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--piu-bg);
+  isolation: isolate;
+}
+
+.p-wallpaper {
+  position: absolute;
+  inset: -7%;
+  overflow: hidden;
+  pointer-events: none;
+  background: linear-gradient(132deg, var(--piu-bg-cool) 0%, var(--piu-bg) 48%, var(--piu-bg-warm) 100%);
+  transform: translate(0, 0) scale(1.04);
+  transition: transform 1.7s cubic-bezier(.22, .65, .25, 1), background .24s ease;
+}
+.p-wallpaper-fold { position: absolute; transition: background .24s ease, opacity .24s ease; }
+.p-fold-cool {
+  width: 99%; height: 132%; left: -57%; top: 9%;
+  border-radius: 43% 49% 45% 48%;
+  transform: rotate(-24deg);
+  background: linear-gradient(113deg, #385b66 8%, #547680 47%, #afc6cc 90%);
+  box-shadow: inset -18px -2px 30px #e9f4f338, 35px 18px 70px #314c4e15;
+}
+.p-fold-light {
+  width: 115%; height: 135%; left: 20%; top: -90%;
+  border-radius: 45% 48% 44% 47%;
+  transform: rotate(17deg);
+  background: linear-gradient(145deg, #ede9e2 20%, #f6f3ed 67%, #c4c3ba 100%);
+  box-shadow: 0 13px 30px #3b5c5914, inset 0 -2px 0 #ffffff75;
+}
+.p-fold-warm {
+  width: 110%; height: 98%; right: -52%; bottom: -72%;
+  border-radius: 48% 51% 45% 41%;
+  transform: rotate(-16deg);
+  background: linear-gradient(120deg, #d7ddde 0%, #ebeef0 50%, #f6f7f7 95%);
+  box-shadow: 0 -15px 40px #69766f0c, inset 0 2px 0 #ffffff66;
+}
+#piulink-demo[data-piu-theme="dark"] .p-wallpaper,
+#piulink-app[data-piu-theme="dark"] .p-wallpaper {
+  background:
+    radial-gradient(ellipse at 24% 18%, rgba(44, 96, 112, 0.38) 0%, transparent 56%),
+    radial-gradient(ellipse at 82% 78%, rgba(30, 74, 90, 0.30) 0%, transparent 58%),
+    radial-gradient(ellipse at 24% 18%, #16222B 0%, #0E151B 72%);
+}
+#piulink-demo[data-piu-theme="dark"] .p-fold-cool,
+#piulink-app[data-piu-theme="dark"] .p-fold-cool {
+  background: linear-gradient(118deg, rgba(22, 58, 70, 0.42) 10%, rgba(34, 82, 96, 0.28) 52%, rgba(46, 102, 116, 0.16) 92%);
+  box-shadow: inset -18px -2px 30px rgba(142, 197, 208, 0.08), 35px 18px 70px rgba(0, 0, 0, 0.35);
+}
+#piulink-demo[data-piu-theme="dark"] .p-fold-light,
+#piulink-app[data-piu-theme="dark"] .p-fold-light {
+  background: linear-gradient(145deg, rgba(24, 48, 58, 0.36) 20%, rgba(34, 62, 74, 0.24) 65%, rgba(16, 28, 36, 0.18) 100%);
+  box-shadow: 0 13px 30px rgba(0, 0, 0, 0.25), inset 0 -2px 0 rgba(255, 255, 255, 0.04);
+}
+#piulink-demo[data-piu-theme="dark"] .p-fold-warm,
+#piulink-app[data-piu-theme="dark"] .p-fold-warm {
+  background: linear-gradient(120deg, rgba(20, 42, 52, 0.32) 0%, rgba(28, 54, 64, 0.22) 52%, rgba(16, 26, 34, 0.14) 95%);
+  box-shadow: 0 -15px 40px rgba(0, 0, 0, 0.22);
+}
+@media (prefers-color-scheme: dark) {
+  #piulink-demo[data-piu-theme="system"] .p-fold-cool,
+  #piulink-app[data-piu-theme="system"] .p-fold-cool {
+    background: linear-gradient(118deg, #132c34 10%, #1d3c46 52%, #244650 92%);
+    box-shadow: inset -18px -2px 30px rgba(144, 195, 205, 0.06), 35px 18px 70px rgba(0, 0, 0, 0.35);
+  }
+  #piulink-demo[data-piu-theme="system"] .p-fold-light,
+  #piulink-app[data-piu-theme="system"] .p-fold-light {
+    background: linear-gradient(145deg, #1a2d34 20%, #23383f 65%, #16242a 100%);
+    box-shadow: 0 13px 30px rgba(0, 0, 0, 0.25), inset 0 -2px 0 rgba(255, 255, 255, 0.05);
+  }
+  #piulink-demo[data-piu-theme="system"] .p-fold-warm,
+  #piulink-app[data-piu-theme="system"] .p-fold-warm {
+    background: linear-gradient(120deg, #17272d 0%, #242d2c 52%, #1d2528 95%);
+    box-shadow: 0 -15px 40px rgba(0, 0, 0, 0.22);
+  }
+}
+
