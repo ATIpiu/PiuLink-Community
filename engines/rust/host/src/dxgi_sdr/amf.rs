@@ -30,8 +30,10 @@ const AMF_INPUT_FULL: AmfResult = 25;
 const AMF_DX11_0: i32 = 110;
 const AMF_SURFACE_NV12: i32 = 1;
 const AMF_SURFACE_P010: i32 = 10;
-const AMF_COLOR_BIT_DEPTH_10: i64 = 2;
+const AMF_COLOR_BIT_DEPTH_10: i64 = 10;
 const AMF_QUERY_TIMEOUT_MS: i64 = 50;
+
+const AMF_VARIANT_EMPTY: i32 = 0;
 
 const AMF_VARIANT_BOOL: i32 = 1;
 const AMF_VARIANT_INT64: i32 = 2;
@@ -78,31 +80,41 @@ struct AmfVariant {
 }
 
 impl AmfVariant {
+    fn empty() -> Self {
+        Self {
+            variant_type: AMF_VARIANT_EMPTY,
+            _pad: 0,
+            value: AmfVariantUnion { raw: [0; 16] },
+        }
+    }
+
     fn bool(v: bool) -> Self {
+        let mut value = AmfVariantUnion { raw: [0; 16] };
+        value.bool_value = u8::from(v);
         Self {
             variant_type: AMF_VARIANT_BOOL,
             _pad: 0,
-            value: AmfVariantUnion {
-                bool_value: u8::from(v),
-            },
+            value,
         }
     }
 
     fn int64(v: i64) -> Self {
+        let mut value = AmfVariantUnion { raw: [0; 16] };
+        value.int64_value = v;
         Self {
             variant_type: AMF_VARIANT_INT64,
             _pad: 0,
-            value: AmfVariantUnion { int64_value: v },
+            value,
         }
     }
 
     fn rate(num: u32, den: u32) -> Self {
+        let mut value = AmfVariantUnion { raw: [0; 16] };
+        value.rate_value = AmfRate { num, den };
         Self {
             variant_type: AMF_VARIANT_RATE,
             _pad: 0,
-            value: AmfVariantUnion {
-                rate_value: AmfRate { num, den },
-            },
+            value,
         }
     }
 }
@@ -133,7 +145,7 @@ unsafe fn set_prop(obj: *mut AmfObject, name: &[u16], value: AmfVariant) -> AmfR
 unsafe fn get_prop(obj: *mut AmfObject, name: &[u16]) -> Option<AmfVariant> {
     let func: unsafe extern "system" fn(*mut AmfObject, *const u16, *mut AmfVariant) -> AmfResult =
         slot(obj, 4);
-    let mut out = AmfVariant::int64(0);
+    let mut out = AmfVariant::empty();
     (func(obj, name.as_ptr(), &mut out) == AMF_OK).then_some(out)
 }
 
@@ -165,8 +177,9 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         unsafe {
             if !self.component.is_null() {
+                // AMFComponentVtbl: Terminate is slot 21 (after AMFPropertyStorageEx slots 13..=18, Init=19, ReInit=20).
                 let term: unsafe extern "system" fn(*mut AmfObject) -> AmfResult =
-                    slot(self.component, 19);
+                    slot(self.component, 21);
                 let _ = term(self.component);
                 release(self.component);
             }
@@ -275,8 +288,9 @@ impl Encoder {
         };
         encoder.configure_initial(settings, ten_bit)?;
 
+        // AMFComponentVtbl: Init is slot 19 (AMFPropertyStorageEx has 6 methods: slots 13..=18).
         let init_comp: unsafe extern "system" fn(*mut AmfObject, i32, i32, i32) -> AmfResult =
-            unsafe { slot(encoder.component, 17) };
+            unsafe { slot(encoder.component, 19) };
         let res = unsafe {
             init_comp(
                 encoder.component,
@@ -296,12 +310,12 @@ impl Encoder {
         let rate = AmfVariant::rate(settings.numerator.max(1), settings.denominator.max(1));
         let full_range = settings.color.range == 2;
         let color_profile: i64 = match (settings.color.matrix, full_range) {
-            (1, false) => 1, // 709 limited
-            (1, true) => 4,  // 709 full
-            (9, false) => 2, // 2020 limited
-            (9, true) => 5,  // 2020 full
-            (_, true) => 3,  // 601 full
-            _ => 0,          // 601 limited
+            (1, false) => 1, // 709 limited (AMF_VIDEO_CONVERTER_COLOR_PROFILE_709)
+            (1, true) => 7,  // 709 full (AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709)
+            (9, false) => 2, // 2020 limited (AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020)
+            (9, true) => 8,  // 2020 full (AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_2020)
+            (_, true) => 3,  // 601 full (AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_601)
+            _ => 0,          // 601 limited (AMF_VIDEO_CONVERTER_COLOR_PROFILE_601)
         };
 
         unsafe {
@@ -371,6 +385,12 @@ impl Encoder {
                             AmfVariant::int64(i64::from(settings.refs)),
                         );
                     }
+                    let _ = set_prop(
+                        c,
+                        &wide("HevcInputFullRangeColor"),
+                        AmfVariant::bool(full_range),
+                    );
+                    let _ = set_prop(c, &wide("HevcNominalRange"), AmfVariant::bool(full_range));
                     let _ = set_prop(c, &wide("HevcInColorProfile"), AmfVariant::int64(color_profile));
                     let _ = set_prop(c, &wide("HevcOutColorProfile"), AmfVariant::int64(color_profile));
                     let _ = set_prop(
@@ -505,6 +525,8 @@ impl Encoder {
                 match self.codec {
                     0 => {
                         let _ = set_prop(surface, &wide("ForcePictureType"), AmfVariant::int64(2));
+                        let _ = set_prop(surface, &wide("InsertSPS"), AmfVariant::bool(true));
+                        let _ = set_prop(surface, &wide("InsertPPS"), AmfVariant::bool(true));
                     }
                     1 => {
                         let _ = set_prop(
@@ -529,10 +551,11 @@ impl Encoder {
             }
         }
 
+        // AMFComponentVtbl: SubmitInput is slot 24, QueryOutput is slot 25.
         let submit: unsafe extern "system" fn(*mut AmfObject, *mut AmfObject) -> AmfResult =
-            unsafe { slot(self.component, 22) };
+            unsafe { slot(self.component, 24) };
         let query: unsafe extern "system" fn(*mut AmfObject, *mut *mut AmfObject) -> AmfResult =
-            unsafe { slot(self.component, 23) };
+            unsafe { slot(self.component, 25) };
 
         let mut submitted = false;
         let deadline = Instant::now() + Duration::from_millis(500);
@@ -600,7 +623,7 @@ impl Encoder {
             _ => "Av1OutputFrameType",
         };
         let is_key = unsafe { get_prop(output_data, &wide(out_type_key)) }
-            .is_some_and(|v| unsafe { v.value.int64_value } == 0);
+            .is_some_and(|v| v.variant_type == AMF_VARIANT_INT64 && unsafe { v.value.int64_value } == 0);
         if is_key {
             self.last_idr_frame = frame;
             self.has_idr = true;

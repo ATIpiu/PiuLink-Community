@@ -597,7 +597,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
         )?,
     };
     let mut encoder = NativeEncoder::open(&surface, &settings, use_amf)?;
-    if adaptive {
+    if adaptive && !use_amf {
         ensure!(
             encoder.set_rate(RateChange::Enable),
             "restore adaptive encoder mode"
