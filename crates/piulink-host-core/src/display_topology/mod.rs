@@ -38,14 +38,16 @@ pub use selection::{
     activate_virtual_display_keeping_physical, active_monitor_friendly_names,
     active_session_output_keys, apply_display_selection, disable_display,
     has_available_mttvdd_target, has_available_virtual_target, has_known_physical_display,
-    plan_disable_display, restore_available_physical_displays, select_physical_target,
+    plan_disable_display, restore_available_physical_displays,
+    restore_available_physical_displays_with_primary, select_physical_target,
     validate_selection_request, windows_name_for_monitor_path,
 };
 pub use super_screen::{
     enter_super_screen, enter_super_screen_with_preexisting, exit_super_screen,
     finalize_physical_return, prepare_physical_return, prepare_physical_return_ex,
     should_teardown_virtual_on_super_screen_exit, snapshot_physical_recovery_if_missing,
-    teardown_virtual_display,
+    snapshot_super_screen_recovery_if_missing, teardown_virtual_display,
+    teardown_virtual_display_with_primary,
 };
 pub use types::{
     DesktopModeSnapshot, DisplayScaleInfo, DisplaySelectionOutcome, DisplaySelectionRequest,

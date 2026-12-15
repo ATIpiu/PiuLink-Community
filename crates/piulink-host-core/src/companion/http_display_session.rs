@@ -493,6 +493,12 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 *ctx.super_screen_virtual_preexisting
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = virtual_was_preexisting;
+                // Snapshot the clean physical desktop (primary monitor, DPI scales, modes,
+                // windows) BEFORE enabling MttVDD so PnP arrival cannot pollute the baseline.
+                crate::display_topology::snapshot_super_screen_recovery_if_missing(
+                    ctx.recovery.as_ref(),
+                    Some(virtual_was_preexisting),
+                );
                 let hold_active = peer_fp.is_some_and(|fp| {
                     crate::stream_admin::live_topology_hold(host_fp, &cmd.session_id, fp, 7000)
                         .is_ok()
@@ -762,7 +768,11 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                 // Detach virtual path from CCD synchronously so the HTTP response
                                 // immediately reflects physical-only displays, then disable the PnP
                                 // virtual display driver and settle saved modes asynchronously.
-                                let _ = crate::display_topology::restore_available_physical_displays();
+                                let _ = crate::display_topology::restore_available_physical_displays_with_primary(
+                                    pending_before_exit
+                                        .as_ref()
+                                        .and_then(|e| e.primary_monitor_path.as_deref()),
+                                );
                             }
                         }
                         let bg_host_fp = ctx.host_fingerprint.clone();

@@ -10,11 +10,13 @@ const DISPLAYCONFIG_PATH_ACTIVE: u32 = 1;
 const DISPLAYCONFIG_PATH_MODE_IDX_INVALID: u32 = u32::MAX;
 const DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE: u32 = 1;
 
+const SDC_TOPOLOGY_SUPPLIED: u32 = 0x10;
 const SDC_USE_SUPPLIED_DISPLAY_CONFIG: u32 = 0x20;
 const SDC_VALIDATE: u32 = 0x40;
 const SDC_APPLY: u32 = 0x80;
 const SDC_NO_OPTIMIZATION: u32 = 0x100;
 const SDC_ALLOW_CHANGES: u32 = 0x400;
+const SDC_ALLOW_PATH_ORDER_CHANGES: u32 = 0x2000;
 
 const DEVICE_INFO_GET_SOURCE_NAME: u32 = 1;
 const DEVICE_INFO_GET_TARGET_NAME: u32 = 2;
@@ -744,13 +746,54 @@ pub fn has_inactive_available_physical_target_impl() -> bool {
 }
 
 pub fn restore_available_physical_displays_impl() -> bool {
+    restore_available_physical_displays_with_primary_impl(None)
+}
+
+/// Restores all available physical displays while detaching any virtual display.
+///
+/// Strategy (generic for all Windows multi-monitor setups):
+/// 1. Order candidate physical paths so `preferred_primary_path` (if provided) is
+///    placed FIRST (`route[0]`), instead of raw GPU `source.id = 0` order.
+/// 2. Prefer `SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES` FIRST so Windows
+///    loads the user's exact saved primary monitor, relative layout, resolutions, and
+///    per-monitor DPI scales from its persistent CCD database without synthesizing a
+///    fresh `route[0]`-at-`(0,0)` layout or overwriting the CCD database.
+/// 3. Fall back to `SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES` (without
+///    `SDC_NO_OPTIMIZATION`) only if Windows' CCD database does not have an entry for
+///    this monitor combination; because `route[0]` is already the preferred primary,
+///    even the fallback avoids promoting a secondary monitor to `(0, 0)`.
+pub(super) fn prioritize_primary_paths<T, F>(
+    items: &mut [T],
+    preferred_primary_path: Option<&str>,
+    mut get_path: F,
+) where
+    F: FnMut(&T) -> String,
+{
+    let Some(pref) = preferred_primary_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    items.sort_by_key(|item| {
+        if get_path(item).eq_ignore_ascii_case(pref) {
+            0u8
+        } else {
+            1u8
+        }
+    });
+}
+
+pub fn restore_available_physical_displays_with_primary_impl(
+    preferred_primary_path: Option<&str>,
+) -> bool {
     let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
         .map(|(paths, _)| paths)
         .unwrap_or_default();
     let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
         return false;
     };
-    let physical: Vec<PathInfo> = all_paths
+    let mut physical: Vec<PathInfo> = all_paths
         .into_iter()
         .filter(|p| p.target.target_available != 0 && is_known_physical_path(p))
         .collect();
@@ -778,7 +821,13 @@ pub fn restore_available_physical_displays_impl() -> bool {
         }
     }
 
-    // Group by target device path, preferring already-active routes and unique sources.
+    // Place the saved primary physical monitor first so route[0] is never blindly
+    // GPU source 0 (which may be a secondary monitor).
+    prioritize_primary_paths(&mut physical, preferred_primary_path, |p| {
+        get_target_names(p).1
+    });
+
+    // Group by target device path, assigning unique sources.
     let mut route: Vec<PathInfo> = Vec::new();
     let mut seen_targets: Vec<String> = Vec::new();
     let mut used_sources: Vec<(u32, i32, u32)> = Vec::new();
@@ -802,6 +851,44 @@ pub fn restore_available_physical_displays_impl() -> bool {
     if route.is_empty() {
         return false;
     }
+
+    let verify_physical_only_active = || {
+        read_topology(QDC_ONLY_ACTIVE_PATHS)
+            .map(|(actual_paths, _)| {
+                !actual_paths.is_empty()
+                    && actual_paths.iter().any(is_known_physical_path)
+                    && actual_paths.iter().all(|p| !is_virtual_path(p))
+            })
+            .unwrap_or(false)
+    };
+
+    // 1. Prefer Windows CCD database lookup for this exact physical monitor set:
+    //    preserves the user's saved primary monitor, positions, resolutions, and DPI.
+    let db_val = unsafe {
+        SetDisplayConfig(
+            route.len() as u32,
+            route.as_ptr(),
+            0,
+            std::ptr::null(),
+            SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES | SDC_VALIDATE,
+        )
+    };
+    if db_val == 0 {
+        let db_app = unsafe {
+            SetDisplayConfig(
+                route.len() as u32,
+                route.as_ptr(),
+                0,
+                std::ptr::null(),
+                SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES | SDC_APPLY,
+            )
+        };
+        if db_app == 0 && verify_physical_only_active() {
+            return true;
+        }
+    }
+
+    // 2. Fallback when Windows has no saved CCD database entry for this monitor set.
     let val = unsafe {
         SetDisplayConfig(
             route.len() as u32,
@@ -818,21 +905,11 @@ pub fn restore_available_physical_displays_impl() -> bool {
                 route.as_ptr(),
                 0,
                 std::ptr::null(),
-                SDC_USE_SUPPLIED_DISPLAY_CONFIG
-                    | SDC_APPLY
-                    | SDC_NO_OPTIMIZATION
-                    | SDC_ALLOW_CHANGES,
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_ALLOW_CHANGES,
             )
         };
-        if app == 0 {
-            if let Some((actual_paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) {
-                if !actual_paths.is_empty()
-                    && actual_paths.iter().any(is_known_physical_path)
-                    && actual_paths.iter().all(|p| !is_virtual_path(p))
-                {
-                    return true;
-                }
-            }
+        if app == 0 && verify_physical_only_active() {
+            return true;
         }
     }
     false
@@ -1070,4 +1147,9 @@ pub(super) fn make_test_mode(info_type: u32, x: i32, y: i32) -> ModeInfo {
         set_source_mode_position(&mut m, x, y);
     }
     m
+}
+
+#[cfg(test)]
+pub(super) fn database_restore_flags() -> u32 {
+    SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES
 }

@@ -40,6 +40,70 @@ pub fn enter_super_screen(
     enter_super_screen_with_preexisting(width, height, fps, scale_percent, journal, None)
 }
 
+/// Snapshots the clean pre-Super-Screen physical display topology (primary monitor hardware path,
+/// per-monitor DPI scales, resolutions/refresh rates, and window placements) into `journal` if
+/// no pending recovery entry exists yet.
+///
+/// Must be called BEFORE enabling MttVDD or mutating Windows CCD topology so PnP device arrival
+/// cannot pollute the recorded baseline.
+pub fn snapshot_super_screen_recovery_if_missing(
+    journal: Option<&DisplayRecoveryJournal>,
+    virtual_was_preexisting_override: Option<bool>,
+) {
+    let Some(j) = journal else {
+        return;
+    };
+    if j.load_pending().is_some() {
+        return;
+    }
+    let displays_before = enumerate_displays();
+    let vdd_before = inspect_vdd(None);
+    let virtual_was_preexisting = virtual_was_preexisting_override
+        .unwrap_or_else(|| detect_active_virtual_display(&displays_before));
+    let mut physical_displays_sorted: Vec<&CompanionDisplay> =
+        displays_before.iter().filter(|d| !d.is_virtual).collect();
+    physical_displays_sorted.sort_by_key(|d| !d.is_primary);
+    let physical: Vec<String> = physical_displays_sorted
+        .iter()
+        .map(|d| d.windows_name.clone())
+        .collect();
+    let placements = capture_window_placements();
+    let scales: Vec<(String, u32)> = displays_before
+        .iter()
+        .filter(|d| !d.is_virtual && !d.windows_name.is_empty())
+        .filter_map(|d| {
+            get_display_scale(&d.windows_name).map(|s| (d.windows_name.clone(), s.current_percent))
+        })
+        .collect();
+    #[cfg(windows)]
+    let (primary_monitor_path, monitor_scales) = {
+        let primary_win = physical_displays_sorted
+            .iter()
+            .find(|d| d.is_primary)
+            .map(|d| d.windows_name.as_str());
+        win32_dc::capture_hardware_monitor_scales_impl(primary_win)
+    };
+    #[cfg(not(windows))]
+    let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
+        (None, Vec::new());
+    let monitor_modes = capture_physical_monitor_modes(&displays_before);
+    let _ = j.begin_session_with_hardware_details(
+        physical,
+        true,
+        placements,
+        if vdd_before.installed || virtual_was_preexisting {
+            Some(virtual_was_preexisting)
+        } else {
+            None
+        },
+        scales,
+        true,
+        primary_monitor_path,
+        monitor_scales,
+        monitor_modes,
+    );
+}
+
 /// Same as [`enter_super_screen`], with an optional pre-captured `virtual_was_preexisting` flag
 /// measured before the caller enabled any virtual display.
 pub fn enter_super_screen_with_preexisting(
@@ -66,55 +130,8 @@ pub fn enter_super_screen_with_preexisting(
         }
     }
 
-    let displays_before = enumerate_displays();
     let vdd_before = inspect_vdd(None);
-    let virtual_was_preexisting = virtual_was_preexisting_override
-        .unwrap_or_else(|| detect_active_virtual_display(&displays_before));
-
-    if let Some(j) = journal {
-        if j.load_pending().is_none() {
-            let mut physical_displays_sorted: Vec<&CompanionDisplay> =
-                displays_before.iter().filter(|d| !d.is_virtual).collect();
-            physical_displays_sorted.sort_by_key(|d| !d.is_primary);
-            let physical: Vec<String> = physical_displays_sorted
-                .iter()
-                .map(|d| d.windows_name.clone())
-                .collect();
-            let placements = capture_window_placements();
-            let scales: Vec<(String, u32)> = displays_before
-                .iter()
-                .filter(|d| !d.is_virtual && !d.windows_name.is_empty())
-                .filter_map(|d| get_display_scale(&d.windows_name).map(|s| (d.windows_name.clone(), s.current_percent)))
-                .collect();
-            #[cfg(windows)]
-            let (primary_monitor_path, monitor_scales) = {
-                let primary_win = physical_displays_sorted
-                    .iter()
-                    .find(|d| d.is_primary)
-                    .map(|d| d.windows_name.as_str());
-                win32_dc::capture_hardware_monitor_scales_impl(primary_win)
-            };
-            #[cfg(not(windows))]
-            let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
-                (None, Vec::new());
-            let monitor_modes = capture_physical_monitor_modes(&displays_before);
-            let _ = j.begin_session_with_hardware_details(
-                physical,
-                true,
-                placements,
-                if vdd_before.installed || virtual_was_preexisting {
-                    Some(virtual_was_preexisting)
-                } else {
-                    None
-                },
-                scales,
-                true,
-                primary_monitor_path,
-                monitor_scales,
-                monitor_modes,
-            );
-        }
-    }
+    snapshot_super_screen_recovery_if_missing(journal, virtual_was_preexisting_override);
 
     let _ = ensure_vdd_curated_settings();
     if let (Some(w), Some(h)) = (width, height) {
@@ -231,8 +248,11 @@ pub fn prepare_physical_return_ex(
     detach_virtual_now: bool,
 ) -> Result<SuperScreenOutcome> {
     let pending = journal.and_then(|j| j.load_pending());
+    let preferred_primary_path = pending
+        .as_ref()
+        .and_then(|e| e.primary_monitor_path.as_deref());
     if detach_virtual_now {
-        let _ = restore_available_physical_displays();
+        let _ = restore_available_physical_displays_with_primary(preferred_primary_path);
     } else {
         let _ = activate_physical_displays_keeping_virtual();
     }
@@ -317,17 +337,24 @@ pub fn prepare_physical_return_ex(
 /// `MTTVirtualDisplayPipe` `SETDISPLAYCOUNT 0` without UAC, or `pnputil`), ONLY when at
 /// least one physical display is confirmed active.
 pub fn teardown_virtual_display(host_fp: Option<&str>) -> bool {
+    teardown_virtual_display_with_primary(host_fp, None)
+}
+
+pub fn teardown_virtual_display_with_primary(
+    host_fp: Option<&str>,
+    preferred_primary_path: Option<&str>,
+) -> bool {
     #[cfg(windows)]
     {
         if !has_known_physical_display() && !enumerate_displays().iter().any(|d| !d.is_virtual) {
             return false;
         }
         // Remove virtual path(s) from CCD topology while keeping all physical displays active.
-        let _ = restore_available_physical_displays();
+        let _ = restore_available_physical_displays_with_primary(preferred_primary_path);
         disable_mttvdd_cleanly(host_fp);
         std::thread::sleep(std::time::Duration::from_millis(120));
         if enumerate_displays().iter().any(|d| d.is_virtual) {
-            let _ = restore_available_physical_displays();
+            let _ = restore_available_physical_displays_with_primary(preferred_primary_path);
             std::thread::sleep(std::time::Duration::from_millis(120));
         }
         !has_available_mttvdd_target()
@@ -335,7 +362,7 @@ pub fn teardown_virtual_display(host_fp: Option<&str>) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = host_fp;
+        let _ = (host_fp, preferred_primary_path);
         true
     }
 }
@@ -412,7 +439,10 @@ pub fn finalize_physical_return(
     journal: Option<&DisplayRecoveryJournal>,
 ) {
     if teardown_virtual {
-        let _ = teardown_virtual_display(host_fp);
+        let _ = teardown_virtual_display_with_primary(
+            host_fp,
+            pending.and_then(|e| e.primary_monitor_path.as_deref()),
+        );
         // Allow Windows PnP/CCD to finish settling after virtual display removal before
         // restoring saved physical resolutions, primary monitor, and DPI scales.
         std::thread::sleep(std::time::Duration::from_millis(350));

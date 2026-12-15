@@ -295,12 +295,19 @@ pub fn has_available_mttvdd_target() -> bool {
 }
 
 pub fn restore_available_physical_displays() -> bool {
+    restore_available_physical_displays_with_primary(None)
+}
+
+pub fn restore_available_physical_displays_with_primary(
+    preferred_primary_path: Option<&str>,
+) -> bool {
     #[cfg(windows)]
     {
-        win32_dc::restore_available_physical_displays_impl()
+        win32_dc::restore_available_physical_displays_with_primary_impl(preferred_primary_path)
     }
     #[cfg(not(windows))]
     {
+        let _ = preferred_primary_path;
         false
     }
 }

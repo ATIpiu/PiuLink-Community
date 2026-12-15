@@ -389,11 +389,12 @@ pub(crate) fn detect_active_virtual_display(displays: &[CompanionDisplay]) -> bo
 pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usize, bool) {
     #[cfg(windows)]
     {
+        let preferred_primary = entry.primary_monitor_path.as_deref();
         let ensure_physical_online = || {
             if entry.virtual_was_preexisting {
                 let _ = activate_physical_displays_keeping_virtual();
             } else {
-                let _ = restore_available_physical_displays();
+                let _ = restore_available_physical_displays_with_primary(preferred_primary);
             }
         };
 
@@ -564,14 +565,16 @@ pub(super) fn disable_mttvdd_cleanly(host_fp: Option<&str>) {
 pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> (usize, bool) {
     #[cfg(windows)]
     {
-        let mut physical_restored = restore_available_physical_displays();
+        let preferred_primary = entry.primary_monitor_path.as_deref();
+        let mut physical_restored =
+            restore_available_physical_displays_with_primary(preferred_primary);
         // Wait briefly for sleeping DisplayPort monitors to wake before checking whether a
         // physical display is online (avoids skipping VDD teardown when all physical monitors
         // are waking up from Super Screen).
         if !has_known_physical_display() {
             for _ in 0..12 {
                 std::thread::sleep(std::time::Duration::from_millis(250));
-                if restore_available_physical_displays() {
+                if restore_available_physical_displays_with_primary(preferred_primary) {
                     physical_restored = true;
                 }
                 if has_known_physical_display() {
@@ -586,7 +589,7 @@ pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> (usize, bool)
             std::thread::sleep(std::time::Duration::from_millis(600));
             // Ensure no virtual path remains attached to the active desktop if pnputil lacked elevation.
             if enumerate_displays().iter().any(|d| d.is_virtual) {
-                if restore_available_physical_displays() {
+                if restore_available_physical_displays_with_primary(preferred_primary) {
                     physical_restored = true;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(250));

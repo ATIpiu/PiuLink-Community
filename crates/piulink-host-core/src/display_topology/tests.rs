@@ -515,3 +515,27 @@ fn restore_helpers_cover_monitor_modes_vdd_teardown_and_late_settle() {
     });
     assert!(detect_active_virtual_display(&with_virt));
 }
+
+#[cfg(windows)]
+#[test]
+fn physical_restore_prioritizes_saved_primary_and_uses_safe_ccd_database_flags() {
+    let mut routes = vec![
+        ("source0", r"\\?\DISPLAY#SEC2K#1"),
+        ("source1", r"\\?\DISPLAY#PRI4K#2"),
+        ("source2", r"\\?\DISPLAY#THIRD#3"),
+    ];
+    win32_dc::prioritize_primary_paths(&mut routes, Some(r"\\?\display#pri4k#2"), |item| {
+        item.1.to_string()
+    });
+    assert_eq!(routes[0].0, "source1");
+    assert_eq!(routes[1].0, "source0");
+    assert_eq!(routes[2].0, "source2");
+
+    // Verify Win32 CCD database lookup flags:
+    // SDC_TOPOLOGY_SUPPLIED (0x0010) | SDC_ALLOW_PATH_ORDER_CHANGES (0x2000),
+    // and strictly NEVER SDC_SAVE_TO_DATABASE (0x0200) or SDC_FORCE_MODE_ENUMERATION (0x1000).
+    let flags = win32_dc::database_restore_flags();
+    assert_eq!(flags, 0x0010 | 0x2000);
+    assert_eq!(flags & 0x0200, 0);
+    assert_eq!(flags & 0x1000, 0);
+}
