@@ -3031,9 +3031,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
         float px = streamView.getX() + streamView.getWidth() * streamView.getScaleX() * touchPointerX;
         float py = streamView.getY() + streamView.getHeight() * streamView.getScaleY() * touchPointerY;
-        if (hostCursorShape != 0 && hostCursorShape != 2) {
-            float sx = touchCursor.getScaleX();
-            float sy = touchCursor.getScaleY();
+        float sx = touchCursor.getScaleX();
+        float sy = touchCursor.getScaleY();
+        if (hostCursorShape == 2) {
+            // Align the pointing-hand fingertip (8.5, 2.0 on 24x24 canvas) with the pointer hotspot.
+            px -= (touchCursor.getWidth() * sx) * (8.5f / 24f);
+            py -= (touchCursor.getHeight() * sy) * (2.0f / 24f);
+        } else if (hostCursorShape != 0) {
             px -= (touchCursor.getWidth() * sx) * 0.5f;
             py -= (touchCursor.getHeight() * sy) * 0.5f;
         }
@@ -3068,103 +3072,225 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     private android.graphics.drawable.Drawable createTouchCursorDrawable(final int shape) {
         return new android.graphics.drawable.Drawable() {
-            private final android.graphics.Paint outline = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-            private final android.graphics.Paint fill = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Paint fillPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Paint strokePaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Paint detailPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Path path = new android.graphics.Path();
             {
-                outline.setColor(0xFF101418);
-                outline.setStyle(android.graphics.Paint.Style.STROKE);
-                outline.setStrokeCap(android.graphics.Paint.Cap.ROUND);
-                outline.setStrokeJoin(android.graphics.Paint.Join.ROUND);
-                fill.setColor(0xFFFFFFFF);
-                fill.setStyle(android.graphics.Paint.Style.STROKE);
-                fill.setStrokeCap(android.graphics.Paint.Cap.ROUND);
-                fill.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+                fillPaint.setColor(0xFFFFFFFF);
+                fillPaint.setStyle(android.graphics.Paint.Style.FILL);
+                strokePaint.setColor(0xFF1A1D22);
+                strokePaint.setStyle(android.graphics.Paint.Style.STROKE);
+                strokePaint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                strokePaint.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+                detailPaint.setColor(0xFF1A1D22);
+                detailPaint.setStyle(android.graphics.Paint.Style.STROKE);
+                detailPaint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                detailPaint.setStrokeJoin(android.graphics.Paint.Join.ROUND);
             }
 
-            private void drawDoubleArrow(android.graphics.Canvas c, float cx, float cy, float dx, float dy, float head, android.graphics.Paint p) {
-                float x1 = cx - dx, y1 = cy - dy;
-                float x2 = cx + dx, y2 = cy + dy;
-                c.drawLine(x1, y1, x2, y2, p);
-                float len = (float) Math.hypot(dx, dy);
-                if (len < 1e-3f) return;
-                float ux = dx / len, uy = dy / len;
-                float px = -uy, py = ux;
-                c.drawLine(x1, y1, x1 + (ux + px) * head, y1 + (uy + py) * head, p);
-                c.drawLine(x1, y1, x1 + (ux - px) * head, y1 + (uy - py) * head, p);
-                c.drawLine(x2, y2, x2 - (ux + px) * head, y2 - (uy + py) * head, p);
-                c.drawLine(x2, y2, x2 - (ux - px) * head, y2 - (uy - py) * head, p);
+            private void drawFilledAndStroked(android.graphics.Canvas c, android.graphics.Path p) {
+                c.drawPath(p, fillPaint);
+                c.drawPath(p, strokePaint);
             }
 
-            private void drawShape(android.graphics.Canvas c, float w, float h, android.graphics.Paint p) {
-                float cx = w * 0.5f, cy = h * 0.5f;
-                float r = Math.min(w, h) * 0.38f;
-                float head = Math.min(w, h) * 0.18f;
-                switch (shape) {
-                    case 1: // I-beam
-                        c.drawLine(cx, cy - r, cx, cy + r, p);
-                        c.drawLine(cx - r * 0.45f, cy - r, cx + r * 0.45f, cy - r, p);
-                        c.drawLine(cx - r * 0.45f, cy + r, cx + r * 0.45f, cy + r, p);
-                        break;
-                    case 2: // Hand pointer
-                        c.drawLine(w * 0.35f, h * 0.14f, w * 0.35f, h * 0.62f, p);
-                        c.drawCircle(w * 0.46f, h * 0.60f, r * 0.55f, p);
-                        break;
-                    case 3: // SizeNS
-                        drawDoubleArrow(c, cx, cy, 0f, r, head, p);
-                        break;
-                    case 4: // SizeWE
-                        drawDoubleArrow(c, cx, cy, r, 0f, head, p);
-                        break;
-                    case 5: // SizeNWSE
-                        drawDoubleArrow(c, cx, cy, r * 0.78f, r * 0.78f, head, p);
-                        break;
-                    case 6: // SizeNESW
-                        drawDoubleArrow(c, cx, cy, -r * 0.78f, r * 0.78f, head, p);
-                        break;
-                    case 7: // SizeAll
-                        drawDoubleArrow(c, cx, cy, 0f, r, head * 0.85f, p);
-                        drawDoubleArrow(c, cx, cy, r, 0f, head * 0.85f, p);
-                        break;
-                    case 8:
-                    case 9: // Wait
-                        c.drawCircle(cx, cy, r * 0.75f, p);
-                        c.drawLine(cx, cy, cx, cy - r * 0.45f, p);
-                        c.drawLine(cx, cy, cx + r * 0.35f, cy + r * 0.15f, p);
-                        break;
-                    case 10: // Crosshair
-                        c.drawLine(cx, cy - r, cx, cy + r, p);
-                        c.drawLine(cx - r, cy, cx + r, cy, p);
-                        break;
-                    case 11: // No / Forbidden
-                        c.drawCircle(cx, cy, r * 0.75f, p);
-                        c.drawLine(cx - r * 0.5f, cy - r * 0.5f, cx + r * 0.5f, cy + r * 0.5f, p);
-                        break;
-                    case 12: // Help
-                        c.drawCircle(cx, cy, r * 0.75f, p);
-                        c.drawLine(cx, cy - r * 0.3f, cx, cy + r * 0.15f, p);
-                        c.drawPoint(cx, cy + r * 0.42f, p);
-                        break;
-                    default:
-                        c.drawLine(cx, cy - r, cx, cy + r, p);
-                        break;
-                }
+            private void buildDoubleArrowPath(android.graphics.Path p, float halfLen, float shaftHalf, float headLen, float headHalf) {
+                p.reset();
+                float neck = halfLen - headLen;
+                p.moveTo(0f, -halfLen);
+                p.lineTo(headHalf, -neck);
+                p.lineTo(shaftHalf, -neck);
+                p.lineTo(shaftHalf, neck);
+                p.lineTo(headHalf, neck);
+                p.lineTo(0f, halfLen);
+                p.lineTo(-headHalf, neck);
+                p.lineTo(-shaftHalf, neck);
+                p.lineTo(-shaftHalf, -neck);
+                p.lineTo(-headHalf, -neck);
+                p.close();
+            }
+
+            private void drawRotatedDoubleArrow(android.graphics.Canvas c, float deg) {
+                c.save();
+                c.translate(12f, 12f);
+                c.rotate(deg);
+                buildDoubleArrowPath(path, 9.8f, 1.35f, 4.0f, 3.6f);
+                drawFilledAndStroked(c, path);
+                c.restore();
+            }
+
+            private void drawPointingHand(android.graphics.Canvas c) {
+                // Crisp OS-style pointing hand silhouette on 24x24 grid; fingertip hotspot at (8.5, 2.0).
+                path.reset();
+                // Index finger (left side up to rounded tip, then right side down)
+                path.moveTo(7.1f, 12.2f);
+                path.lineTo(7.1f, 3.4f);
+                path.cubicTo(7.1f, 1.9f, 9.9f, 1.9f, 9.9f, 3.4f);
+                path.lineTo(9.9f, 9.6f);
+                // Middle finger hump
+                path.cubicTo(10.3f, 8.6f, 12.6f, 8.6f, 12.8f, 9.8f);
+                path.lineTo(12.8f, 10.6f);
+                // Ring finger hump
+                path.cubicTo(13.2f, 9.5f, 15.5f, 9.6f, 15.7f, 10.9f);
+                path.lineTo(15.7f, 11.7f);
+                // Pinky finger hump
+                path.cubicTo(16.2f, 10.8f, 18.2f, 11.1f, 18.2f, 12.5f);
+                // Right palm down to wrist
+                path.lineTo(18.2f, 16.0f);
+                path.cubicTo(18.2f, 19.2f, 16.4f, 21.5f, 13.4f, 21.5f);
+                path.lineTo(9.6f, 21.5f);
+                path.cubicTo(7.5f, 21.5f, 6.2f, 20.0f, 5.2f, 18.0f);
+                // Thumb sticking out to left-up
+                path.lineTo(3.2f, 14.2f);
+                path.cubicTo(2.4f, 12.7f, 4.3f, 11.4f, 5.5f, 12.6f);
+                path.lineTo(7.1f, 14.0f);
+                path.close();
+                drawFilledAndStroked(c, path);
+                // Subtle finger separation creases
+                detailPaint.setStrokeWidth(1.05f);
+                c.drawLine(10.0f, 11.2f, 10.0f, 14.2f, detailPaint);
+                c.drawLine(12.8f, 11.7f, 12.8f, 14.5f, detailPaint);
+                c.drawLine(15.6f, 12.6f, 15.6f, 14.9f, detailPaint);
+            }
+
+            private void drawIBeam(android.graphics.Canvas c) {
+                path.reset();
+                // Classic serif I-beam silhouette
+                path.moveTo(8.0f, 3.0f);
+                path.lineTo(16.0f, 3.0f);
+                path.lineTo(16.0f, 5.1f);
+                path.lineTo(13.1f, 5.6f);
+                path.lineTo(13.1f, 18.4f);
+                path.lineTo(16.0f, 18.9f);
+                path.lineTo(16.0f, 21.0f);
+                path.lineTo(8.0f, 21.0f);
+                path.lineTo(8.0f, 18.9f);
+                path.lineTo(10.9f, 18.4f);
+                path.lineTo(10.9f, 5.6f);
+                path.lineTo(8.0f, 5.1f);
+                path.close();
+                drawFilledAndStroked(c, path);
+            }
+
+            private void drawFourWayMove(android.graphics.Canvas c) {
+                float o = 9.8f, n = 6.2f, s = 1.35f, h = 3.2f;
+                path.reset();
+                path.moveTo(12f, 12f - o);
+                path.lineTo(12f + h, 12f - n);
+                path.lineTo(12f + s, 12f - n);
+                path.lineTo(12f + s, 12f - s);
+                path.lineTo(12f + n, 12f - s);
+                path.lineTo(12f + n, 12f - h);
+                path.lineTo(12f + o, 12f);
+                path.lineTo(12f + n, 12f + h);
+                path.lineTo(12f + n, 12f + s);
+                path.lineTo(12f + s, 12f + s);
+                path.lineTo(12f + s, 12f + n);
+                path.lineTo(12f + h, 12f + n);
+                path.lineTo(12f, 12f + o);
+                path.lineTo(12f - h, 12f + n);
+                path.lineTo(12f - s, 12f + n);
+                path.lineTo(12f - s, 12f + s);
+                path.lineTo(12f - n, 12f + s);
+                path.lineTo(12f - n, 12f + h);
+                path.lineTo(12f - o, 12f);
+                path.lineTo(12f - n, 12f - h);
+                path.lineTo(12f - n, 12f - s);
+                path.lineTo(12f - s, 12f - s);
+                path.lineTo(12f - s, 12f - n);
+                path.lineTo(12f - h, 12f - n);
+                path.close();
+                drawFilledAndStroked(c, path);
             }
 
             @Override
             public void draw(android.graphics.Canvas canvas) {
                 android.graphics.Rect b = getBounds();
                 float w = b.width(), h = b.height();
-                float stroke = Math.max(2f, Math.min(w, h) * 0.11f);
-                outline.setStrokeWidth(stroke * 2.1f);
-                fill.setStrokeWidth(stroke);
-                drawShape(canvas, w, h, outline);
-                drawShape(canvas, w, h, fill);
+                if (w <= 0f || h <= 0f) return;
+                float scale = Math.min(w, h) / 24f;
+                canvas.save();
+                canvas.translate((w - 24f * scale) * 0.5f, (h - 24f * scale) * 0.5f);
+                canvas.scale(scale, scale);
+                strokePaint.setStrokeWidth(1.35f);
+                switch (shape) {
+                    case 1: // I-beam
+                        drawIBeam(canvas);
+                        break;
+                    case 2: // Pointing hand
+                        drawPointingHand(canvas);
+                        break;
+                    case 3: // SizeNS
+                        drawRotatedDoubleArrow(canvas, 0f);
+                        break;
+                    case 4: // SizeWE
+                        drawRotatedDoubleArrow(canvas, 90f);
+                        break;
+                    case 5: // SizeNWSE
+                        drawRotatedDoubleArrow(canvas, -45f);
+                        break;
+                    case 6: // SizeNESW
+                        drawRotatedDoubleArrow(canvas, 45f);
+                        break;
+                    case 7: // SizeAll / Move
+                        drawFourWayMove(canvas);
+                        break;
+                    case 8:
+                    case 9: // Wait
+                        canvas.drawCircle(12f, 12f, 7.6f, fillPaint);
+                        canvas.drawCircle(12f, 12f, 7.6f, strokePaint);
+                        detailPaint.setStrokeWidth(1.6f);
+                        canvas.drawLine(12f, 12f, 12f, 7.2f, detailPaint);
+                        canvas.drawLine(12f, 12f, 15.6f, 13.6f, detailPaint);
+                        break;
+                    case 10: // Crosshair
+                        strokePaint.setStrokeWidth(3.2f);
+                        canvas.drawLine(12f, 3.0f, 12f, 9.2f, strokePaint);
+                        canvas.drawLine(12f, 14.8f, 12f, 21.0f, strokePaint);
+                        canvas.drawLine(3.0f, 12f, 9.2f, 12f, strokePaint);
+                        canvas.drawLine(14.8f, 12f, 21.0f, 12f, strokePaint);
+                        detailPaint.setColor(0xFFFFFFFF);
+                        detailPaint.setStrokeWidth(1.5f);
+                        canvas.drawLine(12f, 3.0f, 12f, 9.2f, detailPaint);
+                        canvas.drawLine(12f, 14.8f, 12f, 21.0f, detailPaint);
+                        canvas.drawLine(3.0f, 12f, 9.2f, 12f, detailPaint);
+                        canvas.drawLine(14.8f, 12f, 21.0f, 12f, detailPaint);
+                        detailPaint.setColor(0xFF1A1D22);
+                        canvas.drawCircle(12f, 12f, 1.3f, fillPaint);
+                        canvas.drawCircle(12f, 12f, 1.3f, strokePaint);
+                        break;
+                    case 11: // No / Forbidden
+                        canvas.drawCircle(12f, 12f, 7.8f, fillPaint);
+                        strokePaint.setStrokeWidth(1.4f);
+                        canvas.drawCircle(12f, 12f, 7.8f, strokePaint);
+                        detailPaint.setColor(0xFFD93025);
+                        detailPaint.setStrokeWidth(2.1f);
+                        canvas.drawCircle(12f, 12f, 6.1f, detailPaint);
+                        canvas.drawLine(7.7f, 7.7f, 16.3f, 16.3f, detailPaint);
+                        detailPaint.setColor(0xFF1A1D22);
+                        break;
+                    case 12: // Help
+                        canvas.drawCircle(12f, 12f, 7.6f, fillPaint);
+                        canvas.drawCircle(12f, 12f, 7.6f, strokePaint);
+                        detailPaint.setStrokeWidth(1.65f);
+                        path.reset();
+                        path.moveTo(9.8f, 9.8f);
+                        path.cubicTo(9.8f, 7.7f, 14.2f, 7.7f, 14.2f, 9.9f);
+                        path.cubicTo(14.2f, 11.4f, 12.0f, 11.7f, 12.0f, 13.4f);
+                        canvas.drawPath(path, detailPaint);
+                        canvas.drawCircle(12.0f, 16.3f, 0.95f, detailPaint);
+                        break;
+                    default:
+                        drawIBeam(canvas);
+                        break;
+                }
+                canvas.restore();
             }
 
             @Override public int getIntrinsicWidth() { return Math.round(24f * getResources().getDisplayMetrics().density); }
             @Override public int getIntrinsicHeight() { return Math.round(24f * getResources().getDisplayMetrics().density); }
-            @Override public void setAlpha(int alpha) { outline.setAlpha(alpha); fill.setAlpha(alpha); }
-            @Override public void setColorFilter(android.graphics.ColorFilter cf) { outline.setColorFilter(cf); fill.setColorFilter(cf); }
+            @Override public void setAlpha(int alpha) { fillPaint.setAlpha(alpha); strokePaint.setAlpha(alpha); detailPaint.setAlpha(alpha); }
+            @Override public void setColorFilter(android.graphics.ColorFilter cf) { fillPaint.setColorFilter(cf); strokePaint.setColorFilter(cf); detailPaint.setColorFilter(cf); }
             @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
         };
     }

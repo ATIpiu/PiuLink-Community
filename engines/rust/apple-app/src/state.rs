@@ -342,6 +342,8 @@ pub struct AuthorizedDevice {
     pub kind: String,
     pub paired_id: String,
     pub fingerprint: String,
+    #[serde(default)]
+    pub cert_fingerprint: String,
     pub name: String,
     pub enabled: bool,
     pub trusted: bool,

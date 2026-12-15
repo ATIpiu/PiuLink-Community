@@ -3882,7 +3882,7 @@ impl Host {
                 "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>{}</mac>",
                 "<PiuLinkSessionClipboard>{}</PiuLinkSessionClipboard>",
                 "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
-                "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport><MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>{}"
+                "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport><MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC><piulink_control>1</piulink_control>{}"
             ),
             escape(&self.name),
             escape(&self.identity.id),
