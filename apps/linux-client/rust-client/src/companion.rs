@@ -103,6 +103,73 @@ pub fn fetch_companion_displays(
 }
 
 /// Connects to a PiuLink Host Companion server over mTLS (`0x16` TLS ClientHello),
+/// sends HTTP `GET /v1/displays`, and decodes the `CompanionInventory` JSON body.
+pub fn fetch_companion_displays_http_mtls(
+    host: &str,
+    port: u16,
+    identity: &crate::gamestream::ClientIdentity,
+    timeout: Duration,
+) -> Result<CompanionInventory> {
+    let mut tcp = connect_with_timeout(host, port, timeout)?;
+    tcp.set_read_timeout(Some(timeout))?;
+    tcp.set_write_timeout(Some(timeout))?;
+
+    let tls_cfg = identity.rustls_config(None)?;
+    let server_name = rustls::pki_types::ServerName::try_from("piulink.local")
+        .context("create TLS server name")?;
+    let mut conn = rustls::ClientConnection::new(tls_cfg, server_name)
+        .context("init Companion HTTP mTLS connection")?;
+    let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+
+    let req = format!(
+        "GET /v1/displays HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+    );
+    tls.write_all(req.as_bytes())?;
+    tls.flush()?;
+
+    let mut resp = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tls.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                resp.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header_str = String::from_utf8_lossy(&resp[..pos]);
+                    let content_len = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        });
+                    if let Some(len) = content_len {
+                        if resp.len() >= pos + 4 + len {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let pos = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .context("Companion HTTP /v1/displays missing header separator")?;
+    let head = String::from_utf8_lossy(&resp[..pos]);
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        let first_line = head.lines().next().unwrap_or("empty response");
+        bail!("Companion GET /v1/displays rejected: {first_line}");
+    }
+    let raw = String::from_utf8(resp[pos + 4..].to_vec())
+        .context("Companion /v1/displays body is not valid UTF-8")?;
+    CompanionInventory::from_json(&raw)
+}
+
+/// Connects to a PiuLink Host Companion server over mTLS (`0x16` TLS ClientHello),
 /// sends Marker `0x03`, and decodes the 4-byte big-endian length-prefixed `CompanionInventory` JSON.
 pub fn fetch_companion_displays_mtls(
     host: &str,
@@ -146,9 +213,10 @@ pub fn prepare_host_display_select(
     identity: &crate::gamestream::ClientIdentity,
     device_key: &crate::device_access::DeviceKey,
     preferred_display_id: Option<&str>,
+    password: Option<&str>,
     timeout: Duration,
 ) -> Result<Option<String>> {
-    // 1. Obtain a fresh Marker 0x01 launchPermit (auto-authorized for already-paired certs)
+    // 1. Obtain a fresh Marker 0x01 launchPermit (auto-authorized for already-paired certs or password)
     let probe = probe_companion_fingerprint(host, companion_port, timeout)?;
     let access = crate::device_access::exchange_device_access(
         host,
@@ -156,7 +224,7 @@ pub fn prepare_host_display_select(
         &probe.fingerprint,
         identity,
         device_key,
-        None,
+        password,
         None,
         false,
         timeout,
@@ -168,9 +236,16 @@ pub fn prepare_host_display_select(
         return Ok(None);
     };
 
-    // 2. Pick target display from Companion inventory (mTLS 0x03 -> plaintext 0x03 fallback for Windows Host)
-    let inv = fetch_companion_displays_mtls(host, companion_port, identity, timeout)
-        .or_else(|_| fetch_companion_displays(host, companion_port, timeout))?;
+    // 2. Pick target display from Companion inventory (HTTP mTLS GET /v1/displays -> mTLS 0x03 -> plaintext 0x03 fallback)
+    let inv = fetch_companion_displays_http_mtls(host, companion_port, identity, timeout)
+        .or_else(|err| {
+            eprintln!("warn: GET /v1/displays failed on {host}:{companion_port}: {err:#}");
+            fetch_companion_displays_mtls(host, companion_port, identity, timeout)
+        })
+        .or_else(|err| {
+            eprintln!("warn: mTLS 0x03 displays failed on {host}:{companion_port}: {err:#}");
+            fetch_companion_displays(host, companion_port, timeout)
+        })?;
     let chosen = preferred_display_id
         .and_then(|id| inv.displays.iter().find(|d| d.device_id == id))
         .or_else(|| inv.displays.iter().find(|d| d.is_selected && !d.is_virtual))

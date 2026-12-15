@@ -321,6 +321,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             let app_id: u32 = app_id_str.parse()?;
             let mut title = "Desktop".to_string();
             let mut headless_frames: Option<u32> = None;
+            let mut password: Option<String> = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
@@ -331,6 +332,10 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                     "--headless-frames" => {
                         i += 1;
                         headless_frames = Some(next_arg(rest, i, "--headless-frames")?.parse()?);
+                    }
+                    "--password" => {
+                        i += 1;
+                        password = Some(next_arg(rest, i, "--password")?.to_string());
                     }
                     flag => bail!("Unknown launch option: {flag}"),
                 }
@@ -352,6 +357,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                     &identity,
                     &dev_key,
                     prefs.preferred_display_id.as_deref(),
+                    password.as_deref(),
                     Duration::from_secs(10),
                 ) {
                     Ok(id) => id,
@@ -373,7 +379,8 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 None,
                 prepared_id.as_deref(),
                 Duration::from_secs(8),
-            )?;
+            )
+            .map_err(|e| anyhow::anyhow!("negotiate_stream_launch failed for {host}: {e:#}"))?;
             if let Some(frames) = headless_frames {
                 let bin = crate::player::resolve_linux_player_binary()
                     .ok_or_else(|| anyhow::anyhow!("piulink-linux-player binary not found"))?;
@@ -763,6 +770,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 &identity,
                 &dev_key,
                 prefs.preferred_display_id.as_deref(),
+                password.as_deref(),
                 Duration::from_secs(10),
             )?;
 

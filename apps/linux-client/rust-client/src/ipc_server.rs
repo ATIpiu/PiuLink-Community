@@ -562,6 +562,7 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                             &identity,
                             &dev_key,
                             prefs.preferred_display_id.as_deref(),
+                            None,
                             Duration::from_secs(10),
                         )
                         .ok()

@@ -40,6 +40,7 @@ pub struct DisplayInfo {
     pub capture_index: u32,
     pub device_id: String,
     pub name: String,
+    #[serde(default)]
     pub windows_name: String,
     #[serde(default)]
     pub session_output_key: Option<String>,
