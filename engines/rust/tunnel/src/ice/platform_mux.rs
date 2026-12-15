@@ -353,24 +353,24 @@ pub(super) fn first_physical_ipv4() -> Option<Ipv4Addr> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-struct AppleV4Mux {
-    iface_name: String,
-    net: Arc<Net>,
-    sock: tokio::net::UdpSocket,
-    bound_srflx: Option<(SocketAddr, Option<IpAddr>, u16)>,
+pub(super) struct AppleV4Mux {
+    pub(super) iface_name: String,
+    pub(super) net: Arc<Net>,
+    pub(super) sock: tokio::net::UdpSocket,
+    pub(super) bound_srflx: Option<(SocketAddr, Option<IpAddr>, u16)>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-struct AppleV6Mux {
-    iface_name: String,
-    net: Arc<Net>,
-    sock: tokio::net::UdpSocket,
+pub(super) struct AppleV6Mux {
+    pub(super) iface_name: String,
+    pub(super) net: Arc<Net>,
+    pub(super) sock: tokio::net::UdpSocket,
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-struct AppleMuxSetup {
-    v4: Option<AppleV4Mux>,
-    v6: Option<AppleV6Mux>,
+pub(super) struct AppleMuxSetup {
+    pub(super) v4: Option<AppleV4Mux>,
+    pub(super) v6: Option<AppleV6Mux>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
