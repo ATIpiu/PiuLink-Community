@@ -153,7 +153,7 @@ impl Options {
         let mut file_inbox = None;
         let mut microphone_device = None;
         let mut microphone_default_input = false;
-        let mut virtual_displays = false;
+        let mut virtual_displays = true;
         let mut headless_capture = false;
         while let Some(flag) = args.next() {
             match flag.as_str() {
@@ -3218,8 +3218,25 @@ impl Host {
             SessionAction::StreamMode { .. } => {
                 return Ok(error(409, "outputs_changed"));
             }
-            SessionAction::PhysicalMode { width, height, fps, .. }
-            | SessionAction::VirtualMode { width, height, fps, .. } => {
+            SessionAction::PhysicalMode { width, height, fps, .. } => {
+                if !inventory.contains(current.display) {
+                    return Ok(error(409, "outputs_changed"));
+                }
+                // Never mutate the user's physical Mac monitor (e.g. 5K Studio Display) when
+                // a mobile client changes stream resolution; resize only the encoded video stream.
+                let target = SessionDisplay {
+                    width,
+                    height,
+                    fps: fps.unwrap_or(current.fps),
+                    ..current
+                };
+                (
+                    target,
+                    true,
+                    self.sessions.stream_mode(certificate, channel, id, target),
+                )
+            }
+            SessionAction::VirtualMode { width, height, fps, .. } => {
                 if !inventory.contains(current.display) {
                     return Ok(error(409, "outputs_changed"));
                 }

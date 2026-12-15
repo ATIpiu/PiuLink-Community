@@ -544,11 +544,22 @@ final class DisplayInventoryClient {
         JSONObject desktop = response.optJSONObject(desktopField);
         JSONObject actual = desktop == null ? null : desktop.optJSONObject("current");
         JSONObject video = response.optJSONObject("encodedVideo");
-        if (actual == null || !key.equals(desktop.optString("key")) || actual.optInt("width") != requested.width ||
-                actual.optInt("height") != requested.height || actual.optInt("fps") <= 0 || video == null ||
-                video.optInt("width") != requested.width || video.optInt("height") != requested.height)
+        boolean videoMatches = video != null
+                && video.optInt("width") == requested.width
+                && video.optInt("height") == requested.height;
+        boolean desktopMatches = actual != null
+                && actual.optInt("width") == requested.width
+                && actual.optInt("height") == requested.height
+                && actual.optInt("fps") > 0;
+        // Physical macOS displays keep the host's native monitor resolution untouched and resize
+        // only the encoded video stream, so accept confirmed video resize on captureDesktop.
+        if (desktop == null || !key.equals(desktop.optString("key")) || !videoMatches
+                || (!desktopMatches && !"captureDesktop".equals(desktopField)))
             throw new SessionError("outputs_changed");
-        return new Mode(requested.width, requested.height, actual.optInt("fps"));
+        int confirmedFps = desktopMatches
+                ? actual.optInt("fps")
+                : Math.max(1, video.optInt("fps", actual != null ? actual.optInt("fps", 60) : 60));
+        return new Mode(requested.width, requested.height, confirmedFps);
     }
 
     static Mode confirmedSessionSwitchMode(JSONObject response, boolean superScreen) throws SessionError {

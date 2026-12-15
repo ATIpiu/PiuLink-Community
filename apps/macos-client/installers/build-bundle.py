@@ -423,8 +423,10 @@ def main():
                         help="Apple Installer signing identity for productbuild .pkg output (used with --app-store)")
     parser.add_argument("--host-gamepad-profile", type=Path,
                         help="Apple provisioning profile authorizing virtual HID for the Host executable")
-    parser.add_argument("--preview-virtual-displays", action="store_true",
-                        help="include the experimental virtual display helper for direct-distribution builds")
+    parser.add_argument("--preview-virtual-displays", action="store_true", default=True,
+                        help="include the virtual display helper for direct-distribution builds (enabled by default)")
+    parser.add_argument("--no-virtual-displays", action="store_false", dest="preview_virtual_displays",
+                        help="omit the virtual display helper")
     parser.add_argument("--pure-rust", action="store_true",
                         help="package the zero-.NET pure-Rust piulink-mac shell instead of PiuLink.Mac")
     args = parser.parse_args()
