@@ -659,7 +659,21 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn enable_per_monitor_v2_dpi_awareness() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    }
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(-4isize);
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    enable_per_monitor_v2_dpi_awareness();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.first().map(String::as_str) == Some("--cli") {
         #[cfg(windows)]
