@@ -59,7 +59,7 @@ func stunAltPort() int {
 }
 
 const prefix = "/piulink/"
-const lease = 90 * time.Second
+const lease = 300 * time.Second
 const maxRooms = 4096
 
 var credential = regexp.MustCompile("^[0-9a-f]{64}$")
@@ -261,6 +261,6 @@ func main() {
 		}
 	}()
 	server := &http.Server{Addr: "127.0.0.1:5086", Handler: d, ReadTimeout: 4 * time.Second,
-		ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 12 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 4096}
+		ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 4096}
 	log.Fatal(server.ListenAndServe())
 }

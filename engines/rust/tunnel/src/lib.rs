@@ -248,7 +248,7 @@ impl Config {
             };
         }
         if self.idle_timeout.is_zero() {
-            self.idle_timeout = Duration::from_secs(45);
+            self.idle_timeout = Duration::from_secs(90);
         }
         if self.reverse_file_target_port != 0
             && (self.role != Role::Source

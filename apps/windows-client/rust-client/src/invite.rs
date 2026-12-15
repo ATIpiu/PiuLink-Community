@@ -18,10 +18,10 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex, OnceLock, TryLockError, Weak,
+        mpsc, Arc, Mutex, OnceLock, TryLockError,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -32,6 +32,7 @@ mod native;
 const CANCELLED: &str = "操作已取消。";
 const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(6);
 const DIRECTORY_LIMIT: u64 = 4096;
+const MAX_RETAINED_TUNNELS: usize = 4;
 
 pub(crate) struct Route {
     address: String,
@@ -69,7 +70,28 @@ impl Route {
 
 struct Active {
     invite_digest: [u8; 32],
-    tunnel: Weak<native::Tunnel>,
+    // Keep a strong reference so an established P2P tunnel survives stream disconnect
+    // and is reused immediately until app exit, link drop, or LRU eviction.
+    tunnel: Arc<native::Tunnel>,
+    last_used: Instant,
+}
+
+fn evict_inactive_and_overflow(active: &mut HashMap<Uuid, Active>) {
+    active.retain(|_, item| item.tunnel.is_live());
+    while active.len() >= MAX_RETAINED_TUNNELS {
+        // Evict the least-recently-used idle tunnel (no active stream or file transfer holding it).
+        let oldest_idle = active
+            .iter()
+            .filter(|(_, item)| Arc::strong_count(&item.tunnel) == 1)
+            .min_by_key(|(_, item)| item.last_used)
+            .map(|(id, _)| *id);
+        match oldest_idle {
+            Some(id) => {
+                active.remove(&id);
+            }
+            None => break,
+        }
+    }
 }
 
 pub(crate) fn resolve(link: &str, cached: &str, cancelled: &AtomicBool) -> Result<Route, String> {
@@ -79,20 +101,22 @@ pub(crate) fn resolve(link: &str, cached: &str, cancelled: &AtomicBool) -> Resul
     let active_map = ACTIVE.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let mut active = lock_active(active_map, cancelled)?;
-        active.retain(|_, item| item.tunnel.strong_count() != 0);
-        if let Some((live, digest)) = active
-            .get(&invite.host_id)
-            .and_then(|entry| Some((entry.tunnel.upgrade()?, entry.invite_digest)))
-            .filter(|(tunnel, _)| tunnel.is_live())
-        {
-            if digest != invite_digest {
+        active.retain(|_, item| item.tunnel.is_live());
+        if let Some(entry) = active.get_mut(&invite.host_id) {
+            if entry.invite_digest == invite_digest {
+                entry.last_used = Instant::now();
+                let live = Arc::clone(&entry.tunnel);
+                return Ok(make_route(
+                    &invite,
+                    format!("{}:{}", live.address(), crate::devices::DEFAULT_PORT),
+                    Some(live),
+                ));
+            }
+            if Arc::strong_count(&entry.tunnel) > 1 {
                 return Err("此设备的另一条邀请仍在使用。请先关闭原来的串流或文件传输。".into());
             }
-            return Ok(make_route(
-                &invite,
-                format!("{}:{}", live.address(), crate::devices::DEFAULT_PORT),
-                Some(live),
-            ));
+            // Previous tunnel is idle; replace it with the new invitation below.
+            active.remove(&invite.host_id);
         }
     }
 
@@ -103,27 +127,30 @@ pub(crate) fn resolve(link: &str, cached: &str, cancelled: &AtomicBool) -> Resul
     }
     let tunnel = Arc::new(connect(&invite, cancelled)?);
     let mut active = lock_active(active_map, cancelled)?;
-    active.retain(|_, item| item.tunnel.strong_count() != 0);
-    if let Some((live, digest)) = active
-        .get(&invite.host_id)
-        .and_then(|entry| Some((entry.tunnel.upgrade()?, entry.invite_digest)))
-        .filter(|(tunnel, _)| tunnel.is_live())
-    {
-        if digest != invite_digest {
+    active.retain(|_, item| item.tunnel.is_live());
+    if let Some(entry) = active.get_mut(&invite.host_id) {
+        if entry.invite_digest == invite_digest {
+            entry.last_used = Instant::now();
+            let live = Arc::clone(&entry.tunnel);
+            return Ok(make_route(
+                &invite,
+                format!("{}:{}", live.address(), crate::devices::DEFAULT_PORT),
+                Some(live),
+            ));
+        }
+        if Arc::strong_count(&entry.tunnel) > 1 {
             return Err("此设备的另一条邀请仍在使用。请先关闭原来的串流或文件传输。".into());
         }
-        return Ok(make_route(
-            &invite,
-            format!("{}:{}", live.address(), crate::devices::DEFAULT_PORT),
-            Some(live),
-        ));
+        active.remove(&invite.host_id);
     }
+    evict_inactive_and_overflow(&mut active);
     let address = format!("{}:{}", tunnel.address(), crate::devices::DEFAULT_PORT);
     active.insert(
         invite.host_id,
         Active {
             invite_digest,
-            tunnel: Arc::downgrade(&tunnel),
+            tunnel: Arc::clone(&tunnel),
+            last_used: Instant::now(),
         },
     );
     Ok(make_route(&invite, address, Some(tunnel)))

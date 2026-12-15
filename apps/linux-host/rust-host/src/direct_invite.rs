@@ -31,7 +31,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MAX_CONCURRENT_PUNCHES: usize = 4;
-const PRESENCE_RENEW_INTERVAL: Duration = Duration::from_secs(30);
+const PRESENCE_RENEW_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -681,7 +681,7 @@ fn run_server_worker(
     shared_identity: Arc<Mutex<Option<(String, RsaPrivateKey)>>>,
 ) {
     let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(35)))
         .max_redirects(0)
         .http_status_as_error(false)
         .build()
@@ -777,10 +777,11 @@ fn run_server_worker(
         if at_capacity {
             req = req.header("X-PiuLink-Host-Busy", "1");
         } else {
-            req = req.header("Prefer", "wait=2");
+            req = req.header("Prefer", "wait=25");
         }
 
         let mut waited = false;
+        let poll_started = Instant::now();
         match req.send_json(&body) {
             Ok(mut response) => {
                 if global_stop.load(Ordering::Relaxed) || worker_stop.load(Ordering::Relaxed) {
@@ -794,7 +795,8 @@ fn run_server_worker(
                         .headers()
                         .get("Preference-Applied")
                         .and_then(|v| v.to_str().ok())
-                        .is_some_and(|v| v.contains("wait=2"));
+                        .is_some_and(|v| v.contains("wait="))
+                    && poll_started.elapsed() >= Duration::from_secs(2);
 
                 if status == 200 && !at_capacity {
                     if let Ok(pending) = response.body_mut().read_json::<PendingOffer>() {
@@ -881,8 +883,10 @@ fn run_server_worker(
             }
         }
 
-        if !waited {
-            sleep_interruptible_pair(Duration::from_millis(1400), &global_stop, &worker_stop);
+        if at_capacity {
+            sleep_interruptible_pair(Duration::from_secs(10), &global_stop, &worker_stop);
+        } else if !waited {
+            sleep_interruptible_pair(Duration::from_millis(2500), &global_stop, &worker_stop);
         }
     }
 }

@@ -75,7 +75,7 @@ func TestHostRecoversMissingPollReply(t *testing.T) {
 	poll(204, false)
 	now = now.Add(5 * time.Second)
 	poll(204, true)
-	if host := state.hosts[room]; !host.busy || !host.until.Equal(now.Add(15*time.Second)) {
+	if host := state.hosts[room]; !host.busy || !host.until.Equal(now.Add(hostPollBaseTTL)) {
 		t.Fatal("Busy heartbeat did not refresh the Host registration")
 	}
 	if retry := poll(200, false); retry != first {
@@ -115,7 +115,7 @@ func TestInvitationIdentityReportsOnlyCurrentHostPublicPreference(t *testing.T) 
 			t.Fatal("Identity did not reflect the Host heartbeat")
 		}
 	}
-	now = now.Add(16 * time.Second)
+	now = now.Add(hostPollBaseTTL + time.Second)
 	recorder := httptest.NewRecorder()
 	state.serve(recorder, httptest.NewRequest("POST", prefix+"v2/identity", nil), room, &d)
 	if recorder.Code != 404 {
@@ -427,5 +427,84 @@ func TestV2OpenRejectsWhenPublicDirectDisabled(t *testing.T) {
 	s.serve(w, req, room, d)
 	if w.Code != 403 {
 		t.Fatalf("v2/open when publicDirect=disabled got %d, want 403", w.Code)
+	}
+}
+
+func TestV2HostLongPollWakesImmediatelyOnOpen(t *testing.T) {
+	now := time.Now()
+	owner := strings.Repeat("b", 64)
+	hostID := "12345678-1234-1234-1234-123456789def"
+	room := roomKey(owner, hostID)
+	d := &directory{
+		rooms: map[string]entry{room: {until: now.Add(5 * time.Minute)}},
+		now:   func() time.Time { return now },
+	}
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	cert := base64.StdEncoding.EncodeToString(server.Certificate().Raw)
+
+	s := &punchState{
+		calls: map[string]*call{},
+		hosts: map[string]hostPoll{},
+	}
+
+	hostBody, _ := json.Marshal(map[string]string{"hostId": hostID, "cert": cert})
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest("POST", prefix+"v2/host", bytes.NewReader(hostBody))
+		req.Header.Set("Prefer", "wait=10")
+		req.Header.Set("X-PiuLink-Public-Direct", "enabled")
+		w := httptest.NewRecorder()
+		s.serve(w, req, owner, d)
+		done <- w
+	}()
+
+	// Wait until the host long-poll has registered in s.hosts.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		s.Lock()
+		_, registered := s.hosts[room]
+		s.Unlock()
+		if registered {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	offerID := strings.Repeat("9", 32)
+	openBody, _ := json.Marshal(offer{
+		ID:        offerID,
+		Time:      now.Unix(),
+		Cert:      cert,
+		Wrapped:   "d3JhcHBlZA==",
+		Signature: "c2ln",
+	})
+	openReq := httptest.NewRequest("POST", prefix+"v2/open", bytes.NewReader(openBody))
+	openW := httptest.NewRecorder()
+	s.serve(openW, openReq, room, d)
+	if openW.Code != 200 {
+		t.Fatalf("v2/open got %d, want 200", openW.Code)
+	}
+
+	select {
+	case w := <-done:
+		if w.Code != 200 {
+			t.Fatalf("woken v2/host got %d, want 200", w.Code)
+		}
+		if got := w.Header().Get("Preference-Applied"); got != "wait=10" {
+			t.Fatalf("Preference-Applied = %q, want wait=10", got)
+		}
+		var reply struct {
+			Offer  offer  `json:"offer"`
+			Ticket string `json:"ticket"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+			t.Fatalf("decode v2/host reply: %v", err)
+		}
+		if reply.Offer.ID != offerID || reply.Ticket == "" {
+			t.Fatalf("unexpected v2/host reply: %+v", reply)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("v2/open did not wake blocked v2/host long-poll")
 	}
 }

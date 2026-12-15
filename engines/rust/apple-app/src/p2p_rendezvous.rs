@@ -438,7 +438,7 @@ fn run_loop(
     while !stop.load(Ordering::Relaxed) {
         active_children.retain_mut(|(child, _)| matches!(child.try_wait(), Ok(None)));
 
-        if last_publish.elapsed() >= Duration::from_secs(45) {
+        if last_publish.elapsed() >= Duration::from_secs(60) {
             let body = json!({ "hostId": host_id, "addresses": [] });
             match curl_post_json(&publish_url, &owner, &body, &[], 12, &mut bypass_cache) {
                 Some((code, _)) if (200..300).contains(&code) => {
@@ -461,12 +461,21 @@ fn run_loop(
             continue;
         };
         let poll_body = json!({ "hostId": host_id, "cert": cert_b64 });
-        // Use 20s long-poll so offers arrive immediately without paying a fresh TLS handshake every 2s.
-        let headers = [
-            ("Prefer", "wait=20"),
-            ("X-PiuLink-Public-Direct", "enabled"),
-        ];
-        let poll_reply = curl_post_json(&poll_url, &owner, &poll_body, &headers, 28, &mut bypass_cache);
+        let at_capacity = active_children.len() >= 4;
+        // Use 25s long-poll so offers arrive immediately without paying a fresh TLS handshake every 2s.
+        let headers: [(&str, &str); 2] = if at_capacity {
+            [
+                ("X-PiuLink-Host-Busy", "1"),
+                ("X-PiuLink-Public-Direct", "enabled"),
+            ]
+        } else {
+            [
+                ("Prefer", "wait=25"),
+                ("X-PiuLink-Public-Direct", "enabled"),
+            ]
+        };
+        let poll_started = Instant::now();
+        let poll_reply = curl_post_json(&poll_url, &owner, &poll_body, &headers, 35, &mut bypass_cache);
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -546,8 +555,10 @@ fn run_loop(
                     }
                 }
             }
-        } else {
-            thread::sleep(Duration::from_secs(1));
+        } else if at_capacity {
+            thread::sleep(Duration::from_secs(10));
+        } else if poll_started.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(2500));
         }
     }
 

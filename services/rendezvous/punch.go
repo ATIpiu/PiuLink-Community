@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -36,6 +38,8 @@ type signalEvent struct {
 
 const maxV3Events = 32
 const maxV3PayloadBytes = 4096
+const maxHostLongPollWait = 25 * time.Second
+const hostPollBaseTTL = 60 * time.Second
 
 type call struct {
 	room        string
@@ -50,8 +54,9 @@ type call struct {
 }
 type punchState struct {
 	sync.Mutex
-	calls map[string]*call
-	hosts map[string]hostPoll
+	calls    map[string]*call
+	hosts    map[string]hostPoll
+	hostWake map[string]chan struct{}
 }
 type hostPoll struct {
 	cert         string
@@ -60,7 +65,67 @@ type hostPoll struct {
 	busy         bool
 }
 
-var punches = punchState{calls: map[string]*call{}, hosts: map[string]hostPoll{}}
+var punches = punchState{
+	calls:    map[string]*call{},
+	hosts:    map[string]hostPoll{},
+	hostWake: map[string]chan struct{}{},
+}
+
+func parsePreferWait(header string) time.Duration {
+	if header == "" {
+		return 0
+	}
+	for _, part := range strings.FieldsFunc(header, func(r rune) bool {
+		return r == ',' || r == ';'
+	}) {
+		kv := strings.TrimSpace(part)
+		if !strings.HasPrefix(strings.ToLower(kv), "wait=") {
+			continue
+		}
+		secs, err := strconv.Atoi(strings.TrimSpace(kv[5:]))
+		if err != nil || secs <= 0 {
+			return 0
+		}
+		wait := time.Duration(secs) * time.Second
+		if wait > maxHostLongPollWait {
+			return maxHostLongPollWait
+		}
+		return wait
+	}
+	return 0
+}
+
+func (s *punchState) hostWakeChanLocked(room string) chan struct{} {
+	if s.hostWake == nil {
+		s.hostWake = map[string]chan struct{}{}
+	}
+	ch := s.hostWake[room]
+	if ch == nil {
+		ch = make(chan struct{})
+		s.hostWake[room] = ch
+	}
+	return ch
+}
+
+func (s *punchState) wakeHostLocked(room string) {
+	if ch := s.hostWake[room]; ch != nil {
+		close(ch)
+		delete(s.hostWake, room)
+	}
+}
+
+func (s *punchState) nextOfferLocked(room string, now time.Time) *call {
+	var next *call
+	for _, c := range s.calls {
+		if c.room != room || c.ice[1] != nil || c.v3Seen[1] || now.Sub(c.lastOffered) < 4*time.Second {
+			continue
+		}
+		if next == nil || c.lastOffered.Before(next.lastOffered) {
+			next = c
+		}
+	}
+	return next
+}
 var sidPattern = regexp.MustCompile("^[a-f0-9]{32}$")
 var candidatePattern = regexp.MustCompile(`^[[:alnum:]+/]{1,32} 1 (?i:udp) [0-9]+ [0-9a-fA-F:.]+ [0-9]+ typ (host|srflx)( raddr [0-9a-fA-F:.]+ rport [0-9]+)?( ufrag [[:alnum:]+/_-]{1,128})?( generation [0-9]+)?( network-id [0-9]+)?( network-cost [0-9]+)?$`)
 
@@ -124,36 +189,66 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 			w.WriteHeader(400)
 			return
 		}
-		s.Lock()
-		defer s.Unlock()
-		s.prune(now)
 		status := r.Header.Get("X-PiuLink-Public-Direct")
 		if status != "enabled" && status != "disabled" {
 			status = ""
 		}
 		busy := r.Header.Get("X-PiuLink-Host-Busy") == "1"
-		s.hosts[room] = hostPoll{cert: req.Cert, until: now.Add(15 * time.Second), publicDirect: status, busy: busy}
+		wait := parsePreferWait(r.Header.Get("Prefer"))
+		pollTTL := hostPollBaseTTL
+		if minTTL := wait + 35*time.Second; minTTL > pollTTL {
+			pollTTL = minTTL
+		}
+		s.Lock()
+		s.prune(now)
+		s.hosts[room] = hostPoll{cert: req.Cert, until: now.Add(pollTTL), publicDirect: status, busy: busy}
 		if busy {
+			s.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		// Receiving the Host's authenticated ICE description or v3 signal acknowledges the offer.
 		// A lost poll reply must not consume it. New offers take precedence over retries.
-		var next *call
-		for _, c := range s.calls {
-			if c.room != room || c.ice[1] != nil || c.v3Seen[1] || now.Sub(c.lastOffered) < 4*time.Second {
-				continue
-			}
-			if next == nil || c.lastOffered.Before(next.lastOffered) {
-				next = c
-			}
-		}
-		if next != nil {
+		if next := s.nextOfferLocked(room, now); next != nil {
 			next.lastOffered = now
-			sendJSON(w, map[string]any{"offer": next.offer, "ticket": next.tickets[1]})
+			reply := map[string]any{"offer": next.offer, "ticket": next.tickets[1]}
+			s.Unlock()
+			sendJSON(w, reply)
 			return
 		}
-		w.WriteHeader(204)
+		if wait <= 0 {
+			s.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		ch := s.hostWakeChanLocked(room)
+		s.Unlock()
+
+		w.Header().Set("Preference-Applied", "wait="+strconv.Itoa(int(wait/time.Second)))
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ch:
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
+
+		nowAfter := d.now()
+		s.Lock()
+		s.prune(nowAfter)
+		if d.online(room) {
+			s.hosts[room] = hostPoll{cert: req.Cert, until: nowAfter.Add(hostPollBaseTTL), publicDirect: status, busy: false}
+			if next := s.nextOfferLocked(room, nowAfter); next != nil {
+				next.lastOffered = nowAfter
+				reply := map[string]any{"offer": next.offer, "ticket": next.tickets[1]}
+				s.Unlock()
+				sendJSON(w, reply)
+				return
+			}
+		}
+		s.Unlock()
+		w.WriteHeader(http.StatusNoContent)
 	case prefix + "v2/identity":
 		s.Lock()
 		h := s.hosts[key]
@@ -219,6 +314,7 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		}
 		c := &call{room: key, offer: o, expires: now.Add(65 * time.Second), tickets: [2]string{newTicket(), newTicket()}}
 		s.calls[o.ID] = c
+		s.wakeHostLocked(key)
 		sendJSON(w, map[string]string{"ticket": c.tickets[0]})
 	case prefix + "v2/exchange":
 		var req struct {
