@@ -559,7 +559,7 @@ impl MacRuntime {
             state.host_settings.has_password && g.pending_approval_can_trust;
         if g.ready {
             state.host_settings.active_session_peer = g.active_session_peer.clone();
-            state.host_settings.active_stream_count = u32::from(g.active_session_peer.is_some());
+            state.host_settings.active_stream_count = usize::from(g.active_session_peer.is_some());
         } else {
             state.host_settings.active_session_peer = None;
             state.host_settings.active_stream_count = 0;
