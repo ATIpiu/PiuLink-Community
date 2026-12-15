@@ -399,6 +399,27 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                         }
                     }
                 }
+                if host.active_stream_count > 0 {
+                    div {
+                        class: "p-banner is-success",
+                        role: "status",
+                        style: "margin: 8px 0 0; display: flex; align-items: center; justify-content: space-between; gap: 8px;",
+                        span {
+                            strong { "正在被远程连接" }
+                        }
+                        div { class: "p-banner-actions",
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-danger p-compact-pill",
+                                disabled: busy,
+                                onclick: move |_| {
+                                    spawn_host_action(state, "disconnectStream", "已断开当前远端连接");
+                                },
+                                "断开串流"
+                            }
+                        }
+                    }
+                }
                 if invite_on {
                     div { class: "p-invite-inline",
                         if let Some(svg) = inline_qr_svg.as_ref() {
