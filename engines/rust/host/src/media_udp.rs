@@ -65,6 +65,7 @@ fn bind_media_socket(address: SocketAddr) -> io::Result<UdpSocket> {
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )?;
+    let _ = socket.set_reuse_address(true);
     let _ = socket.set_send_buffer_size(MEDIA_UDP_SOCKET_BUFFER_BYTES);
     let _ = socket.set_recv_buffer_size(MEDIA_UDP_SOCKET_BUFFER_BYTES);
     socket.bind(&address.into())?;
@@ -187,6 +188,18 @@ impl MediaUdp {
                 }
                 Err(err) if err.kind() == ErrorKind::AddrInUse && attempt < 4 => {
                     attempt += 1;
+                    // Prune any dead/stopped entries sharing this UDP port on another local IP
+                    // (e.g. a lingering 127.0.0.1:48998 P2P channel before LAN 0.0.0.0:48998).
+                    {
+                        let mut ports = self.0.lock().unwrap();
+                        ports.retain(|k, w| {
+                            if k.port() != address.port() {
+                                return true;
+                            }
+                            w.upgrade()
+                                .is_some_and(|ch| !ch.stop.load(Ordering::Acquire))
+                        });
+                    }
                     thread::sleep(Duration::from_millis(60));
                 }
                 Err(err) => return Err(err),

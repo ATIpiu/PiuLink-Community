@@ -373,6 +373,20 @@ impl Identity {
             }
         }
         if !paired {
+            let trimmed_name = name.trim();
+            let is_generic = trimmed_name.is_empty()
+                || trimmed_name.eq_ignore_ascii_case("remote device")
+                || trimmed_name.eq_ignore_ascii_case("piulink")
+                || trimmed_name.eq_ignore_ascii_case("unknown")
+                || trimmed_name == "未知设备";
+            if !is_generic {
+                list.retain(|d| {
+                    d["name"]
+                        .as_str()
+                        .map(|n| !n.trim().eq_ignore_ascii_case(trimmed_name))
+                        .unwrap_or(true)
+                });
+            }
             let mut device =
                 json!({"uuid":Uuid::new_v4().to_string(),"name":name,"cert":pem,"enabled":true});
             if access_only {

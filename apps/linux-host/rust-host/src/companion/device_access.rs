@@ -316,6 +316,16 @@ pub(super) fn handle_device_access_v1(
                     existing.addresses.truncate(8);
                 }
             } else {
+                let trimmed = dev_name.trim();
+                let is_generic = trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("remote device")
+                    || trimmed.eq_ignore_ascii_case("piulink")
+                    || trimmed.eq_ignore_ascii_case("unknown")
+                    || trimmed == "未知设备";
+                if !is_generic {
+                    st.devices
+                        .retain(|d| !d.name.trim().eq_ignore_ascii_case(trimmed));
+                }
                 st.devices.push(PairedDevice {
                     uuid: dev_uuid.clone(),
                     name: dev_name.clone(),

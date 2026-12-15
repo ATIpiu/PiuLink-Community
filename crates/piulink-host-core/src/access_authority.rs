@@ -682,6 +682,31 @@ impl DeviceAccessAuthority {
         let now = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .unwrap_or_else(|_| "2026-01-01T00:00:00Z".to_string());
+        let superseded_fps: Vec<String> = if !is_generic_device_name(trimmed) {
+            self.state
+                .devices
+                .iter()
+                .filter(|d| {
+                    !d.fingerprint.eq_ignore_ascii_case(fingerprint)
+                        && d.name.trim().eq_ignore_ascii_case(trimmed)
+                })
+                .map(|d| d.fingerprint.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !superseded_fps.is_empty() {
+            self.state.devices.retain(|d| {
+                d.fingerprint.eq_ignore_ascii_case(fingerprint)
+                    || !d.name.trim().eq_ignore_ascii_case(trimmed)
+            });
+            if let Some(dir) = self.path.parent() {
+                let state_json = dir.join("state.json");
+                for old_fp in &superseded_fps {
+                    let _ = prune_paired_state_json(&state_json, old_fp);
+                }
+            }
+        }
         if let Some(existing) = self
             .state
             .devices
@@ -740,6 +765,15 @@ impl DeviceAccessAuthority {
             Ok(DeviceOutcome::Declined)
         }
     }
+}
+
+fn is_generic_device_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("remote device")
+        || trimmed.eq_ignore_ascii_case("piulink")
+        || trimmed.eq_ignore_ascii_case("unknown")
+        || trimmed == "未知设备"
 }
 
 /// Removes any client certificate matching `fingerprint` (by SHA-256 of DER cert

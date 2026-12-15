@@ -730,6 +730,30 @@ impl HostStateStore {
             }
             *existing = device;
         } else {
+            let trimmed = device.name.trim();
+            let is_generic = trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("remote device")
+                || trimmed.eq_ignore_ascii_case("piulink")
+                || trimmed.eq_ignore_ascii_case("unknown")
+                || trimmed == "未知设备";
+            if !is_generic {
+                let superseded: Vec<String> = self
+                    .data
+                    .devices
+                    .iter()
+                    .filter(|d| d.name.trim().eq_ignore_ascii_case(trimmed))
+                    .map(|d| d.fingerprint.clone())
+                    .collect();
+                self.data
+                    .devices
+                    .retain(|d| !d.name.trim().eq_ignore_ascii_case(trimmed));
+                for fp in superseded {
+                    let _ = remove_sunshine_paired_cert(
+                        &self.paths.sunshine_dir.join("state.json"),
+                        &fp,
+                    );
+                }
+            }
             self.data.devices.push(device);
         }
         self.save()?;

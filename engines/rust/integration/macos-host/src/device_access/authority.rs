@@ -290,6 +290,17 @@ impl Authority {
             .context("Device is not registered")?;
         let mut promoted = state.once_devices.get(&once_owner).unwrap().clone();
         promoted.trusted = true;
+        let p_name = promoted.name.trim().to_owned();
+        if !p_name.is_empty()
+            && !p_name.eq_ignore_ascii_case("remote device")
+            && !p_name.eq_ignore_ascii_case("piulink")
+            && !p_name.eq_ignore_ascii_case("unknown")
+            && p_name != "已配对设备"
+            && p_name != "未知设备"
+        {
+            next.devices
+                .retain(|d| !d.name.trim().eq_ignore_ascii_case(&p_name));
+        }
         next.devices.push(promoted);
         self.save_settings(&next)?;
         state.once_devices.remove(&once_owner);
@@ -320,14 +331,24 @@ impl Authority {
             }
             return Ok(());
         }
+        let resolved_name = if name.trim().is_empty() {
+            "已配对设备".to_owned()
+        } else {
+            name.trim().to_owned()
+        };
+        if !resolved_name.eq_ignore_ascii_case("remote device")
+            && !resolved_name.eq_ignore_ascii_case("piulink")
+            && !resolved_name.eq_ignore_ascii_case("unknown")
+            && resolved_name != "已配对设备"
+            && resolved_name != "未知设备"
+        {
+            next.devices
+                .retain(|d| !d.name.trim().eq_ignore_ascii_case(&resolved_name));
+        }
         next.devices.push(Device {
             key: fp,
             certificate,
-            name: if name.trim().is_empty() {
-                "已配对设备".to_owned()
-            } else {
-                name.trim().to_owned()
-            },
+            name: resolved_name,
             trusted: true,
         });
         self.save_settings(&next)?;
