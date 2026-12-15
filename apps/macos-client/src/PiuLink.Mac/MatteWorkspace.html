@@ -587,6 +587,8 @@ function renderHostSettingsBody() {
       '</span>' +
       '<span class="p-cockpit-split-divider" aria-hidden="true"></span>' +
       '<label class="p-cockpit-inline-toggle"><span>锁屏无感唤醒代理</span><input class="p-switch" type="checkbox" data-host-toggle="toggle-unlock-agent" ' + (hs.unlockAgentEnabled !== false ? 'checked' : '') + '></label>' +
+      '<span class="p-cockpit-split-divider" aria-hidden="true"></span>' +
+      '<label class="p-cockpit-inline-toggle" title="串流期间临时关闭 macOS awdl0 离信道扫描，消除 524ms 周期 100ms 抖动，断开自动恢复"><span>Wi-Fi 低抖动 (AWDL)</span><input class="p-switch" type="checkbox" data-host-toggle="toggle-awdl-suppress" ' + (hs.awdlSuppressEnabled ? 'checked' : '') + '></label>' +
     '</div>' +
     pwdEditor +
   '</section>';

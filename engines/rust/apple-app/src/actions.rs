@@ -2464,6 +2464,36 @@ impl AppleAppController {
                 self.state.toast = Some(if next { "已开启锁屏无感唤醒代理" } else { "已关闭锁屏无感唤醒代理" }.into());
                 DispatchResult::ok(cmd, "已切换锁屏无感唤醒代理。")
             }
+            "toggle-awdl-suppress" => {
+                let next = payload
+                    .get("flag")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!self.state.host_settings.awdl_suppress_enabled);
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    match rt.set_awdl_suppress(next) {
+                        Ok(applied) => {
+                            self.state.host_settings.awdl_suppress_enabled = applied;
+                            self.state.toast = Some(
+                                if applied {
+                                    "已开启 Wi-Fi 低抖动（串流期间暂停 AWDL，断开自动恢复）"
+                                } else {
+                                    "已关闭 Wi-Fi 低抖动并恢复 AWDL"
+                                }
+                                .into(),
+                            );
+                            return DispatchResult::ok(cmd, "已切换 Wi-Fi 低抖动模式。");
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            self.state.toast = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
+                    }
+                }
+                self.state.host_settings.awdl_suppress_enabled = next;
+                DispatchResult::ok(cmd, "已切换 Wi-Fi 低抖动模式。")
+            }
             "set-encoder" => {
                 let enc = payload
                     .get("value")

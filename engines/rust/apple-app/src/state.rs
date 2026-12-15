@@ -486,6 +486,8 @@ pub struct HostSettingsState {
     #[serde(default = "default_true")]
     pub unlock_agent_enabled: bool,
     #[serde(default)]
+    pub awdl_suppress_enabled: bool,
+    #[serde(default)]
     pub audio_route: String,
     #[serde(default)]
     pub virtual_gamepad_status: String,
@@ -543,6 +545,7 @@ impl Default for HostSettingsState {
             default_display: "DISPLAY1 · 2560×1440".into(),
             hardware_encoder: "auto".into(),
             unlock_agent_enabled: true,
+            awdl_suppress_enabled: false,
             audio_route: "auto-surround".into(),
             virtual_gamepad_status: "ViGEm 已就绪".into(),
         }

@@ -479,6 +479,8 @@ struct HostShared {
     logs: Vec<String>,
     dirty: bool,
     needs_device_refresh: bool,
+    awdl_suppress_enabled: bool,
+    awdl_paused: bool,
     last_invite_renew: Instant,
 }
 
@@ -497,6 +499,8 @@ impl Default for HostShared {
             logs: Vec::new(),
             dirty: false,
             needs_device_refresh: false,
+            awdl_suppress_enabled: false,
+            awdl_paused: false,
             last_invite_renew: Instant::now(),
         }
     }
@@ -602,6 +606,11 @@ impl MacRuntime {
         state.host_settings.port = port;
         state.host_settings.custom_port_enabled = port != 48989;
         state.host_settings.custom_port = (port != 48989).then_some(port);
+        let awdl_flag = awdl_flag_path().exists();
+        state.host_settings.awdl_suppress_enabled = awdl_flag;
+        if let Ok(mut g) = self.shared.lock() {
+            g.awdl_suppress_enabled = awdl_flag;
+        }
 
         let local_ips = local_rfc1918_ipv4s();
         if !local_ips.is_empty() {
@@ -932,16 +941,21 @@ impl MacRuntime {
             p2p.stop();
         }
         self.active_p2p_servers.clear();
-        let (stdin_opt, child_opt) = {
+        let (stdin_opt, child_opt, restore_awdl) = {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let s = g.stdin.take();
             let c = g.child.take();
+            let was_paused = g.awdl_paused;
+            g.awdl_paused = false;
             g.ready = false;
             g.pending_req = None;
             g.pending_approval = None;
             g.dirty = true;
-            (s, c)
+            (s, c, was_paused)
         };
+        if restore_awdl {
+            spawn_awdl_toggle(true);
+        }
         if let Some(mut stdin) = stdin_opt {
             let _ = stdin.write_all(b"quit\n");
             let _ = stdin.flush();
@@ -1041,6 +1055,33 @@ impl MacRuntime {
         }
         state.host_settings.pending_approval = None;
         self.apply_access_reply(&json_str, state)
+    }
+
+    pub fn set_awdl_suppress(&self, enabled: bool) -> Result<bool, String> {
+        let flag = awdl_flag_path();
+        if enabled {
+            if !awdl_sudoers_ready() {
+                authorize_awdl_sudoers()?;
+            }
+            if let Some(parent) = flag.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&flag, b"1");
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.awdl_suppress_enabled = true;
+            if g.active_session_peer.is_some() && !g.awdl_paused {
+                g.awdl_paused = true;
+                spawn_awdl_toggle(false);
+            }
+            Ok(true)
+        } else {
+            let _ = fs::remove_file(&flag);
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.awdl_suppress_enabled = false;
+            g.awdl_paused = false;
+            spawn_awdl_toggle(true);
+            Ok(false)
+        }
     }
 
     pub fn revoke_trusted(&self, fingerprint: &str, state: &mut AppleAppState) -> Result<(), String> {
@@ -1837,7 +1878,18 @@ fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &str) {
     {
         g.active_session_peer = Some(peer.trim().to_owned());
         g.needs_device_refresh = true;
+        if g.awdl_suppress_enabled && !g.awdl_paused {
+            g.awdl_paused = true;
+            spawn_awdl_toggle(false);
+        }
         g.dirty = true;
+        return;
+    }
+    if line.starts_with("Streaming to ") {
+        if g.awdl_suppress_enabled && !g.awdl_paused {
+            g.awdl_paused = true;
+            spawn_awdl_toggle(false);
+        }
         return;
     }
     if line.starts_with("Client pairing verified:") {
@@ -1847,6 +1899,10 @@ fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &str) {
     }
     if line.starts_with("Client session ended") {
         g.active_session_peer = None;
+        if g.awdl_paused {
+            g.awdl_paused = false;
+            spawn_awdl_toggle(true);
+        }
         g.dirty = true;
         return;
     }
@@ -2261,4 +2317,62 @@ pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
             let _ = fs::remove_file(&tmp);
         }
     }
+}
+
+fn awdl_flag_path() -> PathBuf {
+    host_profile_dir().join("awdl_suppress.flag")
+}
+
+fn awdl_sudoers_ready() -> bool {
+    if !Path::new("/etc/sudoers.d/piulink-awdl").exists() {
+        return false;
+    }
+    Command::new("/usr/bin/sudo")
+        .args(["-n", "-l", "/sbin/ifconfig", "awdl0", "down"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn authorize_awdl_sudoers() -> Result<(), String> {
+    let user_out = Command::new("/usr/bin/whoami")
+        .output()
+        .map_err(|e| format!("无法获取当前用户名：{e}"))?;
+    let user = String::from_utf8_lossy(&user_out.stdout).trim().to_owned();
+    if user.is_empty()
+        || !user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err("当前用户名包含不支持的字符，无法自动配置 AWDL 权限。".into());
+    }
+    let script = format!(
+        "do shell script \"printf '{user} ALL=(root) NOPASSWD: /sbin/ifconfig awdl0 down, /sbin/ifconfig awdl0 up\\\\n' > /etc/sudoers.d/piulink-awdl && chmod 440 /etc/sudoers.d/piulink-awdl && (visudo -cf /etc/sudoers.d/piulink-awdl || (rm -f /etc/sudoers.d/piulink-awdl && exit 1))\" with administrator privileges"
+    );
+    let out = Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| format!("拉起管理员授权弹窗失败：{e}"))?;
+    if !out.status.success() {
+        return Err("未完成管理员授权，无法开启 Wi-Fi 低抖动模式。".into());
+    }
+    Ok(())
+}
+
+fn spawn_awdl_toggle(up: bool) {
+    let action = if up { "up" } else { "down" };
+    thread::spawn(move || {
+        let status = Command::new("/usr/bin/sudo")
+            .args(["-n", "/sbin/ifconfig", "awdl0", action])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        append_disk_log(
+            "host.log",
+            &format!("[awdl] ifconfig awdl0 {action} -> {status:?}"),
+        );
+    });
 }
