@@ -22,6 +22,18 @@ impl AppleAppController {
                 };
                 #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
+                    let check_target = dev_clone
+                        .routes
+                        .iter()
+                        .find(|r| r.active)
+                        .map(|r| r.address.as_str())
+                        .unwrap_or(dev_clone.address.as_str());
+                    if crate::mac_runtime::is_self_host_address(check_target) {
+                        let msg = "不能连接本机作为远程主机。".to_owned();
+                        self.state.form_error = Some(msg.clone());
+                        self.state.status = msg.clone();
+                        return Some(DispatchResult::err(action, msg));
+                    }
                     let mut permit: Option<String> = None;
                     if let Ok(auth) = rt.authorize_stream_host(&dev_clone, None, false) {
                         match auth.status.as_str() {
@@ -30,23 +42,25 @@ impl AppleAppController {
                             }
                             "PasswordRequired" | "ApprovalRequired" | "InvalidPassword" => {
                                 self.pending_connect_app = Some(app_name.clone());
+                                self.pending_connect_device_id = Some(dev_clone.id.clone());
                                 self.state.awaiting_access = true;
                                 self.state.connecting = false;
                                 self.state.form_error = None;
                                 self.state.modal = Some("authorization".into());
                                 self.state.prompt = Some(PromptState {
                                     title: "连接授权".into(),
-                                    waiting: false,
+                                    waiting: true,
                                     host: dev_clone.name.clone(),
                                     fingerprint: auth.host_fingerprint,
-                                    message: "请输入目标主机的连接密码以完成授权。".into(),
-                                    can_request_owner: false,
+                                    message: "已向对方主机发送连接请求，等待确认或输入连接密码。".into(),
+                                    can_request_owner: true,
                                     confirm: "确认".into(),
                                     error: None,
                                     remaining_attempts: None,
                                 });
-                                self.state.status = "需要输入主机连接密码以完成授权。".into();
-                                return Some(DispatchResult::ok(action, "请输入主机连接密码。"));
+                                rt.start_background_approval(&dev_clone);
+                                self.state.status = "正在等待主机确认，也可直接输入连接密码。".into();
+                                return Some(DispatchResult::ok(action, "正在等待主机确认。"));
                             }
                             other => {
                                 let msg = format!("主机未接受设备授权：{other}");
@@ -110,6 +124,15 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已断开串流。")
             }
             "disconnect-p2p" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    rt.cancel_background_approval();
+                    rt.stop_stream();
+                }
+                self.pending_connect_app = None;
+                self.pending_connect_device_id = None;
+                self.state.live_stream.active = false;
+                self.state.live_stream.available = false;
                 self.state.p2p_connected = false;
                 self.state.menu = None;
                 self.state.status = "已断开 P2P 隧道。".into();
@@ -143,7 +166,11 @@ impl AppleAppController {
                         .authorize_stream_host(&dev_clone, Some(pwd), false);
                     match auth_res {
                         Ok(auth) if auth.status == "Authorized" => {
+                            if let Some(ref mut rt) = self.mac_rt {
+                                rt.cancel_background_approval();
+                            }
                             self.pending_connect_app = None;
+                            self.pending_connect_device_id = None;
                             self.state.awaiting_access = false;
                             self.state.modal = None;
                             self.state.prompt = None;

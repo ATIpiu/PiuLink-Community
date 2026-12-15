@@ -135,6 +135,8 @@ pub(super) struct HostShared {
     pub(super) awdl_paused: bool,
     pub(super) awdl_keep_down: Arc<AtomicBool>,
     pub(super) last_invite_renew: Instant,
+    pub(super) approval_auth_result: Option<Result<super::stream::AccessAuthOutcome, String>>,
+    pub(super) stream_last_error: Option<String>,
 }
 
 impl Default for HostShared {
@@ -156,6 +158,8 @@ impl Default for HostShared {
             awdl_paused: false,
             awdl_keep_down: Arc::new(AtomicBool::new(false)),
             last_invite_renew: Instant::now(),
+            approval_auth_result: None,
+            stream_last_error: None,
         }
     }
 }

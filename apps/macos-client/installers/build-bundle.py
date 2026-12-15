@@ -202,7 +202,10 @@ def build_pure_rust_receiver(bundle, version, arch, bundle_id, cargo_output, ide
     """Build the pure-Rust PiuLinkStream.app using VideoToolbox + CoreAudio + Cocoa (zero Qt/SDL2/OpenSSL/FFmpeg)."""
     rust_target = "aarch64-apple-darwin" if arch == "arm64" else "x86_64-apple-darwin"
     binaries = bundle / "Contents/MacOS"
+    resources = bundle / "Contents/Resources"
     binaries.mkdir(parents=True, exist_ok=True)
+    resources.mkdir(parents=True, exist_ok=True)
+    build_app_icon(resources / ICON_NAME)
     cmd = [
         "cargo", "build",
         "--manifest-path", PLAYER / "Cargo.toml",
@@ -225,6 +228,7 @@ def build_pure_rust_receiver(bundle, version, arch, bundle_id, cargo_output, ide
         "PiuLink Stream",
         version,
         "12.0",
+        CFBundleIconFile=ICON_NAME,
     )
     linked = subprocess.check_output(["otool", "-L", str(executable)], text=True)
     for forbidden in ("Qt", "SDL2", "libssl", "libcrypto", "libavcodec", "libavutil"):

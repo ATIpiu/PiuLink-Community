@@ -705,7 +705,7 @@ pub fn prepare_companion_display(
     }
     let body = body_val.to_string();
     let req = format!(
-        "POST /v1/displays/prepare HTTP/1.1\r\nHost: {host}:{companion_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /v1/displays/select HTTP/1.1\r\nHost: {host}:{companion_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     tls.write_all(req.as_bytes())?;
@@ -734,7 +734,7 @@ pub fn prepare_companion_display(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     if !(200..300).contains(&status_code) {
-        bail!("companion /v1/displays/prepare failed ({status_code}): {status_line}");
+        bail!("companion /v1/displays/select failed ({status_code}): {status_line}");
     }
     Ok(request_id)
 }

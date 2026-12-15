@@ -1,6 +1,9 @@
+use super::paths::{host_profile_dir, local_rfc1918_ipv4s};
 use super::MacRuntime;
 use crate::state::{DeviceEntry, DiscoveredHost};
+use serde_json::Value;
 use std::collections::BTreeSet;
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
@@ -112,7 +115,93 @@ fn run_dns_sd_bounded(args: &[&str], budget: Duration) -> String {
     out
 }
 
+pub fn local_host_uniqueid() -> Option<String> {
+    let raw = fs::read_to_string(host_profile_dir().join("state.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.get("root")
+        .and_then(|r| r.get("uniqueid"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn local_all_interface_ips() -> BTreeSet<IpAddr> {
+    let mut ips = BTreeSet::new();
+    for v4 in local_rfc1918_ipv4s() {
+        ips.insert(IpAddr::V4(v4));
+    }
+    if let Ok(out) = Command::new("/sbin/ifconfig").output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("inet ") {
+                if let Some(tok) = rest.split_whitespace().next() {
+                    if let Ok(ip) = tok.parse::<IpAddr>() {
+                        ips.insert(ip);
+                    }
+                }
+            } else if let Some(rest) = t.strip_prefix("inet6 ") {
+                if let Some(tok) = rest.split_whitespace().next() {
+                    let clean = tok.split('%').next().unwrap_or(tok);
+                    if let Ok(ip) = clean.parse::<IpAddr>() {
+                        ips.insert(ip);
+                    }
+                }
+            }
+        }
+    }
+    ips
+}
+
+pub fn extract_host_from_target(raw_target: &str) -> &str {
+    let trimmed = raw_target.trim();
+    if trimmed.starts_with('[') {
+        trimmed
+            .split(']')
+            .next()
+            .unwrap_or(trimmed)
+            .trim_start_matches('[')
+    } else if trimmed.matches(':').count() == 1 {
+        trimmed.rsplit_once(':').map(|(h, _)| h).unwrap_or(trimmed)
+    } else {
+        trimmed
+    }
+}
+
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let bare = host.trim().trim_matches(['[', ']']);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
+pub fn is_self_host_address(raw_target: &str) -> bool {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+    {
+        return false;
+    }
+    let host_part = extract_host_from_target(trimmed);
+    let host_no_zone = host_part.split('%').next().unwrap_or(host_part);
+    if host_no_zone.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Ok(ip) = host_no_zone.parse::<IpAddr>() else {
+        return false;
+    };
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    local_all_interface_ips().contains(&ip)
+}
+
 pub fn discover_lan_hosts() -> Vec<DiscoveredHost> {
+    let self_ips = local_all_interface_ips();
+    let self_uid = local_host_uniqueid();
     let browse_out = run_dns_sd_bounded(&["-B", "_nvstream._tcp", "local."], Duration::from_millis(700));
     let mut instances = BTreeSet::new();
     for line in browse_out.lines() {
@@ -126,6 +215,7 @@ pub fn discover_lan_hosts() -> Vec<DiscoveredHost> {
     }
 
     let mut seen_addrs = BTreeSet::new();
+    let mut seen_uids = BTreeSet::new();
     let mut discovered = Vec::new();
     for instance in instances.into_iter().take(16) {
         let lookup_out = run_dns_sd_bounded(
@@ -147,6 +237,7 @@ pub fn discover_lan_hosts() -> Vec<DiscoveredHost> {
                         sorted.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
                         for sa in sorted {
                             if sa.ip().is_loopback()
+                                || self_ips.contains(&sa.ip())
                                 || matches!(sa.ip(), IpAddr::V4(v4) if is_clash_tun_ipv4(v4))
                             {
                                 continue;
@@ -159,6 +250,15 @@ pub fn discover_lan_hosts() -> Vec<DiscoveredHost> {
                                 continue;
                             }
                             if let Some(info) = fetch_serverinfo(sa.ip(), port) {
+                                if self_uid
+                                    .as_deref()
+                                    .is_some_and(|uid| !uid.is_empty() && uid.eq_ignore_ascii_case(&info.uniqueid))
+                                {
+                                    break;
+                                }
+                                if !info.uniqueid.is_empty() && !seen_uids.insert(info.uniqueid.to_ascii_lowercase()) {
+                                    break;
+                                }
                                 let name = if info.hostname.is_empty() {
                                     instance.clone()
                                 } else {

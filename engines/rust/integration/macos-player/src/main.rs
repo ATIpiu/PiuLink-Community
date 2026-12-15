@@ -13,7 +13,8 @@ use piulink_macos_player::{
     keymap::{detect_hotkey, mac_keycode_to_moonlight_vk, PlayerHotkey},
     native::{
         poll_gamepads, probe_native_capabilities, NativeWindow, EV_CLOSE, EV_KEY, EV_MOUSE_ABS,
-        EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_SCROLL,
+        EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_SCROLL, EV_TOOLBAR, TOOLBAR_DISCONNECT,
+        TOOLBAR_FULLSCREEN, TOOLBAR_HUD, TOOLBAR_IDR, TOOLBAR_MOUSE_CAPTURE,
     },
 };
 use serde::Serialize;
@@ -71,6 +72,31 @@ fn print_help() {
            Ctrl+Alt+Shift+F            Toggle fullscreen\n\
            Ctrl+Alt+Shift+Z            Toggle relative mouse capture"
     );
+}
+
+fn format_hud_text(
+    bridge: &MacPlatformBridge,
+    cfg: &PlayerConfig,
+    fps: f64,
+    mbps: f64,
+    rtt_ms: i32,
+    mouse_captured: bool,
+) -> String {
+    let (w, h) = bridge.dimensions();
+    let codec = bridge.codec_short();
+    let host_ms = bridge.host_latency_ms();
+    let dec_ms = bridge.decode_time_ms();
+    let frames = bridge.frames_decoded();
+    let errs = bridge.decode_errors();
+    let audio = bridge.audio_packets_played();
+    let target_mbps = cfg.bitrate_kbps as f64 / 1000.0;
+    let mouse_label = if mouse_captured { "锁定鼠标" } else { "桌面鼠标" };
+    format!(
+        "视频  {} · {}×{} · {:.1}/{} FPS\n网络  {:.1} Mbps (目标 {:.0}M) · RTT {} ms · 音频 {}\n延迟  编码 {:.1}ms · 解码 {:.2}ms · 帧 {} (丢 {}) · {}",
+        codec, w, h, fps, cfg.fps,
+        mbps, target_mbps, rtt_ms, audio,
+        host_ms, dec_ms, frames, errs, mouse_label
+    )
 }
 
 fn current_rtt_ms() -> i32 {
@@ -187,10 +213,22 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut show_stats = cfg.show_performance_overlay;
     let mut last_fps_tick = Instant::now();
     let mut last_fps_frames = 0u64;
+    let mut last_video_bytes = 0u64;
     let mut measured_fps = 0.0f64;
+    let mut measured_mbps = 0.0f64;
     let mut first_frame_sent = false;
+    let mut host_cursor_hidden_sent = false;
+    let mut last_cursor_shape = 0i32;
     let mut last_ipc_tick = Instant::now();
     let mut exit_code = ExitCode::SUCCESS;
+
+    // In desktop mouse mode, hide the remote host cursor so only the pixel-aligned Mac cursor is drawn.
+    if let Some(ref win) = window {
+        if !win.is_mouse_captured() {
+            let _ = session::send_piulink_control(2, 1);
+            host_cursor_hidden_sent = true;
+        }
+    }
 
     loop {
         if let Some(code) = bridge.terminated_code() {
@@ -212,9 +250,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     IpcCommand::SetBitrateKbps(kbps) => {
                         let _ = session::send_piulink_control(1, kbps);
                     }
-                    IpcCommand::SetDisplay(idx) => {
-                        let _ = session::send_piulink_control(2, idx);
-                    }
+                    IpcCommand::SetDisplay(_idx) => {}
                     IpcCommand::Stop => stop_requested = true,
                 }
             }
@@ -260,12 +296,27 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                     PlayerHotkey::Quit => quit = true,
                                     PlayerHotkey::ToggleStats => {
                                         show_stats = !show_stats;
-                                        if !show_stats {
+                                        if show_stats {
+                                            let hud = format_hud_text(
+                                                &bridge,
+                                                &cfg,
+                                                measured_fps,
+                                                measured_mbps,
+                                                current_rtt_ms(),
+                                                win.is_mouse_captured(),
+                                            );
+                                            win.set_hud(Some(&hud));
+                                        } else {
                                             win.set_hud(None);
                                         }
                                     }
                                     PlayerHotkey::ToggleFullscreen => win.toggle_fullscreen(),
-                                    PlayerHotkey::ToggleMouseCapture => win.toggle_mouse_capture(),
+                                    PlayerHotkey::ToggleMouseCapture => {
+                                        win.toggle_mouse_capture();
+                                        let hide = !win.is_mouse_captured();
+                                        let _ = session::send_piulink_control(2, if hide { 1 } else { 0 });
+                                        host_cursor_hidden_sent = hide;
+                                    }
                                 }
                                 continue;
                             }
@@ -299,11 +350,58 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             session::send_high_res_hscroll(ev.a.clamp(-32000, 32000) as i16);
                         }
                     }
+                    EV_TOOLBAR => match ev.a {
+                        TOOLBAR_FULLSCREEN => win.toggle_fullscreen(),
+                        TOOLBAR_MOUSE_CAPTURE => {
+                            win.toggle_mouse_capture();
+                            let hide = !win.is_mouse_captured();
+                            let _ = session::send_piulink_control(2, if hide { 1 } else { 0 });
+                            host_cursor_hidden_sent = hide;
+                        }
+                        TOOLBAR_HUD => {
+                            show_stats = !show_stats;
+                            if show_stats {
+                                let hud = format_hud_text(
+                                    &bridge,
+                                    &cfg,
+                                    measured_fps,
+                                    measured_mbps,
+                                    current_rtt_ms(),
+                                    win.is_mouse_captured(),
+                                );
+                                win.set_hud(Some(&hud));
+                            } else {
+                                win.set_hud(None);
+                            }
+                        }
+                        TOOLBAR_IDR => {
+                            session::request_idr();
+                        }
+                        TOOLBAR_DISCONNECT => quit = true,
+                        _ => {}
+                    },
                     _ => {}
                 }
             }
             if quit {
                 break;
+            }
+
+            let should_hide_host_cursor = !win.is_mouse_captured();
+            if should_hide_host_cursor != host_cursor_hidden_sent {
+                let _ = session::send_piulink_control(
+                    2,
+                    if should_hide_host_cursor { 1 } else { 0 },
+                );
+                host_cursor_hidden_sent = should_hide_host_cursor;
+            }
+
+            if host_cursor_hidden_sent {
+                let shape = session::get_piulink_ack(5);
+                if shape >= 0 && shape != last_cursor_shape {
+                    last_cursor_shape = shape;
+                    win.set_cursor_shape(shape);
+                }
             }
 
             // Poll connected macOS GameControllers
@@ -325,20 +423,27 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         let now = Instant::now();
         let fps_elapsed = now.duration_since(last_fps_tick);
         if fps_elapsed >= Duration::from_secs(1) {
+            let secs = fps_elapsed.as_secs_f64();
             let total = bridge.frames_decoded();
             let delta = total.saturating_sub(last_fps_frames);
-            measured_fps = delta as f64 / fps_elapsed.as_secs_f64();
+            measured_fps = delta as f64 / secs;
             last_fps_frames = total;
+
+            let cur_bytes = bridge.video_bytes();
+            let delta_bytes = cur_bytes.saturating_sub(last_video_bytes);
+            measured_mbps = (delta_bytes as f64 * 8.0) / (secs * 1_000_000.0);
+            last_video_bytes = cur_bytes;
             last_fps_tick = now;
+
             if show_stats {
                 if let Some(ref win) = window {
-                    let (w, h) = bridge.dimensions();
-                    let hud = format!(
-                        " FPS: {:.0} | RTT: {} ms | {}x{} ",
+                    let hud = format_hud_text(
+                        &bridge,
+                        &cfg,
                         measured_fps,
+                        measured_mbps,
                         current_rtt_ms(),
-                        w,
-                        h
+                        win.is_mouse_captured(),
                     );
                     win.set_hud(Some(&hud));
                 }
@@ -373,6 +478,10 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     }
 
     let snap = bridge.snapshot(current_rtt_ms());
+    if host_cursor_hidden_sent {
+        let _ = session::send_piulink_control(2, 0);
+        thread::sleep(Duration::from_millis(20));
+    }
     session::stop_connection();
 
     if cfg.json_stats {

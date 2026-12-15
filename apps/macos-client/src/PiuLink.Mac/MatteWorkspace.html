@@ -326,10 +326,11 @@ function home() {
     const telText = tel ? ' · ' + esc(tel.fps) + ' FPS · ' + esc(tel.receivedMbps) + ' Mb/s · RTT ' + esc(tel.rttMs) + ' ms' : '';
     const liveStreamBanner = (ls.active || ls.available)
       ? '<div class="p-banner is-success" role="status" style="margin-top:10px;flex-wrap:wrap;gap:8px">' +
-        '<span><strong>' + (ls.available ? '串流进行中' : '正在启动串流') + '</strong>' + telText + '</span>' +
+        '<span><strong>' + (ls.available ? '串流进行中' : '正在启动串流') + '</strong>' +
+        (state.isMac ? ' · 控制选项位于串流窗口顶部' : telText) + '</span>' +
         '<div class="p-banner-actions">' +
-        (ls.available ? withAction('live-drawer', '串流控制', 'SlidersHorizontal', 'p-btn p-primary p-compact-pill', disabled(ls.busy)) : '') +
-        (ls.available ? withAction('live-stream-mode', '桌面浮动条', 'Monitor', 'p-btn p-secondary p-compact-pill', disabled(ls.busy)) : '') +
+        (!state.isMac && ls.available ? withAction('live-drawer', '串流控制', 'SlidersHorizontal', 'p-btn p-primary p-compact-pill', disabled(ls.busy)) : '') +
+        (!state.isMac && ls.available ? withAction('live-stream-mode', '桌面浮动条', 'Monitor', 'p-btn p-secondary p-compact-pill', disabled(ls.busy)) : '') +
         withAction('disconnect-stream', '断开串流', 'Power', 'p-btn p-danger p-compact-pill') +
         '</div></div>'
       : '';

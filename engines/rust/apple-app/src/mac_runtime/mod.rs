@@ -16,11 +16,15 @@ use crate::state::AppleAppState;
 use host_ipc::HostShared;
 use std::io::Write;
 use std::process::Child;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub use discovery::{discover_lan_hosts, parse_serverinfo_xml, ServerInfo};
+pub use discovery::{
+    discover_lan_hosts, extract_host_from_target, format_host_port, is_self_host_address,
+    local_host_uniqueid, parse_serverinfo_xml, ServerInfo,
+};
 pub use paths::{
     app_support_dir, file_inbox_dir, host_profile_dir, hosts_json_path, local_machine_name,
     local_rfc1918_ipv4s, rendezvous_servers_json_path, HelperPaths,
@@ -45,6 +49,8 @@ pub struct MacRuntime {
     pub(super) p2p_runner: Option<P2pRendezvousRunner>,
     pub(super) live_ipc: Option<LiveStreamIpc>,
     pub(super) p2p_client_child: Option<Child>,
+    pub(super) approval_child: Option<Child>,
+    pub(super) approval_cancel: Arc<AtomicBool>,
     pub stream_child: Option<Child>,
 }
 
@@ -60,6 +66,8 @@ impl MacRuntime {
             p2p_runner: None,
             live_ipc: None,
             p2p_client_child: None,
+            approval_child: None,
+            approval_cancel: Arc::new(AtomicBool::new(false)),
             stream_child: None,
         }
     }
@@ -134,6 +142,7 @@ impl MacRuntime {
 
 impl Drop for MacRuntime {
     fn drop(&mut self) {
+        self.cancel_background_approval();
         self.stop_stream();
         self.stop_host();
     }

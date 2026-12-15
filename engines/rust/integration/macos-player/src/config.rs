@@ -339,9 +339,11 @@ impl PlayerConfig {
                 m
             }
             _ => {
-                let mut m = VIDEO_FORMAT_H264 | VIDEO_FORMAT_H265 | VIDEO_FORMAT_AV1_MAIN8;
+                // Default auto to H.265/H.264 for rock-solid VideoToolbox hardware decode;
+                // users can still explicitly select "av1".
+                let mut m = VIDEO_FORMAT_H264 | VIDEO_FORMAT_H265;
                 if self.hdr {
-                    m |= VIDEO_FORMAT_H265_MAIN10 | VIDEO_FORMAT_AV1_MAIN10;
+                    m |= VIDEO_FORMAT_H265_MAIN10;
                 }
                 m
             }

@@ -11,6 +11,17 @@ impl AppleAppController {
         Some(match action {
             // --- Navigation / Modals / Window Chrome ---
             "close" | "home-view" | "answer-cancel" | "cancel-startup" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    rt.cancel_background_approval();
+                    if action == "cancel-startup" {
+                        rt.stop_stream();
+                        self.state.live_stream.active = false;
+                        self.state.live_stream.available = false;
+                    }
+                }
+                self.pending_connect_app = None;
+                self.pending_connect_device_id = None;
                 self.state.modal = None;
                 self.state.active_view = "home".into();
                 self.state.menu = None;
