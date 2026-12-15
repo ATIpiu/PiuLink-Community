@@ -1,0 +1,20 @@
+//! Pure-Rust file transfer receive directory configuration, token rotation,
+//! and staged file listing.
+
+mod client;
+mod manager;
+mod server;
+#[cfg(test)]
+mod tests;
+
+pub const FILE_TRANSFER_TRANSPORT_PROTOCOL: &str = "tls-v2";
+
+pub(super) const TRANSFER_MAGIC_FILE: &[u8; 8] = b"PIULINK1";
+pub(super) const TRANSFER_MAGIC_DIR: &[u8; 8] = b"PIULINKD";
+
+pub use client::{send_file_to_paired_peers, send_text_to_paired_peers, FileTransferTlsClient};
+pub use manager::{
+    FileTransferConfig, FileTransferManager, FileTransferPairResponse, FileTransferPeer,
+    StagedFileEntry,
+};
+pub use server::FileTransferTlsServer;

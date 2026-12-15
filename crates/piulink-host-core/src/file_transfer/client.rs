@@ -1,0 +1,271 @@
+use super::manager::{open_regular_source_file, FileTransferManager};
+use super::TRANSFER_MAGIC_FILE;
+use crate::tls_identity::{compute_cert_sha256_upper, HostTlsIdentity};
+use anyhow::{bail, Result};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use subtle::ConstantTimeEq;
+
+#[derive(Debug)]
+struct PinnedHostCertVerifier {
+    expected_fp_upper: String,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedHostCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let actual = compute_cert_sha256_upper(end_entity);
+        if actual
+            .as_bytes()
+            .ct_eq(self.expected_fp_upper.as_bytes())
+            .unwrap_u8()
+            == 1
+        {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Pure-Rust mTLS File Transfer client (`FileTransferSender.cs` replacement).
+pub struct FileTransferTlsClient;
+
+impl FileTransferTlsClient {
+    fn connect_tls(
+        addr: SocketAddr,
+        expected_server_fp: &str,
+        client_identity: &HostTlsIdentity,
+    ) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+        let mut cert_reader = std::io::Cursor::new(client_identity.cert_pem.as_bytes());
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut key_reader = std::io::Cursor::new(client_identity.key_pem.as_bytes());
+        let key = rustls_pemfile::private_key(&mut key_reader)?
+            .ok_or_else(|| anyhow::anyhow!("Missing client private key"))?;
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = Arc::new(PinnedHostCertVerifier {
+            expected_fp_upper: expected_server_fp.trim().to_ascii_uppercase(),
+            provider: provider.clone(),
+        });
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_client_auth_cert(certs, key)?,
+        );
+        let server_name = rustls_pki_types::ServerName::try_from("localhost")?;
+        let conn = rustls::ClientConnection::new(client_cfg, server_name)?;
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(120)))?;
+        tcp.set_write_timeout(Some(Duration::from_secs(120)))?;
+        Ok(rustls::StreamOwned::new(conn, tcp))
+    }
+
+    pub fn send_bytes(
+        addr: SocketAddr,
+        expected_server_fp: &str,
+        client_identity: &HostTlsIdentity,
+        device_id: &str,
+        token: &str,
+        file_name: &str,
+        payload: &[u8],
+    ) -> Result<()> {
+        let mut tls = Self::connect_tls(addr, expected_server_fp, client_identity)?;
+        let size = payload.len() as i64;
+        tls.write_all(TRANSFER_MAGIC_FILE)?;
+        tls.write_all(&(device_id.len() as u16).to_be_bytes())?;
+        tls.write_all(&(token.len() as u16).to_be_bytes())?;
+        tls.write_all(&(file_name.len() as u16).to_be_bytes())?;
+        tls.write_all(&size.to_be_bytes())?;
+        tls.write_all(device_id.as_bytes())?;
+        tls.write_all(token.as_bytes())?;
+        tls.write_all(file_name.as_bytes())?;
+        tls.write_all(payload)?;
+        tls.flush()?;
+
+        let mut ack = [0u8; 1];
+        tls.read_exact(&mut ack)?;
+        if ack[0] != 1 {
+            bail!("Remote receiver rejected file transfer.");
+        }
+        Ok(())
+    }
+
+    pub fn send_file(
+        addr: SocketAddr,
+        expected_server_fp: &str,
+        client_identity: &HostTlsIdentity,
+        device_id: &str,
+        token: &str,
+        source_path: &Path,
+    ) -> Result<()> {
+        let mut src = open_regular_source_file(source_path)?;
+        let size = src.metadata()?.len() as i64;
+        let name = source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow::anyhow!("Invalid file name"))?;
+
+        let mut tls = Self::connect_tls(addr, expected_server_fp, client_identity)?;
+
+        tls.write_all(TRANSFER_MAGIC_FILE)?;
+        tls.write_all(&(device_id.len() as u16).to_be_bytes())?;
+        tls.write_all(&(token.len() as u16).to_be_bytes())?;
+        tls.write_all(&(name.len() as u16).to_be_bytes())?;
+        tls.write_all(&size.to_be_bytes())?;
+        tls.write_all(device_id.as_bytes())?;
+        tls.write_all(token.as_bytes())?;
+        tls.write_all(name.as_bytes())?;
+
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            tls.write_all(&buf[..n])?;
+        }
+        tls.flush()?;
+
+        let mut ack = [0u8; 1];
+        tls.read_exact(&mut ack)?;
+        if ack[0] != 1 {
+            bail!("Remote receiver rejected file transfer.");
+        }
+        Ok(())
+    }
+}
+
+/// Attempts to deliver a file to all paired peers recorded in `FileTransferManager`.
+/// Returns `(sent_count, errors)`.
+pub fn send_file_to_paired_peers(
+    ft: &FileTransferManager,
+    root_dir: &Path,
+    source_path: &Path,
+) -> (usize, Vec<String>) {
+    let Ok(peers) = ft.list_peers() else {
+        return (0, Vec::new());
+    };
+    if peers.is_empty() {
+        return (0, Vec::new());
+    }
+    let Ok(identity) = HostTlsIdentity::load_or_create(root_dir) else {
+        return (0, vec!["Host TLS identity unavailable.".to_string()]);
+    };
+    let mut sent = 0usize;
+    let mut errors = Vec::new();
+    for peer in peers {
+        if peer.port == 0 || peer.address.trim().is_empty() {
+            continue;
+        }
+        let Ok(ip) = peer.address.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        let addr = SocketAddr::new(ip, peer.port);
+        match FileTransferTlsClient::send_file(
+            addr,
+            &peer.certificate_fingerprint,
+            &identity,
+            &peer.device_id,
+            &peer.token,
+            source_path,
+        ) {
+            Ok(()) => sent += 1,
+            Err(err) => errors.push(format!("{} ({addr}): {err}", peer.device_name)),
+        }
+    }
+    (sent, errors)
+}
+
+/// Attempts to deliver a UTF-8 text payload as a `.txt` file to all paired peers.
+/// Returns `(sent_count, errors)`.
+pub fn send_text_to_paired_peers(
+    ft: &FileTransferManager,
+    root_dir: &Path,
+    file_name: &str,
+    text: &str,
+) -> (usize, Vec<String>) {
+    let Ok(peers) = ft.list_peers() else {
+        return (0, Vec::new());
+    };
+    if peers.is_empty() {
+        return (0, Vec::new());
+    }
+    let Ok(identity) = HostTlsIdentity::load_or_create(root_dir) else {
+        return (0, vec!["Host TLS identity unavailable.".to_string()]);
+    };
+    let mut sent = 0usize;
+    let mut errors = Vec::new();
+    for peer in peers {
+        if peer.port == 0 || peer.address.trim().is_empty() {
+            continue;
+        }
+        let Ok(ip) = peer.address.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        let addr = SocketAddr::new(ip, peer.port);
+        match FileTransferTlsClient::send_bytes(
+            addr,
+            &peer.certificate_fingerprint,
+            &identity,
+            &peer.device_id,
+            &peer.token,
+            file_name,
+            text.as_bytes(),
+        ) {
+            Ok(()) => sent += 1,
+            Err(err) => errors.push(format!("{} ({addr}): {err}", peer.device_name)),
+        }
+    }
+    (sent, errors)
+}

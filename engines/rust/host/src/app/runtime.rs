@@ -1,0 +1,388 @@
+use crate::{
+    admin, app_catalog, audio_route, bootstrap, diagnostics, diagnostics_history, display,
+    display_modes, gamestream_warning, identity::Identity, listener::Bind, mdns, nvprefs,
+    owned_vdd_client, peer_limit, secure_capture_client, secure_input_client, session,
+    stream_mouse_keys, teardown_watchdog, upnp_worker, windows_credentials,
+};
+use super::host::{Host, HostConnectionGuard};
+use anyhow::{ensure, Context, Result};
+use std::{
+    env,
+    io,
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    sync::{atomic::AtomicUsize, Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+pub(crate) fn next_connection<T>(
+    incoming: &mut impl Iterator<Item = io::Result<T>>,
+) -> io::Result<Option<T>> {
+    for result in incoming {
+        match result {
+            Ok(socket) => return Ok(Some(socket)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) const MAX_CONNECTIONS: usize = 32;
+// One peer may not hold more than a quarter of the shared connection slots.
+pub(crate) const MAX_CONNECTIONS_PER_PEER: usize = 8;
+// A silent or trickling peer is evicted quickly; `request()` keeps the absolute
+// 10s header deadline and the TLS handshake keeps its own 10s deadline.
+pub(crate) const PRE_HEADER_IDLE_SECS: u64 = 2;
+
+pub(crate) fn listen(host: Arc<Host>, listener: TcpListener, secure: bool) -> io::Result<()> {
+    let mut incoming = listener.incoming();
+    while let Some(socket) = next_connection(&mut incoming)? {
+        let Ok(peer) = socket.peer_addr() else {
+            continue;
+        };
+        let Some(peer_slot) = host.peers.try_acquire(peer.ip()) else {
+            continue;
+        };
+        let Some(conn_guard) = HostConnectionGuard::try_acquire(&host, MAX_CONNECTIONS) else {
+            continue;
+        };
+        thread::spawn(move || {
+            let _peer_slot = peer_slot;
+            let conn_guard = conn_guard;
+            if let Err(error) = conn_guard.0.serve(socket, secure) {
+                eprintln!("Host connection closed: {error}");
+            }
+        });
+    }
+    Ok(())
+}
+
+fn owned_vdd_lease_active() -> bool {
+    let base = env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    base.join("PiuLink").join("owned-vdd-lease.marker").is_file()
+}
+
+pub(crate) fn release_leased_owned_vdd(owned_vdd: Option<&owned_vdd_client::Client>) {
+    let Some(client) = owned_vdd else {
+        return;
+    };
+    if owned_vdd_lease_active() && display::safe_owned_monitor_detach().unwrap_or(false) {
+        let _ = client.request(owned_vdd_client::Action::Disable);
+    }
+}
+
+const DEFAULT_INSTALLED_HTTP_PORT: u16 = 48989;
+
+pub(crate) fn is_valid_configured_port(port: u16) -> bool {
+    if !(1024..=65514).contains(&port) {
+        return false;
+    }
+    let derived = [
+        port,
+        port - 5,
+        port + 1,
+        port + 9,
+        port + 10,
+        port + 11,
+        port + 21,
+    ];
+    !derived.iter().any(|p| (48011..=48013).contains(p))
+}
+
+pub(crate) fn parse_configured_port(config: &str) -> Option<u16> {
+    let mut selected = None;
+    for raw in config.trim_start_matches('\u{feff}').lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("port") {
+            if let Ok(port) = value.trim().parse::<u16>() {
+                if is_valid_configured_port(port) {
+                    selected = Some(port);
+                }
+            }
+        }
+    }
+    selected
+}
+
+fn configured_installed_port(profile: &std::path::Path) -> u16 {
+    std::fs::read_to_string(profile.join("sunshine.conf"))
+        .ok()
+        .and_then(|text| parse_configured_port(&text))
+        .unwrap_or(DEFAULT_INSTALLED_HTTP_PORT)
+}
+
+fn spawn_companion_host_watchdog() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let Ok(exe) = env::current_exe() else { return; };
+    let Some(host_exe) = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("PiuLink.Host.exe"))
+        .filter(|p| p.is_file())
+    else {
+        return;
+    };
+    std::thread::Builder::new()
+        .name("companion-host-watchdog".to_string())
+        .spawn(move || {
+            let probe_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 48011));
+            loop {
+                let alive = TcpStream::connect_timeout(&probe_addr, Duration::from_millis(400)).is_ok();
+                if !alive {
+                    let _ = std::process::Command::new(&host_exe)
+                        .arg("--silent")
+                        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+                        .spawn();
+                    std::thread::sleep(Duration::from_secs(12));
+                } else {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            }
+        })
+        .ok();
+}
+
+pub(crate) fn run() -> Result<()> {
+    let args: Vec<_> = env::args().collect();
+    if args.len() == 2 && args[1] == "--recover-audio" {
+        return audio_route::recover_on_start();
+    }
+    if args.len() == 2 && args[1] == "--restore-nvprefs-undo" {
+        return nvprefs::restore_legacy_undo();
+    }
+    if args.len() == 2 && args[1] == "--recover-worker-state" {
+        let graphics = nvprefs::restore_legacy_undo();
+        let mouse_keys = stream_mouse_keys::recover();
+        let display_mode = display_modes::recover_pending();
+        let audio = audio_route::recover_on_start()
+            .and(audio_route::recover_display_context());
+        if let Err(ref error) = audio {
+            eprintln!("Audio worker recovery: {error:#}");
+        }
+        if let Err(ref error) = graphics {
+            eprintln!("NVIDIA worker recovery: {error:#}");
+        }
+        if let Err(ref error) = mouse_keys {
+            eprintln!("Mouse Keys worker recovery: {error:#}");
+        }
+        if let Err(ref error) = display_mode {
+            eprintln!("Display worker recovery: {error:#}");
+        }
+        return audio.and(graphics).and(mouse_keys).and(display_mode);
+    }
+    let (stop_event, owned_vdd) = match &args[1..] {
+        [installed, option, id] if installed == "--installed" && option == "--service-stop" => {
+            let id = uuid::Uuid::parse_str(id)?;
+            let stop = teardown_watchdog::open_service_stop(id)?;
+            if stop.system_owned {
+                secure_input_client::configure(id);
+                secure_capture_client::configure(id);
+            }
+            let broker = stop.system_owned.then(|| owned_vdd_client::Client::new(id));
+            (Some(stop), broker)
+        }
+        _ => (None, None),
+    };
+    let installed = stop_event.is_some() || (args.len() == 2 && args[1] == "--installed");
+    let managed_profile = env::var_os("PIULINK_PROFILE_LOCALAPPDATA")
+        .filter(|path| !path.is_empty())
+        .or_else(|| env::var_os("LOCALAPPDATA"))
+        .map(|path| std::path::PathBuf::from(path).join("PiuLink").join("RustHost"));
+
+    let (profile, port, name, standalone_bind, gated) = if installed {
+        let profile = managed_profile.clone().context("missing Windows user profile")?;
+        bootstrap::installed(&profile, &env::current_exe()?)?;
+        if env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_none() {
+            bootstrap::ensure_managed_credential(&profile)?;
+        }
+        spawn_companion_host_watchdog();
+        let port = configured_installed_port(&profile);
+        (
+            profile,
+            port,
+            env::var("COMPUTERNAME")?,
+            None,
+            true,
+        )
+    } else {
+        ensure!(
+            args.len() == 4,
+            "usage: piulink-stream-host PROFILE HTTP_PORT HOST_NAME or --installed"
+        );
+        let port = args[2].parse::<u16>()?;
+        ensure!(port > 5 && port <= u16::MAX - 21, "invalid base port");
+        let bind = Bind::development(
+            &env::var("PIULINK_BIND_ADDRESS").unwrap_or_else(|_| "127.0.0.1".into()),
+        )?;
+        let gated = !bind.is_loopback()
+            || env::current_exe()?
+                .with_file_name("piulink-device-access.required")
+                .try_exists()?;
+        (
+            std::path::PathBuf::from(&args[1]),
+            port,
+            args[3].clone(),
+            Some(bind),
+            gated,
+        )
+    };
+    let managed = installed || managed_profile
+        .and_then(|managed| managed.canonicalize().ok())
+        .is_some_and(|managed| profile.canonicalize().is_ok_and(|path| path == managed));
+    let identity = if installed { Identity::open(&profile)? } else { Identity::open_or_create(&profile)? };
+    if let Err(error) = stream_mouse_keys::recover() {
+        eprintln!("Mouse Keys: pending session restoration: {error:#}");
+    }
+    let catalog = app_catalog::Catalog::open(
+        &profile,
+        env::current_exe()?
+            .parent()
+            .context("missing engine directory")?
+            .into(),
+        installed,
+    )?;
+    let bind = match standalone_bind {
+        Some(bind) => bind,
+        None => catalog.configured_bind()?,
+    };
+    let http = bind.tcp(port)?;
+    let https = bind.tcp(port - 5)?;
+    let management = gated
+        .then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1)))
+        .transpose()?;
+    let mut sessions = session::Sessions::new(
+        bind,
+        port,
+        catalog.stream_audio.then(|| catalog.sinks.clone()),
+        catalog.fec_percentage,
+        catalog.ping_timeout,
+        catalog.input,
+        diagnostics_history::open(&profile),
+    )?;
+    if stop_event.as_ref().is_some_and(|stop| stop.system_owned) {
+        sessions.enable_teardown_watchdog()?;
+    }
+    sessions.recover_display_on_start();
+    if installed {
+        release_leased_owned_vdd(owned_vdd.as_ref());
+    }
+    let audio_recovery = audio_route::recover_while_running()
+        .and(audio_route::recover_display_context());
+    if let Err(error) = &audio_recovery {
+        eprintln!("Audio: pending output restoration: {error}");
+    }
+    if installed {
+        sessions.configure_nvidia(catalog.nvidia_high_power, catalog.nvidia_global_dxgi);
+    }
+    if audio_recovery.is_err() {
+        sessions.diagnostics().record(diagnostics::Event::AudioRecoveryFailed);
+    }
+    let mut upnp = Vec::new();
+    if catalog.upnp && gated {
+        for result in [
+            bind.upnp_ipv4().map(|source| upnp_worker::Worker::start(source, port)),
+            bind.upnp_ipv6().map(|source| upnp_worker::Worker::start_ipv6(source, port)),
+        ].into_iter().flatten() {
+            match result {
+                Ok(worker) => upnp.push(worker),
+                Err(error) => {
+                    sessions.diagnostics().record(diagnostics::Event::UpnpUnavailable);
+                    eprintln!("UPnP worker unavailable: {error}");
+                }
+            }
+        }
+    }
+    let discovery = mdns::Publisher::start(name.clone(), http.local_addr()?).unwrap_or_else(|error| {
+        sessions.diagnostics().record(diagnostics::Event::DiscoveryUnavailable);
+        eprintln!("Windows mDNS discovery could not start: {error}");
+        None
+    });
+    let host = Arc::new(Host {
+        identity,
+        sessions,
+        catalog,
+        advertised_encoder: Mutex::default(),
+        name,
+        port,
+        connections: AtomicUsize::new(0),
+        peers: peer_limit::PeerLimiter::new(MAX_CONNECTIONS_PER_PEER),
+        gate: gated.then(admin::Gate::default),
+        owned_vdd,
+        upnp,
+        discovery: Mutex::new(discovery),
+    });
+    host.sessions.diagnostics().record(diagnostics::Event::ListenersReady);
+    if let Some(management) = management {
+        let prelogin = env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_some();
+        let credentials = if managed && !prelogin {
+            admin::CredentialMode::Managed {
+                vault: windows_credentials::WindowsVault::canonical(),
+                installed,
+            }
+        } else {
+            admin::CredentialMode::Standalone
+        };
+        admin::start(host.clone(), management, credentials)?;
+    }
+    let secure = host.clone();
+    thread::Builder::new().name("piulink-https".into()).spawn(move || {
+        if let Err(error) = listen(secure.clone(), https, true) {
+            eprintln!("HTTPS listener failed: {error}");
+            secure.shutdown(1);
+        }
+    })?;
+    let startup = host.clone();
+    thread::spawn(move || {
+        let event = match startup.video_selection() {
+            Ok(Some(_)) => diagnostics::Event::VideoEncoderReady,
+            Ok(None) => diagnostics::Event::VideoEncoderUnavailable,
+            Err(error) => {
+                eprintln!("Video encoder discovery at startup: {error}");
+                diagnostics::Event::VideoEncoderUnavailable
+            }
+        };
+        startup.sessions.diagnostics().record(event);
+    });
+    gamestream_warning::warn_if_enabled_on_default_port(port);
+    println!("PiuLink Rust Host listening on {bind} port {port}");
+    if let Some(event) = stop_event {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{WaitForSingleObject, INFINITE}};
+        // The main listener keeps its normal error/exit behavior. A service stop thread
+        // drains all media and application workers before ending the process.
+        let managed = host.clone();
+        thread::Builder::new().name("piulink-service-stop".into()).spawn(move || {
+            if unsafe { WaitForSingleObject(event.event.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+                std::process::exit(1);
+            }
+            managed.shutdown(0);
+        })?;
+    }
+    if let Err(error) = listen(host.clone(), http, false) {
+        eprintln!("HTTP listener failed: {error}");
+        host.shutdown(1);
+    }
+    host.shutdown(0)
+}
