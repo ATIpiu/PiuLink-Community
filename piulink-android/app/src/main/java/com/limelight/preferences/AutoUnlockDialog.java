@@ -53,6 +53,26 @@ public final class AutoUnlockDialog {
         return context.getString(R.string.settings_auto_unlock_summary_configured, configured, hosts.size());
     }
 
+    public static String shortSummary(Context context) {
+        List<ComputerDetails> hosts = pairedHosts(context);
+        if (hosts.isEmpty()) {
+            return context.getString(R.string.settings_auto_unlock_status_unset);
+        }
+        int configured = 0;
+        for (ComputerDetails host : hosts) {
+            if (UnlockCredentialStore.has(context, host.uuid, host.serverCert)) {
+                configured++;
+            }
+        }
+        if (configured == 0) {
+            return context.getString(R.string.settings_auto_unlock_status_unset);
+        }
+        if (hosts.size() == 1) {
+            return context.getString(R.string.settings_auto_unlock_status_saved);
+        }
+        return configured + "/" + hosts.size() + " " + context.getString(R.string.settings_auto_unlock_status_saved);
+    }
+
     public static void showForSavedHosts(Activity activity, Runnable onChanged) {
         if (activity == null || activity.isFinishing()) {
             return;
@@ -115,6 +135,8 @@ public final class AutoUnlockDialog {
                         if (ok && onChanged != null) {
                             onChanged.run();
                         }
+                    } else {
+                        Toast.makeText(activity, R.string.pcview_auto_unlock_hint_empty, Toast.LENGTH_SHORT).show();
                     }
                 })
                 .setNegativeButton(android.R.string.cancel, null);

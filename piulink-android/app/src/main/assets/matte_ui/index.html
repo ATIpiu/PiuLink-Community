@@ -1418,6 +1418,10 @@ const state = {
   apps: { loading: false, error: '', items: [], search: '', uuid: '' },
   appsCache: {},
   remarkInput: '',
+  autoUnlockInput: '',
+  autoUnlockShowPwd: false,
+  autoUnlockError: '',
+  autoUnlockReturnModal: 'device_actions',
   settings: {
     resolution: '1920x1080',
     fps: '60',
@@ -1436,6 +1440,7 @@ const state = {
     reducedMotion: false,
     customPort: 0,
     defaultPort: 48989,
+    autoUnlockSummary: '',
     version: '0.3.371'
   },
   toastTimer: null,
@@ -1492,7 +1497,7 @@ window.onComputersUpdated = function(jsonStr) {
       }
       renderHome();
       prefetchAppsForPrimary();
-      if (state.modal === 'discovering') renderModal();
+      if (state.modal === 'discovering' || state.modal === 'device_actions' || state.modal === 'auto_unlock_hosts') renderModal();
       if (state.modal === 'apps') updateMatteAppResults();
     }
   } catch (e) {}
@@ -2088,6 +2093,69 @@ function saveRemark() {
   showToast('备注已更新');
 }
 
+function openAutoUnlockModal(uuid, returnModal) {
+  state.actionUuid = uuid;
+  state.autoUnlockInput = '';
+  state.autoUnlockShowPwd = false;
+  state.autoUnlockError = '';
+  state.autoUnlockReturnModal = returnModal || 'device_actions';
+  openModal('auto_unlock');
+}
+
+function openAutoUnlockFromSettings() {
+  const paired = state.devices.filter(x => x.paired || x.hasCert);
+  if (!paired.length) {
+    showToast('暂无已配对主机，请先在首页配对电脑');
+    return;
+  }
+  if (paired.length === 1) {
+    openAutoUnlockModal(paired[0].uuid, 'settings');
+    return;
+  }
+  openModal('auto_unlock_hosts');
+}
+
+function toggleAutoUnlockPwdVisible() {
+  const el = document.getElementById('auto-unlock-input');
+  if (el) state.autoUnlockInput = el.value;
+  state.autoUnlockShowPwd = !state.autoUnlockShowPwd;
+  renderModal();
+  setTimeout(() => {
+    const next = document.getElementById('auto-unlock-input');
+    if (next) {
+      next.focus();
+      const len = next.value.length;
+      try { next.setSelectionRange(len, len); } catch (e) {}
+    }
+  }, 0);
+}
+
+function saveAutoUnlock() {
+  const el = document.getElementById('auto-unlock-input');
+  const val = el ? el.value : state.autoUnlockInput;
+  state.autoUnlockInput = val;
+  if (!val) {
+    state.autoUnlockError = '请输入 Windows 锁屏 PIN 或密码';
+    renderModal();
+    return;
+  }
+  state.autoUnlockError = '';
+  state.autoUnlockInput = '';
+  if (native() && native().saveAutoUnlock) {
+    native().saveAutoUnlock(state.actionUuid, val);
+  }
+  openModal(state.autoUnlockReturnModal || 'device_actions');
+}
+
+function clearAutoUnlock() {
+  state.autoUnlockInput = '';
+  state.autoUnlockError = '';
+  if (native() && native().clearAutoUnlock) {
+    native().clearAutoUnlock(state.actionUuid);
+  }
+  openModal(state.autoUnlockReturnModal || 'device_actions');
+}
+
 function toggleAccessPwdVisible() {
   const el = document.getElementById('access-pwd-input');
   if (el) state.accessPasswordInput = el.value;
@@ -2269,6 +2337,10 @@ function renderModal() {
           </button>
         </div>
         <div class="p-modal-group">
+          ${(d.paired || d.hasCert) ? `
+          <button class="p-list-item" type="button" data-act="open-auto-unlock" data-uuid="${esc(d.uuid)}">
+            ${ico('key', 19)}<span><strong>锁屏自动解锁</strong><small>${d.hasAutoUnlock ? '已配置锁屏 PIN / 密码 · 点击修改或清除' : '连接锁屏电脑时自动输入 PIN / 密码解锁'}</small></span>${ico('chevronRight', 17)}
+          </button>` : ''}
           <button class="p-list-item" type="button" data-act="wake" data-uuid="${esc(d.uuid)}">
             ${ico('power', 19)}<span><strong>网络唤醒 (WOL)</strong><small>发送局域网魔术包唤醒睡眠主机</small></span>${ico('chevronRight', 17)}
           </button>
@@ -2307,6 +2379,53 @@ function renderModal() {
       <div class="p-modal-foot">
         <button class="p-btn p-secondary" type="button" onclick="openModal('device_actions')">取消</button>
         <button class="p-btn p-primary" type="button" onclick="saveRemark()">保存</button>
+      </div>`;
+    return;
+  }
+
+  if (state.modal === 'auto_unlock' && d) {
+    const backTarget = state.autoUnlockReturnModal || 'device_actions';
+    modal.innerHTML = `
+      <div class="p-modal-head">
+        <h2>${esc(d.remark || d.name)} · 锁屏自动解锁</h2>
+        <button class="p-icon-button" type="button" onclick="openModal('${esc(backTarget)}')">${ico('x', 19)}</button>
+      </div>
+      <div class="p-modal-body">
+        <p class="p-note" style="margin-bottom:12px;">${d.hasAutoUnlock
+          ? '已为此电脑在本机 Android KeyStore 加密保存解锁密码。输入新密码可更新，或点击「清除」移除。'
+          : '使用 Android KeyStore 在本机加密保存 Windows 锁屏 PIN 或密码。远控开始时如检测到主机锁屏，将自动输入密码并回车解锁；未锁屏时不会发送任何按键。'}</p>
+        <label class="p-form-label" for="auto-unlock-input">锁屏 PIN 或密码</label>
+        <div class="p-pwd-wrap">
+          <input id="auto-unlock-input" type="${state.autoUnlockShowPwd ? 'text' : 'password'}" class="p-field p-pwd-field" placeholder="${d.hasAutoUnlock ? '输入新密码以覆盖（当前已保存）' : '输入 Windows 锁屏 PIN 或密码'}" autocomplete="off" value="${esc(state.autoUnlockInput)}" oninput="state.autoUnlockInput=this.value" onkeydown="if(event.key==='Enter')saveAutoUnlock()">
+          <button class="p-pwd-toggle" type="button" aria-label="${state.autoUnlockShowPwd ? '隐藏密码' : '显示密码'}" onclick="toggleAutoUnlockPwdVisible()">${ico(state.autoUnlockShowPwd ? 'eyeOff' : 'eye', 17)}</button>
+        </div>
+        ${state.autoUnlockError ? `<div class="p-form-error" style="margin-top:8px;">${esc(state.autoUnlockError)}</div>` : ''}
+      </div>
+      <div class="p-modal-foot">
+        ${d.hasAutoUnlock ? `<button class="p-btn p-danger" type="button" onclick="clearAutoUnlock()">清除</button>` : ''}
+        <button class="p-btn p-secondary" type="button" onclick="openModal('${esc(backTarget)}')">取消</button>
+        <button class="p-btn p-primary" type="button" onclick="saveAutoUnlock()">保存</button>
+      </div>`;
+    return;
+  }
+
+  if (state.modal === 'auto_unlock_hosts') {
+    const paired = state.devices.filter(x => x.paired || x.hasCert);
+    modal.innerHTML = `
+      <div class="p-modal-head">
+        <h2>锁屏自动解锁</h2>
+        <button class="p-icon-button" type="button" onclick="openModal('settings')">${ico('x', 19)}</button>
+      </div>
+      <div class="p-modal-body">
+        ${paired.length ? `<div class="p-modal-group">${paired.map(x => `
+          <button class="p-list-item" type="button" data-act="open-auto-unlock-settings" data-uuid="${esc(x.uuid)}">
+            ${ico('key', 19)}
+            <span><strong>${esc(x.remark || x.name)}</strong><small>${x.hasAutoUnlock ? '已配置锁屏 PIN / 密码' : '未设置'}</small></span>
+            ${ico('chevronRight', 17)}
+          </button>`).join('')}</div>` : '<p class="p-note">暂无已配对主机，请先在首页配对电脑。</p>'}
+      </div>
+      <div class="p-modal-foot">
+        <button class="p-btn p-secondary" type="button" onclick="openModal('settings')">返回设置</button>
       </div>`;
     return;
   }
@@ -2364,6 +2483,11 @@ function renderModal() {
           <button class="p-list-item" type="button" onclick="openModal('audio')">
             ${ico('volume', 19)}
             <span><strong>声音与超级屏</strong><small>${s.smartDisplay ? '智能超级屏开' : '使用主机当前屏'} · ${s.hostAudio ? '电脑端同步发声' : '仅设备发声'}</small></span>
+            ${ico('chevronRight', 17)}
+          </button>
+          <button class="p-list-item" type="button" onclick="openAutoUnlockFromSettings()">
+            ${ico('key', 19)}
+            <span><strong>锁屏自动解锁</strong><small>${esc(s.autoUnlockSummary || '为已配对电脑设置锁屏 PIN 或密码')}</small></span>
             ${ico('chevronRight', 17)}
           </button>
         </div>
@@ -2640,6 +2764,8 @@ document.addEventListener('click', function (e) {
     state.remarkInput = dev && dev.remark ? dev.remark : '';
     openModal('edit_remark');
   }
+  else if (act === 'open-auto-unlock') { openAutoUnlockModal(uuid, 'device_actions'); }
+  else if (act === 'open-auto-unlock-settings') { openAutoUnlockModal(uuid, 'auto_unlock_hosts'); }
   else if (act === 'wake') { closeModal(); if (native()) native().wakeComputer(uuid); }
   else if (act === 'ssh') { closeModal(); if (native()) native().openSsh(uuid); }
   else if (act === 'send-file') { closeModal(); if (native()) native().sendFile(uuid); }

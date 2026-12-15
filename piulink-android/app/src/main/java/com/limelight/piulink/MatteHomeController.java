@@ -32,9 +32,11 @@ import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.http.PairingManager;
 import com.limelight.preferences.AddComputerManually;
+import com.limelight.preferences.AutoUnlockDialog;
 import com.limelight.preferences.LogActivity;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.preferences.StreamSettings;
+import com.limelight.preferences.UnlockCredentialStore;
 import com.limelight.preferences.UpdateActivity;
 import com.limelight.utils.NetHelper;
 import com.limelight.utils.ServerHelper;
@@ -216,6 +218,8 @@ public final class MatteHomeController {
                     item.put("activeAddress", details.activeAddress != null ? details.activeAddress.toString() : "");
                     item.put("hasInvite", ConnectionHistory.hasAcceptedInvite(activity, details.uuid));
                     item.put("lastUsed", ConnectionHistory.latestUsedMs(activity, details.uuid));
+                    item.put("hasAutoUnlock", details.serverCert != null
+                            && UnlockCredentialStore.has(activity, details.uuid, details.serverCert));
                     array.put(item);
                 } catch (JSONException ignored) {
                 }
@@ -474,6 +478,40 @@ public final class MatteHomeController {
         }
 
         @JavascriptInterface
+        public void saveAutoUnlock(String uuid, String credential) {
+            runOnUi(() -> {
+                ComputerDetails pc = callbacks.findComputer(uuid);
+                if (pc == null || pc.serverCert == null) {
+                    showToast(activity.getString(R.string.pcview_auto_unlock_save_failed));
+                    return;
+                }
+                if (!UnlockCredentialStore.isValidCredential(credential)) {
+                    showToast(activity.getString(R.string.pcview_auto_unlock_hint_empty));
+                    return;
+                }
+                boolean ok = UnlockCredentialStore.save(activity, pc.uuid, pc.serverCert, credential);
+                showToast(activity.getString(ok
+                        ? R.string.pcview_auto_unlock_saved
+                        : R.string.pcview_auto_unlock_save_failed));
+                if (ok) {
+                    callbacks.onComputersSynced();
+                    reloadSettings();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void clearAutoUnlock(String uuid) {
+            runOnUi(() -> {
+                if (uuid == null || uuid.isEmpty()) return;
+                UnlockCredentialStore.clear(activity, uuid);
+                showToast(activity.getString(R.string.pcview_auto_unlock_cleared));
+                callbacks.onComputersSynced();
+                reloadSettings();
+            });
+        }
+
+        @JavascriptInterface
         public void wakeComputer(String uuid) {
             runOnUi(() -> {
                 ComputerDetails pc = callbacks.findComputer(uuid);
@@ -649,6 +687,7 @@ public final class MatteHomeController {
                 obj.put("reducedMotion", prefs.getBoolean(PREF_REDUCED_MOTION, false));
                 obj.put("customPort", NvHTTP.getConfiguredCustomHttpPort(activity));
                 obj.put("defaultPort", NvHTTP.DEFAULT_HTTP_PORT);
+                obj.put("autoUnlockSummary", AutoUnlockDialog.summary(activity));
                 obj.put("version", BuildConfig.VERSION_NAME);
             } catch (JSONException ignored) {
             }

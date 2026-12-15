@@ -25,6 +25,7 @@ import android.widget.TextView;
 
 import com.limelight.BuildConfig;
 import com.limelight.R;
+import com.limelight.preferences.AutoUnlockDialog;
 import com.limelight.preferences.LogActivity;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.preferences.RendezvousServersDialog;
@@ -109,7 +110,7 @@ public final class MobileSettingsOverview extends LinearLayout {
 
     // Detail values & switches
     private final TextView codecValue, touchValue, soundValue, hwPadValue,
-            gamepadValue, hostValue, themeValue, rendezvousValue, versionValue;
+            gamepadValue, hostValue, themeValue, autoUnlockValue, rendezvousValue, versionValue;
     private final CheckBox perfSwitch, pipSwitch;
     private final View perfRow, pipRow;
     private final String[] modeValues;
@@ -462,6 +463,8 @@ public final class MobileSettingsOverview extends LinearLayout {
         rightColumn.addView(toolsGroup, new LayoutParams(-1, -2));
         addSectionHeading(toolsGroup, R.string.settings_group_tools, false);
         LinearLayout toolsCard = createGroupCard(toolsGroup);
+        autoUnlockValue = addActionRow(toolsCard, R.string.settings_auto_unlock_title, true, true,
+                () -> AutoUnlockDialog.showForSavedHosts(activity, () -> refresh(false)));
         rendezvousValue = addActionRow(toolsCard, R.string.title_rendezvous_servers, true, true,
                 () -> RendezvousServersDialog.show(activity, () -> refresh(false)));
         addActionRow(toolsCard, R.string.settings_row_view_logs, false, true,
@@ -578,6 +581,9 @@ public final class MobileSettingsOverview extends LinearLayout {
         pipRow.setContentDescription(activity.getString(R.string.settings_row_pip) + " · "
                 + activity.getString(pipOn ? R.string.settings_on_state : R.string.settings_off_state));
 
+        if (autoUnlockValue != null) {
+            autoUnlockValue.setText(AutoUnlockDialog.shortSummary(activity));
+        }
         if (rendezvousValue != null) {
             rendezvousValue.setText(RendezvousServersDialog.shortSummary(activity));
         }
