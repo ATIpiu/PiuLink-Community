@@ -23,7 +23,8 @@ pub use mode_ops::{
 };
 #[allow(unused_imports)]
 pub(crate) use recovery::{
-    detect_active_virtual_display, expected_restore_monitor_paths, should_run_late_settle_pass,
+    detect_active_virtual_display, expected_restore_monitor_paths,
+    has_unexpected_new_physical_monitor, should_run_late_settle_pass,
     should_teardown_vdd_on_journal_restore,
 };
 pub use recovery::{
