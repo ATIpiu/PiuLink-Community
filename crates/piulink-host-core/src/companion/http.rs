@@ -464,6 +464,15 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                         .map(|s| s.active_streams > 0)
                         .unwrap_or(false);
                     if !active_streams {
+                        *ctx.selected_display_id
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        *ctx.exclusive_display
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = false;
+                        *ctx.virtual_extension_active
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = false;
                         if let Some(r) = ctx.recovery.as_ref() {
                             let _ = r.repair_desktop();
                         }
