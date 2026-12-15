@@ -705,10 +705,13 @@ static bool pl_vt_ensure_session(PLVtDecoder *dec) {
         st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
             kCFAllocatorDefault, 3, ps, sizes, 4, NULL, &desc);
     } else if (dec->codec == PL_CODEC_AV1) {
-        // Minimal av1C box: marker=1, version=1 (0x81), seq_profile=0, seq_level_idx_0=8, flags=0
-        const uint8_t av1c[4] = { 0x81, 0x08, 0x00, 0x00 };
-        CFDataRef av1c_data = CFDataCreate(kCFAllocatorDefault, av1c, sizeof(av1c));
-        NSDictionary *atoms = @{ @"av1C": (__bridge NSData *)av1c_data };
+        // Build av1C box with Sequence Header OBU in configOBUs if available in dec->sps.
+        uint8_t av1c_hdr[4] = { 0x81, 0x0D, 0x0C, 0x00 };
+        NSMutableData *av1c_data = [NSMutableData dataWithBytes:av1c_hdr length:4];
+        if (dec->sps && dec->sps_len > 0) {
+            [av1c_data appendBytes:dec->sps length:dec->sps_len];
+        }
+        NSDictionary *atoms = @{ @"av1C": av1c_data };
         NSDictionary *ext = @{
             (__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: atoms,
         };
@@ -719,10 +722,11 @@ static bool pl_vt_ensure_session(PLVtDecoder *dec) {
             dec->height,
             (__bridge CFDictionaryRef)ext,
             &desc);
-        CFRelease(av1c_data);
     }
 
     if (st != noErr || !desc) {
+        fprintf(stderr, "PiuLinkStream: CMVideoFormatDescriptionCreate failed (codec=%d st=%d)\n",
+                dec->codec, (int)st);
         return false;
     }
 
@@ -747,6 +751,8 @@ static bool pl_vt_ensure_session(PLVtDecoder *dec) {
         &cb,
         &sess);
     if (st != noErr || !sess) {
+        fprintf(stderr, "PiuLinkStream: VTDecompressionSessionCreate failed (codec=%d st=%d)\n",
+                dec->codec, (int)st);
         CFRelease(desc);
         return false;
     }
@@ -831,6 +837,34 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
     size_t avcc_len = 0;
 
     if (dec->codec == PL_CODEC_AV1) {
+        // Extract OBU_SEQUENCE_HEADER (type=1) from AV1 bitstream for av1C configOBUs if present.
+        size_t p = 0;
+        while (p < len) {
+            uint8_t hdr = data[p];
+            uint8_t obu_type = (hdr >> 3) & 0x0F;
+            bool has_ext = (hdr & 0x04) != 0;
+            bool has_size = (hdr & 0x02) != 0;
+            size_t obu_start = p;
+            p += 1 + (has_ext ? 1 : 0);
+            if (!has_size || p >= len) break;
+            size_t obu_size = 0;
+            unsigned shift = 0;
+            while (p < len && shift < 56) {
+                uint8_t b = data[p++];
+                obu_size |= (size_t)(b & 0x7F) << shift;
+                if ((b & 0x80) == 0) break;
+                shift += 7;
+            }
+            if (p + obu_size > len) break;
+            if (obu_type == 1) {
+                size_t total_obu = (p + obu_size) - obu_start;
+                if (pl_replace_buf(&dec->sps, &dec->sps_len, data + obu_start, total_obu)) {
+                    pl_vt_reset_session(dec);
+                }
+                break;
+            }
+            p += obu_size;
+        }
         avcc_buf = (uint8_t *)malloc(len);
         if (!avcc_buf) return -1;
         memcpy(avcc_buf, data, len);
@@ -937,6 +971,8 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
     st = VTDecompressionSessionDecodeFrame(dec->session, sample_buf, 0, NULL, &flags_out);
     CFRelease(sample_buf);
     if (st != noErr) {
+        fprintf(stderr, "PiuLinkStream: VTDecompressionSessionDecodeFrame failed (codec=%d st=%d)\n",
+                dec->codec, (int)st);
         return -1;
     }
 

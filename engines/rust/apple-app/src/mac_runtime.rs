@@ -484,6 +484,7 @@ struct HostShared {
     awdl_paused: bool,
     awdl_keep_down: Arc<AtomicBool>,
     last_invite_renew: Instant,
+    approval_auth_result: Option<Result<AccessAuthOutcome, String>>,
 }
 
 impl Default for HostShared {
@@ -505,6 +506,7 @@ impl Default for HostShared {
             awdl_paused: false,
             awdl_keep_down: Arc::new(AtomicBool::new(false)),
             last_invite_renew: Instant::now(),
+            approval_auth_result: None,
         }
     }
 }
@@ -519,6 +521,7 @@ pub struct MacRuntime {
     p2p_runner: Option<P2pRendezvousRunner>,
     live_ipc: Option<LiveStreamIpc>,
     p2p_client_child: Option<Child>,
+    approval_child: Option<Child>,
     pub stream_child: Option<Child>,
 }
 
@@ -534,6 +537,7 @@ impl MacRuntime {
             p2p_runner: None,
             live_ipc: None,
             p2p_client_child: None,
+            approval_child: None,
             stream_child: None,
         }
     }
@@ -1717,6 +1721,107 @@ impl MacRuntime {
         })
     }
 
+    pub fn cancel_background_approval(&mut self) {
+        if let Some(mut child) = self.approval_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.approval_auth_result = None;
+    }
+
+    pub fn take_approval_auth_result(&mut self) -> Option<Result<AccessAuthOutcome, String>> {
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.approval_auth_result.take()
+    }
+
+    pub fn start_background_approval(&mut self, device: &DeviceEntry) {
+        self.cancel_background_approval();
+        if !self.paths.stream_bin.exists() {
+            return;
+        }
+        let raw_target = device
+            .routes
+            .iter()
+            .find(|r| r.active)
+            .map(|r| r.address.as_str())
+            .unwrap_or(device.address.as_str())
+            .trim();
+        if raw_target.is_empty()
+            || raw_target.starts_with("https://")
+            || raw_target.starts_with("http://")
+        {
+            return;
+        }
+        let host_only = if raw_target.starts_with('[') {
+            raw_target
+                .split(']')
+                .next()
+                .unwrap_or(raw_target)
+                .trim_start_matches('[')
+        } else {
+            raw_target.rsplit_once(':').map(|(h, _)| h).unwrap_or(raw_target)
+        };
+        let Ok(mut child) = Command::new(&self.paths.stream_bin)
+            .arg("--piulink-access-authorize")
+            .arg(format!("{host_only}:48011"))
+            .arg("--request-approval")
+            .env("PIULINK_QT_HEADLESS", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        self.approval_child = Some(child);
+        let shared = Arc::clone(&self.shared);
+        thread::spawn(move || {
+            let mut out_bytes = Vec::new();
+            if let Some(mut out) = stdout {
+                let _ = out.read_to_end(&mut out_bytes);
+            }
+            let mut err_bytes = Vec::new();
+            if let Some(mut err) = stderr {
+                let _ = err.read_to_end(&mut err_bytes);
+            }
+            if out_bytes.is_empty() {
+                return;
+            }
+            let parsed = serde_json::from_slice::<Value>(&out_bytes)
+                .map(|val| AccessAuthOutcome {
+                    status: val
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Unavailable")
+                        .to_owned(),
+                    launch_permit: val
+                        .get("launchPermit")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    host_fingerprint: val
+                        .get("hostFingerprint")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                })
+                .map_err(|e| {
+                    let s = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+                    if s.is_empty() {
+                        format!("解析主机批准结果失败：{e}")
+                    } else {
+                        s
+                    }
+                });
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.approval_auth_result = Some(parsed);
+            g.dirty = true;
+        });
+    }
+
     pub fn launch_stream(
         &mut self,
         device: &DeviceEntry,
@@ -1863,6 +1968,7 @@ pub struct AccessAuthOutcome {
 
 impl Drop for MacRuntime {
     fn drop(&mut self) {
+        self.cancel_background_approval();
         self.stop_stream();
         self.stop_host();
     }

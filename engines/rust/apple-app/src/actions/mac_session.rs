@@ -36,17 +36,18 @@ impl AppleAppController {
                                 self.state.modal = Some("authorization".into());
                                 self.state.prompt = Some(PromptState {
                                     title: "连接授权".into(),
-                                    waiting: false,
+                                    waiting: true,
                                     host: dev_clone.name.clone(),
                                     fingerprint: auth.host_fingerprint,
-                                    message: "请输入目标主机的连接密码以完成授权。".into(),
-                                    can_request_owner: false,
+                                    message: "已向对方主机发送连接请求，等待确认或输入连接密码。".into(),
+                                    can_request_owner: true,
                                     confirm: "确认".into(),
                                     error: None,
                                     remaining_attempts: None,
                                 });
-                                self.state.status = "需要输入主机连接密码以完成授权。".into();
-                                return Some(DispatchResult::ok(action, "请输入主机连接密码。"));
+                                rt.start_background_approval(&dev_clone);
+                                self.state.status = "正在等待主机确认，也可直接输入连接密码。".into();
+                                return Some(DispatchResult::ok(action, "正在等待主机确认。"));
                             }
                             other => {
                                 let msg = format!("主机未接受设备授权：{other}");
@@ -143,6 +144,9 @@ impl AppleAppController {
                         .authorize_stream_host(&dev_clone, Some(pwd), false);
                     match auth_res {
                         Ok(auth) if auth.status == "Authorized" => {
+                            if let Some(ref mut rt) = self.mac_rt {
+                                rt.cancel_background_approval();
+                            }
                             self.pending_connect_app = None;
                             self.state.awaiting_access = false;
                             self.state.modal = None;
