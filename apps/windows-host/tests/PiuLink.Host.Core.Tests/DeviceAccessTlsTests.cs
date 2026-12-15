@@ -45,8 +45,9 @@ internal static class DeviceAccessTlsTests
             var endpoint = new DeviceAccessEndpoint(authority, onAuthorized: (_, channel, _, result, _) =>
             {
                 var durable = new DeviceAccessAuthority(hostKey, Path.Combine(folder, "devices.json"), clock);
-                Require(durable.GetDevices().Any(d => d.StreamCertificate == channel.StreamCertificate),
-                    "Engine enrollment ran before its authenticated owner was durable.");
+                if (result.Method != "once")
+                    Require(durable.GetDevices().Any(d => d.StreamCertificate == channel.StreamCertificate),
+                        "Engine enrollment ran before its authenticated owner was durable.");
                 certificateToRevoke = result.PreviousStreamCertificate;
                 Require(!authority.ConsumeLaunchPermit(result.LaunchPermit, channel.StreamCertificate, channel.RouteId),
                     "The launch permit became usable before engine enrollment.");
@@ -66,8 +67,10 @@ internal static class DeviceAccessTlsTests
             var attendedOnly = await Connect(deviceKey, hostKey, null, null, true, true);
             Require(attendedOnly.Method == "once", "An owner could not approve without a configured password.");
             var reloaded = new DeviceAccessAuthority(hostKey, Path.Combine(folder, "devices.json"), clock);
-            Require(!reloaded.HasPassword && !reloaded.GetDevices().Single().Trusted, "Reload changed attended-only access.");
-            Require(authority.RemoveDeviceFromLocalOwner(fingerprint), "Could not reset attended-only fixture.");
+            Require(!reloaded.HasPassword && reloaded.GetDevices().Length == 0, "AllowOnce must not persist into devices-v1.json.");
+            Require(authority.ConsumeLaunchPermit(attendedOnly.LaunchPermit, streamCertificate, route), "AllowOnce launch permit was rejected.");
+            Require(authority.TakePendingOnceRevocations(hasActiveStreams: false, sessionJustEnded: true).Contains(streamCertificate, StringComparer.OrdinalIgnoreCase),
+                "AllowOnce certificate was not queued for revocation after session end.");
             allow = false;
             authority.SetPassword(password);
             authority.SetInvitation(invite, DateTimeOffset.UtcNow.AddMinutes(10));
@@ -120,8 +123,11 @@ internal static class DeviceAccessTlsTests
             beforeDecision = null;
             Require(authority.ConsumeLaunchPermit(once.LaunchPermit, streamCertificate, route), "Owner approval did not issue a permit.");
             Require(!authority.ConsumeLaunchPermit(once.LaunchPermit, streamCertificate, route), "Single approval was reusable.");
-            Require((await Connect(deviceKey, hostKey, null, null)).Status == "PasswordRequired", "Single approval trusted the device.");
-            Require(authority.RemoveDeviceFromLocalOwner(fingerprint), "Test device could not be reset.");
+            Require((await Connect(deviceKey, hostKey, null, null)).Status == "InviteRequired", "Single approval left a permanent device registration.");
+            Require((await Connect(deviceKey, hostKey, null, null, direct: true)).Status == "PasswordRequired", "Single approval trusted the device.");
+            Require(authority.GetDevices().Length == 0, "AllowOnce left an orphan device record.");
+            Require(authority.TakePendingOnceRevocations(hasActiveStreams: false, sessionJustEnded: true).Contains(streamCertificate, StringComparer.OrdinalIgnoreCase),
+                "AllowOnce certificate was not queued for revocation.");
             approved = OwnerDecision.TrustDevice;
             engineReady = false;
             var unavailable = await Connect(deviceKey, hostKey, null, null, true, true);
@@ -202,8 +208,8 @@ internal static class DeviceAccessTlsTests
                 authority.ConsumeLaunchPermit(reboundByOwner.LaunchPermit, rotatedCertThumb, route),
                 "Owner approval could not rebind a new device key to an existing certificate.");
             Require(authority.GetDevices().All(d => d.KeyFingerprint != fingerprint) &&
-                authority.GetDevices().Single(d => d.KeyFingerprint == replacementFp).StreamCertificate == rotatedCertThumb,
-                "Old device binding was not replaced on owner-approved key rotation.");
+                authority.GetDevices().Length == 0,
+                "Old device binding was not cleared or AllowOnce left an orphan record on owner-approved key rotation.");
             return;
 
             Task<DeviceAccessClientResult> Connect(TestDeviceKey key, string expectedHost, string? suppliedPassword, byte[]? suppliedInvite, bool ask = false, bool direct = false,

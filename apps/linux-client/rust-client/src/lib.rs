@@ -255,12 +255,48 @@ pub fn save_host_record(
     mac: Option<String>,
 ) -> Result<ComputerRecord> {
     let mut reg = load_registry(paths)?;
-    let mut rec = ComputerRecord::new(uuid, name, address);
-    if let Some(p) = port {
-        rec.http_port = p;
-        rec.https_port = p.saturating_sub(5);
-    }
-    rec.mac_address = mac;
+    let existing = reg
+        .get_by_uuid(uuid)
+        .cloned()
+        .or_else(|| reg.get_by_address(address).cloned());
+
+    let rec = if let Some(mut prev) = existing {
+        let old_uuid = prev.uuid.clone();
+        prev.uuid = uuid.to_string();
+        if !name.trim().is_empty()
+            && (prev.name.trim().is_empty() || !name.starts_with("Host-"))
+        {
+            prev.name = name.to_string();
+        }
+        if prev
+            .local_address
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            prev.local_address = Some(address.to_string());
+        } else if !prev.matches_address(address) {
+            prev.remote_address = Some(address.to_string());
+        }
+        if let Some(p) = port {
+            prev.http_port = p;
+            prev.https_port = p.saturating_sub(5);
+        }
+        if let Some(m) = mac {
+            prev.mac_address = Some(m);
+        }
+        if !old_uuid.eq_ignore_ascii_case(uuid) {
+            reg.remove(&old_uuid);
+        }
+        prev
+    } else {
+        let mut created = ComputerRecord::new(uuid, name, address);
+        if let Some(p) = port {
+            created.http_port = p;
+            created.https_port = p.saturating_sub(5);
+        }
+        created.mac_address = mac;
+        created
+    };
     reg.upsert(rec.clone())?;
     save_registry(paths, &reg)?;
     Ok(rec)
@@ -622,6 +658,27 @@ mod tests {
         assert!(html.contains("btn-rendezvous-save"));
         assert!(html.contains("btn-rendezvous-reset"));
         assert!(html.contains("打洞服务器（支持多个，每行一个，并发优先取最快）"));
+
+        let _ = fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn save_host_record_merges_without_clobbering_existing_routes_or_pair_state() {
+        let paths = test_paths("merge-host");
+        let host_id = "11111111-2222-3333-4444-555555555555";
+        let mut rec = save_host_record(&paths, host_id, "MyLinux", "192.168.1.20", None, None).unwrap();
+        rec.pair_state = PairState::Paired;
+        let mut reg = load_registry(&paths).unwrap();
+        reg.upsert(rec).unwrap();
+        save_registry(&paths, &reg).unwrap();
+
+        let merged = save_host_record(&paths, host_id, "Host-11111111", "100.64.0.10", None, None).unwrap();
+        assert_eq!(merged.uuid, host_id);
+        assert_eq!(merged.name, "MyLinux");
+        assert_eq!(merged.pair_state, PairState::Paired);
+        assert_eq!(merged.local_address.as_deref(), Some("192.168.1.20"));
+        assert_eq!(merged.remote_address.as_deref(), Some("100.64.0.10"));
+        assert_eq!(load_registry(&paths).unwrap().len(), 1);
 
         let _ = fs::remove_dir_all(&paths.data_dir);
     }

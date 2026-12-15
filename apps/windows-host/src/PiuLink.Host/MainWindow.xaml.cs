@@ -2171,6 +2171,11 @@ public partial class MainWindow : Window
                 credential.Secret);
             if (_remoteDisplaySettingsBusy || _sunshineConfigurationBusy) return;
             RenderSunshineOverview(overview);
+            if (DeviceAccessRequested())
+            {
+                try { await GetDeviceAccess().CleanupOnceGrantsAsync(overview.HasActiveStreams, CancellationToken.None); }
+                catch { }
+            }
             if (SessionGuardianCheckBox.IsChecked != true)
             {
                 _sessionGuardianFailureCount = 0;

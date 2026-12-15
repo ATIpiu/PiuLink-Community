@@ -110,6 +110,16 @@ public class ComputerDetails {
         }
     }
 
+    public static boolean isLoopbackAddress(String address) {
+        if (address == null) {
+            return false;
+        }
+        return address.startsWith("127.")
+                || address.equals("::1")
+                || address.equals("0:0:0:0:0:0:0:1")
+                || address.equalsIgnoreCase("localhost");
+    }
+
     public void update(ComputerDetails details) {
         this.state = details.state;
         this.name = details.name;
@@ -130,7 +140,7 @@ public class ComputerDetails {
             // port to the current remote address. We may have tried to guess it previously.
             this.remoteAddress.port = details.externalPort;
         }
-        if (details.manualAddress != null) {
+        if (details.manualAddress != null && !isLoopbackAddress(details.manualAddress.address)) {
             this.manualAddress = details.manualAddress;
         }
         if (details.ipv6Address != null) {

@@ -1513,8 +1513,9 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         for (int i = 0; i < pcGridAdapter.getCount(); i++) {
             ComputerObject computer = (ComputerObject) pcGridAdapter.getItem(i);
 
-            // Check if this is the same computer
-            if (details.uuid != null && details.uuid.equalsIgnoreCase(computer.details.uuid)) {
+            // Check if this is the same computer by UUID or pinned server certificate
+            if ((details.uuid != null && details.uuid.equalsIgnoreCase(computer.details.uuid)) ||
+                    (details.serverCert != null && details.serverCert.equals(computer.details.serverCert))) {
                 existingEntry = computer;
                 break;
             }

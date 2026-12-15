@@ -177,6 +177,8 @@ pub struct PairedDevice {
     pub uuid: String,
     pub name: String,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_key_fingerprint: Option<String>,
     pub trusted: bool,
     #[serde(default)]
     pub addresses: Vec<String>,
@@ -262,6 +264,7 @@ pub fn hash_access_password(password: &str) -> String {
 
 pub fn enroll_sunshine_paired_cert(
     sunshine_state_path: &Path,
+    host_id: &str,
     uuid: &str,
     name: &str,
     cert_pem: &str,
@@ -269,16 +272,27 @@ pub fn enroll_sunshine_paired_cert(
     if let Some(parent) = sunshine_state_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let resolved_host_id = if host_id.trim().is_empty() {
+        Uuid::new_v4().to_string()
+    } else {
+        host_id.trim().to_string()
+    };
     let mut root_val: serde_json::Value = if sunshine_state_path.is_file() {
         fs::read_to_string(sunshine_state_path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_else(|| serde_json::json!({ "root": { "uniqueid": Uuid::new_v4().to_string(), "named_devices": [] } }))
+            .unwrap_or_else(|| serde_json::json!({ "root": { "uniqueid": resolved_host_id, "named_devices": [] } }))
     } else {
-        serde_json::json!({ "root": { "uniqueid": Uuid::new_v4().to_string(), "named_devices": [] } })
+        serde_json::json!({ "root": { "uniqueid": resolved_host_id, "named_devices": [] } })
     };
     if !root_val["root"].is_object() {
-        root_val["root"] = serde_json::json!({ "uniqueid": Uuid::new_v4().to_string(), "named_devices": [] });
+        root_val["root"] = serde_json::json!({ "uniqueid": resolved_host_id, "named_devices": [] });
+    }
+    if root_val["root"]["uniqueid"]
+        .as_str()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        root_val["root"]["uniqueid"] = serde_json::json!(resolved_host_id);
     }
     if !root_val["root"]["named_devices"].is_array() {
         root_val["root"]["named_devices"] = serde_json::json!([]);
@@ -693,20 +707,39 @@ impl HostStateStore {
         if !is_valid_fingerprint(&device.fingerprint) {
             bail!("Invalid 64-hex device fingerprint");
         }
+        device.access_key_fingerprint = device
+            .access_key_fingerprint
+            .take()
+            .map(|k| k.trim().to_ascii_uppercase())
+            .filter(|k| is_valid_fingerprint(k));
         if device.trusted && self.data.access_password_sha256.is_none() {
             device.trusted = false;
         }
-        if let Some(existing) = self
-            .data
-            .devices
-            .iter_mut()
-            .find(|d| d.fingerprint == device.fingerprint)
-        {
+        let key_fp = device.access_key_fingerprint.clone();
+        let mut old_cert_fp: Option<String> = None;
+        if let Some(existing) = self.data.devices.iter_mut().find(|d| {
+            d.fingerprint == device.fingerprint
+                || key_fp.as_deref().is_some_and(|k| {
+                    d.access_key_fingerprint
+                        .as_deref()
+                        .is_some_and(|ek| ek.eq_ignore_ascii_case(k))
+                })
+        }) {
+            if !existing.fingerprint.eq_ignore_ascii_case(&device.fingerprint) {
+                old_cert_fp = Some(existing.fingerprint.clone());
+            }
             *existing = device;
         } else {
             self.data.devices.push(device);
         }
-        self.save()
+        self.save()?;
+        if let Some(old_fp) = old_cert_fp {
+            let _ = remove_sunshine_paired_cert(
+                &self.paths.sunshine_dir.join("state.json"),
+                &old_fp,
+            );
+        }
+        Ok(())
     }
 
     pub fn remove_device(&mut self, fingerprint: &str) -> Result<bool> {
@@ -934,6 +967,7 @@ mod tests {
             uuid: "dev-1".to_string(),
             name: "Laptop".to_string(),
             fingerprint: fp.clone(),
+            access_key_fingerprint: None,
             trusted: true,
             addresses: Vec::new(),
             transfer_token: None,
@@ -967,8 +1001,8 @@ mod tests {
         let fp_b = compute_cert_sha256_fingerprint(&client_b.cert_der);
 
         let ss_path = paths.sunshine_dir.join("state.json");
-        enroll_sunshine_paired_cert(&ss_path, "uuid-a", "Phone A", &client_a.cert_pem).unwrap();
-        enroll_sunshine_paired_cert(&ss_path, "uuid-b", "Phone B", &client_b.cert_pem).unwrap();
+        enroll_sunshine_paired_cert(&ss_path, store.host_id(), "uuid-a", "Phone A", &client_a.cert_pem).unwrap();
+        enroll_sunshine_paired_cert(&ss_path, store.host_id(), "uuid-b", "Phone B", &client_b.cert_pem).unwrap();
 
         store
             .set_access_password_hash(Some(hash_access_password("SecretPass123")))
@@ -978,6 +1012,7 @@ mod tests {
                 uuid: "uuid-a".to_string(),
                 name: "Phone A".to_string(),
                 fingerprint: fp_a.clone(),
+                access_key_fingerprint: None,
                 trusted: true,
                 addresses: Vec::new(),
                 transfer_token: None,
@@ -988,6 +1023,7 @@ mod tests {
                 uuid: "uuid-b".to_string(),
                 name: "Phone B".to_string(),
                 fingerprint: fp_b.clone(),
+                access_key_fingerprint: None,
                 trusted: false,
                 addresses: Vec::new(),
                 transfer_token: None,
@@ -1000,9 +1036,58 @@ mod tests {
 
         let ss_after: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&ss_path).unwrap()).unwrap();
+        assert_eq!(ss_after["root"]["uniqueid"], store.host_id());
         let named = ss_after["root"]["named_devices"].as_array().unwrap();
         assert_eq!(named.len(), 1);
         assert_eq!(named[0]["uuid"], "uuid-b");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_device_deduplicates_by_access_key_and_revokes_old_sunshine_cert() {
+        let dir = std::env::temp_dir().join(format!("piulink-key-dedup-{}", Uuid::new_v4()));
+        let paths = XdgPaths::from_root(dir.clone());
+        let mut store = HostStateStore::open(paths.clone()).unwrap();
+        let cert_old = generate_host_tls_identity().unwrap();
+        let cert_new = generate_host_tls_identity().unwrap();
+        let fp_old = compute_cert_sha256_fingerprint(&cert_old.cert_der);
+        let fp_new = compute_cert_sha256_fingerprint(&cert_new.cert_der);
+        let access_key_fp = "C".repeat(64);
+        let ss_path = paths.sunshine_dir.join("state.json");
+
+        enroll_sunshine_paired_cert(&ss_path, store.host_id(), "uuid-1", "Phone", &cert_old.cert_pem).unwrap();
+        store
+            .upsert_device(PairedDevice {
+                uuid: "uuid-1".to_string(),
+                name: "Phone".to_string(),
+                fingerprint: fp_old,
+                access_key_fingerprint: Some(access_key_fp.clone()),
+                trusted: false,
+                addresses: Vec::new(),
+                transfer_token: None,
+            })
+            .unwrap();
+
+        enroll_sunshine_paired_cert(&ss_path, store.host_id(), "uuid-2", "Phone", &cert_new.cert_pem).unwrap();
+        store
+            .upsert_device(PairedDevice {
+                uuid: "uuid-2".to_string(),
+                name: "Phone".to_string(),
+                fingerprint: fp_new.clone(),
+                access_key_fingerprint: Some(access_key_fp),
+                trusted: false,
+                addresses: Vec::new(),
+                transfer_token: None,
+            })
+            .unwrap();
+
+        assert_eq!(store.data().devices.len(), 1);
+        assert_eq!(store.data().devices[0].fingerprint, fp_new);
+        let ss_after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&ss_path).unwrap()).unwrap();
+        assert_eq!(ss_after["root"]["named_devices"].as_array().unwrap().len(), 1);
+        assert_eq!(ss_after["root"]["named_devices"][0]["uuid"], "uuid-2");
 
         let _ = fs::remove_dir_all(&dir);
     }

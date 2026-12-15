@@ -144,8 +144,11 @@ public sealed class DeviceAccessEndpoint(DeviceAccessAuthority authority,
             }
             if (result.Status == DeviceAccessStatus.Authorized && proof.Key is not null && notify is not null)
             {
-                var device = authority.GetDevices().FirstOrDefault(d => d.KeyFingerprint == DeviceProof.Fingerprint(proof.Key));
-                if (device is not null) notify($"{device.Name} · {device.KeyFingerprint[..12]}", result.Method == "trusted" ? "信任设备免密" : result.Method == "once" ? "主机仅允许本次" : "连接密码");
+                var keyFp = DeviceProof.Fingerprint(proof.Key);
+                var device = authority.GetDevices().FirstOrDefault(d => d.KeyFingerprint == keyFp);
+                var displayName = device?.Name ?? (string.IsNullOrWhiteSpace(proof.Name) ? "PiuLink" : proof.Name.Trim());
+                if (device is not null || result.Method == "once")
+                    notify($"{displayName} · {keyFp[..12]}", result.Method == "trusted" ? "信任设备免密" : result.Method == "once" ? "主机仅允许本次" : "连接密码");
             }
             await DeviceAccessProtocol.WriteAsync(tls, new DeviceAccessProtocol.Reply(result.Status.ToString(), result.LaunchPermit, result.Method), token)
                 .ConfigureAwait(false);

@@ -69,6 +69,8 @@ public sealed class DeviceAccessAuthority
     private readonly Dictionary<string, Permit> _permits = new(StringComparer.Ordinal);
     private readonly Queue<long> _failedPasswords = new();
     private readonly Queue<long> _failedLocalPasswords = new();
+    private readonly Dictionary<string, OnceGrant> _onceGrants = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _pendingOnceRevocations = new(StringComparer.OrdinalIgnoreCase);
     private DeviceAccessState _state;
     private byte[]? _invitationHash;
     private DateTimeOffset _invitationExpiry;
@@ -138,6 +140,7 @@ public sealed class DeviceAccessAuthority
             Commit(_state with { Password = new(salt, hash) });
             _challenges.Clear();
             _permits.Clear();
+            QueueAllOnceGrantsForRevocation();
             _failedPasswords.Clear();
             _failedLocalPasswords.Clear();
         }
@@ -167,7 +170,11 @@ public sealed class DeviceAccessAuthority
             foreach (var pair in _challenges.Where(item => item.Value.Channel.IsPublic).ToArray())
                 _challenges.Remove(pair.Key);
             foreach (var pair in _permits.Where(item => item.Value.IsPublic).ToArray())
+            {
+                if (pair.Value.IsOnce && pair.Value.PendingDevice is null)
+                    QueueOnceRevocationIfUnused(pair.Value.StreamCertificate, pair.Key);
                 _permits.Remove(pair.Key);
+            }
         }
     }
 
@@ -313,6 +320,7 @@ public sealed class DeviceAccessAuthority
             if (device is null && ownerByCert is null && _state.Devices.Length + pending.Count(permit => permit.IsNewDevice) >= MaxDevices)
                 return new(DeviceAccessStatus.DeviceLimit);
             var effectiveTrusted = device is not null && !keyCertMismatch && !certTakenByOtherKey && device.Trusted;
+            var isOnce = decision == OwnerDecision.AllowOnce && !effectiveTrusted;
             if (!effectiveTrusted && decision == OwnerDecision.Decline)
             {
                 if (password is null)
@@ -334,11 +342,23 @@ public sealed class DeviceAccessAuthority
                 device?.Name ?? ownerByCert?.Name ?? DeviceName(name), default, effectiveTrusted);
             var trusted = connected.Trusted || decision == OwnerDecision.TrustDevice;
             var updated = connected with { LastConnected = _clock.GetUtcNow(), Trusted = trusted };
-            if (!deferEnrollment) SaveDevice(updated);
+            if (!deferEnrollment)
+            {
+                if (!isOnce)
+                    SaveDevice(updated);
+                else
+                {
+                    if (keyCertMismatch || certTakenByOtherKey)
+                        RemoveConflictingDevices(updated);
+                    TrackOnceGrant(channel.StreamCertificate, now);
+                }
+            }
             var permit = RandomToken();
             _permits.Add(permit, new(keyFingerprint, channel.StreamCertificate, channel.RouteId, channel.IsPublic, now,
-                PendingDevice: deferEnrollment ? updated : null, IsNewDevice: deferEnrollment && device is null && ownerByCert is null));
-            return new(DeviceAccessStatus.Authorized, permit, trusted ? "trusted" : decision == OwnerDecision.AllowOnce ? "once" : "password")
+                PendingDevice: deferEnrollment ? updated : null,
+                IsNewDevice: deferEnrollment && !isOnce && device is null && ownerByCert is null,
+                IsOnce: isOnce));
+            return new(DeviceAccessStatus.Authorized, permit, trusted ? "trusted" : isOnce ? "once" : "password")
             {
                 PreviousStreamCertificate = keyCertMismatch ? device!.StreamCertificate : null
             };
@@ -359,11 +379,17 @@ public sealed class DeviceAccessAuthority
         lock (_gate)
         {
             previous = [];
-            if (!CanEnroll(token) || _permits[token].PendingDevice is not { } device) return false;
+            if (!CanEnroll(token) || _permits[token] is not { PendingDevice: { } device } permit) return false;
             previous = _state.Devices.Where(row => row.KeyFingerprint == device.KeyFingerprint ||
                 row.StreamCertificate == device.StreamCertificate).ToArray();
+            if (permit.IsOnce)
+            {
+                RemoveConflictingDevices(device);
+                _permits[token] = permit with { IsNewDevice = false };
+                return true;
+            }
             SaveDevice(device);
-            _permits[token] = _permits[token] with { IsNewDevice = false };
+            _permits[token] = permit with { IsNewDevice = false };
             return true;
         }
     }
@@ -372,8 +398,17 @@ public sealed class DeviceAccessAuthority
     {
         lock (_gate)
         {
-            if (FindDevice(device.KeyFingerprint) != device) return;
-            Commit(_state with { Devices = [.. _state.Devices.Where(row => row != device), .. previous] });
+            if (FindDevice(device.KeyFingerprint) == device)
+            {
+                Commit(_state with { Devices = [.. _state.Devices.Where(row => row != device), .. previous] });
+                return;
+            }
+            if (previous.Length > 0 && FindDevice(device.KeyFingerprint) is null &&
+                previous.All(row => _state.Devices.All(existing =>
+                    existing.KeyFingerprint != row.KeyFingerprint && existing.StreamCertificate != row.StreamCertificate)))
+            {
+                Commit(_state with { Devices = [.. _state.Devices, .. previous] });
+            }
         }
     }
 
@@ -386,13 +421,15 @@ public sealed class DeviceAccessAuthority
     {
         lock (_gate)
         {
-            if (!CanEnroll(token) || _permits[token].PendingDevice is not { } device ||
-                FindDevice(device.KeyFingerprint) != device) return false;
-            _permits[token] = _permits[token] with
+            if (!CanEnroll(token) || _permits[token] is not { PendingDevice: { } device } permit) return false;
+            if (!permit.IsOnce && FindDevice(device.KeyFingerprint) != device) return false;
+            var now = _clock.GetTimestamp();
+            if (permit.IsOnce) TrackOnceGrant(permit.StreamCertificate, now);
+            _permits[token] = permit with
             {
                 PendingDevice = null,
                 IsNewDevice = false,
-                Issued = _clock.GetTimestamp()
+                Issued = now
             };
             return true;
         }
@@ -425,7 +462,11 @@ public sealed class DeviceAccessAuthority
                 (permit.IsPublic && !_state.PublicEnabled)) return false;
 
             if (requestId is null)
+            {
+                if (permit.IsOnce && _onceGrants.TryGetValue(streamCertificate, out var grant))
+                    _onceGrants[streamCertificate] = grant with { Consumed = true, ConsumedAt = _clock.GetTimestamp() };
                 _permits.Remove(token!);
+            }
             else if (permit.RequestId is null)
                 _permits[token!] = permit with { RequestId = requestId };
             else if (permit.RequestId != requestId)
@@ -451,7 +492,11 @@ public sealed class DeviceAccessAuthority
         foreach (var pair in _challenges.Where(item => _clock.GetElapsedTime(item.Value.Issued, now) >= item.Value.Lifetime).ToArray())
             _challenges.Remove(pair.Key);
         foreach (var pair in _permits.Where(item => _clock.GetElapsedTime(item.Value.Issued, now) >= PermitLifetime).ToArray())
+        {
+            if (pair.Value.IsOnce && pair.Value.PendingDevice is null)
+                QueueOnceRevocationIfUnused(pair.Value.StreamCertificate, pair.Key);
             _permits.Remove(pair.Key);
+        }
         while (_failedPasswords.TryPeek(out var oldest) && _clock.GetElapsedTime(oldest, now) >= PasswordWindow)
             _failedPasswords.Dequeue();
         while (_failedLocalPasswords.TryPeek(out var localOldest) && _clock.GetElapsedTime(localOldest, now) >= PasswordWindow)
@@ -459,6 +504,84 @@ public sealed class DeviceAccessAuthority
     }
 
     private ConnectedDevice? FindDevice(string key) => _state.Devices.FirstOrDefault(device => device.KeyFingerprint == key);
+
+    private void RemoveConflictingDevices(ConnectedDevice target)
+    {
+        foreach (var pair in _permits.Where(item =>
+            (item.Value.KeyFingerprint == target.KeyFingerprint || item.Value.StreamCertificate == target.StreamCertificate) &&
+            item.Value.PendingDevice is null).ToArray())
+        {
+            _permits.Remove(pair.Key);
+        }
+        var filtered = _state.Devices.Where(device =>
+            device.KeyFingerprint != target.KeyFingerprint &&
+            device.StreamCertificate != target.StreamCertificate).ToArray();
+        if (filtered.Length != _state.Devices.Length)
+            Commit(_state with { Devices = filtered });
+    }
+
+    private void TrackOnceGrant(string streamCertificate, long now)
+    {
+        _pendingOnceRevocations.Remove(streamCertificate);
+        _onceGrants[streamCertificate] = new(now, Consumed: false, ConsumedAt: null);
+    }
+
+    private void QueueOnceRevocationIfUnused(string streamCertificate, string? excludingPermit = null)
+    {
+        var stillActive = _permits.Any(item =>
+            item.Key != excludingPermit &&
+            string.Equals(item.Value.StreamCertificate, streamCertificate, StringComparison.OrdinalIgnoreCase));
+        if (stillActive) return;
+        _onceGrants.Remove(streamCertificate);
+        if (_state.Devices.All(device => !string.Equals(device.StreamCertificate, streamCertificate, StringComparison.OrdinalIgnoreCase)))
+            _pendingOnceRevocations.Add(streamCertificate);
+    }
+
+    private void QueueAllOnceGrantsForRevocation()
+    {
+        foreach (var cert in _onceGrants.Keys.ToArray())
+        {
+            _onceGrants.Remove(cert);
+            if (_state.Devices.All(device => !string.Equals(device.StreamCertificate, cert, StringComparison.OrdinalIgnoreCase)))
+                _pendingOnceRevocations.Add(cert);
+        }
+    }
+
+    public bool RevokeIfOnce(string streamCertificate)
+    {
+        lock (_gate)
+        {
+            var removed = _onceGrants.Remove(streamCertificate);
+            var queued = _pendingOnceRevocations.Remove(streamCertificate);
+            return (removed || queued) &&
+                   _state.Devices.All(device => !string.Equals(device.StreamCertificate, streamCertificate, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    public string[] TakePendingOnceRevocations(bool hasActiveStreams, bool sessionJustEnded = false)
+    {
+        lock (_gate)
+        {
+            var now = _clock.GetTimestamp();
+            PurgeExpired(now);
+            if (!hasActiveStreams)
+            {
+                foreach (var (cert, grant) in _onceGrants.ToArray())
+                {
+                    if (!grant.Consumed) continue;
+                    var elapsedSinceConsume = grant.ConsumedAt is { } consumedAt
+                        ? _clock.GetElapsedTime(consumedAt, now)
+                        : TimeSpan.Zero;
+                    if (!sessionJustEnded && elapsedSinceConsume < PermitLifetime) continue;
+                    QueueOnceRevocationIfUnused(cert);
+                }
+            }
+            if (_pendingOnceRevocations.Count == 0) return [];
+            var result = _pendingOnceRevocations.ToArray();
+            _pendingOnceRevocations.Clear();
+            return result;
+        }
+    }
 
     private void SaveDevice(ConnectedDevice replacement)
     {
@@ -507,6 +630,7 @@ public sealed class DeviceAccessAuthority
     private static string RandomToken() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 
     private sealed record Challenge(DeviceAccessChannel Channel, string Nonce, long Issued, TimeSpan Lifetime);
+    private sealed record OnceGrant(long Issued, bool Consumed, long? ConsumedAt);
     private sealed record Permit(string KeyFingerprint, string StreamCertificate, Guid RouteId, bool IsPublic, long Issued,
-        string? RequestId = null, ConnectedDevice? PendingDevice = null, bool IsNewDevice = false);
+        string? RequestId = null, ConnectedDevice? PendingDevice = null, bool IsNewDevice = false, bool IsOnce = false);
 }

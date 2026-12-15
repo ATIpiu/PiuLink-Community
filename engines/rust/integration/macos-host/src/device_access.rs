@@ -970,8 +970,12 @@ impl Authority {
             .devices
             .iter()
             .find(|item| item.certificate == entry.channel.owner);
+        let placeholder_cert_key = by_cert.is_some_and(|item| {
+            item.key.eq_ignore_ascii_case(&hex::encode_upper(item.certificate))
+        });
         let key_cert_mismatch = by_key.is_some_and(|item| item.certificate != entry.channel.owner);
-        let cert_taken_by_other_key = by_cert.is_some_and(|item| item.key != key);
+        let cert_taken_by_other_key =
+            by_cert.is_some_and(|item| item.key != key && !placeholder_cert_key);
         let is_new = by_key.is_none() && by_cert.is_none();
         let device = Device {
             key,
@@ -981,11 +985,16 @@ impl Authority {
                 .map(|item| item.name.clone())
                 .unwrap_or_else(|| device_name(proof.name.as_deref())),
             trusted: by_key
-                .is_some_and(|item| !key_cert_mismatch && !cert_taken_by_other_key && item.trusted),
+                .is_some_and(|item| !key_cert_mismatch && !cert_taken_by_other_key && item.trusted)
+                || (by_key.is_none()
+                    && !key_cert_mismatch
+                    && placeholder_cert_key
+                    && by_cert.is_some_and(|item| item.trusted)),
         };
-        let allow_rebind = (key_cert_mismatch
-            && !cert_taken_by_other_key
-            && (proof.password.is_some() || (proof.request_approval && entry.allow_approval)))
+        let allow_rebind = (placeholder_cert_key && !key_cert_mismatch)
+            || (key_cert_mismatch
+                && !cert_taken_by_other_key
+                && (proof.password.is_some() || (proof.request_approval && entry.allow_approval)))
             || (cert_taken_by_other_key && proof.request_approval && entry.allow_approval);
         let allow_concurrent_password = proof.password.is_some();
         if let Some(status) =
@@ -2194,5 +2203,38 @@ mod tests {
         );
         let grant = enrollment(reopened.decide(allow, Decision::Once).unwrap());
         assert_eq!(reopened.enroll(grant, |_| Ok(())).unwrap().method, Some("once"));
+    }
+
+    #[test]
+    fn grant_trust_for_paired_allows_first_device_access_rebind_without_duplicate() {
+        let profile = tempfile::tempdir().unwrap();
+        let host = Authority::open(profile.path(), b"paired trust host").unwrap();
+        host.configure(true, Some("TrustPass-1")).unwrap();
+        let client = channel(21, "192.168.1.50");
+        let signer = Signer::new();
+
+        host.grant_trust_for_paired(client.owner, "Legacy Paired Phone")
+            .unwrap();
+        assert_eq!(host.trusted_devices().len(), 1);
+
+        // First 48011 Device Access connect with the real ECDSA key should preserve trust,
+        // rebind the placeholder key to the real ECDSA key, and not create a duplicate row.
+        let challenge = host.begin(client, true).unwrap();
+        let proof = signer.proof(&host, &challenge, client, None, false);
+        let grant = enrollment(host.evaluate(&challenge, proof).unwrap());
+        let reply = host.enroll(grant, |_| Ok(())).unwrap();
+        assert_eq!(reply.method, Some("trusted"));
+
+        let trusted = host.trusted_devices();
+        assert_eq!(trusted.len(), 1);
+        assert_eq!(trusted[0].cert_fingerprint, hex::encode_upper(client.owner));
+        assert_ne!(trusted[0].fingerprint, trusted[0].cert_fingerprint);
+
+        // Subsequent connects continue to succeed as trusted.
+        let challenge2 = host.begin(client, true).unwrap();
+        let proof2 = signer.proof(&host, &challenge2, client, None, false);
+        let grant2 = enrollment(host.evaluate(&challenge2, proof2).unwrap());
+        assert_eq!(host.enroll(grant2, |_| Ok(())).unwrap().method, Some("trusted"));
+        assert_eq!(host.trusted_devices().len(), 1);
     }
 }

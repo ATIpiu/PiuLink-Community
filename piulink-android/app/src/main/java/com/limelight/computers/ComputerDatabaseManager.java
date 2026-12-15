@@ -213,9 +213,17 @@ public class ComputerDatabaseManager {
                 address.getString(AddressFields.ADDRESS), address.getInt(AddressFields.PORT));
     }
 
+    static String normalizeUuid(String uuid) {
+        return uuid == null ? null : uuid.trim().toLowerCase(Locale.ROOT);
+    }
+
     public boolean updateComputer(ComputerDetails details) {
+        String normalizedUuid = normalizeUuid(details.uuid);
+        if (normalizedUuid == null || normalizedUuid.isEmpty()) {
+            return false;
+        }
         ContentValues values = new ContentValues();
-        values.put(COMPUTER_UUID_COLUMN_NAME, details.uuid);
+        values.put(COMPUTER_UUID_COLUMN_NAME, normalizedUuid);
         values.put(COMPUTER_NAME_COLUMN_NAME, details.name);
 
         try {
@@ -241,7 +249,22 @@ public class ComputerDatabaseManager {
             values.put(SERVER_CERT_COLUMN_NAME, (byte[])null);
             e.printStackTrace();
         }
-        return -1 != computerDb.insertWithOnConflict(COMPUTER_TABLE_NAME, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+        computerDb.beginTransaction();
+        try {
+            // Remove any legacy case-variant row so CONFLICT_REPLACE on BINARY PK never duplicates it.
+            computerDb.delete(
+                    COMPUTER_TABLE_NAME,
+                    COMPUTER_UUID_COLUMN_NAME + "=? COLLATE NOCASE AND " + COMPUTER_UUID_COLUMN_NAME + "!=?",
+                    new String[]{normalizedUuid, normalizedUuid});
+            boolean ok = -1 != computerDb.insertWithOnConflict(
+                    COMPUTER_TABLE_NAME, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+            if (ok) {
+                computerDb.setTransactionSuccessful();
+            }
+            return ok;
+        } finally {
+            computerDb.endTransaction();
+        }
     }
 
     private ComputerDetails getComputerFromCursor(Cursor c) {
@@ -337,5 +360,33 @@ public class ComputerDatabaseManager {
 
             return getComputerFromCursor(c);
         }
+    }
+
+    public ComputerDetails getComputerByServerCert(X509Certificate cert) {
+        return findComputerByServerCert(getAllComputers(), cert);
+    }
+
+    static ComputerDetails findComputerByServerCert(List<ComputerDetails> computers, X509Certificate cert) {
+        if (computers == null || cert == null) {
+            return null;
+        }
+        byte[] target;
+        try {
+            target = cert.getEncoded();
+        } catch (CertificateEncodingException e) {
+            return null;
+        }
+        for (ComputerDetails candidate : computers) {
+            if (candidate == null || candidate.serverCert == null) {
+                continue;
+            }
+            try {
+                if (Arrays.equals(target, candidate.serverCert.getEncoded())) {
+                    return candidate;
+                }
+            } catch (CertificateEncodingException ignored) {
+            }
+        }
+        return null;
     }
 }

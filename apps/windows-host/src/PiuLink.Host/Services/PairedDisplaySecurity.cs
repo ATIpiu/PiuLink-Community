@@ -73,6 +73,41 @@ internal static class PairedDisplaySecurity
         return PairedDeviceTrust.Read(state.RootElement.GetProperty("root"));
     }
 
+    public static Dictionary<string, string> ReadPairingIdToFingerprint()
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (IsRustHost)
+            {
+                foreach (var (fingerprint, ids) in ReadTrustedDevices())
+                {
+                    foreach (var id in ids)
+                        map.TryAdd(id, fingerprint);
+                }
+                return map;
+            }
+            using var state = JsonDocument.Parse(ReadStateText());
+            foreach (var device in state.RootElement.GetProperty("root").GetProperty("named_devices").EnumerateArray())
+            {
+                if (!device.TryGetProperty("uuid", out var uuidProp) || uuidProp.ValueKind != JsonValueKind.String) continue;
+                var id = uuidProp.GetString();
+                if (string.IsNullOrWhiteSpace(id)) continue;
+                if (!device.TryGetProperty("cert", out var certProp) || certProp.ValueKind != JsonValueKind.String) continue;
+                var pem = certProp.GetString();
+                if (string.IsNullOrWhiteSpace(pem)) continue;
+                try
+                {
+                    using var trusted = X509Certificate2.CreateFromPem(pem);
+                    map.TryAdd(id, Convert.ToHexString(SHA256.HashData(trusted.RawData)));
+                }
+                catch (Exception ex) when (ex is CryptographicException or ArgumentException or FormatException) { }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or KeyNotFoundException or InvalidOperationException) { }
+        return map;
+    }
+
     public static List<string> PairingIds(string fingerprint)
     {
         using var state = JsonDocument.Parse(ReadStateText());

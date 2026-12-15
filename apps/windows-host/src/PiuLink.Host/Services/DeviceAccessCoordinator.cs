@@ -16,6 +16,7 @@ internal sealed class DeviceAccessCoordinator
     private readonly Func<SunshineDeviceCredential?> _credentials;
     private readonly DeviceAccessEndpoint _endpoint;
     private readonly SemaphoreSlim _changes = new(1, 1);
+    private bool _sawActiveStream;
 
     public DeviceAccessCoordinator(SunshineApiClient engine, Func<SunshineDeviceCredential?> credentials, string statePath,
         Func<string, string, CancellationToken, Task<OwnerDecision>> confirmOwner, Action<string, string> notify, Action<string> invitationPresented)
@@ -54,6 +55,7 @@ internal sealed class DeviceAccessCoordinator
                     throw new InvalidOperationException("无法通知本机串流引擎撤销待处理连接，请确认 PiuLinkRustStream 服务已启动并重试。");
             }
             Authority.SetPublicEnabled(enabled);
+            if (!enabled) await RevokePendingOnceGrantsAsync(hasActiveStreams: true, sessionJustEnded: false, token);
         }
         finally { _changes.Release(); }
     }
@@ -90,18 +92,26 @@ internal sealed class DeviceAccessCoordinator
                 throw new AuthenticationException("Device authorization required.");
             try
             {
-                if (!await prepare()) return false;
+                if (!await prepare())
+                {
+                    if (Authority.RevokeIfOnce(owner)) await RevokeCertificateAsync(owner, CancellationToken.None);
+                    return false;
+                }
             }
             catch (DisplayRecoveryInProgressException) { throw; }
             catch
             {
                 Authority.ConsumeLaunchPermit(permit, owner, route);
+                if (Authority.RevokeIfOnce(owner)) await RevokeCertificateAsync(owner, CancellationToken.None);
                 throw;
             }
             if (!Authority.ConsumeLaunchPermit(permit, owner, route))
                 throw new AuthenticationException("Device authorization required.");
             if (!await EngineAsync("arm", owner, token, requestId: requestId, address: remote.ToString()))
+            {
+                if (Authority.RevokeIfOnce(owner)) await RevokeCertificateAsync(owner, CancellationToken.None);
                 throw new IOException("The streaming engine could not authorize the prepared session.");
+            }
             return true;
         }
         finally { _changes.Release(); }
@@ -118,6 +128,7 @@ internal sealed class DeviceAccessCoordinator
             if (!await EngineAsync("revoke", "", token))
                 throw new InvalidOperationException("无法通知本机串流引擎重置旧授权，请确认 PiuLinkRustStream 服务已启动并重试。");
             Authority.SetPassword(password);
+            await RevokePendingOnceGrantsAsync(hasActiveStreams: true, sessionJustEnded: false, token);
         }
         finally { _changes.Release(); }
     }
@@ -146,6 +157,24 @@ internal sealed class DeviceAccessCoordinator
             return Authority.RemoveDeviceFromLocalOwner(key);
         }
         finally { _changes.Release(); }
+    }
+
+    public async Task CleanupOnceGrantsAsync(bool hasActiveStreams, CancellationToken token)
+    {
+        await _changes.WaitAsync(token);
+        try
+        {
+            var sessionJustEnded = _sawActiveStream && !hasActiveStreams;
+            _sawActiveStream = hasActiveStreams;
+            await RevokePendingOnceGrantsAsync(hasActiveStreams, sessionJustEnded, token);
+        }
+        finally { _changes.Release(); }
+    }
+
+    private async Task RevokePendingOnceGrantsAsync(bool hasActiveStreams, bool sessionJustEnded, CancellationToken token)
+    {
+        foreach (var cert in Authority.TakePendingOnceRevocations(hasActiveStreams, sessionJustEnded))
+            await RevokeCertificateAsync(cert, token);
     }
 
     private async Task<bool> RevokeCertificateAsync(string certificate, CancellationToken token)

@@ -1430,6 +1430,7 @@ fn handle_device_access_v1(
         let _ = tls.flush();
         return Ok(());
     }
+    let access_key_fp = compute_cert_sha256_fingerprint(&pub_spki);
 
     // Reload live HostStateData if host_state_path is configured
     let mut disk_state: Option<HostStateData> = snapshot
@@ -1444,9 +1445,13 @@ fn handle_device_access_v1(
 
     let already_paired = has_password_configured
         && disk_state.as_ref().is_some_and(|st| {
-            st.devices
-                .iter()
-                .any(|d| d.trusted && d.fingerprint.eq_ignore_ascii_case(&client_fp))
+            st.devices.iter().any(|d| {
+                d.trusted
+                    && d.fingerprint.eq_ignore_ascii_case(&client_fp)
+                    && d.access_key_fingerprint
+                        .as_deref()
+                        .is_none_or(|k| k.eq_ignore_ascii_case(&access_key_fp))
+            })
         });
 
     let dev_name = proof
@@ -1538,13 +1543,20 @@ fn handle_device_access_v1(
                 .retain(|fp| !fp.eq_ignore_ascii_case(&client_fp));
         }
 
+        let mut replaced_cert_fp: Option<String> = None;
         if let (Some(hs_path), Some(st)) = (snapshot.host_state_path.as_ref(), disk_state.as_mut())
         {
-            if let Some(existing) = st
-                .devices
-                .iter_mut()
-                .find(|d| d.fingerprint.eq_ignore_ascii_case(&client_fp))
-            {
+            if let Some(existing) = st.devices.iter_mut().find(|d| {
+                d.fingerprint.eq_ignore_ascii_case(&client_fp)
+                    || d.access_key_fingerprint
+                        .as_deref()
+                        .is_some_and(|k| k.eq_ignore_ascii_case(&access_key_fp))
+            }) {
+                if !existing.fingerprint.eq_ignore_ascii_case(&client_fp) {
+                    replaced_cert_fp = Some(existing.fingerprint.clone());
+                    existing.fingerprint = client_fp.clone();
+                }
+                existing.access_key_fingerprint = Some(access_key_fp.clone());
                 if !has_password_configured {
                     existing.trusted = false;
                 }
@@ -1559,6 +1571,7 @@ fn handle_device_access_v1(
                     uuid: dev_uuid.clone(),
                     name: dev_name.clone(),
                     fingerprint: client_fp.clone(),
+                    access_key_fingerprint: Some(access_key_fp.clone()),
                     trusted: false,
                     addresses: vec![peer.ip().to_string()],
                     transfer_token: None,
@@ -1569,8 +1582,18 @@ fn handle_device_access_v1(
                 let _ = crate::host_state::write_atomic_private(hs_path, &json_bytes);
             }
         }
+        if let Some(ref old_fp) = replaced_cert_fp {
+            if let Ok(mut guard) = state.write() {
+                guard
+                    .paired_fingerprints
+                    .retain(|fp| !fp.eq_ignore_ascii_case(old_fp));
+            }
+        }
 
         if let Some(ss_path) = snapshot.sunshine_state_path.as_ref() {
+            if let Some(ref old_fp) = replaced_cert_fp {
+                let _ = crate::host_state::remove_sunshine_paired_cert(ss_path, old_fp);
+            }
             let b64 = BASE64_STANDARD.encode(&client_der);
             let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
             for chunk in b64.as_bytes().chunks(64) {
@@ -1578,8 +1601,12 @@ fn handle_device_access_v1(
                 pem.push('\n');
             }
             pem.push_str("-----END CERTIFICATE-----\n");
+            let host_id = disk_state
+                .as_ref()
+                .map(|st| st.host_id.as_str())
+                .unwrap_or("");
             let _ = crate::host_state::enroll_sunshine_paired_cert(
-                ss_path, &dev_uuid, &dev_name, &pem,
+                ss_path, host_id, &dev_uuid, &dev_name, &pem,
             );
         }
 
@@ -2564,6 +2591,7 @@ fn pair_transfer_peer(
             uuid: device_id.to_string(),
             name: device_name.to_string(),
             fingerprint: fp_upper,
+            access_key_fingerprint: None,
             trusted: false,
             addresses: vec![peer_addr],
             transfer_token: Some(fresh_token.clone()),

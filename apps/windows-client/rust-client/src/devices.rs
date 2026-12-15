@@ -347,25 +347,45 @@ pub(crate) fn record_activity(
     app: crate::commands::Application,
     cancel: &AtomicBool,
 ) -> Result<Device, String> {
-    Repository::local()?.mutate(cancel, |profiles| {
-        let stamp = repository::now()?;
-        let profile = profiles
-            .iter_mut()
-            .find(|profile| profile.id() == Some(profile_id))
-            .ok_or(repository::MISSING)?;
-        if profile
-            .target_metadata()?
-            .expected_host
-            .is_some_and(|expected| host_id != expected)
-        {
-            return Err(routes::WRONG_HOST.into());
-        }
-        if let Some(route_id) = route_id {
-            routes::record_used(profile, route_id, host_id, &stamp)?;
-        }
-        profile.record_activity(app, &stamp);
-        profile.device()
-    })
+    let (device, removed_ids) = Repository::local()?.mutate(cancel, |profiles| {
+        record_activity_in_profiles(profiles, profile_id, route_id, host_id, app)
+    })?;
+    for dup_id in removed_ids {
+        let _ = unlock_store::remove(dup_id);
+    }
+    Ok(device)
+}
+
+fn record_activity_in_profiles(
+    profiles: &mut Vec<repository::Profile>,
+    profile_id: Uuid,
+    route_id: Option<Uuid>,
+    host_id: Uuid,
+    app: crate::commands::Application,
+) -> Result<(Device, Vec<Uuid>), String> {
+    let stamp = repository::now()?;
+    let profile = profiles
+        .iter_mut()
+        .find(|profile| profile.id() == Some(profile_id))
+        .ok_or(repository::MISSING)?;
+    if profile
+        .target_metadata()?
+        .expected_host
+        .is_some_and(|expected| host_id != expected)
+    {
+        return Err(routes::WRONG_HOST.into());
+    }
+    if let Some(route_id) = route_id {
+        routes::record_used(profile, route_id, host_id, &stamp)?;
+    }
+    profile.record_activity(app, &stamp);
+    let removed_ids = routes::merge_duplicate_profiles(profiles, profile_id, host_id)?;
+    let device = profiles
+        .iter()
+        .find(|profile| profile.id() == Some(profile_id))
+        .ok_or(repository::MISSING)?
+        .device()?;
+    Ok((device, removed_ids))
 }
 
 pub(crate) fn handle(action: Action, cancelled: &AtomicBool) -> Result<Reply, String> {
@@ -577,16 +597,23 @@ fn save_or_merge_profile(
     mac: Option<&str>,
     host_id: Option<Uuid>,
 ) -> Result<Reply, String> {
-    ensure_address_available(profiles, address, None)?;
     if let Some(hid) = host_id {
-        if let Some(existing) = profiles
-            .iter_mut()
-            .find(|profile| routes::profile_host_id(profile) == Some(hid))
+        if let Some(existing_idx) = profiles
+            .iter()
+            .position(|profile| routes::profile_host_id(profile) == Some(hid))
         {
-            routes::merge_route(existing, address, link, hid)?;
-            return existing.device().map(Reply::Saved);
+            let existing_id = profiles[existing_idx].id();
+            ensure_address_available(profiles, address, existing_id)?;
+            routes::merge_route(&mut profiles[existing_idx], address, link, hid)?;
+            if profiles[existing_idx].string("macAddress").is_none() {
+                if let Some(mac) = mac {
+                    profiles[existing_idx].set_mac(mac);
+                }
+            }
+            return profiles[existing_idx].device().map(Reply::Saved);
         }
     }
+    ensure_address_available(profiles, address, None)?;
     let mut profile = repository::Profile::new(name, address, link, mac)?;
     if let Some(hid) = host_id {
         routes::merge_route(&mut profile, address, link, hid)?;
@@ -691,12 +718,16 @@ fn ensure_address_available(
     address: &str,
     except: Option<Uuid>,
 ) -> Result<(), String> {
+    let canonical = Endpoint::parse_persisted(address)
+        .map(|endpoint| endpoint.moonlight_target())
+        .unwrap_or_else(|_| address.to_owned());
     if profiles.iter().any(|profile| {
         profile.id() != except
-            && profile.string("address").is_some_and(|value| {
-                Endpoint::parse_persisted(value)
-                    .is_ok_and(|endpoint| endpoint.moonlight_target().eq_ignore_ascii_case(address))
-            })
+            && (profile.string("address").is_some_and(|value| {
+                Endpoint::parse_persisted(value).is_ok_and(|endpoint| {
+                    endpoint.moonlight_target().eq_ignore_ascii_case(&canonical)
+                })
+            }) || routes::profile_has_direct_address(profile, &canonical))
     }) {
         Err(DUPLICATE_ADDRESS.into())
     } else {
@@ -996,5 +1027,125 @@ mod tests {
 
         let history = routes::History::load(&profiles[0]).unwrap();
         assert_eq!(history.route_count(), 3);
+    }
+
+    #[test]
+    fn resaving_already_saved_address_with_host_id_merges_cleanly_and_blocks_inactive_route_duplicate() {
+        let host_id = Uuid::new_v4();
+        let mut profiles = Vec::new();
+
+        let first = save_or_merge_profile(
+            &mut profiles,
+            "Workstation",
+            "192.168.1.10:48989",
+            None,
+            None,
+            Some(host_id),
+        )
+        .unwrap();
+        let Reply::Saved(first_dev) = first else {
+            panic!("expected Saved");
+        };
+
+        // Re-saving the same active address with matching host_id merges cleanly instead of failing.
+        let resaved = save_or_merge_profile(
+            &mut profiles,
+            "Workstation",
+            "192.168.1.10:48989",
+            None,
+            None,
+            Some(host_id),
+        )
+        .unwrap();
+        let Reply::Saved(resaved_dev) = resaved else {
+            panic!("expected Saved");
+        };
+        assert_eq!(resaved_dev.id, first_dev.id);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(routes::History::load(&profiles[0]).unwrap().route_count(), 1);
+
+        // Add a Tailscale route so 100.80.1.20 is an inactive route in connectionRoutes.
+        save_or_merge_profile(
+            &mut profiles,
+            "Workstation TS",
+            "100.80.1.20:48989",
+            None,
+            None,
+            Some(host_id),
+        )
+        .unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(routes::History::load(&profiles[0]).unwrap().route_count(), 2);
+
+        // Trying to add that inactive direct route while host_id is unknown must be rejected.
+        let duplicate = save_or_merge_profile(
+            &mut profiles,
+            "Offline TS",
+            "100.80.1.20:48989",
+            None,
+            None,
+            None,
+        );
+        assert!(duplicate.is_err());
+        assert_eq!(profiles.len(), 1);
+    }
+
+    #[test]
+    fn offline_manual_ip_merges_with_other_routes_once_host_id_is_learned() {
+        let host_id = Uuid::new_v4();
+        let link = format!("https://router.test/piulink/join#{}.{host_id}.", "a".repeat(64));
+        let mut profiles = Vec::new();
+
+        // 1. User adds manual LAN IP while host is offline (host_id is None).
+        let Reply::Saved(offline_dev) = save_or_merge_profile(
+            &mut profiles,
+            "Offline LAN",
+            "192.168.1.10:48989",
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("expected Saved");
+        };
+
+        // 2. User later adds Tailscale/Invite for the same host (with host_id).
+        let Reply::Saved(invite_dev) = save_or_merge_profile(
+            &mut profiles,
+            "Workstation Invite",
+            "100.80.1.20:48989",
+            Some(&link),
+            Some("00:11:22:33:44:55"),
+            Some(host_id),
+        )
+        .unwrap()
+        else {
+            panic!("expected Saved");
+        };
+        assert_ne!(offline_dev.id, invite_dev.id);
+        assert_eq!(profiles.len(), 2);
+
+        // 3. Connecting on the offline profile resolves host_id and merges the duplicate profile.
+        let offline_id: Uuid = offline_dev.id.as_deref().unwrap().parse().unwrap();
+        let invite_id: Uuid = invite_dev.id.as_deref().unwrap().parse().unwrap();
+        let (merged_dev, removed) = record_activity_in_profiles(
+            &mut profiles,
+            offline_id,
+            Some(offline_id),
+            host_id,
+            crate::commands::Application {
+                id: Some(1),
+                name: "Desktop".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(merged_dev.id, offline_dev.id);
+        assert_eq!(removed, vec![invite_id]);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].string("macAddress"), Some("00:11:22:33:44:55"));
+        let history = routes::History::load(&profiles[0]).unwrap();
+        assert_eq!(history.expected_host(), Some(host_id));
+        assert_eq!(history.route_count(), 2);
     }
 }

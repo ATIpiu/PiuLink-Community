@@ -547,7 +547,12 @@ fn activate_with(
         current.host_id = Some(discovered.to_string());
         current.fixed = Some(true);
         profile.save_history(&current)?;
-        profile.device()
+        merge_duplicate_profiles(profiles, profile_id, discovered)?;
+        profiles
+            .iter()
+            .find(|profile| profile.id() == Some(profile_id))
+            .ok_or(MISSING)?
+            .device()
     })
 }
 
@@ -668,6 +673,132 @@ pub(crate) fn clear_host_authorization(
         crate::stream::access::forget_host(host_id, address.as_deref())?;
     }
     Ok(())
+}
+
+pub(super) fn profile_has_direct_address(profile: &Profile, address: &str) -> bool {
+    let Ok(history) = History::load(profile) else {
+        return false;
+    };
+    history.routes.iter().any(|route| match &route.destination {
+        Destination::Direct { address: stored } => Endpoint::parse_persisted(stored)
+            .is_ok_and(|endpoint| endpoint.moonlight_target().eq_ignore_ascii_case(address)),
+        Destination::Invite { .. } => false,
+    })
+}
+
+pub(super) fn merge_duplicate_profiles(
+    profiles: &mut Vec<Profile>,
+    primary_id: Uuid,
+    host_id: Uuid,
+) -> Result<Vec<Uuid>, String> {
+    if host_id.is_nil() {
+        return Ok(Vec::new());
+    }
+    let Some(primary_index) = profiles
+        .iter()
+        .position(|profile| profile.id() == Some(primary_id))
+    else {
+        return Ok(Vec::new());
+    };
+    let duplicate_indices: Vec<usize> = profiles
+        .iter()
+        .enumerate()
+        .filter(|(index, profile)| {
+            *index != primary_index && profile_host_id(profile) == Some(host_id)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if duplicate_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut primary_history = History::load(&profiles[primary_index])?;
+    if primary_history.expected_host().is_none() {
+        primary_history.host_id = Some(host_id.to_string());
+    }
+    let mut existing_ids: HashSet<String> = primary_history
+        .routes
+        .iter()
+        .map(|route| route.id.clone())
+        .collect();
+    let mut removed_ids = Vec::new();
+    let mut inherited_mac: Option<String> = None;
+    for &dup_index in &duplicate_indices {
+        let dup = &profiles[dup_index];
+        if let Some(id) = dup.id() {
+            removed_ids.push(id);
+        }
+        if inherited_mac.is_none() {
+            inherited_mac = dup.string("macAddress").map(str::to_owned);
+        }
+        let dup_history = History::load(dup)?;
+        for route in dup_history.routes {
+            if let Some(existing) = primary_history
+                .routes
+                .iter_mut()
+                .find(|existing| existing.destination.same_route(&route.destination))
+            {
+                if let (
+                    Destination::Invite {
+                        cached_address: existing_cached,
+                        ..
+                    },
+                    Destination::Invite {
+                        cached_address: dup_cached,
+                        ..
+                    },
+                ) = (&mut existing.destination, &route.destination)
+                {
+                    if existing_cached.is_empty() && !dup_cached.is_empty() {
+                        *existing_cached = dup_cached.clone();
+                    }
+                }
+                if existing.label.is_empty() && !route.label.is_empty() {
+                    existing.label = route.label.clone();
+                }
+                if route.confirmed_used == Some(true) {
+                    let should_update = match (existing.verified_last_used(), route.verified_last_used()) {
+                        (Some(old), Some(new)) => new > old,
+                        (None, Some(_)) => true,
+                        (None, None) => existing.confirmed_used != Some(true),
+                        (Some(_), None) => false,
+                    };
+                    if should_update {
+                        existing.last_used = route.last_used.clone();
+                        existing.confirmed_used = Some(true);
+                    }
+                }
+            } else {
+                let id = if existing_ids.insert(route.id.clone()) {
+                    route.id
+                } else {
+                    let fresh = Uuid::new_v4().to_string();
+                    existing_ids.insert(fresh.clone());
+                    fresh
+                };
+                primary_history.routes.push(StoredRoute {
+                    id,
+                    label: route.label,
+                    last_used: route.last_used,
+                    confirmed_used: route.confirmed_used,
+                    destination: route.destination,
+                });
+            }
+        }
+    }
+    if profiles[primary_index].string("macAddress").is_none() {
+        if let Some(mac) = inherited_mac {
+            profiles[primary_index].set_mac(&mac);
+        }
+    }
+    profiles[primary_index].save_history(&primary_history)?;
+    let duplicate_set: HashSet<usize> = duplicate_indices.into_iter().collect();
+    let mut index = 0usize;
+    profiles.retain(|_| {
+        let keep = !duplicate_set.contains(&index);
+        index += 1;
+        keep
+    });
+    Ok(removed_ids)
 }
 
 pub(super) fn profile_host_id(profile: &Profile) -> Option<Uuid> {

@@ -361,6 +361,11 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
+                .or_else(|| {
+                    load_registry(&state.paths)
+                        .ok()
+                        .and_then(|reg| reg.get_by_address(address).map(|r| r.uuid.clone()))
+                })
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
             let port = body["port"].as_u64().map(|p| p as u16);
             let mac = body["mac"]

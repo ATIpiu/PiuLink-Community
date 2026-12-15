@@ -239,6 +239,25 @@ public class ComputerManagerService extends Service {
                     existingComputer.update(details);
                     dbManager.updateComputer(existingComputer);
                 }
+                else if (details.serverCert != null &&
+                        (existingComputer = dbManager.getComputerByServerCert(details.serverCert)) != null) {
+                    String oldUuid = existingComputer.uuid;
+                    if (newPc) rememberRoutes(existingComputer);
+                    dbManager.deleteComputer(existingComputer);
+                    existingComputer.update(details);
+                    if (normalizedUuid != null && removedComputerUuids.contains(normalizedUuid)) {
+                        releaseLocalDatabaseReference();
+                        return false;
+                    }
+                    dbManager.updateComputer(existingComputer);
+                    if (oldUuid != null && !oldUuid.equalsIgnoreCase(details.uuid)) {
+                        selectedRoutes.remove(oldUuid.toLowerCase(java.util.Locale.ROOT));
+                        inviteRetries.remove(oldUuid);
+                        DirectInviteTunnel.close(oldUuid);
+                        com.limelight.piulink.access.DeviceAccessFlow.forget(this, oldUuid);
+                        ConnectionHistory.forget(this, oldUuid);
+                    }
+                }
                 else {
                     try {
                         // If the active address is a site-local address (RFC 1918),
@@ -543,7 +562,10 @@ public class ComputerManagerService extends Service {
                 if (progress != null) progress.accept(com.limelight.R.string.invite_preparing);
                 ComputerDetails exact = new ComputerDetails();
                 exact.uuid = found.uuid;
-                exact.manualAddress = found.activeAddress;
+                exact.activeAddress = found.activeAddress;
+                if (found.activeAddress != null && !ComputerDetails.isLoopbackAddress(found.activeAddress.address)) {
+                    exact.manualAddress = found.activeAddress;
+                }
                 exact.serverCert = access.hostCertificate;
                 if (!ComputerManagerService.this.addComputerBlocking(exact, true)) return false;
                 selectedRoutes.put(found.uuid.toLowerCase(java.util.Locale.ROOT), found.activeAddress);
@@ -580,7 +602,10 @@ public class ComputerManagerService extends Service {
             // on the winning endpoint, without probing every route a second and third time.
             ComputerDetails exact = new ComputerDetails();
             exact.uuid = found.uuid;
-            exact.manualAddress = found.activeAddress;
+            exact.activeAddress = found.activeAddress;
+            if (found.activeAddress != null && !ComputerDetails.isLoopbackAddress(found.activeAddress.address)) {
+                exact.manualAddress = found.activeAddress;
+            }
             addressProbeBackoff.recordSuccess(exact.manualAddress.toString());
             boolean saved = ComputerManagerService.this.addComputerBlocking(exact, true);
             if (saved) selectedRoutes.put(found.uuid.toLowerCase(java.util.Locale.ROOT), found.activeAddress);
@@ -1048,8 +1073,9 @@ public class ComputerManagerService extends Service {
     private void addTuple(ComputerDetails details, boolean justPolled) {
         synchronized (pollingTuples) {
             for (PollingTuple tuple : pollingTuples) {
-                // Check if this is the same computer
-                if (tuple.computer.uuid.equalsIgnoreCase(details.uuid)) {
+                // Check if this is the same computer by UUID or pinned server certificate
+                if (tuple.computer.uuid.equalsIgnoreCase(details.uuid) ||
+                        (details.serverCert != null && details.serverCert.equals(tuple.computer.serverCert))) {
                     // Update the saved computer with potentially new details
                     tuple.computer.update(details);
                     if (justPolled) tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
@@ -1117,6 +1143,14 @@ public class ComputerManagerService extends Service {
                             break;
                         }
                     }
+                    if (!existingHost && fakeDetails.serverCert != null) {
+                        for (PollingTuple tuple : pollingTuples) {
+                            if (fakeDetails.serverCert.equals(tuple.computer.serverCert)) {
+                                existingHost = true;
+                                break;
+                            }
+                        }
+                    }
 
                     if (!existingHost) {
                         if (fromAutoDiscovery && (isMdnsDismissed(fakeDetails.uuid) ||
@@ -1134,7 +1168,10 @@ public class ComputerManagerService extends Service {
 
                 // Poll again, possibly with the pinned cert, to get accurate pairing information.
                 // This will insert the host into the database too.
-                if (!runPoll(fakeDetails, true, 0, alreadyDiscovered ? fakeDetails.manualAddress : null)) return false;
+                ComputerDetails.AddressTuple exactAddress = fakeDetails.manualAddress != null
+                        ? fakeDetails.manualAddress
+                        : fakeDetails.activeAddress;
+                if (!runPoll(fakeDetails, true, 0, alreadyDiscovered ? exactAddress : null)) return false;
             }
 
             // If the machine is reachable, it was successful
@@ -1632,7 +1669,10 @@ public class ComputerManagerService extends Service {
                     HostInvite invite = HostInvite.parse(link);
                     if (invite.uuid.equalsIgnoreCase(details.uuid)) {
                         polledDetails = resolveInvite(details, invite, false);
-                        if (polledDetails != null) polledDetails.manualAddress = polledDetails.activeAddress;
+                        if (polledDetails != null && polledDetails.activeAddress != null &&
+                                !ComputerDetails.isLoopbackAddress(polledDetails.activeAddress.address)) {
+                            polledDetails.manualAddress = polledDetails.activeAddress;
+                        }
                     }
                 } catch (IOException | IllegalArgumentException unavailable) {
                     LimeLog.info("Host invitation lookup unavailable (" + unavailable.getClass().getSimpleName() + ")");

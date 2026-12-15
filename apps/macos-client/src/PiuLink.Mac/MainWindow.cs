@@ -780,6 +780,7 @@ public sealed partial class MainWindow : Window
         var title = enteredName?.Trim();
         if (string.IsNullOrEmpty(title)) title = IsTunnelEndpoint(endpoint.Host) && invite != null ? $"Host {invite.HostId.ToString("N")[..8]}" : endpoint.Host;
         var existing = saved.FirstOrDefault(h => invite != null && h.InviteLink == invite.Link)
+            ?? saved.FirstOrDefault(h => invite != null && h.PairedHostId == invite.HostId)
             ?? saved.FirstOrDefault(h => HostEndpoint.Parse(h.Address, defaultPort).MoonlightTarget.Equals(endpoint.MoonlightTarget, StringComparison.OrdinalIgnoreCase) && (invite == null || h.InviteLink == null));
         if (existing != null && invite == null)
             throw new ArgumentException("该地址已经添加，请从列表选择主机。");

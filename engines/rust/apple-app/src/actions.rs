@@ -138,6 +138,104 @@ impl AppleAppController {
             && path == "piulink/join"
     }
 
+    fn invite_host_id(raw: &str) -> Option<&str> {
+        let (_, frag) = raw.trim().split_once('#')?;
+        let host_id = frag.split('.').nth(1)?;
+        Uuid::parse_str(host_id).ok()?;
+        Some(host_id)
+    }
+
+    fn upsert_saved_device(
+        &mut self,
+        incoming_id: Option<&str>,
+        display: String,
+        formatted: String,
+        is_invite: bool,
+    ) -> String {
+        let invite_hid = if is_invite {
+            Self::invite_host_id(&formatted)
+        } else {
+            None
+        };
+        let candidate_id = incoming_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(invite_hid);
+
+        if let Some(existing) = self.state.devices.iter_mut().find(|d| {
+            candidate_id.is_some_and(|hid| d.id.eq_ignore_ascii_case(hid))
+                || d.address.eq_ignore_ascii_case(&formatted)
+                || (is_invite
+                    && d.invite_link
+                        .as_deref()
+                        .is_some_and(|link| link == formatted))
+                || d.routes
+                    .iter()
+                    .any(|r| r.address.eq_ignore_ascii_case(&formatted))
+        }) {
+            if is_invite {
+                existing.invite = true;
+                existing.invite_link = Some(formatted.clone());
+                if existing.address.trim().is_empty() {
+                    existing.address = formatted.clone();
+                }
+            } else {
+                existing.address = formatted.clone();
+            }
+            if !display.is_empty() && display != "新主机" && existing.remark.is_empty() {
+                existing.host_name = display.clone();
+                existing.name = display;
+            }
+            if !existing
+                .routes
+                .iter()
+                .any(|r| r.address.eq_ignore_ascii_case(&formatted))
+            {
+                existing.routes.push(RouteEntry {
+                    id: if is_invite { "p2p".into() } else { "direct".into() },
+                    label: if is_invite { "P2P 邀请".into() } else { "直连".into() },
+                    address: formatted,
+                    detail: if is_invite {
+                        "邀请链接".into()
+                    } else {
+                        "保存的地址".into()
+                    },
+                    active: !is_invite || existing.routes.is_empty(),
+                    invite: is_invite,
+                    use_p2p: is_invite,
+                });
+            }
+            existing.recent = true;
+            return existing.id.clone();
+        }
+
+        let id = candidate_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let device = DeviceEntry {
+            id: id.clone(),
+            name: display.clone(),
+            host_name: display,
+            remark: String::new(),
+            address: formatted.clone(),
+            favorite: false,
+            paired: false,
+            recent: true,
+            authorization_required: false,
+            invite: is_invite,
+            can_disconnect_p2p: false,
+            mac_address: None,
+            invite_link: is_invite.then_some(formatted),
+            access_marker: false,
+            preferred_route_id: None,
+            routes: Vec::new(),
+            history: Vec::new(),
+            apps: vec!["Desktop".into()],
+        };
+        self.state.devices.push(device);
+        id
+    }
+
     pub fn format_ssh_url(address: &str) -> Option<String> {
         let trimmed = address.trim();
         if trimmed.is_empty() || trimmed.contains("://") {
@@ -746,12 +844,12 @@ impl AppleAppController {
                     v.as_u64()
                         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
                 });
-                let (name, raw_addr) = if let Some(idx) = idx_opt {
+                let (name, raw_addr, found_id) = if let Some(idx) = idx_opt {
                     let Some(found) = self.state.discovered.get(idx as usize).cloned() else {
                         self.state.form_error = Some("未找到所选局域网主机。".into());
                         return DispatchResult::err(action, "未找到所选局域网主机。");
                     };
-                    (found.name, found.address)
+                    (found.name, found.address, None)
                 } else {
                     let n = payload
                         .get("name")
@@ -765,7 +863,12 @@ impl AppleAppController {
                         .unwrap_or("")
                         .trim()
                         .to_owned();
-                    (n, a)
+                    let hid = payload
+                        .get("hostId")
+                        .or_else(|| payload.get("uuid"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    (n, a, hid)
                 };
                 let port = payload.get("port").and_then(Value::as_str).unwrap_or("");
                 let formatted = Self::format_manual_address(&raw_addr, port);
@@ -794,28 +897,7 @@ impl AppleAppController {
                 } else {
                     name
                 };
-                let id = Uuid::new_v4().to_string();
-                let device = DeviceEntry {
-                    id: id.clone(),
-                    name: display.clone(),
-                    host_name: display,
-                    remark: String::new(),
-                    address: formatted.clone(),
-                    favorite: false,
-                    paired: false,
-                    recent: true,
-                    authorization_required: false,
-                    invite: is_invite,
-                    can_disconnect_p2p: false,
-                    mac_address: None,
-                    invite_link: is_invite.then_some(formatted),
-                    access_marker: false,
-                    preferred_route_id: None,
-                    routes: Vec::new(),
-                    history: Vec::new(),
-                    apps: vec!["Desktop".into()],
-                };
-                self.state.devices.push(device);
+                let id = self.upsert_saved_device(found_id.as_deref(), display, formatted, is_invite);
                 self.state.selected_device_id = Some(id);
                 self.state.modal = None;
                 self.state.menu = None;
@@ -834,6 +916,10 @@ impl AppleAppController {
                     .unwrap_or("")
                     .trim();
                 let port = payload.get("port").and_then(Value::as_str).unwrap_or("");
+                let incoming_id = payload
+                    .get("hostId")
+                    .or_else(|| payload.get("uuid"))
+                    .and_then(Value::as_str);
                 let formatted = Self::format_manual_address(raw_addr, port);
                 if formatted.is_empty() {
                     self.state.form_error = Some("请输入主机地址或邀请链接。".into());
@@ -849,7 +935,6 @@ impl AppleAppController {
                     self.state.form_error = Some("请输入有效的主机名、IPv4 或 IPv6 地址。".into());
                     return DispatchResult::err(action, "地址格式无效。");
                 }
-                let id = Uuid::new_v4().to_string();
                 let host_name = if name.is_empty() {
                     if is_invite {
                         "新主机".into()
@@ -861,27 +946,7 @@ impl AppleAppController {
                 } else {
                     name.to_owned()
                 };
-                let device = DeviceEntry {
-                    id: id.clone(),
-                    name: host_name.clone(),
-                    host_name,
-                    remark: String::new(),
-                    address: formatted.clone(),
-                    favorite: false,
-                    paired: false,
-                    recent: true,
-                    authorization_required: false,
-                    invite: is_invite,
-                    can_disconnect_p2p: false,
-                    mac_address: None,
-                    invite_link: is_invite.then_some(formatted),
-                    access_marker: false,
-                    preferred_route_id: None,
-                    routes: Vec::new(),
-                    history: Vec::new(),
-                    apps: vec!["Desktop".into()],
-                };
-                self.state.devices.push(device);
+                let id = self.upsert_saved_device(incoming_id, host_name, formatted, is_invite);
                 self.state.selected_device_id = Some(id);
                 self.state.modal = None;
                 self.state.menu = None;
@@ -2895,5 +2960,48 @@ impl AppleAppController {
             }
             _ => DispatchResult::err(command, format!("未知 iOS 命令: {command}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::DiscoveredHost;
+
+    #[test]
+    fn save_found_and_save_new_deduplicate_by_address_invite_and_host_id() {
+        let mut ctrl = AppleAppController::new(true);
+        ctrl.state.discovered.push(DiscoveredHost {
+            name: "Studio Mac".into(),
+            address: "192.168.1.41:48989".into(),
+        });
+
+        let r1 = ctrl.dispatch_mac_action("save-found", &serde_json::json!({"index": 0}));
+        assert!(r1.ok);
+        assert_eq!(ctrl.state.devices.len(), 1);
+        let id1 = ctrl.state.devices[0].id.clone();
+
+        // Saving the same LAN address via save-new merges instead of creating a duplicate.
+        let r2 = ctrl.dispatch_mac_action(
+            "save-new",
+            &serde_json::json!({"name": "Studio Mac", "address": "192.168.1.41", "port": "48989"}),
+        );
+        assert!(r2.ok);
+        assert_eq!(ctrl.state.devices.len(), 1);
+        assert_eq!(ctrl.state.devices[0].id, id1);
+
+        // Saving an invite link with the same hostId merges into the existing device.
+        let invite_url = format!(
+            "https://relay.example/piulink/join#room123.{id1}.ABCDEF.secret999"
+        );
+        let r3 = ctrl.dispatch_mac_action(
+            "save-new",
+            &serde_json::json!({ "name": "Studio Mac", "address": invite_url }),
+        );
+        assert!(r3.ok);
+        assert_eq!(ctrl.state.devices.len(), 1);
+        assert!(ctrl.state.devices[0].invite);
+        assert_eq!(ctrl.state.devices[0].address, "192.168.1.41:48989");
+        assert!(ctrl.state.devices[0].invite_link.is_some());
     }
 }

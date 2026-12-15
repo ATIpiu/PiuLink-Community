@@ -7,6 +7,7 @@ using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using PiuLink.Desktop;
+using PiuLink.Host.Core.Access;
 using PiuLink.Host.Core.Sunshine;
 using PiuLink.Host.Localization;
 using PiuLink.Host.Services;
@@ -32,7 +33,8 @@ public partial class MainWindow
         string Badge,
         string Subtitle,
         bool IsDeviceAccessRecord,
-        bool IsEnginePairing);
+        bool IsEnginePairing,
+        IReadOnlyList<string>? EnginePairingIds = null);
 
     private int? _knownAuthorizedDeviceCount;
     private bool _syncingBentoTiles;
@@ -740,23 +742,14 @@ public partial class MainWindow
             var entries = new List<AuthorizedDeviceEntry>();
             bool engineComplete = false;
             bool accessComplete = !DeviceAccessRequested();
+            IReadOnlyList<SunshineApiClient.PairedDevice> engineDevices = Array.Empty<SunshineApiClient.PairedDevice>();
+            ConnectedDevice[] accessDevices = Array.Empty<ConnectedDevice>();
 
             if (ReadSunshineCredential() is { } credential && _sunshineAuthenticated)
             {
                 try
                 {
-                    var engineDevices = await _sunshineApi.GetPairedDevicesAsync(credential.Username, credential.Secret);
-                    foreach (var device in engineDevices)
-                    {
-                        var shortId = device.Id.Length > 12 ? device.Id[..12] : device.Id;
-                        entries.Add(new AuthorizedDeviceEntry(
-                            device.Id,
-                            string.IsNullOrWhiteSpace(device.Name) ? "已配对客户端" : device.Name,
-                            "串流证书",
-                            $"ID · {shortId}…",
-                            IsDeviceAccessRecord: false,
-                            IsEnginePairing: true));
-                    }
+                    engineDevices = await _sunshineApi.GetPairedDevicesAsync(credential.Username, credential.Secret);
                     engineComplete = true;
                 }
                 catch (Exception ex)
@@ -769,25 +762,81 @@ public partial class MainWindow
             {
                 try
                 {
-                    foreach (var connected in GetDeviceAccess().Authority.GetDevices())
-                    {
-                        var shortFp = connected.KeyFingerprint.Length > 12
-                            ? connected.KeyFingerprint[..12]
-                            : connected.KeyFingerprint;
-                        entries.Add(new AuthorizedDeviceEntry(
-                            connected.KeyFingerprint,
-                            string.IsNullOrWhiteSpace(connected.Name) ? "直连设备" : connected.Name,
-                            connected.Trusted ? "受信免密" : "单次记录",
-                            $"公钥指纹 · {shortFp}…",
-                            IsDeviceAccessRecord: true,
-                            IsEnginePairing: false));
-                    }
+                    accessDevices = GetDeviceAccess().Authority.GetDevices();
                     accessComplete = true;
                 }
                 catch (Exception ex)
                 {
                     await _log.WriteAsync($"DeviceAccess list fetch skipped: {DescribeExceptionForLog(ex)}");
                 }
+            }
+
+            var pairingIdToFingerprint = PairedDisplaySecurity.ReadPairingIdToFingerprint();
+            var engineByFingerprint = new Dictionary<string, List<SunshineApiClient.PairedDevice>>(StringComparer.OrdinalIgnoreCase);
+            var unmappedEngineDevices = new List<SunshineApiClient.PairedDevice>();
+            foreach (var device in engineDevices)
+            {
+                if (pairingIdToFingerprint.TryGetValue(device.Id, out var fp))
+                {
+                    if (!engineByFingerprint.TryGetValue(fp, out var list))
+                        engineByFingerprint[fp] = list = new List<SunshineApiClient.PairedDevice>();
+                    list.Add(device);
+                }
+                else
+                {
+                    unmappedEngineDevices.Add(device);
+                }
+            }
+
+            var mergedFingerprints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var connected in accessDevices)
+            {
+                engineByFingerprint.TryGetValue(connected.StreamCertificate, out var matchedEngine);
+                if (matchedEngine is not null)
+                    mergedFingerprints.Add(connected.StreamCertificate);
+                var shortFp = connected.KeyFingerprint.Length > 12
+                    ? connected.KeyFingerprint[..12]
+                    : connected.KeyFingerprint;
+                var displayName = !string.IsNullOrWhiteSpace(connected.Name)
+                    ? connected.Name
+                    : matchedEngine?.FirstOrDefault(d => !string.IsNullOrWhiteSpace(d.Name))?.Name ?? "直连设备";
+                var engineIds = matchedEngine?.Select(d => d.Id).ToArray();
+                entries.Add(new AuthorizedDeviceEntry(
+                    connected.KeyFingerprint,
+                    displayName,
+                    connected.Trusted ? "受信免密" : "已配对",
+                    $"公钥指纹 · {shortFp}…",
+                    IsDeviceAccessRecord: true,
+                    IsEnginePairing: engineIds is { Length: > 0 },
+                    EnginePairingIds: engineIds));
+            }
+
+            foreach (var (fp, group) in engineByFingerprint)
+            {
+                if (mergedFingerprints.Contains(fp) || group.Count == 0) continue;
+                var first = group[0];
+                var shortId = first.Id.Length > 12 ? first.Id[..12] : first.Id;
+                entries.Add(new AuthorizedDeviceEntry(
+                    first.Id,
+                    string.IsNullOrWhiteSpace(first.Name) ? "已配对客户端" : first.Name,
+                    "串流证书",
+                    $"ID · {shortId}…",
+                    IsDeviceAccessRecord: false,
+                    IsEnginePairing: true,
+                    EnginePairingIds: group.Select(d => d.Id).ToArray()));
+            }
+
+            foreach (var device in unmappedEngineDevices)
+            {
+                var shortId = device.Id.Length > 12 ? device.Id[..12] : device.Id;
+                entries.Add(new AuthorizedDeviceEntry(
+                    device.Id,
+                    string.IsNullOrWhiteSpace(device.Name) ? "已配对客户端" : device.Name,
+                    "串流证书",
+                    $"ID · {shortId}…",
+                    IsDeviceAccessRecord: false,
+                    IsEnginePairing: true,
+                    EnginePairingIds: new[] { device.Id }));
             }
 
             RenderAuthorizedDeviceInventory(entries, engineComplete && accessComplete);
@@ -937,13 +986,17 @@ public partial class MainWindow
     {
         try
         {
-            if (entry.IsEnginePairing && ReadSunshineCredential() is { } credential)
-            {
-                await RevokeEnginePairingCompletelyAsync(entry.Id, credential);
-            }
-            else if (entry.IsDeviceAccessRecord && DeviceAccessRequested())
+            if (entry.IsDeviceAccessRecord && DeviceAccessRequested())
             {
                 await GetDeviceAccess().RemoveAsync(entry.Id, CancellationToken.None);
+            }
+            else if (entry.IsEnginePairing && ReadSunshineCredential() is { } credential)
+            {
+                var ids = entry.EnginePairingIds is { Count: > 0 } ? entry.EnginePairingIds : new[] { entry.Id };
+                foreach (var id in ids)
+                {
+                    await RevokeEnginePairingCompletelyAsync(id, credential);
+                }
             }
         }
         catch (Exception ex)

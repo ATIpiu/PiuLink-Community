@@ -244,7 +244,15 @@ public final class DirectInviteTunnel {
     }
     static Path active(Context ctx, HostInvite invite) {
         Path path = sessions.get(pathKey(invite));
-        return path != null && path.current(ctx) ? path : null;
+        if (path != null && path.current(ctx)) return path;
+        if (invite.uuid != null) {
+            Path preferred = preferredPaths.get(invite.uuid.toLowerCase(java.util.Locale.ROOT));
+            if (preferred != null && preferred.current(ctx) && preferred.invitation != null
+                    && invite.room.equals(preferred.invitation.room)) {
+                return preferred;
+            }
+        }
+        return null;
     }
     private static String pathKey(HostInvite invite) {
         return invite.serviceBase + "#" + invite.room + "." + invite.uuid;
@@ -500,6 +508,7 @@ public final class DirectInviteTunnel {
             byte[] tag = MessageDigest.getInstance("SHA-256").digest(inviteKey.getBytes(StandardCharsets.US_ASCII));
             String listener = "127." + (1 + (tag[0] & 0xff) % 254) + "." + (tag[1] & 0xff) + "." + (1 + (tag[2] & 0xff) % 254);
             AddressTuple address = new AddressTuple(listener, NvHTTP.DEFAULT_HTTP_PORT);
+            String normalizedHostId = invite.uuid.toLowerCase(java.util.Locale.ROOT);
             Path existing = sessions.get(inviteKey);
             if (existing != null) {
                 // A second caller may already have replaced the exact path we probed.
@@ -509,7 +518,7 @@ public final class DirectInviteTunnel {
                 LimeLog.info("PiuLink P2P reconnecting to upgrade or recover the previous tunnel");
             }
             sessions.forEach((id, path) -> {
-                if (!path.session.alive()) stopPath(id, path);
+                if (!path.session.alive() || normalizedHostId.equals(path.hostId)) stopPath(id, path);
             });
             reserved = sessionSlots.tryAcquire();
             if (!reserved) throw new IOException("Too many active P2P hosts");
@@ -571,7 +580,6 @@ public final class DirectInviteTunnel {
                 session = startTransport(ctx, config, invite, cert, publicDirect);
             }
             if (Thread.currentThread().isInterrupted()) { session.stop(); throw new InterruptedException(); }
-            String normalizedHostId = invite.uuid.toLowerCase(java.util.Locale.ROOT);
             Path path = new Path(session, normalizedHostId, address, defaultNetwork, network, preferPhysical, route,
                     inviteKey, invite, cert);
             sessions.put(inviteKey, path);
