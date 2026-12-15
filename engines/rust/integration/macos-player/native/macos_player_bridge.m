@@ -327,6 +327,16 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)canBecomeKeyView { return YES; }
 
+- (void)layout {
+    [super layout];
+    if (self.barController) {
+        [self.barController layoutInBounds:self.bounds];
+    }
+    if (self.hudLayer) {
+        self.hudLayer.frame = CGRectMake(12, self.bounds.size.height - 34, 480, 24);
+    }
+}
+
 - (void)keyDown:(NSEvent *)event {
     PLWindowEvent ev = {
         PL_EV_KEY,
@@ -494,6 +504,7 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         [win setContentView:view];
         [win makeFirstResponder:view];
         [win makeKeyAndOrderFront:nil];
+        [barCtrl layoutInBounds:view.bounds];
         [NSApp activateIgnoringOtherApps:YES];
 
         if (fullscreen) {
