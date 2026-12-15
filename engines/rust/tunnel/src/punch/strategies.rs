@@ -58,11 +58,11 @@ pub(super) fn birthday_params(factory: &dyn UdpSocketFactory) -> (usize, usize) 
     #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
     {
         // Keep ephemeral UDP socket count safely below macOS/iOS default RLIMIT_NOFILE (256).
-        (64, 512)
+        (64, 2048)
     }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
     {
-        (256, 512)
+        (256, 2048)
     }
 }
 
@@ -349,13 +349,22 @@ pub(super) fn launch_birthday_side(
     let local_sym = probe.profile.v4_kind.is_symmetric();
     let remote_sym = remote_nat.v4_kind.is_symmetric();
 
+    let local_easy = probe.profile.v4_kind.is_easy_sym();
+    let remote_easy = remote_nat.v4_kind.is_easy_sym();
+
     // Determine role in birthday attack:
-    // - Hard (symmetric) opens N sockets and fires to Easy's stable port.
+    // - Hard (symmetric) opens N sockets and fires to Easy's stable (or predicted) ports.
     // - Easy opens 1 socket and sprays M stratified random ports on Hard.
-    // - If both are Hard (or neither classified clearly), Source takes spray or both open N/2 sockets.
+    // - If one side is SymHard and the other is EasySym, SymHard MUST act as hard (multi-socket)
+    //   targeting EasySym's predicted delta ports, while EasySym sprays from 1 socket.
+    // - If both are the same class, Host acts as hard.
     let act_as_hard = if local_sym && !remote_sym {
         true
     } else if !local_sym && remote_sym {
+        false
+    } else if !local_easy && remote_easy {
+        true
+    } else if local_easy && !remote_easy {
         false
     } else {
         role == Role::Host
@@ -365,11 +374,35 @@ pub(super) fn launch_birthday_side(
         let Some(ref iface) = probe.v4_iface else {
             return;
         };
+        let is_sim = factory.is_simulated();
         let n = if local_sym && remote_sym {
-            (spray_sockets / 2).max(64)
+            if !local_easy && remote_easy {
+                if is_sim { 96 } else { 256 }
+            } else {
+                (spray_sockets / 2).max(64)
+            }
         } else {
             spray_sockets
         };
+        let target_ports: Vec<u16> = if remote_easy {
+            let anchor = target.port() as i32;
+            let delta = (remote_nat.v4_delta.unsigned_abs() as i32).clamp(1, 32);
+            let count = if is_sim { 192 } else { 320 };
+            let mut ports = Vec::with_capacity(count as usize);
+            for k in 0..count {
+                let p = match remote_nat.v4_kind {
+                    NatKind::SymEasyDec => anchor - k * delta,
+                    _ => anchor + k * delta,
+                };
+                if (1024..=65535).contains(&p) {
+                    ports.push(p as u16);
+                }
+            }
+            ports
+        } else {
+            vec![target.port()]
+        };
+        let target_ip = target.ip();
         let sockets = factory.bind_ephemeral_v4_many(iface.ip, n, iface.if_index);
         let mut hard_entries = Vec::with_capacity(sockets.len());
         for s in sockets {
@@ -379,7 +412,6 @@ pub(super) fn launch_birthday_side(
             }
         }
         let crypto = crypto.clone();
-        let is_sim = factory.is_simulated();
         let wave_gap_ms = if is_sim { 10 } else { 20 };
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
@@ -396,35 +428,46 @@ pub(super) fn launch_birthday_side(
                         cand_id: 0,
                         send_ts_ms: started.elapsed().as_millis() as u32,
                     };
-                    let _ = sock.send_to(&warm.encode(&crypto), target).await;
+                    let _ = sock
+                        .send_to(&warm.encode(&crypto), SocketAddr::new(target_ip, target_ports[0]))
+                        .await;
                     let _ = sock.set_ttl_v4(64);
-                    let real = PunchFrame {
-                        kind: FrameKind::Ping,
-                        stage: 2,
-                        flags: 0,
-                        tx_id: 45_000 + (w_idx * wave_size + i) as u64,
-                        cand_id: 0,
-                        send_ts_ms: started.elapsed().as_millis() as u32,
-                    };
-                    let _ = sock.send_to(&real.encode(&crypto), target).await;
+                    for (p_idx, &dport) in target_ports.iter().enumerate() {
+                        let dst = SocketAddr::new(target_ip, dport);
+                        let real = PunchFrame {
+                            kind: FrameKind::Ping,
+                            stage: 2,
+                            flags: 0,
+                            tx_id: 45_000 + ((w_idx * wave_size + i) * target_ports.len() + p_idx) as u64,
+                            cand_id: 0,
+                            send_ts_ms: started.elapsed().as_millis() as u32,
+                        };
+                        let _ = sock.send_to(&real.encode(&crypto), dst).await;
+                        if p_idx % 16 == 15 {
+                            tokio::task::yield_now().await;
+                        }
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(wave_gap_ms)).await;
             }
             // Staggered keepalive re-ping passes overlapping Easy's scan window
-            let re_ping_waits_ms: &[u64] = if is_sim { &[110, 150, 220] } else { &[160, 260, 480] };
+            let re_ping_waits_ms: &[u64] = if is_sim { &[200] } else { &[250] };
             let batch_pause_ms = if is_sim { 5 } else { 10 };
             for (pass_idx, &wait_ms) in re_ping_waits_ms.iter().enumerate() {
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 for (i, (_, sock)) in hard_entries.iter().enumerate() {
-                    let frame = PunchFrame {
-                        kind: FrameKind::Ping,
-                        stage: 2,
-                        flags: 0,
-                        tx_id: 50_000 + (pass_idx as u64) * 1000 + i as u64,
-                        cand_id: 0,
-                        send_ts_ms: started.elapsed().as_millis() as u32,
-                    };
-                    let _ = sock.send_to(&frame.encode(&crypto), target).await;
+                    for &dport in &target_ports {
+                        let dst = SocketAddr::new(target_ip, dport);
+                        let frame = PunchFrame {
+                            kind: FrameKind::Ping,
+                            stage: 2,
+                            flags: 0,
+                            tx_id: 50_000 + (pass_idx as u64) * 1000 + i as u64,
+                            cand_id: 0,
+                            send_ts_ms: started.elapsed().as_millis() as u32,
+                        };
+                        let _ = sock.send_to(&frame.encode(&crypto), dst).await;
+                    }
                     if i % 64 == 63 {
                         tokio::time::sleep(Duration::from_millis(batch_pause_ms)).await;
                     }
@@ -436,14 +479,15 @@ pub(super) fn launch_birthday_side(
             return;
         };
         let sock = sock.clone();
-        let ports = stratified_random_ports(
-            remote_nat.v4_port_hint,
+        let ports = build_birthday_spray_ports(
+            target.port(),
+            remote_nat,
             probe_count.saturating_add(256).min(64_512),
         );
         let ip = target.ip();
         let crypto = crypto.clone();
-        let batch_size = if factory.is_simulated() { 8 } else { 4 };
-        let pacing_ms = if factory.is_simulated() { 3 } else { 10 };
+        let batch_size = if factory.is_simulated() { 16 } else { 16 };
+        let pacing_ms = if factory.is_simulated() { 3 } else { 4 };
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
             for (i, chunk) in ports.chunks(batch_size).enumerate() {
@@ -464,6 +508,63 @@ pub(super) fn launch_birthday_side(
             }
         }));
     }
+}
+
+/// Build the target port list for the spraying side of a birthday punch.
+/// When the remote side is a predictable symmetric NAT (`SymEasyInc` / `SymEasyDec` /
+/// `SymPortPreserve`), prepend ports predicted from its STUN anchor and measured delta
+/// before filling the remainder with stratified random ports.
+pub(super) fn build_birthday_spray_ports(
+    anchor_port: u16,
+    remote_nat: &NatProfile,
+    random_count: usize,
+) -> Vec<u16> {
+    let mut ports = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_port = |p: i32| {
+        if (1024..=65535).contains(&p) {
+            let port = p as u16;
+            if seen.insert(port) {
+                ports.push(port);
+            }
+        }
+    };
+
+    if remote_nat.v4_kind.is_easy_sym() {
+        let anchor = anchor_port as i32;
+        let delta = (remote_nat.v4_delta.unsigned_abs() as i32).clamp(1, 32);
+        match remote_nat.v4_kind {
+            NatKind::SymEasyInc => {
+                for k in 0..=300 {
+                    push_port(anchor + k * delta);
+                }
+                for j in -16..=64 {
+                    push_port(anchor + j);
+                }
+            }
+            NatKind::SymEasyDec => {
+                for k in 0..=300 {
+                    push_port(anchor - k * delta);
+                }
+                for j in -64..=16 {
+                    push_port(anchor + j);
+                }
+            }
+            NatKind::SymPortPreserve => {
+                for j in -64..=64 {
+                    push_port(anchor + j);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for port in stratified_random_ports(remote_nat.v4_port_hint, random_count) {
+        if seen.insert(port) {
+            ports.push(port);
+        }
+    }
+    ports
 }
 
 pub fn stratified_random_ports(hint: PortPoolHint, count: usize) -> Vec<u16> {

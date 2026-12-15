@@ -4,17 +4,15 @@
 
 ## 当前体积基线与瘦身目标
 
-| 平台包 | 瘦身前基线 | 实测瘦身后 (`2026-12-05`) | 软目标 | 硬上限 | 体积主要来源 |
-| --- | --- | --- | --- | --- | --- |
-| Windows 整合版 (`win-suite`) | 110.02 MiB (`0.2.264`) | **82.08 MiB** (`0.2.266`，Host 74.50 + Client 7.27) | 85 MiB | 120 MiB | .NET 8 自包含运行库 + WinSDK（173.30 MiB）、编解码器（33.46 MiB）、Rust 原生包（17.58 MiB）与 ViGEmBus（6.00 MiB） |
-| macOS Apple Silicon (`mac-arm64`) | 109.99 MiB (`0.1.22`) | **71.75 MiB** (`0.1.23`) | 75 MiB | 115 MiB | 裁薄单架构 `PiuLinkStream.app`（Qt6/FFmpeg/SDL2）+ .NET 8 裁剪运行时 |
-| macOS Intel (`mac-x64`) | 113.05 MiB (`0.1.22`) | **78.46 MiB** (`0.1.23`) | 80 MiB | 120 MiB | 裁薄单架构 `PiuLinkStream.app` + .NET 8 裁剪运行时 |
-| Android 通用版 (`android-client`) | 28.47 MiB (`0.3.373`) | **22.79 MiB** (`0.3.374`) | 25 MiB | 35 MiB | 4 ABI 瘦身版原生库 + R8 压缩 |
-| Android ARM64 (`android-arm64`) | 9.32 MiB (`0.3.373`) | **7.94 MiB** (`0.3.374`) | 9 MiB | 14 MiB | 单 ABI 瘦身版原生库 + R8 压缩 |
-| HarmonyOS (`harmony-client`) | 37.88 MiB (`0.1.18`) | **31.57 MiB** (`0.1.19`) | 33 MiB | 42 MiB | `arm64-v8a` + `x86_64` 双 ABI 原生库（死段回收 + 调试剥离） |
-| iOS (`ios-client`) | 6.24 MiB (`0.1.14`) | **5.81 MiB** (`0.1.15`) | 6.5 MiB | 10 MiB | Xcode Release + 单架构 ARM64（`strip -S` + `zip -9`） |
-| Linux ARM64 DEB (`linux-arm64`) | 34.01 MiB (`0.1.22`) | **30.81 MiB** (`0.1.23`) | 32 MiB | 42 MiB | .NET 8 裁剪运行库 + `.so` strip + Qt6 接收器（`xz -9`） |
-| Linux ARM64 TAR.GZ (`linux-arm64-portable`) | 42.96 MiB (`0.1.22`) | **41.26 MiB** (`0.1.23`) | 42 MiB | 52 MiB | 同上（`gzip -9` 包） |
+| 平台包 | 旧 .NET/Qt 瘦身基线 (`2026-12-05`) | 当前全端纯 Rust 线实测 (`updates/channels.json`) | 体积主要来源 |
+| --- | --- | --- | --- |
+| Windows 整合版 (`win-suite`) | 82.08 MiB (`0.2.266`) | **18.37 MiB** (`0.2.310`) | 纯 Rust 单包整合 EXE（零 .NET 运行时与 Qt 依赖） |
+| macOS Apple Silicon (`mac-arm64`) | 71.75 MiB (`0.1.23`) | **7.32 MiB** (`0.1.39`) | 纯 Rust + 原生 Cocoa / VideoToolbox / CoreAudio |
+| macOS Intel (`mac-x64`) | 78.46 MiB (`0.1.23`) | **8.84 MiB** (`0.1.36`) | 纯 Rust + 原生 Cocoa / VideoToolbox / CoreAudio |
+| Linux 整合版 DEB (`linux-suite`) | 30.81 MiB (`0.1.23` 旧客户端) | **3.04 MiB** (`0.2.1`) | 纯 Rust 单包 DEB（GTK3 + WebKit2GTK，零 .NET / Qt） |
+| Android 通用版 (`android-client`) | 22.79 MiB (`0.3.374`) | **25.37 MiB** (`0.3.393`) | 4 ABI 原生库 + R8 压缩 |
+| Android ARM64 (`android-arm64`) | 7.94 MiB (`0.3.374`) | **8.73 MiB** (`0.3.393`) | 单 ABI 原生库 + R8 压缩 |
+| iOS (`ios-client`) | 5.81 MiB (`0.1.15`) | **6.24 MiB** (`0.1.20`) | Xcode Release + 单架构 ARM64（`strip -S` + `zip -9`） |
 
 ## 已固化的构建期瘦身标准
 
@@ -33,11 +31,11 @@
 3. **Rust 共享核心与跨平台原生程序（`engines/rust/integration/portable/Cargo.toml`、`engines/rust/host/Cargo.toml`、`engines/rust/web-session/Cargo.toml`、`engines/rust/tunnel/Cargo.toml`、`apps/windows-client/rust-client/Cargo.toml`、`engines/rust/integration/android-core/Cargo.toml`）**
    - 统一开启 `opt-level = "s"`、`lto = "thin"`、`codegen-units = 1`、`strip`（`portable` 与 `android-core` 使用 `strip = "debuginfo"` 保留 C ABI 与 JNI 导出符号；独立可执行端使用 `strip = "symbols"`）。
 
-4. **Linux（[apps/linux-client/build.py](../apps/linux-client/build.py) / [build-linux-deb.py](../tools/build-linux-deb.py)）**
-   - 压缩 `.tar.gz` 前对 `piulink-direct` 与 `engine/PiuLink-Stream` 执行 `strip --strip-unneeded`，并对自包含运行库与原生 `.so` 执行 `strip --strip-debug`（保留动态符号表）；使用 `gzip compresslevel=9`，DEB 阶段统一启用 `xz -9` 与 `dpkg-deb -z9`；ARM64 `0.1.23` 实测降至 **30.81 MiB** (`.deb`) / **41.26 MiB** (`.tar.gz`)。
+4. **Linux（[Linux 整合版说明](../apps/linux-suite/README.md) / [build-linux-deb.py](../tools/build-linux-deb.py)）**
+   - 纯 Rust 整合版单包 DEB（`piulink-suite_*_amd64.deb`）启用 `opt-level = "s"` / `lto = "thin"` / `strip` 与 `dpkg-deb -z9` 压缩，零 .NET / Qt 运行时依赖，`0.2.1` 实测降至 **3.04 MiB**。
 
-5. **HarmonyOS（[rust-core.cmake](../apps/harmony-client/rust-core.cmake)）**
-   - Release 编译与链接启用 `-ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--strip-debug`，配合 `portable` 的 `opt-level = "s"` + `lto = "thin"` 缩减 `arm64-v8a` + `x86_64` 双 ABI `.so` 体积；`0.1.19` 实测降至 **31.57 MiB**。
+5. **HarmonyOS（历史归档）**
+   - HarmonyOS 客户端源码已从当前纯 Rust 主线移出；历史构建基线（`0.1.19` 31.57 MiB）可在历史分支查阅。
 
 6. **Android（[build.gradle](../piulink-android/app/build.gradle) / [android-core Cargo.toml](../engines/rust/integration/android-core/Cargo.toml)）**
    - 默认提供仅含 `arm64-v8a` 的精简 APK 并保持 `minifyEnabled true`、`shrinkResources true`；`android-core` 开启 `opt-level = "s"`、`lto = "thin"`、`codegen-units = 1`、`strip = "debuginfo"`，`0.3.374` 实测分别降至 **7.94 MiB** (`arm64-v8a`) 与 **22.79 MiB** (`universal`)。

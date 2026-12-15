@@ -43,10 +43,11 @@ cd piulink-android
 
 | 目标 | 入口 |
 | --- | --- |
-| Windows 集成 Host | [引擎、安装器与验证](../engines/rust/host/README.md) |
+| Windows 整合版 | [Windows 整合版](../apps/windows-suite/README.md) · [Rust Host 引擎与安装器](../engines/rust/host/README.md) |
 | Windows Client | [Windows 客户端](../apps/windows-client/README.md) |
-| macOS | [Mac 客户端](../apps/macos-client/README.md) |
-| Linux Host / Client | [主机端](../apps/linux-host/README.md) · [客户端](../apps/linux-client/README.md) |
-| iPhone | [源码套件与 Xcode](../apps/ios-client/README.md) |
+| macOS 整合版 | [Mac 客户端](../apps/macos-client/README.md) · [本地编译与免重配安装](MACOS_LOCAL_INSTALL.md) |
+| Linux 整合版 | [Linux 整合版](../apps/linux-suite/README.md) · [主机端](../apps/linux-host/README.md) · [客户端](../apps/linux-client/README.md) |
+| Android | [Android 说明](../apps/android/README.md) · [源码位置](../apps/android/ANDROID_REPOSITORY.md) |
+| iOS / iPadOS | [源码套件与 Xcode](../apps/ios-client/README.md) |
 
-发布附件按组件记录版本、架构、签名、对应源码和 SHA-256，详见[发布约定](PUBLICATION.md)。
+发布附件按组件记录版本、架构、签名、对应源码和 SHA-256，详见[发布约定](PUBLICATION.md)与[安装包瘦身标准](PACKAGE_SLIMMING.md)。

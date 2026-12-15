@@ -2,9 +2,9 @@
 
 `piulink-stream-host.exe` 是一个独立的 Windows 串流 Host 开发程序。它接受原生客户端的主机信息查询和 PIN 配对，保存配对证书，并通过双向 TLS 提供已配置的应用列表。已配对客户端可启动桌面或配置的外部应用，由同一进程协商加密 RTSP、接受控制连接并发送视频。Windows 客户端已实播 AVC、HEVC 和 AV1 SDR。默认监听 Windows 回环地址。设置 PIULINK_BIND_ADDRESS 可选择本机的单个网卡地址，非回环监听强制启用设备授权和独占显示准备。独立回环 Host 的已配对客户端可通过 `/resume` 加入同一个桌面，沿用已经建立的显示和音频路由。外部应用支持启动它的配对身份在回环模式下并发续连。进程退出时停止全部附属串流。
 
-安装模式从 `sunshine.conf` 读取 `address_family` 和 `bind_address`，默认 IPv4，设置为 `both` 可监听 IPv4 和 IPv6。管理接口仅监听本机回环。验证范围见 [Windows 双栈](audit/dual-stack/README.md)。
+安装模式从 `sunshine.conf` 读取 `address_family` 和 `bind_address`，默认 IPv4，设置为 `both` 可监听 IPv4 和 IPv6。管理接口仅监听本机回环。
 
-非回环 HTTP 监听使用 Windows DNS-SD 发布局域网发现记录。记录使用 Host 的服务名和实际 HTTP 端口，退出时注销。验证范围见 [Windows mDNS](audit/mdns/README.md)。
+非回环 HTTP 监听使用 Windows DNS-SD 发布局域网发现记录。记录使用 Host 的服务名和实际 HTTP 端口，退出时注销。
 
 ## 编译与启动
 
@@ -92,13 +92,11 @@ Rust 通过 Windows 枚举已连接的活动显示器，并保留旧引擎的显
 
 本目录由 Community `main` 维护。从 0.2.226 起，Windows 整合版使用独立 Rust Host。Host MSI 通过 `PiuLinkRustEngineDirectory` 选择 Rust 运行时，并沿用 Host UI 的授权、配对撤销和显示准备流程。正式套件的编码组件和组装入口见[Windows 整合版](../../../apps/windows-suite/README.md)。
 
-管理端及 Sunshine 历史功能的逐项验证记录见[兼容性核验](audit/README.md)。
-
 在原 Host 所属的 Windows 用户下运行 `Import-WindowsHostProfile.ps1`，把已配对身份迁入该用户的本地配置目录。脚本复制原 Host 证书、私钥和配对数据库，在写入凭据前设置私有 ACL。升级已迁移的套件时沿用该目录。
 
 用 `cargo build --release --bins` 生成服务和串流进程。运行 `Stage-WindowsDevelopmentHost.ps1` 时，通过 `-RustHost` 和 `-RustService` 指定两个 EXE。构建 Windows Host WiX 项目时把这个目录传给 `PiuLinkRustEngineDirectory`，再用 `apps/windows-suite/Build-WindowsSuite.ps1` 与 Windows Client MSI 组装套件。升级前备份原用户状态并结束串流。
 
-打包 ViGEmBus 驱动安装功能时，向暂存脚本传入 `-ViGEmBusInstaller`，使用 [安装验收记录](audit/vigembus-install/README.md) 指定的签名版本。
+打包 ViGEmBus 驱动安装功能时，向暂存脚本传入 `-ViGEmBusInstaller` 指定签名版本安装包。
 
 Windows x64 暂存脚本会从 `native/usb-devices` 编译 `piulink_usb_devices.dll`。已有该 DLL 及其 `licenses/piulink-usb-devices` 目录时，可用 `-UsbDevicesDirectory` 复用构建结果。USB/IP 麦克风和原生 DualSense 使用本机已启用的 usbip-win2 控制器。控制端可在串流设置选择 USB/IP 麦克风和原生 DualSense。Windows 应用从录音端点 **PiuLink USB Microphone** 收音。手柄在客户端输入到达后作为 USB HID 设备枚举。
 

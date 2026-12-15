@@ -18,7 +18,7 @@ Windows x64，目标为 Windows 10 2004（19041）及以上。设备硬件 ID �
 
 测试签名使用带子目录的 CAB，由已注册的组织 EV 代码签名证书签署后提交硬件中心。正式发行按 WHCP 要求运行目标系统的 HLK 测试、生成并签署 .hlkx，再提交认证。请在团队的签名环境中操作私钥和硬件开发者账户。[微软驱动签名选项](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/driver-signing-offerings)
 
-取回微软签名包后，将其中匹配的 INF、SYS、CAT 传给 `apps/stream-engine/Build-IntegratedHost.ps1 -MicrophonePackageDirectory <目录>`。默认目录为 `artifacts/PiuLinkMic-signed-x64`。构建会核对微软目录签名及两个文件的目录成员关系，并将三者嵌入 MSI。终端用户安装时无需下载驱动或安装 Steam。开发机可以通过 `-Development -MicrophoneLayoutTest` 仅验证 MSI 结构，这种安装包会在 Windows Installer 启动条件检查处停止。
+取回微软签名包后，构建 Host MSI 时传入 `-p:PiuLinkMicrophonePackage=<微软签名驱动目录>`，并在构建与核对 Windows 整合版时加上 `-WithMicrophone`（见 [Windows 整合版说明](../../windows-suite/README.md)）。默认目录为 `artifacts/PiuLinkMic-signed-x64`。构建会核对微软目录签名及两个文件的目录成员关系，并将三者嵌入 MSI。终端用户安装时无需下载驱动或安装 Steam。
 
 ## 待签名包的实机验收
 

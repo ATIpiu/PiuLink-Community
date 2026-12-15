@@ -134,7 +134,7 @@
 | Button | A | 框架行为或程序注册 |
 | Button | R3 | 框架行为或程序注册 |
 
-[查看源码](../apps/windows-client/rust-client/src/window.rs)
+[查看源码](../apps/windows-client/rust-client/src/window/mod.rs)
 
 ### MainWindow.xaml.cs
 
@@ -143,7 +143,7 @@
 | L1120 | var item = new MenuItem { Header = $"{mode.Width} × {mode.Height}", IsChecked = mode == desktop.Current }; | 程序创建或注册 |
 | L1121 | item.Click += async (_, _) => { | 程序创建或注册 |
 
-[查看源码](../apps/windows-client/rust-client/src/window.rs)
+[查看源码](../apps/windows-client/rust-client/src/window/mod.rs)
 
 ## Windows Host
 

@@ -61,6 +61,7 @@ pub(super) async fn run_punch_loop(
     let mut signal_open = true;
     let mut stage1_done = false;
     let mut stage2_done = false;
+    let mut stage3_done = false;
 
     let mut best_win: Option<WonCandidate> = None;
     let mut converge_at: Option<tokio::time::Instant> = None;
@@ -156,9 +157,11 @@ pub(super) async fn run_punch_loop(
             abort_all(&mut spray_tasks).await;
             abort_all(&mut sig_tasks).await;
             return Err(format!(
-                "direct punch v3 timed out (local={:?}, remote={:?})",
+                "direct punch v3 timed out (local={:?}, remote={:?}, stage={}, remote_delta={:?})",
                 probe.profile.v4_kind,
-                remote_hello.as_ref().map(|h| h.nat.v4_kind)
+                remote_hello.as_ref().map(|h| h.nat.v4_kind),
+                stage,
+                remote_hello.as_ref().map(|h| h.nat.v4_delta)
             ));
         }
 
@@ -411,13 +414,19 @@ tokio::task::yield_now().await;
                         };
                         enqueue_stage_sync(&mut sig_tasks, sync);
 tokio::task::yield_now().await;
+                        stage_timer = tokio::time::Instant::now() + Duration::from_millis(2000);
                     } else {
-                        let start_after = 15u64;
+                        let peer_start_after = if !probe.profile.v4_kind.is_easy_sym() && r_hello.nat.v4_kind.is_easy_sym() {
+                            120u64
+                        } else {
+                            15u64
+                        };
+                        let local_start_after = if peer_start_after > 15 { 0u64 } else { 15u64 };
                         let (spray_sockets, probe_count) = birthday_params(factory.as_ref());
                         let sync = StageSyncPayload {
                             stage: 2,
                             mode: SyncMode::BirthdaySpray,
-                            start_after_ms: start_after,
+                            start_after_ms: peer_start_after,
                             anchor_addr: None,
                             delta: 0,
                             spray_sockets,
@@ -432,7 +441,7 @@ tokio::task::yield_now().await;
                             probe,
                             &r_hello.nat,
                             best_v4_srflx(&remote_cands),
-                            start_after,
+                            local_start_after,
                             spray_sockets,
                             probe_count,
                             pool,
@@ -440,7 +449,40 @@ tokio::task::yield_now().await;
                             started,
                             crypto,
                         );
+                        stage3_done = true;
+                        stage_timer = tokio::time::Instant::now() + opts.total_timeout;
                     }
+                } else if stage == 2 && now >= stage_timer && !opts.disable_sym_birthday && !stage3_done {
+                    stage = 3;
+                    stage3_done = true;
+                    abort_all(&mut spray_tasks).await;
+                    let (spray_sockets, probe_count) = birthday_params(factory.as_ref());
+                    let sync = StageSyncPayload {
+                        stage: 3,
+                        mode: SyncMode::BirthdaySpray,
+                        start_after_ms: 40,
+                        anchor_addr: None,
+                        delta: 0,
+                        spray_sockets,
+                        probe_count,
+                        port_pool: probe.profile.v4_port_hint,
+                    };
+                    enqueue_stage_sync(&mut sig_tasks, sync);
+tokio::task::yield_now().await;
+                    launch_birthday_side(
+                        role,
+                        factory.as_ref(),
+                        probe,
+                        &r_hello.nat,
+                        best_v4_srflx(&remote_cands),
+                        0,
+                        spray_sockets,
+                        probe_count,
+                        pool,
+                        &mut spray_tasks,
+                        started,
+                        crypto,
+                    );
                     stage_timer = tokio::time::Instant::now() + opts.total_timeout;
                 }
             }
@@ -449,7 +491,7 @@ tokio::task::yield_now().await;
         let next_tick = [
             Some(deadline),
             if role == Role::Source && remote_hello.is_some() && confirming.is_none() && best_win.is_none()
-                && (stage == 0 || (stage == 1 && !opts.disable_sym_birthday && !stage2_done)) {
+                && (stage == 0 || (stage == 1 && !opts.disable_sym_birthday && !stage2_done) || (stage == 2 && !opts.disable_sym_birthday && !stage3_done)) {
                 Some(stage_timer)
             } else {
                 None
@@ -737,10 +779,11 @@ tokio::task::yield_now().await;
                                 }
                             }
                             SyncMode::BirthdaySpray => {
-                                if role == Role::Host && !opts.disable_sym_birthday && !stage2_done {
+                                if role == Role::Host && !opts.disable_sym_birthday && !stage3_done {
                                     abort_all(&mut spray_tasks).await;
-                                    stage = 2;
+                                    stage = sync.stage.max(2);
                                     stage2_done = true;
+                                    stage3_done = true;
                                     if let Some(ref r_hello) = remote_hello {
                                         let (max_sockets, max_probes) = birthday_params(factory.as_ref());
                                         let bounded_sockets = sync.spray_sockets.min(max_sockets);
