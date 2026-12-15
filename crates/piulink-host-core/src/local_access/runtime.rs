@@ -104,11 +104,18 @@ impl HostRuntimeState {
         let (ts_health, ts_ip) = probe_tailscale();
         self.cached_tailscale_ready = ts_health.state == ComponentState::Ready;
         self.cached_tailscale_ip = ts_ip;
-        if self.allow_shell_launch {
-            let admin_port = self.config.derived_ports().admin;
-            if let Ok(st) = crate::stream_admin::get_stream_state_on_port(admin_port, None) {
-                self.active_stream_count = st.active_streams;
-            }
+        self.refresh_active_stream_count();
+    }
+
+    pub(super) fn refresh_active_stream_count(&mut self) {
+        if !self.allow_shell_launch {
+            return;
+        }
+        let admin_port = self.config.derived_ports().admin;
+        let host_fp = self.lock_authority().host_fingerprint().to_string();
+        match crate::stream_admin::get_stream_state_on_port(admin_port, Some(host_fp.as_str())) {
+            Ok(st) => self.active_stream_count = st.active_streams,
+            Err(_) => self.active_stream_count = 0,
         }
     }
 
