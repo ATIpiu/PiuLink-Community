@@ -223,11 +223,16 @@ impl Backend {
                     "1",
                     "-rc",
                     options.amf_rate.unwrap_or("cbr"),
+                    "-skip_frame",
+                    "false",
+                    "-enforce_hrd",
+                    "false",
                 ]);
                 if let Some(quality) = options.amf_quality {
                     command.args(["-quality", quality]);
                 }
                 if codec == Codec::Avc {
+                    command.args(["-bf", "0"]);
                     if let Some(coder) = options.amf_coder {
                         command.args(["-coder", coder]);
                     }

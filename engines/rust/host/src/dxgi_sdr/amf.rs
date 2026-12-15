@@ -15,7 +15,7 @@ use windows::{
     Win32::{
         Foundation::{FreeLibrary, HMODULE},
         Graphics::{
-            Direct3D11::ID3D11Texture2D,
+            Direct3D11::{ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D},
             Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010},
         },
         System::LibraryLoader::{GetProcAddress, LoadLibraryW},
@@ -27,9 +27,11 @@ const AMF_OK: AmfResult = 0;
 const AMF_REPEAT: AmfResult = 24;
 const AMF_INPUT_FULL: AmfResult = 25;
 
-const AMF_DX11_0: i32 = 0;
+const AMF_DX11_0: i32 = 110;
 const AMF_SURFACE_NV12: i32 = 1;
 const AMF_SURFACE_P010: i32 = 10;
+const AMF_COLOR_BIT_DEPTH_10: i64 = 2;
+const AMF_QUERY_TIMEOUT_MS: i64 = 50;
 
 const AMF_VARIANT_BOOL: i32 = 1;
 const AMF_VARIANT_INT64: i32 = 2;
@@ -152,6 +154,7 @@ pub struct Encoder {
     context: *mut AmfObject,
     component: *mut AmfObject,
     texture: ID3D11Texture2D,
+    context_d3d: ID3D11DeviceContext,
     codec: u32,
     kbps: u32,
     last_idr_frame: u64,
@@ -191,6 +194,12 @@ impl Encoder {
         };
         let ten_bit = desc.Format == DXGI_FORMAT_P010;
         let device = unsafe { texture.GetDevice()? };
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+        let context_d3d = unsafe { device.GetImmediateContext()? };
 
         let library = unsafe { LoadLibraryW(w!("amfrt64.dll")) }.context("loading amfrt64.dll")?;
         let query_ver: unsafe extern "C" fn(*mut u64) -> AmfResult = unsafe {
@@ -258,6 +267,7 @@ impl Encoder {
             context,
             component,
             texture: texture.clone(),
+            context_d3d,
             codec: settings.codec,
             kbps: settings.kbps,
             last_idr_frame: 0,
@@ -299,7 +309,15 @@ impl Encoder {
                 0 => {
                     // H.264 / AVC
                     let _ = set_prop(c, &wide("Usage"), AmfVariant::int64(1)); // ULTRA_LOW_LATENCY
+                    let _ = set_prop(c, &wide("LowLatencyInternal"), AmfVariant::bool(true));
+                    let _ = set_prop(c, &wide("BPicturesPattern"), AmfVariant::int64(0));
+                    let _ = set_prop(c, &wide("EnablePreAnalysis"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("RateControlPreanalysisEnable"), AmfVariant::int64(0));
                     let _ = set_prop(c, &wide("RateControlMethod"), AmfVariant::int64(1)); // CBR
+                    let _ = set_prop(c, &wide("RateControlSkipFrameEnable"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("EnforceHRD"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("FillerDataEnable"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("QueryTimeout"), AmfVariant::int64(AMF_QUERY_TIMEOUT_MS));
                     let _ = set_prop(c, &wide("FrameRate"), rate);
                     let _ = set_prop(c, &wide("TargetBitrate"), AmfVariant::int64(bps));
                     let _ = set_prop(c, &wide("PeakBitrate"), AmfVariant::int64(bps));
@@ -329,7 +347,14 @@ impl Encoder {
                 1 => {
                     // HEVC
                     let _ = set_prop(c, &wide("HevcUsage"), AmfVariant::int64(1)); // ULTRA_LOW_LATENCY
+                    let _ = set_prop(c, &wide("LowLatencyInternal"), AmfVariant::bool(true));
+                    let _ = set_prop(c, &wide("HevcEnablePreAnalysis"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("HevcRateControlPreAnalysisEnable"), AmfVariant::bool(false));
                     let _ = set_prop(c, &wide("HevcRateControlMethod"), AmfVariant::int64(3)); // CBR
+                    let _ = set_prop(c, &wide("HevcRateControlSkipFrameEnable"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("HevcEnforceHRD"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("HevcFillerDataEnable"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("HevcQueryTimeout"), AmfVariant::int64(AMF_QUERY_TIMEOUT_MS));
                     let _ = set_prop(c, &wide("HevcFrameRate"), rate);
                     let _ = set_prop(c, &wide("HevcTargetBitrate"), AmfVariant::int64(bps));
                     let _ = set_prop(c, &wide("HevcPeakBitrate"), AmfVariant::int64(bps));
@@ -337,7 +362,7 @@ impl Encoder {
                     let _ = set_prop(c, &wide("HevcHeaderInsertionMode"), AmfVariant::int64(2)); // IDR_ALIGNED
                     if ten_bit {
                         let _ = set_prop(c, &wide("HevcProfile"), AmfVariant::int64(2)); // MAIN_10
-                        let _ = set_prop(c, &wide("HevcColorBitDepth"), AmfVariant::int64(10));
+                        let _ = set_prop(c, &wide("HevcColorBitDepth"), AmfVariant::int64(AMF_COLOR_BIT_DEPTH_10));
                     }
                     if settings.refs > 0 {
                         let _ = set_prop(
@@ -362,14 +387,20 @@ impl Encoder {
                 2 => {
                     // AV1
                     let _ = set_prop(c, &wide("Av1Usage"), AmfVariant::int64(2)); // ULTRA_LOW_LATENCY
+                    let _ = set_prop(c, &wide("Av1BPicturesPattern"), AmfVariant::int64(0));
+                    let _ = set_prop(c, &wide("Av1EnablePreAnalysis"), AmfVariant::bool(false));
                     let _ = set_prop(c, &wide("Av1RateControlMethod"), AmfVariant::int64(3)); // CBR
+                    let _ = set_prop(c, &wide("Av1RateControlSkipFrameEnable"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("Av1EnforceHRD"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("Av1FillerData"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("Av1QueryTimeout"), AmfVariant::int64(AMF_QUERY_TIMEOUT_MS));
                     let _ = set_prop(c, &wide("Av1FrameRate"), rate);
                     let _ = set_prop(c, &wide("Av1TargetBitrate"), AmfVariant::int64(bps));
                     let _ = set_prop(c, &wide("Av1PeakBitrate"), AmfVariant::int64(bps));
                     let _ = set_prop(c, &wide("Av1GOPSize"), AmfVariant::int64(fps));
                     let _ = set_prop(c, &wide("Av1HeaderInsertionMode"), AmfVariant::int64(2)); // KEY_FRAME_ALIGNED
                     if ten_bit {
-                        let _ = set_prop(c, &wide("Av1ColorBitDepth"), AmfVariant::int64(10));
+                        let _ = set_prop(c, &wide("Av1ColorBitDepth"), AmfVariant::int64(AMF_COLOR_BIT_DEPTH_10));
                     }
                     if settings.refs > 0 {
                         let _ = set_prop(
@@ -452,6 +483,7 @@ impl Encoder {
     }
 
     pub fn encode(&mut self, frame: u64, idr: bool) -> Result<(Vec<u8>, bool, u32)> {
+        unsafe { self.context_d3d.Flush() };
         let create_surface: unsafe extern "system" fn(
             *mut AmfObject,
             *mut c_void,
@@ -523,6 +555,7 @@ impl Encoder {
 
         let mut output_data: *mut AmfObject = null_mut();
         loop {
+            let poll_start = Instant::now();
             let res = unsafe { query(self.component, &mut output_data) };
             if res == AMF_OK && !output_data.is_null() {
                 break;
@@ -531,7 +564,11 @@ impl Encoder {
                 bail!("AMF QueryOutput failed: {res}");
             }
             ensure!(Instant::now() < deadline, "AMF QueryOutput timed out");
-            thread::sleep(Duration::from_micros(150));
+            // When QueryTimeout is honored by AMF, QueryOutput blocks on the GPU fence
+            // and wakes immediately; only yield/spin lightly if AMF returned immediately.
+            if poll_start.elapsed() < Duration::from_millis(1) {
+                thread::yield_now();
+            }
         }
         let _data_guard = ComPtr(output_data);
 

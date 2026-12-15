@@ -576,7 +576,11 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                     Count: 1,
                     Quality: 0,
                 },
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                BindFlags: if use_amf {
+                    (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32
+                } else {
+                    D3D11_BIND_RENDER_TARGET.0 as u32
+                },
                 ..Default::default()
             },
             None,
