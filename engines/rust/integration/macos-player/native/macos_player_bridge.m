@@ -69,18 +69,25 @@ typedef struct PLWindowHandle PLWindowHandle;
 @interface PLStreamBarController : NSObject
 @property (nonatomic, assign) PLWindowHandle *owner;
 @property (nonatomic, strong) NSVisualEffectView *barView;
+@property (nonatomic, strong) NSView *handlePill;
+@property (nonatomic, strong) NSStackView *rootStack;
 @property (nonatomic, strong) NSButton *toggleBtn;
 @property (nonatomic, strong) NSStackView *actionsStack;
 @property (nonatomic, strong) NSButton *fullscreenBtn;
 @property (nonatomic, strong) NSButton *mouseBtn;
 @property (nonatomic, strong) NSButton *hudBtn;
 @property (nonatomic, assign) BOOL expanded;
+@property (nonatomic, assign) BOOL pinned;
+- (void)layoutInBounds:(NSRect)bounds animated:(BOOL)animated;
 - (void)layoutInBounds:(NSRect)bounds;
+- (void)setExpanded:(BOOL)expanded animated:(BOOL)animated;
+- (void)updateForMousePoint:(NSPoint)loc inBounds:(NSRect)bounds;
 - (void)syncLabels;
 @end
 
 @interface PLPlayerView : NSView
 @property (nonatomic, assign) PLWindowHandle *owner;
+@property (nonatomic, strong) CALayer *hudContainer;
 @property (nonatomic, strong) CATextLayer *hudLayer;
 @property (nonatomic, strong) PLStreamBarController *barController;
 @property (nonatomic, assign) BOOL mouseCaptured;
@@ -130,6 +137,20 @@ static int32_t pl_modifiers_from_flags(NSEventModifierFlags flags) {
     return mods;
 }
 
+static void pl_layout_hud(PLPlayerView *view) {
+    if (!view || !view.hudContainer || !view.hudLayer) return;
+    NSRect b = view.bounds;
+    CGFloat w = 360.0;
+    CGFloat h = 58.0;
+    CGFloat y = b.size.height - h - 10.0;
+    if (y < 10.0) y = 10.0;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    view.hudContainer.frame = CGRectMake(12.0, y, w, h);
+    view.hudLayer.frame = CGRectMake(10.0, 5.0, w - 20.0, h - 10.0);
+    [CATransaction commit];
+}
+
 @implementation PLWindowDelegate
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
@@ -144,9 +165,7 @@ static int32_t pl_modifiers_from_flags(NSEventModifierFlags flags) {
     NSRect bounds = self.owner->view.bounds;
     self.owner->width = (int32_t)bounds.size.width;
     self.owner->height = (int32_t)bounds.size.height;
-    if (self.owner->view.hudLayer) {
-        self.owner->view.hudLayer.frame = CGRectMake(12, 12, 480, 24);
-    }
+    pl_layout_hud(self.owner->view);
     if (self.owner->view.barController) {
         [self.owner->view.barController layoutInBounds:bounds];
     }
@@ -205,6 +224,27 @@ static NSImage *pl_load_app_icon(void) {
     return nil;
 }
 
+static NSImage *pl_make_smooth_icon(NSImage *src, CGFloat size, CGFloat cornerRadius, CGFloat insetPx) {
+    if (!src) return nil;
+    return [NSImage imageWithSize:NSMakeSize(size, size)
+                          flipped:NO
+                   drawingHandler:^BOOL(NSRect dstRect) {
+        NSGraphicsContext *ctx = [NSGraphicsContext currentContext];
+        ctx.shouldAntialias = YES;
+        ctx.imageInterpolation = NSImageInterpolationHigh;
+        NSRect inset = NSInsetRect(dstRect, insetPx, insetPx);
+        NSBezierPath *clip = [NSBezierPath bezierPathWithRoundedRect:inset
+                                                             xRadius:cornerRadius
+                                                             yRadius:cornerRadius];
+        [clip addClip];
+        [src drawInRect:inset
+               fromRect:NSZeroRect
+              operation:NSCompositingOperationSourceOver
+               fraction:1.0];
+        return YES;
+    }];
+}
+
 static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOOL danger) {
     NSButton *btn = [NSButton buttonWithTitle:title target:target action:action];
     btn.bezelStyle = NSBezelStyleRecessed;
@@ -236,19 +276,37 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     self = [super init];
     if (!self) return nil;
     _owner = owner;
-    _expanded = YES;
+    _expanded = NO;
+    _pinned = NO;
 
-    NSVisualEffectView *bar = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 420, 34)];
+    NSVisualEffectView *bar = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 56, 12)];
     bar.material = NSVisualEffectMaterialHUDWindow;
     bar.blendingMode = NSVisualEffectBlendingModeWithinWindow;
     bar.state = NSVisualEffectStateActive;
     bar.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
     bar.wantsLayer = YES;
-    bar.layer.cornerRadius = 17.0;
+    bar.layer.cornerRadius = 6.0;
     bar.layer.borderWidth = 1.0;
-    bar.layer.borderColor = [[NSColor colorWithWhite:1.0 alpha:0.18] CGColor];
+    bar.layer.borderColor = [[NSColor colorWithWhite:1.0 alpha:0.20] CGColor];
+    bar.layer.backgroundColor = [[NSColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:0.62] CGColor];
     bar.layer.masksToBounds = YES;
+    bar.alphaValue = 0.58;
     _barView = bar;
+
+    // Tiny grabber pill shown when collapsed
+    NSView *handle = [[NSView alloc] initWithFrame:NSMakeRect(16, 4, 24, 3.5)];
+    handle.wantsLayer = YES;
+    handle.layer.cornerRadius = 1.75;
+    handle.layer.backgroundColor = [[NSColor colorWithWhite:1.0 alpha:0.72] CGColor];
+    handle.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar addSubview:handle];
+    [NSLayoutConstraint activateConstraints:@[
+        [handle.centerXAnchor constraintEqualToAnchor:bar.centerXAnchor],
+        [handle.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [handle.widthAnchor constraintEqualToConstant:24.0],
+        [handle.heightAnchor constraintEqualToConstant:3.5],
+    ]];
+    _handlePill = handle;
 
     NSStackView *root = [[NSStackView alloc] initWithFrame:bar.bounds];
     root.orientation = NSUserInterfaceLayoutOrientationHorizontal;
@@ -256,6 +314,7 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     root.spacing = 6.0;
     root.edgeInsets = NSEdgeInsetsMake(4, 10, 4, 10);
     root.translatesAutoresizingMaskIntoConstraints = NO;
+    root.hidden = YES;
     [bar addSubview:root];
     [NSLayoutConstraint activateConstraints:@[
         [root.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
@@ -263,21 +322,26 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         [root.topAnchor constraintEqualToAnchor:bar.topAnchor],
         [root.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor],
     ]];
+    _rootStack = root;
 
-    NSButton *toggle = [NSButton buttonWithTitle:@"" target:self action:@selector(onToggleExpand:)];
+    NSButton *toggle = [NSButton buttonWithTitle:@"" target:self action:@selector(onTogglePin:)];
     toggle.bordered = NO;
     toggle.imagePosition = NSImageLeft;
     toggle.translatesAutoresizingMaskIntoConstraints = NO;
     if (icon) {
-        NSImage *small = [icon copy];
-        small.size = NSMakeSize(18, 18);
-        toggle.image = small;
+        toggle.image = pl_make_smooth_icon(icon, 18.0, 4.5, 0.5);
     }
-    toggle.attributedTitle = [[NSAttributedString alloc] initWithString:@" PiuLink ▾" attributes:@{
+    toggle.attributedTitle = [[NSAttributedString alloc] initWithString:@" PiuLink" attributes:@{
         NSForegroundColorAttributeName: [NSColor whiteColor],
         NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
     }];
+    [toggle sizeToFit];
+    [toggle.widthAnchor constraintGreaterThanOrEqualToConstant:78.0].active = YES;
     [toggle.heightAnchor constraintEqualToConstant:24.0].active = YES;
+    [toggle setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                     forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [toggle setContentHuggingPriority:NSLayoutPriorityRequired
+                       forOrientation:NSLayoutConstraintOrientationHorizontal];
     _toggleBtn = toggle;
     [root addArrangedSubview:toggle];
 
@@ -316,7 +380,7 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         NSForegroundColorAttributeName: [NSColor whiteColor],
         NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
     }];
-    NSString *tTitle = _expanded ? @" PiuLink ▾" : @" PiuLink ▸";
+    NSString *tTitle = _pinned ? @" PiuLink ·" : @" PiuLink";
     _toggleBtn.attributedTitle = [[NSAttributedString alloc] initWithString:tTitle attributes:@{
         NSForegroundColorAttributeName: [NSColor whiteColor],
         NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
@@ -324,22 +388,77 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 }
 
 - (void)layoutInBounds:(NSRect)bounds {
-    _actionsStack.hidden = !_expanded;
-    CGFloat barW = _expanded ? 496.0 : 108.0;
-    CGFloat barH = 34.0;
-    CGFloat x = floor((bounds.size.width - barW) * 0.5);
-    CGFloat y = bounds.size.height - barH - 10.0;
-    if (x < 8.0) x = 8.0;
-    if (y < 8.0) y = 8.0;
-    _barView.frame = NSMakeRect(x, y, barW, barH);
+    [self layoutInBounds:bounds animated:NO];
 }
 
-- (void)onToggleExpand:(id)sender {
+- (void)layoutInBounds:(NSRect)bounds animated:(BOOL)animated {
+    BOOL showFull = _expanded || _pinned;
+    CGFloat barW = showFull ? 446.0 : 56.0;
+    CGFloat barH = showFull ? 34.0 : 12.0;
+    CGFloat topMargin = showFull ? 10.0 : 4.0;
+    CGFloat x = floor((bounds.size.width - barW) * 0.5);
+    CGFloat y = bounds.size.height - barH - topMargin;
+    if (x < 8.0) x = 8.0;
+    if (y < 4.0) y = 4.0;
+    NSRect targetFrame = NSMakeRect(x, y, barW, barH);
+    CGFloat targetRadius = showFull ? 17.0 : 6.0;
+    CGFloat targetAlpha = showFull ? 0.98 : 0.58;
+
+    _rootStack.hidden = !showFull;
+    _handlePill.hidden = showFull;
+
+    if (animated) {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.16;
+            ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+            self.barView.animator.frame = targetFrame;
+            self.barView.animator.alphaValue = targetAlpha;
+            self.barView.layer.cornerRadius = targetRadius;
+        } completionHandler:nil];
+    } else {
+        _barView.frame = targetFrame;
+        _barView.alphaValue = targetAlpha;
+        _barView.layer.cornerRadius = targetRadius;
+    }
+}
+
+- (void)setExpanded:(BOOL)expanded animated:(BOOL)animated {
+    if (_expanded == expanded) return;
+    _expanded = expanded;
+    if (_owner && _owner->view) {
+        [self layoutInBounds:_owner->view.bounds animated:animated];
+    }
+}
+
+- (void)updateForMousePoint:(NSPoint)loc inBounds:(NSRect)bounds {
+    if (_pinned) {
+        if (!_expanded) [self setExpanded:YES animated:YES];
+        return;
+    }
+    if (_owner && _owner->mouse_captured) {
+        if (_expanded) [self setExpanded:NO animated:YES];
+        return;
+    }
+    if (!_expanded) {
+        CGFloat centerX = bounds.size.width * 0.5;
+        if (fabs(loc.x - centerX) <= 64.0 && loc.y >= bounds.size.height - 22.0) {
+            [self setExpanded:YES animated:YES];
+        }
+    } else {
+        NSRect hotZone = NSInsetRect(_barView.frame, -14.0, -14.0);
+        if (!NSPointInRect(loc, hotZone)) {
+            [self setExpanded:NO animated:YES];
+        }
+    }
+}
+
+- (void)onTogglePin:(id)sender {
     (void)sender;
-    _expanded = !_expanded;
+    _pinned = !_pinned;
+    _expanded = _pinned;
     [self syncLabels];
     if (_owner && _owner->view) {
-        [self layoutInBounds:_owner->view.bounds];
+        [self layoutInBounds:_owner->view.bounds animated:YES];
         [_owner->window makeFirstResponder:_owner->view];
     }
 }
@@ -369,8 +488,27 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     if (self.barController) {
         [self.barController layoutInBounds:self.bounds];
     }
-    if (self.hudLayer) {
-        self.hudLayer.frame = CGRectMake(12, 12, 480, 24);
+    pl_layout_hud(self);
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *area in [self.trackingAreas copy]) {
+        [self removeTrackingArea:area];
+    }
+    NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
+                                 NSTrackingActiveAlways | NSTrackingInVisibleRect;
+    NSTrackingArea *area = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                        options:opts
+                                                          owner:self
+                                                       userInfo:nil];
+    [self addTrackingArea:area];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    if (self.barController && !self.barController.pinned) {
+        [self.barController setExpanded:NO animated:YES];
     }
 }
 
@@ -455,10 +593,13 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
         pl_push_event(self.owner, ev);
     } else {
         NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
-        if (self.barController && self.barController.barView &&
-            NSPointInRect(loc, self.barController.barView.frame)) {
-            [[NSCursor arrowCursor] set];
-            return;
+        if (self.barController) {
+            [self.barController updateForMousePoint:loc inBounds:self.bounds];
+            if (self.barController.barView &&
+                NSPointInRect(loc, self.barController.barView.frame)) {
+                [[NSCursor arrowCursor] set];
+                return;
+            }
         }
         [pl_cursor_for_shape(self.owner->cursor_shape) set];
         NSRect vr = [self videoContentRect];
@@ -539,7 +680,7 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         NSImage *appIcon = pl_load_app_icon();
         if (appIcon) {
-            [NSApp setApplicationIconImage:appIcon];
+            [NSApp setApplicationIconImage:pl_make_smooth_icon(appIcon, 256.0, 46.0, 24.0)];
         }
         [NSApp finishLaunching];
 
@@ -574,16 +715,25 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         view.layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
         view.layer.contentsGravity = kCAGravityResizeAspect;
 
+        CALayer *hudContainer = [CALayer layer];
+        hudContainer.backgroundColor = [[NSColor colorWithRed:0.06 green:0.07 blue:0.09 alpha:0.74] CGColor];
+        hudContainer.borderColor = [[NSColor colorWithWhite:1.0 alpha:0.15] CGColor];
+        hudContainer.borderWidth = 1.0;
+        hudContainer.cornerRadius = 10.0;
+        hudContainer.hidden = YES;
+
         CATextLayer *hud = [CATextLayer layer];
-        hud.frame = CGRectMake(12, 12, 480, 24);
-        hud.fontSize = 14.0;
-        hud.foregroundColor = CGColorGetConstantColor(kCGColorWhite);
-        hud.backgroundColor = [[NSColor colorWithWhite:0.0 alpha:0.55] CGColor];
-        hud.cornerRadius = 4.0;
-        hud.hidden = YES;
+        NSFont *hudFont = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+        hud.font = (__bridge CFTypeRef)hudFont;
+        hud.fontSize = 11.0;
+        hud.foregroundColor = [[NSColor colorWithWhite:0.96 alpha:1.0] CGColor];
+        hud.wrapped = NO;
         hud.contentsScale = win.backingScaleFactor > 0 ? win.backingScaleFactor : 2.0;
-        [view.layer addSublayer:hud];
+        [hudContainer addSublayer:hud];
+        [view.layer addSublayer:hudContainer];
+        view.hudContainer = hudContainer;
         view.hudLayer = hud;
+        pl_layout_hud(view);
 
         PLStreamBarController *barCtrl = [[PLStreamBarController alloc] initWithOwner:h icon:appIcon];
         view.barController = barCtrl;
@@ -633,6 +783,12 @@ int32_t pl_window_poll_events(PLWindowHandle *h, PLWindowEvent *out_buf, int32_t
             [NSApp sendEvent:ev];
         }
         [NSApp updateWindows];
+        if (h->window && h->view && h->view.barController && !h->mouse_captured) {
+            NSPoint screenPt = [NSEvent mouseLocation];
+            NSPoint winPt = [h->window convertPointFromScreen:screenPt];
+            NSPoint viewPt = [h->view convertPoint:winPt fromView:nil];
+            [h->view.barController updateForMousePoint:viewPt inBounds:h->view.bounds];
+        }
     }
 
     int32_t count = 0;
@@ -670,17 +826,18 @@ void pl_window_present_pixelbuffer(PLWindowHandle *h, CVPixelBufferRef pb) {
 }
 
 void pl_window_set_hud(PLWindowHandle *h, const char *text_utf8) {
-    if (!h || !h->view || !h->view.hudLayer) return;
+    if (!h || !h->view || !h->view.hudLayer || !h->view.hudContainer) return;
     NSString *str = text_utf8 ? [NSString stringWithUTF8String:text_utf8] : nil;
+    CALayer *container = h->view.hudContainer;
     CATextLayer *hud = h->view.hudLayer;
     dispatch_async(dispatch_get_main_queue(), ^{
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         if (str && str.length > 0) {
             hud.string = str;
-            hud.hidden = NO;
+            container.hidden = NO;
         } else {
-            hud.hidden = YES;
+            container.hidden = YES;
         }
         [CATransaction commit];
     });
@@ -717,6 +874,10 @@ void pl_window_toggle_mouse_capture(PLWindowHandle *h) {
         [pl_cursor_for_shape(h->cursor_shape) set];
     }
     if (h->view.barController) {
+        if (h->mouse_captured) {
+            h->view.barController.pinned = NO;
+            [h->view.barController setExpanded:NO animated:YES];
+        }
         [h->view.barController syncLabels];
     }
 }

@@ -33,7 +33,11 @@ pub struct MacPlatformBridge {
     audio_sample_rate: AtomicU32,
     audio_channels: AtomicU32,
     video_units_submitted: Arc<AtomicU64>,
+    video_bytes: Arc<AtomicU64>,
     frames_decoded: Arc<AtomicU64>,
+    decode_errors: Arc<AtomicU64>,
+    host_latency_100us: Arc<AtomicU32>,
+    decode_time_us: Arc<AtomicU32>,
     audio_packets_played: Arc<AtomicU64>,
     connection_started: AtomicBool,
     terminated: AtomicBool,
@@ -55,7 +59,11 @@ impl MacPlatformBridge {
             audio_sample_rate: AtomicU32::new(48_000),
             audio_channels: AtomicU32::new(2),
             video_units_submitted: Arc::new(AtomicU64::new(0)),
+            video_bytes: Arc::new(AtomicU64::new(0)),
             frames_decoded: Arc::new(AtomicU64::new(0)),
+            decode_errors: Arc::new(AtomicU64::new(0)),
+            host_latency_100us: Arc::new(AtomicU32::new(0)),
+            decode_time_us: Arc::new(AtomicU32::new(0)),
             audio_packets_played: Arc::new(AtomicU64::new(0)),
             connection_started: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
@@ -71,8 +79,38 @@ impl MacPlatformBridge {
         self.frames_decoded.load(Ordering::Acquire)
     }
 
+    pub fn video_bytes(&self) -> u64 {
+        self.video_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn decode_errors(&self) -> u64 {
+        self.decode_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn host_latency_ms(&self) -> f64 {
+        self.host_latency_100us.load(Ordering::Relaxed) as f64 / 10.0
+    }
+
+    pub fn decode_time_ms(&self) -> f64 {
+        self.decode_time_us.load(Ordering::Relaxed) as f64 / 1000.0
+    }
+
+    pub fn codec_short(&self) -> String {
+        let raw = self
+            .codec_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "unknown".to_string());
+        match raw.as_str() {
+            "hevc-videotoolbox" => "HEVC (VT)".to_string(),
+            "h264-videotoolbox" => "H.264 (VT)".to_string(),
+            "av1-videotoolbox" => "AV1 (VT)".to_string(),
+            other => other.to_string(),
+        }
+    }
+
     pub fn audio_packets_played(&self) -> u64 {
-        self.audio_packets_played.load(Ordering::Acquire)
+        self.audio_packets_played.load(Ordering::Relaxed)
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
@@ -118,7 +156,11 @@ impl MacPlatformBridge {
 struct MacVideoSink {
     decoder: VtDecoder,
     units_submitted: Arc<AtomicU64>,
+    video_bytes: Arc<AtomicU64>,
     frames_decoded: Arc<AtomicU64>,
+    decode_errors: Arc<AtomicU64>,
+    host_latency_100us: Arc<AtomicU32>,
+    decode_time_us: Arc<AtomicU32>,
 }
 
 impl VideoSink for MacVideoSink {
@@ -128,11 +170,16 @@ impl VideoSink for MacVideoSink {
         unit_type: i32,
         _frame_number: i32,
         _frame_type: i32,
-        _host_latency_100us: u16,
+        host_latency_100us: u16,
         _receive_time_ms: i64,
         _enqueue_time_ms: i64,
     ) -> i32 {
         self.units_submitted.fetch_add(1, Ordering::Relaxed);
+        self.video_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        if host_latency_100us > 0 {
+            self.host_latency_100us
+                .store(host_latency_100us as u32, Ordering::Relaxed);
+        }
         match unit_type {
             BUFFER_TYPE_VPS => {
                 self.decoder.push_param_set(1, data);
@@ -146,17 +193,23 @@ impl VideoSink for MacVideoSink {
                 self.decoder.push_param_set(3, data);
                 0
             }
-            BUFFER_TYPE_PICDATA => match self.decoder.decode_picture(data) {
-                Ok(total) => {
-                    self.frames_decoded.store(total, Ordering::Release);
-                    0
+            BUFFER_TYPE_PICDATA => {
+                let t0 = std::time::Instant::now();
+                match self.decoder.decode_picture(data) {
+                    Ok(total) => {
+                        let elapsed_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                        self.decode_time_us.store(elapsed_us, Ordering::Relaxed);
+                        self.frames_decoded.store(total, Ordering::Release);
+                        0
+                    }
+                    Err(code) => {
+                        self.decode_errors.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("PiuLinkStream: VideoToolbox decode error {code}, requesting IDR");
+                        self.decoder.flush();
+                        -1
+                    }
                 }
-                Err(code) => {
-                    eprintln!("PiuLinkStream: VideoToolbox decode error {code}, requesting IDR");
-                    self.decoder.flush();
-                    -1
-                }
-            },
+            }
             _ => 0,
         }
     }
@@ -234,7 +287,11 @@ impl ClientPlatformBridge for MacPlatformBridge {
                 Some(Box::new(MacVideoSink {
                     decoder,
                     units_submitted: Arc::clone(&self.video_units_submitted),
+                    video_bytes: Arc::clone(&self.video_bytes),
                     frames_decoded: Arc::clone(&self.frames_decoded),
+                    decode_errors: Arc::clone(&self.decode_errors),
+                    host_latency_100us: Arc::clone(&self.host_latency_100us),
+                    decode_time_us: Arc::clone(&self.decode_time_us),
                 }))
             }
             Err(err) => {

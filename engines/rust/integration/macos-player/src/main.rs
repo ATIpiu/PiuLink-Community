@@ -74,6 +74,31 @@ fn print_help() {
     );
 }
 
+fn format_hud_text(
+    bridge: &MacPlatformBridge,
+    cfg: &PlayerConfig,
+    fps: f64,
+    mbps: f64,
+    rtt_ms: i32,
+    mouse_captured: bool,
+) -> String {
+    let (w, h) = bridge.dimensions();
+    let codec = bridge.codec_short();
+    let host_ms = bridge.host_latency_ms();
+    let dec_ms = bridge.decode_time_ms();
+    let frames = bridge.frames_decoded();
+    let errs = bridge.decode_errors();
+    let audio = bridge.audio_packets_played();
+    let target_mbps = cfg.bitrate_kbps as f64 / 1000.0;
+    let mouse_label = if mouse_captured { "锁定鼠标" } else { "桌面鼠标" };
+    format!(
+        "视频  {} · {}×{} · {:.1}/{} FPS\n网络  {:.1} Mbps (目标 {:.0}M) · RTT {} ms · 音频 {}\n延迟  编码 {:.1}ms · 解码 {:.2}ms · 帧 {} (丢 {}) · {}",
+        codec, w, h, fps, cfg.fps,
+        mbps, target_mbps, rtt_ms, audio,
+        host_ms, dec_ms, frames, errs, mouse_label
+    )
+}
+
 fn current_rtt_ms() -> i32 {
     let packed = session::estimated_rtt_info();
     if packed < 0 || packed as u64 == u64::MAX {
@@ -188,7 +213,9 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut show_stats = cfg.show_performance_overlay;
     let mut last_fps_tick = Instant::now();
     let mut last_fps_frames = 0u64;
+    let mut last_video_bytes = 0u64;
     let mut measured_fps = 0.0f64;
+    let mut measured_mbps = 0.0f64;
     let mut first_frame_sent = false;
     let mut host_cursor_hidden_sent = false;
     let mut last_cursor_shape = 0i32;
@@ -270,13 +297,13 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                     PlayerHotkey::ToggleStats => {
                                         show_stats = !show_stats;
                                         if show_stats {
-                                            let (w, h) = bridge.dimensions();
-                                            let hud = format!(
-                                                " FPS: {:.0} | RTT: {} ms | {}x{} ",
+                                            let hud = format_hud_text(
+                                                &bridge,
+                                                &cfg,
                                                 measured_fps,
+                                                measured_mbps,
                                                 current_rtt_ms(),
-                                                w,
-                                                h
+                                                win.is_mouse_captured(),
                                             );
                                             win.set_hud(Some(&hud));
                                         } else {
@@ -334,13 +361,13 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         TOOLBAR_HUD => {
                             show_stats = !show_stats;
                             if show_stats {
-                                let (w, h) = bridge.dimensions();
-                                let hud = format!(
-                                    " FPS: {:.0} | RTT: {} ms | {}x{} ",
+                                let hud = format_hud_text(
+                                    &bridge,
+                                    &cfg,
                                     measured_fps,
+                                    measured_mbps,
                                     current_rtt_ms(),
-                                    w,
-                                    h
+                                    win.is_mouse_captured(),
                                 );
                                 win.set_hud(Some(&hud));
                             } else {
@@ -396,20 +423,27 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         let now = Instant::now();
         let fps_elapsed = now.duration_since(last_fps_tick);
         if fps_elapsed >= Duration::from_secs(1) {
+            let secs = fps_elapsed.as_secs_f64();
             let total = bridge.frames_decoded();
             let delta = total.saturating_sub(last_fps_frames);
-            measured_fps = delta as f64 / fps_elapsed.as_secs_f64();
+            measured_fps = delta as f64 / secs;
             last_fps_frames = total;
+
+            let cur_bytes = bridge.video_bytes();
+            let delta_bytes = cur_bytes.saturating_sub(last_video_bytes);
+            measured_mbps = (delta_bytes as f64 * 8.0) / (secs * 1_000_000.0);
+            last_video_bytes = cur_bytes;
             last_fps_tick = now;
+
             if show_stats {
                 if let Some(ref win) = window {
-                    let (w, h) = bridge.dimensions();
-                    let hud = format!(
-                        " FPS: {:.0} | RTT: {} ms | {}x{} ",
+                    let hud = format_hud_text(
+                        &bridge,
+                        &cfg,
                         measured_fps,
+                        measured_mbps,
                         current_rtt_ms(),
-                        w,
-                        h
+                        win.is_mouse_captured(),
                     );
                     win.set_hud(Some(&hud));
                 }
