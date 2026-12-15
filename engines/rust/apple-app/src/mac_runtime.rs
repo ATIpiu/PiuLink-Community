@@ -474,6 +474,7 @@ struct HostShared {
     last_error: Option<String>,
     logs: Vec<String>,
     dirty: bool,
+    last_invite_renew: Instant,
 }
 
 impl Default for HostShared {
@@ -490,6 +491,7 @@ impl Default for HostShared {
             last_error: None,
             logs: Vec::new(),
             dirty: false,
+            last_invite_renew: Instant::now(),
         }
     }
 }
@@ -525,6 +527,18 @@ impl MacRuntime {
 
     pub fn poll_dirty(&self) -> bool {
         let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if g.ready {
+            if let Some(ref inv_id) = self.active_invitation_id {
+                if g.last_invite_renew.elapsed() >= Duration::from_secs(50) {
+                    if let Some(ref mut stdin) = g.stdin {
+                        let req_id = Uuid::new_v4();
+                        let _ = writeln!(stdin, "invite-renew {req_id} {inv_id}");
+                        let _ = stdin.flush();
+                        g.last_invite_renew = Instant::now();
+                    }
+                }
+            }
+        }
         let was = g.dirty;
         g.dirty = false;
         was
