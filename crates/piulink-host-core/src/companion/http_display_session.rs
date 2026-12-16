@@ -833,6 +833,9 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         &serde_json::json!({"error": "output_unavailable"}),
                     );
                 };
+                // Snapshot all active physical displays before turning off other physical
+                // monitors so disconnecting the stream automatically restores them.
+                snapshot_physical_recovery_if_missing(ctx.recovery.as_ref());
                 if let Err(err) = activate_exclusive_display(&target.windows_name, false) {
                     return write_json_response(
                         reader.into_inner(),
@@ -843,6 +846,10 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         }),
                     );
                 }
+                *ctx.exclusive_display
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = true;
+                let _ = crate::display_topology::gather_windows_to_primary();
             }
             "disable" => {
                 let Some(target) = target_by_key else {
@@ -861,6 +868,9 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                             "detail": "cannot disable the last remaining active display",
                         }),
                     );
+                }
+                if !target.is_virtual {
+                    snapshot_physical_recovery_if_missing(ctx.recovery.as_ref());
                 }
                 if target.is_virtual && inspect_vdd(None).installed {
                     let _ = set_vdd_enabled(false);
@@ -886,6 +896,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                             }),
                         );
                     }
+                    let _ = crate::display_topology::gather_windows_to_primary();
                 }
                 let mut sel_guard = ctx
                     .selected_display_id

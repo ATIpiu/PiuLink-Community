@@ -565,18 +565,45 @@ pub fn activate_exclusive_display_impl(
     windows_name: &str,
     virtual_only: bool,
 ) -> Result<bool> {
+    let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
+        .map(|(paths, _)| paths)
+        .unwrap_or_default();
     let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
         return Ok(false);
     };
-    let mut candidates: Vec<PathInfo> = all_paths
-        .iter()
-        .filter(|p| {
+
+    let mut candidates: Vec<PathInfo> = Vec::new();
+    if !windows_name.trim().is_empty() {
+        // Match the exact currently active path for `windows_name` first so we isolate
+        // the exact physical/virtual monitor target rather than another target sharing
+        // the same GPU source ID in `QDC_ALL_PATHS`.
+        if let Some(exact_active) = active_paths.iter().find(|p| {
             p.target.target_available != 0
                 && get_source_name(p).eq_ignore_ascii_case(windows_name)
                 && (!virtual_only || is_virtual_path(p))
-        })
-        .cloned()
-        .collect();
+        }) {
+            candidates.push(*exact_active);
+            for p in &all_paths {
+                if p.target.target_available != 0
+                    && p.target.adapter_id == exact_active.target.adapter_id
+                    && p.target.id == exact_active.target.id
+                    && (!virtual_only || is_virtual_path(p))
+                {
+                    candidates.push(*p);
+                }
+            }
+        } else {
+            candidates = all_paths
+                .iter()
+                .filter(|p| {
+                    p.target.target_available != 0
+                        && get_source_name(p).eq_ignore_ascii_case(windows_name)
+                        && (!virtual_only || is_virtual_path(p))
+                })
+                .cloned()
+                .collect();
+        }
+    }
     if candidates.is_empty() && virtual_only {
         candidates = all_paths
             .iter()
