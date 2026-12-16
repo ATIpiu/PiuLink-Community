@@ -82,14 +82,50 @@ public final class HostInvite {
         ServiceUnavailable(int status) { super("Invitation service returned HTTP " + status); }
     }
 
+    static boolean isTlsFailure(Throwable failure) {
+        if (failure == null) return false;
+        boolean sawTls = false;
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.io.InterruptedIOException || cause instanceof java.io.EOFException ||
+                    cause instanceof java.net.SocketException || cause instanceof java.net.UnknownHostException) {
+                return false;
+            }
+            if (cause instanceof javax.net.ssl.SSLException) {
+                sawTls = true;
+            }
+        }
+        return sawTls;
+    }
+
     static boolean isTransient(IOException failure) {
         if (Thread.currentThread().isInterrupted()) return false;
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-            if (cause instanceof javax.net.ssl.SSLException) return false;
             if (cause instanceof ServiceUnavailable || cause instanceof java.io.InterruptedIOException || cause instanceof java.io.EOFException ||
                     cause instanceof java.net.SocketException || cause instanceof java.net.UnknownHostException) return true;
         }
         return false;
+    }
+
+    static IOException selectPreferredFailure(List<IOException> failures) {
+        IOException offline = null;
+        IOException transientFailure = null;
+        IOException nonTlsFailure = null;
+        IOException firstFailure = null;
+        for (IOException io : failures) {
+            if (io == null) continue;
+            if (firstFailure == null) firstFailure = io;
+            if (offline == null && io instanceof FileNotFoundException) {
+                offline = io;
+            } else if (transientFailure == null && isTransient(io)) {
+                transientFailure = io;
+            } else if (nonTlsFailure == null && !isTlsFailure(io)) {
+                nonTlsFailure = io;
+            }
+        }
+        if (offline != null) return offline;
+        if (transientFailure != null) return transientFailure;
+        if (nonTlsFailure != null) return nonTlsFailure;
+        return firstFailure;
     }
 
     public static boolean requiresDeviceAccess(URI uri) {
@@ -281,8 +317,7 @@ public final class HostInvite {
                 return result;
             }));
         }
-        IOException firstFailure = null;
-        IOException transientFailure = null;
+        List<IOException> failures = new ArrayList<>(servers.size());
         List<AddressTuple> emptyResult = null;
         try {
             for (int i = 0; i < servers.size(); i++) {
@@ -298,15 +333,14 @@ public final class HostInvite {
                     IOException io = cause instanceof IOException
                             ? (IOException) cause
                             : new IOException("Directory lookup failed", cause);
-                    if (firstFailure == null) firstFailure = io;
-                    if (transientFailure == null && isTransient(io)) transientFailure = io;
+                    failures.add(io);
                 }
             }
             if (emptyResult != null) {
                 return emptyResult;
             }
-            throw transientFailure != null ? transientFailure
-                    : (firstFailure != null ? firstFailure : new IOException("Directory unavailable"));
+            IOException preferred = selectPreferredFailure(failures);
+            throw preferred != null ? preferred : new IOException("Directory unavailable");
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new InterruptedIOException("Interrupted while resolving invitation");

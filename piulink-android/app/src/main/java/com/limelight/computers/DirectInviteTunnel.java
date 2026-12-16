@@ -320,7 +320,9 @@ public final class DirectInviteTunnel {
             }));
         }
         PublicDirectDisabled disabledFailure = null;
+        FileNotFoundException offlineFailure = null;
         IOException transientFailure = null;
+        IOException nonTlsFailure = null;
         Throwable firstFailure = null;
         try {
             for (int i = 0; i < servers.size(); i++) {
@@ -336,14 +338,21 @@ public final class DirectInviteTunnel {
                     if (firstFailure == null) firstFailure = cause;
                     if (cause instanceof PublicDirectDisabled) {
                         disabledFailure = (PublicDirectDisabled) cause;
+                    } else if (cause instanceof FileNotFoundException && offlineFailure == null) {
+                        offlineFailure = (FileNotFoundException) cause;
                     } else if (cause instanceof IOException && transientFailure == null
                             && HostInvite.isTransient((IOException) cause)) {
                         transientFailure = (IOException) cause;
+                    } else if (cause instanceof IOException && nonTlsFailure == null
+                            && !HostInvite.isTlsFailure(cause)) {
+                        nonTlsFailure = (IOException) cause;
                     }
                 }
             }
             if (disabledFailure != null) throw disabledFailure;
+            if (offlineFailure != null) throw offlineFailure;
             if (transientFailure != null) throw transientFailure;
+            if (nonTlsFailure != null) throw nonTlsFailure;
             if (firstFailure instanceof IOException) throw (IOException) firstFailure;
             if (firstFailure instanceof JSONException) throw (JSONException) firstFailure;
             if (firstFailure instanceof InterruptedException) throw (InterruptedException) firstFailure;
@@ -384,7 +393,9 @@ public final class DirectInviteTunnel {
             }
         }
         PublicDirectDisabled disabledFailure = null;
+        FileNotFoundException offlineFailure = null;
         IOException transientFailure = null;
+        IOException nonTlsFailure = null;
         Throwable firstFailure = null;
         for (String server : ordered) {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
@@ -395,10 +406,16 @@ public final class DirectInviteTunnel {
             } catch (PublicDirectDisabled disabled) {
                 if (firstFailure == null) firstFailure = disabled;
                 disabledFailure = disabled;
+            } catch (FileNotFoundException offline) {
+                if (firstFailure == null) firstFailure = offline;
+                if (offlineFailure == null) offlineFailure = offline;
+                LimeLog.warning("PiuLink P2P v2/open offline on " + server + "; trying next candidate");
             } catch (IOException failure) {
                 if (firstFailure == null) firstFailure = failure;
                 if (transientFailure == null && HostInvite.isTransient(failure)) {
                     transientFailure = failure;
+                } else if (nonTlsFailure == null && !HostInvite.isTlsFailure(failure)) {
+                    nonTlsFailure = failure;
                 }
                 LimeLog.warning("PiuLink P2P v2/open failed on " + server + " (" + failure.getMessage() + "); trying next candidate");
             } catch (JSONException failure) {
@@ -407,7 +424,9 @@ public final class DirectInviteTunnel {
             }
         }
         if (disabledFailure != null) throw disabledFailure;
+        if (offlineFailure != null) throw offlineFailure;
         if (transientFailure != null) throw transientFailure;
+        if (nonTlsFailure != null) throw nonTlsFailure;
         if (firstFailure instanceof IOException) throw (IOException) firstFailure;
         if (firstFailure instanceof JSONException) throw (JSONException) firstFailure;
         throw new IOException("P2P open unavailable across all rendezvous servers", firstFailure);

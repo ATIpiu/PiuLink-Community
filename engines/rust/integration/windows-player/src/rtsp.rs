@@ -348,7 +348,14 @@ pub(crate) fn negotiate_with_microphone(request: &SetupRequest<'_>, stopped: &At
         height: request.height as i32,
         fps: i32::from(request.fps),
         bitrate: request.bitrate_kbps as i32,
-        packet_size: if request.local && !is_virtual_overlay_ip(peer.ip()) { 1392 } else { 1024 },
+        packet_size: if request.local
+            && !peer.ip().is_loopback()
+            && !is_virtual_overlay_ip(peer.ip())
+        {
+            1392
+        } else {
+            1024
+        },
         encryption_header: 32,
         refresh_rate: i32::from(request.fps) * 100,
         color_space: if request.hdr { 2 } else { 1 },

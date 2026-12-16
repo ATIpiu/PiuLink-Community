@@ -309,6 +309,17 @@ pub(super) fn render_host_invite_qr_modal(mut state: Signal<MatteUiState>) -> El
                 span { class: "p-qr-subtitle", "{machine_name}" }
                 if let Some(svg) = qr_svg.as_ref() {
                     div { class: "p-qr-modal-frame", dangerous_inner_html: "{svg}" }
+                } else if !host.ready && busy {
+                    div { class: "p-qr-modal-wait",
+                        Icon { kind: IconKind::LoaderCircle, size: 28, class: "p-spinner" }
+                        small { "正在启动本机被控服务…" }
+                    }
+                } else if !host.ready {
+                    div { class: "p-qr-modal-wait",
+                        Icon { kind: IconKind::MonitorOff, size: 28 }
+                        strong { "本机 Host 服务未就绪" }
+                        small { "请先在本机设置中启动或恢复 Host 服务后再生成二维码。" }
+                    }
                 } else if !host.has_password {
                     div { class: "p-qr-modal-wait",
                         Icon { kind: IconKind::Shield, size: 28 }
@@ -328,12 +339,6 @@ pub(super) fn render_host_invite_qr_modal(mut state: Signal<MatteUiState>) -> El
                             },
                             "前往设置连接密码"
                         }
-                    }
-                } else if !host.ready {
-                    div { class: "p-qr-modal-wait",
-                        Icon { kind: IconKind::MonitorOff, size: 28 }
-                        strong { "本机 Host 服务未就绪" }
-                        small { "请先在本机设置中启动或恢复 Host 服务后再生成二维码。" }
                     }
                 } else if link_text.is_some() {
                     div { class: "p-qr-modal-wait",
@@ -408,20 +413,18 @@ pub(super) fn render_host_invite_qr_modal(mut state: Signal<MatteUiState>) -> El
                                 disabled: busy || !host.ready,
                                 title: String::from(if !host.ready { "本机 Host 服务未就绪" } else if busy { "当前有其他操作正在进行" } else { "生成新的邀请二维码与链接" }),
                                 onclick: move |_| {
-                                    if !host.has_password {
-                                        prompt_set_host_password_first(state, false);
-                                        return;
-                                    }
-                                    state.write().local_host_busy = true;
-                                    state.write().invite_copied = false;
                                     let exe = exe_rotate.clone();
-                                    let tx = state.read().tx.clone();
-                                    std::thread::spawn(move || {
-                                        let stop = AtomicBool::new(false);
-                                        let result = settings::rotate_local_invite(&exe, &stop);
-                                        let _ = tx.send(UiEvent::LocalInviteUpdated {
-                                            result,
-                                            notice: "已更换全新二维码与邀请链接",
+                                    run_with_ready_host_password(state, exe.clone(), false, move |mut state| {
+                                        state.write().local_host_busy = true;
+                                        state.write().invite_copied = false;
+                                        let tx = state.read().tx.clone();
+                                        std::thread::spawn(move || {
+                                            let stop = AtomicBool::new(false);
+                                            let result = settings::rotate_local_invite(&exe, &stop);
+                                            let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                                result,
+                                                notice: "已更换全新二维码与邀请链接",
+                                            });
                                         });
                                     });
                                 },

@@ -12,6 +12,24 @@ use super::types::*;
 
 use super::settings_host_tabs;
 
+const AUTO_SELECT_SENTINEL: &str = "__auto__";
+
+fn select_value(value: &str) -> &str {
+    if value.is_empty() {
+        AUTO_SELECT_SENTINEL
+    } else {
+        value
+    }
+}
+
+fn from_select_value(value: String) -> String {
+    if value == AUTO_SELECT_SENTINEL {
+        String::new()
+    } else {
+        value
+    }
+}
+
 #[component]
 pub(super) fn LocalPasswordField(mut state: Signal<MatteUiState>) -> Element {
     let mut shown = use_signal(|| None::<Zeroizing<String>>);
@@ -230,11 +248,11 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                         select {
                             class: "p-field",
                             "data-act": "host-engine-capture",
-                            value: "{engine_cfg.capture}",
+                            value: "{select_value(&engine_cfg.capture)}",
                             onchange: move |e| {
-                                state.write().host_engine_cfg.capture = e.value();
+                                state.write().host_engine_cfg.capture = from_select_value(e.value());
                             },
-                            option { value: "", selected: engine_cfg.capture.is_empty(), "自动 (推荐)" }
+                            option { value: AUTO_SELECT_SENTINEL, selected: engine_cfg.capture.is_empty(), "自动 (推荐)" }
                             option { value: "wgc", selected: engine_cfg.capture == "wgc", "WGC (Windows Graphics Capture)" }
                             option { value: "ddx", selected: engine_cfg.capture == "ddx", "DDX (Desktop Duplication)" }
                         }
@@ -247,11 +265,11 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                         select {
                             class: "p-field",
                             "data-act": "host-engine-encoder",
-                            value: "{engine_cfg.encoder}",
+                            value: "{select_value(&engine_cfg.encoder)}",
                             onchange: move |e| {
-                                state.write().host_engine_cfg.encoder = e.value();
+                                state.write().host_engine_cfg.encoder = from_select_value(e.value());
                             },
-                            option { value: "", selected: engine_cfg.encoder.is_empty(), "自动检测" }
+                            option { value: AUTO_SELECT_SENTINEL, selected: engine_cfg.encoder.is_empty(), "自动检测" }
                             option { value: "nvenc", selected: engine_cfg.encoder == "nvenc", "NVIDIA NVENC" }
                             option { value: "amdvce", selected: engine_cfg.encoder == "amdvce", "AMD AMF / VCE" }
                             option { value: "quicksync", selected: engine_cfg.encoder == "quicksync", "Intel QuickSync" }
@@ -266,11 +284,11 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                         select {
                             class: "p-field",
                             "data-act": "host-engine-hevc",
-                            value: "{engine_cfg.hevc_mode}",
+                            value: "{select_value(&engine_cfg.hevc_mode)}",
                             onchange: move |e| {
-                                state.write().host_engine_cfg.hevc_mode = e.value();
+                                state.write().host_engine_cfg.hevc_mode = from_select_value(e.value());
                             },
-                            option { value: "", selected: engine_cfg.hevc_mode.is_empty(), "自动" }
+                            option { value: AUTO_SELECT_SENTINEL, selected: engine_cfg.hevc_mode.is_empty(), "自动" }
                             option { value: "0", selected: engine_cfg.hevc_mode == "0", "0 · 禁用" }
                             option { value: "1", selected: engine_cfg.hevc_mode == "1", "1 · 仅通告" }
                             option { value: "2", selected: engine_cfg.hevc_mode == "2", "2 · 启用 (含 HDR)" }
@@ -285,11 +303,11 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                         select {
                             class: "p-field",
                             "data-act": "host-engine-av1",
-                            value: "{engine_cfg.av1_mode}",
+                            value: "{select_value(&engine_cfg.av1_mode)}",
                             onchange: move |e| {
-                                state.write().host_engine_cfg.av1_mode = e.value();
+                                state.write().host_engine_cfg.av1_mode = from_select_value(e.value());
                             },
-                            option { value: "", selected: engine_cfg.av1_mode.is_empty(), "自动" }
+                            option { value: AUTO_SELECT_SENTINEL, selected: engine_cfg.av1_mode.is_empty(), "自动" }
                             option { value: "0", selected: engine_cfg.av1_mode == "0", "0 · 禁用" }
                             option { value: "1", selected: engine_cfg.av1_mode == "1", "1 · 仅通告" }
                             option { value: "2", selected: engine_cfg.av1_mode == "2", "2 · 启用 (含 HDR)" }
@@ -327,11 +345,11 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                         }
                         select {
                             class: "p-field",
-                            value: "{engine_cfg.nvenc_preset}",
+                            value: "{select_value(&engine_cfg.nvenc_preset)}",
                             onchange: move |e| {
-                                state.write().host_engine_cfg.nvenc_preset = e.value();
+                                state.write().host_engine_cfg.nvenc_preset = from_select_value(e.value());
                             },
-                            option { value: "", selected: engine_cfg.nvenc_preset.is_empty(), "自动" }
+                            option { value: AUTO_SELECT_SENTINEL, selected: engine_cfg.nvenc_preset.is_empty(), "自动" }
                             option { value: "1", selected: engine_cfg.nvenc_preset == "1", "P1 · 极速最低延迟" }
                             option { value: "2", selected: engine_cfg.nvenc_preset == "2", "P2 · 更快" }
                             option { value: "3", selected: engine_cfg.nvenc_preset == "3", "P3 · 快速" }
@@ -348,11 +366,11 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                         }
                         select {
                             class: "p-field",
-                            value: "{engine_cfg.nvenc_twopass}",
+                            value: "{select_value(&engine_cfg.nvenc_twopass)}",
                             onchange: move |e| {
-                                state.write().host_engine_cfg.nvenc_twopass = e.value();
+                                state.write().host_engine_cfg.nvenc_twopass = from_select_value(e.value());
                             },
-                            option { value: "", selected: engine_cfg.nvenc_twopass.is_empty(), "自动" }
+                            option { value: AUTO_SELECT_SENTINEL, selected: engine_cfg.nvenc_twopass.is_empty(), "自动" }
                             option { value: "disabled", selected: engine_cfg.nvenc_twopass == "disabled", "禁用" }
                             option { value: "quarter_res", selected: engine_cfg.nvenc_twopass == "quarter_res", "四分之一分辨率 (推荐)" }
                             option { value: "full_res", selected: engine_cfg.nvenc_twopass == "full_res", "全分辨率" }
@@ -365,11 +383,11 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                         }
                         select {
                             class: "p-field",
-                            value: "{engine_cfg.nvenc_split_encode}",
+                            value: "{select_value(&engine_cfg.nvenc_split_encode)}",
                             onchange: move |e| {
-                                state.write().host_engine_cfg.nvenc_split_encode = e.value();
+                                state.write().host_engine_cfg.nvenc_split_encode = from_select_value(e.value());
                             },
-                            option { value: "", selected: engine_cfg.nvenc_split_encode.is_empty(), "自动" }
+                            option { value: AUTO_SELECT_SENTINEL, selected: engine_cfg.nvenc_split_encode.is_empty(), "自动" }
                             option { value: "driver_decides", selected: engine_cfg.nvenc_split_encode == "driver_decides", "由驱动决定" }
                             option { value: "enabled", selected: engine_cfg.nvenc_split_encode == "enabled", "启用" }
                             option { value: "disabled", selected: engine_cfg.nvenc_split_encode == "disabled", "禁用" }
@@ -396,11 +414,11 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                         }
                         select {
                             class: "p-field",
-                            value: "{engine_cfg.amd_quality}",
+                            value: "{select_value(&engine_cfg.amd_quality)}",
                             onchange: move |e| {
-                                state.write().host_engine_cfg.amd_quality = e.value();
+                                state.write().host_engine_cfg.amd_quality = from_select_value(e.value());
                             },
-                            option { value: "", selected: engine_cfg.amd_quality.is_empty(), "自动" }
+                            option { value: AUTO_SELECT_SENTINEL, selected: engine_cfg.amd_quality.is_empty(), "自动" }
                             option { value: "balanced", selected: engine_cfg.amd_quality == "balanced", "均衡 (balanced)" }
                             option { value: "quality", selected: engine_cfg.amd_quality == "quality", "画质优先 (quality)" }
                             option { value: "speed", selected: engine_cfg.amd_quality == "speed", "速度优先 (speed)" }
@@ -413,11 +431,11 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                         }
                         select {
                             class: "p-field",
-                            value: "{engine_cfg.amd_usage}",
+                            value: "{select_value(&engine_cfg.amd_usage)}",
                             onchange: move |e| {
-                                state.write().host_engine_cfg.amd_usage = e.value();
+                                state.write().host_engine_cfg.amd_usage = from_select_value(e.value());
                             },
-                            option { value: "", selected: engine_cfg.amd_usage.is_empty(), "自动" }
+                            option { value: AUTO_SELECT_SENTINEL, selected: engine_cfg.amd_usage.is_empty(), "自动" }
                             option { value: "ultralowlatency", selected: engine_cfg.amd_usage == "ultralowlatency", "超低延迟 (ultralowlatency)" }
                             option { value: "lowlatency", selected: engine_cfg.amd_usage == "lowlatency", "低延迟 (lowlatency)" }
                             option { value: "lowlatency_high_quality", selected: engine_cfg.amd_usage == "lowlatency_high_quality", "低延迟高画质" }
@@ -430,11 +448,11 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                         }
                         select {
                             class: "p-field",
-                            value: "{engine_cfg.amd_rc}",
+                            value: "{select_value(&engine_cfg.amd_rc)}",
                             onchange: move |e| {
-                                state.write().host_engine_cfg.amd_rc = e.value();
+                                state.write().host_engine_cfg.amd_rc = from_select_value(e.value());
                             },
-                            option { value: "", selected: engine_cfg.amd_rc.is_empty(), "自动" }
+                            option { value: AUTO_SELECT_SENTINEL, selected: engine_cfg.amd_rc.is_empty(), "自动" }
                             option { value: "vbr_latency", selected: engine_cfg.amd_rc == "vbr_latency", "VBR 延迟优先" }
                             option { value: "cbr", selected: engine_cfg.amd_rc == "cbr", "CBR 恒定码率" }
                             option { value: "cqp", selected: engine_cfg.amd_rc == "cqp", "CQP 恒定量化" }
@@ -448,11 +466,11 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                         }
                         select {
                             class: "p-field",
-                            value: "{engine_cfg.qsv_preset}",
+                            value: "{select_value(&engine_cfg.qsv_preset)}",
                             onchange: move |e| {
-                                state.write().host_engine_cfg.qsv_preset = e.value();
+                                state.write().host_engine_cfg.qsv_preset = from_select_value(e.value());
                             },
-                            option { value: "", selected: engine_cfg.qsv_preset.is_empty(), "自动" }
+                            option { value: AUTO_SELECT_SENTINEL, selected: engine_cfg.qsv_preset.is_empty(), "自动" }
                             option { value: "veryfast", selected: engine_cfg.qsv_preset == "veryfast", "veryfast" }
                             option { value: "faster", selected: engine_cfg.qsv_preset == "faster", "faster" }
                             option { value: "fast", selected: engine_cfg.qsv_preset == "fast", "fast" }
@@ -467,11 +485,11 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                         }
                         select {
                             class: "p-field",
-                            value: "{engine_cfg.sw_preset}",
+                            value: "{select_value(&engine_cfg.sw_preset)}",
                             onchange: move |e| {
-                                state.write().host_engine_cfg.sw_preset = e.value();
+                                state.write().host_engine_cfg.sw_preset = from_select_value(e.value());
                             },
-                            option { value: "", selected: engine_cfg.sw_preset.is_empty(), "自动" }
+                            option { value: AUTO_SELECT_SENTINEL, selected: engine_cfg.sw_preset.is_empty(), "自动" }
                             option { value: "ultrafast", selected: engine_cfg.sw_preset == "ultrafast", "ultrafast" }
                             option { value: "veryfast", selected: engine_cfg.sw_preset == "veryfast", "veryfast" }
                             option { value: "faster", selected: engine_cfg.sw_preset == "faster", "faster" }

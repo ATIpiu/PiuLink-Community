@@ -137,7 +137,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                             "powershell",
                             "-NoExit",
                             "-Command",
-                            "winget install --id MikeTheTech.VirtualDisplayDriver -e --accept-package-agreements --accept-source-agreements",
+                            "winget install --id VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements",
                         ])
                         .spawn()
                         .map_err(|e| format!("启动 WinGet 安装虚拟屏驱动失败：{e}"))?;

@@ -25,9 +25,18 @@ public class P2pReconnectPolicyTest {
     }
 
     @Test
-    public void retriesOneTransientPrivatePathFailure() {
-        assertTrue(P2pReconnectPolicy.shouldRetry(-100, true, 0, false));
-        assertFalse(P2pReconnectPolicy.shouldRetry(-100, true, 1, false));
+    public void retriesFourTransientFailuresWithSteppedBackoff() {
+        int[] retryable = { -1, -100, -101, -408, -410, -411, -501, -508 };
+        for (int code : retryable) {
+            assertTrue(P2pReconnectPolicy.shouldRetry(code, true, 0, false));
+            assertTrue(P2pReconnectPolicy.shouldRetry(code, true, 3, false));
+            assertFalse(P2pReconnectPolicy.shouldRetry(code, true, 4, false));
+        }
+        assertEquals(1500L, P2pReconnectPolicy.retryDelayMs(0));
+        assertEquals(3000L, P2pReconnectPolicy.retryDelayMs(1));
+        assertEquals(6000L, P2pReconnectPolicy.retryDelayMs(2));
+        assertEquals(10000L, P2pReconnectPolicy.retryDelayMs(3));
+        assertEquals(10000L, P2pReconnectPolicy.retryDelayMs(4));
     }
 
     @Test
@@ -35,11 +44,14 @@ public class P2pReconnectPolicyTest {
         assertFalse(P2pReconnectPolicy.shouldRetry(0, true, 0, false));
         assertFalse(P2pReconnectPolicy.shouldRetry(-103, true, 0, false));
         assertFalse(P2pReconnectPolicy.shouldRetry(-104, true, 0, false));
+        assertFalse(P2pReconnectPolicy.shouldRetry(403, true, 0, false));
     }
 
     @Test
-    public void doesNotRetryPublicOrFinishingActivity() {
-        assertFalse(P2pReconnectPolicy.shouldRetry(-100, false, 0, false));
+    public void allowsPublicRoutesAndStopsWhenFinishing() {
+        assertTrue(P2pReconnectPolicy.shouldRetry(-100, false, 0, false));
+        assertTrue(P2pReconnectPolicy.shouldRetry(-508, false, 3, false));
+        assertFalse(P2pReconnectPolicy.shouldRetry(-100, false, 4, false));
         assertFalse(P2pReconnectPolicy.shouldRetry(-100, true, 0, true));
     }
 }

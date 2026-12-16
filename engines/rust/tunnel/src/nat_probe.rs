@@ -218,7 +218,7 @@ pub async fn probe_nat_profile(
                 chosen_v4 = Some((s1, iface.clone(), local, Vec::new(), None));
                 break;
             }
-            if bound_ifaces.len() < 3 {
+            if bound_ifaces.len() < 8 {
                 bound_ifaces.push((s1, iface.clone(), local));
             }
         }

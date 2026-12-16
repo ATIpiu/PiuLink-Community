@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -198,14 +198,53 @@ impl DeviceAccessAuthority {
     }
 
     pub fn open(path: PathBuf) -> Result<Self> {
+        let bak_path = backup_path(&path);
         let state = if path.is_file() {
             let bytes = fs::read(&path)?;
-            serde_json::from_slice(&bytes).map_err(|err| {
-                anyhow::anyhow!(
-                    "Corrupt device-access.json at {} (refusing to reset authority state): {err}",
-                    path.display()
-                )
-            })?
+            match serde_json::from_slice::<PersistedAuthorityState>(&bytes) {
+                Ok(state) => state,
+                Err(err) => {
+                    if let Some((bak_state, bak_bytes)) = try_load_backup(&bak_path) {
+                        eprintln!(
+                            "[piulink-host-core] Corrupt device-access.json at {} ({err}); restored from backup {}",
+                            path.display(),
+                            bak_path.display()
+                        );
+                        atomic_write(&path, &bak_bytes)?;
+                        bak_state
+                    } else if is_truncated_empty_or_nul(&bytes) {
+                        let q_path = quarantine_path(&path);
+                        let _ = fs::rename(&path, &q_path);
+                        eprintln!(
+                            "[piulink-host-core] Empty/truncated device-access.json at {} ({err}); quarantined to {} and reinitialized fresh state",
+                            path.display(),
+                            q_path.display()
+                        );
+                        let fresh = Self::fresh_state();
+                        if let Some(parent) = path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        atomic_write(&path, &serde_json::to_vec_pretty(&fresh)?)?;
+                        fresh
+                    } else {
+                        return Err(anyhow::anyhow!(
+                            "Corrupt device-access.json at {} (refusing to reset authority state): {err}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+        } else if let Some((bak_state, bak_bytes)) = try_load_backup(&bak_path) {
+            eprintln!(
+                "[piulink-host-core] Missing device-access.json at {}; restored from backup {}",
+                path.display(),
+                bak_path.display()
+            );
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            atomic_write(&path, &bak_bytes)?;
+            bak_state
         } else {
             let fresh = Self::fresh_state();
             if let Some(parent) = path.parent() {
@@ -298,6 +337,13 @@ impl DeviceAccessAuthority {
     fn persist(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
+        }
+        if self.path.is_file() {
+            if let Ok(existing_bytes) = fs::read(&self.path) {
+                if serde_json::from_slice::<PersistedAuthorityState>(&existing_bytes).is_ok() {
+                    let _ = atomic_write(&backup_path(&self.path), &existing_bytes);
+                }
+            }
         }
         let bytes = serde_json::to_vec_pretty(&self.state)?;
         atomic_write(&self.path, &bytes)
@@ -984,6 +1030,49 @@ fn hex_upper(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 
+fn backup_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+fn quarantine_path(path: &Path) -> PathBuf {
+    let now = OffsetDateTime::now_utc();
+    let ts = format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+    );
+    let mut os = path.as_os_str().to_os_string();
+    os.push(format!(".corrupt.{ts}"));
+    let candidate = PathBuf::from(&os);
+    if !candidate.exists() {
+        return candidate;
+    }
+    os.push(format!(".{}", &Uuid::new_v4().simple().to_string()[..8]));
+    PathBuf::from(os)
+}
+
+fn try_load_backup(bak_path: &Path) -> Option<(PersistedAuthorityState, Vec<u8>)> {
+    if !bak_path.is_file() {
+        return None;
+    }
+    let bytes = fs::read(bak_path).ok()?;
+    let state = serde_json::from_slice::<PersistedAuthorityState>(&bytes).ok()?;
+    Some((state, bytes))
+}
+
+fn is_truncated_empty_or_nul(bytes: &[u8]) -> bool {
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    stripped
+        .iter()
+        .all(|&b| b == 0 || b.is_ascii_whitespace())
+}
+
 fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1044,6 +1133,97 @@ mod tests {
         let path = temp_path("corrupt");
         fs::write(&path, b"{not valid json!!!").unwrap();
         assert!(DeviceAccessAuthority::open(path.clone()).is_err());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn persist_writes_backup_and_recovers_from_bak_on_corrupt_primary() {
+        let path = temp_path("bak-recover");
+        let bak = backup_path(&path);
+        let mut auth = DeviceAccessAuthority::open(path.clone()).unwrap();
+        let original_host_id = auth.host_id();
+        auth.set_password(None, "BackupPass99").unwrap();
+        // Second persist writes the state with password into `.bak`.
+        let _ = auth.enable_invite().unwrap();
+        assert!(bak.is_file(), "persist must keep a .bak backup of the previous valid file");
+
+        // Simulate power-loss truncation (0-byte) on primary file -> recovers from .bak
+        fs::write(&path, b"").unwrap();
+        let recovered = DeviceAccessAuthority::open(path.clone()).unwrap();
+        assert_eq!(recovered.host_id(), original_host_id);
+        assert!(recovered.has_password());
+        assert!(recovered.verify_password("BackupPass99"));
+        // Primary file should be restored and valid JSON on disk
+        let restored_bytes = fs::read(&path).unwrap();
+        assert!(serde_json::from_slice::<PersistedAuthorityState>(&restored_bytes).is_ok());
+
+        // Simulate non-empty corrupt JSON on primary file when valid .bak exists -> recovers from .bak
+        fs::write(&path, b"{broken json").unwrap();
+        let recovered2 = DeviceAccessAuthority::open(path.clone()).unwrap();
+        assert_eq!(recovered2.host_id(), original_host_id);
+        assert!(recovered2.verify_password("BackupPass99"));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn empty_whitespace_and_nul_files_quarantine_and_recover_fresh_state() {
+        let cases: &[(&str, &[u8])] = &[
+            ("zero-byte", b""),
+            ("whitespace-only", b"   \r\n\t  "),
+            ("all-nul", &[0u8; 64]),
+            ("bom-and-nul", &[0xEF, 0xBB, 0xBF, 0, 0, b' ', b'\n']),
+        ];
+        for (tag, payload) in cases {
+            let path = temp_path(tag);
+            fs::write(&path, payload).unwrap();
+
+            let auth = DeviceAccessAuthority::open(path.clone())
+                .unwrap_or_else(|e| panic!("case {tag} should recover fresh state, got: {e}"));
+            assert!(!auth.has_password());
+
+            // Primary file must now be valid JSON on disk
+            let fresh_bytes = fs::read(&path).unwrap();
+            assert!(serde_json::from_slice::<PersistedAuthorityState>(&fresh_bytes).is_ok());
+
+            // Original truncated file must be quarantined as device-access.json.corrupt.<timestamp>
+            let parent = path.parent().unwrap();
+            let quarantined: Vec<_> = fs::read_dir(parent)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("device-access.json.corrupt.")
+                })
+                .collect();
+            assert_eq!(
+                quarantined.len(),
+                1,
+                "case {tag} must quarantine truncated file to device-access.json.corrupt.<timestamp>"
+            );
+            assert_eq!(fs::read(quarantined[0].path()).unwrap(), *payload);
+
+            let _ = fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn missing_primary_recovers_from_valid_backup() {
+        let path = temp_path("missing-primary");
+        let bak = backup_path(&path);
+        let mut auth = DeviceAccessAuthority::open(path.clone()).unwrap();
+        let original_host_id = auth.host_id();
+        auth.set_password(None, "MissingPass99").unwrap();
+        let _ = auth.enable_invite().unwrap();
+        assert!(bak.is_file());
+
+        fs::remove_file(&path).unwrap();
+        let recovered = DeviceAccessAuthority::open(path.clone()).unwrap();
+        assert_eq!(recovered.host_id(), original_host_id);
+        assert!(recovered.verify_password("MissingPass99"));
+        assert!(path.is_file());
+
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

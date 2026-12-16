@@ -510,8 +510,37 @@ fn run() -> Result<()> {
     // Enable real shell launches and HKCU\...\Run startup registration only for non-isolated runs.
     runtime.allow_shell_launch = real_host_mode;
     runtime.allow_registry_autostart = real_host_mode;
+    let admin_port_for_bg = runtime.config.derived_ports().admin;
+    let host_fp_for_bg = shared_authority
+        .lock()
+        .ok()
+        .map(|a| a.host_fingerprint().to_string());
+    let vdev_mgr_for_probe = runtime.virtual_devices.clone();
+    let ssh_for_probe = runtime.ssh.clone();
+
+    let state = Arc::new(Mutex::new(runtime));
+
     if real_host_mode {
-        runtime.refresh_probes();
+        let state_probe = state.clone();
+        let host_fp_probe = host_fp_for_bg.clone();
+        std::thread::spawn(move || {
+            let vdev = vdev_mgr_for_probe.probe();
+            let ssh = ssh_for_probe.probe_status();
+            let (ts_ready, ts_ip) = HostRuntimeState::probe_tailscale_status();
+            let active_streams = piulink_host_core::stream_admin::get_stream_state_on_port(
+                admin_port_for_bg,
+                host_fp_probe.as_deref(),
+            )
+            .map(|st| st.active_streams)
+            .unwrap_or(0);
+            if let Ok(mut rt) = state_probe.lock() {
+                rt.cached_vdev = vdev;
+                rt.cached_ssh = ssh;
+                rt.cached_tailscale_ready = ts_ready;
+                rt.cached_tailscale_ip = ts_ip;
+                rt.active_stream_count = active_streams;
+            }
+        });
     }
 
     let recovery_exit = recovery.clone();
@@ -577,15 +606,27 @@ fn run() -> Result<()> {
     if real_host_mode {
         let stop_watch = stop.clone();
         let recovery_watch = recovery;
+        let state_watch = state.clone();
+        let host_fp_watch = host_fp_for_bg;
         std::thread::spawn(move || {
             const ORPHAN_IDLE_POLLS: u32 = 10; // ~15s idle grace for launch-gate pre-stream prepare
             let mut saw_active = false;
             let mut idle_pending_polls: u32 = 0;
 
+            let poll_streams = || {
+                piulink_host_core::stream_admin::get_stream_state_on_port(
+                    admin_port_for_bg,
+                    host_fp_watch.as_deref(),
+                )
+            };
+
             // Recover any orphaned display-recovery.json left over from a prior crash/restart
             // when no streaming session is currently active.
             if recovery_watch.load_pending().is_some() {
-                if let Ok(st) = piulink_host_core::stream_admin::get_stream_state(None) {
+                if let Ok(st) = poll_streams() {
+                    if let Ok(mut rt) = state_watch.lock() {
+                        rt.active_stream_count = st.active_streams;
+                    }
                     if st.active_streams == 0 {
                         let _ = recovery_watch.repair_desktop();
                     } else {
@@ -595,41 +636,49 @@ fn run() -> Result<()> {
             }
 
             while !stop_watch.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Ok(st) = piulink_host_core::stream_admin::get_stream_state(None) {
-                    if st.active_streams > 0 {
-                        saw_active = true;
-                        idle_pending_polls = 0;
-                    } else if saw_active {
-                        saw_active = false;
-                        idle_pending_polls = 0;
-                        std::thread::sleep(std::time::Duration::from_millis(350));
-                        let still_idle = piulink_host_core::stream_admin::get_stream_state(None)
-                            .map(|s| s.active_streams == 0)
-                            .unwrap_or(true);
-                        if still_idle && recovery_watch.load_pending().is_some() {
-                            let _ = recovery_watch.repair_desktop();
+                match poll_streams() {
+                    Ok(st) => {
+                        if let Ok(mut rt) = state_watch.lock() {
+                            rt.active_stream_count = st.active_streams;
                         }
-                    } else if recovery_watch.load_pending().is_some() {
-                        idle_pending_polls = idle_pending_polls.saturating_add(1);
-                        if idle_pending_polls >= ORPHAN_IDLE_POLLS {
+                        if st.active_streams > 0 {
+                            saw_active = true;
                             idle_pending_polls = 0;
-                            let still_idle = piulink_host_core::stream_admin::get_stream_state(None)
+                        } else if saw_active {
+                            saw_active = false;
+                            idle_pending_polls = 0;
+                            std::thread::sleep(std::time::Duration::from_millis(350));
+                            let still_idle = poll_streams()
                                 .map(|s| s.active_streams == 0)
                                 .unwrap_or(true);
                             if still_idle && recovery_watch.load_pending().is_some() {
                                 let _ = recovery_watch.repair_desktop();
                             }
+                        } else if recovery_watch.load_pending().is_some() {
+                            idle_pending_polls = idle_pending_polls.saturating_add(1);
+                            if idle_pending_polls >= ORPHAN_IDLE_POLLS {
+                                idle_pending_polls = 0;
+                                let still_idle = poll_streams()
+                                    .map(|s| s.active_streams == 0)
+                                    .unwrap_or(true);
+                                if still_idle && recovery_watch.load_pending().is_some() {
+                                    let _ = recovery_watch.repair_desktop();
+                                }
+                            }
+                        } else {
+                            idle_pending_polls = 0;
                         }
-                    } else {
-                        idle_pending_polls = 0;
+                    }
+                    Err(_) => {
+                        if let Ok(mut rt) = state_watch.lock() {
+                            rt.active_stream_count = 0;
+                        }
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1500));
             }
         });
     }
-
-    let state = Arc::new(Mutex::new(runtime));
 
     if !args.silent {
         println!("PiuLink.Host (pure Rust) listening on pipe: {pipe_name}");

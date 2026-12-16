@@ -67,8 +67,47 @@ pub fn is_vdd_enabled() -> bool {
     inspect_vdd(None).enabled
 }
 
-/// Enables, disables, or restarts the installed MttVDD adapter via `pnputil.exe`
-/// and polls `CM_Get_DevNode_Status` until the target state is confirmed.
+#[cfg(windows)]
+fn set_vdd_enabled_cfgmgr32(instance_id: &str, enabled: bool) -> Result<()> {
+    #[link(name = "cfgmgr32")]
+    extern "system" {
+        fn CM_Locate_DevNodeW(
+            pdn_dev_inst: *mut u32,
+            p_device_id: *const u16,
+            ul_flags: u32,
+        ) -> u32;
+        fn CM_Enable_DevNode(dn_dev_inst: u32, ul_flags: u32) -> u32;
+        fn CM_Disable_DevNode(dn_dev_inst: u32, ul_flags: u32) -> u32;
+    }
+
+    const CR_SUCCESS: u32 = 0;
+    const CM_DISABLE_UI_NOT_OK: u32 = 0x0000_0004;
+    const CM_DISABLE_PERSIST: u32 = 0x0000_0008;
+
+    let wide_inst = wide(instance_id);
+    let mut node: u32 = 0;
+    let loc = unsafe { CM_Locate_DevNodeW(&mut node, wide_inst.as_ptr(), 0) };
+    if loc != CR_SUCCESS {
+        bail!("CM_Locate_DevNodeW failed for {instance_id} (CR=0x{loc:x})");
+    }
+    let res = unsafe {
+        if enabled {
+            CM_Enable_DevNode(node, 0)
+        } else {
+            CM_Disable_DevNode(node, CM_DISABLE_UI_NOT_OK | CM_DISABLE_PERSIST)
+        }
+    };
+    if res != CR_SUCCESS {
+        bail!(
+            "CM_{}_DevNode failed for {instance_id} (CR=0x{res:x})",
+            if enabled { "Enable" } else { "Disable" }
+        );
+    }
+    Ok(())
+}
+
+/// Enables, disables, or restarts the installed MttVDD adapter via `cfgmgr32`
+/// (with `pnputil.exe` fallback) and polls `CM_Get_DevNode_Status` until the target state is confirmed.
 pub fn set_vdd_enabled(enabled: bool) -> Result<VddDeviceInfo> {
     #[cfg(not(windows))]
     {
@@ -93,30 +132,33 @@ pub fn set_vdd_enabled(enabled: bool) -> Result<VddDeviceInfo> {
             return Ok(before);
         }
 
-        let system32 = std::env::var("SystemRoot")
-            .map(|r| PathBuf::from(r).join("System32").join("pnputil.exe"))
-            .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\pnputil.exe"));
-        let pnputil = if system32.is_file() {
-            system32
-        } else {
-            PathBuf::from("pnputil.exe")
-        };
+        if let Err(cm_err) = set_vdd_enabled_cfgmgr32(&instance_id, enabled) {
+            let system32 = std::env::var("SystemRoot")
+                .map(|r| PathBuf::from(r).join("System32").join("pnputil.exe"))
+                .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\pnputil.exe"));
+            let pnputil = if system32.is_file() {
+                system32
+            } else {
+                PathBuf::from("pnputil.exe")
+            };
 
-        let verb = if enabled {
-            "/enable-device"
-        } else {
-            "/disable-device"
-        };
-        let out = Command::new(&pnputil)
-            .args([verb, &instance_id])
-            .output()?;
-        if !out.status.success() {
-            bail!(
-                "pnputil {verb} failed for {instance_id} (exit {:?}): {} {}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stdout).trim(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            let verb = if enabled {
+                "/enable-device"
+            } else {
+                "/disable-device"
+            };
+            let out = Command::new(&pnputil)
+                .args([verb, &instance_id])
+                .output()?;
+            let code = out.status.code();
+            if !out.status.success() && code != Some(3010) {
+                bail!(
+                    "cfgmgr32 failed ({cm_err}) and pnputil {verb} failed for {instance_id} (exit {:?}): {} {}",
+                    code,
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
         }
 
         let mut after = inspect_vdd(Some(&instance_id));
@@ -250,7 +292,7 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
         };
         let params = format!("{verb} \"{instance_id}\"");
         let code = run_elevated_executable(&pnputil, &params, pnputil.parent(), true)?;
-        if code != 0 {
+        if code != 0 && code != 3010 {
             bail!("Elevated pnputil {verb} failed for {instance_id} (exit {code}).");
         }
 
@@ -287,8 +329,19 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
             return Ok(before);
         }
 
+        // Prefer bundled drivers/display/MttVDD.inf via SetupAPI (works on Win10 without WinGet/devcon).
+        if let Some(bundled_inf) = find_bundled_vdd_inf() {
+            if super::vdd_setup::install_piulink_virtual_display(&bundled_inf).is_ok() {
+                let after = inspect_vdd(None);
+                if after.installed {
+                    return Ok(after);
+                }
+            }
+        }
+
         let (mut inf_path, mut devcon_path, mut settings_path) = find_winget_vdd_assets();
-        if inf_path.is_none() || devcon_path.is_none() {
+        let mut winget_diag = String::new();
+        if inf_path.is_none() {
             let args = [
                 "install",
                 "--id=VirtualDrivers.Virtual-Display-Driver",
@@ -299,8 +352,18 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
                 "--accept-source-agreements",
             ];
             let out = Command::new("winget.exe").args(args).output();
-            if let Err(err) = out {
-                bail!("Failed to launch winget: {err}");
+            match out {
+                Err(err) => bail!("Failed to launch winget: {err}"),
+                Ok(output) => {
+                    if !output.status.success() {
+                        winget_diag = format!(
+                            " (winget exit {:?}: {} {})",
+                            output.status.code(),
+                            String::from_utf8_lossy(&output.stdout).trim(),
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        );
+                    }
+                }
             }
             let found = find_winget_vdd_assets();
             inf_path = found.0;
@@ -309,10 +372,7 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
         }
 
         let Some(inf) = inf_path else {
-            bail!("WinGet did not provide MttVDD.inf; please install Virtual Display Driver from the releases page.");
-        };
-        let Some(devcon) = devcon_path else {
-            bail!("WinGet Virtual Display Driver package is missing devcon.exe.");
+            bail!("WinGet did not provide MttVDD.inf{winget_diag}; please install Virtual Display Driver from the releases page.");
         };
 
         // Ensure C:\VirtualDisplayDriver\vdd_settings.xml exists before driver arrival.
@@ -324,6 +384,16 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
                 let _ = fs::copy(src_settings, &target_settings);
             }
         }
+
+        if devcon_path.is_none() {
+            super::vdd_setup::install_piulink_virtual_display(&inf)?;
+            let after = inspect_vdd(None);
+            if after.installed {
+                return Ok(after);
+            }
+            bail!("WinGet Virtual Display Driver package is missing devcon.exe and direct SetupAPI install did not register Root\\MttVDD.");
+        }
+        let devcon = devcon_path.unwrap();
 
         let inf_lit = inf.to_string_lossy().replace('\'', "''");
         let devcon_lit = devcon.to_string_lossy().replace('\'', "''");
@@ -357,6 +427,48 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
         }
         bail!("Driver installer completed, but Windows has not detected Root\\MttVDD yet.");
     }
+}
+
+#[cfg(windows)]
+fn find_bundled_vdd_inf() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let bundled = dir.join("drivers").join("display");
+    if !bundled.is_dir() {
+        return None;
+    }
+    let want_arm64 = cfg!(target_arch = "aarch64");
+    let mut stack = vec![bundled];
+    let mut best = None;
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let dname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if (!want_arm64 && dname == "arm64")
+                    || (want_arm64 && (dname == "x64" || dname == "x86"))
+                {
+                    continue;
+                }
+                stack.push(p);
+                continue;
+            }
+            let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if lower == "mttvdd.inf" {
+                let path_lower = p.to_string_lossy().to_ascii_lowercase();
+                let is_arm_path =
+                    path_lower.contains("\\arm64\\") || path_lower.contains("/arm64/");
+                if is_arm_path == want_arm64 {
+                    best = Some(p);
+                    break;
+                }
+            }
+        }
+    }
+    best
 }
 
 #[cfg(windows)]

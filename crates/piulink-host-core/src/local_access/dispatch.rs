@@ -22,10 +22,7 @@ impl HostRuntimeState {
         self.lock_authority().reload_from_disk();
 
         match req.command.as_str() {
-            "status" => {
-                self.refresh_active_stream_count();
-                WireReply::ok(self.snapshot_state(false, false, None, false))
-            }
+            "status" => WireReply::ok(self.snapshot_state(false, false, None, false)),
             "revealPassword" => {
                 if !self.lock_authority().has_password() {
                     return WireReply::err("No host password is configured.");
@@ -57,10 +54,7 @@ impl HostRuntimeState {
                 }
                 WireReply::ok(self.snapshot_state(true, false, None, false))
             }
-            "devices" => {
-                self.refresh_active_stream_count();
-                WireReply::ok(self.snapshot_state(false, true, None, false))
-            }
+            "devices" => WireReply::ok(self.snapshot_state(false, true, None, false)),
             "registerDevice" => {
                 let Some(fp) = req.device_fingerprint.as_deref() else {
                     return WireReply::err("Missing deviceFingerprint.");

@@ -181,7 +181,7 @@ impl ControlHost {
             Some(port) => port,
             None => Arc::new(Port::bind(address)?),
         };
-        let (notify, events) = incoming_queue(256);
+        let (notify, events) = incoming_queue(1024);
         let route = Route {
             client,
             accepting: false,
@@ -446,6 +446,7 @@ fn dispatch(host: &mut Host<ControlSocket<'_>>, work: Receiver<Command>) {
                     busy = true;
                 }
                 Ok(None) => break,
+                Err(error) if super::is_transient_udp_error(&error) => break,
                 Err(error) => {
                     drop(routes);
                     eprintln!("Shared ENet host failed: {error}");

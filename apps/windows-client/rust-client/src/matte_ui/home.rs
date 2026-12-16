@@ -364,35 +364,40 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                                     checked: host.enabled,
                                     onchange: move |e| {
                                         let turn_on = e.checked();
-                                        if turn_on && !host.has_password {
-                                            prompt_set_host_password_first(state, false);
-                                            return;
-                                        }
-                                        if turn_on && !host.ready {
-                                            if let Some(host_exe) = host_executable(&exe_t).filter(|p| p.is_file()) {
-                                                let mut cmd = std::process::Command::new(&host_exe);
-                                                if let Some(parent) = host_exe.parent() {
-                                                    cmd.current_dir(parent);
-                                                }
-                                                let _ = cmd.arg("--silent").spawn();
-                                            }
-                                        }
-                                        {
-                                            let mut st = state.write();
-                                            st.local_host_busy = true;
-                                            st.invite_copied = false;
-                                        }
                                         let exe = exe_t.clone();
-                                        let tx = state.read().tx.clone();
-                                        std::thread::spawn(move || {
-                                            let stop = AtomicBool::new(false);
-                                            let (result, notice) = if turn_on {
-                                                (settings::enable_local_invite(&exe, &stop), "已开启并生成邀请二维码")
-                                            } else {
-                                                (settings::disable_local_invite(&exe, &stop), "已关闭本机邀请链接")
-                                            };
-                                            let _ = tx.send(UiEvent::LocalInviteUpdated { result, notice });
-                                        });
+                                        if turn_on {
+                                            run_with_ready_host_password(state, exe.clone(), false, move |mut state| {
+                                                {
+                                                    let mut st = state.write();
+                                                    st.local_host_busy = true;
+                                                    st.invite_copied = false;
+                                                }
+                                                let tx = state.read().tx.clone();
+                                                std::thread::spawn(move || {
+                                                    let stop = AtomicBool::new(false);
+                                                    let result = settings::enable_local_invite(&exe, &stop);
+                                                    let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                                        result,
+                                                        notice: "已开启并生成邀请二维码",
+                                                    });
+                                                });
+                                            });
+                                        } else {
+                                            {
+                                                let mut st = state.write();
+                                                st.local_host_busy = true;
+                                                st.invite_copied = false;
+                                            }
+                                            let tx = state.read().tx.clone();
+                                            std::thread::spawn(move || {
+                                                let stop = AtomicBool::new(false);
+                                                let result = settings::disable_local_invite(&exe, &stop);
+                                                let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                                    result,
+                                                    notice: "已关闭本机邀请链接",
+                                                });
+                                            });
+                                        }
                                     },
                                 }
                             }
@@ -462,20 +467,18 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                                     "aria-label": "刷新二维码",
                                     disabled: busy || !host.ready,
                                     onclick: move |_| {
-                                        if !host.has_password {
-                                            prompt_set_host_password_first(state, false);
-                                            return;
-                                        }
-                                        state.write().local_host_busy = true;
-                                        state.write().invite_copied = false;
                                         let exe = exe_rotate.clone();
-                                        let tx = state.read().tx.clone();
-                                        std::thread::spawn(move || {
-                                            let stop = AtomicBool::new(false);
-                                            let result = settings::rotate_local_invite(&exe, &stop);
-                                            let _ = tx.send(UiEvent::LocalInviteUpdated {
-                                                result,
-                                                notice: "已更换全新二维码与邀请链接",
+                                        run_with_ready_host_password(state, exe.clone(), false, move |mut state| {
+                                            state.write().local_host_busy = true;
+                                            state.write().invite_copied = false;
+                                            let tx = state.read().tx.clone();
+                                            std::thread::spawn(move || {
+                                                let stop = AtomicBool::new(false);
+                                                let result = settings::rotate_local_invite(&exe, &stop);
+                                                let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                                    result,
+                                                    notice: "已更换全新二维码与邀请链接",
+                                                });
                                             });
                                         });
                                     },

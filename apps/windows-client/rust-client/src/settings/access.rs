@@ -67,7 +67,7 @@ impl Target {
             return super::local_direct::handle(&command);
         }
         let budget = match &command {
-            Command::Status | Command::Language => Duration::from_secs(3),
+            Command::Status | Command::Language => Duration::from_secs(6),
             Command::ChangeDevice { .. } | Command::HostAction { .. } | Command::RevealPassword => Duration::from_secs(105),
             Command::Enable | Command::Rotate => Duration::from_secs(22),
             _ => Duration::from_secs(12),

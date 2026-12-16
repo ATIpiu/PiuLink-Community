@@ -170,7 +170,7 @@ fn transport_config(idle_timeout: Duration) -> Result<quinn::TransportConfig, St
     if idle_timeout < Duration::from_millis(1) {
         return Err("invalid QUIC idle timeout".to_string());
     }
-    let keep_alive = Duration::from_secs(20).min((idle_timeout / 3).max(Duration::from_millis(1)));
+    let keep_alive = Duration::from_secs(10).min((idle_timeout / 3).max(Duration::from_millis(1)));
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_idle_timeout(Some(

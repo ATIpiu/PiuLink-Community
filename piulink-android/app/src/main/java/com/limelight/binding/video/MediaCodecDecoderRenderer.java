@@ -138,6 +138,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private static final int CR_FLAG_ALL = CR_FLAG_INPUT_THREAD | CR_FLAG_RENDER_THREAD | CR_FLAG_CHOREOGRAPHER;
     private int codecRecoveryThreadQuiescedFlags = 0;
     private int codecRecoveryAttempts = 0;
+    private static final int MAX_STALL_RECOVERIES_PER_EPISODE = 3;
+    private int stallRecoveryCount = 0;
 
     private MediaFormat inputFormat;
     private MediaFormat outputFormat;
@@ -837,6 +839,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         this.outputTransfer = -1;
         this.hasLastMinLatencyPresent = false;
         this.cachedVsyncPeriodNs = 0L;
+        this.stallRecoveryCount = 0;
 
         DiagnosticReport.playbackEvent("stream.android.video_format",
                 "PiuLink negotiated video format=0x" + Integer.toHexString(format) +
@@ -968,6 +971,34 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         }
     }
 
+    /**
+     * Schedules a bounded decoder flush/restart/reset when decode units are arriving
+     * but the codec is not producing rendered frames (e.g. wedged AV1/HEVC hardware decoder).
+     * Recovery automatically triggers {@link MoonBridge#DR_NEED_IDR} on the input thread.
+     */
+    public boolean requestStallRecovery() {
+        if (stopping || videoDecoder == null ||
+                codecRecoveryAttempts >= CR_MAX_TRIES ||
+                stallRecoveryCount >= MAX_STALL_RECOVERIES_PER_EPISODE) {
+            return false;
+        }
+        int targetType;
+        if (stallRecoveryCount == 0) {
+            targetType = CR_RECOVERY_TYPE_FLUSH;
+        } else if (stallRecoveryCount == 1) {
+            targetType = CR_RECOVERY_TYPE_RESTART;
+        } else {
+            targetType = CR_RECOVERY_TYPE_RESET;
+        }
+        if (!codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_NONE, targetType)) {
+            return false;
+        }
+        stallRecoveryCount++;
+        LimeLog.warning("Video render stalled while receiving decode units; scheduling decoder recovery level=" +
+                targetType + " (attempt " + stallRecoveryCount + "/" + MAX_STALL_RECOVERIES_PER_EPISODE + ")");
+        return true;
+    }
+
     // Returns true if the exception is transient
     private boolean handleDecoderException(IllegalStateException e) {
         // Eat decoder exceptions if we're in the process of stopping
@@ -1028,6 +1059,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private void noteFrameSubmitted() {
         boolean first = lastRenderedFrameAtMs == 0;
         lastRenderedFrameAtMs = SystemClock.elapsedRealtime();
+        stallRecoveryCount = 0;
         activeWindowVideoStats.totalFramesRendered++;
         // Lollipop has no MediaCodec.OnFrameRenderedListener. A successful
         // release to the Surface is the earliest available confirmation.

@@ -88,4 +88,21 @@ public class HostInviteTransportTest {
         assertEquals("https://atipiu.org:8443/piulink/", candidates.get(0));
         assertEquals("https://47.93.41.226:8443/piulink/", candidates.get(1));
     }
+
+    @Test public void selectPreferredFailureDoesNotLetSecondaryTlsMaskOfflineOrNetworkErrors() {
+        javax.net.ssl.SSLPeerUnverifiedException tlsMismatch =
+                new javax.net.ssl.SSLPeerUnverifiedException("Hostname mismatch");
+        FileNotFoundException offline = new FileNotFoundException("Host offline");
+        SocketTimeoutException timeout = new SocketTimeoutException("Read timed out");
+        IOException serverError = new IOException("Directory unavailable");
+
+        assertTrue(HostInvite.isTlsFailure(tlsMismatch));
+        assertFalse(HostInvite.isTlsFailure(new javax.net.ssl.SSLException("reset", new java.net.SocketException("reset"))));
+        assertTrue(HostInvite.isTransient(new javax.net.ssl.SSLException("timeout", timeout)));
+
+        assertEquals(offline, HostInvite.selectPreferredFailure(java.util.Arrays.asList(tlsMismatch, offline)));
+        assertEquals(timeout, HostInvite.selectPreferredFailure(java.util.Arrays.asList(tlsMismatch, timeout)));
+        assertEquals(serverError, HostInvite.selectPreferredFailure(java.util.Arrays.asList(tlsMismatch, serverError)));
+        assertEquals(tlsMismatch, HostInvite.selectPreferredFailure(java.util.Collections.singletonList(tlsMismatch)));
+    }
 }

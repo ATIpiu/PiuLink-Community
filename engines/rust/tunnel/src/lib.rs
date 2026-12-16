@@ -44,11 +44,11 @@ pub const DEFAULT_TCP_PORTS: [u16; 4] = [48984, 48989, 49010, 48011];
 pub const DEFAULT_UDP_PORTS: [u16; 4] = [48998, 48999, 49000, 49010];
 
 const QUIC_QUEUE: usize = 512;
-const MEDIA_IN_QUEUE: usize = 512;
+const MEDIA_IN_QUEUE: usize = 2048;
 const PRIORITY_OUT_QUEUE: usize = 256;
-// 2K/4K keyframes + 20% FEC can burst 300-600 shards; 256 overflowed locally and
-// caused DroppedDatagrams + periodic stalls on P2P links.
-const VIDEO_OUT_QUEUE: usize = 1024;
+// 2K/4K keyframes + 20% FEC can burst 300-600 shards; 2048 absorbs bursts on
+// both TX and RX without silent drops on the single-threaded tunnel runtime.
+const VIDEO_OUT_QUEUE: usize = 2048;
 
 pub type SocketBinder = dyn Fn(i32) -> io::Result<()> + Send + Sync;
 
@@ -878,7 +878,7 @@ async fn read_ice(
     }
 }
 
-const MAX_NETWORK_UNREACHABLE_DURATION: Duration = Duration::from_secs(5);
+const MAX_NETWORK_UNREACHABLE_DURATION: Duration = Duration::from_secs(15);
 
 async fn write_ice(
     connection: Arc<dyn Conn + Send + Sync>,
@@ -975,7 +975,14 @@ fn is_transient_udp_send_error(err: &webrtc_util::Error) -> bool {
     #[cfg(windows)]
     if matches!(
         io_err.raw_os_error(),
-        Some(10035 | 10040 | 10051 | 10054 | 10055 | 10065)
+        Some(10035 | 10040 | 10049 | 10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        io_err.raw_os_error(),
+        Some(libc::ENETDOWN | libc::EHOSTDOWN)
     ) {
         return true;
     }
@@ -1248,5 +1255,18 @@ mod tests {
             assert_eq!(observed[2], b"video-1");
             assert_eq!(observed[3], b"video-2");
         });
+    }
+
+    #[test]
+    fn network_unreachable_budget_and_transient_send_errors() {
+        assert_eq!(MAX_NETWORK_UNREACHABLE_DURATION, Duration::from_secs(15));
+        #[cfg(windows)]
+        for code in [10035, 10040, 10049, 10050, 10051, 10052, 10053, 10054, 10055, 10061, 10065] {
+            let err: webrtc_util::Error = std::io::Error::from_raw_os_error(code).into();
+            assert!(
+                is_transient_udp_send_error(&err),
+                "WSA error {code} should be transient"
+            );
+        }
     }
 }

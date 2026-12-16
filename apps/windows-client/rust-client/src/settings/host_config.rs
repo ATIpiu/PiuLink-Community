@@ -88,6 +88,49 @@ fn parse_conf_bool_default_true(value: &str) -> bool {
     ) || trimmed.contains('1')
 }
 
+const ALLOWED_CAPTURE: &[&str] = &["wgc", "ddx"];
+const ALLOWED_ENCODER: &[&str] = &["nvenc", "amdvce", "quicksync", "software"];
+const ALLOWED_CODEC_MODE: &[&str] = &["0", "1", "2", "3"];
+const ALLOWED_NVENC_PRESET: &[&str] = &["1", "2", "3", "4", "5", "6", "7"];
+const ALLOWED_NVENC_TWOPASS: &[&str] = &["disabled", "quarter_res", "full_res"];
+const ALLOWED_NVENC_SPLIT_ENCODE: &[&str] = &["driver_decides", "enabled", "disabled"];
+const ALLOWED_AMD_QUALITY: &[&str] = &["balanced", "quality", "speed"];
+const ALLOWED_AMD_USAGE: &[&str] = &[
+    "ultralowlatency",
+    "lowlatency",
+    "lowlatency_high_quality",
+    "transcoding",
+    "webcam",
+];
+const ALLOWED_AMD_RC: &[&str] = &["vbr_latency", "cbr", "cqp", "vbr_peak"];
+const ALLOWED_QSV_PRESET: &[&str] = &[
+    "veryslow",
+    "slower",
+    "slow",
+    "medium",
+    "fast",
+    "faster",
+    "veryfast",
+];
+const ALLOWED_SW_PRESET: &[&str] = &[
+    "veryslow",
+    "slower",
+    "slow",
+    "medium",
+    "fast",
+    "faster",
+    "veryfast",
+    "ultrafast",
+];
+
+fn normalize_allowed_option(value: &str, allowed: &[&str]) -> Option<String> {
+    let cleaned = sanitize_conf_scalar(value).to_ascii_lowercase();
+    allowed
+        .iter()
+        .find(|&&candidate| candidate == cleaned)
+        .map(|&candidate| candidate.to_owned())
+}
+
 fn sanitize_conf_scalar(value: &str) -> String {
     value
         .trim()
@@ -154,33 +197,69 @@ pub(crate) fn parse_host_engine_config(content: &str) -> HostEngineConfig {
         }
 
         match key {
-            "capture" => cfg.capture = value.to_owned(),
-            "encoder" => cfg.encoder = value.to_owned(),
+            "capture" => {
+                if let Some(v) = normalize_allowed_option(value, ALLOWED_CAPTURE) {
+                    cfg.capture = v;
+                }
+            }
+            "encoder" => {
+                if let Some(v) = normalize_allowed_option(value, ALLOWED_ENCODER) {
+                    cfg.encoder = v;
+                }
+            }
             "adapter_name" => cfg.adapter_name = value.to_owned(),
             "output_name" => cfg.output_name = value.to_owned(),
             "hevc_mode" => {
-                if matches!(value, "0" | "1" | "2" | "3") {
-                    cfg.hevc_mode = value.to_owned();
+                if let Some(v) = normalize_allowed_option(value, ALLOWED_CODEC_MODE) {
+                    cfg.hevc_mode = v;
                 }
             }
             "av1_mode" => {
-                if matches!(value, "0" | "1" | "2" | "3") {
-                    cfg.av1_mode = value.to_owned();
+                if let Some(v) = normalize_allowed_option(value, ALLOWED_CODEC_MODE) {
+                    cfg.av1_mode = v;
                 }
             }
             "nvenc_preset" => {
-                if value.parse::<u8>().is_ok_and(|v| (1..=7).contains(&v)) {
-                    cfg.nvenc_preset = value.to_owned();
+                if let Some(v) = normalize_allowed_option(value, ALLOWED_NVENC_PRESET) {
+                    cfg.nvenc_preset = v;
                 }
             }
-            "nvenc_twopass" => cfg.nvenc_twopass = value.to_owned(),
-            "nvenc_split_encode" => cfg.nvenc_split_encode = value.to_owned(),
+            "nvenc_twopass" => {
+                if let Some(v) = normalize_allowed_option(value, ALLOWED_NVENC_TWOPASS) {
+                    cfg.nvenc_twopass = v;
+                }
+            }
+            "nvenc_split_encode" => {
+                if let Some(v) = normalize_allowed_option(value, ALLOWED_NVENC_SPLIT_ENCODE) {
+                    cfg.nvenc_split_encode = v;
+                }
+            }
             "nvenc_realtime_hags" => cfg.nvenc_realtime_hags = parse_conf_bool_strict(value),
-            "amd_quality" => cfg.amd_quality = value.to_owned(),
-            "amd_usage" => cfg.amd_usage = value.to_owned(),
-            "amd_rc" => cfg.amd_rc = value.to_owned(),
-            "qsv_preset" => cfg.qsv_preset = value.to_owned(),
-            "sw_preset" => cfg.sw_preset = value.to_owned(),
+            "amd_quality" => {
+                if let Some(v) = normalize_allowed_option(value, ALLOWED_AMD_QUALITY) {
+                    cfg.amd_quality = v;
+                }
+            }
+            "amd_usage" => {
+                if let Some(v) = normalize_allowed_option(value, ALLOWED_AMD_USAGE) {
+                    cfg.amd_usage = v;
+                }
+            }
+            "amd_rc" => {
+                if let Some(v) = normalize_allowed_option(value, ALLOWED_AMD_RC) {
+                    cfg.amd_rc = v;
+                }
+            }
+            "qsv_preset" => {
+                if let Some(v) = normalize_allowed_option(value, ALLOWED_QSV_PRESET) {
+                    cfg.qsv_preset = v;
+                }
+            }
+            "sw_preset" => {
+                if let Some(v) = normalize_allowed_option(value, ALLOWED_SW_PRESET) {
+                    cfg.sw_preset = v;
+                }
+            }
             "stream_audio" => cfg.stream_audio = parse_conf_bool_default_true(value),
             "upnp" => cfg.upnp = parse_conf_bool_strict(value),
             "fec_percentage" => {
@@ -212,24 +291,24 @@ fn host_engine_managed_entries(cfg: &HostEngineConfig) -> Vec<(&'static str, Opt
     let fec = cfg.fec_percentage.clamp(1, 255);
     let ping = cfg.ping_timeout.max(-1);
     vec![
-        ("capture", opt_str(&cfg.capture)),
-        ("encoder", opt_str(&cfg.encoder)),
+        ("capture", normalize_allowed_option(&cfg.capture, ALLOWED_CAPTURE)),
+        ("encoder", normalize_allowed_option(&cfg.encoder, ALLOWED_ENCODER)),
         ("adapter_name", opt_str(&cfg.adapter_name)),
         ("output_name", opt_str(&cfg.output_name)),
-        ("hevc_mode", opt_str(&cfg.hevc_mode)),
-        ("av1_mode", opt_str(&cfg.av1_mode)),
-        ("nvenc_preset", opt_str(&cfg.nvenc_preset)),
-        ("nvenc_twopass", opt_str(&cfg.nvenc_twopass)),
-        ("nvenc_split_encode", opt_str(&cfg.nvenc_split_encode)),
+        ("hevc_mode", normalize_allowed_option(&cfg.hevc_mode, ALLOWED_CODEC_MODE)),
+        ("av1_mode", normalize_allowed_option(&cfg.av1_mode, ALLOWED_CODEC_MODE)),
+        ("nvenc_preset", normalize_allowed_option(&cfg.nvenc_preset, ALLOWED_NVENC_PRESET)),
+        ("nvenc_twopass", normalize_allowed_option(&cfg.nvenc_twopass, ALLOWED_NVENC_TWOPASS)),
+        ("nvenc_split_encode", normalize_allowed_option(&cfg.nvenc_split_encode, ALLOWED_NVENC_SPLIT_ENCODE)),
         (
             "nvenc_realtime_hags",
             Some(if cfg.nvenc_realtime_hags { "enabled" } else { "disabled" }.to_owned()),
         ),
-        ("amd_quality", opt_str(&cfg.amd_quality)),
-        ("amd_usage", opt_str(&cfg.amd_usage)),
-        ("amd_rc", opt_str(&cfg.amd_rc)),
-        ("qsv_preset", opt_str(&cfg.qsv_preset)),
-        ("sw_preset", opt_str(&cfg.sw_preset)),
+        ("amd_quality", normalize_allowed_option(&cfg.amd_quality, ALLOWED_AMD_QUALITY)),
+        ("amd_usage", normalize_allowed_option(&cfg.amd_usage, ALLOWED_AMD_USAGE)),
+        ("amd_rc", normalize_allowed_option(&cfg.amd_rc, ALLOWED_AMD_RC)),
+        ("qsv_preset", normalize_allowed_option(&cfg.qsv_preset, ALLOWED_QSV_PRESET)),
+        ("sw_preset", normalize_allowed_option(&cfg.sw_preset, ALLOWED_SW_PRESET)),
         (
             "stream_audio",
             Some(if cfg.stream_audio { "enabled" } else { "disabled" }.to_owned()),
@@ -487,4 +566,51 @@ pub(crate) fn record_event(code: &str) {
 
 pub(crate) fn record_event_detail(code: &str, detail: impl AsRef<str>) {
     logs::record_detail(code, detail.as_ref());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localized_enum_values_are_dropped_on_parse_and_merge() {
+        let corrupted = "\
+capture = 自动 (推荐)
+encoder = 自动检测
+hevc_mode = 自动
+av1_mode = 自动
+nvenc_preset = 自动
+nvenc_twopass = 自动
+nvenc_split_encode = 自动
+amd_quality = 自动
+amd_usage = 自动
+amd_rc = 自动
+qsv_preset = 自动
+sw_preset = 自动
+";
+        let parsed = parse_host_engine_config(corrupted);
+        assert!(parsed.capture.is_empty());
+        assert!(parsed.encoder.is_empty());
+        assert!(parsed.hevc_mode.is_empty());
+        assert!(parsed.av1_mode.is_empty());
+        assert!(parsed.nvenc_preset.is_empty());
+        assert!(parsed.nvenc_twopass.is_empty());
+        assert!(parsed.nvenc_split_encode.is_empty());
+        assert!(parsed.amd_quality.is_empty());
+        assert!(parsed.amd_usage.is_empty());
+        assert!(parsed.amd_rc.is_empty());
+        assert!(parsed.qsv_preset.is_empty());
+        assert!(parsed.sw_preset.is_empty());
+
+        let mut cfg = HostEngineConfig::default();
+        cfg.capture = "自动 (推荐)".to_owned();
+        cfg.encoder = "NVENC".to_owned();
+        cfg.nvenc_twopass = "自动".to_owned();
+        cfg.amd_rc = "cbr".to_owned();
+        let merged = merge_host_engine_config(corrupted, &cfg);
+        assert!(!merged.contains("capture ="));
+        assert!(merged.contains("encoder = nvenc"));
+        assert!(!merged.contains("nvenc_twopass ="));
+        assert!(merged.contains("amd_rc = cbr"));
+    }
 }

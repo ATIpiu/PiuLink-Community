@@ -376,6 +376,45 @@ impl Drop for Finished {
     }
 }
 
+fn is_transient_udp_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+            | ErrorKind::Interrupted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NetworkDown
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::ENOBUFS
+                | libc::EMSGSIZE
+                | libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::ENETDOWN
+                | libc::EHOSTDOWN
+        )
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        error.raw_os_error(),
+        Some(10040 | 10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
+    ) {
+        return true;
+    }
+    false
+}
+
 struct PeerSocket(UdpSocket, HostAddress);
 
 impl Socket for PeerSocket {
@@ -387,7 +426,11 @@ impl Socket for PeerSocket {
     }
 
     fn send(&mut self, peer: SocketAddr, packet: &[u8]) -> io::Result<usize> {
-        Socket::send(&mut self.0, peer, packet)
+        match self.0.send_to(packet, peer) {
+            Ok(size) => Ok(size),
+            Err(error) if is_transient_udp_error(&error) => Ok(0),
+            Err(error) => Err(error),
+        }
     }
 
     fn receive(
@@ -404,17 +447,7 @@ impl Socket for PeerSocket {
                     return Ok(Some((peer, PacketReceived::Complete(size))));
                 }
                 Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::Interrupted
-                            | ErrorKind::ConnectionReset
-                            | ErrorKind::ConnectionRefused
-                    ) =>
-                {
-                    return Ok(None)
-                }
+                Err(error) if is_transient_udp_error(&error) => return Ok(None),
                 Err(error) => return Err(error),
             }
         }
@@ -536,10 +569,18 @@ fn serve(
                 }
             }
         }
-        match host.service()?.map(|event| event.no_ref()) {
+        let event = match host.service() {
+            Ok(event) => event.map(|event| event.no_ref()),
+            Err(error) if is_transient_udp_error(&error) => {
+                wait_socket_readable(&host.socket().0, 1);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        match event {
             Some(EventNoRef::Connect { peer, data }) => {
                 if selected.is_none() && data == token {
-                    host.peer_mut(peer).set_timeout(8, 1500, 8000);
+                    host.peer_mut(peer).set_timeout(32, 15_000, 30_000);
                     selected = Some((peer, Instant::now() + AUTH_TIMEOUT));
                 } else {
                     host.peer_mut(peer).disconnect_now(0);

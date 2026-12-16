@@ -68,8 +68,11 @@ impl Host {
         let mut advertised = self.advertised_encoder.lock().unwrap();
         if let Some(encoder) = current {
             *advertised = Some(encoder);
-        } else if let Ok(selection) = codec::select(&self.catalog.video) {
-            *advertised = selection;
+        } else {
+            let video = self.catalog.current_video();
+            if let Ok(selection) = codec::select(&video) {
+                *advertised = selection;
+            }
         }
         Ok(*advertised)
     }
@@ -274,7 +277,8 @@ impl Host {
                 let start = |output: Option<String>, shared: bool| {
                     let prepared_display = self.gate.is_some() && !shared;
                     ensure!(self.identity.authorized(client)?, "pairing revoked");
-                    let settings = &self.catalog.video;
+                    let settings = self.catalog.current_video();
+                    let settings = settings.as_ref();
                     let output = output.or_else(|| settings.output.as_deref().and_then(|name| {
                         display::configured_output(name).or_else(|| {
                             let can_activate = !prepared_display

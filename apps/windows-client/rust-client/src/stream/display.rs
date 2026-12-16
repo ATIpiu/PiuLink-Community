@@ -124,7 +124,7 @@ impl Inventory {
             deadline,
             Some(cancel),
         )?;
-        check_status(response.status)?;
+        check_response(&response)?;
         Self::parse(&response.body)
     }
 
@@ -488,7 +488,7 @@ impl<'a> Lease<'a> {
                 wait(cancel, backoff)?;
                 continue;
             }
-            check_status(response.status)?;
+            check_response(&response)?;
             if parse::<Value>(&response.body)?["status"].as_str() != Some("ready") {
                 return Err("Host 尚未确认屏幕准备完成。".into());
             }
@@ -515,7 +515,7 @@ impl<'a> Lease<'a> {
             Instant::now() + Duration::from_secs(5),
             None,
         )
-        .and_then(|response| check_status(response.status))
+        .and_then(|response| check_response(&response))
     }
 }
 
@@ -549,18 +549,76 @@ pub(super) fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
 }
 
 pub(super) fn check_status(status: u16) -> Result<(), String> {
+    check_status_with_body(status, &[])
+}
+
+pub(super) fn check_response(response: &crate::native_session::HttpResponse) -> Result<(), String> {
+    check_status_with_body(response.status, &response.body)
+}
+
+fn extract_error_detail(body: &[u8]) -> Option<(Option<String>, Option<String>)> {
+    if body.is_empty() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let error = val
+        .get("error")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let detail = val
+        .get("detail")
+        .or_else(|| val.get("message"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if error.is_none() && detail.is_none() {
+        None
+    } else {
+        Some((error, detail))
+    }
+}
+
+fn check_status_with_body(status: u16, body: &[u8]) -> Result<(), String> {
+    if (200..=299).contains(&status) {
+        return Ok(());
+    }
+    let parsed = extract_error_detail(body);
     let err = match status {
-        200..=299 => return Ok(()),
         401 | 403 => "Host 拒绝了设备身份。请确认选中了正确的电脑，并检查配对记录。".into(),
         404 => "Host 未提供此功能。请检查 Host 与客户端版本。".into(),
         409 => "电脑正在处理另一个会话。请结束该会话后重试。".into(),
-        503 => "Host 串流服务暂不可用。请在电脑上检查引擎状态后重试。".into(),
+        503 => match parsed.as_ref() {
+            Some((Some(code), Some(detail))) if code == "display_prepare_failed" => {
+                format!("Host 准备显示器失败（{detail}）。请检查目标显示器或虚拟屏状态后重试。")
+            }
+            Some((Some(code), None)) if code == "display_prepare_failed" => {
+                "Host 准备显示器失败，请检查目标显示器或虚拟屏状态后重试。".into()
+            }
+            Some((Some(code), Some(detail))) => {
+                format!("Host 串流服务暂不可用（{code}: {detail}）。请在电脑上检查引擎状态后重试。")
+            }
+            Some((Some(code), None)) => {
+                format!("Host 串流服务暂不可用（{code}）。请在电脑上检查引擎状态后重试。")
+            }
+            Some((None, Some(detail))) => {
+                format!("Host 串流服务暂不可用（{detail}）。请在电脑上检查引擎状态后重试。")
+            }
+            _ => "Host 串流服务暂不可用。请在电脑上检查引擎状态后重试。".into(),
+        },
         status => format!("Host 请求失败（HTTP {status}）。"),
     };
-    crate::settings::record_event_detail(
-        "connect.host",
-        format!("display companion HTTP {status}: {err}"),
-    );
+    let diag = match parsed {
+        Some((code, detail)) => format!(
+            "display companion HTTP {status}: error={} detail={}",
+            code.as_deref().unwrap_or("-"),
+            detail.as_deref().unwrap_or("-"),
+        ),
+        None => format!("display companion HTTP {status}: {err}"),
+    };
+    crate::settings::record_event_detail("connect.host", diag);
     Err(err)
 }
 
@@ -599,5 +657,24 @@ mod cli_tests {
         assert_eq!(display["isSelected"], true);
         assert_eq!(display["scaleOptions"], json!([]));
         assert_eq!(display["modes"][0]["resolution"], "1920x1080");
+    }
+
+    #[test]
+    fn check_response_surfaces_503_json_error_and_detail() {
+        let resp = crate::native_session::HttpResponse {
+            status: 503,
+            body: br#"{"error":"display_prepare_failed","detail":"vdd timeout"}"#.to_vec(),
+        };
+        let err = check_response(&resp).unwrap_err();
+        assert!(err.contains("准备显示器失败"));
+        assert!(err.contains("vdd timeout"));
+
+        let generic = crate::native_session::HttpResponse {
+            status: 503,
+            body: br#"{"error":"engine_restarting","detail":"starting"}"#.to_vec(),
+        };
+        let err2 = check_response(&generic).unwrap_err();
+        assert!(err2.contains("engine_restarting"));
+        assert!(err2.contains("starting"));
     }
 }

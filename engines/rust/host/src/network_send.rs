@@ -14,15 +14,16 @@ pub struct LinkPacing {
 
 impl LinkPacing {
     pub fn new(wire_bytes: usize, shards: u32, kbps: u32, fps: u32) -> Self {
-        // The negotiated rate is an average. Allow 6x pacing headroom so
-        // high-bitrate LAN bursts do not stretch across a large fraction of
-        // the frame period, while keeping micro-bursts bounded below.
-        let wire_ns = wire_bytes as u64 * 8_000_000 / (6 * u64::from(kbps.max(1)));
-        // Cap per-frame pacing spread to half a frame period and at most 8 ms
-        // so keyframes and large frames flush promptly on low-latency links.
+        // The negotiated rate is an average. Allow 4x pacing headroom so
+        // bursts do not stretch excessively while keeping WAN/NAT queues from
+        // overflowing on large keyframes.
+        let wire_ns = wire_bytes as u64 * 8_000_000 / (4 * u64::from(kbps.max(1)));
+        // Never compress large IDR bursts into <=8 ms (which blasts 700+ Mbps
+        // into residential WAN uplinks); only bound pathological multi-frame
+        // stalls to at most max(3 frame periods, 50 ms).
         let frame_period_ns = 1_000_000_000 / u64::from(fps.max(1));
-        let frame_ns = (frame_period_ns / 2).min(8_000_000);
-        let interval_ns = wire_ns.min(frame_ns / u64::from(shards.max(1))).max(1);
+        let max_spread_ns = (frame_period_ns * 3).max(50_000_000);
+        let interval_ns = wire_ns.min(max_spread_ns / u64::from(shards.max(1))).max(1);
         Self {
             // Cap micro-bursts to <= 0.5 ms and <= 8 packets (~11 KB) so shallow
             // Wi-Fi AP and P2P NAT queues are not overflowed by back-to-back USO bursts.
@@ -39,12 +40,17 @@ mod pacing_tests {
     #[test]
     fn spaces_ordinary_frames_and_bounds_keyframe_delay() {
         let normal = LinkPacing::new(1400, 100, 75_000, 60);
-        assert_eq!(normal.interval.as_nanos(), 24_888);
+        assert_eq!(normal.interval.as_nanos(), 37_333);
         assert_eq!(normal.batch_size, 8);
         let keyframe = LinkPacing::new(1400, 800, 75_000, 60);
-        assert!(keyframe.interval * 800 <= Duration::from_millis(8));
-        assert!(keyframe.interval * 800 >= Duration::from_millis(7));
+        assert_eq!(keyframe.interval.as_nanos(), 37_333);
+        assert!(keyframe.interval * 800 <= Duration::from_millis(50));
+        assert!(keyframe.interval * 800 >= Duration::from_millis(25));
         assert!(keyframe.batch_size <= 8);
+        // 500-shard IDR at 15 Mbps WAN must not blast into <=8 ms (~700 Mbps).
+        let wan_idr = LinkPacing::new(1072, 500, 15_000, 60);
+        assert!(wan_idr.interval * 500 >= Duration::from_millis(45));
+        assert!(wan_idr.interval * 500 <= Duration::from_millis(50));
         assert_eq!(LinkPacing::new(1400, 1, 1000, 30).batch_size, 1);
     }
 
@@ -89,6 +95,23 @@ mod pacing_tests {
         verify(&unequal);
     }
 }
+fn is_transient_udp_send_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    ) || matches!(
+        error.raw_os_error(),
+        Some(10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
+    )
+}
+
 pub fn send_one(
     socket: &UdpSocket,
     source: IpAddr,
@@ -115,6 +138,7 @@ pub fn send_one(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(1))
             }
+            Err(e) if is_transient_udp_send_error(&e) => return Ok(()),
             Err(e) => return Err(e).context("sending video datagram"),
         }
     }
@@ -177,4 +201,26 @@ pub fn send(
         send_one(socket, source, target, packet)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod transient_send_tests {
+    use super::*;
+
+    #[test]
+    fn transient_udp_send_errors_are_classified_for_drop() {
+        for code in [10050, 10051, 10052, 10053, 10054, 10055, 10061, 10065] {
+            assert!(is_transient_udp_send_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        assert!(is_transient_udp_send_error(&io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "would block"
+        )));
+        assert!(!is_transient_udp_send_error(&io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fatal"
+        )));
+    }
 }

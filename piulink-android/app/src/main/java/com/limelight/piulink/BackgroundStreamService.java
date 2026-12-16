@@ -6,11 +6,13 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 
+import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.Game;
 
@@ -57,7 +59,17 @@ public final class BackgroundStreamService extends Service {
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setContentIntent(resumeAction)
                 .addAction(0, getString(R.string.stream_disconnect), stopAction);
-        startForeground(NOTIFICATION_ID, builder.build());
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, builder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            } else {
+                startForeground(NOTIFICATION_ID, builder.build());
+            }
+        } catch (IllegalStateException | SecurityException unavailable) {
+            LimeLog.warning("Could not promote the background stream service to foreground: " + unavailable.getClass().getSimpleName());
+            stopSelfResult(startId);
+            return START_NOT_STICKY;
+        }
         if (timeout != null) handler.removeCallbacks(timeout);
         timeout = () -> {
             sendBroadcast(stop);

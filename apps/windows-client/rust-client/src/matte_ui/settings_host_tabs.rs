@@ -344,25 +344,39 @@ pub(super) fn render_host_network_tab(mut state: Signal<MatteUiState>) -> Elemen
                                         checked: host.public_enabled,
                                         onchange: move |e| {
                                             let desired = e.checked();
-                                            if desired && !host.has_password {
-                                                prompt_set_host_password_first(state, false);
-                                                return;
-                                            }
-                                            let pwd = effective_host_action_password(&state.read());
-                                            state.write().local_host_busy = true;
                                             let exe = exe_pub.clone();
                                             let tx = tx_pub.clone();
-                                            std::thread::spawn(move || {
-                                                let stop = AtomicBool::new(false);
-                                                let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
-                                                let result = settings::set_local_public(&exe, desired, pwd_opt, &stop);
-                                                let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                                    kind: HostUpdateKind::Public,
-                                                    result,
-                                                    notice: if desired { "已开启公网直连" } else { "已关闭公网直连" },
-                                                    clear_passwords: false,
+                                            if desired {
+                                                run_with_ready_host_password(state, exe.clone(), false, move |mut state| {
+                                                    let pwd = effective_host_action_password(&state.read());
+                                                    state.write().local_host_busy = true;
+                                                    std::thread::spawn(move || {
+                                                        let stop = AtomicBool::new(false);
+                                                        let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
+                                                        let result = settings::set_local_public(&exe, true, pwd_opt, &stop);
+                                                        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                                            kind: HostUpdateKind::Public,
+                                                            result,
+                                                            notice: "已开启公网直连",
+                                                            clear_passwords: false,
+                                                        });
+                                                    });
                                                 });
-                                            });
+                                            } else {
+                                                let pwd = effective_host_action_password(&state.read());
+                                                state.write().local_host_busy = true;
+                                                std::thread::spawn(move || {
+                                                    let stop = AtomicBool::new(false);
+                                                    let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
+                                                    let result = settings::set_local_public(&exe, false, pwd_opt, &stop);
+                                                    let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                                        kind: HostUpdateKind::Public,
+                                                        result,
+                                                        notice: "已关闭公网直连",
+                                                        clear_passwords: false,
+                                                    });
+                                                });
+                                            }
                                         },
                                     }
                                 }

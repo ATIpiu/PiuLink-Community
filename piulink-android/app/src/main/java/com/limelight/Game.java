@@ -388,7 +388,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private final Runnable autoBitrateStableSample = new Runnable() {
         @Override
         public void run() {
-            if (connected && autoBitrateSession != null) {
+            if (connected) {
                 long nowMs = android.os.SystemClock.elapsedRealtime();
                 long decodeAgeMs = decoderRenderer.getLastDecodeUnitAgeMs();
                 long renderAgeMs = decoderRenderer.getLastRenderedFrameAgeMs();
@@ -397,21 +397,26 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         (decodeAgeMs < 0 && connectedForMs >= 5_000);
                 boolean renderStalled = renderAgeMs >= 5_000 ||
                         (renderAgeMs < 0 && connectedForMs >= 5_000);
-                if (MoonBridge.readVideoFrameProgress(videoFrameCounts)) {
+                if (autoBitrateSession != null && MoonBridge.readVideoFrameProgress(videoFrameCounts)) {
                     int missing = videoReceiveWindow.sample(videoFrameCounts[0], videoFrameCounts[1]);
                     if (receiveStalled && missing > 0 && !streamPageStopped) {
                         applyBitrateFeedback(0, missing, missing, (int)(MoonBridge.getEstimatedRttInfo() >> 32), nowMs);
                     }
                 }
-                if (activityResumed && !streamPageStopped && (receiveStalled || renderStalled) && !videoStallReported) {
-                    videoStallReported = true;
-                    LimeLog.errEvent("stream.android.video_stalled", "stream",
-                            "video stopped after connection", null, null,
-                            LimeLog.fields("receive_stalled", receiveStalled,
-                                    "render_stalled", renderStalled,
-                                    "decode_unit_age_ms", decodeAgeMs,
-                                    "render_age_ms", renderAgeMs,
-                                    "connected_for_ms", connectedForMs));
+                if (activityResumed && !streamPageStopped && (receiveStalled || renderStalled)) {
+                    if (!videoStallReported) {
+                        videoStallReported = true;
+                        LimeLog.errEvent("stream.android.video_stalled", "stream",
+                                "video stopped after connection", null, null,
+                                LimeLog.fields("receive_stalled", receiveStalled,
+                                        "render_stalled", renderStalled,
+                                        "decode_unit_age_ms", decodeAgeMs,
+                                        "render_age_ms", renderAgeMs,
+                                        "connected_for_ms", connectedForMs));
+                    }
+                    if (!receiveStalled && renderStalled) {
+                        decoderRenderer.requestStallRecovery();
+                    }
                 } else if (!receiveStalled && !renderStalled && videoStallReported) {
                     videoStallReported = false;
                     LimeLog.infoEvent("stream.android.video_resumed", "stream",
@@ -530,7 +535,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     streamWidth + "x" + streamHeight);
         }
         int streamFps = getIntent().getIntExtra(EXTRA_STREAM_FPS, 0);
-        if (streamFps >= 30 && streamFps <= 360) {
+        if (streamFps >= 10 && streamFps <= 480) {
             prefConfig.fps = streamFps;
             LimeLog.info("Using selected stream frame rate " + streamFps + " FPS");
         }
@@ -6589,7 +6594,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
         String reason = DiagnosticReport.connectionReason(failure);
         DiagnosticReport.connection(this, "stream", reason, code);
-        int detail = switch (reason) {
+        int detail = code == 403 ? R.string.stream_launch_rejected_403 : switch (reason) {
             case "rejected" -> R.string.stream_launch_rejected;
             case "unreachable" -> R.string.stream_launch_disconnected;
             case "timeout" -> R.string.stream_launch_timeout;
@@ -6600,7 +6605,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         String detailText = getString(detail);
         if (serverMessage != null && !serverMessage.trim().isEmpty()) {
             detailText = serverMessage.trim() + "\n\n" + detailText;
-        } else if (failure != null && failure.getMessage() != null && !failure.getMessage().trim().isEmpty()) {
+        } else if (code != 403 && failure != null && failure.getMessage() != null && !failure.getMessage().trim().isEmpty()) {
             detailText = failure.getMessage().trim() + "\n\n" + detailText;
         }
         showStageFailure(appName, 0, code, detailText);
@@ -6639,6 +6644,20 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     if (television && privatePeerPath && errorCode == -1 && "RTSP handshake".equals(stage)) {
                         int priorAttempts = getIntent().getIntExtra(EXTRA_P2P_RECONNECT_ATTEMPT, 0);
                         showTvReconnect(priorAttempts == 0, R.string.tv_handshake_retry);
+                        return;
+                    }
+
+                    int reconnectAttempt = getIntent().getIntExtra(EXTRA_P2P_RECONNECT_ATTEMPT, 0);
+                    boolean exiting = isFinishing() || leavingStream || streamPageStopped;
+                    if (!television && detail == null &&
+                            P2pReconnectPolicy.shouldRetry(errorCode, privatePeerPath, reconnectAttempt, exiting)) {
+                        long delayMs = P2pReconnectPolicy.retryDelayMs(reconnectAttempt);
+                        LimeLog.warning("Transient startup stage failure (" + stage + ", " + errorCode +
+                                "); scheduling reconnect attempt " + (reconnectAttempt + 1) +
+                                " in " + delayMs + " ms");
+                        Toast.makeText(Game.this, R.string.p2p_reconnecting, Toast.LENGTH_SHORT).show();
+                        stopConnection(() -> reconnectHandler.postDelayed(
+                                () -> prepareReplacementStream(reconnectAttempt + 1), delayMs));
                         return;
                     }
 
@@ -6710,11 +6729,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     }
                     if (automatic) {
                         displayedFailureDialog = true;
-                        LimeLog.warning("Transient P2P termination " + errorCode +
-                                "; reconnecting once after path roaming");
+                        long delayMs = P2pReconnectPolicy.retryDelayMs(reconnectAttempt);
+                        LimeLog.warning("Transient stream termination " + errorCode +
+                                "; scheduling reconnect attempt " + (reconnectAttempt + 1) +
+                                " in " + delayMs + " ms");
                         Toast.makeText(Game.this, R.string.p2p_reconnecting, Toast.LENGTH_SHORT).show();
                         stopConnection(() -> reconnectHandler.postDelayed(
-                                () -> prepareReplacementStream(reconnectAttempt + 1), P2P_RECONNECT_DELAY_MS));
+                                () -> prepareReplacementStream(reconnectAttempt + 1), delayMs));
                         return;
                     }
 
@@ -6863,12 +6884,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 reconnectHandler.postDelayed(() -> getIntent().putExtra(
                         EXTRA_P2P_RECONNECT_ATTEMPT, 0), P2P_RECONNECT_RESET_MS);
 
-                if (autoBitrateSession != null) {
-                    autoBitrateHandler.removeCallbacks(autoBitrateStableSample);
-                    autoBitrateHandler.postDelayed(
-                            autoBitrateStableSample,
-                            5_000);
-                }
+                autoBitrateHandler.removeCallbacks(autoBitrateStableSample);
+                autoBitrateHandler.postDelayed(
+                        autoBitrateStableSample,
+                        5_000);
 
                 // Hide the mouse cursor now after a short delay.
                 // Doing it before dismissing the spinner seems to be undone

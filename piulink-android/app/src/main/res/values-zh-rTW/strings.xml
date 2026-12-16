@@ -284,6 +284,7 @@
     <string name="remote_pinch_help">將滑鼠移到圖表上，再用兩指張開或捏合。支援滾輪縮放的圖表會放大或縮小。關閉後，雙指只縮放這台裝置上的畫面。</string>
     <string name="pair_host_rejected">主機拒絕配對（錯誤碼 %1$d）。請在電腦上開啟 PiuLink 被控端，檢查裝置授權後再試。</string>
     <string name="stream_launch_rejected">主機拒絕本次串流。請在電腦上檢查裝置授權。</string>
+    <string name="stream_launch_rejected_403">電腦拒絕了本次串流請求（HTTP 403）。可能是電腦未解鎖、剛重新啟動，或該裝置授權已失效。請在電腦端解鎖並在 PiuLink 被控端確認授權後重試，必要時重新配對。</string>
     <string name="stream_launch_disconnected">開啟桌面時網路連線中斷。請重新連線後再試。</string>
     <string name="stream_launch_timeout">主機未及時回應啟動請求。</string>
     <string name="stream_launch_tls">無法驗證與主機的安全連線。請檢查配對與主機身分。</string>

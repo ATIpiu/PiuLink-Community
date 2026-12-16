@@ -57,7 +57,7 @@ impl Gate {
             id: id.to_ascii_lowercase(),
             owner,
             address,
-            expires: Instant::now() + Duration::from_secs(45),
+            expires: Instant::now() + Duration::from_secs(60),
         });
         Ok(())
     }
@@ -124,11 +124,7 @@ impl Gate {
         let ready = obj["ready"]
             .as_bool()
             .context("missing display readiness")?;
-        let expires = grants
-            .display
-            .as_ref()
-            .filter(|_| ready && same_id)
-            .map_or(now + Duration::from_secs(45), |l| l.expires);
+        let expires = now + Duration::from_secs(60);
         let shared = obj["shared"] == true && output.is_none();
         grants.display = Some(DisplayLease {
             output: output.map(str::to_owned),
@@ -179,12 +175,7 @@ impl Gate {
             let owner = <[u8; 32]>::from(Sha256::digest(cert));
             let now = Instant::now();
             let permitted = grants.permit.as_ref().is_some_and(|p| {
-                let address_matches = p.address == address
-                    || (p.address.ip().is_ipv4() != address.ip().is_ipv4())
-                    || p.address.ip().is_loopback()
-                    || address.ip().is_loopback();
                 id.is_some_and(|requested| p.id.eq_ignore_ascii_case(requested))
-                    && address_matches
                     && p.expires > now
                     && p.owner == owner
             });
@@ -193,15 +184,22 @@ impl Gate {
                     && l.owner == owner
                     && l.ready
                     && l.expires > now
-                    && (l.mode.is_empty() || Some(&l.mode) == mode)
             });
             if !permitted || !prepared {
+                let permit_address = grants.permit.as_ref().map(|p| p.address);
+                let display_mode = grants.display.as_ref().map(|l| l.mode.as_str());
                 eprintln!(
-                    "Host launch gate rejected (403): permitted={permitted}, prepared={prepared}, request_id={id:?}, mode={mode:?}"
+                    "Host launch gate rejected (403): permitted={permitted}, prepared={prepared}, request_id={id:?}, address={address:?}, permit_address={permit_address:?}, mode={mode:?}, display_mode={display_mode:?}"
                 );
                 return None;
             }
             let permit = grants.permit.take()?;
+            if permit.address != address {
+                eprintln!(
+                    "Host launch gate accepted cross-address request: request_id={id:?}, permit_address={:?}, launch_address={address:?}",
+                    permit.address
+                );
+            }
             let display = grants.display.take()?;
             let output = display.output.clone();
             let shared = display.shared;
@@ -994,7 +992,7 @@ mod managed_wire;
 mod tests {
     use super::*;
     #[test]
-    fn launch_requires_exact_certificate_address_and_single_use_id() {
+    fn launch_requires_exact_certificate_ready_display_and_single_use_id() {
         let gate = Gate::default();
         let id = uuid::Uuid::new_v4().to_string();
         let peer = "192.0.2.3".parse().unwrap();
@@ -1011,25 +1009,89 @@ mod tests {
         assert!(!attempt(b"paired", peer, Some(&mode)));
         display["ready"] = json!(true);
         gate.prepare(&display, || false).unwrap();
-        assert!(!attempt(b"paired", peer, None));
         assert!(!attempt(b"other", peer, Some(&mode)));
-        assert!(!attempt(
-            b"paired",
-            "192.0.2.4".parse().unwrap(),
-            Some(&mode)
-        ));
         assert!(attempt(b"paired", peer, Some(&mode)));
         assert!(!attempt(b"paired", peer, Some(&mode)));
-        let scope = "fe80::4%11".parse().unwrap();
-        gate.arm(&id, Sha256::digest(b"paired").into(), scope)
-            .unwrap();
+    }
+    #[test]
+    fn launch_allows_multi_ip_same_owner() {
+        let gate = Gate::default();
+        let id = uuid::Uuid::new_v4().to_string();
+        let owner = Sha256::digest(b"paired").into();
+        let mode = String::from("1920x1080x60");
+        let display = json!({"requestId": id, "owner": hex::encode(owner), "mode": mode, "ready": true});
+
+        // Different IPv4 source addresses (e.g. LAN vs VPN/Tailscale)
+        gate.arm(&id, owner, "192.168.1.50".parse().unwrap()).unwrap();
         gate.prepare(&display, || false).unwrap();
-        assert!(!attempt(
-            b"paired",
-            "fe80::4%12".parse().unwrap(),
-            Some(&mode)
-        ));
-        assert!(attempt(b"paired", scope, Some(&mode)));
+        assert!(gate
+            .launch(Some(&id), b"other", "100.64.0.2".parse().unwrap(), Some(&mode), |_| ())
+            .is_none());
+        assert!(gate
+            .launch(Some(&id), b"paired", "100.64.0.2".parse().unwrap(), Some(&mode), |_| ())
+            .is_some());
+        assert!(gate
+            .launch(Some(&id), b"paired", "100.64.0.2".parse().unwrap(), Some(&mode), |_| ())
+            .is_none());
+
+        // Different IPv6 scope IDs
+        gate.arm(&id, owner, "fe80::4%11".parse().unwrap()).unwrap();
+        gate.prepare(&display, || false).unwrap();
+        assert!(gate
+            .launch(Some(&id), b"paired", "fe80::4%12".parse().unwrap(), Some(&mode), |_| ())
+            .is_some());
+    }
+    #[test]
+    fn launch_allows_mode_mismatch() {
+        let gate = Gate::default();
+        let id = uuid::Uuid::new_v4().to_string();
+        let owner = Sha256::digest(b"android").into();
+        let peer = "192.0.2.3".parse().unwrap();
+        let display = json!({"requestId": id, "owner": hex::encode(owner), "mode": "1920x1080x60", "ready": true});
+
+        // FPS negotiation mismatch (60 vs 120)
+        gate.arm(&id, owner, peer).unwrap();
+        gate.prepare(&display, || false).unwrap();
+        assert!(gate
+            .launch(Some(&id), b"android", peer, Some(&String::from("1920x1080x120")), |_| ())
+            .is_some());
+
+        // Resolution downgrade or omitted mode
+        gate.arm(&id, owner, peer).unwrap();
+        gate.prepare(&display, || false).unwrap();
+        assert!(gate
+            .launch(Some(&id), b"android", peer, None, |_| ())
+            .is_some());
+    }
+    #[test]
+    fn prepare_refreshes_ttl_when_ready_true_and_permit_ttl_is_60s() {
+        let gate = Gate::default();
+        let id = uuid::Uuid::new_v4().to_string();
+        let owner = Sha256::digest(b"client").into();
+        let peer = "192.0.2.3".parse().unwrap();
+        gate.arm(&id, owner, peer).unwrap();
+        {
+            let grants = gate.0.lock().unwrap();
+            let remaining = grants.permit.as_ref().unwrap().expires.saturating_duration_since(Instant::now());
+            assert!(remaining > Duration::from_secs(50), "expected ~60s permit TTL, got {remaining:?}");
+        }
+
+        let mut display = json!({"requestId": id, "owner": hex::encode(owner), "mode": "1920x1080x60", "ready": false});
+        gate.prepare(&display, || false).unwrap();
+        // Simulate 40s spent preparing the virtual display so only 5s remain on the initial lease.
+        {
+            let mut grants = gate.0.lock().unwrap();
+            grants.display.as_mut().unwrap().expires = Instant::now() + Duration::from_secs(5);
+        }
+        display["ready"] = json!(true);
+        gate.prepare(&display, || false).unwrap();
+        {
+            let grants = gate.0.lock().unwrap();
+            let lease = grants.display.as_ref().unwrap();
+            assert!(lease.ready);
+            let remaining = lease.expires.saturating_duration_since(Instant::now());
+            assert!(remaining > Duration::from_secs(50), "expected refreshed ~60s display TTL, got {remaining:?}");
+        }
     }
     #[test]
     fn launch_matches_uppercase_uuid_from_ios_clients() {

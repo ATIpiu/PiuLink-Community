@@ -5084,7 +5084,7 @@ dependencies = [
 
 [[package]]
 name = "piulink-windows-host"
-version = "0.2.313"
+version = "0.2.315"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

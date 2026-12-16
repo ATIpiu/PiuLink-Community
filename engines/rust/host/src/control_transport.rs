@@ -95,6 +95,23 @@ fn verification(packet: &[u8]) -> bool {
         .is_some_and(|command| command & 0x0f == 3)
 }
 
+pub(crate) fn is_transient_udp_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::Interrupted
+    ) || matches!(
+        error.raw_os_error(),
+        Some(10040 | 10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
+    )
+}
+
 impl Socket for ControlSocket<'_> {
     type Address = SocketAddr;
     type Error = io::Error;
@@ -137,7 +154,7 @@ impl Socket for ControlSocket<'_> {
                 }
                 Ok(size)
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(0),
+            Err(error) if is_transient_udp_error(&error) => Ok(0),
             Err(error) => Err(error),
         }
     }
@@ -159,15 +176,7 @@ impl Socket for ControlSocket<'_> {
                     }
                     return Ok(Some((peer, PacketReceived::Complete(size))));
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::ConnectionRefused
-                            | io::ErrorKind::Interrupted
-                    ) || error.raw_os_error() == Some(10040) =>
-                {
+                Err(error) if is_transient_udp_error(&error) => {
                     return Ok(None);
                 }
                 Err(error) => return Err(error),
@@ -349,5 +358,28 @@ mod tests {
             }
         }
         panic!("Authorized client failed to connect under unauthenticated flood");
+    }
+
+    #[test]
+    fn transient_udp_errors_cover_windows_wsa_codes_and_kinds() {
+        for code in [10040, 10050, 10051, 10052, 10053, 10054, 10055, 10061, 10065] {
+            assert!(is_transient_udp_error(&io::Error::from_raw_os_error(code)));
+        }
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::NetworkDown,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::Interrupted,
+        ] {
+            assert!(is_transient_udp_error(&io::Error::new(kind, "transient")));
+        }
+        assert!(!is_transient_udp_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "fatal"
+        )));
     }
 }

@@ -81,10 +81,18 @@ impl PlaybackHooks for Hooks {
             return Ok(());
         }
         if self.controls.first_presented.load(Ordering::Acquire) {
-            self.report(0.0, true)?;
+            if self.report(0.0, true).is_err() {
+                self.degrade_telemetry();
+            }
             self.first_reported = true;
         } else if self.last_startup_notice.elapsed() >= Duration::from_secs(1) {
-            self.report_pending_presentation()?;
+            if let Err(err) = self.report_pending_presentation() {
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    self.degrade_telemetry();
+                } else {
+                    return Err(err);
+                }
+            }
         }
         Ok(())
     }
@@ -163,12 +171,7 @@ impl PlaybackHooks for Hooks {
             }) {
                 Ok(input) => input,
                 Err(_) => {
-                    if let Some(Ok(mut mic)) = self.controls.microphone.as_ref().map(Mutex::lock) {
-                        mic.state = MicrophoneState::Failed;
-                        mic.detail = "串流控制通道已断开。".into();
-                        unsafe { InvalidateRect(self.window as HWND, null(), 0) };
-                    }
-                    self.telemetry = None;
+                    self.degrade_telemetry();
                     None
                 }
             }
@@ -315,10 +318,14 @@ impl Hooks {
             self.telemetry = Some(Bridge::open(&name)?);
             self.report_pending_presentation()?;
         } else if self.measured.elapsed() >= Duration::from_secs(1) {
-            self.report(
-                f64::from(self.frame_count) / self.measured.elapsed().as_secs_f64(),
-                false,
-            )?;
+            let fps = f64::from(self.frame_count) / self.measured.elapsed().as_secs_f64();
+            if self.first_reported {
+                if self.report(fps, false).is_err() {
+                    self.degrade_telemetry();
+                }
+            } else {
+                self.report(fps, false)?;
+            }
             self.measured = Instant::now();
             self.frame_count = 0;
         }
@@ -340,6 +347,15 @@ impl Hooks {
         self.controls
             .auto_active
             .store(rate.auto_selected, Ordering::Relaxed);
+    }
+
+    fn degrade_telemetry(&mut self) {
+        if let Some(Ok(mut mic)) = self.controls.microphone.as_ref().map(Mutex::lock) {
+            mic.state = MicrophoneState::Failed;
+            mic.detail = "串流控制通道已断开。".into();
+            unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+        }
+        self.telemetry = None;
     }
 
     fn report(&mut self, fps: f64, first: bool) -> io::Result<()> {

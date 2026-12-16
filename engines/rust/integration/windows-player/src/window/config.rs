@@ -124,10 +124,8 @@ impl Config {
         }
         let peer = self.target()?;
         let local = match peer.ip() {
-            IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
-            IpAddr::V6(ip) => {
-                ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local()
-            }
+            IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+            IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
         };
         Ok(SetupRequest {
             peer,

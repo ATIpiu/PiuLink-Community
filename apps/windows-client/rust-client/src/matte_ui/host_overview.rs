@@ -196,24 +196,22 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                         announce(state, "已复制本机邀请链接");
                                     }
                                 } else {
-                                    if !host.has_password {
-                                        prompt_set_host_password_first(state, false);
-                                        return;
-                                    }
-                                    state.write().local_host_busy = true;
                                     let exe = exe_copy.clone();
-                                    let tx = state.read().tx.clone();
-                                    std::thread::spawn(move || {
-                                        let stop = AtomicBool::new(false);
-                                        let result = settings::enable_local_invite(&exe, &stop);
-                                        if let Ok(ref summary) = result {
-                                            if let Some(ref l) = summary.link {
-                                                let _ = copy_text(l);
+                                    run_with_ready_host_password(state, exe.clone(), false, move |mut state| {
+                                        state.write().local_host_busy = true;
+                                        let tx = state.read().tx.clone();
+                                        std::thread::spawn(move || {
+                                            let stop = AtomicBool::new(false);
+                                            let result = settings::enable_local_invite(&exe, &stop);
+                                            if let Ok(ref summary) = result {
+                                                if let Some(ref l) = summary.link {
+                                                    let _ = copy_text(l);
+                                                }
                                             }
-                                        }
-                                        let _ = tx.send(UiEvent::LocalInviteUpdated {
-                                            result,
-                                            notice: "已开启并复制邀请链接",
+                                            let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                                result,
+                                                notice: "已开启并复制邀请链接",
+                                            });
                                         });
                                     });
                                 }
@@ -226,17 +224,22 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                             class: "p-host-pill-glass",
                             "data-act": "bento-qr",
                             onclick: move |_| {
-                                let should_enable = {
+                                let (should_enable, needs_start) = {
                                     let mut st = state.write();
                                     st.invite_copied = false;
                                     st.navigate_to_modal(ModalKind::HostInviteQr);
-                                    let auto_enable = st.local_host.has_password
+                                    let auto_enable = st.local_host.ready
+                                        && st.local_host.has_password
+                                        && st.local_host.link.is_none()
+                                        && !st.local_host_busy;
+                                    let needs_start = !st.local_host.ready
+                                        && st.local_host.installed
                                         && st.local_host.link.is_none()
                                         && !st.local_host_busy;
                                     if auto_enable {
                                         st.local_host_busy = true;
                                     }
-                                    auto_enable
+                                    (auto_enable, needs_start)
                                 };
                                 if should_enable {
                                     let exe = exe_qr.clone();
@@ -248,6 +251,29 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                             result,
                                             notice: "已开启并生成邀请二维码",
                                         });
+                                    });
+                                } else if needs_start {
+                                    let exe = exe_qr.clone();
+                                    run_with_ready_host_password(state, exe.clone(), false, move |mut state| {
+                                        let need_enable = {
+                                            let mut st = state.write();
+                                            let need = st.local_host.link.is_none() && !st.local_host_busy;
+                                            if need {
+                                                st.local_host_busy = true;
+                                            }
+                                            need
+                                        };
+                                        if need_enable {
+                                            let tx = state.read().tx.clone();
+                                            std::thread::spawn(move || {
+                                                let stop = AtomicBool::new(false);
+                                                let result = settings::enable_local_invite(&exe, &stop);
+                                                let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                                    result,
+                                                    notice: "已开启并生成邀请二维码",
+                                                });
+                                            });
+                                        }
                                     });
                                 }
                             },
@@ -269,27 +295,42 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                             checked: service_on,
                                             onchange: move |e| {
                                                 let turn_on = e.checked();
-                                                if turn_on && !host.has_password {
-                                                    prompt_set_host_password_first(state, false);
-                                                    return;
-                                                }
-                                                {
-                                                    let mut st = state.write();
-                                                    st.local_host.enabled = turn_on;
-                                                    st.local_host_busy = true;
-                                                    st.invite_copied = false;
-                                                }
                                                 let exe = exe_toggle.clone();
-                                                let tx = state.read().tx.clone();
-                                                std::thread::spawn(move || {
-                                                    let stop = AtomicBool::new(false);
-                                                    let (result, notice) = if turn_on {
-                                                        (settings::enable_local_invite(&exe, &stop), "已开启被控服务与邀请")
-                                                    } else {
-                                                        (settings::disable_local_invite(&exe, &stop), "已暂停本机邀请服务")
-                                                    };
-                                                    let _ = tx.send(UiEvent::LocalInviteUpdated { result, notice });
-                                                });
+                                                if turn_on {
+                                                    run_with_ready_host_password(state, exe.clone(), false, move |mut state| {
+                                                        {
+                                                            let mut st = state.write();
+                                                            st.local_host.enabled = true;
+                                                            st.local_host_busy = true;
+                                                            st.invite_copied = false;
+                                                        }
+                                                        let tx = state.read().tx.clone();
+                                                        std::thread::spawn(move || {
+                                                            let stop = AtomicBool::new(false);
+                                                            let result = settings::enable_local_invite(&exe, &stop);
+                                                            let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                                                result,
+                                                                notice: "已开启被控服务与邀请",
+                                                            });
+                                                        });
+                                                    });
+                                                } else {
+                                                    {
+                                                        let mut st = state.write();
+                                                        st.local_host.enabled = false;
+                                                        st.local_host_busy = true;
+                                                        st.invite_copied = false;
+                                                    }
+                                                    let tx = state.read().tx.clone();
+                                                    std::thread::spawn(move || {
+                                                        let stop = AtomicBool::new(false);
+                                                        let result = settings::disable_local_invite(&exe, &stop);
+                                                        let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                                            result,
+                                                            notice: "已暂停本机邀请服务",
+                                                        });
+                                                    });
+                                                }
                                             },
                                         }
                                     }
@@ -480,7 +521,6 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                                     let fp_trust = dev.fingerprint.clone();
                                     let fp_act = dev.fingerprint.clone();
                                     let trusted = dev.trusted;
-                                    let has_pwd = host.has_password;
                                     let is_online = dev.trusted && host.active_stream_count > 0;
                                     let status_label = if is_online {
                                         "在线"
@@ -513,20 +553,20 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                                                     "data-act": "bento-device-trust",
                                                     disabled: auth_loading,
                                                     onclick: move |_| {
-                                                        if !trusted && !has_pwd {
-                                                            prompt_set_host_password_first(state, true);
-                                                            return;
-                                                        }
                                                         if !trusted {
-                                                            let mut st = state.write();
-                                                            if st.trust_pwd_target_fp.as_deref() == Some(fp_trust.as_str()) {
-                                                                st.trust_pwd_target_fp = None;
-                                                                st.host_action_pwd_input.zeroize();
-                                                            } else {
-                                                                st.trust_pwd_target_fp = Some(fp_trust.clone());
-                                                                st.host_action_pwd_input.zeroize();
-                                                                st.auth_devices_error.clear();
-                                                            }
+                                                            let exe = state.read().exe_path.clone();
+                                                            let fp = fp_trust.clone();
+                                                            run_with_ready_host_password(state, exe, true, move |mut state| {
+                                                                let mut st = state.write();
+                                                                if st.trust_pwd_target_fp.as_deref() == Some(fp.as_str()) {
+                                                                    st.trust_pwd_target_fp = None;
+                                                                    st.host_action_pwd_input.zeroize();
+                                                                } else {
+                                                                    st.trust_pwd_target_fp = Some(fp);
+                                                                    st.host_action_pwd_input.zeroize();
+                                                                    st.auth_devices_error.clear();
+                                                                }
+                                                            });
                                                             return;
                                                         }
                                                         spawn_change_authorized_device(
@@ -712,29 +752,47 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                                             checked: host.public_enabled,
                                             onchange: move |e| {
                                                 let desired = e.checked();
-                                                if desired && !host.has_password {
-                                                    prompt_set_host_password_first(state, false);
-                                                    return;
-                                                }
-                                                let pwd = effective_host_action_password(&state.read());
-                                                state.write().local_host.public_enabled = desired;
                                                 let exe = exe_p2p.clone();
                                                 let tx = tx_p2p.clone();
-                                                std::thread::spawn(move || {
-                                                    let stop = AtomicBool::new(false);
-                                                    let result = settings::set_local_public(
-                                                        &exe,
-                                                        desired,
-                                                        if pwd.is_empty() { None } else { Some(&pwd) },
-                                                        &stop,
-                                                    );
-                                                    let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                                        kind: HostUpdateKind::Public,
-                                                        result,
-                                                        notice: if desired { "已开启 P2P 直连穿透" } else { "已关闭 P2P 直连穿透" },
-                                                        clear_passwords: false,
+                                                if desired {
+                                                    run_with_ready_host_password(state, exe.clone(), false, move |mut state| {
+                                                        let pwd = effective_host_action_password(&state.read());
+                                                        state.write().local_host.public_enabled = true;
+                                                        std::thread::spawn(move || {
+                                                            let stop = AtomicBool::new(false);
+                                                            let result = settings::set_local_public(
+                                                                &exe,
+                                                                true,
+                                                                if pwd.is_empty() { None } else { Some(&pwd) },
+                                                                &stop,
+                                                            );
+                                                            let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                                                kind: HostUpdateKind::Public,
+                                                                result,
+                                                                notice: "已开启 P2P 直连穿透",
+                                                                clear_passwords: false,
+                                                            });
+                                                        });
                                                     });
-                                                });
+                                                } else {
+                                                    let pwd = effective_host_action_password(&state.read());
+                                                    state.write().local_host.public_enabled = false;
+                                                    std::thread::spawn(move || {
+                                                        let stop = AtomicBool::new(false);
+                                                        let result = settings::set_local_public(
+                                                            &exe,
+                                                            false,
+                                                            if pwd.is_empty() { None } else { Some(&pwd) },
+                                                            &stop,
+                                                        );
+                                                        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                                            kind: HostUpdateKind::Public,
+                                                            result,
+                                                            notice: "已关闭 P2P 直连穿透",
+                                                            clear_passwords: false,
+                                                        });
+                                                    });
+                                                }
                                             },
                                         }
                                     }

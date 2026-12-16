@@ -70,10 +70,21 @@ impl HostRuntimeState {
             root.join("file-transfer.json"),
             root.join("staging"),
         );
-        let cached_vdev = virtual_devices.probe();
-        let cached_ssh = ssh.probe_status();
-        let (ts_health, cached_tailscale_ip) = probe_tailscale();
-        let cached_tailscale_ready = ts_health.state == ComponentState::Ready;
+        let cached_vdev = VirtualDeviceStatus::default();
+        let cached_ssh = SshServerStatus {
+            installed: false,
+            running: false,
+            status: "Not probed".to_string(),
+            username: std::env::var("USERNAME").unwrap_or_default(),
+            port: crate::ssh::DEFAULT_SSH_PORT,
+            authorized_keys_path: root
+                .join("ssh")
+                .join("authorized_keys")
+                .display()
+                .to_string(),
+        };
+        let cached_tailscale_ready = false;
+        let cached_tailscale_ip = None;
         Self {
             config,
             preferences,
@@ -96,6 +107,11 @@ impl HostRuntimeState {
             shutdown_requested,
             open_console_requested: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn probe_tailscale_status() -> (bool, Option<String>) {
+        let (ts_health, ts_ip) = probe_tailscale();
+        (ts_health.state == ComponentState::Ready, ts_ip)
     }
 
     pub fn refresh_probes(&mut self) {

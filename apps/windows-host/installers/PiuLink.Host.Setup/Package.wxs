@@ -63,7 +63,7 @@
     <?endif?>
     <?if $(var.BundleMicrophone) = 1 ?>
     <CustomAction Id="InstallBundledMicrophone" Directory="INSTALLFOLDER"
-                  ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-install-microphone [ProductCode]" Execute="deferred" Impersonate="no" Return="check" />
+                  ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-install-microphone [ProductCode]" Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="RollbackBundledMicrophone" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-rollback-microphone [ProductCode]" Execute="rollback" Impersonate="no" Return="check" />
     <CustomAction Id="CommitBundledMicrophone" Directory="INSTALLFOLDER"
@@ -81,7 +81,7 @@
     </Property>
     <CustomAction Id="InstallBundledVirtualDisplay" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-install-display [ProductCode]"
-                  Execute="deferred" Impersonate="no" Return="check" />
+                  Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="RollbackBundledVirtualDisplay" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-rollback-display [ProductCode]"
                   Execute="rollback" Impersonate="no" Return="check" />
@@ -95,7 +95,7 @@
     <?if $(var.BundleVirtualSpeaker) = 1 ?>
     <CustomAction Id="InstallBundledVirtualSpeaker" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-install-speaker [ProductCode]"
-                  Execute="deferred" Impersonate="no" Return="check" />
+                  Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="RollbackBundledVirtualSpeaker" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-rollback-speaker [ProductCode]"
                   Execute="rollback" Impersonate="no" Return="check" />

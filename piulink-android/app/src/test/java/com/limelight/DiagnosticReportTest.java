@@ -50,6 +50,12 @@ public class DiagnosticReportTest {
                 new java.net.SocketTimeoutException("private details"))));
         assertEquals("dns", DiagnosticReport.connectionReason(new java.net.UnknownHostException("private name")));
         assertEquals("tls", DiagnosticReport.connectionReason(new javax.net.ssl.SSLHandshakeException("private details")));
+        assertEquals("timeout", DiagnosticReport.connectionReason(
+                new javax.net.ssl.SSLException("Read timed out", new java.net.SocketTimeoutException("timeout"))));
+        assertEquals("unreachable", DiagnosticReport.connectionReason(
+                new javax.net.ssl.SSLException("Reset", new java.net.SocketException("Connection reset"))));
+        assertEquals("unreachable", DiagnosticReport.connectionReason(
+                new javax.net.ssl.SSLException("Closed", new java.io.EOFException())));
         assertEquals("unknown", DiagnosticReport.connectionReason(new java.io.IOException("unreachable")));
         assertEquals("unreachable", DiagnosticReport.connectionReason(new java.net.SocketException("Connection reset")));
         assertEquals("rejected", DiagnosticReport.connectionReason(
@@ -92,7 +98,8 @@ public class DiagnosticReportTest {
     @Test public void streamReasonMapsTimeoutAndUnreachableCodes() {
         assertEquals("timeout", DiagnosticReport.streamReason(-508));
         assertEquals("unreachable", DiagnosticReport.streamReason(-501));
-        assertEquals("protocol", DiagnosticReport.streamReason(-1));
+        assertEquals("unreachable", DiagnosticReport.streamReason(-1));
+        assertEquals("protocol", DiagnosticReport.streamReason(-104));
     }
 
     @Test public void playbackReportKeepsOnlyBoundedStateValues() throws Exception {

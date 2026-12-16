@@ -44,7 +44,12 @@ impl DeviceKey {
         }
         let software = provider(MS_KEY_STORAGE_PROVIDER)?;
         if let Some(handle) = open(&software, name).map_err(error)? {
-            return Self::inspect(handle);
+            if let Ok(key) = Self::inspect(handle) {
+                return Ok(key);
+            }
+            if let Ok(Some(stale)) = open(&software, name) {
+                delete_key(stale);
+            }
         }
         if let Some(provider) = &platform {
             if let Ok(handle) = create(provider, name) {
@@ -71,6 +76,14 @@ impl DeviceKey {
         let exportable =
             (export_policy & (NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG)) != 0;
         if group.as_slice() != expected || !matches!(length, 256 | 0) || exportable {
+            crate::settings::record_event_detail(
+                "device_key.invalid",
+                format!(
+                    "group_ok={} length={} export_policy=0x{export_policy:x}",
+                    group.as_slice() == expected,
+                    length,
+                ),
+            );
             return Err("本机设备签名密钥的类型或导出策略不受支持。".into());
         }
         let key = Self(handle);

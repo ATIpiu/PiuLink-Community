@@ -67,12 +67,14 @@ fn percent(part: u64, total: u64) -> Option<f32> {
 }
 
 /// Emits access units from the encrypted GameStream RTP stream. The socket must be
-/// restricted to the authenticated peer. One in-flight frame bounds memory and latency.
+/// restricted to the authenticated peer. A two-frame window absorbs cross-frame UDP
+/// reordering without triggering spurious IDR stalls.
 pub struct VideoReceiver {
     cipher: Option<VideoCipher>,
     version: [i32; 4],
     shard_size: usize,
     frame: Option<Frame>,
+    next_frame: Option<Frame>,
     completed: Option<u32>,
     needs_keyframe: bool,
     bitrate: VideoRateMetrics,
@@ -102,6 +104,7 @@ impl VideoReceiver {
             version,
             shard_size,
             frame: None,
+            next_frame: None,
             completed: None,
             needs_keyframe: true,
             bitrate: VideoRateMetrics::default(),
@@ -115,10 +118,80 @@ impl VideoReceiver {
     }
 
     pub(crate) fn latest_seen_frame(&self) -> Option<u32> {
-        self.frame
+        self.next_frame
             .as_ref()
+            .or(self.frame.as_ref())
             .map(|frame| frame.number)
             .or(self.completed)
+    }
+
+    pub fn pending_frame_number(&self) -> Option<u32> {
+        self.frame.as_ref().map(|frame| frame.number)
+    }
+
+    /// Drains the head frame if it became ready while waiting behind a previous frame.
+    pub fn pop_ready(&mut self) -> Option<ReceiveEvent> {
+        if self
+            .frame
+            .as_mut()
+            .is_some_and(|frame| frame.ready(self.shard_size))
+        {
+            Some(self.emit_head_frame())
+        } else {
+            None
+        }
+    }
+
+    pub fn expire_pending(&mut self) -> bool {
+        if let Some(dropped) = self.frame.take() {
+            self.bitrate_frame(dropped.number, true);
+            self.frame = self.next_frame.take();
+            self.needs_keyframe = true;
+            true
+        } else if let Some(dropped) = self.next_frame.take() {
+            self.bitrate_frame(dropped.number, true);
+            self.needs_keyframe = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn emit_head_frame(&mut self) -> ReceiveEvent {
+        let frame = self
+            .frame
+            .take()
+            .expect("the assembled frame still belongs to the receiver");
+        self.frame = self.next_frame.take();
+        if let Some(previous) = self.completed {
+            if frame.number != previous.wrapping_add(1) {
+                self.needs_keyframe = true;
+            }
+        }
+        self.completed = Some(frame.number);
+        let (source, recovered) = frame.sources_used();
+        self.bitrate.complete_source_shards += source;
+        self.bitrate.recovered_source_shards += recovered;
+        let number = frame.number;
+        let Some(unit) = frame.finish(&self.version, self.legacy_codec) else {
+            self.bitrate_frame(number, true);
+            self.needs_keyframe = true;
+            return ReceiveEvent::NeedKeyframe;
+        };
+        self.bitrate_frame(number, false);
+        if unit.host_latency_100us != 0 {
+            self.bitrate.host_processing_100us += u64::from(unit.host_latency_100us);
+            self.bitrate.host_processing_frames += 1;
+        }
+        if unit.keyframe {
+            self.needs_keyframe = false;
+        }
+        if self.needs_keyframe {
+            ReceiveEvent::NeedKeyframe
+        } else {
+            self.bitrate.assembled_units += 1;
+            ReceiveEvent::Frame(unit)
+        }
     }
 
     fn bitrate_frame(&mut self, number: u32, lost: bool) {
@@ -158,68 +231,86 @@ impl VideoReceiver {
             return ReceiveEvent::Discarded;
         }
         let mut loss = false;
+        let inserted = if self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.number == packet.number)
+        {
+            self.frame.as_mut().unwrap().insert(packet, clear)
+        } else if self
+            .next_frame
+            .as_ref()
+            .is_some_and(|frame| frame.number == packet.number)
+        {
+            self.next_frame.as_mut().unwrap().insert(packet, clear)
+        } else {
+            match (self.frame.as_ref(), self.next_frame.as_ref()) {
+                (None, _) => {
+                    if let Some(previous) = self.completed {
+                        let gap = packet.number.wrapping_sub(previous);
+                        if gap > 2 {
+                            self.needs_keyframe = true;
+                            loss = true;
+                        }
+                    }
+                    let mut frame = Frame::new(&packet);
+                    let ok = frame.insert(packet, clear);
+                    self.frame = Some(frame);
+                    ok
+                }
+                (Some(cur), None) => {
+                    if ahead(packet.number, cur.number) {
+                        let mut next = Frame::new(&packet);
+                        let ok = next.insert(packet, clear);
+                        self.next_frame = Some(next);
+                        ok
+                    } else {
+                        // Out-of-order earlier frame arrived while a newer frame is buffered.
+                        let mut older = Frame::new(&packet);
+                        let ok = older.insert(packet, clear);
+                        self.next_frame = self.frame.take();
+                        self.frame = Some(older);
+                        ok
+                    }
+                }
+                (Some(cur), Some(nxt)) => {
+                    if ahead(cur.number, packet.number) {
+                        return ReceiveEvent::Discarded;
+                    }
+                    let dropped_number = cur.number;
+                    let next_is_ahead = ahead(nxt.number, packet.number);
+                    self.bitrate_frame(dropped_number, true);
+                    self.needs_keyframe = true;
+                    loss = true;
+                    if next_is_ahead {
+                        let mut mid = Frame::new(&packet);
+                        let ok = mid.insert(packet, clear);
+                        self.frame = Some(mid);
+                        ok
+                    } else {
+                        let mut newest = Frame::new(&packet);
+                        let ok = newest.insert(packet, clear);
+                        self.frame = self.next_frame.take();
+                        self.next_frame = Some(newest);
+                        ok
+                    }
+                }
+            }
+        };
+        if !inserted {
+            return ReceiveEvent::Discarded;
+        }
         if self
             .frame
-            .as_ref()
-            .is_some_and(|frame| ahead(frame.number, packet.number))
+            .as_mut()
+            .is_some_and(|frame| frame.ready(self.shard_size))
         {
-            return ReceiveEvent::Discarded;
+            return self.emit_head_frame();
         }
-        if let Some(number) = self
-            .frame
-            .as_ref()
-            .map(|frame| frame.number)
-            .filter(|number| *number != packet.number)
-        {
-            self.bitrate_frame(number, true);
-            self.frame = None;
-            self.needs_keyframe = true;
-            loss = true;
-        }
-        if let Some(previous) = self.completed {
-            if self.frame.is_none() && packet.number != previous.wrapping_add(1) {
-                self.needs_keyframe = true;
-                loss = true;
-            }
-        }
-        let frame = self.frame.get_or_insert_with(|| Frame::new(&packet));
-        if !frame.insert(packet, clear) {
-            return ReceiveEvent::Discarded;
-        }
-        if !frame.ready(self.shard_size) {
-            return if loss {
-                ReceiveEvent::NeedKeyframe
-            } else {
-                ReceiveEvent::Pending
-            };
-        }
-        let frame = self
-            .frame
-            .take()
-            .expect("the assembled frame still belongs to the receiver");
-        self.completed = Some(frame.number);
-        let (source, recovered) = frame.sources_used();
-        self.bitrate.complete_source_shards += source;
-        self.bitrate.recovered_source_shards += recovered;
-        let number = frame.number;
-        let Some(unit) = frame.finish(&self.version, self.legacy_codec) else {
-            self.bitrate_frame(number, true);
-            self.needs_keyframe = true;
-            return ReceiveEvent::NeedKeyframe;
-        };
-        self.bitrate_frame(number, false);
-        if unit.host_latency_100us != 0 {
-            self.bitrate.host_processing_100us += u64::from(unit.host_latency_100us);
-            self.bitrate.host_processing_frames += 1;
-        }
-        if unit.keyframe {
-            self.needs_keyframe = false;
-        }
-        if self.needs_keyframe {
+        if loss {
             ReceiveEvent::NeedKeyframe
         } else {
-            self.bitrate.assembled_units += 1;
-            ReceiveEvent::Frame(unit)
+            ReceiveEvent::Pending
         }
     }
 }

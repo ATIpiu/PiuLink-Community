@@ -135,10 +135,17 @@ public final class P2pKeepAliveService extends Service {
         Intent open = getPackageManager().getLaunchIntentForPackage(getPackageName());
         if (open != null) notification.setContentIntent(PendingIntent.getActivity(this, 0, open,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
-        } else {
-            startForeground(NOTIFICATION_ID, notification.build());
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            } else {
+                startForeground(NOTIFICATION_ID, notification.build());
+            }
+        } catch (IllegalStateException | SecurityException unavailable) {
+            requested.set(false);
+            LimeLog.warning("Could not promote the P2P keepalive service to foreground: " + unavailable.getClass().getSimpleName());
+            stopSelfResult(startId);
+            return START_NOT_STICKY;
         }
         if (intent != null && DISCONNECT.equals(intent.getAction())) {
             new Thread(DirectInviteTunnel::disconnectRetainedPaths, "PiuLink disconnect peers").start();

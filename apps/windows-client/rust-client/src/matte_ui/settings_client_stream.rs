@@ -7,6 +7,24 @@ use super::modals_info::*;
 use super::state::*;
 use super::types::*;
 
+const AUTO_SELECT_SENTINEL: &str = "__auto__";
+
+fn select_value(value: &str) -> &str {
+    if value.is_empty() {
+        AUTO_SELECT_SENTINEL
+    } else {
+        value
+    }
+}
+
+fn from_select_value(value: String) -> String {
+    if value == AUTO_SELECT_SENTINEL {
+        String::new()
+    } else {
+        value
+    }
+}
+
 pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
     let dev = s.selected_device().cloned();
@@ -433,14 +451,14 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                             span { "主机麦克风接收方式" }
                             select {
                                 class: "p-field",
-                                value: stgs.extras.microphone_backend.clone(),
+                                value: "{select_value(&stgs.extras.microphone_backend)}",
                                 onchange: move |e| {
-                                    state.write().draft_settings.extras.microphone_backend = e.value();
+                                    state.write().draft_settings.extras.microphone_backend = from_select_value(e.value());
                                     persist_draft_settings(state);
                                 },
-                                option { value: "", "由主机选择" }
-                                option { value: "wasapi", "Windows 虚拟音频（WASAPI）" }
-                                option { value: "usbip", "USB/IP 虚拟麦克风（需在会话中手动开启）" }
+                                option { value: AUTO_SELECT_SENTINEL, selected: stgs.extras.microphone_backend.is_empty(), "由主机选择" }
+                                option { value: "wasapi", selected: stgs.extras.microphone_backend == "wasapi", "Windows 虚拟音频（WASAPI）" }
+                                option { value: "usbip", selected: stgs.extras.microphone_backend == "usbip", "USB/IP 虚拟麦克风（需在会话中手动开启）" }
                             }
                         }
                         label { class: "p-setting-row",
@@ -463,14 +481,14 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                                 span { "主机模拟手柄类型" }
                                 select {
                                     class: "p-field",
-                                    value: selected_gamepad.clone(),
+                                    value: "{select_value(&selected_gamepad)}",
                                     onchange: move |e| {
-                                        state.write().draft_settings.extras.host_gamepad = e.value();
+                                        state.write().draft_settings.extras.host_gamepad = from_select_value(e.value());
                                         persist_draft_settings(state);
                                     },
-                                    option { value: "", "沿用主机设置" }
+                                    option { value: AUTO_SELECT_SENTINEL, selected: selected_gamepad.is_empty(), "沿用主机设置" }
                                     for mode in gamepad_modes {
-                                        option { value: mode, {match mode { "x360" => "Xbox 360", "ds4" => "DualShock 4", "ds5" => "DualSense（USB/IP）", _ => "自动识别" }} }
+                                        option { value: mode, selected: selected_gamepad == mode, {match mode { "x360" => "Xbox 360", "ds4" => "DualShock 4", "ds5" => "DualSense（USB/IP）", _ => "自动识别" }} }
                                     }
                                 }
                             }

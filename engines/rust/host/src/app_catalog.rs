@@ -160,6 +160,7 @@ pub struct Catalog {
     pub sinks: crate::engine_config::AudioSinks,
     pub input: crate::input::Settings,
     pub video: crate::engine_config::VideoSettings,
+    video_cache: Mutex<(Vec<u8>, Arc<crate::engine_config::VideoSettings>)>,
     cached: Mutex<(Vec<u8>, Arc<Vec<Application>>)>,
 }
 
@@ -208,8 +209,27 @@ impl Catalog {
             nvidia_global_dxgi: crate::engine_config::enabled(&settings, "nvenc_opengl_vulkan_on_dxgi"),
             locale: crate::engine_config::locale(&settings),
             video: crate::engine_config::VideoSettings::read(&settings),
+            video_cache: Mutex::new((
+                settings.as_bytes().to_vec(),
+                Arc::new(crate::engine_config::VideoSettings::read(&settings)),
+            )),
             cached: Mutex::default(),
         })
+    }
+
+    pub fn current_video(&self) -> Arc<crate::engine_config::VideoSettings> {
+        let mut cached = self.video_cache.lock().unwrap();
+        let config_path = self.path.with_file_name("sunshine.conf");
+        let data = match fs::read(&config_path) {
+            Ok(data) => data,
+            Err(_) => return Arc::clone(&cached.1),
+        };
+        if data != cached.0 {
+            let text = String::from_utf8_lossy(&data);
+            cached.1 = Arc::new(crate::engine_config::VideoSettings::read(&text));
+            cached.0 = data;
+        }
+        Arc::clone(&cached.1)
     }
 
     pub fn configuration(&self) -> Result<Value> {
@@ -238,6 +258,7 @@ impl Catalog {
         file.write_all(settings.as_bytes())?;
         file.as_file().sync_all()?;
         file.persist(profile.join("sunshine.conf"))?;
+        *self.video_cache.lock().unwrap() = (settings.as_bytes().to_vec(), Arc::new(video));
         Ok(())
     }
 
@@ -603,5 +624,25 @@ mod tests {
             .plan
             .prep
             .is_empty());
+    }
+
+    #[test]
+    fn current_video_reloads_when_sunshine_conf_changes_on_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = temp.path().join("engine");
+        let profile = temp.path().join("profile");
+        fs::create_dir_all(&engine).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        let conf = profile.join("sunshine.conf");
+        fs::write(&conf, "capture = 自动 (推荐)\nencoder = nvenc\n").unwrap();
+        let catalog = Catalog::open(&profile, engine, false).unwrap();
+        let initial = catalog.current_video();
+        assert_eq!(initial.capture, None);
+        assert_eq!(initial.encoder.as_deref(), Some("nvenc"));
+
+        fs::write(&conf, "capture = ddx\nencoder = software\n").unwrap();
+        let reloaded = catalog.current_video();
+        assert_eq!(reloaded.capture.as_deref(), Some("ddx"));
+        assert_eq!(reloaded.encoder.as_deref(), Some("software"));
     }
 }

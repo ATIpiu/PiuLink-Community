@@ -2003,7 +2003,8 @@ public final class MonitorSelection {
                     .putBoolean(key(baseDisplayProfile(host)) + PREFER_SUPER_SCREEN_SUFFIX,
                             display.virtual && exclusive)
                     .apply();
-            selected.accept(display.captureIndex, width, height, fps, preparedId);
+            int effectiveFps = fps > 0 ? fps : (exclusive && width > 0 ? 60 : 0);
+            selected.accept(display.captureIndex, width, height, effectiveFps, preparedId);
         }
     }
 

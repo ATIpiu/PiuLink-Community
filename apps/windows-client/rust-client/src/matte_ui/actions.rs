@@ -461,3 +461,101 @@ pub(super) fn prompt_status_text(status: &str) -> String {
         _ => "正在等待主机确认…".to_string(),
     }
 }
+
+/// Ensures the local `PiuLink.Host.exe` is ready and has a password before invoking `on_ready`.
+///
+/// If `!local_host.ready`, auto-spawns `PiuLink.Host.exe --silent` and polls
+/// `query_local_access_summary` until ready (up to 5 s) before deciding whether to
+/// prompt for a host password or proceed. Never falsely prompts for a password while
+/// Host is still starting or unreachable.
+pub(super) fn run_with_ready_host_password<F>(
+    mut state: Signal<MatteUiState>,
+    exe: std::path::PathBuf,
+    for_device_trust: bool,
+    on_ready: F,
+) where
+    F: FnOnce(Signal<MatteUiState>) + 'static,
+{
+    let (ready, has_password) = {
+        let st = state.read();
+        (st.local_host.ready, st.local_host.has_password)
+    };
+    if ready {
+        if !has_password {
+            prompt_set_host_password_first(state, for_device_trust);
+            return;
+        }
+        on_ready(state);
+        return;
+    }
+
+    if let Some(host_exe) = host_executable(&exe).filter(|p| p.is_file()) {
+        let mut cmd = std::process::Command::new(&host_exe);
+        if let Some(parent) = host_exe.parent() {
+            cmd.current_dir(parent);
+        }
+        let _ = cmd.arg("--silent").spawn();
+    }
+    announce(state, "正在启动本机被控服务…");
+    {
+        let mut st = state.write();
+        st.local_host_busy = true;
+        st.invite_copied = false;
+        st.local_host_error.clear();
+        if for_device_trust {
+            st.auth_devices_error.clear();
+        }
+    }
+    spawn(async move {
+        let exe_poll = exe.clone();
+        let summary = tokio::task::spawn_blocking(move || {
+            let stop = AtomicBool::new(false);
+            for _ in 0..20 {
+                if let settings::LocalHostPoll::Ready(info) =
+                    settings::query_local_access_summary(&exe_poll, &stop)
+                {
+                    return Some(info);
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(info) = summary {
+            let has_password = info.has_password;
+            {
+                let mut st = state.write();
+                st.local_host = info;
+                st.local_host_busy = false;
+            }
+            if !has_password {
+                prompt_set_host_password_first(state, for_device_trust);
+                return;
+            }
+            on_ready(state);
+        } else {
+            let msg = {
+                let mut st = state.write();
+                st.local_host_busy = false;
+                st.public_toggle_rev = st.public_toggle_rev.saturating_add(1);
+                let msg = match current_ui_locale(&st) {
+                    Locale::ZhCn => {
+                        "本机被控服务尚未就绪，请稍候重试或检查 Host 服务状态。".to_string()
+                    }
+                    Locale::EnUs => {
+                        "Local Host service is not ready yet. Please try again shortly.".to_string()
+                    }
+                };
+                st.local_host_error = msg.clone();
+                if for_device_trust {
+                    st.auth_devices_error = msg.clone();
+                }
+                msg
+            };
+            announce(state, msg);
+        }
+    });
+}

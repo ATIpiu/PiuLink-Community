@@ -215,6 +215,27 @@ pub(super) fn io_error(error: io::Error) -> String {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "等待 Host 响应超时。".into(),
         io::ErrorKind::ConnectionRefused => "Host 拒绝了连接，请确认对方已开启 PiuLink。".into(),
         io::ErrorKind::UnexpectedEof => "Host 提前关闭了连接。".into(),
+        io::ErrorKind::InvalidData => {
+            let detail = error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                .map(|tls| format!("{tls:?}"))
+                .unwrap_or_else(|| error.to_string());
+            crate::settings::record_event_detail("connect.tls", format!("invalid data: {detail}"));
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("certificate") || lower.contains("invalidcertificate") {
+                "Host TLS 证书校验失败，请重新配对或确认目标设备无误。".into()
+            } else if lower.contains("alertreceived") || lower.contains("handshake") {
+                "Host 拒绝了 TLS 握手或客户端认证，请检查配对状态后重试。".into()
+            } else if lower.contains("corruptmessage")
+                || lower.contains("inappropriate")
+                || lower.contains("invalidmessage")
+            {
+                "目标端口返回的不是有效的 TLS 数据，请确认连接地址与端口正确。".into()
+            } else {
+                format!("无法连接 Host（TLS 握手或数据无效：{detail}）。")
+            }
+        }
         _ => format!("无法连接 Host（{}）。", error.kind()),
     }
 }
@@ -474,5 +495,20 @@ mod tests {
         // Four addresses split the 5s budget without starving later addresses.
         let four_first = attempt_deadline(now, overall, 4);
         assert_eq!(four_first.duration_since(now), Duration::from_millis(1250));
+    }
+
+    #[test]
+    fn io_error_surfaces_rustls_invalid_data_details() {
+        let cert_err = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature),
+        );
+        assert!(io_error(cert_err).contains("证书校验失败"));
+
+        let corrupt_err = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType),
+        );
+        assert!(io_error(corrupt_err).contains("不是有效的 TLS 数据"));
     }
 }

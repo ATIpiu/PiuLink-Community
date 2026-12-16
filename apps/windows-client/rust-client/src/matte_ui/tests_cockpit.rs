@@ -424,6 +424,85 @@ use super::tests_helpers::*;
     }
 
     #[test]
+    fn not_ready_host_starts_service_instead_of_prompting_password_loop() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        #[derive(Props, Clone)]
+        struct NotReadyProps {
+            init: Arc<Mutex<Option<MatteUiState>>>,
+            probe: Arc<Mutex<Option<Signal<MatteUiState>>>>,
+        }
+        impl PartialEq for NotReadyProps {
+            fn eq(&self, _: &Self) -> bool {
+                true
+            }
+        }
+        #[component]
+        fn NotReadyHarness(props: NotReadyProps) -> Element {
+            let state = use_signal(move || props.init.lock().unwrap().take().unwrap());
+            *props.probe.lock().unwrap() = Some(state);
+            rsx! {
+                div {
+                    InWindowSettingsCockpit { state }
+                }
+            }
+        }
+
+        let (mut s, _rx) = populated_state();
+        s.local_host.ready = false;
+        s.local_host.has_password = false;
+        s.local_host.enabled = false;
+        s.local_host.link = None;
+        s.navigate_to_modal(ModalKind::Settings);
+        s.set_settings_scope(SettingsScope::Host);
+
+        let probe: Arc<Mutex<Option<Signal<MatteUiState>>>> = Arc::new(Mutex::new(None));
+        let mut dom = VirtualDom::new_with_props(
+            NotReadyHarness,
+            NotReadyProps {
+                init: Arc::new(Mutex::new(Some(s))),
+                probe: probe.clone(),
+            },
+        );
+        let mut collector = MutationAttrCollector::default();
+        dom.rebuild(&mut collector);
+
+        let copy_id = *collector
+            .act_element_ids
+            .get("bento-copy-invite")
+            .expect("bento-copy-invite element id");
+        let click = dioxus::dioxus_core::Event::new(
+            std::rc::Rc::new(dioxus::html::PlatformEventData::new(Box::new(
+                dioxus::html::SerializedMouseData::default(),
+            ))) as std::rc::Rc<dyn std::any::Any>,
+            true,
+        );
+        dom.runtime().handle_event("click", click, copy_id);
+        let _ = dom.render_immediate_to_vec();
+
+        dom.runtime().on_scope(dioxus::dioxus_core::ScopeId::ROOT, || {
+            let sig = probe.lock().unwrap().expect("signal captured");
+            let st = sig.read();
+            assert_ne!(
+                st.modal,
+                ModalKind::HostPassword,
+                "must NOT prompt for host password before Host is ready"
+            );
+            assert!(
+                !st.local_host_error.contains("请先设置本机访问密码"),
+                "must NOT show missing-password error when !host.ready"
+            );
+            assert!(
+                st.local_host_busy,
+                "must mark local_host_busy while auto-starting Host and polling"
+            );
+        });
+    }
+
+    #[test]
     fn localize_host_error_translates_all_backend_errors() {
         let cases = [
             "Host password is required for this operation.",

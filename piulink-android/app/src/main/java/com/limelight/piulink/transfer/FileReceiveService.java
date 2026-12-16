@@ -59,8 +59,15 @@ public final class FileReceiveService extends Service {
         if (Build.VERSION.SDK_INT >= 26)
             notifications().createNotificationChannel(new NotificationChannel(CHANNEL, "文件传输", NotificationManager.IMPORTANCE_LOW));
         Notification starting = notification(getString(R.string.file_receiver_starting));
-        if (Build.VERSION.SDK_INT >= 29) startForeground(PORT, starting, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
-        else startForeground(PORT, starting);
+        try {
+            if (Build.VERSION.SDK_INT >= 29) startForeground(PORT, starting, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            else startForeground(PORT, starting);
+        } catch (IllegalStateException | SecurityException unavailable) {
+            stopping = true;
+            LimeLog.warning("Could not promote the file receiver to foreground: " + unavailable.getClass().getSimpleName());
+            stopSelf();
+            return;
+        }
         android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager)getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         if (wifi != null) {
             wifiLock = wifi.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "PiuLink:FileReceiver");
@@ -133,10 +140,14 @@ public final class FileReceiveService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
+        if (stopping) {
+            stopSelfResult(id);
+            return START_NOT_STICKY;
+        }
         // Re-pairing with the existing token is silent and updates the Host's saved peer
         // address. This is required after Wi-Fi, DHCP, or Tailscale changes.
         if (listener != null) FileTransferClient.refreshKnownPairings(this);
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
     @Override public IBinder onBind(Intent intent) { return null; }
 

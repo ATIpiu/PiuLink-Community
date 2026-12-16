@@ -124,7 +124,8 @@ public class ServerHelper {
             }
             Intent intent = createStartIntent(parent, app, computer, managerBinder, width, height);
             intent.putExtra(Game.EXTRA_SUPER_SCREEN, superScreen);
-            if (fps > 0) intent.putExtra(Game.EXTRA_STREAM_FPS, fps);
+            int effectiveFps = fps > 0 ? fps : (superScreen && width > 0 ? 60 : 0);
+            if (effectiveFps > 0) intent.putExtra(Game.EXTRA_STREAM_FPS, effectiveFps);
             intent.putExtra(Game.EXTRA_DISPLAY_PREPARATION, requestId);
             try { launch.accept(intent); }
             catch (RuntimeException error) {

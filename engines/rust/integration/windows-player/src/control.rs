@@ -297,7 +297,7 @@ impl Control {
         self.host
             .peer_mut(self.peer)
             .send(wire_channel, &packet)
-            .map_err(io::Error::other)
+            .map_err(|err| io::Error::new(io::ErrorKind::ConnectionAborted, err))
     }
 
     pub(crate) fn send_extension(&mut self, body: &[u8]) -> io::Result<()> {
@@ -316,7 +316,7 @@ impl Control {
         self.host
             .peer_mut(self.peer)
             .send(0, &packet)
-            .map_err(io::Error::other)
+            .map_err(|err| io::Error::new(io::ErrorKind::ConnectionAborted, err))
     }
 
     fn send_encrypted(&mut self, kind: u16, body: &[u8], channel: u8) -> io::Result<()> {
@@ -484,10 +484,16 @@ pub(crate) fn is_transient_udp_error(error: &io::Error) -> bool {
         io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionRefused
             | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
             | io::ErrorKind::WouldBlock
             | io::ErrorKind::TimedOut
             | io::ErrorKind::Interrupted
-    ) || matches!(error.raw_os_error(), Some(10054 | 10061))
+    ) || matches!(
+        error.raw_os_error(),
+        Some(10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
+    )
 }
 
 pub(crate) fn wildcard(peer: SocketAddr) -> (IpAddr, u16) {
@@ -505,8 +511,21 @@ mod udp_error_tests {
 
     #[test]
     fn transient_udp_errors_cover_windows_icmp_connreset_and_refused() {
-        assert!(is_transient_udp_error(&io::Error::from_raw_os_error(10054)));
-        assert!(is_transient_udp_error(&io::Error::from_raw_os_error(10061)));
+        for code in [10050, 10051, 10052, 10053, 10054, 10055, 10061, 10065] {
+            assert!(is_transient_udp_error(&io::Error::from_raw_os_error(code)));
+        }
+        assert!(is_transient_udp_error(&io::Error::new(
+            io::ErrorKind::NetworkDown,
+            "network down"
+        )));
+        assert!(is_transient_udp_error(&io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "network unreachable"
+        )));
+        assert!(is_transient_udp_error(&io::Error::new(
+            io::ErrorKind::HostUnreachable,
+            "host unreachable"
+        )));
         assert!(is_transient_udp_error(&io::Error::new(
             io::ErrorKind::ConnectionReset,
             "reset"

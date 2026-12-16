@@ -153,7 +153,7 @@ mod tests {
         );
         assert_eq!(
             VideoSettings::read("nvenc_twopass=unknown\nnvenc_split_encode=unknown").encoder_options.nvenc,
-            NvencOptions { preset: None, multipass: Some("quarter_res"), split: Some("driver_decides") }
+            NvencOptions { preset: None, multipass: None, split: None }
         );
     }
 
@@ -318,7 +318,10 @@ fn optional_bool(config: &str, key: &str) -> Option<bool> {
 
 fn named_option(config: &str, key: &str, names: &[&'static str]) -> Option<&'static str> {
     let value = option(config, key)?;
-    names.iter().copied().find(|name| *name == value)
+    names
+        .iter()
+        .copied()
+        .find(|name| name.eq_ignore_ascii_case(&value))
 }
 
 fn svtav1_preset(name: Option<&str>) -> &'static str {
@@ -404,16 +407,16 @@ impl NvencOptions {
             preset: option(config, "nvenc_preset")
                 .and_then(|value| value.parse().ok())
                 .filter(|value| (1..=7).contains(value)),
-            multipass: option(config, "nvenc_twopass").as_deref().map(|value| match value {
-                "disabled" => "disabled",
-                "full_res" => "full_res",
-                _ => "quarter_res",
-            }),
-            split: option(config, "nvenc_split_encode").as_deref().map(|value| match value {
-                "disabled" => "disabled",
-                "enabled" => "enabled",
-                _ => "driver_decides",
-            }),
+            multipass: named_option(
+                config,
+                "nvenc_twopass",
+                &["disabled", "quarter_res", "full_res"],
+            ),
+            split: named_option(
+                config,
+                "nvenc_split_encode",
+                &["driver_decides", "enabled", "disabled"],
+            ),
         }
     }
 }
@@ -426,7 +429,23 @@ impl VideoSettings {
                 .filter(|value| (0..=3).contains(value))
                 .unwrap_or(0)
         };
-        let encoder = option(config, "encoder");
+        let capture = match named_option(config, "capture", &["wgc", "ddx"]) {
+            Some(valid) => Some(valid.to_owned()),
+            None => {
+                if let Some(raw) = option(config, "capture") {
+                    eprintln!(
+                        "Warning: ignoring unrecognized capture option {raw:?} in sunshine.conf; falling back to auto"
+                    );
+                }
+                None
+            }
+        };
+        let encoder = named_option(
+            config,
+            "encoder",
+            &["nvenc", "amdvce", "quicksync", "software"],
+        )
+        .map(str::to_owned);
         let av1 = mode("av1_mode");
         // Keep automatic fallback off the CPU AV1 encoder. An explicit AV1
         // mode with the software backend opts into this experimental path.
@@ -443,7 +462,7 @@ impl VideoSettings {
             )
         });
         Self {
-            capture: option(config, "capture"),
+            capture,
             adapter: option(config, "adapter_name"),
             encoder,
             output: option(config, "output_name"),
@@ -526,6 +545,25 @@ mod display_config_tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn unrecognized_localized_video_options_fall_back_to_auto() {
+        let settings = VideoSettings::read(
+            "capture = 自动 (推荐)\nencoder = 自动检测\nnvenc_twopass = 自动\nnvenc_split_encode = 自动\n",
+        );
+        assert_eq!(settings.capture, None);
+        assert_eq!(settings.encoder, None);
+        assert_eq!(settings.encoder_options.nvenc.multipass, None);
+        assert_eq!(settings.encoder_options.nvenc.split, None);
+
+        let valid = VideoSettings::read(
+            "capture = WGC\nencoder = nvenc\nnvenc_twopass = full_res\nnvenc_split_encode = enabled\n",
+        );
+        assert_eq!(valid.capture.as_deref(), Some("wgc"));
+        assert_eq!(valid.encoder.as_deref(), Some("nvenc"));
+        assert_eq!(valid.encoder_options.nvenc.multipass, Some("full_res"));
+        assert_eq!(valid.encoder_options.nvenc.split, Some("enabled"));
     }
 }
 

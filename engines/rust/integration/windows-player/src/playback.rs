@@ -21,7 +21,9 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(20);
 const MEDIA_POLL: Duration = Duration::from_millis(1);
 const MEDIA_PING: Duration = Duration::from_millis(500);
-const RETRY_IDR: Duration = Duration::from_millis(650);
+const RETRY_IDR: Duration = Duration::from_millis(250);
+const IDR_DEBOUNCE: Duration = Duration::from_millis(120);
+const PENDING_FRAME_TIMEOUT: Duration = Duration::from_millis(120);
 const RATE_SAMPLE: Duration = Duration::from_secs(1);
 const HDR_STATUS: u16 = 0x010e;
 
@@ -197,7 +199,9 @@ pub fn play(
                 let mut rate_sample = started;
                 let mut decode_duration = Duration::ZERO;
                 let mut decode_count = 0u32;
+                let mut consecutive_decode_errors = 0u32;
                 let mut needs_idr = true;
+                let mut pending_frame: Option<(u32, Instant)> = None;
                 let mut clock = Timeline::default();
                 let mut video_data = [0; 4096];
                 while !worker_stopped.load(Ordering::Acquire) && !local_stop.load(Ordering::Acquire)
@@ -221,6 +225,22 @@ pub fn play(
                         let _ = video_tx.send(VideoEvent::NeedKeyframe);
                         last_idr = Instant::now();
                     }
+                    match (pending_frame, receiver.pending_frame_number()) {
+                        (Some((num, since)), Some(cur)) if num == cur => {
+                            if since.elapsed() >= PENDING_FRAME_TIMEOUT && receiver.expire_pending()
+                            {
+                                needs_idr = true;
+                                if last_idr.elapsed() >= IDR_DEBOUNCE {
+                                    let _ = video_tx.send(VideoEvent::NeedKeyframe);
+                                    last_idr = Instant::now();
+                                }
+                                pending_frame =
+                                    receiver.pending_frame_number().map(|n| (n, Instant::now()));
+                            }
+                        }
+                        (_, Some(cur)) => pending_frame = Some((cur, Instant::now())),
+                        (_, None) => pending_frame = None,
+                    }
                     if let Some(first_size) = video.receive(&mut video_data)? {
                         video.set_burst_nonblocking(true)?;
                         let mut first = Some(first_size);
@@ -242,91 +262,161 @@ pub fn play(
                                     }
                                 },
                             };
-                            let event = receiver.push(&mut video_data[..size]);
-                            let complete = match &event {
-                                ReceiveEvent::Frame(unit) => Some(unit.number),
-                                _ => None,
-                            };
-                            let _ = video_tx.send(VideoEvent::Observe {
-                                latest_seen: receiver.latest_seen_frame(),
-                                complete,
-                            });
-                            match event {
-                                ReceiveEvent::Frame(unit) if unit.keyframe || !needs_idr => {
-                                    if unit.keyframe {
-                                        needs_idr = false;
-                                    }
-                                    let timestamp = clock.sample(unit.timestamp_90khz);
-                                    let decode_started = Instant::now();
-                                    let decoded = match decoder.push(&unit.bytes, timestamp) {
-                                        Ok(decoded) => {
-                                            decode_duration += decode_started.elapsed();
-                                            decode_count += 1;
-                                            decoded
+                            let mut next_event = Some(receiver.push(&mut video_data[..size]));
+                            while let Some(event) = next_event.take() {
+                                let complete = match &event {
+                                    ReceiveEvent::Frame(unit) => Some(unit.number),
+                                    _ => None,
+                                };
+                                let _ = video_tx.send(VideoEvent::Observe {
+                                    latest_seen: receiver.latest_seen_frame(),
+                                    complete,
+                                });
+                                match event {
+                                    ReceiveEvent::Frame(unit) if unit.keyframe || !needs_idr => {
+                                        if unit.keyframe {
+                                            needs_idr = false;
                                         }
-                                        Err(error)
-                                            if profile.packed_444().is_some()
-                                                && error.code()
-                                                    == windows::Win32::Media::MediaFoundation::MF_E_UNSUPPORTED_FORMAT =>
-                                        {
-                                            burst_err = Some(io::Error::new(
-                                                io::ErrorKind::Unsupported,
-                                                error,
-                                            ));
-                                            break;
-                                        }
-                                        Err(error)
-                                            if decoder.is_native_d3d11va()
-                                                && is_dxgi_device_lost_hresult(error.code()) =>
-                                        {
-                                            needs_idr = true;
-                                            let _ = video_tx.send(VideoEvent::NeedKeyframe);
-                                            last_idr = Instant::now();
-                                            DecodedFrames::None
-                                        }
-                                        Err(error) if decoder.uses_d3d11() => {
-                                            let device_lost =
-                                                is_dxgi_device_lost_hresult(error.code());
-                                            match recover_mf_d3d11_decoder(
-                                                device_lost,
-                                                || SessionDecoder::open(profile, request, true),
-                                                || SessionDecoder::open(profile, request, false),
-                                            ) {
-                                                Ok(replacement) => {
-                                                    decoder = replacement;
+                                        let timestamp = clock.sample(unit.timestamp_90khz);
+                                        let decode_started = Instant::now();
+                                        let decoded = match decoder.push(&unit.bytes, timestamp) {
+                                            Ok(decoded) => {
+                                                consecutive_decode_errors = 0;
+                                                decode_duration += decode_started.elapsed();
+                                                decode_count += 1;
+                                                decoded
+                                            }
+                                            Err(error)
+                                                if profile.packed_444().is_some()
+                                                    && error.code()
+                                                        == windows::Win32::Media::MediaFoundation::MF_E_UNSUPPORTED_FORMAT =>
+                                            {
+                                                burst_err = Some(io::Error::new(
+                                                    io::ErrorKind::Unsupported,
+                                                    error,
+                                                ));
+                                                break;
+                                            }
+                                            Err(error)
+                                                if decoder.is_native_d3d11va()
+                                                    && is_dxgi_device_lost_hresult(error.code()) =>
+                                            {
+                                                needs_idr = true;
+                                                let _ = video_tx.send(VideoEvent::NeedKeyframe);
+                                                last_idr = Instant::now();
+                                                DecodedFrames::None
+                                            }
+                                            Err(error)
+                                                if decoder.uses_d3d11()
+                                                    && is_dxgi_device_lost_hresult(error.code()) =>
+                                            {
+                                                match recover_mf_d3d11_decoder(
+                                                    true,
+                                                    || SessionDecoder::open(profile, request, true),
+                                                    || SessionDecoder::open(profile, request, false),
+                                                ) {
+                                                    Ok(replacement) => {
+                                                        decoder = replacement;
+                                                        consecutive_decode_errors = 0;
+                                                        needs_idr = true;
+                                                        let _ =
+                                                            video_tx.send(VideoEvent::NeedKeyframe);
+                                                        last_idr = Instant::now();
+                                                        DecodedFrames::None
+                                                    }
+                                                    Err(err) => {
+                                                        burst_err = Some(err);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            Err(error) => {
+                                                consecutive_decode_errors += 1;
+                                                if consecutive_decode_errors
+                                                    < MAX_CONSECUTIVE_DECODE_ERRORS
+                                                {
                                                     needs_idr = true;
                                                     let _ = video_tx.send(VideoEvent::NeedKeyframe);
                                                     last_idr = Instant::now();
                                                     DecodedFrames::None
-                                                }
-                                                Err(err) => {
-                                                    burst_err = Some(err);
+                                                } else if decoder.uses_d3d11() {
+                                                    match recover_mf_d3d11_decoder(
+                                                        false,
+                                                        || {
+                                                            SessionDecoder::open(
+                                                                profile, request, true,
+                                                            )
+                                                        },
+                                                        || {
+                                                            SessionDecoder::open(
+                                                                profile, request, false,
+                                                            )
+                                                        },
+                                                    ) {
+                                                        Ok(replacement) => {
+                                                            decoder = replacement;
+                                                            consecutive_decode_errors = 0;
+                                                            needs_idr = true;
+                                                            let _ = video_tx
+                                                                .send(VideoEvent::NeedKeyframe);
+                                                            last_idr = Instant::now();
+                                                            DecodedFrames::None
+                                                        }
+                                                        Err(err) => {
+                                                            burst_err = Some(err);
+                                                            break;
+                                                        }
+                                                    }
+                                                } else {
+                                                    burst_err = Some(io::Error::new(
+                                                        io::ErrorKind::ConnectionReset,
+                                                        error,
+                                                    ));
                                                     break;
                                                 }
                                             }
+                                        };
+                                        last_frame = Some(Instant::now());
+                                        let hdr_pending = hdr_flag
+                                            && worker_hdr.load(Ordering::Acquire) < 0
+                                            && decoded.is_hdr_pending();
+                                        let _ = video_tx.send(VideoEvent::Decoded {
+                                            frames: decoded,
+                                            hdr_pending,
+                                        });
+                                        next_event = receiver.pop_ready();
+                                    }
+                                    ReceiveEvent::NeedKeyframe => {
+                                        needs_idr = true;
+                                        let promoted = receiver.pop_ready();
+                                        let promoted_is_idr = matches!(
+                                            &promoted,
+                                            Some(ReceiveEvent::Frame(u)) if u.keyframe
+                                        );
+                                        if !promoted_is_idr && last_idr.elapsed() >= IDR_DEBOUNCE {
+                                            let _ = video_tx.send(VideoEvent::NeedKeyframe);
+                                            last_idr = Instant::now();
                                         }
-                                        Err(error) => {
-                                            burst_err = Some(io::Error::other(error));
-                                            break;
-                                        }
-                                    };
-                                    last_frame = Some(Instant::now());
-                                    let hdr_pending =
-                                        hdr_flag && worker_hdr.load(Ordering::Acquire) < 0 && decoded.is_hdr_pending();
-                                    let _ = video_tx.send(VideoEvent::Decoded {
-                                        frames: decoded,
-                                        hdr_pending,
-                                    });
+                                        next_event = promoted;
+                                    }
+                                    ReceiveEvent::Frame(_) => {
+                                        next_event = receiver.pop_ready();
+                                    }
+                                    ReceiveEvent::Pending | ReceiveEvent::Discarded => {}
                                 }
-                                ReceiveEvent::NeedKeyframe => needs_idr = true,
-                                ReceiveEvent::Frame(_)
-                                | ReceiveEvent::Pending
-                                | ReceiveEvent::Discarded => {}
+                            }
+                            if burst_err.is_some() {
+                                break;
                             }
                         }
                         let _ = video.set_burst_nonblocking(false);
                         if let Some(err) = burst_err {
                             return Err(err);
+                        }
+                        match (pending_frame, receiver.pending_frame_number()) {
+                            (Some((num, _)), Some(cur)) if num == cur => {}
+                            (_, Some(cur)) => pending_frame = Some((cur, Instant::now())),
+                            (_, None) => pending_frame = None,
                         }
                     }
                     if last_frame.map_or(started.elapsed() >= STARTUP_TIMEOUT, |frame| {
@@ -577,6 +667,8 @@ impl DecodedFrames {
     }
 }
 
+const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 8;
+
 fn recover_mf_d3d11_decoder<D, E: std::fmt::Display>(
     device_lost: bool,
     open_hw: impl FnOnce() -> Result<D, E>,
@@ -586,9 +678,10 @@ fn recover_mf_d3d11_decoder<D, E: std::fmt::Display>(
         if let Ok(hw) = open_hw() {
             return Ok(hw);
         }
-        return open_sw().map_err(|err| io::Error::new(io::ErrorKind::ConnectionReset, err.to_string()));
+        return open_sw()
+            .map_err(|err| io::Error::new(io::ErrorKind::ConnectionReset, err.to_string()));
     }
-    open_sw().map_err(|err| io::Error::other(err.to_string()))
+    open_sw().map_err(|err| io::Error::new(io::ErrorKind::ConnectionReset, err.to_string()))
 }
 
 fn is_dxgi_device_lost_hresult(hr: windows::core::HRESULT) -> bool {
@@ -710,7 +803,14 @@ fn is_transient_media_udp_error(error: &io::Error) -> bool {
             | io::ErrorKind::Interrupted
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionRefused
-    ) || matches!(error.raw_os_error(), Some(10040 | 10054 | 10061))
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    ) || matches!(
+        error.raw_os_error(),
+        Some(10040 | 10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
+    )
 }
 
 #[derive(Default)]
@@ -842,27 +942,39 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(unrecoverable.kind(), io::ErrorKind::ConnectionReset);
+
+        let non_device_lost_unrecoverable = recover_mf_d3d11_decoder(
+            false,
+            || Ok::<&str, _>("unused"),
+            || Err("no software HEVC MFT"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            non_device_lost_unrecoverable.kind(),
+            io::ErrorKind::ConnectionReset
+        );
     }
 
     #[test]
     fn media_socket_treats_wsa_connreset_and_connrefused_as_transient() {
-        assert!(is_transient_media_udp_error(&io::Error::from_raw_os_error(
-            10054
-        )));
-        assert!(is_transient_media_udp_error(&io::Error::from_raw_os_error(
-            10061
-        )));
-        assert!(is_transient_media_udp_error(&io::Error::from_raw_os_error(
-            10040
-        )));
-        assert!(is_transient_media_udp_error(&io::Error::new(
+        for code in [10040, 10050, 10051, 10052, 10053, 10054, 10055, 10061, 10065] {
+            assert!(is_transient_media_udp_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        for kind in [
             io::ErrorKind::ConnectionReset,
-            "icmp port unreachable"
-        )));
-        assert!(is_transient_media_udp_error(&io::Error::new(
             io::ErrorKind::ConnectionRefused,
-            "refused"
-        )));
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::NetworkDown,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+        ] {
+            assert!(is_transient_media_udp_error(&io::Error::new(
+                kind,
+                "transient"
+            )));
+        }
         assert!(!is_transient_media_udp_error(&io::Error::new(
             io::ErrorKind::BrokenPipe,
             "fatal"

@@ -109,9 +109,23 @@ impl Channel {
                                         | ErrorKind::Interrupted
                                         | ErrorKind::ConnectionReset
                                         | ErrorKind::ConnectionRefused
+                                        | ErrorKind::ConnectionAborted
+                                        | ErrorKind::NetworkDown
+                                        | ErrorKind::NetworkUnreachable
+                                        | ErrorKind::HostUnreachable
                                 ) || matches!(
                                     error.raw_os_error(),
-                                    Some(10040 | 10051 | 10052 | 10054 | 10065)
+                                    Some(
+                                        10040
+                                            | 10050
+                                            | 10051
+                                            | 10052
+                                            | 10053
+                                            | 10054
+                                            | 10055
+                                            | 10061
+                                            | 10065
+                                    )
                                 ) =>
                             {
                                 ()

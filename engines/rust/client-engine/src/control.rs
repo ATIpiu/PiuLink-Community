@@ -178,7 +178,7 @@ impl ControlStream {
             };
             match event {
                 Some(EventNoRef::Connect { peer: p, .. }) if p == peer => {
-                    host.peer_mut(peer).set_timeout(2, 10_000, 10_000);
+                    host.peer_mut(peer).set_timeout(32, 15_000, 30_000);
                     let mode = if encrypted {
                         ControlMode::V2 {
                             sunshine,

@@ -84,6 +84,13 @@ pub(crate) fn physical(name: &str) -> bool {
             "wg",
             "dummy",
             "ipsec",
+            "r_rmnet",
+            "epdg",
+            "swlan",
+            "p2p",
+            "ap0",
+            "ims",
+            "v4-epdg",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -115,7 +122,10 @@ pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
         return true;
     }
     #[cfg(windows)]
-    if matches!(err.raw_os_error(), Some(10054 | 10040 | 10051 | 10065)) {
+    if matches!(
+        err.raw_os_error(),
+        Some(10040 | 10050 | 10051 | 10052 | 10054 | 10055 | 10061 | 10065)
+    ) {
         return true;
     }
     false
@@ -639,16 +649,7 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
                 }
             }
         }
-        let iface_rank = |name: &str| -> u8 {
-            let lower = name.to_ascii_lowercase();
-            if lower.starts_with("en") {
-                0
-            } else if lower.starts_with("pdp_ip") {
-                2
-            } else {
-                1
-            }
-        };
+        let iface_rank = unix_iface_rank;
         out.ipv4
             .sort_by(|a, b| (iface_rank(&a.name), &a.name, a.ip).cmp(&(iface_rank(&b.name), &b.name, b.ip)));
         out.ipv6.sort_by(|a, b| {
@@ -656,6 +657,21 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
                 .cmp(&(u8::from(!is_global_ipv6(b.ip)), iface_rank(&b.name), &b.name, b.ip))
         });
         out
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn unix_iface_rank(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("en") || lower.starts_with("wlan") {
+        0
+    } else if lower.starts_with("v4-rmnet")
+        || lower.starts_with("rmnet_data")
+        || lower.starts_with("ccmni")
+    {
+        1
+    } else {
+        2
     }
 }
 
@@ -1182,5 +1198,40 @@ mod dns_request_tests {
         assert!(!matches_dns_request(&answer, &query, peer, &[]));
         let other = encode_dns_a_query("other.example", 1).unwrap();
         assert!(!matches_dns_request(&other, &query, peer, &servers));
+    }
+
+    #[test]
+    fn android_interface_filtering_and_ranking() {
+        for excluded in [
+            "r_rmnet_data0",
+            "epdg0",
+            "swlan0",
+            "p2p0",
+            "ap0",
+            "ims0",
+            "v4-epdg0",
+        ] {
+            assert!(!physical(excluded), "{excluded} should be excluded");
+        }
+        for allowed in ["wlan0", "v4-rmnet_data0", "rmnet_data1", "ccmni0", "en0"] {
+            assert!(physical(allowed), "{allowed} should be allowed");
+        }
+        assert_eq!(unix_iface_rank("wlan0"), 0);
+        assert_eq!(unix_iface_rank("en0"), 0);
+        assert_eq!(unix_iface_rank("v4-rmnet_data0"), 1);
+        assert_eq!(unix_iface_rank("rmnet_data0"), 1);
+        assert_eq!(unix_iface_rank("ccmni0"), 1);
+        assert_eq!(unix_iface_rank("pdp_ip0"), 2);
+        assert_eq!(unix_iface_rank("eth0"), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transient_udp_recv_error_covers_windows_wsa_codes() {
+        for code in [10040, 10050, 10051, 10052, 10054, 10055, 10061, 10065] {
+            assert!(is_transient_udp_recv_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
     }
 }

@@ -198,6 +198,7 @@ public final class DiagnosticReport {
     }
 
     public static String connectionReason(Throwable failure) {
+        boolean sawTls = false;
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
             if (cause instanceof com.limelight.nvstream.http.HostHttpResponseException) {
                 int code = ((com.limelight.nvstream.http.HostHttpResponseException) cause).getErrorCode();
@@ -207,13 +208,17 @@ public final class DiagnosticReport {
             }
             if (cause instanceof java.net.SocketTimeoutException) return "timeout";
             if (cause instanceof java.net.UnknownHostException) return "dns";
-            if (cause instanceof javax.net.ssl.SSLException) return "tls";
+            if (cause instanceof javax.net.ssl.SSLException) {
+                sawTls = true;
+                continue;
+            }
             if (cause instanceof java.net.SocketException || cause instanceof java.io.EOFException)
                 return "unreachable";
             if (cause instanceof java.io.FileNotFoundException) return "offline";
             if (cause instanceof java.net.ProtocolException || cause instanceof org.json.JSONException ||
                     cause instanceof org.xmlpull.v1.XmlPullParserException) return "protocol";
         }
+        if (sawTls) return "tls";
         if (failure instanceof com.limelight.computers.DirectInviteTunnel.PunchUnsuccessful) {
             for (Throwable cause = failure.getCause(); cause != null; cause = cause.getCause()) {
                 String mapped = tunnelMessageReason(cause.getMessage());
@@ -278,6 +283,7 @@ public final class DiagnosticReport {
             case -100:
             case -101:
             case -111:
+            case -1:
                 return "unreachable";
             default:
                 return "protocol";
