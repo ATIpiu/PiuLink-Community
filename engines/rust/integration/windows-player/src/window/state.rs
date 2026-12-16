@@ -14,7 +14,9 @@ use crate::{
     system_keys::{Policy as SystemKeyPolicy, SystemKeys},
     virtual_pad::VirtualPad,
 };
-use piulink_windows_player::{Input, Packed444Format, VideoColor, VideoSurface};
+use piulink_windows_player::{
+    FrameBytes, Input, Packed444Format, VideoColor, VideoSurface, VideoSurfaceHandle,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -27,6 +29,7 @@ use std::{
 use windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT;
 
 pub(super) type FrameSlot = Arc<Mutex<Option<Arc<Picture>>>>;
+pub(super) type GpuSlot = Arc<Mutex<Option<VideoSurfaceHandle>>>;
 
 pub(super) struct Picture {
     pub(super) width: u32,
@@ -35,6 +38,12 @@ pub(super) struct Picture {
     pub(super) bytes: Vec<u8>,
     pub(super) format: PictureFormat,
     pub(super) bitmap: OnceLock<Bitmap>,
+}
+
+impl FrameBytes for Picture {
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -105,6 +114,7 @@ pub(super) struct State {
     pub(super) fullscreen_on_ready: Cell<bool>,
     pub(super) virtual_pad: RefCell<Option<VirtualPad>>,
     pub(super) surface: RefCell<Option<VideoSurface>>,
+    pub(super) gpu_surface: GpuSlot,
     pub(super) stats_hud: RefCell<StatsHud>,
     pub(super) surface_retry: Cell<SurfaceRetryState>,
     pub(super) surface_monitor: Cell<isize>,
@@ -225,6 +235,7 @@ pub(super) fn new_state(
         user_closed: Cell::new(false),
         virtual_pad: RefCell::new(None),
         surface: RefCell::new(None),
+        gpu_surface: Arc::new(Mutex::new(None)),
         stats_hud: RefCell::new(StatsHud::default()),
         surface_retry: Cell::new(SurfaceRetryState::default()),
         surface_monitor: Cell::new(0),

@@ -157,7 +157,7 @@ fn issue_and_poll_invite(
         .filter(|t| t.is_installed())
         .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
     let mut state = target.request(command, stop)?;
-    for _ in 0..18 {
+    for _ in 0..50 {
         if state.link.is_some() || stop.load(Ordering::Relaxed) {
             break;
         }

@@ -54,7 +54,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use config::Config as PlayerConfig;
 use hooks::Hooks;
 use layout::{initial_size, letterbox};
-use state::{new_state as create_state, FrameSlot, Picture as FramePicture};
+use state::{new_state as create_state, Controls, FrameSlot, GpuSlot, Picture as FramePicture};
 use wndproc::wndproc;
 
 const NEW_FRAME: u32 = WM_APP + 1;
@@ -69,12 +69,34 @@ extern "system" {
     fn ImmAssociateContext(hwnd: HWND, himc: isize) -> isize;
 }
 
-fn show_picture(window: usize, frames: &FrameSlot, picture: Arc<FramePicture>) -> io::Result<()> {
+fn show_picture(
+    window: usize,
+    frames: &FrameSlot,
+    gpu_surface: &GpuSlot,
+    controls: &Arc<Controls>,
+    picture: Arc<FramePicture>,
+) -> io::Result<()> {
     *frames
         .lock()
-        .map_err(|_| io::Error::other("Player frame queue unavailable"))? = Some(picture);
-    unsafe {
-        PostMessageW(window as HWND, NEW_FRAME, 0, 0);
+        .map_err(|_| io::Error::other("Player frame queue unavailable"))? = Some(picture.clone());
+    let gpu_ready = gpu_surface
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .filter(|handle| !handle.is_failed());
+    if let Some(handle) = gpu_ready {
+        let source = (picture.width, picture.height);
+        let serial = picture.serial;
+        handle.submit_frame(picture, source, serial);
+        if !controls.first_presented.load(Ordering::Acquire) {
+            unsafe {
+                PostMessageW(window as HWND, NEW_FRAME, 0, 0);
+            }
+        }
+    } else {
+        unsafe {
+            PostMessageW(window as HWND, NEW_FRAME, 0, 0);
+        }
     }
     Ok(())
 }
@@ -171,6 +193,7 @@ pub fn run() -> io::Result<()> {
                 VideoColor::Hdr10
             };
             if let Ok(surface) = VideoSurface::new(window, frame, color) {
+                state.bind_gpu_surface(window, &surface);
                 state.surface.replace(Some(surface));
                 true
             } else {
@@ -185,9 +208,11 @@ pub fn run() -> io::Result<()> {
         let stop = state.stop.clone();
         let pacer = if config.frame_pacing {
             let frames = state.picture.clone();
+            let gpu = state.gpu_surface.clone();
+            let pacer_controls = controls.clone();
             let window = window as usize;
             FramePacer::start(config.fps, move |picture| {
-                let _ = show_picture(window, &frames, picture);
+                let _ = show_picture(window, &frames, &gpu, &pacer_controls, picture);
             })
             .ok()
         } else {
@@ -196,6 +221,7 @@ pub fn run() -> io::Result<()> {
         let mut hooks = Hooks {
             window: window as usize,
             frames: state.picture.clone(),
+            gpu_surface: state.gpu_surface.clone(),
             pacer,
             input: inbox,
             telemetry: None,

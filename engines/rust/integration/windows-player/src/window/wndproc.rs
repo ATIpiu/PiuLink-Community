@@ -155,10 +155,14 @@ unsafe fn wndproc_inner(
                 } else {
                     state.reset_surface_retry_if_failed();
                 }
+                let painting = wparam != SIZE_MINIMIZED as usize;
                 state
                     .controls
                     .painting
-                    .store(wparam != SIZE_MINIMIZED as usize, Ordering::Relaxed);
+                    .store(painting, Ordering::Relaxed);
+                if let Ok(Some(handle)) = state.gpu_surface.lock().map(|slot| slot.clone()) {
+                    handle.set_painting(painting);
+                }
                 state.update_system_keys(window);
             }
             if let Some(video) = state
@@ -240,9 +244,7 @@ unsafe fn wndproc_inner(
             }
             state.update_system_keys(window);
             state.release(window);
-            if let Ok(mut surface) = state.surface.try_borrow_mut() {
-                surface.take();
-            }
+            state.clear_gpu_surface();
             state.last_gpu_present.set(None);
             state.last_chrome_layout.set(None);
             if let Ok(mut picture) = state.picture.lock() {
@@ -284,9 +286,7 @@ unsafe fn wndproc_inner(
             if state.failure.get().is_none() {
                 state.failure.set(Some(description));
             }
-            if let Ok(mut surface) = state.surface.try_borrow_mut() {
-                surface.take();
-            }
+            state.clear_gpu_surface();
             state.last_gpu_present.set(None);
             state.last_chrome_layout.set(None);
             state.release(window);
@@ -304,9 +304,7 @@ unsafe fn wndproc_inner(
             }
             state.update_system_keys(window);
             state.release(window);
-            if let Ok(mut surface) = state.surface.try_borrow_mut() {
-                surface.take();
-            }
+            state.clear_gpu_surface();
             state.last_gpu_present.set(None);
             state.last_chrome_layout.set(None);
             if let Ok(mut buffer) = state.paint_buffer.try_borrow_mut() {

@@ -278,7 +278,7 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
     let exe_reject = exe_path;
     let invite_on = host.enabled || host.link.is_some();
     let link_text = host.link.as_ref().map(|l| (**l).clone());
-    let inline_qr_svg = link_text.as_deref().and_then(|l| qr_svg_markup_sized(l, 128));
+    let inline_qr_svg = link_text.as_deref().and_then(|l| qr_svg_markup_sized(l, 168));
     let header_sub = if !host.installed {
         "未检测到本机被控组件。"
     } else if host.link.is_some() {
@@ -424,6 +424,17 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                     div { class: "p-invite-inline",
                         if let Some(svg) = inline_qr_svg.as_ref() {
                             div { class: "p-qr-inline-frame", dangerous_inner_html: "{svg}" }
+                        } else if !busy && (!err.is_empty() || !host.ready) {
+                            div { class: "p-qr-inline-wait",
+                                Icon { kind: IconKind::CircleAlert, size: 22 }
+                                span {
+                                    if !host.ready {
+                                        "本机服务未就绪"
+                                    } else {
+                                        "二维码生成失败"
+                                    }
+                                }
+                            }
                         } else {
                             div { class: "p-qr-inline-wait",
                                 Icon { kind: IconKind::LoaderCircle, size: 22, class: "p-spinner" }

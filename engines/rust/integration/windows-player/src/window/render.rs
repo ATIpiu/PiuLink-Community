@@ -2,12 +2,13 @@ use super::{
     client_area,
     layout::letterbox,
     state::{Picture, PictureFormat, State},
+    NEW_FRAME,
 };
 use crate::{chrome::Chrome, ipc::MicrophoneState};
 use piulink_windows_player::{Packed444Format, VideoSurface};
 use std::{
     ptr::null_mut,
-    sync::atomic::Ordering,
+    sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -18,7 +19,7 @@ use windows_sys::Win32::{
         BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
         MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
     },
-    UI::WindowsAndMessaging::IsZoomed,
+    UI::WindowsAndMessaging::{IsZoomed, PostMessageW},
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -128,10 +129,41 @@ impl State {
         }
     }
 
+    pub(super) fn bind_gpu_surface(&self, window: HWND, surface: &VideoSurface) {
+        let handle = surface.handle();
+        handle.set_painting(self.controls.painting.load(Ordering::Acquire));
+        let controls = Arc::clone(&self.controls);
+        let hwnd = window as usize;
+        handle.set_callbacks(
+            Arc::new(move |_serial, elapsed| {
+                controls.first_presented.store(true, Ordering::Release);
+                if let Ok(mut render) = controls.render_measurement.lock() {
+                    render.0 = render.0.saturating_add(1);
+                    render.1 += elapsed;
+                }
+            }),
+            Arc::new(move || unsafe {
+                PostMessageW(hwnd as HWND, NEW_FRAME, 0, 0);
+            }),
+        );
+        if let Ok(mut slot) = self.gpu_surface.lock() {
+            *slot = Some(handle);
+        }
+    }
+
+    pub(super) fn clear_gpu_surface(&self) {
+        if let Ok(mut slot) = self.gpu_surface.lock() {
+            *slot = None;
+        }
+        if let Ok(mut surface) = self.surface.try_borrow_mut() {
+            surface.take();
+        }
+    }
+
     unsafe fn draw_surface(
         &self,
         window: HWND,
-        picture: &Picture,
+        picture: &Arc<Picture>,
         area: RECT,
         overlays: [Option<RECT>; 3],
     ) -> bool {
@@ -150,26 +182,46 @@ impl State {
             overlays: overlays.map(|o| o.map(rect_key)),
             monitor,
         };
-        if self.surface.borrow().is_some() && self.last_gpu_present.get() == Some(key) {
+        if self.surface.borrow().is_some()
+            && !self
+                .surface
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.handle().is_failed())
+            && self.last_gpu_present.get() == Some(key)
+        {
             return true;
         }
         let Ok(mut surface) = self.surface.try_borrow_mut() else {
             return false;
         };
+        let mut newly_created = false;
         if surface.is_none() {
             let color = picture.format.color(self.full_color_range);
-            *surface = VideoSurface::new(window, area, color).ok();
+            if let Ok(created) = VideoSurface::new(window, area, color) {
+                self.bind_gpu_surface(window, &created);
+                *surface = Some(created);
+                newly_created = true;
+            }
         }
         let moved = should_reconfigure_monitor(self.surface_monitor.replace(monitor), monitor);
         let succeeded = surface.as_mut().is_some_and(|surface| {
-            let frame = (picture.width, picture.height);
-            (!moved || surface.monitor_changed().is_ok())
-                && surface.clip_overlays(area, overlays).is_ok()
-                && surface
-                    .present_with_vsync(&picture.bytes, frame, area, self.enable_vsync)
-                    .is_ok()
+            let prepared = surface
+                .prepare(area, overlays, self.enable_vsync, moved)
+                .is_ok();
+            if prepared && (newly_created || self.presented.get() != picture.serial) {
+                surface.handle().submit_frame(
+                    Arc::clone(picture) as Arc<dyn piulink_windows_player::FrameBytes>,
+                    (picture.width, picture.height),
+                    picture.serial,
+                );
+            }
+            prepared
         });
         if !succeeded {
+            if let Ok(mut slot) = self.gpu_surface.lock() {
+                *slot = None;
+            }
             surface.take();
             self.last_gpu_present.set(None);
             retry.record_failure(now);
@@ -239,18 +291,11 @@ impl State {
             fullscreen,
         };
         drop(chrome);
-        let now = Instant::now();
         let on_gpu = self.draw_surface(window, &frame, target, overlays);
         if !on_gpu {
             return true;
         }
-        if frame.serial != self.presented.replace(frame.serial) {
-            self.controls.first_presented.store(true, Ordering::Release);
-            if let Ok(mut render) = self.controls.render_measurement.lock() {
-                render.0 = render.0.saturating_add(1);
-                render.1 += now.elapsed();
-            }
-        }
+        self.presented.set(frame.serial);
         self.last_chrome_layout.get() != Some(layout)
     }
 

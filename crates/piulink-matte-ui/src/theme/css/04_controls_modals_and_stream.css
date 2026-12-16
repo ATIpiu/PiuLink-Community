@@ -200,7 +200,7 @@
   animation: pl-modal-card-in var(--pl-dur-modal, 220ms) var(--pl-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
 }
 #p-modal.p-modal-wide { width: min(760px, 100%); height: min(700px, calc(100vh - 48px)); }
-#p-modal.p-modal-qr { width: min(380px, 100%); }
+#p-modal.p-modal-qr { width: min(420px, 100%); }
 #p-modal-content { display: flex; flex-direction: column; min-height: 0; height: 100%; max-height: 100%; }
 .p-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 15px; padding: 20px 24px 10px; flex: none; }
 .p-modal-head h2 { font-size: 18px; font-weight: 600; line-height: 1.3; }

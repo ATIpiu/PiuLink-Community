@@ -293,6 +293,7 @@ pub(super) fn render_host_invite_qr_modal(mut state: Signal<MatteUiState>) -> El
     let copied = s.invite_copied;
     drop(s);
 
+    let exe_retry = exe_path.clone();
     let exe_rotate = exe_path;
     let machine_name = std::env::var("COMPUTERNAME")
         .ok()
@@ -300,7 +301,7 @@ pub(super) fn render_host_invite_qr_modal(mut state: Signal<MatteUiState>) -> El
         .map(|v| format!("这台电脑 · {v}"))
         .unwrap_or_else(|| "这台电脑".to_string());
     let link_text = host.link.as_ref().map(|l| (**l).clone());
-    let qr_svg = link_text.as_deref().and_then(|l| qr_svg_markup_sized(l, 180));
+    let qr_svg = link_text.as_deref().and_then(|l| qr_svg_markup_sized(l, 240));
 
     rsx! {
         div { class: "p-modal-body",
@@ -328,13 +329,62 @@ pub(super) fn render_host_invite_qr_modal(mut state: Signal<MatteUiState>) -> El
                             "前往设置连接密码"
                         }
                     }
-                } else {
+                } else if !host.ready {
+                    div { class: "p-qr-modal-wait",
+                        Icon { kind: IconKind::MonitorOff, size: 28 }
+                        strong { "本机 Host 服务未就绪" }
+                        small { "请先在本机设置中启动或恢复 Host 服务后再生成二维码。" }
+                    }
+                } else if link_text.is_some() {
+                    div { class: "p-qr-modal-wait",
+                        Icon { kind: IconKind::CircleAlert, size: 28 }
+                        strong { "二维码生成受限" }
+                        small { "当前邀请链接过长，可直接复制下方链接使用。" }
+                    }
+                } else if busy {
                     div { class: "p-qr-modal-wait",
                         Icon { kind: IconKind::LoaderCircle, size: 28, class: "p-spinner" }
                         small { "正在生成二维码与邀请链接…" }
                     }
+                } else {
+                    div { class: "p-qr-modal-wait",
+                        Icon { kind: IconKind::CircleAlert, size: 28 }
+                        strong { if !err.is_empty() { "生成二维码失败" } else { "暂未获取到邀请链接" } }
+                        small {
+                            if !err.is_empty() {
+                                "{err}"
+                            } else {
+                                "请检查网络连接后点击下方按钮重新生成。"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-primary",
+                            style: "margin-top: 8px;",
+                            onclick: move |_| {
+                                let mut st = state.write();
+                                if st.local_host_busy {
+                                    return;
+                                }
+                                st.local_host_busy = true;
+                                st.local_host_error.clear();
+                                st.invite_copied = false;
+                                let exe = exe_retry.clone();
+                                let tx = st.tx.clone();
+                                std::thread::spawn(move || {
+                                    let stop = AtomicBool::new(false);
+                                    let result = settings::enable_local_invite(&exe, &stop);
+                                    let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                        result,
+                                        notice: "已开启并生成邀请二维码",
+                                    });
+                                });
+                            },
+                            "重试生成"
+                        }
+                    }
                 }
-                if host.has_password {
+                if qr_svg.is_some() {
                     span { class: "p-qr-caption", "扫描二维码，或复制链接" }
                 }
                 if let Some(link) = link_text {
@@ -380,7 +430,7 @@ pub(super) fn render_host_invite_qr_modal(mut state: Signal<MatteUiState>) -> El
                             }
                         }
                     }
-                } else if host.has_password {
+                } else if host.has_password && host.ready && busy {
                     p { class: "p-note", style: "margin-top: 0; text-align: center;", "正在登记本机连接地址，请稍候…" }
                 }
                 if !err.is_empty() {

@@ -2,6 +2,12 @@ use crate::{D3dPresenter, VideoColor};
 use std::{
     io,
     ptr::{null, null_mut},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Condvar, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use windows_sys::{
     core::w,
@@ -16,10 +22,99 @@ use windows_sys::{
     },
 };
 
+pub trait FrameBytes: Send + Sync {
+    fn as_bytes(&self) -> &[u8];
+}
+
+impl FrameBytes for Vec<u8> {
+    fn as_bytes(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+struct BytesSlice(Vec<u8>);
+
+impl FrameBytes for BytesSlice {
+    fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[derive(Clone)]
+struct PendingFrame {
+    bytes: Arc<dyn FrameBytes>,
+    source: (u32, u32),
+    serial: u64,
+}
+
+struct RenderState {
+    pending: Option<PendingFrame>,
+    target_size: (u32, u32),
+    vsync: bool,
+    monitor_changed: bool,
+    layout_dirty: bool,
+    stopped: bool,
+    request_seq: u64,
+    completed_seq: u64,
+    on_presented: Option<Arc<dyn Fn(u64, Duration) + Send + Sync>>,
+    on_failure: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+struct RenderShared {
+    state: Mutex<RenderState>,
+    wake: Condvar,
+    done: Condvar,
+    failed: AtomicBool,
+    painting: AtomicBool,
+}
+
+#[derive(Clone)]
+pub struct VideoSurfaceHandle {
+    shared: Arc<RenderShared>,
+}
+
+impl VideoSurfaceHandle {
+    pub fn submit_frame(&self, bytes: Arc<dyn FrameBytes>, source: (u32, u32), serial: u64) {
+        if self.shared.failed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.shared.state.lock().unwrap();
+        if state.stopped {
+            return;
+        }
+        state.pending = Some(PendingFrame {
+            bytes,
+            source,
+            serial,
+        });
+        state.request_seq = state.request_seq.wrapping_add(1);
+        self.shared.wake.notify_one();
+    }
+
+    pub fn set_painting(&self, painting: bool) {
+        self.shared.painting.store(painting, Ordering::Release);
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.shared.failed.load(Ordering::Acquire)
+    }
+
+    pub fn set_callbacks(
+        &self,
+        on_presented: Arc<dyn Fn(u64, Duration) + Send + Sync>,
+        on_failure: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.on_presented = Some(on_presented);
+        state.on_failure = Some(on_failure);
+    }
+}
+
 /// A video-only child window. The parent owns playback UI, input and the letterbox rectangle.
 pub struct VideoSurface {
     window: HWND,
-    presenter: Option<D3dPresenter>,
+    shared: Arc<RenderShared>,
+    worker: Option<JoinHandle<()>>,
     viewport: RECT,
     visible: bool,
     clip: Option<([i32; 2], [Option<[i32; 4]>; 3])>,
@@ -60,33 +155,97 @@ impl VideoSurface {
         if window.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let mut surface = Self {
+        let shared = Arc::new(RenderShared {
+            state: Mutex::new(RenderState {
+                pending: None,
+                target_size: size,
+                vsync: true,
+                monitor_changed: false,
+                layout_dirty: false,
+                stopped: false,
+                request_seq: 0,
+                completed_seq: 0,
+                on_presented: None,
+                on_failure: None,
+            }),
+            wake: Condvar::new(),
+            done: Condvar::new(),
+            failed: AtomicBool::new(false),
+            painting: AtomicBool::new(true),
+        });
+        let (init_tx, init_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let thread_shared = Arc::clone(&shared);
+        let hwnd_raw = window as isize;
+        let worker = thread::Builder::new()
+            .name("PiuLink D3D11 present".into())
+            .spawn(move || {
+                let mut presenter = match D3dPresenter::new(
+                    windows::Win32::Foundation::HWND(hwnd_raw as _),
+                    size,
+                    color,
+                ) {
+                    Ok(presenter) => {
+                        let _ = init_tx.send(Ok(()));
+                        presenter
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(io::Error::other(err)));
+                        return;
+                    }
+                };
+                render_loop(&thread_shared, &mut presenter);
+            })
+            .map_err(|err| {
+                DestroyWindow(window);
+                err
+            })?;
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                {
+                    let mut state = shared.state.lock().unwrap();
+                    state.stopped = true;
+                    shared.wake.notify_one();
+                }
+                let _ = worker.join();
+                DestroyWindow(window);
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = worker.join();
+                DestroyWindow(window);
+                return Err(io::Error::other("D3D11 present worker exited during init"));
+            }
+        }
+        Ok(Self {
             window,
-            presenter: None,
+            shared,
+            worker: Some(worker),
             viewport: region,
             visible: false,
             clip: None,
-        };
-        surface.presenter = Some(
-            D3dPresenter::new(windows::Win32::Foundation::HWND(window), size, color)
-                .map_err(io::Error::other)?,
-        );
-        Ok(surface)
+        })
     }
 
-    pub fn present(&mut self, bytes: &[u8], source: (u32, u32), region: RECT) -> io::Result<()> {
-        self.present_with_vsync(bytes, source, region, true)
+    pub fn handle(&self) -> VideoSurfaceHandle {
+        VideoSurfaceHandle {
+            shared: Arc::clone(&self.shared),
+        }
     }
 
-    pub fn present_with_vsync(
+    pub fn prepare(
         &mut self,
-        bytes: &[u8],
-        source: (u32, u32),
         region: RECT,
+        overlays: [Option<RECT>; 3],
         vsync: bool,
+        monitor_changed: bool,
     ) -> io::Result<()> {
+        if self.shared.failed.load(Ordering::Acquire) {
+            return Err(io::Error::other("D3D11 present failed"));
+        }
         let size = dimensions(region)?;
-        if !rect_eq(self.viewport, region) {
+        let resized = !rect_eq(self.viewport, region);
+        if resized {
             if unsafe {
                 SetWindowPos(
                     self.window,
@@ -103,12 +262,65 @@ impl VideoSurface {
             }
             self.viewport = region;
         }
-        self.renderer()?
-            .present_with_vsync(bytes, source, size, vsync)
-            .map_err(io::Error::other)?;
+        self.clip_overlays(region, overlays)?;
         if !self.visible {
             unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
             self.visible = true;
+        }
+        let mut state = self.shared.state.lock().unwrap();
+        let target_changed = state.target_size != size;
+        state.target_size = size;
+        state.vsync = vsync;
+        if monitor_changed {
+            state.monitor_changed = true;
+        }
+        if resized || target_changed || monitor_changed {
+            state.layout_dirty = true;
+            self.shared.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    pub fn present(&mut self, bytes: &[u8], source: (u32, u32), region: RECT) -> io::Result<()> {
+        self.present_with_vsync(bytes, source, region, true)
+    }
+
+    pub fn present_with_vsync(
+        &mut self,
+        bytes: &[u8],
+        source: (u32, u32),
+        region: RECT,
+        vsync: bool,
+    ) -> io::Result<()> {
+        self.prepare(region, [None; 3], vsync, false)?;
+        let size = dimensions(region)?;
+        let frame = PendingFrame {
+            bytes: Arc::new(BytesSlice(bytes.to_vec())),
+            source,
+            serial: 0,
+        };
+        let target_seq = {
+            let mut state = self.shared.state.lock().unwrap();
+            if self.shared.failed.load(Ordering::Acquire) || state.stopped {
+                return Err(io::Error::other("D3D11 present unavailable"));
+            }
+            state.target_size = size;
+            state.vsync = vsync;
+            state.pending = Some(frame);
+            state.request_seq = state.request_seq.wrapping_add(1);
+            let seq = state.request_seq;
+            self.shared.wake.notify_one();
+            seq
+        };
+        let mut state = self.shared.state.lock().unwrap();
+        while !state.stopped
+            && !self.shared.failed.load(Ordering::Acquire)
+            && state.completed_seq < target_seq
+        {
+            state = self.shared.done.wait(state).unwrap();
+        }
+        if self.shared.failed.load(Ordering::Acquire) {
+            return Err(io::Error::other("D3D11 present failed"));
         }
         Ok(())
     }
@@ -119,9 +331,14 @@ impl VideoSurface {
     }
 
     pub fn monitor_changed(&mut self) -> io::Result<()> {
-        self.renderer()?
-            .configure_color_space()
-            .map_err(io::Error::other)
+        if self.shared.failed.load(Ordering::Acquire) {
+            return Err(io::Error::other("D3D11 present failed"));
+        }
+        let mut state = self.shared.state.lock().unwrap();
+        state.monitor_changed = true;
+        state.layout_dirty = true;
+        self.shared.wake.notify_one();
+        Ok(())
     }
 
     /// Leave areas occupied by the parent's control and statistics overlays visible.
@@ -177,16 +394,92 @@ impl VideoSurface {
         Ok(())
     }
 
-    fn renderer(&mut self) -> io::Result<&mut D3dPresenter> {
-        self.presenter
-            .as_mut()
-            .ok_or(io::ErrorKind::NotConnected.into())
+}
+
+fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
+    let mut last_frame: Option<PendingFrame> = None;
+    let mut state = shared.state.lock().unwrap();
+    loop {
+        if state.stopped {
+            break;
+        }
+        let next_frame = state.pending.take();
+        let dirty = state.layout_dirty;
+        let frame_to_draw = if let Some(frame) = next_frame {
+            last_frame = Some(frame.clone());
+            Some((frame, state.request_seq))
+        } else if dirty {
+            last_frame
+                .as_ref()
+                .map(|frame| (frame.clone(), state.request_seq))
+        } else {
+            None
+        };
+        let Some((frame, seq)) = frame_to_draw else {
+            state = shared.wake.wait(state).unwrap();
+            continue;
+        };
+        state.layout_dirty = false;
+        let target_size = state.target_size;
+        let vsync = state.vsync;
+        let monitor_changed = std::mem::take(&mut state.monitor_changed);
+        let on_presented = state.on_presented.clone();
+        let on_failure = state.on_failure.clone();
+        let painting = shared.painting.load(Ordering::Acquire);
+        drop(state);
+
+        if !painting {
+            state = shared.state.lock().unwrap();
+            state.completed_seq = state.completed_seq.max(seq);
+            shared.done.notify_all();
+            continue;
+        }
+
+        let started = Instant::now();
+        let mut ok = true;
+        if monitor_changed {
+            let _ = presenter.configure_color_space();
+        }
+        if presenter
+            .present_with_vsync(frame.bytes.as_bytes(), frame.source, target_size, vsync)
+            .is_err()
+        {
+            ok = false;
+        }
+        let elapsed = started.elapsed();
+
+        if ok {
+            if let Some(cb) = on_presented {
+                cb(frame.serial, elapsed);
+            }
+            state = shared.state.lock().unwrap();
+            state.completed_seq = state.completed_seq.max(seq);
+            shared.done.notify_all();
+        } else {
+            shared.failed.store(true, Ordering::Release);
+            state = shared.state.lock().unwrap();
+            state.completed_seq = state.completed_seq.max(seq);
+            shared.done.notify_all();
+            drop(state);
+            if let Some(cb) = on_failure {
+                cb();
+            }
+            break;
+        }
     }
 }
 
 impl Drop for VideoSurface {
     fn drop(&mut self) {
-        drop(self.presenter.take());
+        {
+            let mut state = self.shared.state.lock().unwrap();
+            state.stopped = true;
+            self.shared.wake.notify_one();
+            self.shared.done.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
         unsafe { DestroyWindow(self.window) };
     }
 }

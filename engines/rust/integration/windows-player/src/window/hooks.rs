@@ -1,6 +1,6 @@
 use super::{
     show_picture,
-    state::{Controls, FrameSlot, Picture, PictureFormat},
+    state::{Controls, FrameSlot, GpuSlot, Picture, PictureFormat},
     STARTUP_PHASE,
 };
 use crate::{
@@ -29,6 +29,7 @@ use windows_sys::Win32::{
 pub(super) struct Hooks {
     pub(super) window: usize,
     pub(super) frames: FrameSlot,
+    pub(super) gpu_surface: GpuSlot,
     pub(super) pacer: Option<FramePacer<Arc<Picture>>>,
     pub(super) input: mpsc::Receiver<Input>,
     pub(super) telemetry: Option<Bridge>,
@@ -301,7 +302,13 @@ impl Hooks {
         if let Some(pacer) = &self.pacer {
             pacer.submit(timestamp, picture);
         } else {
-            show_picture(self.window, &self.frames, picture)?;
+            show_picture(
+                self.window,
+                &self.frames,
+                &self.gpu_surface,
+                &self.controls,
+                picture,
+            )?;
         }
         self.frame_count += 1;
         if let Some(name) = self.telemetry_name.take() {
