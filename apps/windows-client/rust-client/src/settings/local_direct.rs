@@ -258,7 +258,23 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                 .map_err(|e| format!("保存端口设置失败：{e}"))?;
             Ok(build_state())
         }
-        Command::SetPassword { .. } => Ok(build_state()),
+        Command::SetPassword {
+            current_password,
+            new_password,
+        } => {
+            let auth_arc = shared_authority()?;
+            let mut auth = auth_arc
+                .lock()
+                .map_err(|_| "本机邀请状态锁已损坏。".to_string())?;
+            auth.reload_from_disk();
+            let res = match current_password.as_deref() {
+                Some(cur) => auth.set_password(Some(cur), new_password),
+                None => auth.set_password_local(new_password),
+            };
+            res.map_err(|e| format!("设置访问密码失败：{e}"))?;
+            publish_authority_invite(&auth);
+            Ok(build_state())
+        }
         Command::SetRendezvousServers(servers) => {
             let auth_arc = shared_authority()?;
             let mut auth = auth_arc
