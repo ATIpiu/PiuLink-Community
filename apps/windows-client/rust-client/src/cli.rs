@@ -44,6 +44,12 @@ const HELP: &str = "PiuLink Client CLI for Windows
                                              Inspect anonymized app-only diagnostics (stateless)
     piulink upload-logs [--json] [--dry-run] [--yes] [--description TEXT]
                                              Preview and upload app-only diagnostics with consent
+    piulink status [--json]                  Show client version, saved host count, and port config
+    piulink tunnel [--json]                  Check local UDP bind and STUN/ICE reachability
+    piulink stream-stats [--json]            Show recent stream/decoder diagnostic events
+    piulink logs [--lines N] [--json]        Show recent local client diagnostic events
+    piulink version [--json]                 Show client CLI version and platform info
+    piulink skill <show|status|install>      Inspect or install the AI diagnostic skill
 
     <host> accepts a saved name, profile ID, network address, or quoted Host invitation.
     Stream options override the saved profile for this run.
@@ -251,6 +257,24 @@ fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
         }
         ["upload-logs", options @ ..] => {
             return upload_logs(options, json_output);
+        }
+        ["version"] => {
+            version_cmd(json_output)?;
+        }
+        ["status"] => {
+            status_cmd(json_output)?;
+        }
+        ["tunnel"] => {
+            return tunnel_cmd(json_output);
+        }
+        ["stream-stats"] => {
+            stream_stats_cmd(json_output)?;
+        }
+        ["logs", options @ ..] => {
+            logs_cmd(options, json_output)?;
+        }
+        ["skill", options @ ..] => {
+            return skill_cmd(options, json_output);
         }
         _ => return Err(Error::Usage(USAGE.into())),
     }
@@ -802,6 +826,299 @@ fn execute_consent_upload(
         outln(format_args!("Uploaded app-only diagnostic report. Receipt ID: {receipt}"))?;
     }
     Ok(0)
+}
+
+const EMBEDDED_DIAGNOSE_SKILL: &str = include_str!("../../../../skills/piulink-diagnose/SKILL.md");
+
+fn version_cmd(json_output: bool) -> Result<(), Error> {
+    let exe = exe_path();
+    let version = settings::installed_version_label(&exe);
+    if json_output {
+        print_json(&json!({
+            "name": "piulink",
+            "version": version,
+            "platform": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+        }))
+    } else {
+        outln(format_args!(
+            "piulink {} ({}/{})",
+            version,
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+    }
+}
+
+fn status_cmd(json_output: bool) -> Result<(), Error> {
+    let exe = exe_path();
+    let version = settings::installed_version_label(&exe);
+    let env = settings::diagnostic_env_summary();
+    let saved_count = profiles::hosts().map(|list| list.len()).unwrap_or(0);
+    let custom_port = crate::devices::custom_port();
+    if json_output {
+        print_json(&json!({
+            "version": version,
+            "env": env,
+            "savedHostCount": saved_count,
+            "customPort": custom_port,
+        }))
+    } else {
+        outln(format_args!(
+            "Version: {} | Saved hosts: {} | Custom port: {}",
+            version,
+            saved_count,
+            custom_port.map_or_else(|| "default (48989)".to_string(), |p| p.to_string())
+        ))
+    }
+}
+
+fn tunnel_cmd(json_output: bool) -> Result<u8, Error> {
+    let udp_port = std::net::UdpSocket::bind("0.0.0.0:0")
+        .ok()
+        .and_then(|s| s.local_addr().ok())
+        .map(|a| a.port());
+    let udp_ok = udp_port.is_some();
+
+    let start = std::time::Instant::now();
+    let stun_ok = std::net::ToSocketAddrs::to_socket_addrs(&("stun.l.google.com", 19302))
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+        .is_some_and(|addr| {
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok()
+        });
+    let rtt_ms = if stun_ok {
+        Some(start.elapsed().as_millis() as u64)
+    } else {
+        None
+    };
+
+    if json_output {
+        print_json(&json!({
+            "udpSocketBindOk": udp_ok,
+            "ephemeralUdpPort": udp_port,
+            "stunTcpProbeOk": stun_ok,
+            "stunRttMs": rtt_ms,
+        }))?;
+    } else {
+        outln(format_args!(
+            "UDP bind: {}",
+            udp_port.map_or_else(|| "FAILED".to_string(), |p| format!("OK (port {p})"))
+        ))?;
+        outln(format_args!(
+            "STUN/ICE probe: {}",
+            rtt_ms.map_or_else(|| "UNREACHABLE".to_string(), |ms| format!("OK ({ms} ms)"))
+        ))?;
+    }
+    Ok(if udp_ok { 0 } else { 2 })
+}
+
+fn stream_stats_cmd(json_output: bool) -> Result<(), Error> {
+    let all = settings::diagnostic_events_json();
+    let stream_events: Vec<_> = all
+        .into_iter()
+        .filter(|ev| {
+            let s = ev.to_string().to_ascii_lowercase();
+            s.contains("stream") || s.contains("decode") || s.contains("fps") || s.contains("bitrate")
+        })
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if json_output {
+        print_json(&json!({
+            "count": stream_events.len(),
+            "streamEvents": stream_events,
+        }))
+    } else if stream_events.is_empty() {
+        outln(format_args!("No recent stream quality events recorded."))
+    } else {
+        for ev in stream_events {
+            outln(format_args!("{ev}"))?;
+        }
+        Ok(())
+    }
+}
+
+fn logs_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
+    let mut lines: usize = 30;
+    let mut i = 0;
+    while i < options.len() {
+        if options[i] == "--lines" {
+            let Some(val) = options.get(i + 1) else {
+                return Err(Error::Usage("Option --lines requires a positive integer.".into()));
+            };
+            lines = val
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .map(|n| n.min(200))
+                .ok_or_else(|| Error::Usage("Option --lines requires a positive integer.".into()))?;
+            i += 2;
+        } else if options[i] == "--json" {
+            i += 1;
+        } else {
+            return Err(Error::Usage(USAGE.into()));
+        }
+    }
+    let all = settings::diagnostic_events_json();
+    let start = all.len().saturating_sub(lines);
+    let recent = &all[start..];
+    if json_output {
+        print_json(&json!({
+            "platform": "windows-client",
+            "count": recent.len(),
+            "events": recent,
+        }))
+    } else if recent.is_empty() {
+        outln(format_args!("No recent anonymized client diagnostic events."))
+    } else {
+        for ev in recent {
+            outln(format_args!("{ev}"))?;
+        }
+        Ok(())
+    }
+}
+
+fn skill_cmd(options: &[&str], json_output: bool) -> Result<u8, Error> {
+    let sub = options.iter().copied().find(|a| !a.starts_with('-')).unwrap_or("show");
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let targets = [
+        ("agents", [".agents", "skills"]),
+        ("claude", [".claude", "skills"]),
+        ("codex", [".codex", "skills"]),
+        ("cursor", [".cursor", "skills"]),
+    ];
+
+    match sub {
+        "show" => {
+            io::stdout()
+                .write_all(EMBEDDED_DIAGNOSE_SKILL.as_bytes())
+                .map_err(|e| Error::Operation(e.to_string()))?;
+            Ok(0)
+        }
+        "status" => {
+            let Some(home) = home else {
+                return Err(Error::Operation("Unable to determine user home directory.".into()));
+            };
+            let items: Vec<_> = targets
+                .iter()
+                .map(|(name, rel)| {
+                    let path = home.join(rel[0]).join(rel[1]).join("piulink-diagnose").join("SKILL.md");
+                    let installed = path.exists();
+                    let up_to_date = installed
+                        && std::fs::read_to_string(&path).is_ok_and(|c| c == EMBEDDED_DIAGNOSE_SKILL);
+                    json!({
+                        "agent": name,
+                        "path": path.display().to_string(),
+                        "installed": installed,
+                        "upToDate": up_to_date,
+                    })
+                })
+                .collect();
+            if json_output {
+                print_json(&json!({ "skill": "piulink-diagnose", "targets": items }))?;
+            } else {
+                for item in &items {
+                    let state = if !item["installed"].as_bool().unwrap_or(false) {
+                        "not-installed"
+                    } else if item["upToDate"].as_bool().unwrap_or(false) {
+                        "up-to-date"
+                    } else {
+                        "outdated"
+                    };
+                    outln(format_args!(
+                        "{}\t{}\t{}",
+                        item["agent"].as_str().unwrap_or(""),
+                        state,
+                        item["path"].as_str().unwrap_or("")
+                    ))?;
+                }
+            }
+            Ok(0)
+        }
+        "install" => {
+            let mut agent_filter: Option<String> = None;
+            let mut custom_path: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < options.len() {
+                match options[i] {
+                    "--agent" => {
+                        let Some(val) = options.get(i + 1) else {
+                            return Err(Error::Usage("Option --agent requires a value.".into()));
+                        };
+                        agent_filter = Some(val.to_ascii_lowercase());
+                        i += 2;
+                    }
+                    "--path" => {
+                        let Some(val) = options.get(i + 1) else {
+                            return Err(Error::Usage("Option --path requires a value.".into()));
+                        };
+                        custom_path = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+
+            let mut dests: Vec<(String, PathBuf)> = Vec::new();
+            if let Some(dir) = custom_path {
+                dests.push((
+                    "custom".to_string(),
+                    dir.join("piulink-diagnose").join("SKILL.md"),
+                ));
+            } else {
+                let Some(home) = home else {
+                    return Err(Error::Operation("Unable to determine user home directory.".into()));
+                };
+                let filter = agent_filter.as_deref().unwrap_or("all");
+                for (name, rel) in &targets {
+                    if filter == "all" || filter == *name {
+                        dests.push((
+                            (*name).to_string(),
+                            home.join(rel[0]).join(rel[1]).join("piulink-diagnose").join("SKILL.md"),
+                        ));
+                    }
+                }
+                if dests.is_empty() {
+                    return Err(Error::Usage(
+                        "Invalid --agent. Use claude, codex, cursor, agents, or all.".into(),
+                    ));
+                }
+            }
+
+            let mut installed = Vec::with_capacity(dests.len());
+            for (agent, path) in &dests {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| Error::Operation(e.to_string()))?;
+                }
+                std::fs::write(path, EMBEDDED_DIAGNOSE_SKILL.as_bytes())
+                    .map_err(|e| Error::Operation(e.to_string()))?;
+                installed.push(json!({
+                    "agent": agent,
+                    "path": path.display().to_string(),
+                }));
+            }
+            if json_output {
+                print_json(&json!({ "skill": "piulink-diagnose", "installed": installed }))?;
+            } else {
+                for (agent, path) in &dests {
+                    outln(format_args!(
+                        "Installed piulink-diagnose ({agent}) -> {}",
+                        path.display()
+                    ))?;
+                }
+            }
+            Ok(0)
+        }
+        _ => Err(Error::Usage(
+            "Usage: piulink skill <show|status|install> [--agent claude|codex|cursor|agents|all] [--path DIR] [--json]".into(),
+        )),
+    }
 }
 
 #[cfg(test)]

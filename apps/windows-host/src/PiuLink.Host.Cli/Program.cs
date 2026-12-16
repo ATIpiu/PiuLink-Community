@@ -23,6 +23,15 @@ const string help = """
     piulink-host port                          Show active PiuLink base port and derived streaming ports
     piulink-host set-port <1024-65514|default> Configure a custom base port in sunshine.conf
     piulink-host status [--json]               Show pairing and streaming status
+    piulink-host displays [--json]             List attached physical and virtual displays
+    piulink-host audio [--json]                List Host audio output and virtual sound devices
+    piulink-host tunnel [--json]               Check local UDP bind and STUN/ICE reachability
+    piulink-host stream-stats [--json]         Show recent stream/encoder diagnostic events
+    piulink-host logs [--lines N] [--json]     Show recent local Host log lines (unredacted for local AI)
+    piulink-host service <status|start|stop|restart> [--json]
+                                               Query or control the PiuLinkRustStream service
+    piulink-host version [--json]              Show Host CLI version and platform info
+    piulink-host skill <show|status|install>   Inspect or install the AI diagnostic skill
     piulink-host end-stream                    Close the current Host application
     piulink-host repair-desktop                Run the Host's display recovery
 
@@ -102,6 +111,40 @@ try
             }
             return 0;
         }
+        case ["displays"] or ["displays", "--json"]:
+            return HostDiagnosticExtras.RunDisplays(args.Contains("--json"));
+        case ["audio"] or ["audio", "--json"]:
+            return await HostDiagnosticExtras.RunAudioAsync(args.Contains("--json"), token);
+        case ["tunnel"] or ["tunnel", "--json"]:
+            return await HostDiagnosticExtras.RunTunnelAsync(args.Contains("--json"), token);
+        case ["stream-stats"] or ["stream-stats", "--json"]:
+            return await HostDiagnosticExtras.RunStreamStatsAsync(args.Contains("--json"), token);
+        case ["skill", .. var skillArgs]:
+            return SkillCliCommands.Run(skillArgs);
+        case ["version"] or ["version", "--json"]:
+        {
+            var asJson = args.Contains("--json");
+            var version = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
+            if (asJson)
+            {
+                PrintJson(new
+                {
+                    name = "piulink-host",
+                    version,
+                    platform = "windows",
+                    arch = System.Runtime.InteropServices.RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(),
+                });
+            }
+            else
+            {
+                Console.WriteLine($"piulink-host {version} (windows/{System.Runtime.InteropServices.RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant()})");
+            }
+            return 0;
+        }
+        case ["logs", .. var logFlags]:
+            return await RunLogsAsync(logFlags, token);
+        case ["service", .. var serviceArgs]:
+            return await RunServiceCommandAsync(serviceArgs, token);
         case ["end-stream"] or ["--end-stream"]:
         {
             var credential = ReadCredential();
@@ -539,4 +582,103 @@ static async Task<int> ProbeRemoteHostAsync(string target, CancellationToken tok
     if (!anyServerInfo)
         Console.WriteLine("Hint: Check host firewall, verify PiuLinkRustStream is running, or run 'piulink-host check --upload' on the host PC.");
     return anyServerInfo ? 0 : 2;
+}
+
+static async Task<int> RunLogsAsync(string[] flags, CancellationToken token)
+{
+    var asJson = flags.Any(f => string.Equals(f, "--json", StringComparison.OrdinalIgnoreCase));
+    var lines = 30;
+    for (var i = 0; i < flags.Length; i++)
+    {
+        if (string.Equals(flags[i], "--lines", StringComparison.OrdinalIgnoreCase) && i + 1 < flags.Length && int.TryParse(flags[++i], out var parsed) && parsed > 0)
+        {
+            lines = Math.Min(parsed, 200);
+        }
+    }
+
+    var logDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "ATIPiu Labs", "PiuLink Host", "logs");
+    DiagnosticUpload.Initialize(logDir, "windows-host");
+    var prepared = await DiagnosticUpload.PrepareAsync(null);
+    var preview = DiagnosticUpload.Preview(prepared);
+    using var doc = JsonDocument.Parse(preview);
+    var allEvents = doc.RootElement.TryGetProperty("events", out var evProp) && evProp.ValueKind == JsonValueKind.Array
+        ? evProp.EnumerateArray().TakeLast(lines).Select(e => e.Clone()).ToArray()
+        : Array.Empty<JsonElement>();
+
+    if (asJson)
+    {
+        PrintJson(new { platform = "windows-host", count = allEvents.Length, events = allEvents });
+    }
+    else if (allEvents.Length == 0)
+    {
+        Console.WriteLine("No recent anonymized host diagnostic events.");
+    }
+    else
+    {
+        foreach (var ev in allEvents)
+        {
+            Console.WriteLine(ev.GetRawText());
+        }
+    }
+    return 0;
+}
+
+static async Task<int> RunServiceCommandAsync(string[] args, CancellationToken token)
+{
+    var asJson = args.Any(a => string.Equals(a, "--json", StringComparison.OrdinalIgnoreCase));
+    var action = args.FirstOrDefault(a => !a.StartsWith('-'))?.ToLowerInvariant() ?? "status";
+    const string serviceName = "PiuLinkRustStream";
+
+    if (action == "status")
+    {
+        var state = await QueryServiceStateAsync(serviceName, token);
+        if (asJson) PrintJson(new { service = serviceName, state });
+        else Console.WriteLine($"{serviceName}: {state}");
+        return state == "Running" ? 0 : 2;
+    }
+
+    if (action is not ("start" or "stop" or "restart"))
+    {
+        Console.Error.WriteLine("Usage: piulink-host service <status|start|stop|restart> [--json]");
+        return 64;
+    }
+
+    var commands = action == "restart" ? new[] { "stop", "start" } : new[] { action };
+    foreach (var cmd in commands)
+    {
+        var psi = new ProcessStartInfo("sc.exe", $"{cmd} {serviceName}")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        using var proc = Process.Start(psi);
+        if (proc is null)
+        {
+            Console.Error.WriteLine("Failed to launch sc.exe.");
+            return 1;
+        }
+        await proc.WaitForExitAsync(token);
+        if (proc.ExitCode != 0 && !(cmd == "stop" && proc.ExitCode == 1062))
+        {
+            var err = (await proc.StandardError.ReadToEndAsync(token)).Trim();
+            var outText = (await proc.StandardOutput.ReadToEndAsync(token)).Trim();
+            var msg = string.IsNullOrEmpty(err) ? outText : err;
+            if (asJson) PrintJson(new { service = serviceName, action, ok = false, error = msg });
+            else Console.Error.WriteLine($"Service {cmd} failed (elevated privileges may be required): {msg}");
+            return 1;
+        }
+        if (action == "restart" && cmd == "stop")
+        {
+            await Task.Delay(800, token);
+        }
+    }
+
+    var finalState = await QueryServiceStateAsync(serviceName, token);
+    if (asJson) PrintJson(new { service = serviceName, action, ok = true, state = finalState });
+    else Console.WriteLine($"{serviceName}: {finalState}");
+    return 0;
 }

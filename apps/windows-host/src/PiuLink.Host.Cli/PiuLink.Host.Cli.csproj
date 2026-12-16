@@ -21,5 +21,8 @@
     <Compile Include="../PiuLink.Host/Services/RemoteTerminalManager.cs" Link="RemoteTerminalManager.cs" />
     <ProjectReference Include="..\PiuLink.Host.Core\PiuLink.Host.Core.csproj" GlobalPropertiesToRemove="Version" />
   </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\..\..\skills\piulink-diagnose\SKILL.md" LogicalName="piulink-diagnose.SKILL.md" />
+  </ItemGroup>
   <Import Project="..\..\..\..\packages\diagnostics\Diagnostics.targets" />
 </Project>
