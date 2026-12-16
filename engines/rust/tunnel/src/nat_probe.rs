@@ -2,7 +2,7 @@ use crate::{
     net_iface::{V4IfaceAddr, V6IfaceAddr},
     stun::{
         probe_binding, probe_stun_batch, resolve_fallback_stun_v6, resolve_ipv4_addr,
-        resolve_ipv6_addr, resolve_secondary_stun_v4, DEFAULT_STUN_DELAYS_MS, STUN_ALT_PORT,
+        resolve_ipv6_addr, resolve_secondary_stun_v4_many, DEFAULT_STUN_DELAYS_MS, STUN_ALT_PORT,
         STUN_PRIMARY_PORT,
     },
     transport::{UdpSocketFactory, UdpSocketLike},
@@ -107,9 +107,9 @@ pub async fn probe_nat_profile(
     let v4_ifaces = factory.local_v4_ifaces();
     let v6_ifaces = factory.local_v6_ifaces();
 
-    // Resolve primary IPv4, secondary IPv4, and IPv6 STUN endpoints concurrently.
+    // Resolve primary IPv4, secondary IPv4 (2 distinct backup IPs), and IPv6 STUN endpoints concurrently.
     let no_primary = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
-    let (resolved_v4_p1, stun_v6_target, resolved_v4_sec) =
+    let (resolved_v4_p1, stun_v6_target, resolved_v4_secs) =
         if stun_override.is_some() || stun_v6_override.is_some() {
             let v4_fut = async {
                 if stun_override.is_some() {
@@ -131,9 +131,9 @@ pub async fn probe_nat_profile(
             };
             let sec_fut = async {
                 if stun_override.is_some() || stun_host.is_none() {
-                    None
+                    Vec::new()
                 } else {
-                    resolve_secondary_stun_v4(extra_stun, no_primary).await
+                    resolve_secondary_stun_v4_many(extra_stun, no_primary, 3).await
                 }
             };
             tokio::join!(v4_fut, v6_fut, sec_fut)
@@ -141,10 +141,10 @@ pub async fn probe_nat_profile(
             tokio::join!(
                 resolve_ipv4_addr(host, STUN_PRIMARY_PORT),
                 resolve_stun_v6_target(host, extra_stun),
-                resolve_secondary_stun_v4(extra_stun, no_primary)
+                resolve_secondary_stun_v4_many(extra_stun, no_primary, 3)
             )
         } else {
-            (None, None, None)
+            (None, None, Vec::new())
         };
 
     let mut stun_targets: Vec<SocketAddr> = Vec::new();
@@ -153,8 +153,17 @@ pub async fn probe_nat_profile(
     } else if let Some(p1) = resolved_v4_p1 {
         stun_targets.push(p1);
         stun_targets.push(SocketAddr::new(p1.ip(), STUN_ALT_PORT));
-        if let Some(sec) = resolved_v4_sec.filter(|sec| sec.ip() != p1.ip()) {
-            stun_targets.push(sec);
+        let mut seen_ips = HashSet::new();
+        seen_ips.insert(p1.ip());
+        let mut added_sec = 0usize;
+        for sec in resolved_v4_secs {
+            if seen_ips.insert(sec.ip()) {
+                stun_targets.push(sec);
+                added_sec += 1;
+                if added_sec >= 2 {
+                    break;
+                }
+            }
         }
     }
 
@@ -411,9 +420,24 @@ pub async fn probe_nat_profile(
 
     let (v4_sock, v4_iface, v4_local, v4_srflx, v4_kind, v4_delta, v4_port_hint, v4_anchor) =
         if let Some((sock, iface, local, batch, s2_mapped)) = chosen_v4 {
-            let observed: Vec<SocketAddr> = batch.into_iter().flatten().collect();
-            let (kind, delta, hint) =
-                classify_v4_nat(local, &observed, s2_mapped, v4_upnp.as_ref());
+            let mut observed: Vec<SocketAddr> = Vec::new();
+            let mut replied_stun_ips: HashSet<IpAddr> = HashSet::new();
+            for (idx, mapped_opt) in batch.into_iter().enumerate() {
+                if let Some(mapped) = mapped_opt {
+                    observed.push(mapped);
+                    if let Some(target) = stun_targets.get(idx) {
+                        replied_stun_ips.insert(target.ip());
+                    }
+                }
+            }
+            let has_multi_ip_stun = replied_stun_ips.len() >= 2;
+            let (kind, delta, hint) = classify_v4_nat_with_distinct_ips(
+                local,
+                &observed,
+                s2_mapped,
+                v4_upnp.as_ref(),
+                has_multi_ip_stun,
+            );
             let anchor = compute_v4_anchor(kind, delta, &observed, s2_mapped, v4_upnp.as_ref());
             let mut unique_srflx = Vec::new();
             let mut seen = HashSet::new();
@@ -531,6 +555,16 @@ pub fn classify_v4_nat(
     s2_mapped: Option<SocketAddr>,
     upnp: Option<&UpnpLease>,
 ) -> (NatKind, i16, PortPoolHint) {
+    classify_v4_nat_with_distinct_ips(local, observed, s2_mapped, upnp, true)
+}
+
+pub fn classify_v4_nat_with_distinct_ips(
+    local: SocketAddr,
+    observed: &[SocketAddr],
+    s2_mapped: Option<SocketAddr>,
+    upnp: Option<&UpnpLease>,
+    has_multi_ip_stun: bool,
+) -> (NatKind, i16, PortPoolHint) {
     let mut all_samples = observed.to_vec();
     if let Some(s2) = s2_mapped {
         all_samples.push(s2);
@@ -553,7 +587,12 @@ pub fn classify_v4_nat(
     }
 
     if observed.len() >= 2 && observed.iter().all(|a| a.port() == p1.port()) {
-        return (NatKind::Cone, 0, hint);
+        // Require consistent mapped ports across at least 2 distinct STUN server IPs
+        // before classifying as Cone, so Address-Dependent Mapping NAT is never misclassified.
+        if has_multi_ip_stun {
+            return (NatKind::Cone, 0, hint);
+        }
+        return (NatKind::Unknown, 0, hint);
     }
     if observed.len() < 2 {
         return (NatKind::Unknown, 0, hint);

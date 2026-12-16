@@ -398,6 +398,24 @@ fn build_initial_candidates(probe: &ProbeResult) -> Vec<SignalCandidate> {
         }
     }
 
+    // Tailscale EndpointSTUN4LocalPort: when behind symmetric NAT, also advertise
+    // (wan_ip, local_port) to cover manual port forwarding and first-packet port preservation.
+    if probe.profile.v4_kind.is_symmetric() {
+        if let (Some(&first_srflx), Some(v4_local)) = (probe.v4_srflx.first(), probe.v4_local) {
+            if v4_local.port() != 0 {
+                let local_port_cand = SocketAddr::new(first_srflx.ip(), v4_local.port());
+                if !cands.iter().any(|c| c.addr == local_port_cand) {
+                    cands.push(SignalCandidate {
+                        id,
+                        kind: CandidateKind::SrflxV4,
+                        addr: local_port_cand,
+                        pri: 115,
+                    });
+                }
+            }
+        }
+    }
+
     cands
 }
 
@@ -411,12 +429,12 @@ pub(super) struct WonCandidate {
 pub(super) fn path_bonus(kind: Option<CandidateKind>, peer: SocketAddr) -> i32 {
     match kind {
         Some(CandidateKind::LanV4) => 1000,
-        Some(CandidateKind::SrflxV6 | CandidateKind::HostV6) => 310,
         Some(CandidateKind::UpnpV4) => 220,
+        Some(CandidateKind::SrflxV6 | CandidateKind::HostV6) => 160,
         Some(CandidateKind::SrflxV4) => 100,
         None => {
             if peer.is_ipv6() {
-                300
+                160
             } else {
                 100
             }

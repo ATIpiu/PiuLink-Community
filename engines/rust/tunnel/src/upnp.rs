@@ -1,10 +1,28 @@
 use crate::transport::UdpSocketFactory;
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::net::UdpSocket;
+
+const DEFAULT_LEASE_SECS: u32 = 3600;
+const PORTMAP_TOTAL_TIMEOUT: Duration = Duration::from_millis(3000);
+const UPNP_HTTP_TIMEOUT: Duration = Duration::from_millis(1500);
+const SSDP_INITIAL_WAIT: Duration = Duration::from_millis(400);
+const SSDP_COLLECT_WINDOW: Duration = Duration::from_millis(50);
+const NAT_PMP_TIMEOUT: Duration = Duration::from_millis(500);
+const PCP_TIMEOUT: Duration = Duration::from_millis(500);
+
+const SSDP_ST_IGD2: &str = "urn:schemas-upnp-org:device:InternetGatewayDevice:2";
+const SSDP_ST_IGD1: &str = "urn:schemas-upnp-org:device:InternetGatewayDevice:1";
+const SSDP_ST_ALL: &str = "ssdp:all";
+
+const URN_WAN_IP_CONN_2: &str = "urn:schemas-upnp-org:service:WANIPConnection:2";
+const URN_WAN_IP_CONN_1: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
+const URN_WAN_PPP_CONN_1: &str = "urn:schemas-upnp-org:service:WANPPPConnection:1";
+const URN_LEGACY_WAN_IP_CONN_1: &str = "urn:dslforum-org:service:WANIPConnection:1";
+const URN_LEGACY_WAN_PPP_CONN_1: &str = "urn:dslforum-org:service:WANPPPConnection:1";
 
 #[derive(Clone, Debug)]
 pub struct UpnpLease {
@@ -53,9 +71,8 @@ pub async fn try_map_port(
     }
 
     let gw = factory.default_gateway_v4();
-    let timeout = Duration::from_millis(700);
 
-    tokio::time::timeout(timeout, async move {
+    tokio::time::timeout(PORTMAP_TOTAL_TIMEOUT, async move {
         let pcp_fut = async {
             if let Some(gw_ip) = gw {
                 try_pcp(gw_ip, local_ip, internal_port).await
@@ -70,7 +87,8 @@ pub async fn try_map_port(
                 None
             }
         };
-        let upnp_fut = tokio::task::spawn_blocking(move || try_upnp_igd(local_ip, internal_port));
+        let upnp_fut =
+            tokio::task::spawn_blocking(move || try_upnp_igd(gw, local_ip, internal_port));
 
         tokio::pin!(pcp_fut, pmp_fut, upnp_fut);
 
@@ -105,58 +123,79 @@ pub async fn try_map_port(
 }
 
 async fn try_nat_pmp(gw: Ipv4Addr, local_ip: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
+    try_nat_pmp_on_target(SocketAddr::new(IpAddr::V4(gw), 5351), local_ip, internal_port).await
+}
+
+async fn try_nat_pmp_on_target(
+    target: SocketAddr,
+    local_ip: Ipv4Addr,
+    internal_port: u16,
+) -> Option<UpnpLease> {
     let sock = UdpSocket::bind(SocketAddr::from((local_ip, 0))).await.ok()?;
-    let target = SocketAddr::new(IpAddr::V4(gw), 5351);
 
+    // Pipeline external address request and UDP MAP request back-to-back on the
+    // same socket so both replies arrive in a single RTT.
     let ext_req = [0u8, 0u8];
-    sock.send_to(&ext_req, target).await.ok()?;
-    let mut buf = [0u8; 64];
-    let (n, src) = tokio::time::timeout(Duration::from_millis(250), sock.recv_from(&mut buf))
-        .await
-        .ok()?
-        .ok()?;
-    if src != target
-        || n < 12
-        || buf[0] != 0
-        || buf[1] != 128
-        || u16::from_be_bytes([buf[2], buf[3]]) != 0
-    {
-        return None;
-    }
-    let ext_ip = Ipv4Addr::new(buf[8], buf[9], buf[10], buf[11]);
-    if !is_public_ipv4(ext_ip) {
-        return None;
-    }
-
     let mut map_req = [0u8; 12];
     map_req[0] = 0; // version
     map_req[1] = 1; // UDP MAP
     map_req[4..6].copy_from_slice(&internal_port.to_be_bytes());
     map_req[6..8].copy_from_slice(&internal_port.to_be_bytes());
-    map_req[8..12].copy_from_slice(&300u32.to_be_bytes());
+    map_req[8..12].copy_from_slice(&DEFAULT_LEASE_SECS.to_be_bytes());
+
+    sock.send_to(&ext_req, target).await.ok()?;
     sock.send_to(&map_req, target).await.ok()?;
 
-    let (n, src) = tokio::time::timeout(Duration::from_millis(250), sock.recv_from(&mut buf))
-        .await
-        .ok()?
-        .ok()?;
-    if src != target
-        || n < 16
-        || buf[0] != 0
-        || buf[1] != 129
-        || u16::from_be_bytes([buf[2], buf[3]]) != 0
-    {
-        return None;
+    let deadline = tokio::time::Instant::now() + NAT_PMP_TIMEOUT;
+    let mut buf = [0u8; 64];
+    let mut got_ext_ip: Option<Ipv4Addr> = None;
+    let mut got_ext_port: Option<u16> = None;
+
+    for _ in 0..8 {
+        let Ok(Ok((n, src))) =
+            tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
+        else {
+            break;
+        };
+        if src != target || n < 4 || buf[0] != 0 {
+            continue;
+        }
+        let result_code = u16::from_be_bytes([buf[2], buf[3]]);
+        if result_code != 0 {
+            return None;
+        }
+        match buf[1] {
+            128 if n >= 12 => {
+                let ext_ip = Ipv4Addr::new(buf[8], buf[9], buf[10], buf[11]);
+                if !is_public_ipv4(ext_ip) {
+                    return None;
+                }
+                got_ext_ip = Some(ext_ip);
+            }
+            129 if n >= 16 => {
+                let resp_internal = u16::from_be_bytes([buf[8], buf[9]]);
+                if resp_internal != internal_port {
+                    continue;
+                }
+                let ext_port = u16::from_be_bytes([buf[10], buf[11]]);
+                let lifetime = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+                if ext_port == 0 || lifetime == 0 {
+                    return None;
+                }
+                got_ext_port = Some(ext_port);
+            }
+            _ => continue,
+        }
+
+        if let (Some(ext_ip), Some(ext_port)) = (got_ext_ip, got_ext_port) {
+            return Some(UpnpLease {
+                external: SocketAddr::new(IpAddr::V4(ext_ip), ext_port),
+                protocol: "nat-pmp",
+            });
+        }
     }
-    let ext_port = u16::from_be_bytes([buf[10], buf[11]]);
-    let lifetime = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
-    if ext_port == 0 || lifetime == 0 {
-        return None;
-    }
-    Some(UpnpLease {
-        external: SocketAddr::new(IpAddr::V4(ext_ip), ext_port),
-        protocol: "nat-pmp",
-    })
+
+    None
 }
 
 async fn try_pcp(gw: Ipv4Addr, local_ip: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
@@ -166,7 +205,7 @@ async fn try_pcp(gw: Ipv4Addr, local_ip: Ipv4Addr, internal_port: u16) -> Option
     let mut req = [0u8; 60];
     req[0] = 2; // PCP version 2
     req[1] = 1; // MAP opcode
-    req[4..8].copy_from_slice(&300u32.to_be_bytes());
+    req[4..8].copy_from_slice(&DEFAULT_LEASE_SECS.to_be_bytes());
     // Client IPv4-mapped IPv6 ::ffff:a.b.c.d at [8..24]
     req[18] = 0xff;
     req[19] = 0xff;
@@ -184,7 +223,7 @@ async fn try_pcp(gw: Ipv4Addr, local_ip: Ipv4Addr, internal_port: u16) -> Option
 
     sock.send_to(&req, target).await.ok()?;
     let mut resp = [0u8; 96];
-    let (n, src) = tokio::time::timeout(Duration::from_millis(300), sock.recv_from(&mut resp))
+    let (n, src) = tokio::time::timeout(PCP_TIMEOUT, sock.recv_from(&mut resp))
         .await
         .ok()?
         .ok()?;
@@ -215,150 +254,553 @@ async fn try_pcp(gw: Ipv4Addr, local_ip: Ipv4Addr, internal_port: u16) -> Option
     })
 }
 
-fn try_upnp_igd(local_ip: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SsdpDiscovery {
+    location: String,
+    router_ip: Ipv4Addr,
+    usn: String,
+    st: String,
+}
+
+impl SsdpDiscovery {
+    fn rank(&self) -> u8 {
+        let has = |needle: &str| {
+            self.usn.to_ascii_lowercase().contains(needle)
+                || self.st.to_ascii_lowercase().contains(needle)
+        };
+        if has("internetgatewaydevice:2") {
+            0
+        } else if has("internetgatewaydevice:1") {
+            1
+        } else if has("wanipconnection:2") {
+            2
+        } else if has("wanipconnection:1") || has("wanpppconnection:1") {
+            3
+        } else {
+            4
+        }
+    }
+}
+
+fn parse_ssdp_response(text: &str, src_ip: Ipv4Addr) -> Option<SsdpDiscovery> {
+    if !src_ip.is_private() {
+        return None;
+    }
+    let mut location = None;
+    let mut usn = String::new();
+    let mut st = String::new();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("location") {
+            if let Some(validated) = same_lan_origin(val, src_ip) {
+                location = Some(validated);
+            }
+        } else if key.eq_ignore_ascii_case("usn") {
+            usn = val.to_owned();
+        } else if key.eq_ignore_ascii_case("st") {
+            st = val.to_owned();
+        }
+    }
+    Some(SsdpDiscovery {
+        location: location?,
+        router_ip: src_ip,
+        usn,
+        st,
+    })
+}
+
+fn dedup_and_sort_ssdp(
+    mut discoveries: Vec<SsdpDiscovery>,
+    gw: Option<Ipv4Addr>,
+) -> Vec<SsdpDiscovery> {
+    discoveries.sort_by(|a, b| {
+        a.rank()
+            .cmp(&b.rank())
+            .then_with(|| (Some(a.router_ip) != gw).cmp(&(Some(b.router_ip) != gw)))
+            .then_with(|| a.location.cmp(&b.location))
+    });
+    let mut deduped: Vec<SsdpDiscovery> = Vec::with_capacity(discoveries.len());
+    for d in discoveries {
+        if !deduped.iter().any(|existing| existing.location == d.location) {
+            deduped.push(d);
+        }
+    }
+    deduped
+}
+
+fn build_msearch_packet(st: &str) -> String {
+    format!(
+        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {st}\r\n\r\n"
+    )
+}
+
+fn try_upnp_igd(
+    gw: Option<Ipv4Addr>,
+    local_ip: Ipv4Addr,
+    internal_port: u16,
+) -> Option<UpnpLease> {
     let sock = std::net::UdpSocket::bind(SocketAddr::from((local_ip, 0))).ok()?;
-    sock.set_read_timeout(Some(Duration::from_millis(300))).ok()?;
-    let ssdp_targets = [
-        "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
-        "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
-    ];
+    let ssdp_targets = [SSDP_ST_IGD2, SSDP_ST_IGD1, SSDP_ST_ALL];
+
+    // Send unicast M-SEARCH to the default gateway first to punch through host
+    // firewalls (Windows/macOS) and support LANs where multicast is blocked.
+    if let Some(gw_ip) = gw {
+        let gw_target = SocketAddr::new(IpAddr::V4(gw_ip), 1900);
+        for st in ssdp_targets {
+            let msg = build_msearch_packet(st);
+            let _ = sock.send_to(msg.as_bytes(), gw_target);
+        }
+    }
+
+    // Then multicast to 239.255.255.250:1900 for strict-UPnP devices.
     for st in ssdp_targets {
-        let msg = format!(
-            "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {st}\r\n\r\n"
-        );
+        let msg = build_msearch_packet(st);
         let _ = sock.send_to(msg.as_bytes(), "239.255.255.250:1900");
     }
 
+    let initial_deadline = Instant::now() + SSDP_INITIAL_WAIT;
+    let mut collect_deadline: Option<Instant> = None;
     let mut buf = [0u8; 2048];
-    let mut location: Option<(String, Ipv4Addr)> = None;
-    for _ in 0..4 {
+    let mut discoveries = Vec::new();
+
+    for _ in 0..32 {
+        let deadline = collect_deadline.unwrap_or(initial_deadline);
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        sock.set_read_timeout(Some(remaining)).ok()?;
         let Ok((n, src)) = sock.recv_from(&mut buf) else {
             break;
         };
         let IpAddr::V4(src_ip) = src.ip() else {
             continue;
         };
-        if !src_ip.is_private() {
-            continue;
-        }
         let text = String::from_utf8_lossy(&buf[..n]);
-        for line in text.lines() {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("location") {
-                    if let Some(validated) = same_lan_origin(v.trim(), src_ip) {
-                        location = Some((validated, src_ip));
-                        break;
-                    }
-                }
+        if let Some(disc) = parse_ssdp_response(&text, src_ip) {
+            discoveries.push(disc);
+            if collect_deadline.is_none() {
+                collect_deadline = Some(Instant::now() + SSDP_COLLECT_WINDOW);
             }
         }
-        if location.is_some() {
-            break;
-        }
     }
-    let (location, router_ip) = location?;
+
+    let discoveries = dedup_and_sort_ssdp(discoveries, gw);
+    if discoveries.is_empty() {
+        return None;
+    }
 
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .proxy(None)
-        .timeout_global(Some(Duration::from_millis(400)))
+        .http_status_as_error(false)
+        .timeout_global(Some(UPNP_HTTP_TIMEOUT))
         .build()
         .into();
-    let desc_xml = agent
-        .get(&location)
-        .call()
-        .ok()?
-        .into_body()
-        .into_with_config()
-        .limit(64 * 1024)
-        .read_to_string()
-        .ok()?;
 
-    let (service_type, control_path) = find_igd_control_url(&desc_xml)?;
-    let base = extract_xml_tag(&desc_xml, "URLBase");
-    let raw_control_url = resolve_relative_url(
-        base.as_deref()
+    for disc in discoveries {
+        let Ok(desc_res) = agent.get(&disc.location).call() else {
+            continue;
+        };
+        if desc_res.status() != 200 {
+            continue;
+        }
+        let Ok(desc_xml) = desc_res
+            .into_body()
+            .into_with_config()
+            .limit(64 * 1024)
+            .read_to_string()
+        else {
+            continue;
+        };
+
+        let services = find_igd_services(&desc_xml);
+        if services.is_empty() {
+            continue;
+        }
+        let base = extract_xml_tag(&desc_xml, "URLBase");
+        let base_url = base
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&location),
-        &control_path,
-    )?;
-    let control_url = same_lan_origin(&raw_control_url, router_ip)?;
+            .unwrap_or(&disc.location);
 
-    let add_soap = format!(
-        r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:AddPortMapping xmlns:u="{service_type}"><NewRemoteHost></NewRemoteHost><NewExternalPort>{internal_port}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>{internal_port}</NewInternalPort><NewInternalClient>{local_ip}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>PiuLink</NewPortMappingDescription><NewLeaseDuration>300</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>"#
-    );
-    let add_res = agent
-        .post(&control_url)
-        .header("Content-Type", "text/xml; charset=\"utf-8\"")
-        .header(
-            "SOAPAction",
-            &format!("\"{service_type}#AddPortMapping\""),
-        )
-        .send(add_soap.as_bytes())
-        .ok()?;
-    if add_res.status() != 200 {
-        return None;
+        for svc in services {
+            let Some(raw_control_url) = resolve_relative_url(base_url, &svc.control_url) else {
+                continue;
+            };
+            let Some(control_url) = same_lan_origin(&raw_control_url, disc.router_ip) else {
+                continue;
+            };
+
+            // Query external IP first so we never create (or leak permanent)
+            // mappings on CGNAT / private / disconnected WAN services.
+            let Some(ext_ip) = get_external_ip(&agent, &control_url, &svc.service_type) else {
+                continue;
+            };
+            if !is_public_ipv4(ext_ip) {
+                continue;
+            }
+
+            if let Some(ext_port) = map_port_with_retries(
+                &svc.service_type,
+                internal_port,
+                pick_random_unprivileged_port,
+                |action, req_ext_port, lease_secs| {
+                    send_port_mapping_soap(
+                        &agent,
+                        &control_url,
+                        &svc.service_type,
+                        action,
+                        req_ext_port,
+                        internal_port,
+                        local_ip,
+                        lease_secs,
+                    )
+                },
+            ) {
+                return Some(UpnpLease {
+                    external: SocketAddr::new(IpAddr::V4(ext_ip), ext_port),
+                    protocol: "upnp-igd",
+                });
+            }
+        }
     }
 
+    None
+}
+
+fn get_external_ip(agent: &ureq::Agent, control_url: &str, service_type: &str) -> Option<Ipv4Addr> {
     let ip_soap = format!(
         r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:GetExternalIPAddress xmlns:u="{service_type}"></u:GetExternalIPAddress></s:Body></s:Envelope>"#
     );
-    let ip_xml = agent
-        .post(&control_url)
+    let ip_res = agent
+        .post(control_url)
         .header("Content-Type", "text/xml; charset=\"utf-8\"")
         .header(
             "SOAPAction",
             &format!("\"{service_type}#GetExternalIPAddress\""),
         )
         .send(ip_soap.as_bytes())
-        .ok()?
+        .ok()?;
+    if ip_res.status() != 200 {
+        return None;
+    }
+    let ip_xml = ip_res
         .into_body()
         .into_with_config()
         .limit(16 * 1024)
         .read_to_string()
         .ok()?;
-
-    let ext_ip: Ipv4Addr = extract_xml_tag(&ip_xml, "NewExternalIPAddress")?
+    extract_xml_tag(&ip_xml, "NewExternalIPAddress")?
         .trim()
         .parse()
-        .ok()?;
-    if !is_public_ipv4(ext_ip) {
-        return None;
-    }
-    Some(UpnpLease {
-        external: SocketAddr::new(IpAddr::V4(ext_ip), internal_port),
-        protocol: "upnp-igd",
-    })
+        .ok()
 }
 
-fn find_igd_control_url(xml: &str) -> Option<(String, String)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoapMappingAction {
+    AddAnyPortMapping,
+    AddPortMapping,
+}
+
+impl SoapMappingAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            SoapMappingAction::AddAnyPortMapping => "AddAnyPortMapping",
+            SoapMappingAction::AddPortMapping => "AddPortMapping",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoapCallResult {
+    Mapped(u16),
+    Error(Option<u16>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_port_mapping_soap(
+    agent: &ureq::Agent,
+    control_url: &str,
+    service_type: &str,
+    action: SoapMappingAction,
+    external_port: u16,
+    internal_port: u16,
+    local_ip: Ipv4Addr,
+    lease_secs: u32,
+) -> SoapCallResult {
+    let action_name = action.as_str();
+    let soap_body = format!(
+        r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action_name} xmlns:u="{service_type}"><NewRemoteHost></NewRemoteHost><NewExternalPort>{external_port}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>{internal_port}</NewInternalPort><NewInternalClient>{local_ip}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>PiuLink</NewPortMappingDescription><NewLeaseDuration>{lease_secs}</NewLeaseDuration></u:{action_name}></s:Body></s:Envelope>"#
+    );
+    let Ok(res) = agent
+        .post(control_url)
+        .header("Content-Type", "text/xml; charset=\"utf-8\"")
+        .header("SOAPAction", &format!("\"{service_type}#{action_name}\""))
+        .send(soap_body.as_bytes())
+    else {
+        return SoapCallResult::Error(None);
+    };
+
+    let status = res.status();
+    let body = res
+        .into_body()
+        .into_with_config()
+        .limit(16 * 1024)
+        .read_to_string()
+        .unwrap_or_default();
+
+    if status == 200 {
+        return match action {
+            SoapMappingAction::AddAnyPortMapping => {
+                let reserved = extract_xml_tag(&body, "NewReservedPort")
+                    .and_then(|s| s.trim().parse::<u16>().ok())
+                    .filter(|&p| p != 0)
+                    .unwrap_or(external_port);
+                SoapCallResult::Mapped(reserved)
+            }
+            SoapMappingAction::AddPortMapping => SoapCallResult::Mapped(external_port),
+        };
+    }
+
+    SoapCallResult::Error(parse_soap_error_code(&body))
+}
+
+fn pick_random_unprivileged_port(exclude: u16) -> u16 {
+    let mut rng = rand::thread_rng();
+    for _ in 0..8 {
+        let p = rng.gen_range(1024..=65535);
+        if p != exclude {
+            return p;
+        }
+    }
+    if exclude == 65535 {
+        1024
+    } else {
+        exclude.saturating_add(1).max(1024)
+    }
+}
+
+fn map_port_with_retries<F, R>(
+    service_type: &str,
+    internal_port: u16,
+    mut pick_random_port: R,
+    mut call_soap: F,
+) -> Option<u16>
+where
+    F: FnMut(SoapMappingAction, u16, u32) -> SoapCallResult,
+    R: FnMut(u16) -> u16,
+{
+    let initial_port = if internal_port < 1024 {
+        pick_random_port(internal_port)
+    } else {
+        internal_port
+    };
+
+    let is_wan_ip_v2 = service_type.trim().eq_ignore_ascii_case(URN_WAN_IP_CONN_2);
+    if is_wan_ip_v2 {
+        match call_soap(
+            SoapMappingAction::AddAnyPortMapping,
+            initial_port,
+            DEFAULT_LEASE_SECS,
+        ) {
+            SoapCallResult::Mapped(port) if port != 0 => return Some(port),
+            SoapCallResult::Error(Some(725 | 402)) => {
+                if let SoapCallResult::Mapped(port) =
+                    call_soap(SoapMappingAction::AddAnyPortMapping, initial_port, 0)
+                {
+                    if port != 0 {
+                        return Some(port);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut ext_port = initial_port;
+    let mut lease_secs = DEFAULT_LEASE_SECS;
+    let mut retried_permanent = false;
+    let mut conflict_retries = 0u8;
+
+    loop {
+        match call_soap(SoapMappingAction::AddPortMapping, ext_port, lease_secs) {
+            SoapCallResult::Mapped(port) if port != 0 => return Some(port),
+            SoapCallResult::Mapped(_) => return None,
+            SoapCallResult::Error(Some(725 | 402)) if !retried_permanent => {
+                retried_permanent = true;
+                lease_secs = 0;
+            }
+            SoapCallResult::Error(Some(718)) if conflict_retries < 2 => {
+                conflict_retries += 1;
+                ext_port = pick_random_port(ext_port);
+            }
+            SoapCallResult::Error(_) => return None,
+        }
+    }
+}
+
+fn parse_soap_error_code(xml: &str) -> Option<u16> {
+    extract_xml_tag(xml, "errorCode")?.trim().parse::<u16>().ok()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IgdService {
+    service_type: String,
+    control_url: String,
+    priority: u8,
+}
+
+fn igd_service_priority(service_type: &str) -> Option<u8> {
+    let st = service_type.trim();
+    if st.eq_ignore_ascii_case(URN_WAN_IP_CONN_2) {
+        Some(0)
+    } else if st.eq_ignore_ascii_case(URN_WAN_IP_CONN_1) {
+        Some(1)
+    } else if st.eq_ignore_ascii_case(URN_WAN_PPP_CONN_1) {
+        Some(2)
+    } else if st.eq_ignore_ascii_case(URN_LEGACY_WAN_IP_CONN_1) {
+        Some(3)
+    } else if st.eq_ignore_ascii_case(URN_LEGACY_WAN_PPP_CONN_1) {
+        Some(4)
+    } else if st.contains("WANIPConnection") || st.contains("WANPPPConnection") {
+        Some(5)
+    } else {
+        None
+    }
+}
+
+fn find_igd_services(xml: &str) -> Vec<IgdService> {
+    let mut services = Vec::new();
     let mut pos = 0usize;
-    while let Some(rel_start) = xml[pos..].find("<service>") {
-        let block_start = pos + rel_start;
-        let Some(rel_end) = xml[block_start..].find("</service>") else {
+
+    while pos < xml.len() {
+        let Some(rel_lt) = xml[pos..].find('<') else {
             break;
         };
-        let block = &xml[block_start..block_start + rel_end];
-        if let (Some(st), Some(ctrl)) = (
-            extract_xml_tag(block, "serviceType"),
-            extract_xml_tag(block, "controlURL"),
-        ) {
-            if st.contains("WANIPConnection") || st.contains("WANPPPConnection") {
-                return Some((st.trim().to_owned(), ctrl.trim().to_owned()));
+        let lt = pos + rel_lt;
+        let rest = &xml[lt + 1..];
+        let Some(gt_rel) = rest.find('>') else {
+            break;
+        };
+        let tag_header = &rest[..gt_rel];
+        let name_end = tag_header
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(tag_header.len());
+        let full_name = &tag_header[..name_end];
+        let local_name = full_name.rsplit(':').next().unwrap_or(full_name);
+
+        if !rest.starts_with('/')
+            && !tag_header.trim_end().ends_with('/')
+            && local_name.eq_ignore_ascii_case("service")
+        {
+            let content_start = lt + 1 + gt_rel + 1;
+            let mut close_search = content_start;
+            let mut block_end = None;
+            while let Some(close_rel) = xml[close_search..].find("</") {
+                let close_pos = close_search + close_rel;
+                let close_rest = &xml[close_pos + 2..];
+                let Some(close_gt) = close_rest.find('>') else {
+                    break;
+                };
+                let close_name = close_rest[..close_gt].trim();
+                let close_local = close_name.rsplit(':').next().unwrap_or(close_name);
+                if close_local.eq_ignore_ascii_case("service") {
+                    block_end = Some((close_pos, close_pos + 2 + close_gt + 1));
+                    break;
+                }
+                close_search = close_pos + 2;
             }
+
+            let Some((end_idx, next_pos)) = block_end else {
+                break;
+            };
+            let block = &xml[content_start..end_idx];
+            if let (Some(st), Some(ctrl)) = (
+                extract_xml_tag(block, "serviceType"),
+                extract_xml_tag(block, "controlURL"),
+            ) {
+                let st_trimmed = st.trim();
+                let ctrl_trimmed = ctrl.trim();
+                if !ctrl_trimmed.is_empty() {
+                    if let Some(priority) = igd_service_priority(st_trimmed) {
+                        let candidate = IgdService {
+                            service_type: st_trimmed.to_owned(),
+                            control_url: ctrl_trimmed.to_owned(),
+                            priority,
+                        };
+                        if !services.contains(&candidate) {
+                            services.push(candidate);
+                        }
+                    }
+                }
+            }
+            pos = next_pos;
+        } else {
+            pos = lt + 1 + gt_rel + 1;
         }
-        pos = block_start + rel_end;
     }
-    None
+
+    services.sort_by_key(|s| s.priority);
+    services
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)?;
-    Some(xml[start..start + end].to_owned())
+    let bytes = xml.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = xml[i..].find('<') else {
+            break;
+        };
+        let lt = i + rel_lt;
+        let rest = &xml[lt + 1..];
+        if rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('!') {
+            i = lt + 1;
+            continue;
+        }
+        let Some(gt_rel) = rest.find('>') else {
+            break;
+        };
+        let tag_header = &rest[..gt_rel];
+        let is_self_closing = tag_header.trim_end().ends_with('/');
+        let name_end = tag_header
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(tag_header.len());
+        let full_name = &tag_header[..name_end];
+        let local_name = full_name.rsplit(':').next().unwrap_or(full_name);
+
+        if local_name.as_bytes().eq_ignore_ascii_case(tag_bytes) {
+            if is_self_closing {
+                return Some(String::new());
+            }
+            let content_start = lt + 1 + gt_rel + 1;
+            let mut search = content_start;
+            while let Some(close_rel) = xml[search..].find("</") {
+                let close_pos = search + close_rel;
+                let close_rest = &xml[close_pos + 2..];
+                let Some(close_gt) = close_rest.find('>') else {
+                    break;
+                };
+                let close_name = close_rest[..close_gt].trim();
+                let close_local = close_name.rsplit(':').next().unwrap_or(close_name);
+                if close_local.as_bytes().eq_ignore_ascii_case(tag_bytes) {
+                    return Some(xml[content_start..close_pos].to_owned());
+                }
+                search = close_pos + 2;
+            }
+            return None;
+        }
+        i = lt + 1 + gt_rel + 1;
+    }
+    None
 }
 
 fn resolve_relative_url(base: &str, rel: &str) -> Option<String> {
@@ -368,16 +810,286 @@ fn resolve_relative_url(base: &str, rel: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_relative_url;
+    use super::*;
 
     #[test]
     fn control_endpoint_is_relative_to_its_description_or_base() {
         for (base, path, expected) in [
-            ("http://192.0.2.1/igd/device.xml", "control", "http://192.0.2.1/igd/control"),
-            ("http://192.0.2.1/igd/device.xml", "/control", "http://192.0.2.1/control"),
-            ("http://192.0.2.1/igd/", "../wan/control", "http://192.0.2.1/wan/control"),
+            (
+                "http://192.0.2.1/igd/device.xml",
+                "control",
+                "http://192.0.2.1/igd/control",
+            ),
+            (
+                "http://192.0.2.1/igd/device.xml",
+                "/control",
+                "http://192.0.2.1/control",
+            ),
+            (
+                "http://192.0.2.1/igd/",
+                "../wan/control",
+                "http://192.0.2.1/wan/control",
+            ),
         ] {
             assert_eq!(resolve_relative_url(base, path).as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn find_igd_services_orders_by_priority_and_supports_tr064() {
+        // Simulates a Chinese ONT / optical modem putting TR069/IPTV/legacy services first.
+        let xml = r#"
+        <root>
+          <device>
+            <serviceList>
+              <service>
+                <serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType>
+                <controlURL>/ctl/L3F</controlURL>
+              </service>
+              <service>
+                <serviceType>urn:dslforum-org:service:WANPPPConnection:1</serviceType>
+                <controlURL>/ctl/tr064_ppp</controlURL>
+              </service>
+              <service>
+                <serviceType>urn:dslforum-org:service:WANIPConnection:1</serviceType>
+                <controlURL>/ctl/tr064_ip</controlURL>
+              </service>
+              <service>
+                <serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType>
+                <controlURL>/ctl/ppp1</controlURL>
+              </service>
+              <service>
+                <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+                <controlURL>/ctl/ip1</controlURL>
+              </service>
+              <service>
+                <serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType>
+                <controlURL>/ctl/ip2</controlURL>
+              </service>
+            </serviceList>
+          </device>
+        </root>"#;
+
+        let services = find_igd_services(xml);
+        let ordered: Vec<(&str, &str)> = services
+            .iter()
+            .map(|s| (s.service_type.as_str(), s.control_url.as_str()))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                (URN_WAN_IP_CONN_2, "/ctl/ip2"),
+                (URN_WAN_IP_CONN_1, "/ctl/ip1"),
+                (URN_WAN_PPP_CONN_1, "/ctl/ppp1"),
+                (URN_LEGACY_WAN_IP_CONN_1, "/ctl/tr064_ip"),
+                (URN_LEGACY_WAN_PPP_CONN_1, "/ctl/tr064_ppp"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_soap_error_code_extracts_standard_and_namespaced_faults() {
+        let fault_725 = r#"<?xml version="1.0"?>
+        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+          <s:Body>
+            <s:Fault>
+              <faultcode>s:Client</faultcode>
+              <faultstring>UPnPError</faultstring>
+              <detail>
+                <UPnPError xmlns="urn:schemas-upnp-org:control-1-0">
+                  <errorCode>725</errorCode>
+                  <errorDescription>OnlyPermanentLeasesSupported</errorDescription>
+                </UPnPError>
+              </detail>
+            </s:Fault>
+          </s:Body>
+        </s:Envelope>"#;
+        assert_eq!(parse_soap_error_code(fault_725), Some(725));
+
+        let fault_ns = r#"<detail><u:UPnPError><u:errorCode xmlns:u="urn:x"> 402 </u:errorCode></u:UPnPError></detail>"#;
+        assert_eq!(parse_soap_error_code(fault_ns), Some(402));
+
+        assert_eq!(parse_soap_error_code("<ok>done</ok>"), None);
+    }
+
+    #[test]
+    fn permanent_lease_fallback_on_725_and_402() {
+        for err_code in [725u16, 402u16] {
+            let mut calls = Vec::new();
+            let mapped = map_port_with_retries(
+                URN_WAN_IP_CONN_1,
+                41234,
+                |_| 55555,
+                |action, ext_port, lease| {
+                    calls.push((action, ext_port, lease));
+                    if lease != 0 {
+                        SoapCallResult::Error(Some(err_code))
+                    } else {
+                        SoapCallResult::Mapped(ext_port)
+                    }
+                },
+            );
+            assert_eq!(mapped, Some(41234));
+            assert_eq!(
+                calls,
+                vec![
+                    (SoapMappingAction::AddPortMapping, 41234, DEFAULT_LEASE_SECS),
+                    (SoapMappingAction::AddPortMapping, 41234, 0),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn wan_ip_v2_prefers_add_any_port_mapping_and_retries_permanent_on_725() {
+        let mut calls = Vec::new();
+        let mapped = map_port_with_retries(
+            URN_WAN_IP_CONN_2,
+            41234,
+            |_| 55555,
+            |action, ext_port, lease| {
+                calls.push((action, ext_port, lease));
+                if lease != 0 {
+                    SoapCallResult::Error(Some(725))
+                } else {
+                    SoapCallResult::Mapped(51820)
+                }
+            },
+        );
+        assert_eq!(mapped, Some(51820));
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    SoapMappingAction::AddAnyPortMapping,
+                    41234,
+                    DEFAULT_LEASE_SECS
+                ),
+                (SoapMappingAction::AddAnyPortMapping, 41234, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn conflict_718_retries_up_to_two_times_with_random_ports() {
+        let mut random_ports = vec![30001u16, 40002u16, 50003u16].into_iter();
+        let mut calls = Vec::new();
+
+        // Succeeds on the 2nd retry (3rd attempt total).
+        let mapped = map_port_with_retries(
+            URN_WAN_PPP_CONN_1,
+            41234,
+            |_| random_ports.next().unwrap(),
+            |action, ext_port, lease| {
+                calls.push((action, ext_port, lease));
+                if calls.len() < 3 {
+                    SoapCallResult::Error(Some(718))
+                } else {
+                    SoapCallResult::Mapped(ext_port)
+                }
+            },
+        );
+        assert_eq!(mapped, Some(40002));
+        assert_eq!(
+            calls,
+            vec![
+                (SoapMappingAction::AddPortMapping, 41234, DEFAULT_LEASE_SECS),
+                (SoapMappingAction::AddPortMapping, 30001, DEFAULT_LEASE_SECS),
+                (SoapMappingAction::AddPortMapping, 40002, DEFAULT_LEASE_SECS),
+            ]
+        );
+
+        // Fails after 2 conflict retries (3 attempts total).
+        let mut random_ports = vec![30001u16, 40002u16, 50003u16].into_iter();
+        let mut attempts = 0usize;
+        let failed = map_port_with_retries(
+            URN_WAN_PPP_CONN_1,
+            41234,
+            |_| random_ports.next().unwrap(),
+            |_, _, _| {
+                attempts += 1;
+                SoapCallResult::Error(Some(718))
+            },
+        );
+        assert_eq!(failed, None);
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn ssdp_dedup_prefers_igd2_over_igd1_and_validates_private_origin() {
+        let gw = Ipv4Addr::new(192, 168, 1, 1);
+        let pkt_igd1 = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:5000/rootDesc.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nUSN: uuid:router::urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
+        let pkt_igd2 = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:5000/igd2.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:2\r\nUSN: uuid:router::urn:schemas-upnp-org:device:InternetGatewayDevice:2\r\n\r\n";
+        let pkt_igd2_dup = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:5000/igd2.xml\r\nST: ssdp:all\r\nUSN: uuid:router::upnp:rootdevice\r\n\r\n";
+        let pkt_ssrf = "HTTP/1.1 200 OK\r\nLOCATION: http://169.254.169.254/latest/meta-data/\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:2\r\n\r\n";
+
+        assert!(parse_ssdp_response(pkt_ssrf, gw).is_none());
+        assert!(parse_ssdp_response(pkt_igd2, Ipv4Addr::new(8, 8, 8, 8)).is_none());
+
+        let list = vec![
+            parse_ssdp_response(pkt_igd1, gw).unwrap(),
+            parse_ssdp_response(pkt_igd2_dup, gw).unwrap(),
+            parse_ssdp_response(pkt_igd2, gw).unwrap(),
+        ];
+        let sorted = dedup_and_sort_ssdp(list, Some(gw));
+        assert_eq!(sorted.len(), 2);
+        assert_eq!(sorted[0].location, "http://192.168.1.1:5000/igd2.xml");
+        assert_eq!(sorted[0].rank(), 0);
+        assert_eq!(sorted[1].location, "http://192.168.1.1:5000/rootDesc.xml");
+        assert_eq!(sorted[1].rank(), 1);
+    }
+
+    #[tokio::test]
+    async fn nat_pmp_pipelines_ext_addr_and_map_in_single_rtt() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let mut got_ext = false;
+            let mut got_map = false;
+            let mut client_addr = None;
+            let mut internal_port = 0u16;
+            let mut lifetime = 0u32;
+
+            while !(got_ext && got_map) {
+                let (n, src) = server.recv_from(&mut buf).await.unwrap();
+                client_addr = Some(src);
+                if n == 2 && buf[0] == 0 && buf[1] == 0 {
+                    got_ext = true;
+                } else if n == 12 && buf[0] == 0 && buf[1] == 1 {
+                    got_map = true;
+                    internal_port = u16::from_be_bytes([buf[4], buf[5]]);
+                    lifetime = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                }
+            }
+            assert_eq!(lifetime, DEFAULT_LEASE_SECS);
+            let dst = client_addr.unwrap();
+
+            // Reply out-of-order (MAP first, then ext_addr) to verify loop handles either order.
+            let mut map_resp = [0u8; 16];
+            map_resp[0] = 0;
+            map_resp[1] = 129;
+            map_resp[8..10].copy_from_slice(&internal_port.to_be_bytes());
+            map_resp[10..12].copy_from_slice(&54321u16.to_be_bytes());
+            map_resp[12..16].copy_from_slice(&DEFAULT_LEASE_SECS.to_be_bytes());
+            server.send_to(&map_resp, dst).await.unwrap();
+
+            let mut ext_resp = [0u8; 12];
+            ext_resp[0] = 0;
+            ext_resp[1] = 128;
+            ext_resp[8..12].copy_from_slice(&[203, 0, 113, 42]);
+            server.send_to(&ext_resp, dst).await.unwrap();
+        });
+
+        let lease = try_nat_pmp_on_target(server_addr, Ipv4Addr::LOCALHOST, 41234)
+            .await
+            .expect("pipelined NAT-PMP should succeed");
+        assert_eq!(lease.protocol, "nat-pmp");
+        assert_eq!(
+            lease.external,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)), 54321)
+        );
+        srv_task.await.unwrap();
     }
 }

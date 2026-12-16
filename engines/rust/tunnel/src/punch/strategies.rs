@@ -115,7 +115,7 @@ pub(super) fn compute_start_after(local_rtt: u32, peer_rtt: u32) -> u64 {
 
 pub(super) fn birthday_params(factory: &dyn UdpSocketFactory) -> (usize, usize) {
     if factory.is_simulated() {
-        return (256, 512);
+        return (96, 1536);
     }
     #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
     {
@@ -124,8 +124,34 @@ pub(super) fn birthday_params(factory: &dyn UdpSocketFactory) -> (usize, usize) 
     }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
     {
-        (256, 2048)
+        (128, 2048)
     }
+}
+
+pub(super) fn dual_predict_socket_count(factory: &dyn UdpSocketFactory) -> usize {
+    if factory.is_simulated() {
+        return 24;
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
+    {
+        24
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
+    {
+        32
+    }
+}
+
+pub(super) fn compute_dual_predict_target(
+    base_addr: SocketAddr,
+    delta: i16,
+    n_sockets: usize,
+) -> SocketAddr {
+    let sign: i32 = if delta < 0 { -1 } else { 1 };
+    let step = delta.unsigned_abs().max(1) as i32;
+    let half = (n_sockets / 2).max(1) as i32;
+    let target_port = (base_addr.port() as i32 + sign * (step * half)).clamp(1024, 65535) as u16;
+    SocketAddr::new(base_addr.ip(), target_port)
 }
 
 pub(super) async fn refresh_for_kind(
@@ -288,108 +314,52 @@ fn build_predict_ports(anchor: u16, delta: i16, limit: usize) -> Vec<u16> {
     ports
 }
 
-fn build_dual_predict_ports(anchor: u16, delta: i16) -> Vec<u16> {
-    let sign: i32 = if delta < 0 { -1 } else { 1 };
-    let step = delta.unsigned_abs().max(1) as i32;
-    let base = anchor as i32;
-    let mut rng = rand::rngs::StdRng::from_entropy();
-    let mut out = Vec::with_capacity(320);
-    let mut seen = HashSet::new();
-
-    // Strictly unique, drift-compensated shuffled blocks so NAT allocation advances 1:1 with index
-    // while tracking ~10-15% concurrent background port-steal jitter (slope ~1.12..1.15).
-    // (start_off, block_len, block_stride, num_blocks)
-    let phases: &[(i32, usize, usize, usize)] = &[
-        (1, 12, 12, 5),   // Phase A: offsets 1..=60 (zero gap for 0..8% drift)
-        (64, 14, 16, 8),  // Phase B: slope 1.14 across offsets 64..=190
-        (194, 20, 23, 6), // Phase C: slope 1.15 across offsets 194..=328
-    ];
-
-    for &(start_off, block_len, block_stride, num_blocks) in phases {
-        for b in 0..num_blocks {
-            let b_start = start_off + (b * block_stride) as i32;
-            let mut block: Vec<i32> = (b_start..b_start + block_len as i32).collect();
-            block.shuffle(&mut rng);
-            for off in block {
-                let p = base + sign * (off * step);
-                if (1024..=65535).contains(&p) && seen.insert(p as u16) {
-                    out.push(p as u16);
-                }
-            }
-        }
-    }
-    out
-}
-
+/// EasyTier-inspired bilateral multi-socket convergence for `SymEasy <-> SymEasy`.
+/// Both peers bind `N` ephemeral UDP sockets into `SocketPool` and repeatedly send 2 Ping
+/// packets every 100ms from all `N` sockets to the peer's single agreed convergence port
+/// `target_port = base_port + sign * (step * (N / 2))`. This is 100% immune to clock skew
+/// and strongly absorbs ±16~20 background port drift.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch_dual_predict_side(
-    sock: Option<Arc<dyn UdpSocketLike>>,
-    peer_anchor: SocketAddr,
-    peer_delta: i16,
+    factory: &dyn UdpSocketFactory,
+    probe: &ProbeResult,
+    pool: &mut SocketPool,
+    tasks: &mut Vec<JoinHandle<()>>,
+    peer_target: SocketAddr,
+    n_sockets: usize,
     start_after_ms: u64,
-    is_sim: bool,
     started: Instant,
     crypto: &PunchCrypto,
-    tasks: &mut Vec<JoinHandle<()>>,
 ) {
-    let Some(sock) = sock else { return };
-    let ip = peer_anchor.ip();
-    let ports = build_dual_predict_ports(peer_anchor.port(), peer_delta);
-    let crypto = crypto.clone();
-    let chunk_size = if is_sim { 2 } else { 1 };
-    let pacing_ms = if is_sim { 2 } else { 4 };
-    tasks.push(tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
-        let mut prev_window: Vec<u16> = Vec::new();
-        let mut cur_window: Vec<u16> = Vec::with_capacity(12);
-        let mut tx = 30_000u64;
-        for chunk in ports.chunks(chunk_size) {
-            for &target_port in chunk {
-                let frame = PunchFrame {
-                    kind: FrameKind::Ping,
-                    stage: 1,
-                    flags: 0,
-                    tx_id: tx,
-                    cand_id: 0,
-                    send_ts_ms: started.elapsed().as_millis() as u32,
-                };
-                tx += 1;
-                let _ = sock
-                    .send_to(&frame.encode(&crypto), SocketAddr::new(ip, target_port))
-                    .await;
-                cur_window.push(target_port);
-            }
-            tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
-
-            // Re-ping already-allocated ports from the previous window to survive packet loss
-            // and timing skew without consuming any new symmetric NAT ports.
-            if cur_window.len() >= 12 {
-                for rp_chunk in prev_window.chunks(4) {
-                    for &rp in rp_chunk {
-                        let frame = PunchFrame {
-                            kind: FrameKind::Ping,
-                            stage: 1,
-                            flags: 0,
-                            tx_id: tx,
-                            cand_id: 0,
-                            send_ts_ms: started.elapsed().as_millis() as u32,
-                        };
-                        tx += 1;
-                        let _ = sock
-                            .send_to(&frame.encode(&crypto), SocketAddr::new(ip, rp))
-                            .await;
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                prev_window = std::mem::take(&mut cur_window);
-            }
+    let Some(ref iface) = probe.v4_iface else {
+        return;
+    };
+    let is_sim = factory.is_simulated();
+    let count = n_sockets.clamp(8, 64);
+    let sockets = factory.bind_ephemeral_v4_many(iface.ip, count, iface.if_index);
+    let mut sock_handles: Vec<(usize, Arc<dyn UdpSocketLike>)> = Vec::with_capacity(sockets.len());
+    for s in sockets {
+        if let Ok(local) = s.local_addr() {
+            let idx = pool.add(s.clone(), local);
+            sock_handles.push((idx, s));
         }
-        // Final re-ping pass over tail windows
-        prev_window.extend(cur_window);
-        if !prev_window.is_empty() {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            for rp_chunk in prev_window.chunks(4) {
-                for &rp in rp_chunk {
+    }
+    if sock_handles.is_empty() {
+        return;
+    }
+    let crypto = crypto.clone();
+    let total_ms: u64 = if is_sim { 2000 } else { 3500 };
+    let interval_ms: u64 = 100;
+    let rounds = (total_ms / interval_ms).max(1);
+    tasks.push(tokio::spawn(async move {
+        if start_after_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
+        }
+        let mut tx = 30_000u64;
+        for round in 0..rounds {
+            let tick_start = tokio::time::Instant::now();
+            for (_, sock) in &sock_handles {
+                for _ in 0..2 {
                     let frame = PunchFrame {
                         kind: FrameKind::Ping,
                         stage: 1,
@@ -399,11 +369,12 @@ pub(super) fn launch_dual_predict_side(
                         send_ts_ms: started.elapsed().as_millis() as u32,
                     };
                     tx += 1;
-                    let _ = sock
-                        .send_to(&frame.encode(&crypto), SocketAddr::new(ip, rp))
-                        .await;
+                    let _ = sock.send_to(&frame.encode(&crypto), peer_target).await;
                 }
-                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if round + 1 < rounds {
+                let next_tick = tick_start + Duration::from_millis(interval_ms);
+                tokio::time::sleep_until(next_tick).await;
             }
         }
     }));
@@ -613,72 +584,91 @@ pub(super) fn launch_birthday_side(
             }
         }
         let crypto = crypto.clone();
-        let wave_gap_ms = if is_sim { 8 } else { 20 };
-        let batch_size = 16usize;
-        let pacing_ms = if is_sim { 1 } else { 6 };
+        let pkts_per_dst: usize = if target_addrs.len() <= 4 { 2 } else { 1 };
+        let keepalive_interval_ms: u64 = 220;
+        let keepalive_rounds: usize = if is_sim { 14 } else { 20 };
         tasks.push(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
-            let wave_size = (hard_entries.len() / 4).max(16);
-            let mut sent_in_batch = 0usize;
-            // Wave 1: TTL=6 warmup (campus multi-hop friendly) then paced normal pings
-            for (w_idx, chunk) in hard_entries.chunks(wave_size).enumerate() {
-                for (i, (_, sock)) in chunk.iter().enumerate() {
-                    let _ = sock.set_ttl_v4(6);
-                    let warm = PunchFrame {
-                        kind: FrameKind::Ping,
-                        stage: 2,
-                        flags: 1,
-                        tx_id: 40_000 + (w_idx * wave_size + i) as u64,
-                        cand_id: 0,
-                        send_ts_ms: started.elapsed().as_millis() as u32,
-                    };
-                    let _ = sock.send_to(&warm.encode(&crypto), target_addrs[0]).await;
-                    let _ = sock.set_ttl_v4(64);
-                    for (p_idx, &dst) in target_addrs.iter().enumerate() {
+            if start_after_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
+            }
+            let mut tx = 40_000u64;
+            let pace_start = tokio::time::Instant::now();
+            let mut paced_pkts = 0u64;
+            // Initial wave: TTL=6 warmup then 2 normal pings per (sock, dst) with smooth pacing (~2000 pps)
+            for (_, sock) in &hard_entries {
+                let _ = sock.set_ttl_v4(6);
+                let warm = PunchFrame {
+                    kind: FrameKind::Ping,
+                    stage: 2,
+                    flags: 1,
+                    tx_id: tx,
+                    cand_id: 0,
+                    send_ts_ms: started.elapsed().as_millis() as u32,
+                };
+                tx += 1;
+                let _ = sock.send_to(&warm.encode(&crypto), target_addrs[0]).await;
+                let _ = sock.set_ttl_v4(64);
+                for &dst in &target_addrs {
+                    for _ in 0..pkts_per_dst {
                         let real = PunchFrame {
                             kind: FrameKind::Ping,
                             stage: 2,
                             flags: 0,
-                            tx_id: 45_000 + ((w_idx * wave_size + i) * target_addrs.len() + p_idx) as u64,
+                            tx_id: tx,
                             cand_id: 0,
                             send_ts_ms: started.elapsed().as_millis() as u32,
                         };
+                        tx += 1;
                         let _ = sock.send_to(&real.encode(&crypto), dst).await;
-                        sent_in_batch += 1;
-                        if sent_in_batch >= batch_size {
-                            sent_in_batch = 0;
-                            tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
+                        paced_pkts += 1;
+                        if paced_pkts % 4 == 0 {
+                            let target_t = pace_start + Duration::from_millis(paced_pkts / 2);
+                            let now = tokio::time::Instant::now();
+                            if target_t > now {
+                                tokio::time::sleep_until(target_t).await;
+                            }
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(wave_gap_ms)).await;
             }
-            // Multi-round staggered keepalive re-ping passes covering Easy's scan window
-            let re_ping_waits_ms: &[u64] = if is_sim { &[180, 420] } else { &[250, 600, 1100] };
+            // Persistent socket pool keepalive: re-ping every 220ms (2 pkts/sock) covering the entire scan window
             let re_ping_targets: &[SocketAddr] = if target_addrs.len() > 32 {
                 &target_addrs[..32]
             } else {
                 &target_addrs
             };
-            for (pass_idx, &wait_ms) in re_ping_waits_ms.iter().enumerate() {
-                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                for (i, (_, sock)) in hard_entries.iter().enumerate() {
+            let ka_pkts_per_dst: usize = if re_ping_targets.len() <= 4 { 2 } else { 1 };
+            for _ in 0..keepalive_rounds {
+                let round_start = tokio::time::Instant::now();
+                let mut round_pkts = 0u64;
+                for (_, sock) in &hard_entries {
                     for &dst in re_ping_targets {
-                        let frame = PunchFrame {
-                            kind: FrameKind::Ping,
-                            stage: 2,
-                            flags: 0,
-                            tx_id: 50_000 + (pass_idx as u64) * 10_000 + i as u64,
-                            cand_id: 0,
-                            send_ts_ms: started.elapsed().as_millis() as u32,
-                        };
-                        let _ = sock.send_to(&frame.encode(&crypto), dst).await;
-                        sent_in_batch += 1;
-                        if sent_in_batch >= batch_size {
-                            sent_in_batch = 0;
-                            tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
+                        for _ in 0..ka_pkts_per_dst {
+                            let frame = PunchFrame {
+                                kind: FrameKind::Ping,
+                                stage: 2,
+                                flags: 0,
+                                tx_id: tx,
+                                cand_id: 0,
+                                send_ts_ms: started.elapsed().as_millis() as u32,
+                            };
+                            tx += 1;
+                            let _ = sock.send_to(&frame.encode(&crypto), dst).await;
+                            round_pkts += 1;
+                            if round_pkts % 4 == 0 {
+                                let target_t = round_start + Duration::from_millis(round_pkts / 2);
+                                let now = tokio::time::Instant::now();
+                                if target_t > now {
+                                    tokio::time::sleep_until(target_t).await;
+                                }
+                            }
                         }
                     }
+                }
+                let next_round = round_start + Duration::from_millis(keepalive_interval_ms);
+                let now = tokio::time::Instant::now();
+                if next_round > now {
+                    tokio::time::sleep_until(next_round).await;
                 }
             }
         }));
@@ -701,7 +691,7 @@ pub(super) fn launch_birthday_side(
         let mut per_ip_ports: Vec<(IpAddr, Vec<u16>)> = Vec::with_capacity(target_ips.len());
         for addr in &target_ips {
             let mut ports = build_birthday_spray_ports(addr.port(), remote_nat, per_ip_count);
-            if ports.first().copied() != Some(addr.port()) {
+            if !ports.contains(&addr.port()) {
                 ports.insert(0, addr.port());
             }
             per_ip_ports.push((addr.ip(), ports));
@@ -717,23 +707,34 @@ pub(super) fn launch_birthday_side(
             }
         }
         let crypto = crypto.clone();
-        let batch_size = 16usize;
-        let pacing_ms = if is_sim { 3 } else { 6 };
+        // Smooth pacing: 2 ports per 2ms (~1ms/port), 2 packets per port (<= 2000 pps)
+        // to survive 3%~10% campus packet loss without triggering ONT/campus PPS rate limiters.
         tasks.push(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
-            for (i, chunk) in schedule.chunks(batch_size).enumerate() {
-                for (j, &dst) in chunk.iter().enumerate() {
+            if start_after_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
+            }
+            let pace_start = tokio::time::Instant::now();
+            let mut tx = 60_000u64;
+            for (idx, &dst) in schedule.iter().enumerate() {
+                for _ in 0..2 {
                     let frame = PunchFrame {
                         kind: FrameKind::Ping,
                         stage: 2,
                         flags: 0,
-                        tx_id: 60_000 + (i * batch_size + j) as u64,
+                        tx_id: tx,
                         cand_id: 0,
                         send_ts_ms: started.elapsed().as_millis() as u32,
                     };
+                    tx += 1;
                     let _ = sock.send_to(&frame.encode(&crypto), dst).await;
                 }
-                tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
+                if (idx + 1) % 2 == 0 {
+                    let target_t = pace_start + Duration::from_millis((idx + 1) as u64);
+                    let now = tokio::time::Instant::now();
+                    if target_t > now {
+                        tokio::time::sleep_until(target_t).await;
+                    }
+                }
             }
         }));
     }
@@ -783,11 +784,12 @@ pub(super) fn build_birthday_spray_ports(
 ) -> Vec<u16> {
     let mut ports = Vec::new();
     let mut seen = HashSet::new();
-    let mut push_port = |p: i32| {
+    let mut predict_window = Vec::new();
+    let mut push_predict = |p: i32| {
         if (1024..=65535).contains(&p) {
             let port = p as u16;
             if seen.insert(port) {
-                ports.push(port);
+                predict_window.push(port);
             }
         }
     };
@@ -798,27 +800,31 @@ pub(super) fn build_birthday_spray_ports(
         match remote_nat.v4_kind {
             NatKind::SymEasyInc => {
                 for k in 0..=300 {
-                    push_port(anchor + k * delta);
+                    push_predict(anchor + k * delta);
                 }
                 for j in -16..=64 {
-                    push_port(anchor + j);
+                    push_predict(anchor + j);
                 }
             }
             NatKind::SymEasyDec => {
                 for k in 0..=300 {
-                    push_port(anchor - k * delta);
+                    push_predict(anchor - k * delta);
                 }
                 for j in -64..=16 {
-                    push_port(anchor + j);
+                    push_predict(anchor + j);
                 }
             }
             NatKind::SymPortPreserve => {
                 for j in -64..=64 {
-                    push_port(anchor + j);
+                    push_predict(anchor + j);
                 }
             }
             _ => {}
         }
+        // Scan SymEasy predicted window x2 passes before transitioning seamlessly
+        // into non-repeating stratified random ports.
+        ports.extend_from_slice(&predict_window);
+        ports.extend_from_slice(&predict_window);
     }
 
     for port in stratified_random_ports(remote_nat.v4_port_hint, random_count) {

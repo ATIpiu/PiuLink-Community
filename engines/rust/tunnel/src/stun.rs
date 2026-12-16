@@ -11,11 +11,13 @@ use std::{
 pub const STUN_PRIMARY_PORT: u16 = 3478;
 pub const STUN_ALT_PORT: u16 = 3479;
 pub const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
-pub const DEFAULT_STUN_DELAYS_MS: &[u64] = &[150, 250, 350];
+pub const DEFAULT_STUN_DELAYS_MS: &[u64] = &[100, 200, 350];
 
 const DOMESTIC_STUN_FALLBACKS: &[(&str, u16)] = &[
     ("stun.chat.bilibili.com", 3478),
     ("stun.miwifi.com", 3478),
+    ("stun.cloudflare.com", 3478),
+    ("stun.l.google.com", 19302),
 ];
 
 const IPV6_STUN_FALLBACKS: &[(&str, u16)] = &[
@@ -57,7 +59,7 @@ pub fn parse_binding_response(packet: &[u8], txid: &[u8; 12]) -> Option<SocketAd
             break;
         }
         let val = &packet[val_start..val_end];
-        if attr_type == 0x0020 && val.len() >= 8 {
+        if matches!(attr_type, 0x0020 | 0x8020) && val.len() >= 8 {
             if val[1] == 0x01 {
                 let port = u16::from_be_bytes([val[2], val[3]]) ^ 0x2112;
                 let ip = Ipv4Addr::new(
@@ -144,12 +146,18 @@ pub async fn probe_stun_batch(
             break;
         }
         let has_diff_ip_reply = |res: &[Option<SocketAddr>]| -> bool {
-            res[0].is_some()
-                && res
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .any(|(i, r)| r.is_some() && targets[i].ip() != targets[0].ip())
+            let mut first_ip: Option<IpAddr> = None;
+            for (i, r) in res.iter().enumerate() {
+                if r.is_some() {
+                    let ip = targets[i].ip();
+                    match first_ip {
+                        None => first_ip = Some(ip),
+                        Some(prev) if prev != ip => return true,
+                        _ => {}
+                    }
+                }
+            }
+            false
         };
         let has_same_ip_pair = |res: &[Option<SocketAddr>]| -> bool {
             targets.len() >= 2 && res[0].is_some() && res[1..].iter().any(Option::is_some)
@@ -305,31 +313,66 @@ pub(crate) async fn resolve_extra_stun_v4(extra_stun: &[String], primary_ip: IpA
     None
 }
 
-pub async fn resolve_secondary_stun_v4(extra_stun: &[String], primary_ip: IpAddr) -> Option<SocketAddr> {
-    if let Some(candidate) = resolve_extra_stun_v4(extra_stun, primary_ip).await {
-        return Some(candidate);
+pub async fn resolve_secondary_stun_v4_many(
+    extra_stun: &[String],
+    primary_ip: IpAddr,
+    max_count: usize,
+) -> Vec<SocketAddr> {
+    if max_count == 0 {
+        return Vec::new();
     }
+    let mut out: Vec<SocketAddr> = Vec::with_capacity(max_count);
+    let mut seen_ips: std::collections::HashSet<IpAddr> = std::collections::HashSet::new();
+    if !primary_ip.is_unspecified() {
+        seen_ips.insert(primary_ip);
+    }
+
     let mut set = tokio::task::JoinSet::new();
+    for entry in extra_stun.iter().take(8) {
+        if let Ok(addr) = entry.parse::<SocketAddr>() {
+            if addr.port() != 0 && addr.is_ipv4() && usable(addr.ip()) && seen_ips.insert(addr.ip()) {
+                out.push(addr);
+                if out.len() >= max_count {
+                    return out;
+                }
+            }
+        } else if let Some((h, p_str)) = entry.rsplit_once(':') {
+            if let Some(port) = p_str.parse::<u16>().ok().filter(|port| *port != 0) {
+                let host = h.to_owned();
+                set.spawn(async move { resolve_ipv4_addr(&host, port).await });
+            }
+        }
+    }
     for &(host, port) in DOMESTIC_STUN_FALLBACKS {
         set.spawn(async move { resolve_ipv4_addr(host, port).await });
     }
+
     let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
     loop {
+        if out.len() >= max_count {
+            break;
+        }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
         match tokio::time::timeout(remaining, set.join_next()).await {
-            Ok(Some(Ok(Some(addr)))) if addr.ip() != primary_ip => {
-                set.abort_all();
-                return Some(addr);
+            Ok(Some(Ok(Some(addr)))) if addr.is_ipv4() && usable(addr.ip()) && seen_ips.insert(addr.ip()) => {
+                out.push(addr);
             }
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => break,
         }
     }
     set.abort_all();
-    None
+    out
+}
+
+pub async fn resolve_secondary_stun_v4(extra_stun: &[String], primary_ip: IpAddr) -> Option<SocketAddr> {
+    resolve_secondary_stun_v4_many(extra_stun, primary_ip, 1)
+        .await
+        .into_iter()
+        .next()
 }
 
 async fn resolve_extra_stun_v6(extra_stun: &[String]) -> Option<SocketAddr> {

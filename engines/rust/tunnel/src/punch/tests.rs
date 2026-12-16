@@ -900,3 +900,275 @@ async fn punch_v3_reports_structured_punch_report() {
     assert_eq!(v["localUpnp"], false);
     assert_eq!(v["remoteUpnp"], false);
 }
+
+#[test]
+fn stun_parses_nonstandard_0x8020_xor_mapped_address() {
+    let txid = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc];
+    let cookie = crate::stun::STUN_MAGIC_COOKIE;
+    let ip = Ipv4Addr::new(203, 0, 113, 42);
+    let port: u16 = 54321;
+
+    let mut pkt = vec![0u8; 32];
+    pkt[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
+    pkt[2..4].copy_from_slice(&12u16.to_be_bytes());
+    pkt[4..8].copy_from_slice(&cookie);
+    pkt[8..20].copy_from_slice(&txid);
+    // Non-standard draft-ietf-behave-rfc3489bis XOR-MAPPED-ADDRESS (0x8020)
+    pkt[20..22].copy_from_slice(&0x8020u16.to_be_bytes());
+    pkt[22..24].copy_from_slice(&8u16.to_be_bytes());
+    pkt[25] = 0x01;
+    pkt[26..28].copy_from_slice(&(port ^ 0x2112).to_be_bytes());
+    let octets = ip.octets();
+    for i in 0..4 {
+        pkt[28 + i] = octets[i] ^ cookie[i];
+    }
+
+    let parsed = crate::stun::parse_binding_response(&pkt, &txid);
+    assert_eq!(
+        parsed,
+        Some(std::net::SocketAddr::new(std::net::IpAddr::V4(ip), port))
+    );
+}
+
+#[tokio::test]
+async fn nat_probe_requires_distinct_stun_ips_for_cone() {
+    let inet = SimInternet::new(SimConfig {
+        latency_ms: 2,
+        jitter_ms: 0,
+        loss_rate: 0.0,
+        seed: 3030,
+        ..SimConfig::default()
+    });
+    let same_ip_only = vec![
+        crate::sim_nat::SIM_STUN_1_PRIMARY,
+        crate::sim_nat::SIM_STUN_1_ALT,
+    ];
+
+    // Address-Dependent NAT probed only on same-IP two ports must NOT be misclassified as Cone.
+    let ep_adm = inet.add_endpoint(make_spec(
+        20,
+        Some(NatBehavior::AddressDependent {
+            delta: 2,
+            base_port: 44000,
+        }),
+        None,
+        false,
+        false,
+    ));
+    let res_adm = probe_nat_profile(ep_adm, None, Some(same_ip_only.clone()), None, &[]).await;
+    assert_eq!(res_adm.profile.v4_kind, NatKind::Unknown);
+
+    // Even true Cone probed only on same-IP two ports downgrades to Unknown until a 2nd IP confirms.
+    let ep_cone_same = inet.add_endpoint(make_spec(
+        21,
+        Some(NatBehavior::PortRestrictedCone),
+        None,
+        false,
+        false,
+    ));
+    let res_cone_same = probe_nat_profile(ep_cone_same, None, Some(same_ip_only), None, &[]).await;
+    assert_eq!(res_cone_same.profile.v4_kind, NatKind::Unknown);
+
+    // With distinct STUN IPs, true Cone classifies as Cone.
+    let ep_cone_multi = inet.add_endpoint(make_spec(
+        22,
+        Some(NatBehavior::PortRestrictedCone),
+        None,
+        false,
+        false,
+    ));
+    let res_cone_multi =
+        probe_nat_profile(ep_cone_multi, None, Some(sim_stun_endpoints()), None, &[]).await;
+    assert_eq!(res_cone_multi.profile.v4_kind, NatKind::Cone);
+}
+
+#[test]
+fn path_bonus_prefers_low_rtt_v4_over_high_rtt_v6() {
+    let v4 = std::net::SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 40000);
+    let v6 = std::net::SocketAddr::new(
+        std::net::IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+        40000,
+    );
+    let lan = std::net::SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 40000);
+
+    let v4_20ms = path_bonus(Some(crate::signal_v3::CandidateKind::SrflxV4), v4) - 20;
+    let v6_200ms = path_bonus(Some(crate::signal_v3::CandidateKind::SrflxV6), v6) - 200;
+    let v6_20ms = path_bonus(Some(crate::signal_v3::CandidateKind::SrflxV6), v6) - 20;
+    let lan_2ms = path_bonus(Some(crate::signal_v3::CandidateKind::LanV4), lan) - 2;
+
+    assert!(v4_20ms > v6_200ms, "20ms IPv4 ({v4_20ms}) must beat 200ms IPv6 ({v6_200ms})");
+    assert!(v6_20ms > v4_20ms, "20ms IPv6 ({v6_20ms}) should still beat 20ms IPv4 ({v4_20ms})");
+    assert!(
+        lan_2ms > v4_20ms + 150,
+        "LAN ({lan_2ms}) must exceed SrflxV4 ({v4_20ms}) by >150 to preempt confirming"
+    );
+}
+
+#[tokio::test]
+async fn punch_v3_sym_easy_high_jitter_and_clock_skew() {
+    let mut jitter_passed = 0usize;
+    let mut jitter_ms_total = 0u128;
+    let trials = 10usize;
+    for t in 0..trials {
+        let inet = SimInternet::new(SimConfig {
+            latency_ms: 12,
+            jitter_ms: 4,
+            loss_rate: 0.02,
+            seed: 42_000 + t as u64,
+            ..SimConfig::default()
+        });
+        let hub = InMemorySignalHub::new(25);
+        let s_spec = make_spec(
+            1,
+            Some(NatBehavior::SymEasyInc {
+                delta: 1,
+                base_port: 41000 + (t as u16) * 300,
+                jitter_prob: 0.25,
+            }),
+            None,
+            false,
+            false,
+        );
+        let h_spec = make_spec(
+            2,
+            Some(NatBehavior::SymEasyInc {
+                delta: 1,
+                base_port: 47000 + (t as u16) * 300,
+                jitter_prob: 0.25,
+            }),
+            None,
+            false,
+            false,
+        );
+        let id = format!("{:032x}", 42_000 + t + 1);
+        match run_single_sim_punch(&inet, &hub, &id, s_spec, h_spec, Duration::from_secs(10)).await {
+            Ok((_, _, ms)) => {
+                jitter_passed += 1;
+                jitter_ms_total += ms;
+            }
+            Err(err) => eprintln!("SymEasy(jitter=25%) trial {} failed: {}", t + 1, err),
+        }
+    }
+    let avg_j = if jitter_passed > 0 { jitter_ms_total / jitter_passed as u128 } else { 0 };
+    eprintln!(
+        "\n=== SymEasy <-> SymEasy High-Jitter & Clock-Skew Benchmark ===\n\
+         SymEasyInc(+1) <-> SymEasyInc(+1) (jitter=25%, 2%loss) | {}/{} ({:>3}%) | avg {}ms",
+        jitter_passed,
+        trials,
+        (jitter_passed * 100) / trials,
+        avg_j
+    );
+    assert!(
+        jitter_passed >= 8,
+        "SymEasy high-jitter passed {}/{}, required >= 8",
+        jitter_passed,
+        trials
+    );
+
+    // Clock-skew test: Host starts 350ms after Source
+    let mut skew_passed = 0usize;
+    let mut skew_ms_total = 0u128;
+    for t in 0..trials {
+        let inet = SimInternet::new(SimConfig {
+            latency_ms: 10,
+            jitter_ms: 3,
+            loss_rate: 0.0,
+            seed: 43_000 + t as u64,
+            ..SimConfig::default()
+        });
+        let hub = InMemorySignalHub::new(25);
+        let src_ep = inet.add_endpoint(make_spec(
+            1,
+            Some(NatBehavior::SymEasyInc {
+                delta: 1,
+                base_port: 42000 + (t as u16) * 300,
+                jitter_prob: 0.20,
+            }),
+            None,
+            false,
+            false,
+        ));
+        let host_ep = inet.add_endpoint(make_spec(
+            2,
+            Some(NatBehavior::SymEasyInc {
+                delta: 1,
+                base_port: 48000 + (t as u16) * 300,
+                jitter_prob: 0.20,
+            }),
+            None,
+            false,
+            false,
+        ));
+        let key = [88u8; 32];
+        let fp = "b".repeat(64);
+        let id = format!("{:032x}", 43_000 + t + 1);
+        let opts = PunchOptions {
+            stun_override: Some(sim_stun_endpoints()),
+            stun_v6_override: Some(SIM_STUN_V6),
+            disable_sym_birthday: false,
+            total_timeout: Duration::from_secs(10),
+        };
+        let src_sig = Arc::new(InMemorySignalEndpoint {
+            hub: hub.clone(),
+            role: Role::Source,
+            extra_stun: Vec::new(),
+        });
+        let host_sig = Arc::new(InMemorySignalEndpoint {
+            hub: hub.clone(),
+            role: Role::Host,
+            extra_stun: Vec::new(),
+        });
+        let started = Instant::now();
+        let (s_res, h_res) = tokio::join!(
+            rendezvous_v3_with_deps(
+                src_ep,
+                src_sig,
+                None,
+                &id,
+                "src-ticket",
+                &key,
+                Role::Source,
+                None,
+                opts.clone(),
+                Arc::new(AtomicBool::new(false)),
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                rendezvous_v3_with_deps(
+                    host_ep,
+                    host_sig,
+                    None,
+                    &id,
+                    "host-ticket",
+                    &key,
+                    Role::Host,
+                    Some(&fp),
+                    opts,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await
+            }
+        );
+        if matches!(
+            (s_res, h_res),
+            (Ok(RendezvousOutcome::Connected(_)), Ok(RendezvousOutcome::Connected(_)))
+        ) {
+            skew_passed += 1;
+            skew_ms_total += started.elapsed().as_millis();
+        }
+    }
+    let avg_s = if skew_passed > 0 { skew_ms_total / skew_passed as u128 } else { 0 };
+    eprintln!(
+        "SymEasyInc(+1) <-> SymEasyInc(+1) (jitter=20%, 350ms skew) | {}/{} ({:>3}%) | avg {}ms",
+        skew_passed,
+        trials,
+        (skew_passed * 100) / trials,
+        avg_s
+    );
+    assert!(
+        skew_passed >= 8,
+        "SymEasy clock-skew passed {}/{}, required >= 8",
+        skew_passed,
+        trials
+    );
+}

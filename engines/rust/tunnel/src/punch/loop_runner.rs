@@ -1,9 +1,9 @@
 use super::{
-    all_v4_srflx, birthday_params, compute_start_after, has_plausible_lan,
-    is_plausible_lan_target, launch_birthday_side, launch_cone_predict_sweep,
-    launch_dual_predict_side, launch_sym_easy_side, path_bonus, refresh_for_kind, FrameKind,
-    IncomingPacket, PunchCrypto, PunchFrame, PunchOptions, PunchTelemetry, SocketPool, WinResult,
-    WonCandidate,
+    all_v4_srflx, birthday_params, compute_dual_predict_target, compute_start_after,
+    dual_predict_socket_count, has_plausible_lan, is_plausible_lan_target, launch_birthday_side,
+    launch_cone_predict_sweep, launch_dual_predict_side, launch_sym_easy_side, path_bonus,
+    refresh_for_kind, FrameKind, IncomingPacket, PunchCrypto, PunchFrame, PunchOptions,
+    PunchTelemetry, SocketPool, WinResult, WonCandidate,
 };
 use crate::{
     nat_probe::{NatKind, ProbeResult},
@@ -58,6 +58,9 @@ pub(super) async fn run_punch_loop(
     let mut stage0_tasks: Vec<JoinHandle<()>> = Vec::new();
     let mut spray_tasks: Vec<JoinHandle<()>> = Vec::new();
     let mut triggered_last: HashMap<(usize, SocketAddr), Instant> = HashMap::new();
+    let mut call_me_maybe_last: Option<Instant> = None;
+    let mut observed_src_tasks: std::collections::HashSet<(usize, SocketAddr)> =
+        std::collections::HashSet::new();
 
     let mut stage: u8 = 0;
     let mut stage_timer = deadline;
@@ -68,7 +71,7 @@ pub(super) async fn run_punch_loop(
 
     let mut best_win: Option<WonCandidate> = None;
     let mut converge_at: Option<tokio::time::Instant> = None;
-    let mut confirming: Option<(usize, SocketAddr, tokio::time::Instant, u8)> = None;
+    let mut confirming: Option<(usize, SocketAddr, i32, tokio::time::Instant, u8)> = None;
     let mut confirmed_peers: std::collections::HashSet<(usize, SocketAddr)> =
         std::collections::HashSet::new();
     let mut source_acked: Option<(usize, SocketAddr)> = None;
@@ -211,12 +214,13 @@ pub(super) async fn run_punch_loop(
                     confirming = Some((
                         win.sock_idx,
                         win.peer,
+                        win.score,
                         tokio::time::Instant::now(),
                         0,
                     ));
                 }
             }
-            if let Some((sidx, peer, ref mut next_send, ref mut count)) = confirming {
+            if let Some((sidx, peer, _score, ref mut next_send, ref mut count)) = confirming {
                 if tokio::time::Instant::now() >= *next_send {
                     if *count >= 24 {
                         // Timed out confirming, keep in confirmed_peers for late ConfirmAck and allow another path
@@ -351,54 +355,66 @@ tokio::task::yield_now().await;
                             && probe.profile.v4_anchor.is_some()
                             && r_hello.nat.v4_anchor.is_some()
                         {
-                            // Zero-extra-RTT DualPredict: both anchors are fresh from Hello.
+                            // Zero-extra-RTT EasyTier multi-socket convergence DualPredict.
+                            let n_sockets = dual_predict_socket_count(factory.as_ref());
                             let src_anchor = probe.profile.v4_anchor.unwrap();
                             let host_anchor = r_hello.nat.v4_anchor.unwrap();
-                            let host_residual_wait = 15u64;
-                            let src_wait = compute_start_after(local_sig_rtt, r_hello.signal_rtt_ms);
+                            let src_target = compute_dual_predict_target(
+                                src_anchor,
+                                probe.profile.v4_delta,
+                                n_sockets,
+                            );
+                            let host_target = compute_dual_predict_target(
+                                host_anchor,
+                                r_hello.nat.v4_delta,
+                                n_sockets.min(24),
+                            );
                             let sync = StageSyncPayload {
                                 stage: 1,
                                 mode: SyncMode::DualPredict,
-                                start_after_ms: host_residual_wait,
-                                anchor_addr: Some(src_anchor),
-                                delta: probe.profile.v4_delta,
-                                spray_sockets: 1,
+                                start_after_ms: 0,
+                                anchor_addr: Some(src_target),
+                                delta: 0,
+                                spray_sockets: n_sockets,
                                 probe_count: 256, // signals zero-RTT DualPredict to Host
                                 port_pool: probe.profile.v4_port_hint,
                             };
                             enqueue_stage_sync(&mut sig_tasks, sync);
-tokio::task::yield_now().await;
+                            tokio::task::yield_now().await;
                             launch_dual_predict_side(
-                                v4_sock_idx.map(|i| pool.entries[i].sock.clone()),
-                                host_anchor,
-                                r_hello.nat.v4_delta,
-                                src_wait,
-                                factory.is_simulated(),
+                                factory.as_ref(),
+                                probe,
+                                pool,
+                                &mut spray_tasks,
+                                host_target,
+                                n_sockets,
+                                0,
                                 started,
                                 crypto,
-                                &mut spray_tasks,
                             );
                         } else {
-                            let anchor = refresh_for_kind(factory.as_ref(), probe)
+                            let n_sockets = dual_predict_socket_count(factory.as_ref());
+                            let base_anchor = refresh_for_kind(factory.as_ref(), probe)
                                 .await
                                 .or(local_srflx);
-                            let start_after =
-                                compute_start_after(local_sig_rtt, r_hello.signal_rtt_ms);
+                            let src_target = base_anchor.map(|b| {
+                                compute_dual_predict_target(b, probe.profile.v4_delta, n_sockets)
+                            });
                             let sync = StageSyncPayload {
                                 stage: 1,
                                 mode: SyncMode::DualPredict,
-                                start_after_ms: start_after,
-                                anchor_addr: anchor,
-                                delta: probe.profile.v4_delta,
-                                spray_sockets: 1,
+                                start_after_ms: 0,
+                                anchor_addr: src_target,
+                                delta: 0,
+                                spray_sockets: n_sockets,
                                 probe_count: 128,
                                 port_pool: probe.profile.v4_port_hint,
                             };
                             enqueue_stage_sync(&mut sig_tasks, sync);
-tokio::task::yield_now().await;
+                            tokio::task::yield_now().await;
                         }
                         let stage1_wait_ms = if local_kind.is_easy_sym() && remote_kind.is_easy_sym() {
-                            650
+                            if factory.is_simulated() { 950 } else { 1800 }
                         } else {
                             1400
                         };
@@ -444,22 +460,27 @@ tokio::task::yield_now().await;
                     stage2_done = true;
                     abort_all(&mut spray_tasks).await;
                     if probe.profile.v4_kind.is_easy_sym() && r_hello.nat.v4_kind.is_easy_sym() {
-                        let anchor = refresh_for_kind(factory.as_ref(), probe)
+                        let n_sockets = dual_predict_socket_count(factory.as_ref());
+                        let base_anchor = refresh_for_kind(factory.as_ref(), probe)
                             .await
                             .or_else(|| probe.v4_srflx.first().copied());
+                        let src_target = base_anchor.map(|b| {
+                            compute_dual_predict_target(b, probe.profile.v4_delta, n_sockets)
+                        });
                         let sync = StageSyncPayload {
                             stage: 2,
                             mode: SyncMode::DualPredict,
-                            start_after_ms: 40,
-                            anchor_addr: anchor,
-                            delta: probe.profile.v4_delta,
-                            spray_sockets: 1,
+                            start_after_ms: 0,
+                            anchor_addr: src_target,
+                            delta: 0,
+                            spray_sockets: n_sockets,
                             probe_count: 128,
                             port_pool: probe.profile.v4_port_hint,
                         };
                         enqueue_stage_sync(&mut sig_tasks, sync);
-tokio::task::yield_now().await;
-                        stage_timer = tokio::time::Instant::now() + Duration::from_millis(2000);
+                        tokio::task::yield_now().await;
+                        let stage2_wait_ms = if factory.is_simulated() { 1100 } else { 2000 };
+                        stage_timer = tokio::time::Instant::now() + Duration::from_millis(stage2_wait_ms);
                     } else {
                         let peer_start_after = if !probe.profile.v4_kind.is_easy_sym() && r_hello.nat.v4_kind.is_easy_sym() {
                             120u64
@@ -542,7 +563,7 @@ tokio::task::yield_now().await;
                 None
             },
             converge_at.filter(|_| confirming.is_none()),
-            confirming.map(|(_, _, t, _)| t),
+            confirming.map(|(_, _, _, t, _)| t),
         ]
         .into_iter()
         .flatten()
@@ -694,6 +715,19 @@ tokio::task::yield_now().await;
                         }
                     }
                     Some(PeerSignalEvent::Candidates(cands)) => {
+                        let existing_wan_cands: Vec<SignalCandidate> = remote_cands
+                            .iter()
+                            .filter(|c| {
+                                matches!(
+                                    c.kind,
+                                    CandidateKind::SrflxV4
+                                        | CandidateKind::UpnpV4
+                                        | CandidateKind::SrflxV6
+                                        | CandidateKind::HostV6
+                                )
+                            })
+                            .cloned()
+                            .collect();
                         let mut new_cands = Vec::new();
                         for c in cands.candidates {
                             if !crate::net_iface::usable(c.addr.ip()) {
@@ -721,6 +755,33 @@ tokio::task::yield_now().await;
                                     crypto,
                                     &mut tx_seq,
                                 );
+                            }
+                        }
+                        // Tailscale CallMeMaybe-style immediate re-ping of existing WAN candidates (200ms throttled)
+                        if !existing_wan_cands.is_empty()
+                            && call_me_maybe_last
+                                .is_none_or(|last| last.elapsed() >= Duration::from_millis(200))
+                        {
+                            call_me_maybe_last = Some(Instant::now());
+                            for c in &existing_wan_cands {
+                                let sidx = if c.addr.is_ipv6() {
+                                    v6_sock_idx
+                                } else {
+                                    v4_sock_idx
+                                };
+                                if let Some(sidx) = sidx {
+                                    let frame = PunchFrame {
+                                        kind: FrameKind::Ping,
+                                        stage,
+                                        flags: 0,
+                                        tx_id: tx_seq,
+                                        cand_id: c.id,
+                                        send_ts_ms: started.elapsed().as_millis() as u32,
+                                    };
+                                    tx_seq += 1;
+                                    let sock = pool.entries[sidx].sock.clone();
+                                    let _ = sock.send_to(&frame.encode(crypto), c.addr).await;
+                                }
                             }
                         }
                     }
@@ -811,63 +872,87 @@ tokio::task::yield_now().await;
                                 }
                             }
                             SyncMode::DualPredict => {
+                                let local_n = dual_predict_socket_count(factory.as_ref());
+                                let resolve_peer_target =
+                                    |addr: SocketAddr, delta: i16| -> SocketAddr {
+                                        if delta == 0 {
+                                            addr
+                                        } else {
+                                            compute_dual_predict_target(addr, delta, local_n)
+                                        }
+                                    };
                                 if role == Role::Host {
                                     abort_all(&mut spray_tasks).await;
                                     if sync.probe_count == 256 {
                                         // Fast zero-RTT DualPredict: both sides already have Hello anchors.
-                                        if let Some(peer_anchor) = sync.anchor_addr {
+                                        if let Some(peer_addr) = sync.anchor_addr {
+                                            let peer_target =
+                                                resolve_peer_target(peer_addr, sync.delta);
                                             launch_dual_predict_side(
-                                                v4_sock_idx.map(|i| pool.entries[i].sock.clone()),
-                                                peer_anchor,
-                                                sync.delta,
-                                                sync.start_after_ms,
-                                                factory.is_simulated(),
+                                                factory.as_ref(),
+                                                probe,
+                                                pool,
+                                                &mut spray_tasks,
+                                                peer_target,
+                                                local_n,
+                                                0,
                                                 started,
                                                 crypto,
-                                                &mut spray_tasks,
                                             );
                                         }
                                     } else {
-                                        let anchor = refresh_for_kind(factory.as_ref(), probe)
+                                        let base_anchor = refresh_for_kind(factory.as_ref(), probe)
                                             .await
                                             .or_else(|| probe.v4_srflx.first().copied());
+                                        let host_target = base_anchor.map(|b| {
+                                            compute_dual_predict_target(
+                                                b,
+                                                probe.profile.v4_delta,
+                                                local_n,
+                                            )
+                                        });
                                         let reply = StageSyncPayload {
-                                            stage: 1,
+                                            stage: sync.stage.max(1),
                                             mode: SyncMode::DualPredict,
-                                            start_after_ms: 40,
-                                            anchor_addr: anchor,
-                                            delta: probe.profile.v4_delta,
-                                            spray_sockets: 1,
+                                            start_after_ms: 0,
+                                            anchor_addr: host_target,
+                                            delta: 0,
+                                            spray_sockets: local_n,
                                             probe_count: 128,
                                             port_pool: probe.profile.v4_port_hint,
                                         };
                                         enqueue_stage_sync(&mut sig_tasks, reply);
-tokio::task::yield_now().await;
-                                        if let Some(peer_anchor) = sync.anchor_addr {
-                                            let host_wait = 40u64;
+                                        tokio::task::yield_now().await;
+                                        if let Some(peer_addr) = sync.anchor_addr {
+                                            let peer_target =
+                                                resolve_peer_target(peer_addr, sync.delta);
                                             launch_dual_predict_side(
-                                                v4_sock_idx.map(|i| pool.entries[i].sock.clone()),
-                                                peer_anchor,
-                                                sync.delta,
-                                                host_wait,
-                                                factory.is_simulated(),
+                                                factory.as_ref(),
+                                                probe,
+                                                pool,
+                                                &mut spray_tasks,
+                                                peer_target,
+                                                local_n,
+                                                0,
                                                 started,
                                                 crypto,
-                                                &mut spray_tasks,
                                             );
                                         }
                                     }
                                 } else if role == Role::Source {
-                                    if let Some(peer_anchor) = sync.anchor_addr {
+                                    if let Some(peer_addr) = sync.anchor_addr {
+                                        let peer_target =
+                                            resolve_peer_target(peer_addr, sync.delta);
                                         launch_dual_predict_side(
-                                            v4_sock_idx.map(|i| pool.entries[i].sock.clone()),
-                                            peer_anchor,
-                                            sync.delta,
-                                            sync.start_after_ms,
-                                            factory.is_simulated(),
+                                            factory.as_ref(),
+                                            probe,
+                                            pool,
+                                            &mut spray_tasks,
+                                            peer_target,
+                                            local_n,
+                                            0,
                                             started,
                                             crypto,
-                                            &mut spray_tasks,
                                         );
                                     }
                                 }
@@ -940,6 +1025,34 @@ tokio::task::yield_now().await;
                             tx_seq += 1;
                             let _ = sock.send_to(&ping.encode(crypto), src).await;
                         }
+                        // Dynamic source-address observation: if peer's real source address is not in
+                        // known candidates (port drift / multi-layer NAT), launch a deduplicated
+                        // lightweight directed burst (2 pkts every 200ms x 4 rounds).
+                        if !remote_cand_kinds.contains_key(&src)
+                            && observed_src_tasks.insert((sock_idx, src))
+                        {
+                            let sock_c = sock.clone();
+                            let crypto_c = crypto.clone();
+                            let base_tx = tx_seq;
+                            tx_seq += 16;
+                            let cur_stage = stage;
+                            stage0_tasks.push(tokio::spawn(async move {
+                                for round in 0..4u64 {
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    for pkt_i in 0..2u64 {
+                                        let ping = PunchFrame {
+                                            kind: FrameKind::Ping,
+                                            stage: cur_stage,
+                                            flags: 0,
+                                            tx_id: base_tx + round * 2 + pkt_i,
+                                            cand_id: 0,
+                                            send_ts_ms: started.elapsed().as_millis() as u32,
+                                        };
+                                        let _ = sock_c.send_to(&ping.encode(&crypto_c), src).await;
+                                    }
+                                }
+                            }));
+                        }
                     }
                     FrameKind::Pong => {
                         if role == Role::Source {
@@ -948,45 +1061,65 @@ tokio::task::yield_now().await;
                                 .min(5000);
                             let kind = remote_cand_kinds.get(&src).copied();
                             let score = path_bonus(kind, src) - rtt as i32;
-                            let replace = best_win
-                                .as_ref()
-                                .is_none_or(|cur| score > cur.score);
-                            if replace {
-                                best_win = Some(WonCandidate {
-                                    sock_idx,
-                                    peer: src,
-                                    score,
-                                });
-                                let wait_ms = if stage >= 1 {
-                                    0
-                                } else {
-                                    let plausible_lan = has_plausible_lan(
-                                        &probe.lan_v4,
-                                        &probe.v4_srflx,
-                                        lan_netmask,
-                                        &remote_cands,
-                                    );
-                                    let remote_has_v6_cand = remote_hello
-                                        .as_ref()
-                                        .is_some_and(|h| h.nat.v6_reachable)
-                                        || remote_cands.iter().any(|c| {
-                                            matches!(
-                                                c.kind,
-                                                CandidateKind::HostV6 | CandidateKind::SrflxV6
-                                            )
-                                        });
-                                    let both_v6 = local_has_v6_cand && remote_has_v6_cand;
-                                    if (plausible_lan && score < 900)
-                                        || (both_v6 && score < 250)
-                                    {
-                                        35
-                                    } else {
+                            if let Some((c_sidx, c_peer, c_score, _, _)) = confirming {
+                                // Allow significantly better path (> +150 score) to preempt ongoing confirmation.
+                                if (sock_idx != c_sidx || src != c_peer) && score > c_score + 150 {
+                                    best_win = Some(WonCandidate {
+                                        sock_idx,
+                                        peer: src,
+                                        score,
+                                    });
+                                    confirmed_peers.insert((sock_idx, src));
+                                    confirming = Some((
+                                        sock_idx,
+                                        src,
+                                        score,
+                                        tokio::time::Instant::now(),
+                                        0,
+                                    ));
+                                    converge_at = None;
+                                }
+                            } else {
+                                let replace = best_win
+                                    .as_ref()
+                                    .is_none_or(|cur| score > cur.score);
+                                if replace {
+                                    best_win = Some(WonCandidate {
+                                        sock_idx,
+                                        peer: src,
+                                        score,
+                                    });
+                                    let wait_ms = if stage >= 1 {
                                         0
-                                    }
-                                };
-                                converge_at = Some(
-                                    tokio::time::Instant::now() + Duration::from_millis(wait_ms),
-                                );
+                                    } else {
+                                        let plausible_lan = has_plausible_lan(
+                                            &probe.lan_v4,
+                                            &probe.v4_srflx,
+                                            lan_netmask,
+                                            &remote_cands,
+                                        );
+                                        let remote_has_v6_cand = remote_hello
+                                            .as_ref()
+                                            .is_some_and(|h| h.nat.v6_reachable)
+                                            || remote_cands.iter().any(|c| {
+                                                matches!(
+                                                    c.kind,
+                                                    CandidateKind::HostV6 | CandidateKind::SrflxV6
+                                                )
+                                            });
+                                        let both_v6 = local_has_v6_cand && remote_has_v6_cand;
+                                        if (plausible_lan && score < 900)
+                                            || (both_v6 && score < 120)
+                                        {
+                                            35
+                                        } else {
+                                            0
+                                        }
+                                    };
+                                    converge_at = Some(
+                                        tokio::time::Instant::now() + Duration::from_millis(wait_ms),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1012,7 +1145,7 @@ tokio::task::yield_now().await;
                     FrameKind::ConfirmAck => {
                         if role == Role::Source {
                             let matched_confirm = confirming
-                                .is_some_and(|(win_idx, win_peer, _, _)| {
+                                .is_some_and(|(win_idx, win_peer, _, _, _)| {
                                     sock_idx == win_idx && src == win_peer
                                 })
                                 || confirmed_peers.contains(&(sock_idx, src));
