@@ -312,8 +312,19 @@ struct Wlan {
     close: WlanClose,
 }
 
+fn wlan_media_streaming_enabled() -> bool {
+    std::env::var("PIULINK_WLAN_MEDIA_STREAMING")
+        .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
 impl Wlan {
     fn start() -> io::Result<Option<Self>> {
+        // Forcing wlan_intf_opcode_media_streaming_mode = 1 can cause certain Windows
+        // Wi-Fi drivers (MediaTek/Realtek/Intel) to drop or reset the association.
+        // Keep it opt-in so streaming never disconnects the host's Wi-Fi.
+        if !wlan_media_streaming_enabled() {
+            return Ok(None);
+        }
         // Wireless LAN Service is an optional Windows Server feature.
         let module = unsafe {
             LoadLibraryExW(

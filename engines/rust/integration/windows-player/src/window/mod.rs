@@ -296,9 +296,12 @@ pub fn retryable(kind: io::ErrorKind) -> bool {
             | BrokenPipe
             | ConnectionReset
             | ConnectionAborted
+            | ConnectionRefused
+            | UnexpectedEof
             | NotConnected
             | NetworkUnreachable
             | HostUnreachable
+            | AddrNotAvailable
     )
 }
 

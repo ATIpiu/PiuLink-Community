@@ -348,7 +348,12 @@ impl Backend {
                     offer_history,
                     &status,
                     crate::stream::wait,
-                    resolve,
+                    |is_reconnect| {
+                        if is_reconnect {
+                            crate::invite::invalidate_idle_tunnels();
+                        }
+                        resolve()
+                    },
                     |route, is_reconnect, reconnect_to, connected| {
                         crate::stream::run(
                             crate::stream::StreamRequest {
@@ -402,14 +407,14 @@ impl Backend {
     }
 }
 
-const RECONNECT_DELAYS_SECS: [u64; 3] = [2, 5, 10];
+const RECONNECT_DELAYS_SECS: [u64; 5] = [2, 4, 8, 12, 16];
 
 fn run_stream_with_reconnect<R>(
     cancelled: &AtomicBool,
     offer_history: bool,
     status: &impl Fn(String),
     mut wait_delay: impl FnMut(&AtomicBool, std::time::Duration) -> Result<(), String>,
-    mut resolve: impl FnMut() -> Result<R, String>,
+    mut resolve: impl FnMut(bool) -> Result<R, String>,
     mut run_once: impl FnMut(
         R,
         bool,
@@ -431,13 +436,14 @@ fn run_stream_with_reconnect<R>(
                 None => break,
             }
         };
+        let total = RECONNECT_DELAYS_SECS.len();
         if let Some(delay) = delay {
-            status(format!("连接中断，{delay} 秒后重新连接（{attempt}/3）…"));
+            status(format!("连接中断，{delay} 秒后重新连接（{attempt}/{total}）…"));
             if wait_delay(cancelled, std::time::Duration::from_secs(delay)).is_err() {
                 return Ok(Reply::Cancelled);
             }
         }
-        let route = match resolve() {
+        let route = match resolve(delay.is_some()) {
             Ok(endpoint) => endpoint,
             Err(_) if cancelled.load(Ordering::Acquire) => return Ok(Reply::Cancelled),
             Err(_) if delay.is_some() => {
@@ -450,7 +456,7 @@ fn run_stream_with_reconnect<R>(
             Err(error) => return Err(error),
         };
         if delay.is_some() {
-            status(format!("正在重新连接远端桌面（{attempt}/3）…"));
+            status(format!("正在重新连接远端桌面（{attempt}/{total}）…"));
         }
         let connected = AtomicBool::new(false);
         let result = run_once(route, delay.is_some(), reconnect_to.as_ref(), &connected);
@@ -513,7 +519,7 @@ mod tests {
                 delays.push(duration.as_secs());
                 Ok(())
             },
-            || Ok(()),
+            |_| Ok(()),
             |(), is_reconnect, _, connected| {
                 step += 1;
                 match step {
@@ -534,6 +540,14 @@ mod tests {
                     }
                     4 => {
                         assert!(is_reconnect);
+                        Err("transient wifi dhcp wait".into())
+                    }
+                    5 => {
+                        assert!(is_reconnect);
+                        Err("transient p2p re-punch".into())
+                    }
+                    6 => {
+                        assert!(is_reconnect);
                         connected.store(true, Ordering::Release);
                         Ok(Reply::StreamClosed)
                     }
@@ -542,7 +556,7 @@ mod tests {
             },
         );
         assert!(matches!(result, Ok(Reply::StreamClosed)));
-        assert_eq!(delays, vec![2, 5, 10]);
+        assert_eq!(delays, vec![2, 4, 8, 12, 16]);
     }
 
     #[test]
@@ -558,7 +572,7 @@ mod tests {
                 delays.push(duration.as_secs());
                 Ok(())
             },
-            || Ok(()),
+            |_| Ok(()),
             |(), _, _, connected| {
                 step += 1;
                 match step {
@@ -569,7 +583,7 @@ mod tests {
                             crate::stream::RecoveryPeer::for_window_test(),
                         ))
                     }
-                    // Attempt 1 (2s) fails transiently; attempt 2 (5s) connects and later drops.
+                    // Attempt 1 (2s) fails transiently; attempt 2 (4s) connects and later drops.
                     2 => Err("transient launch failure".into()),
                     3 => {
                         connected.store(true, Ordering::Release);
@@ -577,7 +591,7 @@ mod tests {
                             crate::stream::RecoveryPeer::for_window_test(),
                         ))
                     }
-                    // Budget must have reset back to [2, 5, 10]: fail 2s & 5s, succeed on 10s.
+                    // Budget must have reset back to [2, 4, 8, ...]: fail 2s & 4s, succeed on 8s.
                     4 => Err("transient failure after reset #1".into()),
                     5 => Err("transient failure after reset #2".into()),
                     6 => {
@@ -589,7 +603,7 @@ mod tests {
             },
         );
         assert!(matches!(result, Ok(Reply::StreamClosed)));
-        assert_eq!(delays, vec![2, 5, 2, 5, 10]);
+        assert_eq!(delays, vec![2, 4, 2, 4, 8]);
     }
 
     #[test]

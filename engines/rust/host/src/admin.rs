@@ -180,7 +180,9 @@ impl Gate {
             let now = Instant::now();
             let permitted = grants.permit.as_ref().is_some_and(|p| {
                 let address_matches = p.address == address
-                    || (p.address.ip().is_ipv4() != address.ip().is_ipv4());
+                    || (p.address.ip().is_ipv4() != address.ip().is_ipv4())
+                    || p.address.ip().is_loopback()
+                    || address.ip().is_loopback();
                 id.is_some_and(|requested| p.id.eq_ignore_ascii_case(requested))
                     && address_matches
                     && p.expires > now

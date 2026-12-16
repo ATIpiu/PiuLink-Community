@@ -94,11 +94,23 @@ fn evict_inactive_and_overflow(active: &mut HashMap<Uuid, Active>) {
     }
 }
 
-pub(crate) fn resolve(link: &str, cached: &str, cancelled: &AtomicBool) -> Result<Route, String> {
+fn active_tunnels() -> &'static Mutex<HashMap<Uuid, Active>> {
     static ACTIVE: OnceLock<Mutex<HashMap<Uuid, Active>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Evict idle cached P2P tunnels before reconnecting so a network/Wi-Fi bounce
+/// does not keep reusing a dead UDP/QUIC socket until its keepalive expires.
+pub(crate) fn invalidate_idle_tunnels() {
+    if let Ok(mut active) = active_tunnels().try_lock() {
+        active.retain(|_, item| item.tunnel.is_live() && Arc::strong_count(&item.tunnel) > 1);
+    }
+}
+
+pub(crate) fn resolve(link: &str, cached: &str, cancelled: &AtomicBool) -> Result<Route, String> {
     let invite = Invite::parse(link)?;
     let invite_digest: [u8; 32] = Sha256::digest(link.trim().as_bytes()).into();
-    let active_map = ACTIVE.get_or_init(|| Mutex::new(HashMap::new()));
+    let active_map = active_tunnels();
     {
         let mut active = lock_active(active_map, cancelled)?;
         active.retain(|_, item| item.tunnel.is_live());
