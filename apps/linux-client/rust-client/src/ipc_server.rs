@@ -312,6 +312,18 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             crate::save_ui_prefs(&state.paths, &ui)?;
             Ok(serde_json::to_value(ui)?)
         }
+        "onboarding/status" => {
+            let pending = if state.smoke_mode || state.verify_all_buttons {
+                false
+            } else {
+                crate::evaluate_host_onboarding_first_install(&state.paths)
+            };
+            Ok(json!({ "firstInstallPending": pending }))
+        }
+        "onboarding/complete" => {
+            crate::write_host_onboarding_completed(&state.paths, true)?;
+            Ok(json!({ "ok": true }))
+        }
         "rendezvous-servers" => {
             let defaults = invite::default_rendezvous_servers();
             if body.is_null() {

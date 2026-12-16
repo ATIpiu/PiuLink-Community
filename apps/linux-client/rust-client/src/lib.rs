@@ -89,6 +89,57 @@ impl ClientPaths {
     pub fn identity_dir(&self) -> PathBuf {
         self.data_dir.join("identity")
     }
+
+    pub fn host_onboarding_file(&self) -> PathBuf {
+        self.data_dir.join("host-onboarding.json")
+    }
+}
+
+/// Evaluates whether this Linux Host launch is a genuine first-time installation.
+/// Existing installations upgrading to this version are silently marked completed and skipped.
+pub fn evaluate_host_onboarding_first_install(paths: &ClientPaths) -> bool {
+    let file = paths.host_onboarding_file();
+    if let Ok(raw) = fs::read_to_string(&file) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(done) = val.get("completed").and_then(|v| v.as_bool()) {
+                return !done;
+            }
+        }
+    }
+
+    let mut has_prior_state = paths.registry_file().exists()
+        || paths.prefs_file().exists()
+        || paths.ui_prefs_file().exists()
+        || paths.ssh_file().exists()
+        || paths.files_file().exists();
+
+    if !has_prior_state {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            if home.join(".config/piulink-host/sunshine.conf").exists()
+                || home.join(".local/share/piulink/logs/host.log").exists()
+            {
+                has_prior_state = true;
+            }
+        }
+    }
+
+    if has_prior_state {
+        let _ = write_host_onboarding_completed(paths, true);
+        false
+    } else {
+        let _ = write_host_onboarding_completed(paths, false);
+        true
+    }
+}
+
+pub fn write_host_onboarding_completed(paths: &ClientPaths, completed: bool) -> Result<()> {
+    fs::create_dir_all(&paths.data_dir)?;
+    let payload = serde_json::json!({ "completed": completed });
+    fs::write(
+        paths.host_onboarding_file(),
+        serde_json::to_string_pretty(&payload)? + "\n",
+    )?;
+    Ok(())
 }
 
 /// Resolves the persistent client log path (`~/.local/share/piulink/logs/client.log`).

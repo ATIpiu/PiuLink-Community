@@ -1179,7 +1179,11 @@ public partial class MainWindow : Window
 
     internal void ShowFromTray()
     {
-        if (OpenIntegrated()) return;
+        if (OpenIntegrated())
+        {
+            ShowPendingFirstInstallOnboardingIfNeeded();
+            return;
+        }
         ShowHostWindowFromTray();
     }
 
@@ -1191,6 +1195,7 @@ public partial class MainWindow : Window
         if (WindowState == WindowState.Minimized) WindowState = _lastVisibleWindowState;
         Activate();
         if (wasHidden) _ = ConfigureMicrophoneDeviceAsync(automatic: true);
+        ShowPendingFirstInstallOnboardingIfNeeded();
     }
 
     private bool _exitInProgress;

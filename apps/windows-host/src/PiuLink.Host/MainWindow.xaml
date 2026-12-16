@@ -376,6 +376,8 @@
                 <MenuItem Header="客户端设置（连接工作台）" Click="OpenUnifiedClient_Click" />
                 <MenuItem Header="被控端设置（安全与端口）" Click="OpenSecurityAccess_Click" />
                 <MenuItem Header="被控端控制台与诊断" Click="SwitchToConsole_Click" />
+                <Separator />
+                <MenuItem Header="新手使用引导（连接与反馈）" Click="OpenFirstInstallOnboarding_Click" />
               </ContextMenu>
             </Button.ContextMenu>
           </Button>

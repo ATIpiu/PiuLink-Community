@@ -698,6 +698,8 @@ pub struct AppleAppState {
     pub stream: StreamSettingsState,
     #[serde(default = "default_rendezvous_servers")]
     pub rendezvous_servers: Vec<String>,
+    #[serde(default)]
+    pub host_onboarding_allow_skip: bool,
 }
 
 impl AppleAppState {
@@ -763,6 +765,7 @@ impl AppleAppState {
             live_stream: LiveStreamState::default(),
             stream: StreamSettingsState::default(),
             rendezvous_servers: default_rendezvous_servers(),
+            host_onboarding_allow_skip: true,
         }
     }
 

@@ -118,6 +118,10 @@ pub fn rendezvous_servers_json_path() -> PathBuf {
     host_profile_dir().join("rendezvous_servers.json")
 }
 
+pub fn host_onboarding_json_path() -> PathBuf {
+    app_support_dir().join("host_onboarding.json")
+}
+
 pub(super) fn run_bounded_cmd(bin: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     if !bin.exists() {
         return Err(format!("missing helper: {}", bin.display()));

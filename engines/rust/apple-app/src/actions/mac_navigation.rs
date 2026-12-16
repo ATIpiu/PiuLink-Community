@@ -11,6 +11,14 @@ impl AppleAppController {
         Some(match action {
             // --- Navigation / Modals / Window Chrome ---
             "close" | "home-view" | "answer-cancel" | "cancel-startup" => {
+                if self.state.modal.as_deref() == Some("host-onboarding")
+                    && !self.state.host_onboarding_allow_skip
+                {
+                    return Some(DispatchResult::ok(
+                        action,
+                        "首次安装引导不可跳过，请先依次了解全部步骤。",
+                    ));
+                }
                 #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
                     rt.cancel_background_approval();
@@ -29,6 +37,27 @@ impl AppleAppController {
                 self.state.awaiting_access = false;
                 self.state.connecting = false;
                 DispatchResult::ok(action, if action == "home-view" { "已返回设备主页。" } else { "已关闭弹窗或取消当前操作。" })
+            }
+            "host-onboarding-open" => {
+                if !self.state.is_ios {
+                    self.state.menu = None;
+                    self.state.modal = Some("host-onboarding".into());
+                    self.state.host_onboarding_allow_skip = true;
+                }
+                DispatchResult::ok(action, "已打开本机被控端新手引导。")
+            }
+            "host-onboarding-step" | "host-onboarding-copy-template" => {
+                DispatchResult::ok(action, "已更新新手引导状态。")
+            }
+            "host-onboarding-complete" => {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = crate::mac_runtime::persistence::write_host_onboarding_completed(true);
+                }
+                self.state.modal = None;
+                self.state.host_onboarding_allow_skip = true;
+                self.state.toast = Some("已完成被控端新手引导，随时可在设置菜单重新查看。".into());
+                DispatchResult::ok(action, "已完成被控端新手引导。")
             }
             "menu" => {
                 let x = payload.get("x").and_then(Value::as_f64).unwrap_or(200.0);

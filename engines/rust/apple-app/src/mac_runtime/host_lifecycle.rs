@@ -4,7 +4,10 @@ use super::paths::{
     file_inbox_dir, home_dir, host_profile_dir, local_machine_name, local_rfc1918_ipv4s,
     run_bounded_cmd,
 };
-use super::persistence::{load_hosts_json, load_rendezvous_servers, read_host_port};
+use super::persistence::{
+    evaluate_host_onboarding_first_install, load_hosts_json, load_rendezvous_servers,
+    read_host_port,
+};
 use super::MacRuntime;
 use crate::state::AppleAppState;
 use std::fs;
@@ -18,6 +21,9 @@ use std::time::{Duration, Instant};
 
 impl MacRuntime {
     pub fn init_state(&mut self, state: &mut AppleAppState) {
+        let should_show_first_install_onboarding =
+            !state.is_ios && !state.app_store && evaluate_host_onboarding_first_install();
+
         let name = local_machine_name();
         state.machine_name = name.clone();
         state.host_summary.machine_name = name;
@@ -65,6 +71,11 @@ impl MacRuntime {
         } else {
             state.host_settings.running = false;
             state.host_summary.error = Some("未找到 PiuLinkHost 或 PiuLinkCapture 组件。".into());
+        }
+
+        if should_show_first_install_onboarding {
+            state.modal = Some("host-onboarding".into());
+            state.host_onboarding_allow_skip = false;
         }
     }
 

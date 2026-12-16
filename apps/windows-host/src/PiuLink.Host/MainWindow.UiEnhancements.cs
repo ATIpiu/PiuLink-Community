@@ -107,6 +107,85 @@ public partial class MainWindow
     private void SendFilesToPhone_Click(object sender, RoutedEventArgs e) =>
         SendFilesToPhone();
 
+    private bool _firstInstallOnboardingPendingForShow;
+    private bool _firstInstallOnboardingShowing;
+
+    internal void MarkFirstInstallOnboardingPendingForNextShow()
+    {
+        _firstInstallOnboardingPendingForShow = true;
+    }
+
+    internal void QueueFirstInstallOnboarding()
+    {
+        _firstInstallOnboardingPendingForShow = true;
+        _ = Dispatcher.BeginInvoke(
+            System.Windows.Threading.DispatcherPriority.ApplicationIdle,
+            new Action(ShowPendingFirstInstallOnboardingIfNeeded));
+    }
+
+    internal void ShowPendingFirstInstallOnboardingIfNeeded()
+    {
+        if (!_firstInstallOnboardingPendingForShow || _firstInstallOnboardingShowing || _isUiPreview)
+        {
+            return;
+        }
+        _firstInstallOnboardingPendingForShow = false;
+        OpenFirstInstallOnboarding(allowSkip: false);
+    }
+
+    private void OpenFirstInstallOnboarding_Click(object sender, RoutedEventArgs e)
+    {
+        OpenFirstInstallOnboarding(allowSkip: true);
+    }
+
+    private void OpenFirstInstallOnboarding(bool allowSkip)
+    {
+        if (_firstInstallOnboardingShowing)
+        {
+            return;
+        }
+
+        _firstInstallOnboardingShowing = true;
+        try
+        {
+            var osSummary = _snapshot?.WindowsVersion;
+            var gpuSummary = _snapshot?.Gpus is { Count: > 0 } gpus
+                ? string.Join(" / ", gpus.Select(g => g.Name).Where(n => !string.IsNullOrWhiteSpace(n)))
+                : null;
+
+            FirstInstallOnboardingWindow? dialog = null;
+            dialog = new FirstInstallOnboardingWindow(
+                allowSkip: allowSkip,
+                detectedOsSummary: osSummary,
+                detectedGpuSummary: gpuSummary,
+                onExportAiSkill: () => ExportDiagnoseSkill_Click(this, new RoutedEventArgs()),
+                onUploadLogs: () => PiuLink.Diagnostics.DiagnosticUploadDialog.ShowFor(dialog ?? InteractionWindow),
+                onOpenBugGroup: () => OpenAboutCommunity_Click(this, new RoutedEventArgs()));
+
+            if (IsVisible)
+            {
+                dialog.Owner = this;
+                dialog.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            }
+            else
+            {
+                dialog.ShowInTaskbar = true;
+                dialog.Topmost = true;
+                dialog.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            }
+
+            dialog.ShowDialog();
+            if (!allowSkip && dialog.Completed)
+            {
+                HostPreferences.MarkFirstInstallOnboardingCompleted();
+            }
+        }
+        finally
+        {
+            _firstInstallOnboardingShowing = false;
+        }
+    }
+
     private void ExportDiagnoseSkill_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new Microsoft.Win32.SaveFileDialog

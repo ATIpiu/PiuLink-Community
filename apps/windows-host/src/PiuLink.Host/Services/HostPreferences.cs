@@ -22,6 +22,102 @@ internal static class HostPreferences
     private const string AutoPairLanValue = "AutoPairLan";
     private const string AutoPairTailnetValue = "AutoPairTailnet";
     private const string StartSilentlyValue = "StartSilently";
+    private const string FirstInstallOnboardingCompletedValue = "FirstInstallOnboardingCompleted";
+
+    private static bool? _firstInstallOnboardingPending;
+
+    /// <summary>
+    /// Evaluates once per process (before MainWindow writes registry defaults) whether this is a
+    /// genuine first-time installation that must display the mandatory Host onboarding wizard.
+    /// Existing installations upgrading to this version are silently marked completed and skipped.
+    /// </summary>
+    public static bool EvaluateFirstInstallOnboarding()
+    {
+        if (_firstInstallOnboardingPending.HasValue)
+        {
+            return _firstInstallOnboardingPending.Value;
+        }
+
+        try
+        {
+            using var existingKey = Registry.CurrentUser.OpenSubKey(RegistryPath);
+            var recorded = existingKey?.GetValue(FirstInstallOnboardingCompletedValue);
+            if (recorded is int intVal)
+            {
+                _firstInstallOnboardingPending = intVal == 0;
+                return _firstInstallOnboardingPending.Value;
+            }
+            if (recorded is string strVal && bool.TryParse(strVal, out var boolVal))
+            {
+                _firstInstallOnboardingPending = !boolVal;
+                return _firstInstallOnboardingPending.Value;
+            }
+
+            // Never recorded yet: check whether this machine already has prior PiuLink Host state.
+            var hasPriorState = false;
+            if (existingKey is not null)
+            {
+                string[] priorValues =
+                [
+                    AccountClientIdValue,
+                    LanguageValue,
+                    MoveWindowsValue,
+                    RecoverWindowsValue,
+                    SessionGuardianValue,
+                    SmartDisplayValue,
+                    AutoPairLanValue,
+                    AutoPairTailnetValue,
+                    StartSilentlyValue,
+                    PendingDisplaySettingsValue
+                ];
+                foreach (var name in priorValues)
+                {
+                    if (existingKey.GetValue(name) is not null)
+                    {
+                        hasPriorState = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!hasPriorState)
+            {
+                var programDataAccess = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    "PiuLink", "device-access.json");
+                var localDataPairings = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "PiuLink", "file-transfer-pairings.json");
+                if (System.IO.File.Exists(programDataAccess) || System.IO.File.Exists(localDataPairings))
+                {
+                    hasPriorState = true;
+                }
+            }
+
+            if (hasPriorState)
+            {
+                WriteBoolean(FirstInstallOnboardingCompletedValue, true);
+                _firstInstallOnboardingPending = false;
+            }
+            else
+            {
+                WriteBoolean(FirstInstallOnboardingCompletedValue, false);
+                _firstInstallOnboardingPending = true;
+            }
+        }
+        catch
+        {
+            _firstInstallOnboardingPending = false;
+        }
+
+        return _firstInstallOnboardingPending.Value;
+    }
+
+    public static void MarkFirstInstallOnboardingCompleted()
+    {
+        _firstInstallOnboardingPending = false;
+        WriteBoolean(FirstInstallOnboardingCompletedValue, true);
+    }
 
     public static string Language
     {

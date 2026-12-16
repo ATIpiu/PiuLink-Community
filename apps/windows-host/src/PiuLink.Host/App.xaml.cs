@@ -235,6 +235,7 @@ public partial class App : System.Windows.Application
         PiuLink.Desktop.UpdateRestart.Register("--silent");
         StartupService.EnsureSynced();
         PiuLink.Desktop.WindowChrome.Register();
+        var shouldShowFirstInstallOnboarding = !uiPreview && HostPreferences.EvaluateFirstInstallOnboarding();
         LocalizationService.Instance.SetLanguage(HostPreferences.Language);
         base.OnStartup(e);
 
@@ -260,6 +261,10 @@ public partial class App : System.Windows.Application
             if (launchCommand == 4) window.ShowAccessCenter();
             else if (launchCommand == 5) { if (!window.OpenIntegrated("Service")) window.ShowHostWindowFromTray(); }
             else if (!window.OpenIntegrated("Home")) window.ShowHostWindowFromTray();
+            if (shouldShowFirstInstallOnboarding)
+                window.QueueFirstInstallOnboarding();
+        } else if (shouldShowFirstInstallOnboarding) {
+            window.MarkFirstInstallOnboardingPendingForNextShow();
         }
     }
 

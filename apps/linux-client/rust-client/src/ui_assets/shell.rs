@@ -106,6 +106,7 @@ pub(super) fn render_shell_html(
             <p class="pl-muted" data-i18n="localHostSub">Linux 单一整合端内置被控服务：启停、模式切换、远程邀请与设备授权</p>
           </div>
           <div class="pl-actions">
+            <button id="btn-lh-onboarding" class="p-btn" type="button">新手引导</button>
             <button id="btn-lh-refresh" class="p-btn" type="button" data-i18n="refresh">刷新状态</button>
             <button id="btn-lh-start" class="p-btn p-primary" type="button" data-i18n="startHost">启动被控端</button>
             <button id="btn-lh-stop" class="p-btn" type="button" data-i18n="stopHost">停止</button>
@@ -334,6 +335,31 @@ pub(super) fn render_shell_html(
       <div class="pl-actions" style="margin-top:14px;justify-content:flex-end;">
         <button id="btn-cancel-auth" class="p-btn" type="button" data-i18n="cancel">取消</button>
         <button id="btn-submit-auth-password" class="p-btn p-primary" type="button" data-i18n="authorizeBtn">验证并授权</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: HOST FIRST-INSTALL ONBOARDING -->
+  <div id="modal-host-onboarding" class="pl-modal" style="display:none;">
+    <div class="pl-modal-card pl-card" style="max-width:680px;width:92vw;max-height:86vh;display:flex;flex-direction:column;">
+      <div class="pl-row-between" style="margin-bottom:8px;">
+        <div>
+          <div id="ob-step-counter" class="pl-muted" style="font-size:12px;">第 1 步 / 共 5 步</div>
+          <h2 id="ob-step-title" style="margin:2px 0 0;">PiuLink Host · 首次使用引导</h2>
+        </div>
+        <button id="btn-ob-close" class="p-btn pl-mini-btn" type="button" aria-label="关闭">×</button>
+      </div>
+      <div id="ob-badge" style="margin-bottom:10px;padding:8px 12px;border-radius:10px;font-size:12px;"></div>
+      <div id="ob-pills" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;"></div>
+      <div id="ob-body" style="overflow-y:auto;flex:1;padding-right:4px;"></div>
+      <div class="pl-row-between" style="margin-top:14px;padding-top:12px;border-top:1px solid rgba(128,128,128,0.2);">
+        <div>
+          <button id="btn-ob-skip" class="p-btn" type="button">跳过引导</button>
+        </div>
+        <div class="pl-actions">
+          <button id="btn-ob-prev" class="p-btn" type="button" style="display:none;">← 上一步</button>
+          <button id="btn-ob-next" class="p-btn p-primary" type="button">下一步 →</button>
+        </div>
       </div>
     </div>
   </div>

@@ -1,10 +1,56 @@
-use super::paths::{hosts_json_path, rendezvous_servers_json_path};
+use super::paths::{
+    host_onboarding_json_path, host_profile_dir, hosts_json_path, rendezvous_servers_json_path,
+};
 use crate::state::{AppleAppState, DeviceEntry, RouteEntry, StreamSettingsState};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use uuid::Uuid;
+
+/// Evaluates whether this macOS Host launch is a genuine first-time installation.
+/// Existing installations upgrading to this version are silently marked completed and skipped.
+pub fn evaluate_host_onboarding_first_install() -> bool {
+    let path = host_onboarding_json_path();
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(done) = val.get("completed").and_then(Value::as_bool) {
+                return !done;
+            }
+        }
+    }
+
+    let host_dir = host_profile_dir();
+    let has_prior_state = hosts_json_path().exists()
+        || rendezvous_servers_json_path().exists()
+        || host_dir.join("sunshine.conf").exists()
+        || host_dir.join("device-access.json").exists()
+        || host_dir.join("device_access.json").exists();
+
+    if has_prior_state {
+        let _ = write_host_onboarding_completed(true);
+        false
+    } else {
+        let _ = write_host_onboarding_completed(false);
+        true
+    }
+}
+
+pub fn write_host_onboarding_completed(completed: bool) -> Result<(), String> {
+    let path = host_onboarding_json_path();
+    let Some(parent) = path.parent() else {
+        return Err("无效的新手引导配置路径。".into());
+    };
+    fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
+    let serialized = serde_json::to_string_pretty(&json!({ "completed": completed }))
+        .map_err(|e| format!("序列化新手引导状态失败：{e}"))?;
+    let tmp = parent.join(format!(".host_onboarding.{}.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, serialized + "\n").map_err(|e| format!("写入新手引导状态失败：{e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("保存新手引导状态失败：{e}")
+    })
+}
 
 pub fn load_rendezvous_servers() -> Vec<String> {
     let path = rendezvous_servers_json_path();
