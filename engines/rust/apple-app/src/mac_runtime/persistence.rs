@@ -188,9 +188,66 @@ pub fn load_hosts_json(state: &mut AppleAppState) {
         });
     }
 
-    if !devices.is_empty() {
-        state.selected_device_id = Some(devices[0].id.clone());
-        state.devices = devices;
+    // Deduplicate loaded devices by case-insensitive ID or non-generic hostname,
+    // preferring paired > favorite > recent entries and preserving routes/invite metadata.
+    let mut deduped: Vec<DeviceEntry> = Vec::with_capacity(devices.len());
+    for dev in devices {
+        let dev_host_key = {
+            let h = dev.host_name.trim();
+            let lower = h.to_ascii_lowercase();
+            if !h.is_empty()
+                && !matches!(
+                    lower.as_str(),
+                    "新主机" | "remote device" | "piulink" | "unknown" | "未知设备" | "localhost"
+                )
+                && h.parse::<std::net::IpAddr>().is_err()
+                && h.parse::<std::net::SocketAddr>().is_err()
+            {
+                Some(lower)
+            } else {
+                None
+            }
+        };
+        if let Some(existing) = deduped.iter_mut().find(|e| {
+            e.id.eq_ignore_ascii_case(&dev.id)
+                || dev_host_key.as_deref().is_some_and(|hk| {
+                    e.host_name.trim().eq_ignore_ascii_case(hk)
+                })
+        }) {
+            let dev_wins = (dev.paired, dev.favorite, dev.recent)
+                > (existing.paired, existing.favorite, existing.recent);
+            let merged_remark = if !existing.remark.is_empty() {
+                existing.remark.clone()
+            } else {
+                dev.remark.clone()
+            };
+            let merged_invite = existing.invite_link.clone().or(dev.invite_link.clone());
+            let merged_mac = existing.mac_address.clone().or(dev.mac_address.clone());
+            let mut merged_routes = existing.routes.clone();
+            for r in &dev.routes {
+                if !merged_routes
+                    .iter()
+                    .any(|er| er.address.eq_ignore_ascii_case(&r.address) && er.use_p2p == r.use_p2p)
+                {
+                    merged_routes.push(r.clone());
+                }
+            }
+            if dev_wins {
+                *existing = dev;
+            }
+            existing.remark = merged_remark;
+            existing.invite_link = merged_invite;
+            existing.invite = existing.invite || existing.invite_link.is_some();
+            existing.mac_address = merged_mac;
+            existing.routes = merged_routes;
+        } else {
+            deduped.push(dev);
+        }
+    }
+
+    if !deduped.is_empty() {
+        state.selected_device_id = Some(deduped[0].id.clone());
+        state.devices = deduped;
     }
 }
 

@@ -386,9 +386,17 @@ struct PcListPageV2 {
       const existing = existingMap.get(c.uuid);
       if (existing) {
         const previousOnlineTransitionVersion = existing.onlineTransitionVersion;
+        const previousIsOnline = existing.isOnline;
+        const previousPairState = existing.pairState;
+        const previousName = existing.name;
         // 更新现有对象的属性（@Observed 会处理响应式更新）
         existing.updateFrom(c);
-        if (existing.onlineTransitionVersion !== previousOnlineTransitionVersion) {
+        if (
+          existing.onlineTransitionVersion !== previousOnlineTransitionVersion ||
+          existing.isOnline !== previousIsOnline ||
+          existing.pairState !== previousPairState ||
+          existing.name !== previousName
+        ) {
           shouldRefreshComputerList = true;
         }
         newList.push(existing);
@@ -1182,7 +1190,8 @@ struct PcListPageV2 {
         ToastQueue.show({ message: '未找到可用的主机地址', duration: 2000 });
         return;
       }
-      const inventory = await HostCompanionService.listDisplays(host, DEFAULT_COMPANION_PORT, info.serverCert);
+      const companionPort = info.companionPort || DEFAULT_COMPANION_PORT;
+      const inventory = await HostCompanionService.listDisplays(host, companionPort, info.serverCert);
       const displays = inventory ? inventory.displays : [];
       if (displays.length === 0) {
         ToastQueue.show({ message: '主机未返回可用显示器', duration: 2000 });
@@ -1222,7 +1231,7 @@ struct PcListPageV2 {
             };
             const res = await HostCompanionService.selectDisplay(
               host,
-              DEFAULT_COMPANION_PORT,
+              companionPort,
               payload,
               info.serverCert
             );
@@ -1263,7 +1272,7 @@ struct PcListPageV2 {
       computerUuid: info.uuid,
       computerName: displayName,
       host: host,
-      companionPort: DEFAULT_COMPANION_PORT,
+      companionPort: info.companionPort || DEFAULT_COMPANION_PORT,
       serverCert: info.serverCert
     };
     AppNav.stack.pushPathByName('TransferPage', params);
@@ -1282,7 +1291,7 @@ struct PcListPageV2 {
       computerUuid: info.uuid,
       computerName: displayName,
       host: host,
-      companionPort: DEFAULT_COMPANION_PORT,
+      companionPort: info.companionPort || DEFAULT_COMPANION_PORT,
       serverCert: info.serverCert
     };
     AppNav.stack.pushPathByName('TerminalPage', params);
@@ -1365,7 +1374,7 @@ struct PcListPageV2 {
       const res = await AutoUnlockService.triggerAutoUnlock(
         host,
         httpsPort,
-        DEFAULT_COMPANION_PORT,
+        info.companionPort || DEFAULT_COMPANION_PORT,
         cred,
         info.serverCert
       );

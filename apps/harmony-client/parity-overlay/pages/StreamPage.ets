@@ -411,6 +411,9 @@ struct StreamPage {
       try {
         const computer = ComputerManager.getInstance().getComputer(this.computerId);
         if (computer) {
+          if (computer.companionPort && computer.companionPort > 0) {
+            this.companionPort = computer.companionPort;
+          }
           const nvHttp = NvHttp.fromComputer(computer, this.context);
           this.aiKeyService = new AiKeyService(nvHttp, this.context);
           this.streamReportAiService = new StreamReportAiService(nvHttp);
@@ -1069,7 +1072,7 @@ struct StreamPage {
     const target: CompanionTarget = {
       host: host,
       httpsPort: computer.httpsPort || 48984,
-      companionPort: this.companionPort || DEFAULT_COMPANION_PORT,
+      companionPort: computer.companionPort || this.companionPort || DEFAULT_COMPANION_PORT,
       serverCert: computer.serverCert || '',
       uuid: computer.uuid
     };
@@ -2949,6 +2952,7 @@ struct StreamPage {
     Logger.info('StreamPage', '[StreamPage] 开始重连串流...');
     try {
       this.stopClipboardSync();
+      this.releaseActiveDisplayLease();
 
       // 先停止当前会话（静默，不导航不显示 toast）
       this.touchInputHandler.cancelActiveInput();

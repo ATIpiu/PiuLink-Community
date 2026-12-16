@@ -137,6 +137,21 @@ struct TransferPage {
     return `piulink.transfer.token.${this.computerUuid || this.host}`;
   }
 
+  private async getOrCreateClientDeviceId(): Promise<string> {
+    const key = 'piulink.client.device_id';
+    try {
+      const existing = await PreferencesUtil.get<string>(key, '');
+      if (existing && existing.trim().length > 0) {
+        return existing.trim();
+      }
+      const generated = StringUtil.generateUUID();
+      await PreferencesUtil.put(key, generated);
+      return generated;
+    } catch (_e) {
+      return this.sessionId;
+    }
+  }
+
   private getDeviceName(): string {
     return deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS';
   }
@@ -183,7 +198,7 @@ struct TransferPage {
       : '正在向主机请求文件传输配对授权，请在主机端确认...';
 
     try {
-      const deviceId = this.computerUuid || this.sessionId;
+      const deviceId = await this.getOrCreateClientDeviceId();
       const result: TransferPairResponse = await HostCompanionService.pairFileTransfer(
         this.host,
         this.companionPort,

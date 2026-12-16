@@ -160,6 +160,22 @@ impl AppleAppController {
         Some(host_id)
     }
 
+    pub(super) fn is_generic_device_name(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "新主机" | "remote device" | "piulink" | "unknown" | "未知设备" | "localhost"
+        ) {
+            return true;
+        }
+        trimmed.parse::<std::net::IpAddr>().is_ok()
+            || trimmed.parse::<std::net::SocketAddr>().is_ok()
+    }
+
     pub(super) fn upsert_saved_device(
         &mut self,
         incoming_id: Option<&str>,
@@ -176,6 +192,11 @@ impl AppleAppController {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or(invite_hid);
+        let match_name = if !Self::is_generic_device_name(&display) {
+            Some(display.trim())
+        } else {
+            None
+        };
 
         if let Some(existing) = self.state.devices.iter_mut().find(|d| {
             candidate_id.is_some_and(|hid| d.id.eq_ignore_ascii_case(hid))
@@ -187,6 +208,12 @@ impl AppleAppController {
                 || d.routes
                     .iter()
                     .any(|r| r.address.eq_ignore_ascii_case(&formatted))
+                || match_name.is_some_and(|name| {
+                    (!Self::is_generic_device_name(&d.host_name)
+                        && d.host_name.trim().eq_ignore_ascii_case(name))
+                        || (!Self::is_generic_device_name(&d.name)
+                            && d.name.trim().eq_ignore_ascii_case(name))
+                })
         }) {
             if is_invite {
                 existing.invite = true;

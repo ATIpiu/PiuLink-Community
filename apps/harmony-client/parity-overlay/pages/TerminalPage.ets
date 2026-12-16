@@ -65,6 +65,7 @@ struct TerminalPage {
   @State sshAddress: string = '';
   @State sshPlatform: string = '';
   @State statusMessage: string = '正在查询主机 SSH 服务状态...';
+  private disposed: boolean = false;
 
   aboutToAppear(): void {
     try {
@@ -81,6 +82,10 @@ struct TerminalPage {
       Logger.warn(TAG, `读取路由参数失败: ${(err as Error).message}`);
     }
     this.querySshStatus();
+  }
+
+  aboutToDisappear(): void {
+    this.disposed = true;
   }
 
   private buildMtlsConfig(): HttpClientConfig {
@@ -110,7 +115,7 @@ struct TerminalPage {
   }
 
   private async querySshStatus(): Promise<void> {
-    if (this.isBusy) {
+    if (this.disposed || this.isBusy) {
       return;
     }
     if (!this.host) {
@@ -133,6 +138,9 @@ struct TerminalPage {
         undefined,
         this.buildMtlsConfig()
       );
+      if (this.disposed) {
+        return;
+      }
 
       if (response.statusCode === 200 && response.body) {
         const parsed = JSON.parse(response.body) as HostSshStatusResponse;
@@ -162,12 +170,17 @@ struct TerminalPage {
         this.statusMessage = `查询失败 (HTTP ${response.statusCode})`;
       }
     } catch (err) {
+      if (this.disposed) {
+        return;
+      }
       this.sshEnabled = false;
       this.loadState = 'error';
       this.statusMessage = `连接主机失败: ${(err as Error).message || '网络异常'}`;
       Logger.warn(TAG, `querySshStatus failed: ${this.statusMessage}`);
     } finally {
-      this.isBusy = false;
+      if (!this.disposed) {
+        this.isBusy = false;
+      }
     }
   }
 

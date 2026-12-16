@@ -88,14 +88,19 @@ export class Inbox {
 
 function lanAddress(text: string): number {
   const parts = text.split('.');
-  if (parts.length !== 4 || parts[0] !== '192' || parts[1] !== '168') return -1;
+  if (parts.length !== 4) return -1;
   let value = 0;
+  const octets: number[] = [];
   for (const part of parts) {
     const octet = Number(part);
     if (!Number.isInteger(octet) || octet < 0 || octet > 255 || String(octet) !== part) return -1;
+    octets.push(octet);
     value = value * 256 + octet;
   }
-  return value;
+  const isPrivate = octets[0] === 10 ||
+    (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+    (octets[0] === 192 && octets[1] === 168);
+  return isPrivate ? value : -1;
 }
 
 async function localApprovalRoute(tcp: socket.TCPSocket): Promise<boolean> {
@@ -278,13 +283,24 @@ export class DeviceAccess {
   static rememberInvite(invite: LocalAccessInvite): void { DeviceAccess.invites.set(invite.uuid, invite); }
 
   static async enabled(uuid: string): Promise<boolean> {
-    return DeviceAccess.invites.has(uuid.toLowerCase()) || !!(await PreferencesUtil.get<string>('PiuLink.AccessPin.' + uuid, ''));
+    const lower = uuid.toLowerCase();
+    if (DeviceAccess.invites.has(lower)) return true;
+    const saved = await PreferencesUtil.get<string>('PiuLink.AccessPin.' + lower, '');
+    if (saved) return true;
+    if (lower !== uuid) {
+      return !!(await PreferencesUtil.get<string>('PiuLink.AccessPin.' + uuid, ''));
+    }
+    return false;
   }
   static async authorize(host: string, uuid: string, knownCert: string, context: common.UIAbilityContext,
     companionPort: number = 48011): Promise<Grant> {
     if (!Number.isInteger(companionPort) || companionPort < 1 || companionPort > 65535) throw new Error('主机辅助服务端口无效。');
-    const pinKey = 'PiuLink.AccessPin.' + uuid;
-    const saved = await PreferencesUtil.get<string>(pinKey, '');
+    const lowerUuid = uuid.toLowerCase();
+    const pinKey = 'PiuLink.AccessPin.' + lowerUuid;
+    let saved = await PreferencesUtil.get<string>(pinKey, '');
+    if (!saved && lowerUuid !== uuid) {
+      saved = await PreferencesUtil.get<string>('PiuLink.AccessPin.' + uuid, '');
+    }
     const pinned = knownCert ? await certPin(CryptoUtil.base64Decode(knownCert)) : '';
     if (saved && pinned && saved !== pinned) throw new Error('主机身份已改变。');
     const invite = DeviceAccess.invites.get(uuid.toLowerCase());
