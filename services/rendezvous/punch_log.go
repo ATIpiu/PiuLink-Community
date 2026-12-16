@@ -14,42 +14,39 @@ import (
 )
 
 const (
-	defaultPunchLogMaxBytes int64 = 20 * 1024 * 1024 // 20 MiB
-	punchReportGrace              = 5 * time.Second
-	maxDiagTextLen                = 256
+	defaultPunchLogMaxBytes      int64 = 20 * 1024 * 1024 // 20 MiB per day file
+	defaultPunchLogRetentionDays int   = 7
+	punchReportGrace                   = 5 * time.Second
+	maxDiagTextLen                     = 160
 )
 
 type punchAuditRecord struct {
-	Timestamp          string           `json:"ts"`
-	CallID             string           `json:"callId"`
-	Protocol           string           `json:"protocol"`
-	Outcome            string           `json:"outcome"`
-	FlushReason        string           `json:"flushReason"`
-	DurationMs         int64            `json:"durationMs"`
-	WinPath            string           `json:"winPath,omitempty"`
-	FailReason         string           `json:"failReason,omitempty"`
-	FailDetail         string           `json:"failDetail,omitempty"`
-	FinalStage         *int             `json:"finalStage,omitempty"`
-	SamePublicIP       *bool            `json:"samePublicIp,omitempty"`
-	SamePublicSlash24  *bool            `json:"samePublicSlash24,omitempty"`
-	HostOfferDelivered bool             `json:"hostOfferDelivered"`
-	PunchWinSeen       bool             `json:"punchWinSeen,omitempty"`
-	Stages             []int            `json:"stages,omitempty"`
-	Modes              []string         `json:"modes,omitempty"`
-	Client             punchPeerSummary `json:"client"`
-	Host               punchPeerSummary `json:"host"`
+	Timestamp         string           `json:"ts"`
+	CallID            string           `json:"callId"`
+	Protocol          string           `json:"proto"`
+	Outcome           string           `json:"outcome"`
+	Reason            string           `json:"reason,omitempty"`
+	Detail            string           `json:"detail,omitempty"`
+	Stage             *int             `json:"stage,omitempty"`
+	Modes             []string         `json:"modes,omitempty"`
+	DurationMs        int64            `json:"ms"`
+	SamePublicIP      *bool            `json:"sameIp,omitempty"`
+	SamePublicSlash24 *bool            `json:"same24,omitempty"`
+	Client            punchPeerSummary `json:"client"`
+	Host              punchPeerSummary `json:"host"`
 }
 
 type punchPeerSummary struct {
-	PeerIP      string               `json:"peerIp,omitempty"`
-	Joined      bool                 `json:"joined"`
-	Protocol    string               `json:"protocol,omitempty"`
-	SignalCount int                  `json:"signalCount,omitempty"`
-	SignalRttMs *uint32              `json:"signalRttMs,omitempty"`
-	Nat         *punchNatSummary     `json:"nat,omitempty"`
-	Candidates  *punchCandidateStats `json:"candidates,omitempty"`
-	PrivateNets []string             `json:"privateNets,omitempty"`
-	Report      *punchReportPayload  `json:"report,omitempty"`
+	PeerIP      string               `json:"ip,omitempty"`
+	NotJoined   bool                 `json:"notJoined,omitempty"`
+	RttMs       *uint32              `json:"rttMs,omitempty"`
+	NatKind     string               `json:"nat,omitempty"`
+	Delta       int                  `json:"delta,omitempty"`
+	PortPool    string               `json:"pool,omitempty"`
+	V6          *bool                `json:"v6,omitempty"`
+	Upnp        *bool                `json:"upnp,omitempty"`
+	Candidates  *punchCandidateStats `json:"cands,omitempty"`
+	PrivateNets []string             `json:"priv,omitempty"`
 }
 
 type punchNatSummary struct {
@@ -61,16 +58,10 @@ type punchNatSummary struct {
 }
 
 type punchCandidateStats struct {
-	LanV4     int `json:"lan_v4,omitempty"`
-	UpnpV4    int `json:"upnp_v4,omitempty"`
-	SrflxV4   int `json:"srflx_v4,omitempty"`
-	HostV6    int `json:"host_v6,omitempty"`
-	SrflxV6   int `json:"srflx_v6,omitempty"`
-	V2HostV4  int `json:"v2_host_v4,omitempty"`
-	V2SrflxV4 int `json:"v2_srflx_v4,omitempty"`
-	V2HostV6  int `json:"v2_host_v6,omitempty"`
-	V2SrflxV6 int `json:"v2_srflx_v6,omitempty"`
-	Total     int `json:"total"`
+	LanV4   int `json:"lan4,omitempty"`
+	UpnpV4  int `json:"upnp4,omitempty"`
+	SrflxV4 int `json:"srflx4,omitempty"`
+	V6      int `json:"v6,omitempty"`
 }
 
 type punchReportPayload struct {
@@ -94,7 +85,6 @@ type punchPeerDiag struct {
 	rawPeerIP   netip.Addr
 	v2Seen      bool
 	v3Seen      bool
-	signalCount int
 	signalRttMs *uint32
 	nat         *punchNatSummary
 	candidates  *punchCandidateStats
@@ -103,24 +93,23 @@ type punchPeerDiag struct {
 }
 
 type punchCallDiag struct {
-	createdAt          time.Time
-	hostOfferDelivered bool
-	punchWinSeen       bool
-	stages             []int
-	stageSeen          map[int]bool
-	modes              []string
-	modeSeen           map[string]bool
-	peers              [2]punchPeerDiag
-	flushAfter         time.Time
-	flushed            bool
+	createdAt  time.Time
+	modes      []string
+	modeSeen   map[string]bool
+	peers      [2]punchPeerDiag
+	flushAfter time.Time
+	flushed    bool
 }
 
 type punchAuditLogger struct {
-	mu         sync.Mutex
-	path       string
-	fullIP     bool
-	maxBytes   int64
-	emitStdLog func(line string)
+	mu            sync.Mutex
+	path          string
+	fullIP        bool
+	maxBytes      int64
+	retentionDays int
+	lastPruneDay  string
+	now           func() time.Time
+	emitStdLog    func(line string)
 }
 
 var defaultPunchLogger = newPunchAuditLoggerFromEnv()
@@ -128,9 +117,11 @@ var defaultPunchLogger = newPunchAuditLoggerFromEnv()
 func newPunchAuditLoggerFromEnv() *punchAuditLogger {
 	fullIPRaw := strings.TrimSpace(strings.ToLower(os.Getenv("PIULINK_PUNCH_LOG_FULL_IP")))
 	return &punchAuditLogger{
-		path:     strings.TrimSpace(os.Getenv("PIULINK_PUNCH_LOG_PATH")),
-		fullIP:   fullIPRaw == "1" || fullIPRaw == "true",
-		maxBytes: defaultPunchLogMaxBytes,
+		path:          strings.TrimSpace(os.Getenv("PIULINK_PUNCH_LOG_PATH")),
+		fullIP:        fullIPRaw == "1" || fullIPRaw == "true",
+		maxBytes:      defaultPunchLogMaxBytes,
+		retentionDays: defaultPunchLogRetentionDays,
+		now:           time.Now,
 	}
 }
 
@@ -143,8 +134,19 @@ func (l *punchAuditLogger) useFullIP() bool {
 	return l.fullIP
 }
 
+func shouldDropAuditRecord(rec punchAuditRecord) bool {
+	if isSuccessOutcome(rec.Outcome) {
+		return true
+	}
+	// Legacy v2 calls do not send punch_report; if both sides exchanged ICE, do not treat expiry as failure.
+	if rec.Outcome == "v2_completed_or_expired" {
+		return true
+	}
+	return false
+}
+
 func (l *punchAuditLogger) emit(rec punchAuditRecord) {
-	if l == nil {
+	if l == nil || shouldDropAuditRecord(rec) {
 		return
 	}
 	encoded, err := json.Marshal(rec)
@@ -161,17 +163,93 @@ func (l *punchAuditLogger) emit(rec punchAuditRecord) {
 	if maxBytes <= 0 {
 		maxBytes = defaultPunchLogMaxBytes
 	}
+	retention := l.retentionDays
+	if retention <= 0 {
+		retention = defaultPunchLogRetentionDays
+	}
+	nowFn := l.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC()
 	if stdLog != nil {
 		stdLog(line)
 	} else {
 		log.Printf("punch_audit %s", line)
 	}
 	if path != "" {
-		if err := appendJSONLWithRotation(path, append(encoded, '\n'), maxBytes); err != nil {
-			log.Printf("punch_audit file write error (%s): %v", path, err)
+		dailyPath := dailyLogPath(path, now)
+		if err := appendJSONLWithRotation(dailyPath, append(encoded, '\n'), maxBytes); err != nil {
+			log.Printf("punch_audit file write error (%s): %v", dailyPath, err)
+		}
+		today := now.Format("2006-01-02")
+		if l.lastPruneDay != today {
+			l.lastPruneDay = today
+			pruneOldDailyLogs(path, now, retention)
 		}
 	}
 	l.mu.Unlock()
+}
+
+func splitLogBase(basePath string) (dir, stem, ext string) {
+	dir = filepath.Dir(basePath)
+	base := filepath.Base(basePath)
+	ext = filepath.Ext(base)
+	stem = strings.TrimSuffix(base, ext)
+	if stem == "" {
+		stem = base
+		ext = ""
+	}
+	return dir, stem, ext
+}
+
+func dailyLogPath(basePath string, now time.Time) string {
+	dir, stem, ext := splitLogBase(basePath)
+	name := stem + "-" + now.UTC().Format("2006-01-02") + ext
+	if dir == "" || dir == "." {
+		return name
+	}
+	return filepath.Join(dir, name)
+}
+
+func pruneOldDailyLogs(basePath string, now time.Time, retentionDays int) {
+	if retentionDays <= 0 {
+		return
+	}
+	dir, stem, ext := splitLogBase(basePath)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	// Keep today and the previous (retentionDays - 1) days => exactly retentionDays calendar days.
+	cutoffDate := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).
+		AddDate(0, 0, -(retentionDays - 1))
+	prefix := stem + "-"
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(name, prefix)
+		if len(rest) < len("2006-01-02") {
+			continue
+		}
+		dateStr := rest[:len("2006-01-02")]
+		suffix := rest[len("2006-01-02"):]
+		if suffix != ext && suffix != ext+".1" {
+			continue
+		}
+		day, err := time.Parse("2006-01-02", dateStr)
+		if err != nil {
+			continue
+		}
+		if day.Before(cutoffDate) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
 }
 
 func appendJSONLWithRotation(path string, line []byte, maxBytes int64) error {
@@ -327,7 +405,6 @@ func (c *call) recordPeerIP(role int, peerHeader string, now time.Time) {
 
 func (c *call) recordHostOfferDelivered(peerHeader string, now time.Time) {
 	d := c.ensureDiag(now)
-	d.hostOfferDelivered = true
 	d.peers[1].recordIP(peerHeader)
 }
 
@@ -357,18 +434,16 @@ func (c *call) recordV2Exchange(role int, peerHeader string, info *iceInfo, firs
 		switch strings.ToLower(fields[7]) {
 		case "host":
 			if ip.Is4() {
-				stats.V2HostV4++
+				stats.LanV4++
 			} else {
-				stats.V2HostV6++
+				stats.V6++
 			}
-			stats.Total++
 		case "srflx":
 			if ip.Is4() {
-				stats.V2SrflxV4++
+				stats.SrflxV4++
 			} else {
-				stats.V2SrflxV6++
+				stats.V6++
 			}
-			stats.Total++
 		}
 		for i := 8; i+1 < len(fields); i++ {
 			if fields[i] == "raddr" {
@@ -441,19 +516,12 @@ func (p *punchPeerDiag) recordV3Candidates(cands []struct {
 		switch strings.ToLower(strings.TrimSpace(cand.Kind)) {
 		case "lan_v4":
 			stats.LanV4++
-			stats.Total++
 		case "upnp_v4":
 			stats.UpnpV4++
-			stats.Total++
 		case "srflx_v4":
 			stats.SrflxV4++
-			stats.Total++
-		case "host_v6":
-			stats.HostV6++
-			stats.Total++
-		case "srflx_v6":
-			stats.SrflxV6++
-			stats.Total++
+		case "host_v6", "srflx_v6":
+			stats.V6++
 		}
 		if ip, ok := parsePeerAddr(cand.Addr); ok {
 			p.addPrivateNet(ip)
@@ -469,7 +537,6 @@ func (c *call) recordV3Signal(role int, peerHeader string, rawPayload []byte, no
 	p := &d.peers[role]
 	p.recordIP(peerHeader)
 	p.v3Seen = true
-	p.signalCount++
 
 	var env signalEnvelopeMeta
 	if err := json.Unmarshal(rawPayload, &env); err != nil {
@@ -509,16 +576,6 @@ func (c *call) recordV3Signal(role int, peerHeader string, rawPayload []byte, no
 		if hasBody {
 			var body stageSyncSignalBody
 			if json.Unmarshal(bodyBytes, &body) == nil {
-				if body.Stage != nil {
-					stage := *body.Stage
-					if d.stageSeen == nil {
-						d.stageSeen = map[int]bool{}
-					}
-					if !d.stageSeen[stage] {
-						d.stageSeen[stage] = true
-						d.stages = append(d.stages, stage)
-					}
-				}
 				mode := sanitizeDiagText(body.Mode)
 				if mode != "" {
 					if d.modeSeen == nil {
@@ -531,8 +588,6 @@ func (c *call) recordV3Signal(role int, peerHeader string, rawPayload []byte, no
 				}
 			}
 		}
-	case "punch_win":
-		d.punchWinSeen = true
 	case "punch_report":
 		if hasBody {
 			var report punchReportPayload
@@ -570,15 +625,8 @@ func isSuccessOutcome(outcome string) bool {
 func (c *call) buildPeerSummary(role int, fullIP bool) punchPeerSummary {
 	d := c.diag
 	p := &d.peers[role]
-	proto := ""
-	switch {
-	case p.v3Seen && p.v2Seen:
-		proto = "both"
-	case p.v3Seen:
-		proto = "v3"
-	case p.v2Seen:
-		proto = "v2"
-	}
+	other := &d.peers[1-role]
+
 	var privNets []string
 	if len(p.privateNets) > 0 {
 		privNets = make([]string, 0, len(p.privateNets))
@@ -587,20 +635,58 @@ func (c *call) buildPeerSummary(role int, fullIP bool) punchPeerSummary {
 		}
 		sort.Strings(privNets)
 	}
-	return punchPeerSummary{
+	summary := punchPeerSummary{
 		PeerIP:      formatPeerIP(p.rawPeerIP, fullIP),
-		Joined:      p.v3Seen || p.v2Seen,
-		Protocol:    proto,
-		SignalCount: p.signalCount,
-		SignalRttMs: p.signalRttMs,
-		Nat:         p.nat,
+		NotJoined:   !(p.v3Seen || p.v2Seen),
+		RttMs:       p.signalRttMs,
 		Candidates:  p.candidates,
 		PrivateNets: privNets,
-		Report:      p.report,
 	}
+	if p.nat != nil {
+		summary.NatKind = p.nat.V4Kind
+		summary.Delta = p.nat.V4Delta
+		summary.PortPool = p.nat.V4PortHint
+		v6 := p.nat.V6Reachable
+		upnp := p.nat.UpnpMapped
+		summary.V6 = &v6
+		summary.Upnp = &upnp
+	}
+	if p.report != nil {
+		if summary.NatKind == "" && p.report.LocalNat != "" {
+			summary.NatKind = p.report.LocalNat
+		}
+		if summary.Delta == 0 && p.report.LocalDelta != nil {
+			summary.Delta = *p.report.LocalDelta
+		}
+		if summary.V6 == nil && p.report.LocalV6 != nil {
+			v := *p.report.LocalV6
+			summary.V6 = &v
+		}
+		if summary.Upnp == nil && p.report.LocalUpnp != nil {
+			v := *p.report.LocalUpnp
+			summary.Upnp = &v
+		}
+	}
+	if other.report != nil {
+		if summary.NatKind == "" && other.report.RemoteNat != "" {
+			summary.NatKind = other.report.RemoteNat
+		}
+		if summary.Delta == 0 && other.report.RemoteDelta != nil {
+			summary.Delta = *other.report.RemoteDelta
+		}
+		if summary.V6 == nil && other.report.RemoteV6 != nil {
+			v := *other.report.RemoteV6
+			summary.V6 = &v
+		}
+		if summary.Upnp == nil && other.report.RemoteUpnp != nil {
+			v := *other.report.RemoteUpnp
+			summary.Upnp = &v
+		}
+	}
+	return summary
 }
 
-func (c *call) buildAuditRecord(now time.Time, flushReason string, fullIP bool) punchAuditRecord {
+func (c *call) buildAuditRecord(now time.Time, _ string, fullIP bool) punchAuditRecord {
 	d := c.ensureDiag(now)
 	client := c.buildPeerSummary(0, fullIP)
 	host := c.buildPeerSummary(1, fullIP)
@@ -622,18 +708,19 @@ func (c *call) buildAuditRecord(now time.Time, flushReason string, fullIP bool) 
 		durationMs = 0
 	}
 
+	shortID := c.offer.ID
+	if len(shortID) > 12 {
+		shortID = shortID[:12]
+	}
+
 	rec := punchAuditRecord{
-		Timestamp:          now.UTC().Format(time.RFC3339Nano),
-		CallID:             c.offer.ID,
-		Protocol:           protocol,
-		FlushReason:        flushReason,
-		DurationMs:         durationMs,
-		HostOfferDelivered: d.hostOfferDelivered,
-		PunchWinSeen:       d.punchWinSeen,
-		Stages:             append([]int(nil), d.stages...),
-		Modes:              append([]string(nil), d.modes...),
-		Client:             client,
-		Host:               host,
+		Timestamp:  now.UTC().Format(time.RFC3339),
+		CallID:     shortID,
+		Protocol:   protocol,
+		DurationMs: durationMs,
+		Modes:      append([]string(nil), d.modes...),
+		Client:     client,
+		Host:       host,
 	}
 
 	ip0, ip1 := d.peers[0].rawPeerIP, d.peers[1].rawPeerIP
@@ -654,10 +741,9 @@ func (c *call) buildAuditRecord(now time.Time, flushReason string, fullIP bool) 
 		}
 		if primary != nil {
 			rec.Outcome = primary.Outcome
-			rec.WinPath = primary.WinPath
-			rec.FailReason = primary.FailReason
-			rec.FailDetail = primary.FailDetail
-			rec.FinalStage = primary.Stage
+			rec.Reason = primary.FailReason
+			rec.Detail = primary.FailDetail
+			rec.Stage = primary.Stage
 			if primary.DurationMs != nil && *primary.DurationMs >= 0 {
 				rec.DurationMs = *primary.DurationMs
 			}
@@ -666,17 +752,14 @@ func (c *call) buildAuditRecord(now time.Time, flushReason string, fullIP bool) 
 			if rec.Outcome == "" {
 				rec.Outcome = secondary.Outcome
 			}
-			if rec.WinPath == "" {
-				rec.WinPath = secondary.WinPath
+			if rec.Reason == "" {
+				rec.Reason = secondary.FailReason
 			}
-			if rec.FailReason == "" {
-				rec.FailReason = secondary.FailReason
+			if rec.Detail == "" {
+				rec.Detail = secondary.FailDetail
 			}
-			if rec.FailDetail == "" {
-				rec.FailDetail = secondary.FailDetail
-			}
-			if rec.FinalStage == nil {
-				rec.FinalStage = secondary.Stage
+			if rec.Stage == nil {
+				rec.Stage = secondary.Stage
 			}
 		}
 		if rec.Outcome == "" {

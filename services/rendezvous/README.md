@@ -28,56 +28,47 @@ curl -fsS https://connect.example.org/piulink/join
 
 安装器备份现有 Caddy 配置、服务文件和二进制，再校验配置并检查 HTTPS；失败时回滚。登记和打洞票据只保存在服务端内存中，重启后由在线 Host 自动重新登记。
 
-### 打洞诊断日志（JSONL）与分析
+### 打洞失败诊断日志（JSONL，仅留 7 天）
 
-服务端会对每一次打洞会话（`call`）在结束或过期时精确输出一条结构化诊断记录（不包含 `ticket`、`key`、`proof`、`cert`、`wrapped`、`fingerprint` 等敏感凭据），默认打印到标准日志（`punch_audit <json>`）。
+服务端**只记录打洞失败/超时/未加入等非成功会话的关键排障信息，打洞成功直接放过不落盘**（严禁记录 `ticket`、`key`、`proof`、`cert`、`wrapped`、`fingerprint` 等敏感凭据）。
 
 环境变量：
 
-- `PIULINK_PUNCH_LOG_PATH`：配置后会同时以 JSONL 格式追加写入该文件（自动创建父目录；单文件超过 20 MiB 自动轮转为 `<path>.1`）。`piulink-rendezvous.service` 默认启用 `/var/log/piulink-rendezvous/punch-audit.jsonl`。
+- `PIULINK_PUNCH_LOG_PATH`：配置后按 UTC 日期切分 JSONL 文件（例如 `/var/log/piulink-rendezvous/punch-audit-2026-12-16.jsonl`），**自动清理超过 7 天的历史日志文件**；单日文件超过 20 MiB 自动轮转为 `.1`。`piulink-rendezvous.service` 默认启用 `/var/log/piulink-rendezvous/punch-audit.jsonl`。
 - `PIULINK_PUNCH_LOG_FULL_IP`：默认脱敏为 IPv4 `/24` 或 IPv6 `/48` 前缀；设为 `1` 时记录完整出口 IP（仅建议短期排障开启）。
 
 核心字段说明：
 
 | 字段 | 说明 |
 | --- | --- |
-| `ts` / `callId` / `protocol` | 落盘时间（RFC3339）、会话 ID、协议版本（`v3` / `v2` / `mixed` / `none`） |
-| `outcome` / `flushReason` | 最终结果（客户端上报的 `success`/`failed` 等，或服务端补齐的 `host_never_joined` / `v2_completed_or_expired` / `v3_expired_no_report`）及落盘触发原因（`both_reports` / `report_grace` / `expired`） |
-| `durationMs` / `winPath` / `failReason` / `failDetail` | 耗时、胜出路径与失败原因 |
-| `samePublicIp` / `samePublicSlash24` | 两端是否同公网出口 IP、是否同公网 IPv4 `/24` 网段（识别校园网同出口/多出口） |
-| `stages` / `modes` / `finalStage` | 经历的 v3 阶段与同步策略（`predict_delta` / `dual_predict` / `birthday_spray`） |
-| `client` / `host` | 双方摘要：`peerIp`、`joined`、`signalRttMs`、`nat`（`v4Kind`/`v4Delta`/`v4PortHint`/`v6Reachable`/`upnpMapped`）、`candidates`（各类候选计数）、`privateNets`（`10.x`/`172.16.x`/`192.168.x`/`100.64.x`）及各自上报的 `report` |
+| `ts` / `callId` / `proto` | 失败时间（RFC3339）、短会话 ID（12 位）、协议版本（`v3` / `v2` / `mixed` / `none`） |
+| `outcome` / `reason` / `detail` | 失败类型（`failed` / `host_never_joined` / `v3_expired_no_report` 等）、失败原因与简短详情 |
+| `stage` / `modes` / `ms` | 停留阶段、已尝试策略（`predict_delta` / `dual_predict` / `birthday_spray`）与耗时（ms） |
+| `sameIp` / `same24` | 两端是否同公网出口 IP、是否同公网 IPv4 `/24` 网段（识别校园网同出口/多出口） |
+| `client` / `host` | 双方关键网络画像：`ip`、`notJoined`、`rttMs`、`nat`、`delta`、`pool`、`v6`、`upnp`、`cands`（`lan4`/`upnp4`/`srflx4`/`v6`）、`priv`（`10.x`/`172.16.x`/`192.168.x`/`100.64.x`） |
 
 常用 `jq` 统计示例：
 
 ```sh
-# 1. 按 NAT 组合统计打洞成功率（client.nat -> host.nat）
+# 1. 按 NAT 组合统计最近 7 天失败分布
 jq -s '
-  group_by([(.client.nat.v4Kind // "unknown"), (.host.nat.v4Kind // "unknown")])
-  | map({
-      pair: (.[0].client.nat.v4Kind // "unknown") + " -> " + (.[0].host.nat.v4Kind // "unknown"),
-      total: length,
-      ok: (map(select(.outcome == "success" or .outcome == "ok")) | length)
-    })
-  | map(. + {rate: ((.ok * 1000 / .total | round) / 10)})
-  | sort_by(-.total)
-' /var/log/piulink-rendezvous/punch-audit.jsonl
+  group_by([(.client.nat // "unknown"), (.host.nat // "unknown")])
+  | map({pair: (.[0].client.nat // "unknown") + " -> " + (.[0].host.nat // "unknown"), fails: length})
+  | sort_by(-.fails)
+' /var/log/piulink-rendezvous/punch-audit-*.jsonl
 
-# 2. 按失败原因（outcome + failReason）排行
+# 2. 按失败原因排行
 jq -s '
-  map(select(.outcome != "success" and .outcome != "ok"))
-  | group_by([.outcome, (.failReason // "")])
-  | map({outcome: .[0].outcome, failReason: (.[0].failReason // ""), count: length})
+  group_by([.outcome, (.reason // "")])
+  | map({outcome: .[0].outcome, reason: (.[0].reason // ""), count: length})
   | sort_by(-.count)
-' /var/log/piulink-rendezvous/punch-audit.jsonl
+' /var/log/piulink-rendezvous/punch-audit-*.jsonl
 
 # 3. 筛选疑似校园网/CGNAT（含 10.x / 100.64.x 或同公网 /24）的失败样本
 jq 'select(
-  (.outcome != "success" and .outcome != "ok") and (
-    .samePublicSlash24 == true or
-    ((.client.privateNets // []) | index("10.x") or index("100.64.x")) or
-    ((.host.privateNets // []) | index("10.x") or index("100.64.x"))
-  )
-) | {ts, callId, outcome, failReason, samePublicIp, samePublicSlash24, modes, cNat: .client.nat.v4Kind, hNat: .host.nat.v4Kind}' \
-  /var/log/piulink-rendezvous/punch-audit.jsonl
+  .same24 == true or
+  ((.client.priv // []) | index("10.x") or index("100.64.x")) or
+  ((.host.priv // []) | index("10.x") or index("100.64.x"))
+) | {ts, callId, outcome, reason, sameIp, same24, modes, cNat: .client.nat, hNat: .host.nat}' \
+  /var/log/piulink-rendezvous/punch-audit-*.jsonl
 ```

@@ -19,11 +19,13 @@ type auditCapture struct {
 	records []punchAuditRecord
 }
 
-func (c *auditCapture) logger(fullIP bool, path string, maxBytes int64) *punchAuditLogger {
+func (c *auditCapture) logger(fullIP bool, path string, maxBytes int64, nowFn func() time.Time) *punchAuditLogger {
 	return &punchAuditLogger{
-		path:     path,
-		fullIP:   fullIP,
-		maxBytes: maxBytes,
+		path:          path,
+		fullIP:        fullIP,
+		maxBytes:      maxBytes,
+		retentionDays: defaultPunchLogRetentionDays,
+		now:           nowFn,
 		emitStdLog: func(line string) {
 			c.mu.Lock()
 			defer c.mu.Unlock()
@@ -154,16 +156,45 @@ func sendV3Signal(t *testing.T, s *punchState, d *directory, ticket, callID, pee
 	}
 }
 
-func TestPunchAuditV3SuccessBothReports(t *testing.T) {
+func TestPunchAuditV3SuccessSkipped(t *testing.T) {
 	now := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
 	cap := &auditCapture{}
-	s, d, owner, hostID, room, cert := setupPunchTestEnv(t, &now, cap.logger(false, "", 0))
+	s, d, owner, hostID, room, cert := setupPunchTestEnv(t, &now, cap.logger(false, "", 0, func() time.Time { return now }))
 
 	callID := strings.Repeat("1", 32)
 	clientTicket := openTestCall(t, s, d, room, cert, callID, "203.0.113.10", now)
 	hostTicket := pollHostTicket(t, s, d, owner, hostID, cert, "203.0.113.99")
 
-	clientHello := makeEnvelopePayload(t, "hello", 1, "PROOF_CLIENT_1", map[string]any{
+	sendV3Signal(t, s, d, clientTicket, callID, "203.0.113.10", makeEnvelopePayload(t, "hello", 1, "P1", map[string]any{
+		"nat": map[string]any{"v4Kind": "cone"},
+	}))
+	sendV3Signal(t, s, d, hostTicket, callID, "203.0.113.99", makeEnvelopePayload(t, "hello", 1, "P2", map[string]any{
+		"nat": map[string]any{"v4Kind": "cone"},
+	}))
+	sendV3Signal(t, s, d, clientTicket, callID, "203.0.113.10", makeEnvelopePayload(t, "punch_report", 2, "P3", map[string]any{
+		"outcome": "connected", "stage": 0, "durationMs": 120, "winPath": "srflx_v4",
+	}))
+	sendV3Signal(t, s, d, hostTicket, callID, "203.0.113.99", makeEnvelopePayload(t, "punch_report", 2, "P4", map[string]any{
+		"outcome": "connected", "stage": 0, "durationMs": 130, "winPath": "srflx_v4",
+	}))
+
+	now = now.Add(2 * time.Minute)
+	s.PruneExpired(now)
+	if cap.count() != 0 {
+		t.Fatalf("expected successful punch to be skipped, got %d records", cap.count())
+	}
+}
+
+func TestPunchAuditV3FailureCompactKeyFields(t *testing.T) {
+	now := time.Date(2026, 12, 16, 2, 10, 0, 0, time.UTC)
+	cap := &auditCapture{}
+	s, d, owner, hostID, room, cert := setupPunchTestEnv(t, &now, cap.logger(false, "", 0, func() time.Time { return now }))
+
+	callID := strings.Repeat("2", 32)
+	clientTicket := openTestCall(t, s, d, room, cert, callID, "203.0.113.10", now)
+	hostTicket := pollHostTicket(t, s, d, owner, hostID, cert, "203.0.113.99")
+
+	sendV3Signal(t, s, d, clientTicket, callID, "203.0.113.10", makeEnvelopePayload(t, "hello", 1, "P1", map[string]any{
 		"fingerprint": "FP_CLIENT_SECRET_12345",
 		"nat": map[string]any{
 			"v4Kind":      "sym_easy_inc",
@@ -178,139 +209,18 @@ func TestPunchAuditV3SuccessBothReports(t *testing.T) {
 			{"id": 2, "kind": "srflx_v4", "addr": "100.64.1.20:51000", "pri": 80},
 			{"id": 3, "kind": "host_v6", "addr": "[2001:db8:abcd::1]:50000", "pri": 90},
 		},
-	})
-	hostHello := makeEnvelopePayload(t, "hello", 1, "PROOF_HOST_1", map[string]any{
-		"fingerprint": "FP_HOST_SECRET_67890",
-		"nat": map[string]any{
-			"v4Kind":      "cone",
-			"v4Delta":     0,
-			"v4PortHint":  "high32k",
-			"v6Reachable": false,
-			"upnpMapped":  true,
-		},
-		"signalRttMs": 22,
-		"candidates": []map[string]any{
-			{"id": 1, "kind": "lan_v4", "addr": "192.168.1.10:40000", "pri": 100},
-			{"id": 2, "kind": "upnp_v4", "addr": "172.16.8.9:40001", "pri": 95},
-			{"id": 3, "kind": "srflx_v6", "addr": "[2001:db8:9999::2]:40002", "pri": 70},
-		},
-	})
-	sendV3Signal(t, s, d, clientTicket, callID, "203.0.113.10", clientHello)
-	sendV3Signal(t, s, d, hostTicket, callID, "203.0.113.99", hostHello)
-
-	sendV3Signal(t, s, d, clientTicket, callID, "203.0.113.10", makeEnvelopePayload(t, "stage_sync", 2, "PROOF_SYNC_1", map[string]any{
-		"stage": 1, "mode": "predict_delta",
 	}))
-	sendV3Signal(t, s, d, hostTicket, callID, "203.0.113.99", makeEnvelopePayload(t, "stage_sync", 2, "PROOF_SYNC_2", map[string]any{
-		"stage": 2, "mode": "birthday_spray",
-	}))
-	sendV3Signal(t, s, d, clientTicket, callID, "203.0.113.10", makeEnvelopePayload(t, "punch_win", 3, "PROOF_WIN", map[string]any{
-		"candAddr": "203.0.113.99:40001",
-	}))
-
-	now = now.Add(900 * time.Millisecond)
-	sendV3Signal(t, s, d, clientTicket, callID, "203.0.113.10", makeEnvelopePayload(t, "punch_report", 4, "PROOF_REP_C", map[string]any{
-		"outcome":     "success",
-		"stage":       2,
-		"durationMs":  850,
-		"winPath":     "srflx_v4",
-		"localNat":    "sym_easy_inc",
-		"remoteNat":   "cone",
-		"localDelta":  2,
-		"remoteDelta": 0,
-		"localV6":     true,
-		"remoteV6":    false,
-		"localUpnp":   false,
-		"remoteUpnp":  true,
-	}))
-	if cap.count() != 0 {
-		t.Fatalf("expected wait for second report before flushing, got %d records", cap.count())
-	}
-
-	now = now.Add(100 * time.Millisecond)
-	sendV3Signal(t, s, d, hostTicket, callID, "203.0.113.99", makeEnvelopePayload(t, "punch_report", 3, "PROOF_REP_H", map[string]any{
-		"outcome":    "success",
-		"stage":      2,
-		"durationMs": 860,
-		"winPath":    "srflx_v4",
-	}))
-
-	if cap.count() != 1 {
-		t.Fatalf("expected immediate flush after both reports, got %d", cap.count())
-	}
-
-	// Advancing past expiry must NOT flush a second time.
-	now = now.Add(2 * time.Minute)
-	s.PruneExpired(now)
-	if cap.count() != 1 {
-		t.Fatalf("expected exactly 1 audit record after expiry prune, got %d", cap.count())
-	}
-
-	recs, _ := cap.snapshot()
-	rec := recs[0]
-	if rec.CallID != callID || rec.Protocol != "v3" || rec.Outcome != "success" || rec.FlushReason != "both_reports" {
-		t.Fatalf("unexpected header fields: %+v", rec)
-	}
-	if rec.WinPath != "srflx_v4" || rec.DurationMs != 850 || !rec.HostOfferDelivered || !rec.PunchWinSeen {
-		t.Fatalf("unexpected summary fields: %+v", rec)
-	}
-	if rec.SamePublicIP == nil || *rec.SamePublicIP != false {
-		t.Fatalf("expected samePublicIp=false, got %v", rec.SamePublicIP)
-	}
-	if rec.SamePublicSlash24 == nil || *rec.SamePublicSlash24 != true {
-		t.Fatalf("expected samePublicSlash24=true, got %v", rec.SamePublicSlash24)
-	}
-	if rec.Client.PeerIP != "203.0.113.0/24" || rec.Host.PeerIP != "203.0.113.0/24" {
-		t.Fatalf("expected /24 masked IPs, got client=%q host=%q", rec.Client.PeerIP, rec.Host.PeerIP)
-	}
-	if rec.Client.Nat == nil || rec.Client.Nat.V4Kind != "sym_easy_inc" || rec.Client.Nat.V4Delta != 2 || !rec.Client.Nat.V6Reachable {
-		t.Fatalf("unexpected client nat: %+v", rec.Client.Nat)
-	}
-	if rec.Host.Nat == nil || rec.Host.Nat.V4Kind != "cone" || !rec.Host.Nat.UpnpMapped {
-		t.Fatalf("unexpected host nat: %+v", rec.Host.Nat)
-	}
-	if rec.Client.SignalRttMs == nil || *rec.Client.SignalRttMs != 38 {
-		t.Fatalf("unexpected client rtt: %v", rec.Client.SignalRttMs)
-	}
-	if rec.Client.Candidates == nil || rec.Client.Candidates.LanV4 != 1 || rec.Client.Candidates.SrflxV4 != 1 || rec.Client.Candidates.HostV6 != 1 {
-		t.Fatalf("unexpected client candidates: %+v", rec.Client.Candidates)
-	}
-	if rec.Host.Candidates == nil || rec.Host.Candidates.LanV4 != 1 || rec.Host.Candidates.UpnpV4 != 1 || rec.Host.Candidates.SrflxV6 != 1 {
-		t.Fatalf("unexpected host candidates: %+v", rec.Host.Candidates)
-	}
-	if strings.Join(rec.Client.PrivateNets, ",") != "10.x,100.64.x" {
-		t.Fatalf("unexpected client privateNets: %v", rec.Client.PrivateNets)
-	}
-	if strings.Join(rec.Host.PrivateNets, ",") != "172.16.x,192.168.x" {
-		t.Fatalf("unexpected host privateNets: %v", rec.Host.PrivateNets)
-	}
-	if len(rec.Stages) != 2 || rec.Stages[0] != 1 || rec.Stages[1] != 2 {
-		t.Fatalf("unexpected stages: %v", rec.Stages)
-	}
-	if strings.Join(rec.Modes, ",") != "predict_delta,birthday_spray" {
-		t.Fatalf("unexpected modes: %v", rec.Modes)
-	}
-}
-
-func TestPunchAuditV3FailureSingleReportGrace(t *testing.T) {
-	now := time.Date(2026, 12, 16, 2, 10, 0, 0, time.UTC)
-	cap := &auditCapture{}
-	s, d, owner, hostID, room, cert := setupPunchTestEnv(t, &now, cap.logger(false, "", 0))
-
-	callID := strings.Repeat("2", 32)
-	clientTicket := openTestCall(t, s, d, room, cert, callID, "198.51.100.5", now)
-	hostTicket := pollHostTicket(t, s, d, owner, hostID, cert, "203.0.113.7")
-
-	sendV3Signal(t, s, d, clientTicket, callID, "198.51.100.5", makeEnvelopePayload(t, "stage_sync", 1, "P1", map[string]any{
-		"stage": 3, "mode": "dual_predict",
-	}))
-	sendV3Signal(t, s, d, hostTicket, callID, "203.0.113.7", makeEnvelopePayload(t, "hello", 1, "P2", map[string]any{
+	sendV3Signal(t, s, d, hostTicket, callID, "203.0.113.99", makeEnvelopePayload(t, "hello", 1, "P2", map[string]any{
 		"nat": map[string]any{"v4Kind": "sym_hard", "v4Delta": 0, "v4PortHint": "full"},
 	}))
+	sendV3Signal(t, s, d, clientTicket, callID, "203.0.113.10", makeEnvelopePayload(t, "stage_sync", 2, "P3", map[string]any{
+		"stage": 2, "mode": "birthday_spray",
+	}))
+
 	now = now.Add(4 * time.Second)
-	sendV3Signal(t, s, d, clientTicket, callID, "198.51.100.5", makeEnvelopePayload(t, "punch_report", 2, "P3", map[string]any{
+	sendV3Signal(t, s, d, clientTicket, callID, "203.0.113.10", makeEnvelopePayload(t, "punch_report", 3, "P4", map[string]any{
 		"outcome":    "failed",
-		"stage":      3,
+		"stage":      2,
 		"durationMs": 4100,
 		"failReason": "sym_hard_timeout",
 		"failDetail": "campus dual sym_hard no packet received",
@@ -322,38 +232,55 @@ func TestPunchAuditV3FailureSingleReportGrace(t *testing.T) {
 	now = now.Add(punchReportGrace)
 	s.PruneExpired(now)
 	if cap.count() != 1 {
-		t.Fatalf("expected 1 record after grace flush, got %d", cap.count())
+		t.Fatalf("expected 1 failure record after grace flush, got %d", cap.count())
 	}
-	// Later full expiry should not duplicate.
 	now = now.Add(2 * time.Minute)
 	s.PruneExpired(now)
 	if cap.count() != 1 {
 		t.Fatalf("expected no duplicate on expiry, got %d", cap.count())
 	}
 
-	recs, _ := cap.snapshot()
+	recs, lines := cap.snapshot()
 	rec := recs[0]
-	if rec.Outcome != "failed" || rec.FailReason != "sym_hard_timeout" || rec.FlushReason != "report_grace" {
-		t.Fatalf("unexpected failure record: %+v", rec)
+	if rec.CallID != callID[:12] || rec.Protocol != "v3" || rec.Outcome != "failed" || rec.Reason != "sym_hard_timeout" {
+		t.Fatalf("unexpected failure header: %+v", rec)
 	}
-	if rec.SamePublicSlash24 == nil || *rec.SamePublicSlash24 != false {
-		t.Fatalf("expected samePublicSlash24=false, got %v", rec.SamePublicSlash24)
+	if rec.DurationMs != 4100 || rec.Stage == nil || *rec.Stage != 2 || strings.Join(rec.Modes, ",") != "birthday_spray" {
+		t.Fatalf("unexpected failure summary: %+v", rec)
+	}
+	if rec.SamePublicIP == nil || *rec.SamePublicIP || rec.SamePublicSlash24 == nil || !*rec.SamePublicSlash24 {
+		t.Fatalf("unexpected sameIp/same24: %v %v", rec.SamePublicIP, rec.SamePublicSlash24)
+	}
+	if rec.Client.PeerIP != "203.0.113.0/24" || rec.Client.NatKind != "sym_easy_inc" || rec.Client.Delta != 2 || rec.Client.PortPool != "iana49k" {
+		t.Fatalf("unexpected client summary: %+v", rec.Client)
+	}
+	if rec.Client.Candidates == nil || rec.Client.Candidates.LanV4 != 1 || rec.Client.Candidates.SrflxV4 != 1 || rec.Client.Candidates.V6 != 1 {
+		t.Fatalf("unexpected client candidates: %+v", rec.Client.Candidates)
+	}
+	if strings.Join(rec.Client.PrivateNets, ",") != "10.x,100.64.x" {
+		t.Fatalf("unexpected client priv: %v", rec.Client.PrivateNets)
+	}
+	if rec.Host.NatKind != "sym_hard" || rec.Host.NotJoined {
+		t.Fatalf("unexpected host summary: %+v", rec.Host)
+	}
+	for _, secret := range []string{clientTicket, hostTicket, owner, room, cert, "FP_CLIENT_SECRET_12345", "SENSITIVE_WRAPPED_SECRET_VALUE"} {
+		if strings.Contains(lines[0], secret) {
+			t.Fatalf("sensitive value leaked: %q", secret)
+		}
 	}
 }
 
 func TestPunchAuditHostNeverJoinedAndV3NoReport(t *testing.T) {
 	now := time.Date(2026, 12, 16, 2, 20, 0, 0, time.UTC)
 	cap := &auditCapture{}
-	s, d, owner, hostID, room, cert := setupPunchTestEnv(t, &now, cap.logger(false, "", 0))
+	s, d, owner, hostID, room, cert := setupPunchTestEnv(t, &now, cap.logger(false, "", 0, func() time.Time { return now }))
 
-	// Case 1: both join v3, neither sends punch_report
 	id2 := strings.Repeat("4", 32)
 	client2 := openTestCall(t, s, d, room, cert, id2, "198.51.100.13", now)
 	host2 := pollHostTicket(t, s, d, owner, hostID, cert, "198.51.100.99")
 	sendV3Signal(t, s, d, client2, id2, "198.51.100.13", makeEnvelopePayload(t, "hello", 1, "P2", map[string]any{}))
 	sendV3Signal(t, s, d, host2, id2, "198.51.100.99", makeEnvelopePayload(t, "hello", 1, "P3", map[string]any{}))
 
-	// Case 2: host never joins
 	id1 := strings.Repeat("3", 32)
 	client1 := openTestCall(t, s, d, room, cert, id1, "198.51.100.12", now)
 	sendV3Signal(t, s, d, client1, id1, "198.51.100.12", makeEnvelopePayload(t, "hello", 1, "P1", map[string]any{
@@ -364,24 +291,24 @@ func TestPunchAuditHostNeverJoinedAndV3NoReport(t *testing.T) {
 	s.PruneExpired(now)
 	recs, _ := cap.snapshot()
 	if len(recs) != 2 {
-		t.Fatalf("expected 2 expired records, got %d", len(recs))
+		t.Fatalf("expected 2 failure/expired records, got %d", len(recs))
 	}
 	byID := map[string]punchAuditRecord{}
 	for _, r := range recs {
 		byID[r.CallID] = r
 	}
-	if byID[id1].Outcome != "host_never_joined" || byID[id1].FlushReason != "expired" {
-		t.Fatalf("unexpected id1 record: %+v", byID[id1])
+	if byID[id1[:12]].Outcome != "host_never_joined" || !byID[id1[:12]].Host.NotJoined {
+		t.Fatalf("unexpected id1 record: %+v", byID[id1[:12]])
 	}
-	if byID[id2].Outcome != "v3_expired_no_report" || byID[id2].FlushReason != "expired" {
-		t.Fatalf("unexpected id2 record: %+v", byID[id2])
+	if byID[id2[:12]].Outcome != "v3_expired_no_report" {
+		t.Fatalf("unexpected id2 record: %+v", byID[id2[:12]])
 	}
 }
 
-func TestPunchAuditV2ExchangeFlow(t *testing.T) {
+func TestPunchAuditV2CompletedSkipped(t *testing.T) {
 	now := time.Date(2026, 12, 16, 2, 30, 0, 0, time.UTC)
 	cap := &auditCapture{}
-	s, d, owner, hostID, room, cert := setupPunchTestEnv(t, &now, cap.logger(false, "", 0))
+	s, d, owner, hostID, room, cert := setupPunchTestEnv(t, &now, cap.logger(false, "", 0, func() time.Time { return now }))
 
 	callID := strings.Repeat("5", 32)
 	clientTicket := openTestCall(t, s, d, room, cert, callID, "203.0.113.55", now)
@@ -398,155 +325,117 @@ func TestPunchAuditV2ExchangeFlow(t *testing.T) {
 			t.Fatalf("v2/exchange got %d want %d", w.Code, want)
 		}
 	}
-
-	source := iceInfo{
-		User:     "SECRET_ICE_USER_01",
-		Password: "SECRET_ICE_PASSWORD_0123456789",
-		Proof:    strings.Repeat("p", 43),
-		Candidates: []string{
-			"123456 1 udp 2130706431 10.20.30.40 55000 typ host ufrag abcde generation 0",
-		},
-	}
-	host := iceInfo{
-		User:        "SECRET_ICE_USER_02",
-		Password:    "SECRET_ICE_PASSWORD_9876543210",
-		Proof:       strings.Repeat("q", 43),
-		Fingerprint: strings.Repeat("f", 64),
-		Candidates: []string{
-			"456 1 udp 100 203.0.113.55 50000 typ srflx raddr 100.64.5.6 rport 50000 ufrag abcde generation 0",
-		},
-	}
-	sendV2(clientTicket, source, 204)
-	sendV2(hostTicket, host, 200)
+	sendV2(clientTicket, iceInfo{
+		User: "U1", Password: "P1", Proof: strings.Repeat("p", 43),
+		Candidates: []string{"123 1 udp 100 10.20.30.40 55000 typ host ufrag abc generation 0"},
+	}, 204)
+	sendV2(hostTicket, iceInfo{
+		User: "U2", Password: "P2", Proof: strings.Repeat("q", 43), Fingerprint: strings.Repeat("f", 64),
+		Candidates: []string{"456 1 udp 100 203.0.113.55 50000 typ srflx raddr 100.64.5.6 rport 50000 ufrag abc generation 0"},
+	}, 200)
 
 	now = now.Add(70 * time.Second)
 	s.PruneExpired(now)
-
-	recs, lines := cap.snapshot()
-	if len(recs) != 1 {
-		t.Fatalf("expected 1 v2 record, got %d", len(recs))
-	}
-	rec := recs[0]
-	if rec.Protocol != "v2" || rec.Outcome != "v2_completed_or_expired" {
-		t.Fatalf("unexpected v2 record: %+v", rec)
-	}
-	if rec.SamePublicIP == nil || !*rec.SamePublicIP || rec.SamePublicSlash24 == nil || !*rec.SamePublicSlash24 {
-		t.Fatalf("expected samePublicIp & samePublicSlash24 true, got %v %v", rec.SamePublicIP, rec.SamePublicSlash24)
-	}
-	if rec.Client.Candidates == nil || rec.Client.Candidates.V2HostV4 != 1 {
-		t.Fatalf("unexpected v2 client candidates: %+v", rec.Client.Candidates)
-	}
-	if rec.Host.Candidates == nil || rec.Host.Candidates.V2SrflxV4 != 1 {
-		t.Fatalf("unexpected v2 host candidates: %+v", rec.Host.Candidates)
-	}
-	if strings.Join(rec.Host.PrivateNets, ",") != "100.64.x" {
-		t.Fatalf("expected raddr 100.64.x detected, got %v", rec.Host.PrivateNets)
-	}
-	for _, secret := range []string{clientTicket, hostTicket, source.User, source.Password, source.Proof, host.Fingerprint, cert, room, owner} {
-		if strings.Contains(lines[0], secret) {
-			t.Fatalf("sensitive material leaked into v2 audit line: %q", secret)
-		}
+	if cap.count() != 0 {
+		t.Fatalf("expected legacy v2_completed_or_expired to be skipped, got %d", cap.count())
 	}
 }
 
-func TestPunchAuditNoSensitiveFieldsAndIPMasking(t *testing.T) {
+func TestPunchAuditIPMaskingAndFullIP(t *testing.T) {
 	now := time.Date(2026, 12, 16, 2, 40, 0, 0, time.UTC)
 
-	// Masked mode with IPv6
 	capMasked := &auditCapture{}
-	s1, d1, owner, hostID, room, cert := setupPunchTestEnv(t, &now, capMasked.logger(false, "", 0))
+	s1, d1, owner, hostID, room, cert := setupPunchTestEnv(t, &now, capMasked.logger(false, "", 0, func() time.Time { return now }))
 	callID := strings.Repeat("6", 32)
 	cTicket := openTestCall(t, s1, d1, room, cert, callID, "2001:db8:abcd:1234::56", now)
 	hTicket := pollHostTicket(t, s1, d1, owner, hostID, cert, "2001:db8:abcd:9999::77")
 
-	secretProof := "SUPER_SECRET_PROOF_TOKEN_XYZ"
-	secretFP := "SUPER_SECRET_FINGERPRINT_ABC"
-	sendV3Signal(t, s1, d1, cTicket, callID, "2001:db8:abcd:1234::56", makeEnvelopePayload(t, "hello", 1, secretProof, map[string]any{
-		"fingerprint": secretFP,
-		"nat":         map[string]any{"v4Kind": "open", "v6Reachable": true},
-	}))
-	sendV3Signal(t, s1, d1, cTicket, callID, "2001:db8:abcd:1234::56", makeEnvelopePayload(t, "punch_report", 2, secretProof, map[string]any{"outcome": "success"}))
-	sendV3Signal(t, s1, d1, hTicket, callID, "2001:db8:abcd:9999::77", makeEnvelopePayload(t, "punch_report", 1, secretProof, map[string]any{"outcome": "success"}))
+	sendV3Signal(t, s1, d1, cTicket, callID, "2001:db8:abcd:1234::56", makeEnvelopePayload(t, "punch_report", 1, "P", map[string]any{"outcome": "failed", "failReason": "timeout"}))
+	sendV3Signal(t, s1, d1, hTicket, callID, "2001:db8:abcd:9999::77", makeEnvelopePayload(t, "punch_report", 1, "P", map[string]any{"outcome": "failed", "failReason": "timeout"}))
 
 	recs, lines := capMasked.snapshot()
-	if len(recs) != 1 {
-		t.Fatalf("expected 1 record, got %d", len(recs))
+	if len(recs) != 1 || recs[0].Client.PeerIP != "2001:db8:abcd::/48" || recs[0].Host.PeerIP != "2001:db8:abcd::/48" {
+		t.Fatalf("expected /48 IPv6 mask, got %+v", recs)
 	}
-	if recs[0].Client.PeerIP != "2001:db8:abcd::/48" || recs[0].Host.PeerIP != "2001:db8:abcd::/48" {
-		t.Fatalf("expected /48 IPv6 mask, got client=%q host=%q", recs[0].Client.PeerIP, recs[0].Host.PeerIP)
-	}
-	if recs[0].SamePublicSlash24 != nil {
-		t.Fatalf("expected nil samePublicSlash24 for IPv6, got %v", *recs[0].SamePublicSlash24)
-	}
-	for _, secret := range []string{
-		cTicket, hTicket, owner, room, cert, secretProof, secretFP,
-		"SENSITIVE_WRAPPED_SECRET_VALUE", "SENSITIVE_SIGNATURE_SECRET_VALUE",
-		"2001:db8:abcd:1234::56", "2001:db8:abcd:9999::77",
-	} {
-		if strings.Contains(lines[0], secret) {
-			t.Fatalf("sensitive value leaked in masked audit JSON: %q", secret)
-		}
+	if strings.Contains(lines[0], "2001:db8:abcd:1234::56") || strings.Contains(lines[0], "2001:db8:abcd:9999::77") {
+		t.Fatalf("raw IPv6 leaked in masked mode: %s", lines[0])
 	}
 
-	// Full IP mode
 	capFull := &auditCapture{}
-	s2, d2, owner2, hostID2, room2, cert2 := setupPunchTestEnv(t, &now, capFull.logger(true, "", 0))
+	s2, d2, owner2, hostID2, room2, cert2 := setupPunchTestEnv(t, &now, capFull.logger(true, "", 0, func() time.Time { return now }))
 	callID2 := strings.Repeat("7", 32)
 	cTicket2 := openTestCall(t, s2, d2, room2, cert2, callID2, "203.0.113.42", now)
 	hTicket2 := pollHostTicket(t, s2, d2, owner2, hostID2, cert2, "198.51.100.88")
-	sendV3Signal(t, s2, d2, cTicket2, callID2, "203.0.113.42", makeEnvelopePayload(t, "punch_report", 1, "P", map[string]any{"outcome": "success"}))
-	sendV3Signal(t, s2, d2, hTicket2, callID2, "198.51.100.88", makeEnvelopePayload(t, "punch_report", 1, "P", map[string]any{"outcome": "success"}))
+	sendV3Signal(t, s2, d2, cTicket2, callID2, "203.0.113.42", makeEnvelopePayload(t, "punch_report", 1, "P", map[string]any{"outcome": "failed"}))
+	sendV3Signal(t, s2, d2, hTicket2, callID2, "198.51.100.88", makeEnvelopePayload(t, "punch_report", 1, "P", map[string]any{"outcome": "failed"}))
 	recsFull, _ := capFull.snapshot()
 	if len(recsFull) != 1 || recsFull[0].Client.PeerIP != "203.0.113.42" || recsFull[0].Host.PeerIP != "198.51.100.88" {
 		t.Fatalf("expected full IPs when fullIP=true, got %+v", recsFull)
 	}
 }
 
-func TestPunchAuditJSONLFileWriteAndRotation(t *testing.T) {
+func TestPunchAuditDailyFilesRotationAnd7DayRetention(t *testing.T) {
 	tmp := t.TempDir()
-	logPath := filepath.Join(tmp, "nested", "audit", "punch.jsonl")
-	cap := &auditCapture{}
-	logger := cap.logger(false, logPath, 450)
+	basePath := filepath.Join(tmp, "audit", "punch-audit.jsonl")
+	curTime := time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC)
 
+	// Pre-populate files from 8 days ago (must delete), 7 days ago (must delete), 6 days ago (must keep).
+	dir := filepath.Dir(basePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	old8 := filepath.Join(dir, "punch-audit-2026-12-08.jsonl")
+	old7 := filepath.Join(dir, "punch-audit-2026-12-09.jsonl")
+	old7Rot := filepath.Join(dir, "punch-audit-2026-12-09.jsonl.1")
+	keep6 := filepath.Join(dir, "punch-audit-2026-12-10.jsonl")
+	unrelated := filepath.Join(dir, "keep-me.txt")
+	for _, f := range []string{old8, old7, old7Rot, keep6, unrelated} {
+		if err := os.WriteFile(f, []byte("{}\n"), 0o644); err != nil {
+			t.Fatalf("seed %s: %v", f, err)
+		}
+	}
+
+	cap := &auditCapture{}
+	logger := cap.logger(false, basePath, 350, func() time.Time { return curTime })
+
+	// Emitting a success record must NOT write anything.
+	logger.emit(punchAuditRecord{
+		Timestamp: curTime.Format(time.RFC3339),
+		CallID:    "aaaaaaaaaaaa",
+		Protocol:  "v3",
+		Outcome:   "connected",
+	})
+	todayFile := filepath.Join(dir, "punch-audit-2026-12-16.jsonl")
+	if _, err := os.Stat(todayFile); !os.IsNotExist(err) {
+		t.Fatalf("success record must not create log file")
+	}
+
+	// Emit multiple failure records to trigger daily write + 7-day prune + .1 size rotation.
 	for i := 0; i < 6; i++ {
 		logger.emit(punchAuditRecord{
-			Timestamp:   time.Date(2026, 12, 16, 3, 0, i, 0, time.UTC).Format(time.RFC3339Nano),
-			CallID:      strings.Repeat(string(rune('a'+i)), 32),
-			Protocol:    "v3",
-			Outcome:     "success",
-			FlushReason: "both_reports",
-			DurationMs:  int64(100 + i),
+			Timestamp:  curTime.Add(time.Duration(i) * time.Second).Format(time.RFC3339),
+			CallID:     strings.Repeat(string(rune('a'+i)), 12),
+			Protocol:   "v3",
+			Outcome:    "failed",
+			Reason:     "timeout",
+			DurationMs: int64(1000 + i),
 		})
 	}
 
-	mainBytes, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("read main jsonl: %v", err)
+	if _, err := os.Stat(todayFile); err != nil {
+		t.Fatalf("expected today file %s: %v", todayFile, err)
 	}
-	backupBytes, err := os.ReadFile(logPath + ".1")
-	if err != nil {
-		t.Fatalf("read rotated jsonl.1: %v", err)
+	if _, err := os.Stat(todayFile + ".1"); err != nil {
+		t.Fatalf("expected rotated today file %s.1: %v", todayFile, err)
 	}
-	parseLines := func(raw []byte) []punchAuditRecord {
-		var out []punchAuditRecord
-		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-			if line == "" {
-				continue
-			}
-			var rec punchAuditRecord
-			if err := json.Unmarshal([]byte(line), &rec); err != nil {
-				t.Fatalf("invalid jsonl line %q: %v", line, err)
-			}
-			out = append(out, rec)
+	for _, deleted := range []string{old8, old7, old7Rot} {
+		if _, err := os.Stat(deleted); !os.IsNotExist(err) {
+			t.Fatalf("expected expired file %s to be deleted", deleted)
 		}
-		return out
 	}
-	mainRecs := parseLines(mainBytes)
-	backupRecs := parseLines(backupBytes)
-	if len(mainRecs) == 0 || len(backupRecs) == 0 {
-		t.Fatalf("expected non-empty main (%d) and backup (%d) after rotation", len(mainRecs), len(backupRecs))
-	}
-	if int64(len(mainBytes)) > 450 {
-		t.Fatalf("main jsonl size %d exceeded rotation threshold 450", len(mainBytes))
+	for _, kept := range []string{keep6, unrelated} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected recent/unrelated file %s to remain: %v", kept, err)
+		}
 	}
 }
