@@ -120,6 +120,7 @@ impl DesktopSource {
                 secure_desktop,
                 None,
                 None,
+                None,
             )
             .context("starting Rust desktop capture")?,
         );
@@ -324,6 +325,7 @@ pub(super) fn spawn_dxgi_sdr_helper(
     secure_desktop: bool,
     feed_token: Option<&str>,
     nvenc_options: Option<crate::engine_config::NvencOptions>,
+    amf_options: Option<crate::engine_config::AmfOptions>,
 ) -> Result<CaptureChild> {
     if secure_desktop
         && feed_token.is_none()
@@ -341,6 +343,32 @@ pub(super) fn spawn_dxgi_sdr_helper(
             }
             if let Some(split) = opts.split {
                 owned_env.push(("PIULINK_CAPTURE_NVENC_SPLIT", split.to_owned()));
+            }
+        }
+        if let Some(opts) = amf_options {
+            if let Some(usage) = opts.usage {
+                owned_env.push(("PIULINK_CAPTURE_AMF_USAGE", usage.to_owned()));
+            }
+            if let Some(quality) = opts.quality {
+                owned_env.push(("PIULINK_CAPTURE_AMF_QUALITY", quality.to_owned()));
+            }
+            if let Some(rate) = opts.rate {
+                owned_env.push(("PIULINK_CAPTURE_AMF_RATE", rate.to_owned()));
+            }
+            if let Some(coder) = opts.coder {
+                owned_env.push(("PIULINK_CAPTURE_AMF_CODER", coder.to_owned()));
+            }
+            if let Some(preanalysis) = opts.preanalysis {
+                owned_env.push(("PIULINK_CAPTURE_AMF_PREANALYSIS", if preanalysis { "1" } else { "0" }.to_owned()));
+            }
+            if let Some(vbaq) = opts.vbaq {
+                owned_env.push(("PIULINK_CAPTURE_AMF_VBAQ", if vbaq { "1" } else { "0" }.to_owned()));
+            }
+            if let Some(enforce_hrd) = opts.enforce_hrd {
+                owned_env.push(("PIULINK_CAPTURE_AMF_ENFORCE_HRD", if enforce_hrd { "1" } else { "0" }.to_owned()));
+            }
+            if let Some(max_au) = opts.max_au_size {
+                owned_env.push(("PIULINK_CAPTURE_AMF_MAX_AU_SIZE", max_au.to_string()));
             }
         }
         let borrowed: Vec<(&str, &str)> =
@@ -367,6 +395,9 @@ pub(super) fn spawn_dxgi_sdr_helper(
     }
     if let Some(opts) = nvenc_options {
         crate::codec::configure_nvenc_worker(&mut command, opts);
+    }
+    if let Some(opts) = amf_options {
+        crate::codec::configure_amf_worker(&mut command, opts);
     }
     Ok(CaptureChild::Local(command.spawn()?))
 }

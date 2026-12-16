@@ -222,17 +222,31 @@ impl Desktop {
     ) -> Result<Self> {
         let mut device = None;
         unsafe {
-            D3D11CreateDevice(
+            if D3D11CreateDevice(
                 adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
                 None,
-            )?;
+            )
+            .is_err()
+            {
+                D3D11CreateDevice(
+                    adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    None,
+                )?;
+            }
         }
         let device = device.context("missing Desktop Duplication D3D11 device")?;
         super::scheduling::tune(adapter, &device);

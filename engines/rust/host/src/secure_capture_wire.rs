@@ -16,6 +16,14 @@ const ALLOWED_ENV_KEYS: &[&str] = &[
     "PIULINK_CAPTURE_NVENC_PRESET",
     "PIULINK_CAPTURE_NVENC_MULTIPASS",
     "PIULINK_CAPTURE_NVENC_SPLIT",
+    "PIULINK_CAPTURE_AMF_USAGE",
+    "PIULINK_CAPTURE_AMF_QUALITY",
+    "PIULINK_CAPTURE_AMF_RATE",
+    "PIULINK_CAPTURE_AMF_CODER",
+    "PIULINK_CAPTURE_AMF_PREANALYSIS",
+    "PIULINK_CAPTURE_AMF_VBAQ",
+    "PIULINK_CAPTURE_AMF_ENFORCE_HRD",
+    "PIULINK_CAPTURE_AMF_MAX_AU_SIZE",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +104,22 @@ mod tests {
             ],
         };
         assert!(validate_request(&valid));
+
+        let amf = CaptureSpawnRequest {
+            args: vec!["--amf".into(), "ddx".into(), "0".into()],
+            env: vec![
+                ("PIULINK_CAPTURE_AMF_USAGE".into(), "ultralowlatency".into()),
+                ("PIULINK_CAPTURE_AMF_QUALITY".into(), "balanced".into()),
+                ("PIULINK_CAPTURE_AMF_RATE".into(), "vbr_latency".into()),
+                ("PIULINK_CAPTURE_AMF_CODER".into(), "auto".into()),
+                ("PIULINK_CAPTURE_AMF_PREANALYSIS".into(), "0".into()),
+                ("PIULINK_CAPTURE_AMF_VBAQ".into(), "1".into()),
+                ("PIULINK_CAPTURE_AMF_ENFORCE_HRD".into(), "0".into()),
+                ("PIULINK_CAPTURE_AMF_MAX_AU_SIZE".into(), "500000".into()),
+            ],
+            ..valid.clone()
+        };
+        assert!(validate_request(&amf));
 
         let gdi = CaptureSpawnRequest {
             args: vec![

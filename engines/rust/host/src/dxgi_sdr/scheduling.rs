@@ -150,9 +150,18 @@ pub(super) fn tune(adapter: &IDXGIAdapter1, device: &ID3D11Device) {
         });
         let allow_realtime = std::env::var("PIULINK_NVENC_REALTIME_HAGS").as_deref() == Ok("1");
         let priority = process_priority(desc.VendorId, hags, allow_realtime);
-        let status =
+        let mut applied_priority = priority;
+        let mut status =
             unsafe { D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), priority) };
-        eprintln!("Capture GPU scheduling: HAGS {hags:?}, priority {priority}, status {status:#x}");
+        if status < 0 && priority == D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME {
+            applied_priority = D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH;
+            status = unsafe {
+                D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), applied_priority)
+            };
+        }
+        eprintln!(
+            "Capture GPU scheduling: HAGS {hags:?}, priority {applied_priority}, status {status:#x}"
+        );
     }
     match device.cast::<IDXGIDevice>() {
         Ok(dxgi) => {

@@ -158,6 +158,32 @@ mod tests {
     }
 
     #[test]
+    fn amf_options_parse_sunshine_keys_and_preserve_defaults() {
+        assert_eq!(VideoSettings::read("").encoder_options.amf, AmfOptions::default());
+        assert_eq!(
+            VideoSettings::read(
+                "amd_usage=lowlatency\namd_quality=quality\namd_rc=cbr\namd_coder=vlc\namd_preanalysis=true\namd_vbaq=false\namd_enforce_hrd=1\namd_max_au_size=500000"
+            )
+            .encoder_options
+            .amf,
+            AmfOptions {
+                usage: Some("lowlatency"),
+                quality: Some("quality"),
+                rate: Some("cbr"),
+                coder: Some("cavlc"),
+                preanalysis: Some(true),
+                vbaq: Some(false),
+                enforce_hrd: Some(true),
+                max_au_size: Some(500000),
+            }
+        );
+        assert_eq!(
+            VideoSettings::read("amd_max_au_size=-2").encoder_options.amf.max_au_size,
+            None
+        );
+    }
+
+    #[test]
     fn configuration_round_trips_guid_and_multiline_object() {
         let display = "{03359fa9-133a-53b3-9115-3abcc2342abd}";
         let mapping = "{\n  \"mixed\":[{\"note\":\"leave # and ] as text\"}]\n}";
@@ -263,13 +289,31 @@ pub struct VideoSettings {
 pub struct EncoderOptions {
     pub nvenc: NvencOptions,
     pub nvenc_realtime_hags: bool,
-    pub amf_quality: Option<&'static str>,
-    pub amf_usage: Option<&'static str>,
-    pub amf_rate: Option<&'static str>,
-    pub amf_coder: Option<&'static str>,
+    pub amf: AmfOptions,
     pub qsv_preset: Option<&'static str>,
     pub qsv_cavlc: Option<bool>,
     pub software_av1_preset: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AmfOptions {
+    pub quality: Option<&'static str>,
+    pub usage: Option<&'static str>,
+    pub rate: Option<&'static str>,
+    pub coder: Option<&'static str>,
+    pub preanalysis: Option<bool>,
+    pub vbaq: Option<bool>,
+    pub enforce_hrd: Option<bool>,
+    pub max_au_size: Option<i32>,
+}
+
+fn optional_bool(config: &str, key: &str) -> Option<bool> {
+    option(config, key).map(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "enable" | "enabled" | "on"
+        ) || value.contains('1')
+    })
 }
 
 fn named_option(config: &str, key: &str, names: &[&'static str]) -> Option<&'static str> {
@@ -306,18 +350,32 @@ impl EncoderOptions {
                     "1" | "true" | "yes" | "enable" | "enabled" | "on"
                 )
             }),
-            amf_quality: named_option(config, "amd_quality", &["balanced", "quality", "speed"]),
-            amf_usage: named_option(
-                config,
-                "amd_usage",
-                &["lowlatency", "lowlatency_high_quality", "transcoding", "ultralowlatency", "webcam"],
-            ),
-            amf_rate: named_option(config, "amd_rc", &["cbr", "cqp", "vbr_latency", "vbr_peak"]),
-            amf_coder: option(config, "amd_coder").map(|_| match entropy("amd_coder") {
-                Some(true) => "cavlc",
-                Some(false) => "cabac",
-                None => "auto",
-            }),
+            amf: AmfOptions {
+                quality: named_option(config, "amd_quality", &["balanced", "quality", "speed"]),
+                usage: named_option(
+                    config,
+                    "amd_usage",
+                    &[
+                        "lowlatency",
+                        "lowlatency_high_quality",
+                        "transcoding",
+                        "ultralowlatency",
+                        "webcam",
+                    ],
+                ),
+                rate: named_option(config, "amd_rc", &["cbr", "cqp", "vbr_latency", "vbr_peak"]),
+                coder: option(config, "amd_coder").map(|_| match entropy("amd_coder") {
+                    Some(true) => "cavlc",
+                    Some(false) => "cabac",
+                    None => "auto",
+                }),
+                preanalysis: optional_bool(config, "amd_preanalysis"),
+                vbaq: optional_bool(config, "amd_vbaq"),
+                enforce_hrd: optional_bool(config, "amd_enforce_hrd"),
+                max_au_size: option(config, "amd_max_au_size")
+                    .and_then(|value| value.trim().parse::<i32>().ok())
+                    .filter(|value| *value >= -1),
+            },
             qsv_preset: named_option(
                 config,
                 "qsv_preset",

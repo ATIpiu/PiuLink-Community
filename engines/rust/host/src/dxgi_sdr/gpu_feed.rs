@@ -15,7 +15,8 @@ use windows::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Device, ID3D11Device1, ID3D11DeviceContext, ID3D11Texture2D,
-                D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
                 D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
                 D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION,
@@ -387,19 +388,33 @@ impl Reader {
 fn open_device(adapter: &IDXGIAdapter1) -> Result<ID3D11Device> {
     let mut device = None;
     unsafe {
-        D3D11CreateDevice(
+        if D3D11CreateDevice(
             adapter,
             D3D_DRIVER_TYPE_UNKNOWN,
             Default::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             None,
             D3D11_SDK_VERSION,
             Some(&mut device),
             None,
             None,
         )
+        .is_err()
+        {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .context("creating device on capture adapter")?;
+        }
     }
-    .context("creating device on capture adapter")?;
     let device = device.context("missing capture adapter D3D11 device")?;
     super::scheduling::tune(adapter, &device);
     Ok(device)

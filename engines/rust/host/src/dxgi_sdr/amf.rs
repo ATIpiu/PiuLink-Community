@@ -18,7 +18,9 @@ use windows::{
             Direct3D11::{ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D},
             Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010},
         },
-        System::LibraryLoader::{GetProcAddress, LoadLibraryW},
+        System::LibraryLoader::{
+            GetProcAddress, LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        },
     },
 };
 
@@ -32,6 +34,175 @@ const AMF_SURFACE_NV12: i32 = 1;
 const AMF_SURFACE_P010: i32 = 10;
 const AMF_COLOR_BIT_DEPTH_10: i64 = 10;
 const AMF_QUERY_TIMEOUT_MS: i64 = 50;
+
+const AMF_H264_PROFILE_HIGH: i64 = 100;
+const AMF_H264_PROFILE_CONSTRAINED_BASELINE: i64 = 256;
+const AMF_HEVC_PROFILE_MAIN: i64 = 1;
+const AMF_HEVC_PROFILE_MAIN_10: i64 = 2;
+const AMF_HEVC_LEVEL_5_1: i64 = 153;
+const AMF_HEVC_LEVEL_5_2: i64 = 156;
+const AMF_AV1_PROFILE_MAIN: i64 = 0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tuning {
+    pub usage: String,
+    pub quality: String,
+    pub rate: String,
+    pub coder: String,
+    pub preanalysis: bool,
+    pub vbaq: bool,
+    pub enforce_hrd: bool,
+    pub max_au_size: Option<i32>,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            // 1:1 with LizardByte/Sunshine config.cpp defaults.
+            usage: "ultralowlatency".to_owned(),
+            quality: "balanced".to_owned(),
+            rate: "vbr_latency".to_owned(),
+            coder: "auto".to_owned(),
+            preanalysis: false,
+            vbaq: true,
+            enforce_hrd: false,
+            max_au_size: None,
+        }
+    }
+}
+
+impl Tuning {
+    pub fn from_env() -> Self {
+        let mut tuning = Self::default();
+        if let Ok(v) = std::env::var("PIULINK_CAPTURE_AMF_USAGE") {
+            if !v.is_empty() {
+                tuning.usage = v;
+            }
+        }
+        if let Ok(v) = std::env::var("PIULINK_CAPTURE_AMF_QUALITY") {
+            if !v.is_empty() {
+                tuning.quality = v;
+            }
+        }
+        if let Ok(v) = std::env::var("PIULINK_CAPTURE_AMF_RATE") {
+            if !v.is_empty() {
+                tuning.rate = v;
+            }
+        }
+        if let Ok(v) = std::env::var("PIULINK_CAPTURE_AMF_CODER") {
+            if !v.is_empty() {
+                tuning.coder = v;
+            }
+        }
+        if let Ok(v) = std::env::var("PIULINK_CAPTURE_AMF_PREANALYSIS") {
+            tuning.preanalysis = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        if let Ok(v) = std::env::var("PIULINK_CAPTURE_AMF_VBAQ") {
+            tuning.vbaq = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        if let Ok(v) = std::env::var("PIULINK_CAPTURE_AMF_ENFORCE_HRD") {
+            tuning.enforce_hrd = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        if let Ok(v) = std::env::var("PIULINK_CAPTURE_AMF_MAX_AU_SIZE") {
+            if let Ok(parsed) = v.parse::<i32>() {
+                if parsed >= -1 {
+                    tuning.max_au_size = Some(parsed);
+                }
+            }
+        }
+        tuning
+    }
+}
+
+fn amf_usage_value(codec: u32, usage: &str) -> i64 {
+    match codec {
+        // AV1 swaps lowlatency(1) and ultralowlatency(2) vs H.264/HEVC.
+        2 => match usage {
+            "transcoding" => 0,
+            "lowlatency" => 1,
+            "webcam" => 3,
+            "lowlatency_high_quality" => 5,
+            _ => 2, // ultralowlatency
+        },
+        _ => match usage {
+            "transcoding" => 0,
+            "lowlatency" => 2,
+            "webcam" => 3,
+            "lowlatency_high_quality" => 5,
+            _ => 1, // ultralowlatency
+        },
+    }
+}
+
+fn amf_quality_value(codec: u32, quality: &str) -> i64 {
+    match codec {
+        0 => match quality {
+            "speed" => 1,
+            "quality" => 2,
+            _ => 0, // balanced
+        },
+        1 => match quality {
+            "quality" => 0,
+            "speed" => 10,
+            _ => 5, // balanced
+        },
+        _ => match quality {
+            "quality" => 30,
+            "speed" => 100,
+            _ => 70, // balanced
+        },
+    }
+}
+
+fn amf_rc_value(codec: u32, rate: &str) -> i64 {
+    match codec {
+        0 => match rate {
+            "cqp" => 0,
+            "cbr" => 1,
+            "vbr_peak" => 2,
+            _ => 3, // vbr_latency
+        },
+        _ => match rate {
+            "cqp" => 0,
+            "vbr_peak" => 2,
+            "cbr" => 3,
+            _ => 1, // vbr_latency
+        },
+    }
+}
+
+fn amf_coder_value(coder: &str) -> i64 {
+    match coder {
+        "cabac" => 1,
+        "cavlc" => 2,
+        _ => 0, // auto / undefined
+    }
+}
+
+/// Sunshine HEVC level clamp (src/video.cpp:1184-1194): keep 4K and below within
+/// Level 5.1 / 5.2 so hardware decoders do not reject auto-bumped high levels.
+fn hevc_profile_level(width: u32, height: u32, numerator: u32, denominator: u32) -> Option<i64> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > 8_912_896 {
+        return None;
+    }
+    let fps = u64::from(numerator) / u64::from(denominator.max(1));
+    let sample_rate = pixels.saturating_mul(fps.max(1));
+    if sample_rate <= 534_773_760 {
+        Some(AMF_HEVC_LEVEL_5_1)
+    } else if sample_rate <= 1_069_547_520 {
+        Some(AMF_HEVC_LEVEL_5_2)
+    } else {
+        None
+    }
+}
+
+fn vbv_buffer_size(kbps: u32, numerator: u32, denominator: u32) -> i64 {
+    let bps = i64::from(kbps) * 1000;
+    let num = i64::from(numerator.max(1));
+    let den = i64::from(denominator.max(1));
+    (bps.saturating_mul(den) / num).max(1)
+}
 
 const AMF_VARIANT_EMPTY: i32 = 0;
 
@@ -169,6 +340,8 @@ pub struct Encoder {
     context_d3d: ID3D11DeviceContext,
     codec: u32,
     kbps: u32,
+    numerator: u32,
+    denominator: u32,
     last_idr_frame: u64,
     has_idr: bool,
 }
@@ -214,14 +387,32 @@ impl Encoder {
         }
         let context_d3d = unsafe { device.GetImmediateContext()? };
 
-        let library = unsafe { LoadLibraryW(w!("amfrt64.dll")) }.context("loading amfrt64.dll")?;
+        let library = unsafe {
+            LoadLibraryExW(w!("amfrt64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                .or_else(|_| LoadLibraryW(w!("amfrt64.dll")))
+        }
+        .context("loading amfrt64.dll")?;
+        let mut encoder = Self {
+            library,
+            context: null_mut(),
+            component: null_mut(),
+            texture: texture.clone(),
+            context_d3d,
+            codec: settings.codec,
+            kbps: settings.kbps,
+            numerator: settings.numerator.max(1),
+            denominator: settings.denominator.max(1),
+            last_idr_frame: 0,
+            has_idr: false,
+        };
         let query_ver: unsafe extern "C" fn(*mut u64) -> AmfResult = unsafe {
-            let sym = GetProcAddress(library, s!("AMFQueryVersion"))
+            let sym = GetProcAddress(encoder.library, s!("AMFQueryVersion"))
                 .context("missing AMFQueryVersion")?;
             std::mem::transmute(sym)
         };
         let init_fn: unsafe extern "C" fn(u64, *mut *mut AmfObject) -> AmfResult = unsafe {
-            let sym = GetProcAddress(library, s!("AMFInit")).context("missing AMFInit")?;
+            let sym =
+                GetProcAddress(encoder.library, s!("AMFInit")).context("missing AMFInit")?;
             std::mem::transmute(sym)
         };
 
@@ -238,29 +429,22 @@ impl Encoder {
 
         let create_ctx: unsafe extern "system" fn(*mut AmfObject, *mut *mut AmfObject) -> AmfResult =
             unsafe { slot(factory, 0) };
-        let mut context: *mut AmfObject = null_mut();
-        let res = unsafe { create_ctx(factory, &mut context) };
+        let res = unsafe { create_ctx(factory, &mut encoder.context) };
         ensure!(
-            res == AMF_OK && !context.is_null(),
+            res == AMF_OK && !encoder.context.is_null(),
             "AMF CreateContext failed: {res}"
         );
 
         let init_dx11: unsafe extern "system" fn(*mut AmfObject, *mut c_void, i32) -> AmfResult =
-            unsafe { slot(context, 18) };
-        let res = unsafe { init_dx11(context, device.as_raw(), AMF_DX11_0) };
-        if res != AMF_OK {
-            unsafe { release(context) };
-            bail!("AMF InitDX11 failed: {res}");
-        }
+            unsafe { slot(encoder.context, 18) };
+        let res = unsafe { init_dx11(encoder.context, device.as_raw(), AMF_DX11_0) };
+        ensure!(res == AMF_OK, "AMF InitDX11 failed: {res}");
 
         let comp_id = match settings.codec {
             0 => "AMFVideoEncoderVCE_AVC",
             1 => "AMFVideoEncoderHW_HEVC",
             2 => "AMFVideoEncoderHW_AV1",
-            other => {
-                unsafe { release(context) };
-                bail!("unsupported AMF codec {other}");
-            }
+            other => bail!("unsupported AMF codec {other}"),
         };
         let create_comp: unsafe extern "system" fn(
             *mut AmfObject,
@@ -268,30 +452,26 @@ impl Encoder {
             *const u16,
             *mut *mut AmfObject,
         ) -> AmfResult = unsafe { slot(factory, 1) };
-        let mut component: *mut AmfObject = null_mut();
-        let res = unsafe { create_comp(factory, context, wide(comp_id).as_ptr(), &mut component) };
-        if res != AMF_OK || component.is_null() {
-            unsafe { release(context) };
-            bail!("AMF CreateComponent({comp_id}) failed: {res}");
-        }
-
-        let encoder = Self {
-            library,
-            context,
-            component,
-            texture: texture.clone(),
-            context_d3d,
-            codec: settings.codec,
-            kbps: settings.kbps,
-            last_idr_frame: 0,
-            has_idr: false,
+        let res = unsafe {
+            create_comp(
+                factory,
+                encoder.context,
+                wide(comp_id).as_ptr(),
+                &mut encoder.component,
+            )
         };
-        encoder.configure_initial(settings, ten_bit)?;
+        ensure!(
+            res == AMF_OK && !encoder.component.is_null(),
+            "AMF CreateComponent({comp_id}) failed: {res}"
+        );
+
+        let mut tuning = Tuning::from_env();
+        encoder.configure_initial(settings, ten_bit, &tuning)?;
 
         // AMFComponentVtbl: Init is slot 19 (AMFPropertyStorageEx has 6 methods: slots 13..=18).
         let init_comp: unsafe extern "system" fn(*mut AmfObject, i32, i32, i32) -> AmfResult =
             unsafe { slot(encoder.component, 19) };
-        let res = unsafe {
+        let mut res = unsafe {
             init_comp(
                 encoder.component,
                 amf_format,
@@ -299,17 +479,44 @@ impl Encoder {
                 settings.height as i32,
             )
         };
+        // Workaround for https://github.com/GPUOpen-LibrariesAndSDKs/AMF/issues/410
+        // (1:1 with Sunshine src/video.cpp fallback_options): if ultralowlatency fails
+        // to initialize, fall back to lowlatency and retry once.
+        if res != AMF_OK && tuning.usage == "ultralowlatency" {
+            eprintln!(
+                "AMF: Init failed ({res}) with usage=ultralowlatency for codec={}; retrying with usage=lowlatency",
+                settings.codec
+            );
+            tuning.usage = "lowlatency".to_owned();
+            encoder.configure_initial(settings, ten_bit, &tuning)?;
+            res = unsafe {
+                init_comp(
+                    encoder.component,
+                    amf_format,
+                    settings.width as i32,
+                    settings.height as i32,
+                )
+            };
+        }
         ensure!(res == AMF_OK, "AMF encoder Init failed: {res}");
         eprintln!(
-            "AMF: created encoder codec={} {}x{} {}kbps",
-            settings.codec, settings.width, settings.height, settings.kbps
+            "AMF: created encoder codec={} {}x{} {}kbps usage={} rc={} quality={} vbaq={}",
+            settings.codec,
+            settings.width,
+            settings.height,
+            settings.kbps,
+            tuning.usage,
+            tuning.rate,
+            tuning.quality,
+            tuning.vbaq
         );
         Ok(encoder)
     }
 
-    fn configure_initial(&self, settings: &Settings, ten_bit: bool) -> Result<()> {
+    fn configure_initial(&self, settings: &Settings, ten_bit: bool, tuning: &Tuning) -> Result<()> {
         let c = self.component;
         let bps = i64::from(settings.kbps) * 1000;
+        let vbv = vbv_buffer_size(settings.kbps, settings.numerator, settings.denominator);
         let rate = AmfVariant::rate(settings.numerator.max(1), settings.denominator.max(1));
         let full_range = settings.color.range == 2;
         let color_profile: i64 = match (settings.color.matrix, full_range) {
@@ -320,24 +527,51 @@ impl Encoder {
             (_, true) => 3,  // 601 full (AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_601)
             _ => 0,          // 601 limited (AMF_VIDEO_CONVERTER_COLOR_PROFILE_601)
         };
+        let usage = amf_usage_value(self.codec, &tuning.usage);
+        let quality = amf_quality_value(self.codec, &tuning.quality);
+        let rc = amf_rc_value(self.codec, &tuning.rate);
+        let is_cqp = tuning.rate == "cqp";
 
         unsafe {
             match self.codec {
                 0 => {
-                    // H.264 / AVC
-                    let _ = set_prop(c, &wide("Usage"), AmfVariant::int64(1)); // ULTRA_LOW_LATENCY
+                    // H.264 / AVC (1:1 with Sunshine amdvce h264_amf)
+                    let _ = set_prop(c, &wide("Usage"), AmfVariant::int64(usage));
                     let _ = set_prop(c, &wide("LowLatencyInternal"), AmfVariant::bool(true));
+                    let _ = set_prop(c, &wide("QualityPreset"), AmfVariant::int64(quality));
+                    let profile = if tuning.coder == "cavlc" {
+                        AMF_H264_PROFILE_CONSTRAINED_BASELINE
+                    } else {
+                        AMF_H264_PROFILE_HIGH
+                    };
+                    let _ = set_prop(c, &wide("Profile"), AmfVariant::int64(profile));
+                    let _ = set_prop(
+                        c,
+                        &wide("CABACEnable"),
+                        AmfVariant::int64(amf_coder_value(&tuning.coder)),
+                    );
                     let _ = set_prop(c, &wide("BPicturesPattern"), AmfVariant::int64(0));
                     let _ = set_prop(c, &wide("EnablePreAnalysis"), AmfVariant::bool(false));
-                    let _ = set_prop(c, &wide("RateControlPreanalysisEnable"), AmfVariant::int64(0));
-                    let _ = set_prop(c, &wide("RateControlMethod"), AmfVariant::int64(1)); // CBR
+                    let _ = set_prop(
+                        c,
+                        &wide("RateControlPreanalysisEnable"),
+                        AmfVariant::int64(i64::from(tuning.preanalysis)),
+                    );
+                    let _ = set_prop(c, &wide("RateControlMethod"), AmfVariant::int64(rc));
+                    if !is_cqp {
+                        let _ = set_prop(c, &wide("EnableVBAQ"), AmfVariant::bool(tuning.vbaq));
+                    }
                     let _ = set_prop(c, &wide("RateControlSkipFrameEnable"), AmfVariant::bool(false));
-                    let _ = set_prop(c, &wide("EnforceHRD"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("EnforceHRD"), AmfVariant::bool(tuning.enforce_hrd));
                     let _ = set_prop(c, &wide("FillerDataEnable"), AmfVariant::bool(false));
                     let _ = set_prop(c, &wide("QueryTimeout"), AmfVariant::int64(AMF_QUERY_TIMEOUT_MS));
                     let _ = set_prop(c, &wide("FrameRate"), rate);
                     let _ = set_prop(c, &wide("TargetBitrate"), AmfVariant::int64(bps));
                     let _ = set_prop(c, &wide("PeakBitrate"), AmfVariant::int64(bps));
+                    let _ = set_prop(c, &wide("VBVBufferSize"), AmfVariant::int64(vbv));
+                    if let Some(max_au) = tuning.max_au_size.filter(|&v| v >= 0) {
+                        let _ = set_prop(c, &wide("MaxAUSize"), AmfVariant::int64(i64::from(max_au)));
+                    }
                     // Native stream requests IDRs explicitly on startup/recovery; infinite GOP
                     // (0) avoids periodic 1-second blur flashes on static desktops.
                     let _ = set_prop(c, &wide("IDRPeriod"), AmfVariant::int64(0));
@@ -365,24 +599,47 @@ impl Encoder {
                     );
                 }
                 1 => {
-                    // HEVC
-                    let _ = set_prop(c, &wide("HevcUsage"), AmfVariant::int64(1)); // ULTRA_LOW_LATENCY
+                    // HEVC (1:1 with Sunshine amdvce hevc_amf)
+                    let _ = set_prop(c, &wide("HevcUsage"), AmfVariant::int64(usage));
                     let _ = set_prop(c, &wide("LowLatencyInternal"), AmfVariant::bool(true));
+                    let _ = set_prop(c, &wide("HevcQualityPreset"), AmfVariant::int64(quality));
                     let _ = set_prop(c, &wide("HevcEnablePreAnalysis"), AmfVariant::bool(false));
-                    let _ = set_prop(c, &wide("HevcRateControlPreAnalysisEnable"), AmfVariant::bool(false));
-                    let _ = set_prop(c, &wide("HevcRateControlMethod"), AmfVariant::int64(3)); // CBR
+                    let _ = set_prop(
+                        c,
+                        &wide("HevcRateControlPreAnalysisEnable"),
+                        AmfVariant::bool(tuning.preanalysis),
+                    );
+                    let _ = set_prop(c, &wide("HevcRateControlMethod"), AmfVariant::int64(rc));
+                    if !is_cqp {
+                        let _ = set_prop(c, &wide("HevcEnableVBAQ"), AmfVariant::bool(tuning.vbaq));
+                    }
                     let _ = set_prop(c, &wide("HevcRateControlSkipFrameEnable"), AmfVariant::bool(false));
-                    let _ = set_prop(c, &wide("HevcEnforceHRD"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("HevcEnforceHRD"), AmfVariant::bool(tuning.enforce_hrd));
                     let _ = set_prop(c, &wide("HevcFillerDataEnable"), AmfVariant::bool(false));
                     let _ = set_prop(c, &wide("HevcQueryTimeout"), AmfVariant::int64(AMF_QUERY_TIMEOUT_MS));
                     let _ = set_prop(c, &wide("HevcFrameRate"), rate);
                     let _ = set_prop(c, &wide("HevcTargetBitrate"), AmfVariant::int64(bps));
                     let _ = set_prop(c, &wide("HevcPeakBitrate"), AmfVariant::int64(bps));
+                    let _ = set_prop(c, &wide("HevcVBVBufferSize"), AmfVariant::int64(vbv));
+                    if let Some(max_au) = tuning.max_au_size.filter(|&v| v >= 0) {
+                        let _ = set_prop(c, &wide("HevcMaxAUSize"), AmfVariant::int64(i64::from(max_au)));
+                    }
                     let _ = set_prop(c, &wide("HevcGOPSize"), AmfVariant::int64(0));
+                    let _ = set_prop(c, &wide("HevcGOPSPerIDR"), AmfVariant::int64(1));
                     let _ = set_prop(c, &wide("HevcHeaderInsertionMode"), AmfVariant::int64(2)); // IDR_ALIGNED
                     if ten_bit {
-                        let _ = set_prop(c, &wide("HevcProfile"), AmfVariant::int64(2)); // MAIN_10
+                        let _ = set_prop(c, &wide("HevcProfile"), AmfVariant::int64(AMF_HEVC_PROFILE_MAIN_10));
                         let _ = set_prop(c, &wide("HevcColorBitDepth"), AmfVariant::int64(AMF_COLOR_BIT_DEPTH_10));
+                    } else {
+                        let _ = set_prop(c, &wide("HevcProfile"), AmfVariant::int64(AMF_HEVC_PROFILE_MAIN));
+                    }
+                    if let Some(level) = hevc_profile_level(
+                        settings.width,
+                        settings.height,
+                        settings.numerator,
+                        settings.denominator,
+                    ) {
+                        let _ = set_prop(c, &wide("HevcProfileLevel"), AmfVariant::int64(level));
                     }
                     if settings.refs > 0 {
                         let _ = set_prop(
@@ -411,20 +668,27 @@ impl Encoder {
                     );
                 }
                 2 => {
-                    // AV1
-                    let _ = set_prop(c, &wide("Av1Usage"), AmfVariant::int64(2)); // ULTRA_LOW_LATENCY
+                    // AV1 (1:1 with Sunshine amdvce av1_amf)
+                    let _ = set_prop(c, &wide("Av1Usage"), AmfVariant::int64(usage));
                     let _ = set_prop(c, &wide("Av1EncodingLatencyMode"), AmfVariant::int64(3)); // LOWEST_LATENCY
+                    let _ = set_prop(c, &wide("Av1QualityPreset"), AmfVariant::int64(quality));
+                    let _ = set_prop(c, &wide("Av1Profile"), AmfVariant::int64(AMF_AV1_PROFILE_MAIN));
                     let _ = set_prop(c, &wide("Av1BPicturesPattern"), AmfVariant::int64(0));
                     let _ = set_prop(c, &wide("Av1EnablePreAnalysis"), AmfVariant::bool(false));
-                    let _ = set_prop(c, &wide("Av1RateControlPreEncode"), AmfVariant::bool(false));
-                    let _ = set_prop(c, &wide("Av1RateControlMethod"), AmfVariant::int64(3)); // CBR
+                    let _ = set_prop(
+                        c,
+                        &wide("Av1RateControlPreEncode"),
+                        AmfVariant::bool(tuning.preanalysis),
+                    );
+                    let _ = set_prop(c, &wide("Av1RateControlMethod"), AmfVariant::int64(rc));
                     let _ = set_prop(c, &wide("Av1RateControlSkipFrameEnable"), AmfVariant::bool(false));
-                    let _ = set_prop(c, &wide("Av1EnforceHRD"), AmfVariant::bool(false));
+                    let _ = set_prop(c, &wide("Av1EnforceHRD"), AmfVariant::bool(tuning.enforce_hrd));
                     let _ = set_prop(c, &wide("Av1FillerData"), AmfVariant::bool(false));
                     let _ = set_prop(c, &wide("Av1QueryTimeout"), AmfVariant::int64(AMF_QUERY_TIMEOUT_MS));
                     let _ = set_prop(c, &wide("Av1FrameRate"), rate);
                     let _ = set_prop(c, &wide("Av1TargetBitrate"), AmfVariant::int64(bps));
                     let _ = set_prop(c, &wide("Av1PeakBitrate"), AmfVariant::int64(bps));
+                    let _ = set_prop(c, &wide("Av1VBVBufferSize"), AmfVariant::int64(vbv));
                     let _ = set_prop(c, &wide("Av1GOPSize"), AmfVariant::int64(0));
                     let _ = set_prop(c, &wide("Av1HeaderInsertionMode"), AmfVariant::int64(2)); // KEY_FRAME_ALIGNED
                     if ten_bit {
@@ -475,14 +739,17 @@ impl Encoder {
             return false;
         };
         let bps = i64::from(kbps) * 1000;
-        let (target_key, peak_key) = match self.codec {
-            0 => ("TargetBitrate", "PeakBitrate"),
-            1 => ("HevcTargetBitrate", "HevcPeakBitrate"),
-            _ => ("Av1TargetBitrate", "Av1PeakBitrate"),
+        let vbv = vbv_buffer_size(kbps, self.numerator, self.denominator);
+        let (target_key, peak_key, vbv_key) = match self.codec {
+            0 => ("TargetBitrate", "PeakBitrate", "VBVBufferSize"),
+            1 => ("HevcTargetBitrate", "HevcPeakBitrate", "HevcVBVBufferSize"),
+            _ => ("Av1TargetBitrate", "Av1PeakBitrate", "Av1VBVBufferSize"),
         };
         let ok = unsafe {
-            set_prop(self.component, &wide(target_key), AmfVariant::int64(bps)) == AMF_OK
-                && set_prop(self.component, &wide(peak_key), AmfVariant::int64(bps)) == AMF_OK
+            let target_ok = set_prop(self.component, &wide(target_key), AmfVariant::int64(bps)) == AMF_OK;
+            let peak_ok = set_prop(self.component, &wide(peak_key), AmfVariant::int64(bps)) == AMF_OK;
+            let _ = set_prop(self.component, &wide(vbv_key), AmfVariant::int64(vbv));
+            target_ok && peak_ok
         };
         if ok {
             self.kbps = kbps;
@@ -537,6 +804,7 @@ impl Encoder {
                 }
                 1 => {
                     let _ = set_prop(surf, &wide("HevcForcePictureType"), AmfVariant::int64(2));
+                    let _ = set_prop(surf, &wide("HevcInsertHeader"), AmfVariant::bool(true));
                 }
                 _ => {
                     let _ = set_prop(surf, &wide("Av1ForceFrameType"), AmfVariant::int64(1));
@@ -638,5 +906,47 @@ impl Encoder {
             self.has_idr = true;
         }
         Ok((bytes, is_key, 0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amf_enums_match_sunshine_and_sdk_per_codec() {
+        assert_eq!(amf_usage_value(0, "ultralowlatency"), 1);
+        assert_eq!(amf_usage_value(0, "lowlatency"), 2);
+        assert_eq!(amf_usage_value(1, "ultralowlatency"), 1);
+        assert_eq!(amf_usage_value(1, "lowlatency"), 2);
+        // AV1 swaps lowlatency(1) and ultralowlatency(2)
+        assert_eq!(amf_usage_value(2, "lowlatency"), 1);
+        assert_eq!(amf_usage_value(2, "ultralowlatency"), 2);
+
+        assert_eq!(amf_quality_value(0, "balanced"), 0);
+        assert_eq!(amf_quality_value(1, "balanced"), 5);
+        assert_eq!(amf_quality_value(2, "balanced"), 70);
+
+        assert_eq!(amf_rc_value(0, "vbr_latency"), 3);
+        assert_eq!(amf_rc_value(0, "cbr"), 1);
+        assert_eq!(amf_rc_value(1, "vbr_latency"), 1);
+        assert_eq!(amf_rc_value(1, "cbr"), 3);
+        assert_eq!(amf_rc_value(2, "vbr_latency"), 1);
+        assert_eq!(amf_rc_value(2, "cbr"), 3);
+    }
+
+    #[test]
+    fn hevc_level_clamps_4k_streams_like_sunshine() {
+        assert_eq!(hevc_profile_level(1920, 1080, 60, 1), Some(AMF_HEVC_LEVEL_5_1));
+        assert_eq!(hevc_profile_level(3840, 2160, 60, 1), Some(AMF_HEVC_LEVEL_5_1));
+        assert_eq!(hevc_profile_level(3840, 2160, 120, 1), Some(AMF_HEVC_LEVEL_5_2));
+        assert_eq!(hevc_profile_level(3840, 2160, 240, 1), None);
+        assert_eq!(hevc_profile_level(7680, 4320, 60, 1), None);
+    }
+
+    #[test]
+    fn vbv_buffer_size_matches_one_frame_at_target_bitrate() {
+        assert_eq!(vbv_buffer_size(60_000, 60, 1), 1_000_000);
+        assert_eq!(vbv_buffer_size(120_000, 120, 1), 1_000_000);
     }
 }

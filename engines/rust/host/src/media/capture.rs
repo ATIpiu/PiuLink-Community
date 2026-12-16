@@ -490,6 +490,7 @@ impl Capture {
                 secure_desktop,
                 shared.as_ref().map(|s| s.publisher.token()),
                 (m.encoder == Backend::Nvenc).then_some(m.encoder_options.nvenc),
+                (m.encoder == Backend::AmdVce).then_some(m.encoder_options.amf),
             )?;
             let mut capture = Self::launch_child(child, m, source, None, cursor_visible, secure_desktop)?;
             capture.shared = shared;
@@ -555,7 +556,14 @@ impl Capture {
         ]);
         ensure!(
             m.encoder.configure(
-                &mut command, m.codec, m.bitrate_kbps, m.fps, m.reference_limit, m.encoder_options,
+                &mut command,
+                m.codec,
+                m.width,
+                m.height,
+                m.bitrate_kbps,
+                m.fps,
+                m.reference_limit,
+                m.encoder_options,
             ),
             "selected encoder does not support the requested codec"
         );

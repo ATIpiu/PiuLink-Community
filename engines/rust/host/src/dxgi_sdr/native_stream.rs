@@ -20,10 +20,10 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::Graphics::{
-    Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+    Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
     Direct3D11::*,
     Dxgi::Common::*,
-    Dxgi::DXGI_OUTPUT_DESC,
+    Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_OUTPUT_DESC},
     Gdi::HMONITOR,
 };
 
@@ -49,6 +49,99 @@ pub fn probe_444(codec: u32, depth: u32) -> Result<()> {
         "unsupported 4:4:4 probe"
     );
     probe(codec, depth == 10, true, false)
+}
+
+pub fn probe_amf_encoder(codec: u32) -> Result<()> {
+    ensure!(codec <= 2, "unsupported AMF video codec");
+    probe_amf(codec, false)
+}
+
+pub fn probe_amf_main10(codec: u32) -> Result<()> {
+    ensure!(matches!(codec, 1 | 2), "unsupported AMF 10-bit codec");
+    probe_amf(codec, true)
+}
+
+fn probe_amf(codec: u32, main10: bool) -> Result<()> {
+    let (format, rows) = surface_format(main10, false);
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+    let mut amd_adapter = None;
+    for index in 0.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+            if desc.VendorId == 0x1002 {
+                amd_adapter = Some(adapter);
+                break;
+            }
+        }
+    }
+    let adapter = amd_adapter.context("no AMD DXGI adapter found for AMF probe")?;
+    let mut device = None;
+    unsafe {
+        if D3D11CreateDevice(
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            Default::default(),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+        .is_err()
+        {
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                Default::default(),
+                Default::default(),
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )?;
+        }
+    }
+    let device = device.context("missing AMD D3D11 device")?;
+    let mut surface = None;
+    unsafe {
+        device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: 320,
+                Height: 240 * rows,
+                ArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut surface),
+        )?;
+    }
+    let mut encoder = super::amf::Encoder::open(
+        &surface.context("missing AMF probe texture")?,
+        &Settings {
+            codec,
+            width: 320,
+            height: 240,
+            numerator: 30,
+            denominator: 1,
+            kbps: 3000,
+            refs: 0,
+            color: desktop_codec_color(Colorspace::from_client(2, i32::from(main10), main10)),
+            options: configured_tuning(),
+        },
+    )?;
+    ensure!(encoder.encode(1, true)?.1, "missing AMF probe keyframe");
+    Ok(())
 }
 
 fn probe(codec: u32, main10: bool, chroma444: bool, invalidation: bool) -> Result<()> {
@@ -576,11 +669,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                     Count: 1,
                     Quality: 0,
                 },
-                BindFlags: if use_amf {
-                    (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32
-                } else {
-                    D3D11_BIND_RENDER_TARGET.0 as u32
-                },
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
                 ..Default::default()
             },
             None,

@@ -27,7 +27,8 @@ use windows::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Multithread, ID3D11Texture2D,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                D3D11_SDK_VERSION,
             },
             Dxgi::{IDXGIAdapter1, IDXGIDevice},
             Gdi::HMONITOR,
@@ -100,17 +101,31 @@ impl Capture {
         ensure!(GraphicsCaptureSession::IsSupported()?, "WGC unavailable");
         let mut device = None;
         unsafe {
-            D3D11CreateDevice(
+            if D3D11CreateDevice(
                 adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
                 None,
-            )?;
+            )
+            .is_err()
+            {
+                D3D11CreateDevice(
+                    adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    None,
+                )?;
+            }
         }
         let device = device.context("missing WGC D3D11 device")?;
         super::scheduling::tune(adapter, &device);

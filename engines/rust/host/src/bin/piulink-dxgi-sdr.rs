@@ -90,6 +90,12 @@ fn run() -> Result<()> {
         if flag == "--probe-main10" {
             return native_stream::probe_main10(codec.parse()?);
         }
+        if flag == "--probe-amf-encoder" {
+            return native_stream::probe_amf_encoder(codec.parse()?);
+        }
+        if flag == "--probe-amf-main10" {
+            return native_stream::probe_amf_main10(codec.parse()?);
+        }
     }
     if let [flag, codec, depth] = args.as_slice() {
         if flag == "--probe-444" {

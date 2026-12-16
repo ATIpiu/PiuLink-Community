@@ -130,6 +130,8 @@ impl Backend {
         self,
         command: &mut Command,
         codec: Codec,
+        width: u32,
+        height: u32,
         kbps: u32,
         fps: u32,
         refs: u32,
@@ -216,41 +218,90 @@ impl Backend {
                 }
             }
             Self::AmdVce => {
+                let amf = options.amf;
+                let usage = amf.usage.unwrap_or("ultralowlatency");
+                let rate = amf.rate.unwrap_or("vbr_latency");
+                let quality = amf.quality.unwrap_or("balanced");
+                let enforce_hrd = if amf.enforce_hrd.unwrap_or(false) { "true" } else { "false" };
+                let preencode = if amf.preanalysis.unwrap_or(false) { "true" } else { "false" };
+                let vbaq = if amf.vbaq.unwrap_or(true) { "true" } else { "false" };
+                let bufsize = format!("{}k", (kbps / fps.max(1)).max(1));
                 command.args([
                     "-usage",
-                    options.amf_usage.unwrap_or("lowlatency"),
+                    usage,
                     "-forced_idr",
                     "1",
                     "-rc",
-                    options.amf_rate.unwrap_or("cbr"),
+                    rate,
+                    "-quality",
+                    quality,
+                    "-preencode",
+                    preencode,
                     "-enforce_hrd",
-                    "false",
+                    enforce_hrd,
                     "-filler_data",
                     "false",
                     "-async_depth",
                     "1",
+                    "-bufsize",
+                    &bufsize,
                 ]);
-                if let Some(quality) = options.amf_quality {
-                    command.args(["-quality", quality]);
-                }
                 match codec {
                     Codec::Avc => {
-                        command.args(["-frame_skipping", "false", "-bf", "0"]);
-                        if let Some(coder) = options.amf_coder {
-                            command.args(["-coder", coder]);
+                        let coder = amf.coder.unwrap_or("auto");
+                        let profile = if coder == "cavlc" {
+                            "constrained_baseline"
+                        } else {
+                            "high"
+                        };
+                        command.args([
+                            "-latency",
+                            "1",
+                            "-frame_skipping",
+                            "0",
+                            "-bf",
+                            "0",
+                            "-coder",
+                            coder,
+                            "-profile:v",
+                            profile,
+                        ]);
+                        if rate != "cqp" {
+                            command.args(["-vbaq", vbaq]);
+                        }
+                        if let Some(max_au) = amf.max_au_size.filter(|&v| v >= 0) {
+                            command.args(["-max_au_size", &max_au.to_string()]);
                         }
                     }
                     Codec::Hevc => {
-                        command.args(["-skip_frame", "false", "-header_insertion_mode", "idr"]);
+                        let level = amf_hevc_level(width, height, fps);
+                        command.args([
+                            "-latency",
+                            "1",
+                            "-skip_frame",
+                            "0",
+                            "-gops_per_idr",
+                            "1",
+                            "-header_insertion_mode",
+                            "idr",
+                            "-level",
+                            level,
+                        ]);
+                        if rate != "cqp" {
+                            command.args(["-vbaq", vbaq]);
+                        }
+                        if let Some(max_au) = amf.max_au_size.filter(|&v| v >= 0) {
+                            command.args(["-max_au_size", &max_au.to_string()]);
+                        }
                     }
                     Codec::Av1 => {
                         command.args([
+                            "-latency",
+                            "lowest_latency",
                             "-skip_frame",
-                            "false",
+                            "0",
                             "-bf",
                             "0",
-                            "-header_insertion_mode",
-                            "gop",
                         ]);
                     }
                 }
@@ -502,6 +553,51 @@ fn caps(backend: Backend, options: EncoderOptions) -> EncoderModes {
     modes
 }
 
+pub(crate) fn amf_hevc_level(width: u32, height: u32, fps: u32) -> &'static str {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels <= 8_912_896 {
+        let sample_rate = pixels.saturating_mul(u64::from(fps.max(1)));
+        if sample_rate <= 534_773_760 {
+            return "5.1";
+        } else if sample_rate <= 1_069_547_520 {
+            return "5.2";
+        }
+    }
+    "auto"
+}
+
+pub(crate) fn configure_amf_worker(command: &mut Command, options: crate::engine_config::AmfOptions) {
+    for (key, value) in [
+        ("PIULINK_CAPTURE_AMF_USAGE", options.usage),
+        ("PIULINK_CAPTURE_AMF_QUALITY", options.quality),
+        ("PIULINK_CAPTURE_AMF_RATE", options.rate),
+        ("PIULINK_CAPTURE_AMF_CODER", options.coder),
+    ] {
+        if let Some(value) = value {
+            command.env(key, value);
+        } else {
+            command.env_remove(key);
+        }
+    }
+    for (key, value) in [
+        ("PIULINK_CAPTURE_AMF_PREANALYSIS", options.preanalysis),
+        ("PIULINK_CAPTURE_AMF_VBAQ", options.vbaq),
+        ("PIULINK_CAPTURE_AMF_ENFORCE_HRD", options.enforce_hrd),
+    ] {
+        if let Some(value) = value {
+            command.env(key, if value { "1" } else { "0" });
+        } else {
+            command.env_remove(key);
+        }
+    }
+    const MAX_AU: &str = "PIULINK_CAPTURE_AMF_MAX_AU_SIZE";
+    if let Some(max_au) = options.max_au_size {
+        command.env(MAX_AU, max_au.to_string());
+    } else {
+        command.env_remove(MAX_AU);
+    }
+}
+
 pub(crate) fn configure_nvenc_worker(command: &mut Command, options: crate::engine_config::NvencOptions) {
     const PRESET: &str = "PIULINK_CAPTURE_NVENC_PRESET";
     if let Some(preset) = options.preset {
@@ -529,10 +625,14 @@ fn probe_backend(
     let vendor = VendorFrames::for_backend(backend).filter(|input| adapter_present(input.vendor()));
     let amf_version = if backend == Backend::AmdVce { amf_runtime_version() } else { None };
     let native = |args: &[&str]| {
-        backend == Backend::Nvenc
+        matches!(backend, Backend::Nvenc | Backend::AmdVce)
             && crate::media::encoder_path().is_ok_and(|path| {
                 let mut command = Command::new(path.with_file_name("piulink-dxgi-sdr.exe"));
-                configure_nvenc_worker(&mut command, options.nvenc);
+                if backend == Backend::Nvenc {
+                    configure_nvenc_worker(&mut command, options.nvenc);
+                } else {
+                    configure_amf_worker(&mut command, options.amf);
+                }
                 run_probe(command.args(args).stdout(Stdio::null()))
             })
     };
@@ -543,7 +643,15 @@ fn probe_backend(
             return (false, false);
         }
         let id = &codec.index().to_string();
-        let supported = if chroma444 {
+        let supported = if backend == Backend::AmdVce {
+            if chroma444 {
+                false
+            } else if main10 {
+                native(&["--probe-amf-main10", id])
+            } else {
+                native(&["--probe-amf-encoder", id])
+            }
+        } else if chroma444 {
             native(&["--probe-444", id, if main10 { "10" } else { "8" }])
         } else if main10 {
             native(&["--probe-main10", id])
@@ -559,7 +667,11 @@ fn probe_backend(
             && probe_ffmpeg(backend, codec, main10, chroma444, options, None));
         (ok, false)
     };
-    probe_modes(check_profile, || native(&["--probe-rfi"]), hardware_420)
+    probe_modes(
+        check_profile,
+        || backend == Backend::Nvenc && native(&["--probe-rfi"]),
+        hardware_420,
+    )
 }
 
 fn probe_modes(
@@ -724,6 +836,30 @@ fn probe_ffmpeg(
     options: EncoderOptions,
     vendor: Option<VendorFrames>,
 ) -> bool {
+    if probe_ffmpeg_once(backend, codec, main10, chroma444, options, vendor) {
+        return true;
+    }
+    // Workaround for https://github.com/GPUOpen-LibrariesAndSDKs/AMF/issues/410
+    // (1:1 with Sunshine src/video.cpp fallback_options for h264_amf).
+    if backend == Backend::AmdVce
+        && codec == Codec::Avc
+        && options.amf.usage.unwrap_or("ultralowlatency") == "ultralowlatency"
+    {
+        let mut fallback = options;
+        fallback.amf.usage = Some("lowlatency");
+        return probe_ffmpeg_once(backend, codec, main10, chroma444, fallback, vendor);
+    }
+    false
+}
+
+fn probe_ffmpeg_once(
+    backend: Backend,
+    codec: Codec,
+    main10: bool,
+    chroma444: bool,
+    options: EncoderOptions,
+    vendor: Option<VendorFrames>,
+) -> bool {
     let Ok(path) = crate::media::encoder_path() else {
         return false;
     };
@@ -774,7 +910,7 @@ fn probe_ffmpeg(
         "-maxrate",
         "3000k",
     ]);
-    if !backend.configure(&mut command, codec, 3000, 30, 0, options) {
+    if !backend.configure(&mut command, codec, 320, 240, 3000, 30, 0, options) {
         return false;
     }
     let mux = if codec == Codec::Av1 {
@@ -824,7 +960,7 @@ mod option_tests {
                 .unwrap().1;
             assert_eq!(env.map(|s| s.to_string_lossy().into_owned()), expected.map(|p| p.to_string()));
             let mut ffmpeg = Command::new("ffmpeg");
-            assert!(Backend::Nvenc.configure(&mut ffmpeg, Codec::Avc, 3000, 30, 0, options));
+            assert!(Backend::Nvenc.configure(&mut ffmpeg, Codec::Avc, 1920, 1080, 3000, 30, 0, options));
             let args: Vec<_> = ffmpeg.get_args().collect();
             let preset = format!("p{}", expected.unwrap_or(2));
             assert!(args.windows(2).any(|pair| pair[0] == "-preset" && pair[1] == preset.as_str()));
@@ -845,7 +981,7 @@ mod option_tests {
             let options = VideoSettings::read(configuration).encoder_options;
             let mut command = Command::new("ffmpeg");
             assert_eq!(
-                Backend::Software.configure(&mut command, Codec::Av1, 3000, 30, 0, options),
+                Backend::Software.configure(&mut command, Codec::Av1, 1920, 1080, 3000, 30, 0, options),
                 expected_preset.is_some(),
             );
             let args: Vec<_> = command.get_args().collect();
@@ -866,7 +1002,7 @@ mod option_tests {
         ).encoder_options;
         let args = |backend: Backend, codec| {
             let mut command = Command::new("ffmpeg");
-            assert!(backend.configure(&mut command, codec, 3000, 30, 0, options));
+            assert!(backend.configure(&mut command, codec, 1920, 1080, 3000, 30, 0, options));
             command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
         };
         let has = |args: &[String], option, value| args.windows(2).any(|pair| pair == [option, value]);
@@ -876,26 +1012,62 @@ mod option_tests {
             ("-quality", "quality"),
             ("-rc", "vbr_latency"),
             ("-coder", "cabac"),
-            ("-frame_skipping", "false"),
+            ("-profile:v", "high"),
+            ("-latency", "1"),
+            ("-vbaq", "true"),
+            ("-preencode", "false"),
+            ("-frame_skipping", "0"),
             ("-filler_data", "false"),
             ("-async_depth", "1"),
+            ("-bufsize", "100k"),
         ] {
-            assert!(has(&amf, option, value));
+            assert!(has(&amf, option, value), "missing {option} {value} in {amf:?}");
         }
         assert!(!amf.iter().any(|arg| arg == "-skip_frame"));
         let amf_hevc = args(Backend::AmdVce, Codec::Hevc);
         assert!(!amf_hevc.iter().any(|arg| arg == "-coder"));
-        assert!(has(&amf_hevc, "-skip_frame", "false"));
+        assert!(has(&amf_hevc, "-skip_frame", "0"));
+        assert!(has(&amf_hevc, "-gops_per_idr", "1"));
+        assert!(has(&amf_hevc, "-header_insertion_mode", "idr"));
+        assert!(has(&amf_hevc, "-level", "5.1"));
+        assert!(has(&amf_hevc, "-vbaq", "true"));
         assert!(has(&amf_hevc, "-async_depth", "1"));
         let amf_av1 = args(Backend::AmdVce, Codec::Av1);
-        assert!(has(&amf_av1, "-skip_frame", "false"));
+        assert!(has(&amf_av1, "-latency", "lowest_latency"));
+        assert!(has(&amf_av1, "-skip_frame", "0"));
         assert!(has(&amf_av1, "-bf", "0"));
-        assert!(has(&amf_av1, "-header_insertion_mode", "gop"));
 
         let qsv = args(Backend::QuickSync, Codec::Avc);
         assert!(has(&qsv, "-preset", "faster") && has(&qsv, "-cavlc", "1"));
         assert!(!qsv.iter().any(|arg| arg == "-quality"));
         let qsv_hevc = args(Backend::QuickSync, Codec::Hevc);
         assert!(!qsv_hevc.iter().any(|arg| arg == "-cavlc"));
+    }
+
+    #[test]
+    fn amf_defaults_and_cavlc_profile_match_sunshine() {
+        let defaults = VideoSettings::read("").encoder_options;
+        let mut h264 = Command::new("ffmpeg");
+        assert!(Backend::AmdVce.configure(&mut h264, Codec::Avc, 3840, 2160, 60_000, 60, 0, defaults));
+        let h264_args: Vec<_> = h264.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let has = |args: &[String], k, v| args.windows(2).any(|p| p == [k, v]);
+        assert!(has(&h264_args, "-usage", "ultralowlatency"));
+        assert!(has(&h264_args, "-rc", "vbr_latency"));
+        assert!(has(&h264_args, "-quality", "balanced"));
+        assert!(has(&h264_args, "-vbaq", "true"));
+        assert!(has(&h264_args, "-profile:v", "high"));
+        assert!(has(&h264_args, "-bufsize", "1000k"));
+
+        let cavlc = VideoSettings::read("amd_coder=cavlc\namd_vbaq=0\namd_max_au_size=400000").encoder_options;
+        let mut h264_cavlc = Command::new("ffmpeg");
+        assert!(Backend::AmdVce.configure(&mut h264_cavlc, Codec::Avc, 1920, 1080, 20_000, 60, 0, cavlc));
+        let cavlc_args: Vec<_> = h264_cavlc.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(has(&cavlc_args, "-profile:v", "constrained_baseline"));
+        assert!(has(&cavlc_args, "-vbaq", "false"));
+        assert!(has(&cavlc_args, "-max_au_size", "400000"));
+
+        assert_eq!(amf_hevc_level(3840, 2160, 60), "5.1");
+        assert_eq!(amf_hevc_level(3840, 2160, 120), "5.2");
+        assert_eq!(amf_hevc_level(3840, 2160, 240), "auto");
     }
 }
