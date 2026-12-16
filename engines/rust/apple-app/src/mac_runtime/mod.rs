@@ -7,7 +7,7 @@ mod host_ipc;
 mod host_lifecycle;
 mod invite;
 mod paths;
-mod persistence;
+pub(crate) mod persistence;
 mod stream;
 
 use crate::client_companion::LiveStreamIpc;
