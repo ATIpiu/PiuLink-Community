@@ -6,10 +6,12 @@ use std::mem::size_of;
 
 const QDC_ALL_PATHS: u32 = 1;
 const QDC_ONLY_ACTIVE_PATHS: u32 = 2;
+const QDC_DATABASE_CURRENT: u32 = 4;
 const DISPLAYCONFIG_PATH_ACTIVE: u32 = 1;
 const DISPLAYCONFIG_PATH_MODE_IDX_INVALID: u32 = u32::MAX;
 const DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE: u32 = 1;
 
+const SDC_USE_DATABASE_CURRENT: u32 = 0x0F;
 const SDC_TOPOLOGY_SUPPLIED: u32 = 0x10;
 const SDC_USE_SUPPLIED_DISPLAY_CONFIG: u32 = 0x20;
 const SDC_VALIDATE: u32 = 0x40;
@@ -862,7 +864,59 @@ pub fn restore_available_physical_displays_with_primary_impl(
             .unwrap_or(false)
     };
 
-    // 1. Prefer Windows CCD database lookup for this exact physical monitor set:
+    let enforce_preferred_primary = || {
+        if let Some(pref) = preferred_primary_path.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(win_name) = windows_name_for_monitor_path_impl(pref) {
+                let _ = set_primary_by_windows_name_impl(&win_name);
+            }
+        }
+    };
+
+    // 1. Best path: if Windows' persistent CCD database (`QDC_DATABASE_CURRENT`) already
+    //    represents a physical-only topology covering the available physical monitors,
+    //    apply it directly via `SDC_USE_DATABASE_CURRENT | SDC_APPLY`. This restores the
+    //    user's exact saved primary monitor, relative coordinates, resolutions, and timings
+    //    without swapping GPU source IDs or synthesizing a fresh layout.
+    if let Some((db_paths, _)) = read_topology(QDC_DATABASE_CURRENT) {
+        let db_is_physical_only = !db_paths.is_empty()
+            && db_paths.iter().any(is_known_physical_path)
+            && db_paths.iter().all(|p| !is_virtual_path(p));
+        let db_covers_targets = db_is_physical_only
+            && seen_targets.iter().all(|target_path| {
+                db_paths.iter().any(|p| {
+                    let (_, dev_path) = get_target_names(p);
+                    dev_path.eq_ignore_ascii_case(target_path)
+                })
+            });
+        if db_covers_targets {
+            let cur_val = unsafe {
+                SetDisplayConfig(
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    SDC_USE_DATABASE_CURRENT | SDC_VALIDATE,
+                )
+            };
+            if cur_val == 0 {
+                let cur_app = unsafe {
+                    SetDisplayConfig(
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        SDC_USE_DATABASE_CURRENT | SDC_APPLY,
+                    )
+                };
+                if cur_app == 0 && verify_physical_only_active() {
+                    enforce_preferred_primary();
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. Next prefer Windows CCD database lookup for this exact physical monitor set:
     //    preserves the user's saved primary monitor, positions, resolutions, and DPI.
     let db_val = unsafe {
         SetDisplayConfig(
@@ -884,11 +938,12 @@ pub fn restore_available_physical_displays_with_primary_impl(
             )
         };
         if db_app == 0 && verify_physical_only_active() {
+            enforce_preferred_primary();
             return true;
         }
     }
 
-    // 2. Fallback when Windows has no saved CCD database entry for this monitor set.
+    // 3. Fallback when Windows has no saved CCD database entry for this monitor set.
     let val = unsafe {
         SetDisplayConfig(
             route.len() as u32,
@@ -909,6 +964,7 @@ pub fn restore_available_physical_displays_with_primary_impl(
             )
         };
         if app == 0 && verify_physical_only_active() {
+            enforce_preferred_primary();
             return true;
         }
     }

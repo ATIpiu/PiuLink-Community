@@ -305,6 +305,13 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     return write_json_response(reader.into_inner(), 200, &body);
                 }
                 if wants_managed_vdd {
+                    // Snapshot clean physical display topology (primary monitor, DPI scales,
+                    // modes, windows) BEFORE enabling MttVDD so PnP arrival cannot pollute
+                    // the recovery baseline recorded by `apply_display_selection`.
+                    crate::display_topology::snapshot_super_screen_recovery_if_missing(
+                        ctx.recovery.as_ref(),
+                        Some(false),
+                    );
                     let _ = crate::stream_admin::virtual_display_enable(host_fp, &request_id, fp);
                     if !has_available_mttvdd_target() {
                         for _ in 0..30 {

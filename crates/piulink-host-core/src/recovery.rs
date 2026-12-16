@@ -170,6 +170,15 @@ impl DisplayRecoveryJournal {
         }
         let bytes = serde_json::to_vec_pretty(&entry)?;
         atomic_write(&self.path, &bytes)?;
+        self.append_diag_line(&format!(
+            "BEGIN super_screen={} virtual={} vdd_init={:?} primary={:?} scales={:?} phys={:?}",
+            entry.super_screen_active,
+            entry.virtual_display_active,
+            entry.vdd_initially_enabled,
+            entry.primary_monitor_path,
+            entry.monitor_scales,
+            entry.physical_displays,
+        ));
         Ok(entry)
     }
 
@@ -197,6 +206,10 @@ impl DisplayRecoveryJournal {
             });
         };
 
+        self.append_diag_line(&format!(
+            "REPAIR_START primary={:?} scales={:?} phys={:?}",
+            entry.primary_monitor_path, entry.monitor_scales, entry.physical_displays,
+        ));
         let (live_restored_windows, physical_restored) =
             crate::display_topology::restore_from_journal_entry(&entry);
         let restored_windows = if live_restored_windows > 0 {
@@ -208,6 +221,10 @@ impl DisplayRecoveryJournal {
         let virtual_display_cleared =
             entry.virtual_display_active || entry.super_screen_active || entry.vdd_initially_enabled == Some(false);
         self.clear()?;
+        self.append_diag_line(&format!(
+            "REPAIR_DONE physical_restored={} restored_windows={}",
+            physical_restored, restored_windows
+        ));
 
         let msg = if physical_restored {
             "Desktop recovery complete (physical display topology and windows restored)."
@@ -221,6 +238,26 @@ impl DisplayRecoveryJournal {
             virtual_display_cleared,
             message: msg.to_string(),
         })
+    }
+
+    fn append_diag_line(&self, line: &str) {
+        let log_path = self.path.with_file_name("display-recovery.log");
+        if let Ok(meta) = fs::metadata(&log_path) {
+            if meta.len() > 64 * 1024 {
+                let _ = fs::remove_file(&log_path);
+            }
+        }
+        let ts = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "[{ts}] {line}");
+        }
     }
 }
 
