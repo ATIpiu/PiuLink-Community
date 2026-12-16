@@ -1,0 +1,139 @@
+import { ComponentContent } from '@kit.ArkUI';
+import { UI } from '../common/UI';
+import { AppColors, AppSizes, AppSpacing } from '../common/Theme';
+
+export class AccessDecision {
+  once: boolean;
+  password: string;
+  constructor(once: boolean, password: string) {
+    this.once = once;
+    this.password = password;
+  }
+}
+
+/** 一次性预填连接密码（由 AddPcPageV2 传入，供 DeviceAccess.authorize 自动消费） */
+let pendingAccessPassword: string = '';
+
+export function setPendingAccessPassword(password: string): void {
+  pendingAccessPassword = password.trim();
+}
+
+export function clearPendingAccessPassword(): void {
+  pendingAccessPassword = '';
+}
+
+class PromptFields {
+  password: string = '';
+  title: string;
+  finish: (answer: AccessDecision | null) => void;
+  constructor(title: string, finish: (answer: AccessDecision | null) => void) {
+    this.title = title;
+    this.finish = finish;
+  }
+}
+
+@Builder
+function AccessPromptView(fields: PromptFields) {
+  Column({ space: 12 }) {
+    Text(fields.title)
+      .fontSize(AppSizes.FontTitle)
+      .fontWeight(FontWeight.Bold)
+      .fontColor(AppColors.TextPrimary)
+      .width('100%')
+
+    Text('输入连接密码可直接授权，或请电脑主人在被控电脑上点击允许。请勿按陌生客服要求远程操作。')
+      .fontSize(AppSizes.FontCaption)
+      .fontColor(AppColors.TextSecondary)
+      .width('100%')
+
+    TextInput({ placeholder: '连接密码（免主机弹窗审批）' })
+      .type(InputType.Password)
+      .maxLength(128)
+      .height(44)
+      .backgroundColor(AppColors.Background)
+      .borderRadius(AppSizes.RadiusLarge)
+      .border({ width: 1, color: AppColors.CardBorder })
+      .fontColor(AppColors.TextPrimary)
+      .caretColor(AppColors.Primary)
+      .onChange((value: string) => {
+        fields.password = value;
+      })
+      .onSubmit(() => {
+        if (fields.password.length > 0) {
+          fields.finish(new AccessDecision(false, fields.password));
+        }
+      })
+
+    Button('使用密码连接')
+      .width('100%')
+      .height(44)
+      .borderRadius(AppSizes.RadiusLarge)
+      .backgroundColor(AppColors.Primary)
+      .fontColor(AppColors.TextOnPrimary)
+      .onClick(() => {
+        if (fields.password.length > 0) {
+          fields.finish(new AccessDecision(false, fields.password));
+        }
+      })
+
+    Button('请求主机弹窗授权')
+      .width('100%')
+      .height(44)
+      .borderRadius(AppSizes.RadiusLarge)
+      .backgroundColor(AppColors.Surface)
+      .fontColor(AppColors.TextPrimary)
+      .border({ width: 1, color: AppColors.CardBorder })
+      .onClick(() => fields.finish(new AccessDecision(true, '')))
+
+    Button('取消')
+      .width('100%')
+      .height(40)
+      .borderRadius(AppSizes.RadiusLarge)
+      .backgroundColor(Color.Transparent)
+      .fontColor(AppColors.TextSecondary)
+      .onClick(() => fields.finish(null))
+  }
+  .padding(AppSpacing.XLarge)
+  .borderRadius(AppSizes.RadiusXLarge)
+  .backgroundColor($r('sys.color.ohos_id_color_dialog_bg'))
+  .width('90%')
+}
+
+export function chooseAccess(title: string): Promise<AccessDecision | null> {
+  if (pendingAccessPassword.length > 0 && !title.startsWith('密码不正确')) {
+    const pwd = pendingAccessPassword;
+    pendingAccessPassword = '';
+    return Promise.resolve(new AccessDecision(false, pwd));
+  }
+  pendingAccessPassword = '';
+  const ui = UI.get();
+  return new Promise<AccessDecision | null>((resolve, reject) => {
+    let closed = false;
+    const fields = new PromptFields(title, (answer: AccessDecision | null) => {
+      if (closed) return;
+      closed = true;
+      fields.password = '';
+      ui.getPromptAction().closeCustomDialog(content).then(() => {
+        content.dispose();
+        resolve(answer);
+      }).catch((error: Error) => {
+        content.dispose();
+        reject(error);
+      });
+    });
+    const content: ComponentContent<PromptFields> = new ComponentContent(ui, wrapBuilder(AccessPromptView), fields);
+    ui.getPromptAction().openCustomDialog(content, {
+      autoCancel: false,
+      onDidDisappear: () => {
+        if (!closed) {
+          closed = true;
+          content.dispose();
+          resolve(null);
+        }
+      }
+    }).catch((error: Error) => {
+      content.dispose();
+      reject(error);
+    });
+  });
+}

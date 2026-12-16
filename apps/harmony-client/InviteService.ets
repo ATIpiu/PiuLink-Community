@@ -1,0 +1,204 @@
+/*
+ * PiuLink for HarmonyOS - Invite Link Parsing & Rendezvous Resolution Service
+ */
+
+import { http } from '@kit.NetworkKit';
+import { parseAddressAndPort } from '../utils/NetHelper';
+import { Logger } from '../common/Logger';
+
+const TAG = 'InviteService';
+const MAX_INVITE_LENGTH = 2048;
+
+const JOIN_2_PART_REGEX =
+  /^https:\/\/([^\s\/?#@\\]+)\/piulink\/join#([0-9a-f]{64})\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+const JOIN_5_PART_REGEX =
+  /^https:\/\/([^\s\/?#@\\]+)\/piulink\/join#([0-9a-f]{64})\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.([0-9a-f]{64})\.([0-9a-f]{64})\.([0-9a-f:.~\[\]]{0,192})$/i;
+
+const PRESENTATION_REGEX =
+  /^https:\/\/([^\s\/?#@\\]+)\/piulink\/web#([0-9a-f]{64})\.([0-9a-f]{64})\.present$/i;
+
+export interface ParsedPiuLinkInvite {
+  raw: string;
+  baseUrl: string;
+  roomId: string;
+  hostUuid: string;
+  hostKey?: string;
+  accessSecret?: string;
+  lanHints: string[];
+  isPresentation: boolean;
+}
+
+interface ResolveV1Response {
+  hostId?: string;
+  addresses?: string[];
+}
+
+export class InviteService {
+  static readonly DEFAULT_SERVERS: string[] = [
+    'https://47.93.41.226:8443/piulink/',
+    'https://atipiu.org:8443/piulink/'
+  ];
+
+  private static validateLanHints(rawHints: string): string[] | null {
+    const hints = rawHints.split('~').filter((h: string) => h.length > 0);
+    if (hints.length > 4) {
+      return null;
+    }
+    for (let i = 0; i < hints.length; i++) {
+      const hint = hints[i];
+      const parsed = parseAddressAndPort(hint);
+      const h = parsed.host;
+      const bracketed = hint.startsWith('[');
+      const explicit = bracketed || h !== hint;
+      if (explicit) {
+        const base = h.includes(':') ? `[${h}]` : h;
+        if (!parsed.port || hint !== `${base}:${parsed.port}`) {
+          return null;
+        }
+      }
+      if (h.includes(':')) {
+        if (!/^f[cd][0-9a-f]{2}:[0-9a-f:]+$/i.test(h)) {
+          return null;
+        }
+      } else {
+        const parts = h.split('.');
+        if (parts.length !== 4) {
+          return null;
+        }
+        const bytes: number[] = [];
+        for (let j = 0; j < parts.length; j++) {
+          const part = parts[j];
+          if (!/^\d{1,3}$/.test(part)) {
+            return null;
+          }
+          const num = Number(part);
+          if (num < 0 || num > 255) {
+            return null;
+          }
+          bytes.push(num);
+        }
+        const isAllowedPrivate =
+          bytes[0] === 10 ||
+          (bytes[0] === 192 && bytes[1] === 168) ||
+          (bytes[0] === 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
+          (bytes[0] === 100 && bytes[1] >= 64 && bytes[1] <= 127);
+        if (!isAllowedPrivate) {
+          return null;
+        }
+      }
+    }
+    return hints;
+  }
+
+  static parseInvite(input: string): ParsedPiuLinkInvite | null {
+    if (!input) {
+      return null;
+    }
+    const text = input.trim();
+    if (!text || text.length > MAX_INVITE_LENGTH || !text.startsWith('https://')) {
+      return null;
+    }
+
+    // 1. Presentation link: /piulink/web#<room>.<key>.present
+    const presentMatch = PRESENTATION_REGEX.exec(text);
+    if (presentMatch) {
+      const authority = presentMatch[1];
+      return {
+        raw: text,
+        baseUrl: `https://${authority}/piulink/`,
+        roomId: presentMatch[2].toLowerCase(),
+        hostUuid: '',
+        hostKey: presentMatch[3].toUpperCase(),
+        lanHints: [],
+        isPresentation: true
+      };
+    }
+
+    // 2. 5-part invite: /piulink/join#<room>.<uuid>.<hostKey>.<accessSecret>.<hints>
+    const fiveMatch = JOIN_5_PART_REGEX.exec(text);
+    if (fiveMatch) {
+      const hints = InviteService.validateLanHints(fiveMatch[6]);
+      if (hints === null) {
+        return null;
+      }
+      const authority = fiveMatch[1];
+      return {
+        raw: text,
+        baseUrl: `https://${authority}/piulink/`,
+        roomId: fiveMatch[2].toLowerCase(),
+        hostUuid: fiveMatch[3].toLowerCase(),
+        hostKey: fiveMatch[4].toUpperCase(),
+        accessSecret: fiveMatch[5].toUpperCase(),
+        lanHints: hints,
+        isPresentation: false
+      };
+    }
+
+    // 3. 2-part invite: /piulink/join#<room>.<uuid>
+    const twoMatch = JOIN_2_PART_REGEX.exec(text);
+    if (twoMatch) {
+      const authority = twoMatch[1];
+      return {
+        raw: text,
+        baseUrl: `https://${authority}/piulink/`,
+        roomId: twoMatch[2].toLowerCase(),
+        hostUuid: twoMatch[3].toLowerCase(),
+        lanHints: [],
+        isPresentation: false
+      };
+    }
+
+    return null;
+  }
+
+  static async resolveV1(invite: ParsedPiuLinkInvite): Promise<string[]> {
+    const client = http.createHttp();
+    try {
+      const response = await client.request(`${invite.baseUrl}v1/resolve`, {
+        method: http.RequestMethod.POST,
+        header: {
+          'Authorization': `Bearer ${invite.roomId}`,
+          'Content-Type': 'application/json'
+        },
+        extraData: '',
+        expectDataType: http.HttpDataType.STRING,
+        usingCache: false,
+        connectTimeout: 5000,
+        readTimeout: 9000
+      });
+      if (response.responseCode === 404) {
+        throw new Error('邀请已关闭或 Host 当前不在线');
+      }
+      if (response.responseCode !== 200) {
+        throw new Error(`邀请服务返回 HTTP ${response.responseCode}`);
+      }
+      const raw = (response.result as string) || '';
+      const data = JSON.parse(raw) as ResolveV1Response;
+      if (invite.hostUuid && (!data.hostId || data.hostId.toLowerCase() !== invite.hostUuid.toLowerCase())) {
+        throw new Error('邀请目标主机标识不匹配');
+      }
+      const list = data.addresses || [];
+      const result: string[] = [];
+      for (let i = 0; i < list.length; i++) {
+        const trimmed = list[i].trim();
+        if (
+          !trimmed ||
+          trimmed === '127.0.0.1' ||
+          trimmed === '::1' ||
+          trimmed.startsWith('169.254.') ||
+          trimmed.startsWith('fe80:')
+        ) {
+          continue;
+        }
+        result.push(trimmed);
+      }
+      return result;
+    } catch (err) {
+      Logger.warn(TAG, `resolveV1 failed: ${(err as Error).message}`);
+      throw err as Error;
+    } finally {
+      client.destroy();
+    }
+  }
+}
