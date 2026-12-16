@@ -18,16 +18,24 @@ impl LinkPacing {
         // bursts do not stretch excessively while keeping WAN/NAT queues from
         // overflowing on large keyframes.
         let wire_ns = wire_bytes as u64 * 8_000_000 / (4 * u64::from(kbps.max(1)));
-        // Never compress large IDR bursts into <=8 ms (which blasts 700+ Mbps
-        // into residential WAN uplinks); only bound pathological multi-frame
-        // stalls to at most max(3 frame periods, 50 ms).
+        // On WAN / lower bitrates, never compress large IDR bursts into <=8 ms
+        // (which blasts 700+ Mbps into residential uplinks); bound pathological
+        // stalls to max(3 frame periods, 50 ms). On high-rate LAN links
+        // (>= 30 Mbps), tighten max_spread_ns to one frame period so 120fps
+        // IDRs do not stall the transmit queue for 50 ms.
         let frame_period_ns = 1_000_000_000 / u64::from(fps.max(1));
-        let max_spread_ns = (frame_period_ns * 3).max(50_000_000);
+        let max_spread_ns = if kbps >= 30_000 {
+            frame_period_ns
+        } else {
+            (frame_period_ns * 3).max(50_000_000)
+        };
         let interval_ns = wire_ns.min(max_spread_ns / u64::from(shards.max(1))).max(1);
+        // Keep WAN micro-bursts <= 8 packets (~11 KB) for shallow Wi-Fi/NAT
+        // queues, while allowing up to 32 packets on high-rate LAN pacing
+        // (interval < 50 us) so timer waits stay near >= 0.5 ms.
+        let max_batch = if interval_ns < 50_000 { 32 } else { 8 };
         Self {
-            // Cap micro-bursts to <= 0.5 ms and <= 8 packets (~11 KB) so shallow
-            // Wi-Fi AP and P2P NAT queues are not overflowed by back-to-back USO bursts.
-            batch_size: (500_000 / interval_ns).clamp(1, 8) as usize,
+            batch_size: (500_000 / interval_ns).clamp(1, max_batch) as usize,
             interval: Duration::from_nanos(interval_ns),
         }
     }
@@ -39,18 +47,26 @@ mod pacing_tests {
 
     #[test]
     fn spaces_ordinary_frames_and_bounds_keyframe_delay() {
+        // High-rate LAN normal frame uses larger batches (>= 0.5ms pacing interval) up to 32.
         let normal = LinkPacing::new(1400, 100, 75_000, 60);
         assert_eq!(normal.interval.as_nanos(), 37_333);
-        assert_eq!(normal.batch_size, 8);
-        let keyframe = LinkPacing::new(1400, 800, 75_000, 60);
-        assert_eq!(keyframe.interval.as_nanos(), 37_333);
-        assert!(keyframe.interval * 800 <= Duration::from_millis(50));
-        assert!(keyframe.interval * 800 >= Duration::from_millis(25));
-        assert!(keyframe.batch_size <= 8);
+        assert_eq!(normal.batch_size, 13);
+        assert!(normal.interval * normal.batch_size as u32 >= Duration::from_micros(450));
+
+        // High-rate LAN 60fps & 120fps IDRs stay bounded within one frame period (no 50ms stall).
+        let lan_idr_60 = LinkPacing::new(1400, 800, 75_000, 60);
+        assert!(lan_idr_60.interval * 800 <= Duration::from_nanos(1_000_000_000 / 60));
+        assert!(lan_idr_60.batch_size > 8 && lan_idr_60.batch_size <= 32);
+
+        let lan_idr_120 = LinkPacing::new(1400, 800, 75_000, 120);
+        assert!(lan_idr_120.interval * 800 <= Duration::from_nanos(1_000_000_000 / 120));
+        assert_eq!(lan_idr_120.batch_size, 32);
+
         // 500-shard IDR at 15 Mbps WAN must not blast into <=8 ms (~700 Mbps).
         let wan_idr = LinkPacing::new(1072, 500, 15_000, 60);
         assert!(wan_idr.interval * 500 >= Duration::from_millis(45));
         assert!(wan_idr.interval * 500 <= Duration::from_millis(50));
+        assert!(wan_idr.batch_size <= 8);
         assert_eq!(LinkPacing::new(1400, 1, 1000, 30).batch_size, 1);
     }
 

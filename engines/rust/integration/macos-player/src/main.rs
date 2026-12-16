@@ -3,7 +3,7 @@ use piulink_client_engine::{
     session::{self, StartParams},
 };
 use piulink_macos_player::{
-    bridge::{is_retryable_error, MacPlatformBridge},
+    bridge::{is_retryable_error, is_retryable_termination, MacPlatformBridge},
     config::{parse_cli_args, CliAction, PlayerConfig},
     gamestream::{
         authorize_device_access, fetch_app_list, negotiate_stream_session, quit_remote_app,
@@ -108,6 +108,44 @@ fn current_rtt_ms() -> i32 {
     }
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_virtual_overlay_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    match trimmed.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let octets = v4.octets();
+            // Tailscale / CGNAT (100.64.0.0/10) and Clash/Surge TUN (198.18.0.0/15)
+            (octets[0] == 100 && (octets[1] & 0xC0) == 64)
+                || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+        }
+        _ => false,
+    }
+}
+
+fn resolve_packet_size(cfg: &PlayerConfig) -> i32 {
+    let target = cfg.target_host();
+    if is_loopback_host(&target) {
+        return cfg.packet_size.map_or(1024, |ps| ps.clamp(256, 1024));
+    }
+    if let Some(ps) = cfg.packet_size {
+        return ps;
+    }
+    if cfg.streaming_remotely != 0 || is_virtual_overlay_host(&target) {
+        1024
+    } else {
+        1392
+    }
+}
+
 fn build_start_params(cfg: &PlayerConfig) -> StartParams {
     StartParams {
         address: cfg.target_host(),
@@ -121,7 +159,7 @@ fn build_start_params(cfg: &PlayerConfig) -> StartParams {
         height: cfg.height as i32,
         fps: cfg.fps as i32,
         bitrate_kbps: cfg.bitrate_kbps as i32,
-        packet_size: cfg.packet_size.unwrap_or(1392),
+        packet_size: resolve_packet_size(cfg),
         streaming_remotely: cfg.streaming_remotely,
         audio_configuration: cfg.audio_configuration(),
         supported_video_formats: cfg.supported_video_formats(),
@@ -234,7 +272,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         if let Some(code) = bridge.terminated_code() {
             if code != 0 {
                 eprintln!("PiuLinkStream: session terminated with code {code}");
-                exit_code = if is_retryable_error(code) {
+                exit_code = if is_retryable_termination(code) {
                     ExitCode::from(10)
                 } else {
                     ExitCode::FAILURE
@@ -624,5 +662,35 @@ fn main() -> ExitCode {
             eprintln!("PiuLinkStream: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_packet_size_uses_1024_for_loopback_overlay_and_remote() {
+        let mut cfg = PlayerConfig::default();
+        cfg.peer_address = Some("127.0.0.1".into());
+        assert_eq!(resolve_packet_size(&cfg), 1024);
+
+        cfg.peer_address = Some("127.42.10.9".into());
+        cfg.packet_size = Some(1392);
+        assert_eq!(resolve_packet_size(&cfg), 1024);
+
+        cfg.peer_address = Some("::1".into());
+        cfg.packet_size = None;
+        assert_eq!(resolve_packet_size(&cfg), 1024);
+
+        cfg.peer_address = Some("100.64.12.3".into());
+        assert_eq!(resolve_packet_size(&cfg), 1024);
+
+        cfg.peer_address = Some("192.168.1.50".into());
+        cfg.streaming_remotely = 0;
+        assert_eq!(resolve_packet_size(&cfg), 1392);
+
+        cfg.streaming_remotely = 1;
+        assert_eq!(resolve_packet_size(&cfg), 1024);
     }
 }

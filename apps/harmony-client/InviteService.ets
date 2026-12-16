@@ -47,6 +47,101 @@ export class InviteService {
     'https://atipiu.org:8443/piulink/'
   ];
 
+  private static normalizeServerBase(baseUrl: string): string {
+    const trimmed = (baseUrl || '').trim();
+    if (!trimmed) {
+      return '';
+    }
+    return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+  }
+
+  static buildResolveServers(baseUrl: string): string[] {
+    const primary = InviteService.normalizeServerBase(baseUrl);
+    const result: string[] = [];
+    if (primary) {
+      result.push(primary);
+    }
+    const lower = primary.toLowerCase();
+    const isKnownDefault =
+      lower === 'https://47.93.41.226:8443/piulink/' ||
+      lower === 'https://atipiu.org:8443/piulink/' ||
+      lower === 'https://piulink.atipiu.org:8443/piulink/';
+    if (isKnownDefault || result.length === 0) {
+      for (let i = 0; i < InviteService.DEFAULT_SERVERS.length; i++) {
+        const candidate = InviteService.DEFAULT_SERVERS[i];
+        if (!result.includes(candidate)) {
+          result.push(candidate);
+        }
+      }
+    }
+    return result;
+  }
+
+  static isTlsFailure(err: Error): boolean {
+    const msg = (err.message || '').toLowerCase();
+    if (
+      msg.includes('timeout') ||
+      msg.includes('超时') ||
+      msg.includes('eof') ||
+      msg.includes('reset') ||
+      msg.includes('refused') ||
+      msg.includes('dns') ||
+      msg.includes('host not found') ||
+      msg.includes('unreachable')
+    ) {
+      return false;
+    }
+    return msg.includes('tls') || msg.includes('ssl') || msg.includes('cert') || msg.includes('handshake');
+  }
+
+  static isTransientFailure(err: Error): boolean {
+    const msg = (err.message || '').toLowerCase();
+    return (
+      msg.includes('timeout') ||
+      msg.includes('超时') ||
+      msg.includes('eof') ||
+      msg.includes('reset') ||
+      msg.includes('refused') ||
+      msg.includes('dns') ||
+      msg.includes('host not found') ||
+      msg.includes('unreachable') ||
+      msg.includes('http 500') ||
+      msg.includes('http 502') ||
+      msg.includes('http 503') ||
+      msg.includes('http 504')
+    );
+  }
+
+  static isOfflineFailure(err: Error): boolean {
+    const msg = (err.message || '').toLowerCase();
+    return msg.includes('不在线') || msg.includes('404') || msg.includes('offline');
+  }
+
+  /**
+   * Align with Android HostInvite.selectPreferredFailure:
+   * offline (404) > transient network/5xx > non-TLS > TLS.
+   * Prevents a TLS failure on atipiu.org:8443 from masking a more actionable failure from 47.93.41.226:8443.
+   */
+  static selectPreferredFailure(failures: Error[]): Error | null {
+    let offline: Error | null = null;
+    let transientFailure: Error | null = null;
+    let nonTlsFailure: Error | null = null;
+    let firstFailure: Error | null = null;
+    for (let i = 0; i < failures.length; i++) {
+      const err = failures[i];
+      if (!err) continue;
+      if (!firstFailure) firstFailure = err;
+      if (!offline && InviteService.isOfflineFailure(err)) {
+        offline = err;
+      } else if (!transientFailure && InviteService.isTransientFailure(err)) {
+        transientFailure = err;
+      } else if (!nonTlsFailure && !InviteService.isTlsFailure(err)) {
+        nonTlsFailure = err;
+      }
+    }
+    return offline || transientFailure || nonTlsFailure || firstFailure;
+  }
+
   private static validateLanHints(rawHints: string): string[] | null {
     const hints = rawHints.split('~').filter((h: string) => h.length > 0);
     if (hints.length > 4) {
@@ -159,10 +254,10 @@ export class InviteService {
     return null;
   }
 
-  static async resolveV1(invite: ParsedPiuLinkInvite): Promise<string[]> {
+  private static async resolveV1FromServer(serverBase: string, invite: ParsedPiuLinkInvite): Promise<string[]> {
     const client = http.createHttp();
     try {
-      const response = await client.request(`${invite.baseUrl}v1/resolve`, {
+      const response = await client.request(`${serverBase}v1/resolve`, {
         method: http.RequestMethod.POST,
         header: {
           'Authorization': `Bearer ${invite.roomId}`,
@@ -201,12 +296,26 @@ export class InviteService {
         result.push(trimmed);
       }
       return result;
-    } catch (err) {
-      Logger.warn(TAG, `resolveV1 failed: ${(err as Error).message}`);
-      throw err as Error;
     } finally {
       client.destroy();
     }
+  }
+
+  static async resolveV1(invite: ParsedPiuLinkInvite): Promise<string[]> {
+    const servers = InviteService.buildResolveServers(invite.baseUrl);
+    const failures: Error[] = [];
+    for (let i = 0; i < servers.length; i++) {
+      const serverBase = servers[i];
+      try {
+        return await InviteService.resolveV1FromServer(serverBase, invite);
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        Logger.warn(TAG, `resolveV1 failed on ${serverBase}: ${error.message}`);
+        failures.push(error);
+      }
+    }
+    const preferred = InviteService.selectPreferredFailure(failures);
+    throw preferred || new Error('邀请服务不可用');
   }
 
   static startP2pTunnel(inviteUrl: string, localHttpPort?: number): P2pTunnelSession | null {

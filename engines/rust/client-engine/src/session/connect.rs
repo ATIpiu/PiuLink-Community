@@ -74,6 +74,9 @@ fn resolve_peer_addrs(host: &str) -> io::Result<Vec<SocketAddr>> {
     Ok(addrs)
 }
 
+pub(super) const MEDIA_UDP_RCVBUF_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MEDIA_UDP_READ_TIMEOUT: Duration = Duration::from_millis(25);
+
 fn open_media_udp(channel: &Channel, network_handle: u64) -> io::Result<UdpSocket> {
     let domain = if channel.peer.is_ipv4() {
         Domain::IPV4
@@ -82,7 +85,7 @@ fn open_media_udp(channel: &Channel, network_handle: u64) -> io::Result<UdpSocke
     };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     let _ = crate::bind_socket_to_network(&sock, network_handle);
-    let _ = sock.set_recv_buffer_size(1024 * 1024);
+    let _ = sock.set_recv_buffer_size(MEDIA_UDP_RCVBUF_BYTES);
     let bind_addr = if channel.peer.is_ipv4() {
         SocketAddr::from(([0, 0, 0, 0], 0))
     } else {
@@ -91,7 +94,7 @@ fn open_media_udp(channel: &Channel, network_handle: u64) -> io::Result<UdpSocke
     sock.bind(&bind_addr.into())?;
     sock.connect(&channel.peer.into())?;
     let udp: UdpSocket = sock.into();
-    udp.set_read_timeout(Some(Duration::from_millis(25)))?;
+    udp.set_read_timeout(Some(MEDIA_UDP_READ_TIMEOUT))?;
     Ok(udp)
 }
 

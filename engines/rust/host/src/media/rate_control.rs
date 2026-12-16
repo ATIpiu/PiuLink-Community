@@ -37,11 +37,7 @@ impl RateControl {
             }
             Some(Extension::HostScreenOff(off)) => {
                 let ok = self.screen_blanker.set_enabled(off);
-                let ack = if ok {
-                    if off { 2 } else { 1 }
-                } else {
-                    0
-                };
+                let ack = crate::display_power::screen_off_ack(off, ok);
                 self.reply(operation, ack, endpoint, key)?;
                 eprintln!("Host screen off request: off={off}, acknowledgement={ack}");
             }

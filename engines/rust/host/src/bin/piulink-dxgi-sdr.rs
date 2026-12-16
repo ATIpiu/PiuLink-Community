@@ -372,6 +372,7 @@ fn stream_gdi(desktop: &mut gdi::Desktop, period: Duration, cursor: Arc<AtomicBo
     let stdout_lock = std::io::stdout().lock();
     let raw_out = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(stdout_lock.as_raw_handle()) });
     let mut out = BufWriter::with_capacity(256 * 1024, &*raw_out);
+    let timer = windows_timer::Timer::open().context("creating GDI frame pacing timer")?;
     let mut due = Instant::now();
     loop {
         out.write_all(desktop.frame(cursor.load(Ordering::Relaxed))?)?;
@@ -381,6 +382,6 @@ fn stream_gdi(desktop: &mut gdi::Desktop, period: Duration, cursor: Arc<AtomicBo
         if now >= due + period {
             due = now;
         }
-        std::thread::sleep(due.saturating_duration_since(now));
+        timer.wait_until(due)?;
     }
 }

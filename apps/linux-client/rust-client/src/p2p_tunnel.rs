@@ -246,9 +246,10 @@ pub fn resolve_presence_concurrent(
             Err(_) => break,
         }
     }
+    let ordered = prioritize_rendezvous_errors(errors);
     bail!(
         "all rendezvous servers failed v1/resolve: {}",
-        errors.join("; ")
+        ordered.join("; ")
     )
 }
 
@@ -280,9 +281,10 @@ fn race_identity(candidates: &[String], room: &str) -> Result<(String, PeerInfo)
             Err(_) => break,
         }
     }
+    let ordered = prioritize_rendezvous_errors(errors);
     bail!(
         "all rendezvous servers failed v2/identity: {}",
-        errors.join("; ")
+        ordered.join("; ")
     )
 }
 
@@ -347,7 +349,44 @@ fn open_p2p_lease_concurrent(
             }
         }
     }
-    bail!("all rendezvous servers failed v2/open: {}", errors.join("; "))
+    let ordered = prioritize_rendezvous_errors(errors);
+    bail!("all rendezvous servers failed v2/open: {}", ordered.join("; "))
+}
+
+fn rendezvous_error_priority(msg: &str) -> u8 {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("(403)") || lower.contains("http 403") {
+        return 0;
+    }
+    if lower.contains("(404)") || lower.contains("http 404") || lower.contains("host offline") {
+        return 1;
+    }
+    if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("cert ")
+        || lower.contains("notvalidforname")
+        || lower.contains("unknownissuer")
+    {
+        return 4;
+    }
+    if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("http 5")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("dns")
+    {
+        return 2;
+    }
+    3
+}
+
+/// Orders concurrent rendezvous failures so authoritative 403/404/offline or transient network
+/// errors always precede secondary TLS certificate mismatch errors (e.g. `atipiu.org:8443`).
+pub(crate) fn prioritize_rendezvous_errors(mut errors: Vec<String>) -> Vec<String> {
+    errors.sort_by_key(|msg| rendezvous_error_priority(msg));
+    errors
 }
 
 /// Establishes a live P2P tunnel (ICE + QUIC/RawUDP) by racing `[invite.service_base] + configured_servers`
@@ -406,4 +445,28 @@ pub fn connect_p2p_invite(
     identity: &ClientIdentity,
 ) -> Result<P2pTunnelHandle> {
     connect_p2p_invite_with_servers(invite, identity, &default_rendezvous_servers())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_failure_does_not_mask_404_or_403_from_primary() {
+        let ordered = prioritize_rendezvous_errors(vec![
+            "rendezvous v2/identity request failed: tls: invalid certificate (NotValidForName)".into(),
+            "invite is closed, expired, or host offline (404)".into(),
+        ]);
+        assert!(ordered[0].contains("(404)"));
+        assert!(ordered[1].contains("tls"));
+
+        let ordered_403 = prioritize_rendezvous_errors(vec![
+            "rendezvous v2/identity request failed: certificate unknown".into(),
+            "rendezvous v2/identity request failed: connection timed out".into(),
+            "host public direct access is disabled (403)".into(),
+        ]);
+        assert!(ordered_403[0].contains("(403)"));
+        assert!(ordered_403[1].contains("timed out"));
+        assert!(ordered_403[2].contains("certificate"));
+    }
 }

@@ -116,12 +116,16 @@ public final class ComputerSsh {
         return new String(bytes.toByteArray(), StandardCharsets.UTF_8);
     }
 
-    private static String resolveHostAddress(ComputerDetails computer) {
+    static String resolveHostAddress(ComputerDetails computer) {
         if (computer == null) return null;
-        ComputerDetails.AddressTuple tuple = computer.activeAddress != null ? computer.activeAddress :
-                computer.manualAddress != null ? computer.manualAddress :
-                computer.localAddress != null ? computer.localAddress : computer.remoteAddress;
-        return tuple == null ? null : tuple.address;
+        for (ComputerDetails.AddressTuple tuple : new ComputerDetails.AddressTuple[] {
+                computer.activeAddress, computer.manualAddress,
+                computer.localAddress, computer.remoteAddress, computer.ipv6Address }) {
+            if (tuple != null && tuple.address != null && !tuple.address.isEmpty()) {
+                return tuple.address;
+            }
+        }
+        return null;
     }
 
     public static void openSsh(Activity activity, ComputerDetails computer, boolean configure) {

@@ -1,0 +1,174 @@
+diff --git a/entry/src/main/ets/service/streaming/StreamLifecycleManager.ets b/entry/src/main/ets/service/streaming/StreamLifecycleManager.ets
+index 39afaf5..eda6496 100644
+--- a/entry/src/main/ets/service/streaming/StreamLifecycleManager.ets
++++ b/entry/src/main/ets/service/streaming/StreamLifecycleManager.ets
+@@ -67,6 +67,13 @@ export class StreamLifecycleManager {
+   /** 后台期间收到的连接终止错误码（延迟到前台处理） */
+   private pendingTerminationErrorCode: number | null = null;
+ 
++  // ── 自动重连策略（对齐 Android P2pReconnectPolicy 阶梯退避） ──
++  private static readonly RECONNECT_BACKOFF_MS: number[] = [1500, 3000, 6000, 10000];
++  private static readonly RECONNECT_STABLE_RESET_MS: number = 15000;
++  private reconnectAttempts: number = 0;
++  private reconnectTimer: number | null = null;
++  private reconnectResetTimer: number | null = null;
++
+   // ── 屏幕方向变化监听相关 ──
+   private displayChangeCallback: ((displayId: number) => void) | null = null;
+   private lastDisplayOrientation: boolean | null = null; // null=未初始化, true=横屏, false=竖屏
+@@ -442,6 +449,54 @@ export class StreamLifecycleManager {
+     });
+   }
+ 
++  static isRetryableTerminationError(errorCode: number): boolean {
++    switch (errorCode) {
++      case -1:
++      case -100:
++      case -101:
++      case -105:
++      case -106:
++      case -408:
++      case -410:
++      case -411:
++      case -501:
++      case -508:
++        return true;
++      default:
++        return false;
++    }
++  }
++
++  static getReconnectDelayMs(priorAttempts: number): number {
++    if (priorAttempts <= 0) {
++      return StreamLifecycleManager.RECONNECT_BACKOFF_MS[0];
++    }
++    const maxIdx = StreamLifecycleManager.RECONNECT_BACKOFF_MS.length - 1;
++    return StreamLifecycleManager.RECONNECT_BACKOFF_MS[Math.min(priorAttempts, maxIdx)];
++  }
++
++  markStreamConnected(): void {
++    if (this.reconnectResetTimer !== null) {
++      clearTimeout(this.reconnectResetTimer);
++      this.reconnectResetTimer = null;
++    }
++    this.reconnectResetTimer = setTimeout(() => {
++      this.reconnectResetTimer = null;
++      this.reconnectAttempts = 0;
++    }, StreamLifecycleManager.RECONNECT_STABLE_RESET_MS);
++  }
++
++  cancelPendingReconnect(): void {
++    if (this.reconnectTimer !== null) {
++      clearTimeout(this.reconnectTimer);
++      this.reconnectTimer = null;
++    }
++    if (this.reconnectResetTimer !== null) {
++      clearTimeout(this.reconnectResetTimer);
++      this.reconnectResetTimer = null;
++    }
++  }
++
+   // ==================== 连接终止 ====================
+ 
+   /**
+@@ -475,15 +530,39 @@ export class StreamLifecycleManager {
+     // 应用在后台时连接断开：延迟处理，等回到前台时尝试重连
+     if (this.wasInBackground) {
+       Logger.info('StreamLifecycleManager', `[StreamPage] 后台期间连接断开，延迟处理 (errorCode=${errorCode})`);
++      this.cancelPendingReconnect();
+       this.pendingTerminationErrorCode = errorCode;
+       return;
+     }
+ 
+     if (errorCode === ML_ERROR_GRACEFUL_TERMINATION) {
+       // 服务器正常关闭（用户在服务器端退出游戏），stopStreaming 内部会显示延迟统计
++      this.cancelPendingReconnect();
+       this.callbacks?.stopStreaming();
++    } else if (
++      StreamLifecycleManager.isRetryableTerminationError(errorCode) &&
++      this.reconnectAttempts < StreamLifecycleManager.RECONNECT_BACKOFF_MS.length
++    ) {
++      const attempt = this.reconnectAttempts;
++      const delayMs = StreamLifecycleManager.getReconnectDelayMs(attempt);
++      this.reconnectAttempts = attempt + 1;
++      this.cancelPendingReconnect();
++      Logger.warn(
++        'StreamLifecycleManager',
++        `[StreamPage] 瞬时断连 (errorCode=${errorCode})，将在 ${delayMs}ms 后执行第 ${this.reconnectAttempts} 次自动重连`
++      );
++      ToastQueue.show({ message: `连接波动，正在尝试第 ${this.reconnectAttempts} 次自动重连...` });
++      this.reconnectTimer = setTimeout(() => {
++        this.reconnectTimer = null;
++        if (this.wasInBackground) {
++          this.pendingTerminationErrorCode = errorCode;
++          return;
++        }
++        this.callbacks?.reconnectStreaming();
++      }, delayMs);
+     } else if (this.disableWarnings) {
+       // 禁用警告：不弹出错误对话框，直接停止串流
++      this.cancelPendingReconnect();
+       this.callbacks?.stopStreaming();
+     } else {
+       // 连接异常终止，进行端口诊断并显示错误信息
+diff --git a/entry/src/main/ets/service/streaming/StreamingSession.ets b/entry/src/main/ets/service/streaming/StreamingSession.ets
+index 3be936e..bd07155 100644
+--- a/entry/src/main/ets/service/streaming/StreamingSession.ets
++++ b/entry/src/main/ets/service/streaming/StreamingSession.ets
+@@ -13,7 +13,7 @@ import { KeyboardMappingSession, loadKeyMappings } from '../KeyMappings';
+ import { StreamConfig, HdrMode, getSurroundAudioInfo } from '../../model/StreamConfig';
+ import { InputEvent, InputType, ControllerButtonEvent, ControllerAxisEvent, ControllerButton } from '../../model/InputEvent';
+ import { ComputerManager } from '../ComputerManager';
+-import { ComputerInfo, selectBestAddress } from '../../model/ComputerInfo';
++import { ComputerInfo, isLoopbackAddress, selectBestAddress } from '../../model/ComputerInfo';
+ import {
+   NvHttp,
+   DisplayScaleOptions,
+@@ -1843,6 +1843,13 @@ export class StreamingSession implements Ds5TouchpadInputSink {
+       screenCombinationMode: this.config.screenCombinationMode,
+     };
+ 
++    const isLaunchRejected403 = (error: Object | Error | null | undefined): boolean => {
++      const msg = error instanceof Error ? error.message : String(error ?? '');
++      return /\b403\b|forbidden/i.test(msg);
++    };
++    const launchRejected403Message =
++      '电脑拒绝了本次串流请求（HTTP 403）。可能是电脑未解锁、刚重启，或该设备授权已失效。请在电脑端解锁并在 PiuLink 被控端确认授权后重试，必要时重新配对。';
++
+     try {
+       if (cachedCurrentGame !== 0) {
+         if (cachedCurrentGame === this.appId) {
+@@ -1853,6 +1860,9 @@ export class StreamingSession implements Ds5TouchpadInputSink {
+             return;
+           } catch (resumeErr) {
+             if (this.userInitiatedStop) return;
++            if (isLaunchRejected403(resumeErr as Error)) {
++              throw new Error(launchRejected403Message);
++            }
+             Logger.warn('StreamingSession', `恢复失败: ${(resumeErr as Error).message}，尝试重新启动...`);
+           }
+         }
+@@ -1868,6 +1878,12 @@ export class StreamingSession implements Ds5TouchpadInputSink {
+       this.rtspSessionUrl = await this.nvHttp.launchApp(this.appId, launchConfig);
+       Logger.info('StreamingSession', `应用启动成功, sessionUrl=${this.rtspSessionUrl}`);
+     } catch (err) {
++      if (err instanceof Error && err.message === launchRejected403Message) {
++        throw err;
++      }
++      if (isLaunchRejected403(err as Error)) {
++        throw new Error(launchRejected403Message);
++      }
+       throw new Error(`启动应用失败: ${(err as Error).message}`);
+     }
+   }
+@@ -1968,7 +1984,9 @@ export class StreamingSession implements Ds5TouchpadInputSink {
+           this.serverCodecModeSupport,
+           this.config!.width, this.config!.height, this.config!.fps,
+           this.config!.bitrate,
+-          1392, // packetSize (will be capped by moonlight-common-c for remote)
++          // Loopback targets (e.g., local P2P tunnel on 127.0.0.1 / ::1) traverse WAN QUIC/ICE MTU,
++          // so use 1024-byte video packets to avoid fragmentation and packet loss.
++          isLoopbackAddress(address) ? 1024 : 1392,
+           2,    // streamingRemotely: STREAM_CFG_AUTO - let moonlight-common-c auto-detect
+           this.config!.audioConfig,
+           supportedVideoFormats,

@@ -416,7 +416,10 @@ pub(super) fn launch_birthday_side(
         let Some(ref iface) = probe.v4_iface else {
             return;
         };
-        let n_socks = spray_sockets.min(if is_sim { 64 } else { 48 }).max(32);
+        let n_socks = spray_sockets.min(if is_sim { 64 } else { 48 });
+        if n_socks == 0 {
+            return;
+        }
         let ports_per_sock: usize = 64;
         let sockets = factory.bind_ephemeral_v4_many(iface.ip, n_socks, iface.if_index);
         let mut hard_entries = Vec::with_capacity(sockets.len());
@@ -545,36 +548,18 @@ pub(super) fn launch_birthday_side(
         let Some(ref iface) = probe.v4_iface else {
             return;
         };
-        let n = if local_sym && remote_sym {
-            if !local_easy && remote_easy {
-                if is_sim { 64 } else { spray_sockets.min(96) }
-            } else {
-                (spray_sockets / 2).max(64)
-            }
-        } else {
-            spray_sockets
-        };
-        let target_addrs: Vec<SocketAddr> = if remote_easy {
-            let anchor = target.port() as i32;
-            let delta = (remote_nat.v4_delta.unsigned_abs() as i32).clamp(1, 64);
-            let count = 192i32;
-            let mut addrs = Vec::with_capacity(count as usize);
-            for k in 0..count {
-                let p = match remote_nat.v4_kind {
-                    NatKind::SymEasyDec => anchor - k * delta,
-                    _ => anchor + k * delta,
-                };
-                if (1024..=65535).contains(&p) {
-                    addrs.push(SocketAddr::new(target.ip(), p as u16));
-                }
-            }
-            addrs
-        } else {
-            peer_srflx_list
-        };
-        if target_addrs.is_empty() {
+        let n = compute_hard_socket_count(
+            spray_sockets,
+            local_sym,
+            remote_sym,
+            local_easy,
+            remote_easy,
+            is_sim,
+        );
+        if n == 0 {
             return;
         }
+        let target_addrs = build_hard_target_addrs(target, peer_srflx_list, remote_nat);
         let sockets = factory.bind_ephemeral_v4_many(iface.ip, n, iface.if_index);
         let mut hard_entries = Vec::with_capacity(sockets.len());
         for s in sockets {
@@ -848,7 +833,71 @@ pub(super) fn build_birthday_spray_ports(
             ports.push(port);
         }
     }
+    if ports.is_empty() {
+        ports.push(anchor_port.max(1024));
+    }
     ports
+}
+
+/// Computes the ephemeral socket count for the multi-socket ("hard") side of an
+/// asymmetric birthday punch, strictly enforcing `spray_sockets` as the upper
+/// bound so mobile/macOS FD budgets (e.g. 64 under default RLIMIT_NOFILE=256)
+/// are never exceeded.
+pub(super) fn compute_hard_socket_count(
+    spray_sockets: usize,
+    local_sym: bool,
+    remote_sym: bool,
+    local_easy: bool,
+    remote_easy: bool,
+    is_sim: bool,
+) -> usize {
+    if spray_sockets == 0 {
+        return 0;
+    }
+    let desired = if local_sym && remote_sym {
+        if !local_easy && remote_easy {
+            if is_sim { 64 } else { 96 }
+        } else {
+            (spray_sockets / 2).max(1)
+        }
+    } else {
+        spray_sockets
+    };
+    desired.min(spray_sockets)
+}
+
+/// Builds the non-empty target address list for the hard side of an asymmetric
+/// birthday punch. When the remote NAT is `SymEasy*` and all predicted ports
+/// fall outside `1024..=65535` (for example `SymEasyDec` from a privileged
+/// anchor port), falls back to `[target]` so callers never receive an empty list.
+pub(super) fn build_hard_target_addrs(
+    target: SocketAddr,
+    peer_srflx_list: Vec<SocketAddr>,
+    remote_nat: &NatProfile,
+) -> Vec<SocketAddr> {
+    if remote_nat.v4_kind.is_easy_sym() {
+        let anchor = target.port() as i32;
+        let delta = (remote_nat.v4_delta.unsigned_abs() as i32).clamp(1, 64);
+        let count = 192i32;
+        let mut addrs = Vec::with_capacity(count as usize);
+        for k in 0..count {
+            let p = match remote_nat.v4_kind {
+                NatKind::SymEasyDec => anchor - k * delta,
+                _ => anchor + k * delta,
+            };
+            if (1024..=65535).contains(&p) {
+                addrs.push(SocketAddr::new(target.ip(), p as u16));
+            }
+        }
+        if addrs.is_empty() {
+            addrs.push(target);
+        }
+        addrs
+    } else if peer_srflx_list.is_empty() {
+        vec![target]
+    } else {
+        peer_srflx_list
+    }
 }
 
 pub fn stratified_random_ports(hint: PortPoolHint, count: usize) -> Vec<u16> {
@@ -878,4 +927,58 @@ pub fn stratified_random_ports(hint: PortPoolHint, count: usize) -> Vec<u16> {
         }
     }
     chosen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn sample_nat(kind: NatKind, delta: i16) -> NatProfile {
+        NatProfile {
+            v4_kind: kind,
+            v4_delta: delta,
+            v4_port_hint: PortPoolHint::High32k,
+            v6_reachable: false,
+            upnp_mapped: false,
+            v4_anchor: None,
+        }
+    }
+
+    #[test]
+    fn hard_socket_count_respects_mobile_macos_budget() {
+        // Mobile / macOS budget = 64: must never exceed 64 in any branch.
+        assert_eq!(compute_hard_socket_count(64, true, true, false, true, false), 64);
+        assert_eq!(compute_hard_socket_count(64, true, true, false, true, true), 64);
+        assert_eq!(compute_hard_socket_count(64, true, true, false, false, false), 32);
+        assert_eq!(compute_hard_socket_count(64, true, false, false, false, false), 64);
+
+        // Tight custom budget = 24: must never exceed 24 even in sim or sym-sym.
+        assert_eq!(compute_hard_socket_count(24, true, true, false, true, true), 24);
+        assert_eq!(compute_hard_socket_count(24, true, true, false, false, false), 12);
+        assert_eq!(compute_hard_socket_count(0, true, true, false, true, false), 0);
+
+        // Desktop budget = 128: caps SymHard->SymEasy at 96 (64 in sim) and halves sym-sym to 64.
+        assert_eq!(compute_hard_socket_count(128, true, true, false, true, false), 96);
+        assert_eq!(compute_hard_socket_count(128, true, true, false, true, true), 64);
+        assert_eq!(compute_hard_socket_count(128, true, true, false, false, false), 64);
+    }
+
+    #[test]
+    fn hard_target_addrs_is_never_empty_on_out_of_range_easy_sym() {
+        let low_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 500);
+        let dec_nat = sample_nat(NatKind::SymEasyDec, 4);
+        let addrs = build_hard_target_addrs(low_target, vec![low_target], &dec_nat);
+        assert_eq!(addrs, vec![low_target]);
+
+        let high_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 65535);
+        let inc_nat = sample_nat(NatKind::SymEasyInc, 10);
+        let addrs = build_hard_target_addrs(high_target, vec![high_target], &inc_nat);
+        assert_eq!(addrs, vec![high_target]);
+
+        // Non-easy fallback with empty peer_srflx_list still guarantees non-empty.
+        let cone_nat = sample_nat(NatKind::Cone, 0);
+        let addrs = build_hard_target_addrs(low_target, Vec::new(), &cone_nat);
+        assert_eq!(addrs, vec![low_target]);
+    }
 }

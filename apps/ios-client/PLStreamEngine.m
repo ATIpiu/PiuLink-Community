@@ -237,13 +237,23 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
         .ar_play_sample = audioPlay,
     };
     const uint8_t *iv = (const uint8_t *)config->remoteInputAesIv;
+    int resolvedPacketSize = config->packetSize;
+    if (server->address &&
+        (strncmp(server->address, "127.", 4) == 0 ||
+         strcmp(server->address, "::1") == 0 ||
+         strcmp(server->address, "[::1]") == 0 ||
+         strcasecmp(server->address, "localhost") == 0)) {
+        if (resolvedPacketSize <= 0 || resolvedPacketSize > 1024) {
+            resolvedPacketSize = 1024;
+        }
+    }
     PlClientStartConfig params = {
         .address = server->address,
         .app_version = server->serverInfoAppVersion,
         .rtsp_session_url = server->rtspSessionUrl,
         .server_codec_modes = (uint32_t)server->serverCodecModeSupport,
         .width = config->width, .height = config->height, .fps = config->fps,
-        .bitrate_kbps = config->bitrate, .packet_size = config->packetSize,
+        .bitrate_kbps = config->bitrate, .packet_size = resolvedPacketSize,
         .streaming_remotely = config->streamingRemotely,
         .audio_configuration = config->audioConfiguration,
         .supported_video_formats = config->supportedVideoFormats,

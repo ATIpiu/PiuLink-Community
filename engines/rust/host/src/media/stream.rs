@@ -477,32 +477,51 @@ pub fn stream(
                     let rate_ack = frame.rate_ack;
                     let target_update = frame.target_update;
                     let is_key = frame.key;
-                    capture.sent(&frame, next_wire);
-                    video_tx.enqueue(addr, frame, captured, mode, !first_sent)?;
-                    if let Some(ack) = rate_ack {
-                        if capture.rate_request.is_some() {
-                            capture.rate_applied(ack, &mut mode)?;
+                    let native_index = frame.native_index;
+                    let enqueued = if !first_sent {
+                        video_tx.enqueue(addr, frame, captured, mode, true)?;
+                        true
+                    } else if let Some(deferred) =
+                        video_tx.try_enqueue(addr, frame, captured, mode)?
+                    {
+                        // VideoTx queue is momentarily full (e.g. mid-IDR); defer
+                        // this frame so control/input polling never stalls.
+                        capture.first = Some(deferred);
+                        false
+                    } else {
+                        true
+                    };
+                    if enqueued {
+                        capture.record_sent(native_index, next_wire);
+                        if let Some(ack) = rate_ack {
+                            if capture.rate_request.is_some() {
+                                capture.rate_applied(ack, &mut mode)?;
+                            }
                         }
-                    }
-                    if let Some(kbps) = target_update {
-                        rates.reply(1, kbps, &control, key)?;
-                    }
-                    if !first_sent {
-                        live.initialized(
-                            capture.output_id.as_deref(), mode, capture_method, capture_adapter, feeds,
-                        );
-                        first_sent = true;
-                        if let Some(desktop) = desktop {
-                            desktop.first_frame_sent();
+                        if let Some(kbps) = target_update {
+                            rates.reply(1, kbps, &control, key)?;
                         }
-                        diagnostics.record(crate::diagnostics::Event::FirstVideoFrameSent);
+                        if !first_sent {
+                            live.initialized(
+                                capture.output_id.as_deref(),
+                                mode,
+                                capture_method,
+                                capture_adapter,
+                                feeds,
+                            );
+                            first_sent = true;
+                            if let Some(desktop) = desktop {
+                                desktop.first_frame_sent();
+                            }
+                            diagnostics.record(crate::diagnostics::Event::FirstVideoFrameSent);
+                        }
+                        if refresh.pending.is_some() && is_key {
+                            refresh.pending.take();
+                        }
+                        stall_idr_requested = false;
+                        received_frame = Instant::now();
+                        continue;
                     }
-                    if refresh.pending.is_some() && is_key {
-                        refresh.pending.take();
-                    }
-                    stall_idr_requested = false;
-                    received_frame = Instant::now();
-                    continue;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     if live.topology_hold_active() {

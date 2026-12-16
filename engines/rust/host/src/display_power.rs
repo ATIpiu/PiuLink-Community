@@ -20,14 +20,15 @@ use windows_sys::Win32::{
     },
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW, GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
-        SendNotifyMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
-        SetWindowPos, ShowWindow, TranslateMessage, HTTRANSPARENT, HWND_BROADCAST, HWND_TOPMOST,
-        LWA_ALPHA, MA_NOACTIVATE, MSG, SC_MONITORPOWER, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
-        WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-        WM_NCHITTEST, WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        GetMessageW, GetSystemMetrics, IsWindow, IsWindowVisible, KillTimer, PostMessageW,
+        PostQuitMessage, RegisterClassW, SendNotifyMessageW, SetLayeredWindowAttributes, SetTimer,
+        SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, HTTRANSPARENT,
+        HWND_BROADCAST, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, SC_MONITORPOWER,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE,
+        WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_SYSCOMMAND,
+        WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     },
 };
 
@@ -139,6 +140,25 @@ unsafe extern "system" fn blanker_wndproc(
     }
 }
 
+#[allow(dead_code)]
+fn is_overlay_window_live(hwnd: isize) -> bool {
+    let hwnd = hwnd as HWND;
+    !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 }
+}
+
+/// Maps a host screen-off request and its verified Win32 outcome to the
+/// control-channel acknowledgement value (`2` = screen off active, `1` = screen
+/// on / overlay torn down, `0` = declined / unverified).
+pub(crate) fn screen_off_ack(off: bool, applied: bool) -> u32 {
+    if !applied {
+        0
+    } else if off {
+        2
+    } else {
+        1
+    }
+}
+
 /// Covers all physical displays on the host with a click-through solid black overlay
 /// marked `WDA_EXCLUDEFROMCAPTURE` so DXGI/WGC streaming continues uninterrupted while
 /// the physical screen remains blank. Automatically torn down on drop.
@@ -150,10 +170,26 @@ pub(crate) struct HostScreenBlanker {
 
 #[allow(dead_code)]
 impl HostScreenBlanker {
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|(hwnd, handle)| !handle.is_finished() && is_overlay_window_live(*hwnd))
+    }
+
     pub(crate) fn set_enabled(&mut self, enabled: bool) -> bool {
         if enabled {
-            if self.active.is_some() {
+            if self.is_active() {
                 return true;
+            }
+            // Reap any stale/closed overlay worker before creating a new one so
+            // we never optimistically ack an already-destroyed blanker window.
+            if let Some((hwnd, handle)) = self.active.take() {
+                if !handle.is_finished() {
+                    unsafe {
+                        let _ = PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+                    }
+                }
+                let _ = handle.join();
             }
             let (tx, rx) = mpsc::sync_channel::<Result<isize, &'static str>>(1);
             let Ok(handle) = thread::Builder::new()
@@ -209,7 +245,7 @@ impl HostScreenBlanker {
                         return;
                     }
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    let _ = SetWindowPos(
+                    if SetWindowPos(
                         hwnd,
                         HWND_TOPMOST,
                         x,
@@ -217,9 +253,21 @@ impl HostScreenBlanker {
                         w,
                         h,
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
+                    ) == 0
+                    {
+                        let _ = DestroyWindow(hwnd);
+                        let _ = tx.send(Err("SetWindowPos failed"));
+                        return;
+                    }
+                    if IsWindowVisible(hwnd) == 0 {
+                        let _ = DestroyWindow(hwnd);
+                        let _ = tx.send(Err("blanker window is not visible after ShowWindow/SetWindowPos"));
+                        return;
+                    }
                     let _ = UpdateWindow(hwnd);
-                    let _ = SetTimer(hwnd, BLANKER_TIMER_ID, BLANKER_TIMER_MS, None);
+                    if SetTimer(hwnd, BLANKER_TIMER_ID, BLANKER_TIMER_MS, None) == 0 {
+                        eprintln!("Host screen blanker: SetTimer failed (topmost refresh disabled)");
+                    }
                     let _ = tx.send(Ok(hwnd as isize));
 
                     let mut msg: MSG = std::mem::zeroed();
@@ -235,9 +283,20 @@ impl HostScreenBlanker {
 
             match rx.recv() {
                 Ok(Ok(hwnd)) => {
-                    self.active = Some((hwnd, handle));
-                    eprintln!("Host screen blanker: enabled (WDA_EXCLUDEFROMCAPTURE)");
-                    true
+                    if !handle.is_finished() && is_overlay_window_live(hwnd) {
+                        self.active = Some((hwnd, handle));
+                        eprintln!("Host screen blanker: enabled (WDA_EXCLUDEFROMCAPTURE)");
+                        true
+                    } else {
+                        if !handle.is_finished() {
+                            unsafe {
+                                let _ = PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+                            }
+                        }
+                        let _ = handle.join();
+                        eprintln!("Host screen blanker: declined (overlay not live after creation)");
+                        false
+                    }
                 }
                 Ok(Err(reason)) => {
                     eprintln!("Host screen blanker: declined ({reason})");
@@ -252,10 +311,19 @@ impl HostScreenBlanker {
             }
         } else {
             if let Some((hwnd, handle)) = self.active.take() {
-                unsafe {
-                    let _ = PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+                if !handle.is_finished() {
+                    let posted = unsafe { PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0) != 0 };
+                    if !posted && unsafe { IsWindow(hwnd as HWND) != 0 } {
+                        eprintln!("Host screen blanker: failed to close active overlay");
+                        self.active = Some((hwnd, handle));
+                        return false;
+                    }
                 }
                 let _ = handle.join();
+                if is_overlay_window_live(hwnd) {
+                    eprintln!("Host screen blanker: overlay still visible after teardown");
+                    return false;
+                }
                 eprintln!("Host screen blanker: disabled");
             }
             true
@@ -272,6 +340,26 @@ impl Drop for HostScreenBlanker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_off_ack_reflects_verified_state_without_optimism() {
+        assert_eq!(screen_off_ack(true, true), 2);
+        assert_eq!(screen_off_ack(false, true), 1);
+        assert_eq!(screen_off_ack(true, false), 0);
+        assert_eq!(screen_off_ack(false, false), 0);
+    }
+
+    #[test]
+    fn blanker_reports_inactive_when_worker_exited_or_hwnd_invalid() {
+        let dead_worker = thread::spawn(|| {});
+        while !dead_worker.is_finished() {
+            thread::yield_now();
+        }
+        let blanker = HostScreenBlanker {
+            active: Some((0, dead_worker)),
+        };
+        assert!(!blanker.is_active());
+    }
 
     #[test]
     #[ignore = "uses a real Windows thread execution state"]

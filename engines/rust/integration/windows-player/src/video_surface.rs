@@ -7,7 +7,7 @@ use std::{
         mpsc, Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use windows_sys::{
     core::w,
@@ -435,36 +435,30 @@ fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
             continue;
         }
 
-        let started = Instant::now();
-        let mut ok = true;
         if monitor_changed {
             let _ = presenter.configure_color_space();
         }
-        if presenter
-            .present_with_vsync(frame.bytes.as_bytes(), frame.source, target_size, vsync)
-            .is_err()
+        match presenter.present_with_vsync(frame.bytes.as_bytes(), frame.source, target_size, vsync)
         {
-            ok = false;
-        }
-        let elapsed = started.elapsed();
-
-        if ok {
-            if let Some(cb) = on_presented {
-                cb(frame.serial, elapsed);
+            Ok(blit_duration) => {
+                if let Some(cb) = on_presented {
+                    cb(frame.serial, blit_duration);
+                }
+                state = shared.state.lock().unwrap();
+                state.completed_seq = state.completed_seq.max(seq);
+                shared.done.notify_all();
             }
-            state = shared.state.lock().unwrap();
-            state.completed_seq = state.completed_seq.max(seq);
-            shared.done.notify_all();
-        } else {
-            shared.failed.store(true, Ordering::Release);
-            state = shared.state.lock().unwrap();
-            state.completed_seq = state.completed_seq.max(seq);
-            shared.done.notify_all();
-            drop(state);
-            if let Some(cb) = on_failure {
-                cb();
+            Err(_) => {
+                shared.failed.store(true, Ordering::Release);
+                state = shared.state.lock().unwrap();
+                state.completed_seq = state.completed_seq.max(seq);
+                shared.done.notify_all();
+                drop(state);
+                if let Some(cb) = on_failure {
+                    cb();
+                }
+                break;
             }
-            break;
         }
     }
 }

@@ -130,12 +130,8 @@ public class StreamView extends SurfaceView {
             }
 
             private void trimEditableIfNeeded() {
-                if (editable.length() <= MAX_BUFFERED_CHARS) return;
-                int trim = editable.length() - RETAINED_BUFFERED_CHARS;
-                int compStart = getComposingSpanStart(editable);
-                if (compStart >= 0) {
-                    trim = Math.min(trim, compStart);
-                }
+                int trim = computeTrimLength(editable, MAX_BUFFERED_CHARS, RETAINED_BUFFERED_CHARS,
+                        getComposingSpanStart(editable));
                 if (trim <= 0) return;
                 int selStart = Math.max(0, Selection.getSelectionStart(editable));
                 int selEnd = Math.max(0, Selection.getSelectionEnd(editable));
@@ -143,14 +139,14 @@ public class StreamView extends SurfaceView {
                 Selection.setSelection(editable, Math.max(0, selStart - trim), Math.max(0, selEnd - trim));
             }
 
-            private void sendBackspaceCount(int count) {
+            private void sendKeyCount(int keyCode, int count) {
                 if (inputCallbacks == null || count <= 0) return;
                 long now = android.os.SystemClock.uptimeMillis();
                 for (int i = 0; i < count; i++) {
                     KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN,
-                            KeyEvent.KEYCODE_DEL, 0);
+                            keyCode, 0);
                     KeyEvent up = new KeyEvent(now, now, KeyEvent.ACTION_UP,
-                            KeyEvent.KEYCODE_DEL, 0);
+                            keyCode, 0);
                     inputCallbacks.handleKeyDown(down);
                     inputCallbacks.handleKeyUp(up);
                 }
@@ -201,31 +197,102 @@ public class StreamView extends SurfaceView {
                 return finished;
             }
 
+            private boolean handleSurroundingDelete(int beforeLength, int afterLength, boolean inCodePoints) {
+                int selStart = Selection.getSelectionStart(editable);
+                int selEnd = Selection.getSelectionEnd(editable);
+                int compStart = getComposingSpanStart(editable);
+                int compEnd = getComposingSpanEnd(editable);
+                int remoteBackspaces = computeRemoteBackspaces(
+                        editable, selStart, selEnd, compStart, compEnd, beforeLength, inCodePoints);
+                int remoteForwardDeletes = computeRemoteForwardDeletes(
+                        editable, selStart, selEnd, compStart, compEnd, afterLength, inCodePoints);
+                boolean deleted = inCodePoints
+                        ? super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+                        : super.deleteSurroundingText(beforeLength, afterLength);
+                if (remoteBackspaces > 0) {
+                    sendKeyCount(KeyEvent.KEYCODE_DEL, remoteBackspaces);
+                }
+                if (remoteForwardDeletes > 0) {
+                    sendKeyCount(KeyEvent.KEYCODE_FORWARD_DEL, remoteForwardDeletes);
+                }
+                return deleted || remoteBackspaces > 0 || remoteForwardDeletes > 0;
+            }
+
             @Override
             public boolean deleteSurroundingText(int beforeLength, int afterLength) {
                 if (!current()) return false;
-                // Gboard, Samsung Keyboard, and several Chinese IMEs express Backspace as
-                // deleteSurroundingText(). Composing characters live only in the local
-                // editable buffer, so only forward deletions of committed/remote text.
-                int remoteDeletes = 0;
-                if (beforeLength > 0) {
-                    int selStart = Math.max(0, Selection.getSelectionStart(editable));
-                    int compStart = getComposingSpanStart(editable);
-                    int compEnd = getComposingSpanEnd(editable);
-                    int composingBefore = 0;
-                    if (compStart >= 0 && compEnd > compStart && selStart > compStart && selStart <= compEnd) {
-                        composingBefore = Math.min(beforeLength, selStart - compStart);
-                    }
-                    remoteDeletes = beforeLength - composingBefore;
-                }
-                boolean deleted = super.deleteSurroundingText(beforeLength, afterLength);
-                if (remoteDeletes > 0) {
-                    sendBackspaceCount(remoteDeletes);
-                    return true;
-                }
-                return deleted;
+                return handleSurroundingDelete(beforeLength, afterLength, false);
+            }
+
+            @Override
+            public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
+                if (!current()) return false;
+                return handleSurroundingDelete(beforeLength, afterLength, true);
             }
         };
+    }
+
+    /**
+     * Computes how many UTF-16 chars to trim from the front of the local IME buffer without
+     * cutting into the active composing span or splitting a UTF-16 surrogate pair.
+     */
+    static int computeTrimLength(CharSequence text, int maxBufferedChars, int retainedBufferedChars, int compStart) {
+        if (text == null || text.length() <= maxBufferedChars) return 0;
+        int trim = text.length() - retainedBufferedChars;
+        if (compStart >= 0) {
+            trim = Math.min(trim, compStart);
+        }
+        if (trim <= 0) return 0;
+        if (trim < text.length()
+                && Character.isLowSurrogate(text.charAt(trim))
+                && Character.isHighSurrogate(text.charAt(trim - 1))) {
+            trim--;
+        }
+        return Math.max(0, trim);
+    }
+
+    /**
+     * Matches AOSP BaseInputConnection's deletion anchor: selection is expanded around the
+     * composing span, so deletions always happen outside the composing span in committed text.
+     * Converts deleted UTF-16 units to Unicode code points so surrogate pairs (e.g. emoji) send
+     * a single remote Backspace rather than two.
+     */
+    static int computeRemoteBackspaces(CharSequence text, int selStart, int selEnd,
+                                       int compStart, int compEnd, int beforeLength,
+                                       boolean inCodePoints) {
+        if (beforeLength <= 0) return 0;
+        if (inCodePoints) return beforeLength;
+        int len = text == null ? 0 : text.length();
+        int a = Math.max(0, Math.min(len, selStart));
+        int b = Math.max(0, Math.min(len, selEnd));
+        if (a > b) a = b;
+        if (compStart >= 0 && compEnd >= 0) {
+            int ca = Math.max(0, Math.min(len, Math.min(compStart, compEnd)));
+            if (ca < a) a = ca;
+        }
+        int localChars = Math.min(beforeLength, a);
+        int localCodePoints = localChars > 0 ? Character.codePointCount(text, a - localChars, a) : 0;
+        int beyondBuffer = beforeLength - localChars;
+        return localCodePoints + beyondBuffer;
+    }
+
+    static int computeRemoteForwardDeletes(CharSequence text, int selStart, int selEnd,
+                                           int compStart, int compEnd, int afterLength,
+                                           boolean inCodePoints) {
+        if (afterLength <= 0) return 0;
+        if (inCodePoints) return afterLength;
+        int len = text == null ? 0 : text.length();
+        int a = Math.max(0, Math.min(len, selStart));
+        int b = Math.max(0, Math.min(len, selEnd));
+        if (b < a) b = a;
+        if (compStart >= 0 && compEnd >= 0) {
+            int cb = Math.max(0, Math.min(len, Math.max(compStart, compEnd)));
+            if (cb > b) b = cb;
+        }
+        int localChars = Math.min(afterLength, len - b);
+        int localCodePoints = localChars > 0 ? Character.codePointCount(text, b, b + localChars) : 0;
+        int beyondBuffer = afterLength - localChars;
+        return localCodePoints + beyondBuffer;
     }
 
     public interface InputCallbacks {

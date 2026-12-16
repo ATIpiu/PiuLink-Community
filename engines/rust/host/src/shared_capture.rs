@@ -107,10 +107,10 @@ impl Publisher {
         thread::spawn(move || {
             let mut line = String::new();
             let result = (|| {
-                BufReader::new(stdout.take(128)).read_line(&mut line)?;
+                BufReader::new(stdout.take(256)).read_line(&mut line)?;
                 ensure!(line.ends_with('\n'), "capture publisher did not produce handles");
                 let mut handles = line.split_ascii_whitespace();
-                for _ in 0..4 {
+                for _ in 0..5 {
                     let handle = handles.next().context("missing capture publisher handle")?.parse::<usize>()?;
                     ensure!(handle != 0 && handle != usize::MAX, "invalid capture publisher handle");
                 }

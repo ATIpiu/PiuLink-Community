@@ -159,35 +159,66 @@ function header(headers: Object, name: string): string {
   return '';
 }
 
-async function reconstruct(r: HapRelease, dir: string, old: string, tmp: string,
-  progress: (text: string) => void, source: string): Promise<HapResult> {
-  const map = await blocks(r);
-  const output = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-  let base: fs.File | undefined;
-  let network = 0;
-  let replacedByFull = false;
+function closeQuietly(file: fs.File | undefined): void {
+  if (!file) return;
+  try { fs.closeSync(file); } catch { /* ignore */ }
+}
+
+async function copyReusableBlocks(map: Block[], totalBytes: number, oldPath: string,
+  outputFd: number): Promise<Span[]> {
+  let local: fs.File | undefined;
   try {
-    const local = old ? fs.openSync(old, fs.OpenMode.READ_ONLY) : undefined;
-    base = local;
-    const size = local ? fs.statSync(local.fd).size : 0;
-    if (size > 1024 * 1024 * 1024) throw new Error('旧 HAP 太大');
-    const index = local ? await indexBase(local.fd, size) : new Map<string, number>();
+    local = fs.openSync(oldPath, fs.OpenMode.READ_ONLY);
+    const size = fs.statSync(local.fd).size;
+    if (size < 1 || size > 1024 * 1024 * 1024) throw new Error('旧 HAP 大小无效');
+    const index = await indexBase(local.fd, size);
     const missing: Span[] = [];
     let pos = 0;
     for (const b of map) {
-      const source = index.get(b.h);
-      if (local && source !== undefined) {
-        fs.lseek(local.fd, source);
-        fs.lseek(output.fd, pos);
+      const offset = index.get(b.h);
+      if (offset !== undefined) {
+        fs.lseek(local.fd, offset);
+        fs.lseek(outputFd, pos);
         const buf = new ArrayBuffer(b.n);
         if (fs.readSync(local.fd, buf) !== b.n) throw new Error('旧 HAP 已变化');
-        write(output.fd, buf);
+        write(outputFd, buf);
       } else {
         const last = missing.length ? missing[missing.length - 1] : undefined;
         if (last && pos - last.end <= 65536) last.end = pos + b.n;
         else missing.push({ start: pos, end: pos + b.n });
       }
       pos += b.n;
+    }
+    if (pos !== totalBytes) throw new Error('分块长度不匹配');
+    return missing;
+  } finally {
+    closeQuietly(local);
+  }
+}
+
+async function reconstruct(r: HapRelease, dir: string, baseCandidates: string[], tmp: string,
+  progress: (text: string) => void, source: string): Promise<HapResult> {
+  const map = await blocks(r);
+  const output = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+  let network = 0;
+  let replacedByFull = false;
+  try {
+    let missing: Span[] | undefined;
+    let triedBase = false;
+    for (const candidate of baseCandidates) {
+      if (!candidate) continue;
+      triedBase = true;
+      try {
+        missing = await copyReusableBlocks(map, r.bytes, candidate, output.fd);
+        break;
+      } catch {
+        // Local cached or installed base HAP is unreadable/corrupt; try next candidate or fall back to full download.
+        fs.lseek(output.fd, 0);
+      }
+    }
+    if (!missing) {
+      if (triedBase) progress('本地旧包不可用，改为完整包下载');
+      missing = [{ start: 0, end: r.bytes }];
     }
     const url = source + r.tag + '/' + r.name;
     const needed = missing.reduce((sum: number, s: Span) => sum + s.end - s.start, 0);
@@ -214,8 +245,7 @@ async function reconstruct(r: HapRelease, dir: string, old: string, tmp: string,
       if (replacedByFull) break;
     }
   } finally {
-    if (base) fs.closeSync(base);
-    fs.closeSync(output);
+    closeQuietly(output);
   }
   if ((await fileHash.hash(tmp, 'sha256')).toLowerCase() !== r.sha256) throw new Error('最终 HAP 校验失败，请重试');
   const path = dir + '/' + r.name;
@@ -225,25 +255,38 @@ async function reconstruct(r: HapRelease, dir: string, old: string, tmp: string,
 
 export function mib(n: number): string { return (n / 1048576).toFixed(2); }
 
+function canAccess(path: string): boolean {
+  if (!path) return false;
+  try { return fs.accessSync(path); } catch { return false; }
+}
+
 async function prepare(r: HapRelease, cache: string, installed: string, bundleDir: string,
   selected: string, progress: (text: string) => void): Promise<HapResult> {
   const dir = cache + '/piulink-updates';
-  if (!fs.accessSync(dir)) fs.mkdirSync(dir);
+  if (!canAccess(dir)) fs.mkdirSync(dir);
   const path = dir + '/' + r.name;
-  if (fs.accessSync(path) && (await fileHash.hash(path, 'sha256')).toLowerCase() === r.sha256) {
-    return { path: path, downloaded: 0, reused: r.bytes };
-  }
+  try {
+    if (canAccess(path) && (await fileHash.hash(path, 'sha256')).toLowerCase() === r.sha256) {
+      return { path: path, downloaded: 0, reused: r.bytes };
+    }
+  } catch { /* ignore unreadable cached target and redownload */ }
   const cached = dir + '/PiuLink-HarmonyOS-' + installed + '-unsigned.hap';
   const installedHap = bundleDir + '/entry.hap';
-  const old = selected || (fs.accessSync(cached) ? cached : (fs.accessSync(installedHap) ? installedHap : ''));
+  const baseCandidates: string[] = [];
+  if (selected) {
+    baseCandidates.push(selected);
+  } else {
+    if (canAccess(cached)) baseCandidates.push(cached);
+    if (canAccess(installedHap)) baseCandidates.push(installedHap);
+  }
   const tmp = dir + '/.part-' + util.generateRandomUUID();
   try {
-    try { return await reconstruct(r, dir, old, tmp, progress, cdn + assets); }
+    try { return await reconstruct(r, dir, baseCandidates, tmp, progress, cdn + assets); }
     catch {
-      progress('CDN 下载失败，正在尝试 GitHub 备用源');
-      return await reconstruct(r, dir, old, tmp, progress, assets);
+      progress('CDN 下载失败，正在尝试 GitHub 备用源完整下载');
+      return await reconstruct(r, dir, [], tmp, progress, assets);
     }
-  } finally { if (fs.accessSync(tmp)) fs.unlinkSync(tmp); }
+  } finally { if (canAccess(tmp)) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } } }
 }
 
 const pending = new Map<string, Promise<HapResult>>();

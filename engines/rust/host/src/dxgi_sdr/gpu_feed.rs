@@ -37,9 +37,12 @@ use windows::{
 };
 use windows_sys::Win32::{
     Foundation::INVALID_HANDLE_VALUE,
-    System::Memory::{
-        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP, FILE_MAP_READ,
-        FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+    System::{
+        Memory::{
+            CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP, FILE_MAP_READ,
+            FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+        },
+        Threading::{CreateEventW, SetEvent},
     },
 };
 
@@ -112,6 +115,7 @@ fn access<T>(
 pub(crate) struct Published {
     metadata: OwnedHandle,
     latest: Latest,
+    ready: OwnedHandle,
     slots: [Slot; SLOT_COUNT],
     next: usize,
     generation: u64,
@@ -120,6 +124,7 @@ pub(crate) struct Published {
 }
 
 const SLOT_COUNT: usize = 3;
+pub(crate) const HANDLE_COUNT: usize = SLOT_COUNT + 2;
 
 struct Latest(MEMORY_MAPPED_VIEW_ADDRESS);
 
@@ -198,9 +203,15 @@ impl Published {
         }
         let metadata = unsafe { OwnedHandle::from_raw_handle(metadata) };
         let latest = Latest::map(&metadata, FILE_MAP_WRITE)?;
+        let ready = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if ready.is_null() {
+            return Err(Error::from_thread()).context("creating shared capture event");
+        }
+        let ready = unsafe { OwnedHandle::from_raw_handle(ready) };
         Ok(Self {
             metadata,
             latest,
+            ready,
             slots: [
                 Slot::new(&device, &desc)?,
                 Slot::new(&device, &desc)?,
@@ -213,9 +224,10 @@ impl Published {
         })
     }
 
-    pub(crate) fn handles(&self) -> [usize; SLOT_COUNT + 1] {
+    pub(crate) fn handles(&self) -> [usize; HANDLE_COUNT] {
         [
             self.metadata.as_raw_handle() as usize,
+            self.ready.as_raw_handle() as usize,
             self.slots[0].handle.as_raw_handle() as usize,
             self.slots[1].handle.as_raw_handle() as usize,
             self.slots[2].handle.as_raw_handle() as usize,
@@ -252,6 +264,7 @@ impl Published {
             if copied.is_some() {
                 self.generation = generation;
                 self.next = (index + 1) % SLOT_COUNT;
+                unsafe { SetEvent(self.ready.as_raw_handle()) };
                 return Ok(true);
             }
         }
@@ -262,6 +275,7 @@ impl Published {
 pub(crate) struct Reader {
     publisher: OwnedHandle,
     latest: Latest,
+    event: OwnedHandle,
     last_read: Cell<u64>,
     textures: Vec<ID3D11Texture2D>,
     mutexes: Vec<IDXGIKeyedMutex>,
@@ -285,7 +299,7 @@ fn duplicate_handle(publisher: &OwnedHandle, handle: usize) -> Result<OwnedHandl
 }
 
 impl Reader {
-    pub(crate) fn open(adapter: &IDXGIAdapter1, publisher_pid: u32, handles: [usize; SLOT_COUNT + 1]) -> Result<Self> {
+    pub(crate) fn open(adapter: &IDXGIAdapter1, publisher_pid: u32, handles: [usize; HANDLE_COUNT]) -> Result<Self> {
         ensure!(
             publisher_pid != 0 && handles.iter().all(|&handle| handle != 0 && handle != usize::MAX),
             "invalid capture feed"
@@ -296,12 +310,13 @@ impl Reader {
         .context("opening capture publisher")?;
         let publisher = unsafe { OwnedHandle::from_raw_handle(publisher.0) };
         let latest = Latest::map(&duplicate_handle(&publisher, handles[0])?, FILE_MAP_READ)?;
+        let event = duplicate_handle(&publisher, handles[1])?;
 
         let device: ID3D11Device1 = open_device(adapter)?.cast()?;
         let mut textures = Vec::with_capacity(SLOT_COUNT);
         let mut mutexes = Vec::with_capacity(SLOT_COUNT);
         let mut shape = None;
-        for &handle in &handles[1..] {
+        for &handle in &handles[2..] {
             let duplicate = duplicate_handle(&publisher, handle)?;
             let texture: ID3D11Texture2D =
                 unsafe { device.OpenSharedResource1(HANDLE(duplicate.as_raw_handle())) }
@@ -322,12 +337,17 @@ impl Reader {
         let reader = Self {
             publisher,
             latest,
+            event,
             last_read: Cell::new(0),
             textures,
             mutexes,
         };
         reader.ensure_publisher()?;
         Ok(reader)
+    }
+
+    pub(crate) fn event(&self) -> &OwnedHandle {
+        &self.event
     }
 
     pub(crate) fn textures(&self) -> &[ID3D11Texture2D] {

@@ -14,7 +14,6 @@ import {
   ComputerState,
   PairState,
   normalizeUuid,
-  normalizeHostName,
   isGenericHostName,
   isLoopbackAddress
 } from '../../model/ComputerInfo';
@@ -70,10 +69,6 @@ function normalizeServerCert(cert: string | undefined | null): string {
 
 function isPairedEntry(c: ComputerInfo): boolean {
   return c.pairState === PairState.PAIRED || normalizeServerCert(c.serverCert).length > 0;
-}
-
-function isWeakEntry(c: ComputerInfo): boolean {
-  return isDiscoveredUuid(c.uuid) || c.state !== ComputerState.ONLINE || !isPairedEntry(c);
 }
 
 function normalizeNonLoopbackHost(address: string | undefined | null): string {
@@ -239,6 +234,20 @@ export function mergeComputerEntries(winner: ComputerInfo, loser: ComputerInfo):
   return winner;
 }
 
+function hasConflictingStrongIdentity(a: ComputerInfo, b: ComputerInfo): boolean {
+  const uuidA = normalizeUuid(a.uuid);
+  const uuidB = normalizeUuid(b.uuid);
+  if (uuidA && uuidB && !isDiscoveredUuid(uuidA) && !isDiscoveredUuid(uuidB) && uuidA !== uuidB) {
+    return true;
+  }
+  const certA = normalizeServerCert(a.serverCert);
+  const certB = normalizeServerCert(b.serverCert);
+  if (certA && certB && certA !== certB) {
+    return true;
+  }
+  return false;
+}
+
 function findMatchingIndex(result: ComputerInfo[], candidate: ComputerInfo): number {
   const candUuid = normalizeUuid(candidate.uuid);
   if (candUuid) {
@@ -253,24 +262,21 @@ function findMatchingIndex(result: ComputerInfo[], candidate: ComputerInfo): num
   if (candCert) {
     for (let i = 0; i < result.length; i++) {
       const existingCert = normalizeServerCert(result[i].serverCert);
-      if (existingCert && existingCert === candCert) {
+      if (existingCert && existingCert === candCert && !hasConflictingStrongIdentity(result[i], candidate)) {
         return i;
       }
     }
   }
 
-  if (!isGenericHostName(candidate.name)) {
-    const candName = normalizeHostName(candidate.name);
-    for (let i = 0; i < result.length; i++) {
-      if (!isGenericHostName(result[i].name) && normalizeHostName(result[i].name) === candName) {
-        return i;
-      }
-    }
-  }
-
-  const candWeak = isWeakEntry(candidate);
+  // Only reconcile temporary mDNS discovered-* placeholders by shared non-loopback address,
+  // never collapsing two distinct hosts solely because they share a display name or DHCP IP.
+  const candDiscovered = isDiscoveredUuid(candidate.uuid);
   for (let i = 0; i < result.length; i++) {
-    if ((candWeak || isWeakEntry(result[i])) && sharesNonLoopbackPrimaryAddress(result[i], candidate)) {
+    if (
+      (candDiscovered || isDiscoveredUuid(result[i].uuid)) &&
+      !hasConflictingStrongIdentity(result[i], candidate) &&
+      sharesNonLoopbackPrimaryAddress(result[i], candidate)
+    ) {
       return i;
     }
   }
@@ -279,8 +285,8 @@ function findMatchingIndex(result: ComputerInfo[], candidate: ComputerInfo): num
 }
 
 /**
- * 规范化主机列表去重（按匹配键顺序：normalized uuid -> normalized serverCert ->
- * 非泛用 normalized name -> 一方为 discovered-* 或离线/未配对时的共享非回环地址）。
+ * 规范化主机列表去重（仅按强身份匹配：normalized uuid -> normalized serverCert ->
+ * 临时 discovered-* 占位条目与共享非回环地址；不按同名折叠独立设备）。
  */
 export function deduplicateComputers(list: ComputerInfo[]): ComputerInfo[] {
   const result: ComputerInfo[] = [];

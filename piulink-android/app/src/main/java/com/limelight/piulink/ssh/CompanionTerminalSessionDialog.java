@@ -49,6 +49,7 @@ public final class CompanionTerminalSessionDialog {
     private Button createButton;
     private TextView statusBanner;
     private boolean busy;
+    private boolean dismissed;
 
     private CompanionTerminalSessionDialog(Activity activity, ComputerDetails computer, String host,
                                            CompanionTerminalProtocol.SessionListResponse initial) {
@@ -145,6 +146,7 @@ public final class CompanionTerminalSessionDialog {
                 refresh.setOnClickListener(v -> refreshSessions());
             }
         });
+        dialog.setOnDismissListener(d -> dismissed = true);
         renderData();
         dialog.show();
     }
@@ -372,6 +374,7 @@ public final class CompanionTerminalSessionDialog {
     }
 
     private void deleteSession(CompanionTerminalProtocol.SessionInfo session, boolean removeHistory) {
+        if (dismissed) return;
         setBusy(true, removeHistory ? "正在删除历史记录…" : "正在结束会话 #" + session.shortId + "…");
         new Thread(() -> {
             try {
@@ -425,6 +428,8 @@ public final class CompanionTerminalSessionDialog {
     }
 
     private void launchSession(CompanionTerminalProtocol.SessionInfo session) {
+        if (!isUiCallbackActive()) return;
+        dismissed = true;
         if (dialog != null && dialog.isShowing()) {
             dialog.dismiss();
         }
@@ -455,9 +460,19 @@ public final class CompanionTerminalSessionDialog {
 
     private void runUi(Runnable action) {
         activity.runOnUiThread(() -> {
-            if (activity.isFinishing() || activity.isDestroyed()) return;
+            if (!isUiCallbackActive()) return;
             action.run();
         });
+    }
+
+    private boolean isUiCallbackActive() {
+        return shouldRunUiCallback(dismissed, activity.isFinishing(), activity.isDestroyed(),
+                dialog != null && dialog.isShowing());
+    }
+
+    static boolean shouldRunUiCallback(boolean dismissed, boolean activityFinishing,
+                                       boolean activityDestroyed, boolean dialogShowing) {
+        return !dismissed && !activityFinishing && !activityDestroyed && dialogShowing;
     }
 
     private LinearLayout makeCard(int bgColor) {

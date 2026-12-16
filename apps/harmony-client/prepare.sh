@@ -17,6 +17,27 @@ git apply "$port/direct-desktop-launcher.patch"
 "${PYTHON:-python3}" "$port/prepare-key-mapping.py" "$PWD"
 git apply "$port/host-devices.patch"
 git apply "$port/settings-unification.patch"
+git apply "$port/stream-resilience.patch"
+if [ ! -f entry/src/main/ets/config/DevKeySecret.ets ]; then
+  mkdir -p entry/src/main/ets/config
+  cat > entry/src/main/ets/config/DevKeySecret.ets <<'EOF'
+/*
+ * Auto-generated secret-free default for public/clean source builds.
+ */
+export const DEV_KEY_SALT = '';
+EOF
+fi
+if [ ! -f entry/src/main/ets/config/GitHubOAuthConfig.ets ]; then
+  mkdir -p entry/src/main/ets/config
+  cat > entry/src/main/ets/config/GitHubOAuthConfig.ets <<'EOF'
+/*
+ * Auto-generated secret-free default for public/clean source builds.
+ */
+export const GITHUB_OAUTH_CLIENT_ID = '';
+export const GITHUB_STAR_REPO_OWNER = 'ATIpiu';
+export const GITHUB_STAR_REPO_NAME = 'PiuLink-Community';
+EOF
+fi
 cp -- "$port/UsbCompanionMicrophone.ets" "$port/DeviceAccess.ets" \
   "$port/HostCompanionService.ets" "$port/AutoUnlockService.ets" \
   "$port/DiagnosticUpload.ets" "$port/InviteService.ets" \
@@ -55,5 +76,7 @@ cp -r "$port/../../engines/rust/tunnel/"* "$rust_root/engines/rust/tunnel/"
 cp -r "$port/../../crates/piulink-matte-ui/"* "$rust_root/crates/piulink-matte-ui/"
 cp "$core/portable/piulink_audio_playout.h" "$native/"
 cp "$port/rust-core.cmake" "$native/"
-printf '\n' >> "$native/CMakeLists.txt"
-echo 'include("${CMAKE_CURRENT_LIST_DIR}/rust-core.cmake")' >> "$native/CMakeLists.txt"
+if ! grep -Fq 'rust-core.cmake' "$native/CMakeLists.txt"; then
+  printf '\n' >> "$native/CMakeLists.txt"
+  echo 'include("${CMAKE_CURRENT_LIST_DIR}/rust-core.cmake")' >> "$native/CMakeLists.txt"
+fi

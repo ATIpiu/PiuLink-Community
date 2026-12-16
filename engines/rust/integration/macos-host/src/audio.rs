@@ -299,10 +299,7 @@ fn transmit(
         for datagram in packetizer.packetize(&packet)? {
             match endpoint.socket().send_to(&datagram, target) {
                 Ok(_) => {}
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.kind() == io::ErrorKind::Interrupted
-                        || error.raw_os_error() == Some(libc::ENOBUFS) => {}
+                Err(error) if crate::control::is_transient_udp_error(&error) => {}
                 Err(error) => return Err(error.into()),
             }
         }

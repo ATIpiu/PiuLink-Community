@@ -234,32 +234,24 @@ pub fn load_hosts_json(state: &mut AppleAppState) {
         });
     }
 
-    // Deduplicate loaded devices by case-insensitive ID or non-generic hostname,
-    // preferring paired > favorite > recent entries and preserving routes/invite metadata.
+    let deduped = deduplicate_loaded_devices(devices);
+
+    if !deduped.is_empty() {
+        state.selected_device_id = Some(deduped[0].id.clone());
+        state.devices = deduped;
+    }
+}
+
+/// Deduplicates persisted devices strictly by strong identity (case-insensitive ID),
+/// preferring paired > favorite > recent entries and preserving routes/invite metadata.
+/// Distinct devices that share a hostname/display name are kept separate.
+pub(crate) fn deduplicate_loaded_devices(devices: Vec<DeviceEntry>) -> Vec<DeviceEntry> {
     let mut deduped: Vec<DeviceEntry> = Vec::with_capacity(devices.len());
     for dev in devices {
-        let dev_host_key = {
-            let h = dev.host_name.trim();
-            let lower = h.to_ascii_lowercase();
-            if !h.is_empty()
-                && !matches!(
-                    lower.as_str(),
-                    "新主机" | "remote device" | "piulink" | "unknown" | "未知设备" | "localhost"
-                )
-                && h.parse::<std::net::IpAddr>().is_err()
-                && h.parse::<std::net::SocketAddr>().is_err()
-            {
-                Some(lower)
-            } else {
-                None
-            }
-        };
-        if let Some(existing) = deduped.iter_mut().find(|e| {
-            e.id.eq_ignore_ascii_case(&dev.id)
-                || dev_host_key.as_deref().is_some_and(|hk| {
-                    e.host_name.trim().eq_ignore_ascii_case(hk)
-                })
-        }) {
+        if let Some(existing) = deduped
+            .iter_mut()
+            .find(|e| e.id.eq_ignore_ascii_case(&dev.id))
+        {
             let dev_wins = (dev.paired, dev.favorite, dev.recent)
                 > (existing.paired, existing.favorite, existing.recent);
             let merged_remark = if !existing.remark.is_empty() {
@@ -290,11 +282,7 @@ pub fn load_hosts_json(state: &mut AppleAppState) {
             deduped.push(dev);
         }
     }
-
-    if !deduped.is_empty() {
-        state.selected_device_id = Some(deduped[0].id.clone());
-        state.devices = deduped;
-    }
+    deduped
 }
 
 pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
@@ -391,5 +379,64 @@ pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
         } else {
             let _ = fs::remove_file(&tmp);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_device(id: &str, host_name: &str, address: &str, paired: bool) -> DeviceEntry {
+        DeviceEntry {
+            id: id.into(),
+            name: host_name.into(),
+            host_name: host_name.into(),
+            remark: String::new(),
+            address: address.into(),
+            favorite: false,
+            paired,
+            recent: false,
+            authorization_required: false,
+            invite: false,
+            can_disconnect_p2p: false,
+            mac_address: None,
+            invite_link: None,
+            access_marker: false,
+            preferred_route_id: None,
+            routes: vec![RouteEntry {
+                id: "direct".into(),
+                label: "直连".into(),
+                address: address.into(),
+                detail: "保存的地址".into(),
+                active: true,
+                invite: false,
+                use_p2p: false,
+            }],
+            history: Vec::new(),
+            apps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn deduplicate_loaded_devices_keeps_distinct_ids_with_same_hostname() {
+        let a = sample_device("11111111-1111-1111-1111-111111111111", "Workstation", "192.168.1.10", true);
+        let b = sample_device("22222222-2222-2222-2222-222222222222", "Workstation", "192.168.1.20", false);
+        let deduped = deduplicate_loaded_devices(vec![a, b]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].id, "11111111-1111-1111-1111-111111111111");
+        assert_eq!(deduped[1].id, "22222222-2222-2222-2222-222222222222");
+    }
+
+    #[test]
+    fn deduplicate_loaded_devices_merges_duplicate_ids_and_is_idempotent() {
+        let a = sample_device("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "Workstation", "192.168.1.10", false);
+        let b = sample_device("AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA", "Workstation", "192.168.1.11", true);
+        let first = deduplicate_loaded_devices(vec![a, b]);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].paired);
+        assert_eq!(first[0].routes.len(), 2);
+        let second = deduplicate_loaded_devices(first.clone());
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].routes.len(), 2);
     }
 }

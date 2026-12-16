@@ -459,7 +459,7 @@ public final class TerminalActivity extends Activity {
                 TerminalTransport ssh = connection;
                 int streamToken = terminalGeneration;
                 int width = terminalColumns, height = terminalRows;
-                if (active && ssh != null) writes.submit(() -> {
+                if (active && ssh != null) writes.submitLatest(() -> {
                     if (connection == ssh && terminalGeneration == streamToken) ssh.resize(width, height);
                 });
             });

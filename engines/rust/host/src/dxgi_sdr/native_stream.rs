@@ -331,8 +331,8 @@ pub(super) fn publish_capture(method: &str, index: u32, monitor: usize) -> Resul
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
         );
     }
-    let [metadata, first, second, third] = publisher.handles();
-    writeln!(stdout, "{metadata} {first} {second} {third}")?;
+    let [metadata, ready, first, second, third] = publisher.handles();
+    writeln!(stdout, "{metadata} {ready} {first} {second} {third}")?;
     stdout.flush()?;
     eprintln!("Shared capture opened: {method} output {index}, pid {}", std::process::id());
     while active.load(Ordering::Acquire) {
@@ -491,24 +491,20 @@ impl Input {
 
 fn sample_shared_frame(
     due: Instant,
-    mut wait_until: impl FnMut(Instant) -> Result<Instant>,
+    mut wait_event: impl FnMut(Instant) -> Result<bool>,
     mut read: impl FnMut() -> Result<Option<()>>,
 ) -> Result<bool> {
-    // Sample at the normal conversion lead time. If the output has not
-    // published a fresh image or a slot was busy, check once more without
-    // blocking on the keyed mutex. Keep time for conversion before encoding.
-    for lead_us in [2_000u64, 1_000, 300] {
-        let now = wait_until(due - Duration::from_micros(lead_us))?;
-        // A late encoder still needs the latest desktop image. The read uses
-        // a brief mutex wait, so only skip further retries once past the deadline.
+    // Poll immediately for an already-published frame, then wait on the
+    // publisher's Win32 Event until `due` so fresh frames encode without
+    // blind pre-deadline sleep latency or VSync phase-walk hitches.
+    loop {
         if read()?.is_some() {
             return Ok(true);
         }
-        if now >= due - Duration::from_micros(150) {
-            break;
+        if !wait_event(due)? {
+            return Ok(false);
         }
     }
-    Ok(false)
 }
 
 enum NativeEncoder {
@@ -715,6 +711,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
         );
     }
+    let timer = super::windows_timer::Timer::open().context("creating native encode deadline timer")?;
     let epoch = Instant::now();
     let mut frame = 1u64;
     match &input {
@@ -723,7 +720,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
             let deadline = Instant::now() + Duration::from_millis(100);
             while reader.read(1, |slot| converter.render_shared(slot))?.is_none() {
                 ensure!(Instant::now() < deadline, "initial shared capture read timed out");
-                thread::sleep(Duration::from_millis(1));
+                let _ = timer.event_before(reader.event(), deadline)?;
             }
         }
     }
@@ -750,7 +747,6 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
         1_000_000_000 * u64::from(settings.denominator) / u64::from(settings.numerator),
     );
     let min_interval = period * 85 / 100;
-    let timer = super::windows_timer::Timer::open().context("creating native encode deadline timer")?;
     let mut due = Instant::now();
     // Back-to-back IDRs can exhaust the encoder's low-latency bitrate budget.
     // Keep recovery pending until any IDR is emitted, allowing about 80 ms between IDRs.
@@ -920,10 +916,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                 }
                 StreamInput::Shared(reader) => sample_shared_frame(
                     due,
-                    |sample_at| {
-                        timer.wait_until(sample_at)?;
-                        Ok(Instant::now())
-                    },
+                    |deadline| Ok(timer.event_before(reader.event(), deadline)?),
                     || reader.read(0, |slot| converter.render_shared(slot)),
                 )?,
             };
@@ -1083,37 +1076,44 @@ mod tests {
     }
 
     #[test]
-    fn shared_sampling_retries_once_for_an_image_published_late() {
-        let due = Instant::now() + Duration::from_millis(4);
+    fn shared_sampling_wakes_immediately_when_event_signals_before_due() {
+        let due = Instant::now() + Duration::from_millis(16);
         let mut waits = Vec::new();
         let mut reads = [None, Some(())].into_iter();
         let fresh = sample_shared_frame(
             due,
-            |at| {
-                waits.push(at);
-                Ok(at)
+            |deadline| {
+                waits.push(deadline);
+                Ok(true)
             },
             || Ok(reads.next().expect("unexpected attempt")),
         )
         .unwrap();
         assert!(fresh);
-        assert_eq!(
-            waits,
-            [due - Duration::from_millis(2), due - Duration::from_millis(1)]
-        );
+        assert_eq!(waits, [due]);
         assert_eq!(reads.next(), None);
     }
 
     #[test]
-    fn shared_sampling_stops_on_first_success() {
-        let due = Instant::now() + Duration::from_millis(4);
+    fn shared_sampling_returns_immediately_without_waiting_when_frame_already_ready() {
+        let due = Instant::now() + Duration::from_millis(16);
+        let mut waits = 0;
         let mut attempts = 0;
-        sample_shared_frame(due, Ok, || {
-            attempts += 1;
-            Ok(Some(()))
-        })
+        let fresh = sample_shared_frame(
+            due,
+            |_| {
+                waits += 1;
+                Ok(false)
+            },
+            || {
+                attempts += 1;
+                Ok(Some(()))
+            },
+        )
         .unwrap();
+        assert!(fresh);
         assert_eq!(attempts, 1);
+        assert_eq!(waits, 0);
     }
 
     #[test]
@@ -1124,7 +1124,7 @@ mod tests {
             let due = start + Duration::from_nanos(frame * 1_000_000_000 / 120);
             sample_shared_frame(
                 due,
-                |_| Ok(due + Duration::from_millis(1)),
+                |_| Ok(false),
                 || {
                     samples.push(frame);
                     Ok((frame % 2 == 0).then_some(()))
@@ -1136,16 +1136,22 @@ mod tests {
     }
 
     #[test]
-    fn shared_sampling_reuses_the_previous_image_after_two_misses() {
+    fn shared_sampling_reuses_the_previous_image_after_deadline_timeout() {
         let due = Instant::now() + Duration::from_millis(4);
         let mut attempts = 0;
-        let fresh = sample_shared_frame(due, Ok, || {
-            attempts += 1;
-            Ok(None)
-        })
+        let mut events = [true, false].into_iter();
+        let fresh = sample_shared_frame(
+            due,
+            |_| Ok(events.next().expect("unexpected wait")),
+            || {
+                attempts += 1;
+                Ok(None)
+            },
+        )
         .unwrap();
         assert!(!fresh);
-        assert_eq!(attempts, 3);
+        assert_eq!(attempts, 2);
+        assert_eq!(events.next(), None);
     }
 
     #[test]

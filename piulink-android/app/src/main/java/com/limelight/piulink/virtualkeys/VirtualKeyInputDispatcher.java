@@ -26,9 +26,29 @@ public final class VirtualKeyInputDispatcher {
         this.sink = sink;
     }
 
+    public static boolean isRedundantComboPrimaryKey(int vk, byte modifiers) {
+        if (modifiers == 0) return false;
+        int normalizedVk = vk & 0xFF;
+        if ((modifiers & KeyboardPacket.MODIFIER_CTRL) != 0
+                && (normalizedVk == 0xA2 || normalizedVk == 0xA3 || normalizedVk == 0x11)) {
+            return true;
+        }
+        if ((modifiers & KeyboardPacket.MODIFIER_ALT) != 0
+                && (normalizedVk == 0xA4 || normalizedVk == 0xA5 || normalizedVk == 0x12)) {
+            return true;
+        }
+        if ((modifiers & KeyboardPacket.MODIFIER_SHIFT) != 0
+                && (normalizedVk == 0xA0 || normalizedVk == 0xA1 || normalizedVk == 0x10)) {
+            return true;
+        }
+        return (modifiers & KeyboardPacket.MODIFIER_META) != 0
+                && (normalizedVk == 0x5B || normalizedVk == 0x5C);
+    }
+
     public synchronized void setKeyComboPressed(int vk, byte modifiers, boolean down) {
+        int normalizedVk = vk & 0xFF;
         if (modifiers == 0) {
-            setKeyPressed(vk, down);
+            setKeyPressed(normalizedVk, down);
             return;
         }
         int[] modVks = {
@@ -39,13 +59,13 @@ public final class VirtualKeyInputDispatcher {
         };
         if (down) {
             for (int modVk : modVks) {
-                if (modVk != 0) setKeyPressed(modVk, true);
+                if (modVk != 0 && modVk != normalizedVk) setKeyPressed(modVk, true);
             }
-            setKeyPressed(vk, true);
+            setKeyPressed(normalizedVk, true);
         } else {
-            setKeyPressed(vk, false);
+            setKeyPressed(normalizedVk, false);
             for (int i = modVks.length - 1; i >= 0; i--) {
-                if (modVks[i] != 0) setKeyPressed(modVks[i], false);
+                if (modVks[i] != 0 && modVks[i] != normalizedVk) setKeyPressed(modVks[i], false);
             }
         }
     }

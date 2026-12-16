@@ -1,5 +1,9 @@
 use crate::d3d_video::hardware_device;
-use std::{ptr, sync::Mutex};
+use std::{
+    ptr,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use windows::{
     core::{s, Error, Interface, Result, PCSTR},
     Win32::{
@@ -215,16 +219,20 @@ impl D3dPresenter {
 
     /// Display packed two-plane NV12 for SDR or packed P010 for HDR10.
     pub fn present(&mut self, data: &[u8], source: (u32, u32), target: (u32, u32)) -> Result<()> {
-        self.present_with_vsync(data, source, target, true)
+        self.present_with_vsync(data, source, target, true).map(|_| ())
     }
 
+    /// Upload and blit the frame, then present. Returns the duration spent on
+    /// texture upload and shader blit ONLY (excluding `IDXGISwapChain::Present`
+    /// VSync wait) so `render_ms` telemetry reflects GPU blit cost rather than
+    /// display refresh pacing.
     pub fn present_with_vsync(
         &mut self,
         data: &[u8],
         source: (u32, u32),
         target: (u32, u32),
         vsync: bool,
-    ) -> Result<()> {
+    ) -> Result<Duration> {
         validate_size(target)?;
         if self.inner.is_none() {
             unsafe {
@@ -235,7 +243,7 @@ impl D3dPresenter {
         }
         self.sync_hdr_metadata();
         match self.present_inner(data, source, target, vsync) {
-            Ok(()) => Ok(()),
+            Ok(blit_duration) => Ok(blit_duration),
             Err(err) if is_device_lost(err.code()) => {
                 unsafe {
                     // Drop the old swap chain before creating a replacement on the same HWND.
@@ -257,7 +265,7 @@ impl D3dPresenter {
         source: (u32, u32),
         target: (u32, u32),
         vsync: bool,
-    ) -> Result<()> {
+    ) -> Result<Duration> {
         let needs_color_space = {
             let inner = self
                 .inner
@@ -291,14 +299,18 @@ impl D3dPresenter {
             .as_mut()
             .ok_or_else(|| Error::from(E_UNEXPECTED))?;
         unsafe {
-            let back_buffer: ID3D11Texture2D = inner.chain.GetBuffer(0)?;
-            inner.renderer.blit(data, source, target, &back_buffer)?;
             let present_flags = if !vsync && inner.allow_tearing {
                 DXGI_PRESENT_ALLOW_TEARING
             } else {
                 DXGI_PRESENT(0)
             };
-            inner.chain.Present(u32::from(vsync), present_flags).ok()
+            measure_blit_excluding_present(
+                || {
+                    let back_buffer: ID3D11Texture2D = inner.chain.GetBuffer(0)?;
+                    inner.renderer.blit(data, source, target, &back_buffer)
+                },
+                || inner.chain.Present(u32::from(vsync), present_flags).ok(),
+            )
         }
     }
 
@@ -754,6 +766,17 @@ unsafe fn upload_dynamic_plane(
     Ok(())
 }
 
+fn measure_blit_excluding_present<E>(
+    blit: impl FnOnce() -> std::result::Result<(), E>,
+    present: impl FnOnce() -> std::result::Result<(), E>,
+) -> std::result::Result<Duration, E> {
+    let blit_started = Instant::now();
+    blit()?;
+    let blit_duration = blit_started.elapsed();
+    present()?;
+    Ok(blit_duration)
+}
+
 fn validate_size((width, height): (u32, u32)) -> Result<()> {
     if (1..=8192).contains(&width) && (1..=8192).contains(&height) {
         Ok(())
@@ -1005,5 +1028,21 @@ mod tests {
         assert_eq!(parsed.min_mastering_luminance, 500);
         assert_eq!(parsed.max_content_light_level, 800);
         assert_eq!(parsed.max_frame_average_light_level, 400);
+    }
+
+    #[test]
+    fn render_ms_timing_excludes_vsync_present_wait() {
+        let blit_duration = measure_blit_excluding_present::<()>(
+            || Ok(()),
+            || {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            blit_duration < Duration::from_millis(10),
+            "blit duration {blit_duration:?} must exclude Present() VSync wait"
+        );
     }
 }

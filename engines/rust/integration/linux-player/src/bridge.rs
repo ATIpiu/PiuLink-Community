@@ -277,9 +277,18 @@ impl ClientPlatformBridge for LinuxPlatformBridge {
     }
 }
 
-/// Classifies whether a session startup or termination code is retryable (exit code 10).
+/// Classifies whether a session startup error code is retryable (exit code 10).
 pub fn is_retryable_error(code: i32) -> bool {
-    matches!(code, -100 | -101 | -408 | -410 | -411 | -500 | -501 | -508)
+    matches!(
+        code,
+        -100 | -101 | -408 | -410 | -411 | -500 | -501 | -502 | -503 | -508
+    )
+}
+
+/// Classifies whether a mid-stream termination code is retryable (exit code 10),
+/// including `-1` (unexpected ENet control disconnect).
+pub fn is_retryable_termination(code: i32) -> bool {
+    code == -1 || is_retryable_error(code)
 }
 
 #[cfg(test)]
@@ -288,11 +297,17 @@ mod tests {
 
     #[test]
     fn classifies_retryable_session_errors() {
-        assert!(is_retryable_error(-100));
-        assert!(is_retryable_error(-408));
-        assert!(is_retryable_error(-508));
+        for code in [-100, -101, -408, -410, -411, -500, -501, -502, -503, -508] {
+            assert!(is_retryable_error(code));
+            assert!(is_retryable_termination(code));
+        }
+        assert!(!is_retryable_error(-1));
+        assert!(is_retryable_termination(-1));
         assert!(!is_retryable_error(0));
+        assert!(!is_retryable_termination(0));
         assert!(!is_retryable_error(-401));
+        assert!(!is_retryable_termination(-401));
+        assert!(!is_retryable_termination(-104));
     }
 
     #[test]

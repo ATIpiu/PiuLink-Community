@@ -51,11 +51,12 @@ export class DiagnosticUpload {
   static classifyReason(err: Error | string): string {
     const msg = (typeof err === 'string' ? err : err.message || '').toLowerCase();
     if (msg.includes('timeout') || msg.includes('超时')) return 'timeout';
-    if (msg.includes('tls') || msg.includes('ssl') || msg.includes('cert')) return 'tls';
     if (msg.includes('dns') || msg.includes('resolve') || msg.includes('host not found')) return 'dns';
     if (msg.includes('refused') || msg.includes('拒绝')) return 'refused';
     if (msg.includes('404') || msg.includes('offline') || msg.includes('离线')) return 'offline';
     if (msg.includes('401') || msg.includes('403') || msg.includes('rejected')) return 'rejected';
+    if (msg.includes('eof') || msg.includes('reset') || msg.includes('unreachable') || msg.includes('network')) return 'unreachable';
+    if (msg.includes('tls') || msg.includes('ssl') || msg.includes('cert')) return 'tls';
     if (msg.includes('http')) return 'protocol';
     if (msg.length > 0) return 'unreachable';
     return 'unknown';

@@ -160,22 +160,6 @@ impl AppleAppController {
         Some(host_id)
     }
 
-    pub(super) fn is_generic_device_name(raw: &str) -> bool {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return true;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "新主机" | "remote device" | "piulink" | "unknown" | "未知设备" | "localhost"
-        ) {
-            return true;
-        }
-        trimmed.parse::<std::net::IpAddr>().is_ok()
-            || trimmed.parse::<std::net::SocketAddr>().is_ok()
-    }
-
     pub(super) fn upsert_saved_device(
         &mut self,
         incoming_id: Option<&str>,
@@ -192,29 +176,35 @@ impl AppleAppController {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or(invite_hid);
-        let match_name = if !Self::is_generic_device_name(&display) {
-            Some(display.trim())
-        } else {
-            None
-        };
 
-        if let Some(existing) = self.state.devices.iter_mut().find(|d| {
-            candidate_id.is_some_and(|hid| d.id.eq_ignore_ascii_case(hid))
-                || d.address.eq_ignore_ascii_case(&formatted)
-                || (is_invite
-                    && d.invite_link
-                        .as_deref()
-                        .is_some_and(|link| link == formatted))
-                || d.routes
+        // Pass 1: match by strong host identity (UUID / hostId) first.
+        // Pass 2: only when no explicit candidate_id is provided, match by exact saved
+        // address/invite_link/route. Never fold distinct devices by display/host name.
+        let matched_idx = candidate_id
+            .and_then(|hid| {
+                self.state
+                    .devices
                     .iter()
-                    .any(|r| r.address.eq_ignore_ascii_case(&formatted))
-                || match_name.is_some_and(|name| {
-                    (!Self::is_generic_device_name(&d.host_name)
-                        && d.host_name.trim().eq_ignore_ascii_case(name))
-                        || (!Self::is_generic_device_name(&d.name)
-                            && d.name.trim().eq_ignore_ascii_case(name))
+                    .position(|d| d.id.eq_ignore_ascii_case(hid))
+            })
+            .or_else(|| {
+                if candidate_id.is_some() {
+                    return None;
+                }
+                self.state.devices.iter().position(|d| {
+                    d.address.eq_ignore_ascii_case(&formatted)
+                        || (is_invite
+                            && d.invite_link
+                                .as_deref()
+                                .is_some_and(|link| link == formatted))
+                        || d.routes
+                            .iter()
+                            .any(|r| r.address.eq_ignore_ascii_case(&formatted))
                 })
-        }) {
+            });
+
+        if let Some(idx) = matched_idx {
+            let existing = &mut self.state.devices[idx];
             if is_invite {
                 existing.invite = true;
                 existing.invite_link = Some(formatted.clone());
@@ -460,5 +450,52 @@ impl AppleAppController {
         self.state.status = msg.clone();
         self.state.toast = Some(msg.clone());
         DispatchResult::ok(action, msg)
+    }
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::AppleAppController;
+
+    #[test]
+    fn upsert_saved_device_keeps_same_name_distinct_hosts_separate() {
+        let mut app = AppleAppController::new(false);
+        app.state.devices.clear();
+        let id_a = app.upsert_saved_device(
+            Some("11111111-1111-1111-1111-111111111111"),
+            "Office-PC".into(),
+            "192.168.1.10".into(),
+            false,
+        );
+        let id_b = app.upsert_saved_device(
+            Some("22222222-2222-2222-2222-222222222222"),
+            "Office-PC".into(),
+            "192.168.1.20".into(),
+            false,
+        );
+        assert_ne!(id_a, id_b);
+        assert_eq!(app.state.devices.len(), 2);
+
+        // Updating by exact strong ID updates the matching record without touching the other.
+        let id_b_again = app.upsert_saved_device(
+            Some("22222222-2222-2222-2222-222222222222"),
+            "Office-PC".into(),
+            "192.168.1.21".into(),
+            false,
+        );
+        assert_eq!(id_b_again, id_b);
+        assert_eq!(app.state.devices.len(), 2);
+        assert_eq!(app.state.devices[0].address, "192.168.1.10");
+        assert_eq!(app.state.devices[1].address, "192.168.1.21");
+    }
+
+    #[test]
+    fn upsert_saved_device_without_id_does_not_merge_distinct_ip_same_name() {
+        let mut app = AppleAppController::new(false);
+        app.state.devices.clear();
+        let id_a = app.upsert_saved_device(None, "Studio-Mac".into(), "192.168.1.30".into(), false);
+        let id_b = app.upsert_saved_device(None, "Studio-Mac".into(), "192.168.1.31".into(), false);
+        assert_ne!(id_a, id_b);
+        assert_eq!(app.state.devices.len(), 2);
     }
 }

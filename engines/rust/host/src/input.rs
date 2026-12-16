@@ -149,6 +149,7 @@ pub struct SessionInput {
     desktop: InputDesktop,
     uipi_probe: input_uipi::UipiTargetProbe,
     uipi_diagnostics: input_uipi::UipiDiagnosticTracker,
+    unicode_pacer: UnicodePacer,
     pub gamepads: crate::gamepad::Gamepads,
 }
 
@@ -491,37 +492,234 @@ fn send_unicode_char(ch: char, inject: fn(&[INPUT]) -> Result<usize>) -> Result<
     submit_unicode(&events, inject)
 }
 
-fn send_unicode(bytes: &[u8], prefer_scancode: bool, inject: fn(&[INPUT]) -> Result<usize>) -> Result<()> {
-    let text = std::str::from_utf8(bytes).unwrap_or_default();
-    let total_chars = text.chars().count();
-    let pacing = if total_chars > 32 {
+fn send_unicode_single(
+    ch: char,
+    prefer_scancode: bool,
+    inject: fn(&[INPUT]) -> Result<usize>,
+) -> Result<()> {
+    if prefer_scancode {
+        if let Some(events) = ascii_char_events(ch) {
+            let delivered = inject(&events)?;
+            if delivered != events.len() {
+                if events.len() == 4 && delivered > 0 && delivered < 4 {
+                    let _ = inject(&events[3..4]);
+                }
+                return Err(InputRejected.into());
+            }
+            return Ok(());
+        }
+    }
+    send_unicode_char(ch, inject)
+}
+
+fn unicode_pacing(total_chars: usize) -> Duration {
+    if total_chars > 32 {
         Duration::from_millis(2)
     } else {
         Duration::from_millis(20)
-    };
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        let mut handled_scancode = false;
-        if prefer_scancode {
-            if let Some(events) = ascii_char_events(ch) {
-                let delivered = inject(&events)?;
-                if delivered != events.len() {
-                    if events.len() == 4 && delivered > 0 && delivered < 4 {
-                        let _ = inject(&events[3..4]);
+    }
+}
+
+struct UnicodeTask {
+    text: String,
+    prefer_scancode: bool,
+    prefer_broker: bool,
+}
+
+struct UnicodeQueueState {
+    queue: VecDeque<UnicodeTask>,
+    closed: bool,
+    cancel_gen: u64,
+}
+
+/// Ordered, cancellable per-session worker for paced multi-character Unicode
+/// injection so per-character delays never block the control/video send loop.
+#[derive(Default)]
+struct UnicodePacer {
+    worker: Option<UnicodeWorker>,
+}
+
+struct UnicodeWorker {
+    shared: std::sync::Arc<(std::sync::Mutex<UnicodeQueueState>, std::sync::Condvar)>,
+    pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl UnicodeWorker {
+    fn spawn(inject: fn(&[INPUT]) -> Result<usize>) -> Option<Self> {
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(UnicodeQueueState {
+                queue: VecDeque::new(),
+                closed: false,
+                cancel_gen: 0,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let pending = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_shared = std::sync::Arc::clone(&shared);
+        let worker_pending = std::sync::Arc::clone(&pending);
+        let handle = std::thread::Builder::new()
+            .name("unicode-input".into())
+            .spawn(move || {
+                let mut desktop_binding = thread_desktop::Binding::new();
+                loop {
+                    let (task, task_gen) = {
+                        let (lock, cvar) = &*worker_shared;
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        while guard.queue.is_empty() && !guard.closed {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.closed {
+                            return;
+                        }
+                        let Some(task) = guard.queue.pop_front() else {
+                            continue;
+                        };
+                        (task, guard.cancel_gen)
+                    };
+
+                    if !task.prefer_broker {
+                        let _ = desktop_binding
+                            .sync_input_with_access(thread_desktop::INPUT_DESKTOP_ACCESS);
                     }
-                    return Err(InputRejected.into());
+                    let total_chars = task.text.chars().count();
+                    let pacing = unicode_pacing(total_chars);
+                    let mut chars = task.text.chars().peekable();
+                    while let Some(ch) = chars.next() {
+                        let res = with_broker_preference(task.prefer_broker, || {
+                            send_unicode_single(ch, task.prefer_scancode, inject)
+                        });
+                        if res.is_err() {
+                            break;
+                        }
+                        if chars.peek().is_some() {
+                            let (lock, cvar) = &*worker_shared;
+                            let guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                            if guard.closed || guard.cancel_gen != task_gen {
+                                break;
+                            }
+                            let (guard, _) = match cvar.wait_timeout(guard, pacing) {
+                                Ok(pair) => pair,
+                                Err(_) => return,
+                            };
+                            if guard.closed || guard.cancel_gen != task_gen {
+                                break;
+                            }
+                        }
+                    }
+                    worker_pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 }
-                handled_scancode = true;
+            })
+            .ok()?;
+        Some(Self {
+            shared,
+            pending,
+            handle: Some(handle),
+        })
+    }
+
+    fn cancel_pending(&self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            let dropped = guard.queue.len();
+            guard.queue.clear();
+            guard.cancel_gen = guard.cancel_gen.wrapping_add(1);
+            if dropped > 0 {
+                self.pending
+                    .fetch_sub(dropped, std::sync::atomic::Ordering::AcqRel);
             }
-        }
-        if !handled_scancode {
-            send_unicode_char(ch, inject)?;
-        }
-        if chars.peek().is_some() {
-            std::thread::sleep(pacing);
+            cvar.notify_all();
         }
     }
-    Ok(())
+}
+
+impl Drop for UnicodeWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.closed = true;
+            let dropped = guard.queue.len();
+            guard.queue.clear();
+            guard.cancel_gen = guard.cancel_gen.wrapping_add(1);
+            if dropped > 0 {
+                self.pending
+                    .fetch_sub(dropped, std::sync::atomic::Ordering::AcqRel);
+            }
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl UnicodePacer {
+    const MAX_QUEUED_CHUNKS: usize = 256;
+
+    fn has_pending(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| {
+            worker.pending.load(std::sync::atomic::Ordering::Acquire) > 0
+        })
+    }
+
+    fn cancel_pending(&self) {
+        if let Some(worker) = &self.worker {
+            worker.cancel_pending();
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        bytes: &[u8],
+        prefer_scancode: bool,
+        prefer_broker: bool,
+        inject: fn(&[INPUT]) -> Result<usize>,
+    ) -> Result<()> {
+        let text = std::str::from_utf8(bytes).unwrap_or_default();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let mut chars = text.chars();
+        let first = chars.next().unwrap();
+        // Fast path: single-character commit with no queued work injects
+        // immediately without spawning a thread or sleeping.
+        if chars.next().is_none() && !self.has_pending() {
+            return send_unicode_single(first, prefer_scancode, inject);
+        }
+
+        if self.worker.is_none() {
+            self.worker = UnicodeWorker::spawn(inject);
+        }
+        let Some(worker) = &self.worker else {
+            // Fallback if OS thread creation fails: inject the first char only
+            // rather than stalling the video loop.
+            return send_unicode_single(first, prefer_scancode, inject);
+        };
+        let (lock, cvar) = &*worker.shared;
+        if let Ok(mut guard) = lock.lock() {
+            if !guard.closed && guard.queue.len() < Self::MAX_QUEUED_CHUNKS {
+                guard.queue.push_back(UnicodeTask {
+                    text: text.to_owned(),
+                    prefer_scancode,
+                    prefer_broker,
+                });
+                worker
+                    .pending
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                cvar.notify_all();
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn send_secure_text(text: &str) -> Result<()> {
@@ -900,8 +1098,10 @@ impl SessionInput {
                 }
             }
             0x17 => {
-                let prefer_scancode = self.desktop.is_secure() || is_password_focus();
-                send_unicode(&body[8..], prefer_scancode, inject)?;
+                let prefer_broker = self.desktop.is_secure();
+                let prefer_scancode = prefer_broker || is_password_focus();
+                self.unicode_pacer
+                    .dispatch(&body[8..], prefer_scancode, prefer_broker, inject)?;
             }
             pointer_packet::TOUCH | pointer_packet::PEN => {
                 if let Some(packet) = pointer_packet::Packet::decode(body) {
@@ -975,6 +1175,8 @@ impl SessionInput {
 }
 impl Drop for SessionInput {
     fn drop(&mut self) {
+        self.unicode_pacer.cancel_pending();
+        self.unicode_pacer.worker.take();
         if self.secure_touch_id.take().is_some() {
             let _ = send_button(1, true);
         }
@@ -1295,5 +1497,57 @@ mod tests {
         assert!(!input.uipi_blocked());
         assert_eq!(input.uipi_blocked_count(), 0);
         assert_eq!(input.uipi_status(), input_uipi::UipiDiagnosticStatus::default());
+    }
+
+    #[test]
+    fn unicode_pacer_does_not_block_caller_and_preserves_order_and_cancels() {
+        use std::sync::Mutex;
+        static CAPTURED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+        fn stub_inject(events: &[INPUT]) -> Result<usize> {
+            let mut guard = CAPTURED.lock().unwrap();
+            for ev in events {
+                unsafe {
+                    if ev.r#type == INPUT_KEYBOARD
+                        && (ev.Anonymous.ki.dwFlags & KEYEVENTF_KEYUP) == KEYBD_EVENT_FLAGS(0)
+                    {
+                        guard.push(ev.Anonymous.ki.wScan);
+                    }
+                }
+            }
+            Ok(events.len())
+        }
+
+        CAPTURED.lock().unwrap().clear();
+        let mut pacer = UnicodePacer::default();
+        let start = Instant::now();
+        // 8-char chunk would have slept 140ms synchronously; async dispatch must return immediately.
+        pacer
+            .dispatch("你好世界测试文本".as_bytes(), false, false, stub_inject)
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "unicode dispatch blocked caller for {:?}",
+            start.elapsed()
+        );
+
+        // Wait for worker to drain all 8 UTF-16 code units in order.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pacer.has_pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let expected: Vec<u16> = "你好世界测试文本".encode_utf16().collect();
+        assert_eq!(*CAPTURED.lock().unwrap(), expected);
+
+        // Queue a 32-char string (~620ms) and immediately drop pacer: must cancel promptly.
+        pacer
+            .dispatch("abcdefghijklmnopqrstuvwxyz012345".as_bytes(), false, false, stub_inject)
+            .unwrap();
+        let drop_start = Instant::now();
+        drop(pacer);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(100),
+            "dropping UnicodePacer blocked for {:?}",
+            drop_start.elapsed()
+        );
     }
 }

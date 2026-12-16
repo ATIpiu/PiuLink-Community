@@ -87,4 +87,28 @@ public class VirtualKeyInputDispatcherTest {
         assertEquals("S:1", sink.events.get(0));
         assertEquals("S:-1", sink.events.get(1));
     }
+
+    @Test
+    public void detectsRedundantModifierPrimaryKeyAndDeduplicatesComboRefCount() {
+        assertTrue(VirtualKeyInputDispatcher.isRedundantComboPrimaryKey(0xA2, KeyboardPacket.MODIFIER_CTRL));
+        assertTrue(VirtualKeyInputDispatcher.isRedundantComboPrimaryKey(0xA4, KeyboardPacket.MODIFIER_ALT));
+        assertTrue(VirtualKeyInputDispatcher.isRedundantComboPrimaryKey(0xA0, KeyboardPacket.MODIFIER_SHIFT));
+        assertTrue(VirtualKeyInputDispatcher.isRedundantComboPrimaryKey(0x5B, KeyboardPacket.MODIFIER_META));
+        assertFalse(VirtualKeyInputDispatcher.isRedundantComboPrimaryKey(0x43, KeyboardPacket.MODIFIER_CTRL));
+        assertFalse(VirtualKeyInputDispatcher.isRedundantComboPrimaryKey(0xA0, KeyboardPacket.MODIFIER_CTRL));
+
+        RecordingSink sink = new RecordingSink();
+        VirtualKeyInputDispatcher dispatcher = new VirtualKeyInputDispatcher(sink);
+
+        // Even if a legacy layout contains Ctrl+Ctrl, pressing & releasing must not double-refcount.
+        dispatcher.setKeyComboPressed(0xA2, KeyboardPacket.MODIFIER_CTRL, true);
+        assertTrue(dispatcher.isKeyHeld(0xA2));
+        assertEquals(1, sink.events.size());
+        assertEquals("K:80a2:3:02", sink.events.get(0));
+
+        dispatcher.setKeyComboPressed(0xA2, KeyboardPacket.MODIFIER_CTRL, false);
+        assertFalse(dispatcher.isKeyHeld(0xA2));
+        assertEquals(2, sink.events.size());
+        assertEquals("K:80a2:4:00", sink.events.get(1));
+    }
 }

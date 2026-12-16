@@ -357,11 +357,16 @@ internal sealed class TerminalSessionWindow : Window
         });
 
         var terminateBtn = new Button { Content = "结束会话", Classes = { "danger-matte" }, IsEnabled = !busy };
-        terminateBtn.Click += async (_, _) => await RunOperationAsync(async ct =>
+        terminateBtn.Click += async (_, _) =>
         {
-            await terminalClient.DeleteSessionAsync(endpoint, session.Id, removeHistory: false, ct);
-            currentList = await terminalClient.ListSessionsAsync(endpoint, ct);
-        });
+            if (!await ConfirmActionAsync("结束远程终端会话", $"确定要结束会话 #{shortId}（{title}）吗？正在运行的命令将被终止。", "结束会话"))
+                return;
+            await RunOperationAsync(async ct =>
+            {
+                await terminalClient.DeleteSessionAsync(endpoint, session.Id, removeHistory: false, ct);
+                currentList = await terminalClient.ListSessionsAsync(endpoint, ct);
+            });
+        };
 
         var actions = new WrapPanel
         {
@@ -437,11 +442,16 @@ internal sealed class TerminalSessionWindow : Window
         });
 
         var deleteBtn = new Button { Content = "删除记录", Classes = { "danger-matte" }, IsEnabled = !busy };
-        deleteBtn.Click += async (_, _) => await RunOperationAsync(async ct =>
+        deleteBtn.Click += async (_, _) =>
         {
-            await terminalClient.DeleteSessionAsync(endpoint, session.Id, removeHistory: true, ct);
-            currentList = await terminalClient.ListSessionsAsync(endpoint, ct);
-        });
+            if (!await ConfirmActionAsync("删除历史终端记录", $"确定要永久删除会话 #{shortId}（{title}）的历史输出记录吗？", "删除记录"))
+                return;
+            await RunOperationAsync(async ct =>
+            {
+                await terminalClient.DeleteSessionAsync(endpoint, session.Id, removeHistory: true, ct);
+                currentList = await terminalClient.ListSessionsAsync(endpoint, ct);
+            });
+        };
 
         var actions = new WrapPanel
         {
@@ -452,6 +462,43 @@ internal sealed class TerminalSessionWindow : Window
         };
 
         return WrapCard(new StackPanel { Spacing = 6, Children = { topRow, timeText, actions } });
+    }
+
+    private async Task<bool> ConfirmActionAsync(string title, string message, string confirmLabel)
+    {
+        var cancelBtn = new Button { Content = "取消", Classes = { "secondary-matte" } };
+        var okBtn = new Button { Content = confirmLabel, Classes = { "danger-matte" } };
+        var dialog = new Window
+        {
+            Title = title,
+            Width = 420,
+            SizeToContent = SizeToContent.Height,
+            CanResize = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new Border
+            {
+                Padding = new Thickness(20),
+                Child = new StackPanel
+                {
+                    Spacing = 14,
+                    Children =
+                    {
+                        new TextBlock { Text = title, FontSize = 15, FontWeight = FontWeight.SemiBold },
+                        new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, Classes = { "muted" } },
+                        new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal,
+                            HorizontalAlignment = HorizontalAlignment.Right,
+                            Spacing = 8,
+                            Children = { cancelBtn, okBtn }
+                        }
+                    }
+                }
+            }
+        };
+        cancelBtn.Click += (_, _) => dialog.Close(false);
+        okBtn.Click += (_, _) => dialog.Close(true);
+        return await dialog.ShowDialog<bool>(this);
     }
 
     private void ShowTranscriptDialog(TerminalSessionInfo session, TerminalTranscriptResponse transcript)

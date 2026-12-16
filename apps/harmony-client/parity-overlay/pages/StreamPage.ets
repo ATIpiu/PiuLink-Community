@@ -929,7 +929,8 @@ struct StreamPage {
     // 取消未识别 USB 手柄检测定时器
     this.cancelUnhandledUsbDetection();
     
-    // 取消生命周期监听
+    // 取消生命周期监听与自动重连定时器
+    this.lifecycleManager.cancelPendingReconnect();
     this.lifecycleManager.unregisterAppStateListener();
     this.lifecycleManager.unregisterDisplayChangeListener();
 
@@ -2388,6 +2389,7 @@ struct StreamPage {
       await this.launchStream();
       if (this.pageDisposed || this.streamExiting || this.viewModel.isStopping) return;
       this.streamStartedAtMs = Date.now();
+      this.lifecycleManager.markStreamConnected();
 
       // 串流就绪后再做 AI 服务可用性探测，避免与启动链路抢带宽
       this.probeAiAvailableDeferred();
@@ -2848,6 +2850,7 @@ struct StreamPage {
     // 退出串流开始：浮层此后关闭不再恢复任何输入（战报页需要物理按键，
     // teardown 期间的恢复也无意义；页面销毁时随页面终结）
     this.streamExiting = true;
+    this.lifecycleManager.cancelPendingReconnect();
 
     this.stopClipboardSync();
     this.releaseActiveDisplayLease();
@@ -2900,6 +2903,7 @@ struct StreamPage {
     // 退出串流开始：浮层此后关闭不再恢复任何输入（战报页需要物理按键，
     // teardown 期间的恢复也无意义；页面销毁时随页面终结）
     this.streamExiting = true;
+    this.lifecycleManager.cancelPendingReconnect();
 
     this.stopClipboardSync();
     this.releaseActiveDisplayLease();
@@ -2974,6 +2978,7 @@ struct StreamPage {
       await this.launchStream();
       if (this.pageDisposed || this.streamExiting || this.viewModel.isStopping) return;
       this.streamStartedAtMs = Date.now();
+      this.lifecycleManager.markStreamConnected();
 
       // 连接终止时已停用键盘转发，重连成功后恢复（条件判断在 startKeyInterceptor
       // 内部；复核逻辑同 startStreaming：不能用等首帧才翻转的 isConnected，

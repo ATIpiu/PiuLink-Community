@@ -140,4 +140,31 @@ public class HostIdentityDeduplicationTest {
             assertTrue(expected.getMessage().contains("Unable to persist client unique ID"));
         }
     }
+
+    @Test
+    public void sameHostnameWithDifferentUuidAndCertDoesNotMergeDistinctHosts() {
+        ComputerDetails offlinePc = new ComputerDetails();
+        offlinePc.uuid = "11111111-1111-1111-1111-111111111111";
+        offlinePc.name = "Office-PC";
+        offlinePc.state = ComputerDetails.State.OFFLINE;
+        offlinePc.serverCert = stubCert(new byte[]{1, 2, 3, 4});
+
+        ComputerDetails onlinePc = new ComputerDetails();
+        onlinePc.uuid = "22222222-2222-2222-2222-222222222222";
+        onlinePc.name = "Office-PC";
+        onlinePc.state = ComputerDetails.State.ONLINE;
+        onlinePc.serverCert = stubCert(new byte[]{5, 6, 7, 8});
+
+        assertFalse(ComputerManagerService.isSameHostIdentity(offlinePc, onlinePc));
+
+        ComputerDetails sameUuidCaseVariant = new ComputerDetails();
+        sameUuidCaseVariant.uuid = "11111111-1111-1111-1111-111111111111".toUpperCase();
+        sameUuidCaseVariant.name = "Renamed-PC";
+        assertTrue(ComputerManagerService.isSameHostIdentity(offlinePc, sameUuidCaseVariant));
+
+        ComputerDetails sameCertRotatedUuid = new ComputerDetails();
+        sameCertRotatedUuid.uuid = "33333333-3333-3333-3333-333333333333";
+        sameCertRotatedUuid.serverCert = stubCert(new byte[]{1, 2, 3, 4});
+        assertTrue(ComputerManagerService.isSameHostIdentity(offlinePc, sameCertRotatedUuid));
+    }
 }

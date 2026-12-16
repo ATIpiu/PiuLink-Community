@@ -262,28 +262,32 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
             current_password,
             new_password,
         } => {
-            let auth_arc = shared_authority()?;
-            let mut auth = auth_arc
-                .lock()
-                .map_err(|_| "本机邀请状态锁已损坏。".to_string())?;
-            auth.reload_from_disk();
-            let res = match current_password.as_deref() {
-                Some(cur) => auth.set_password(Some(cur), new_password),
-                None => auth.set_password_local(new_password),
-            };
-            res.map_err(|e| format!("设置访问密码失败：{e}"))?;
-            publish_authority_invite(&auth);
+            {
+                let auth_arc = shared_authority()?;
+                let mut auth = auth_arc
+                    .lock()
+                    .map_err(|_| "本机邀请状态锁已损坏。".to_string())?;
+                auth.reload_from_disk();
+                let res = match current_password.as_deref() {
+                    Some(cur) => auth.set_password(Some(cur), new_password),
+                    None => auth.set_password_local(new_password),
+                };
+                res.map_err(|e| format!("设置访问密码失败：{e}"))?;
+                publish_authority_invite(&auth);
+            }
             Ok(build_state())
         }
         Command::SetRendezvousServers(servers) => {
-            let auth_arc = shared_authority()?;
-            let mut auth = auth_arc
-                .lock()
-                .map_err(|_| "本机邀请状态锁已损坏。".to_string())?;
-            auth.reload_from_disk();
-            auth.set_rendezvous_servers(servers.clone())
-                .map_err(|e| format!("保存打洞服务器失败：{e}"))?;
-            publish_authority_invite(&auth);
+            {
+                let auth_arc = shared_authority()?;
+                let mut auth = auth_arc
+                    .lock()
+                    .map_err(|_| "本机邀请状态锁已损坏。".to_string())?;
+                auth.reload_from_disk();
+                auth.set_rendezvous_servers(servers.clone())
+                    .map_err(|e| format!("保存打洞服务器失败：{e}"))?;
+                publish_authority_invite(&auth);
+            }
             Ok(build_state())
         }
     }

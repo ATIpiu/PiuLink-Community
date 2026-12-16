@@ -1,3 +1,5 @@
+include_guard(GLOBAL)
+
 # OHOS_ARCH is selected by the SDK toolchain separately for each HAP ABI.
 if(OHOS_ARCH STREQUAL "arm64-v8a")
     set(PIULINK_TARGET aarch64-unknown-linux-ohos)

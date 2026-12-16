@@ -10,7 +10,7 @@ use std::{
     io,
     net::UdpSocket,
     sync::{
-        atomic::{AtomicBool, AtomicI8, Ordering},
+        atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -26,6 +26,8 @@ const IDR_DEBOUNCE: Duration = Duration::from_millis(120);
 const PENDING_FRAME_TIMEOUT: Duration = Duration::from_millis(120);
 const RATE_SAMPLE: Duration = Duration::from_secs(1);
 const HDR_STATUS: u16 = 0x010e;
+const DECODE_QUEUE_CAPACITY: usize = 2;
+const NO_DECODED_FRAME_MS: u64 = u64::MAX;
 
 #[derive(Clone, Copy)]
 pub enum StartupPhase {
@@ -98,6 +100,7 @@ pub fn play(
             "The local display cannot present the requested HDR stream",
         ));
     }
+    let _timer_guard = TimerResolutionGuard::new(1);
     hooks.startup(StartupPhase::Negotiating);
     let setup = crate::rtsp::negotiate_with_microphone(request, stopped, hooks.wants_foundation_microphone())?;
     hooks.negotiated_microphone(setup.microphone_port);
@@ -105,11 +108,7 @@ pub fn play(
     let hdr = setup.video_profile.bit_depth() == 10;
     let control_protocol = NegotiatedControl::select(request.version, setup.encryption)?;
     let mut audio = MediaSocket::open(setup.audio, false)?;
-    let mut audio_output = Audio::open(
-        request.channels,
-        &setup.audio_payload,
-        (setup.encryption & 4 != 0).then_some((request.key, request.key_id)),
-    )?;
+    let audio_key = (setup.encryption & 4 != 0).then_some((request.key, request.key_id));
     audio.ping()?;
     let modern = request.version[3] < 0;
     let mut control = Control::connect(
@@ -132,8 +131,6 @@ pub fn play(
     let host_hdr_state = Arc::new(AtomicI8::new(-1));
     let mut host_hdr = None;
     let mut pending_hdr: Option<DecodedFrames> = None;
-    let mut last_audio_ping = Instant::now();
-    let mut audio_data = [0; 4096];
     let mut text = None::<TextTransfer>;
     struct HdrMetadataGuard;
     impl Drop for HdrMetadataGuard {
@@ -163,6 +160,7 @@ pub fn play(
     let worker_hdr = Arc::clone(&host_hdr_state);
     let (video_tx, video_rx) = mpsc::channel::<VideoEvent>();
     let worker_stop = Arc::new(AtomicBool::new(false));
+    let audio_muted = Arc::new(AtomicBool::new(hooks.muted()));
     struct StopGuard<'a>(&'a AtomicBool);
     impl Drop for StopGuard<'_> {
         fn drop(&mut self) {
@@ -172,11 +170,86 @@ pub fn play(
 
     thread::scope(|scope| {
         let _stop_guard = StopGuard(&worker_stop);
-        let video_tx_err = video_tx.clone();
         let hdr_flag = hdr;
         let version0 = request.version;
         let worker_stopped = stopped;
         let local_stop = &worker_stop;
+
+        // Dedicated audio receive + Opus decode + WASAPI output thread so the main
+        // loop wakes immediately on video events without stalling in `audio.receive()`.
+        let audio_tx = video_tx.clone();
+        let audio_muted_worker = Arc::clone(&audio_muted);
+        let audio_channels = request.channels;
+        let audio_payload = setup.audio_payload.as_str();
+        scope.spawn(move || {
+            let run = || -> io::Result<()> {
+                let mut audio = audio;
+                let mut audio_output = Audio::open(audio_channels, audio_payload, audio_key)?;
+                let mut last_audio_ping = Instant::now();
+                let mut audio_data = [0u8; 4096];
+                while !worker_stopped.load(Ordering::Acquire)
+                    && !local_stop.load(Ordering::Acquire)
+                {
+                    if last_audio_ping.elapsed() >= MEDIA_PING {
+                        audio.ping()?;
+                        last_audio_ping = Instant::now();
+                    }
+                    if let Some(first_size) = audio.receive(&mut audio_data)? {
+                        audio_output.push(
+                            &audio_data[..first_size],
+                            audio_muted_worker.load(Ordering::Relaxed),
+                        );
+                        let _ = audio.set_burst_nonblocking(true);
+                        let mut burst_err = None;
+                        for _ in 0..7 {
+                            if worker_stopped.load(Ordering::Acquire)
+                                || local_stop.load(Ordering::Acquire)
+                            {
+                                break;
+                            }
+                            match audio.receive(&mut audio_data) {
+                                Ok(Some(size)) => {
+                                    audio_output.push(
+                                        &audio_data[..size],
+                                        audio_muted_worker.load(Ordering::Relaxed),
+                                    );
+                                }
+                                Ok(None) => break,
+                                Err(err) => {
+                                    burst_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = audio.set_burst_nonblocking(false);
+                        if let Some(err) = burst_err {
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok(())
+            };
+            if let Err(err) = run() {
+                let _ = audio_tx.send(VideoEvent::Fatal(err));
+            }
+        });
+
+        let session_started = Instant::now();
+        let decode_needs_idr = Arc::new(AtomicBool::new(false));
+        let decode_us_total = Arc::new(AtomicU64::new(0));
+        let decode_frame_count = Arc::new(AtomicU32::new(0));
+        let last_decoded_ms = Arc::new(AtomicU64::new(NO_DECODED_FRAME_MS));
+        let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeUnit>(DECODE_QUEUE_CAPACITY);
+
+        // Dedicated video decoder thread so synchronous D3D11 Map(READ) never stalls
+        // UDP socket burst draining.
+        let dec_video_tx = video_tx.clone();
+        let dec_video_tx_err = video_tx.clone();
+        let dec_hdr = Arc::clone(&worker_hdr);
+        let dec_needs_idr = Arc::clone(&decode_needs_idr);
+        let dec_us_total = Arc::clone(&decode_us_total);
+        let dec_frame_count = Arc::clone(&decode_frame_count);
+        let dec_last_ms = Arc::clone(&last_decoded_ms);
         scope.spawn(move || {
             let run = || -> io::Result<()> {
                 let mut decoder = SessionDecoder::open(profile, request, true).map_err(|error| {
@@ -189,32 +262,150 @@ pub fn play(
                         io::Error::other(error)
                     }
                 })?;
+                let mut consecutive_decode_errors = 0u32;
+                let mut wait_idr = false;
+                while let Ok(unit) = decode_rx.recv() {
+                    if worker_stopped.load(Ordering::Acquire)
+                        || local_stop.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    if unit.keyframe {
+                        wait_idr = false;
+                    } else if wait_idr {
+                        continue;
+                    }
+                    let decode_started = Instant::now();
+                    let decoded = match decoder.push(&unit.bytes, unit.timestamp) {
+                        Ok(decoded) => {
+                            consecutive_decode_errors = 0;
+                            let elapsed_us = decode_started
+                                .elapsed()
+                                .as_micros()
+                                .min(u64::MAX as u128) as u64;
+                            dec_us_total.fetch_add(elapsed_us, Ordering::Relaxed);
+                            dec_frame_count.fetch_add(1, Ordering::Relaxed);
+                            decoded
+                        }
+                        Err(error)
+                            if profile.packed_444().is_some()
+                                && error.code()
+                                    == windows::Win32::Media::MediaFoundation::MF_E_UNSUPPORTED_FORMAT =>
+                        {
+                            return Err(io::Error::new(io::ErrorKind::Unsupported, error));
+                        }
+                        Err(error)
+                            if decoder.is_native_d3d11va()
+                                && is_dxgi_device_lost_hresult(error.code()) =>
+                        {
+                            wait_idr = true;
+                            dec_needs_idr.store(true, Ordering::Release);
+                            let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
+                            DecodedFrames::None
+                        }
+                        Err(error)
+                            if decoder.uses_d3d11()
+                                && is_dxgi_device_lost_hresult(error.code()) =>
+                        {
+                            let replacement = recover_mf_d3d11_decoder(
+                                true,
+                                || SessionDecoder::open(profile, request, true),
+                                || SessionDecoder::open(profile, request, false),
+                            )?;
+                            decoder = replacement;
+                            consecutive_decode_errors = 0;
+                            wait_idr = true;
+                            dec_needs_idr.store(true, Ordering::Release);
+                            let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
+                            DecodedFrames::None
+                        }
+                        Err(error) => {
+                            consecutive_decode_errors += 1;
+                            if consecutive_decode_errors < MAX_CONSECUTIVE_DECODE_ERRORS {
+                                wait_idr = true;
+                                dec_needs_idr.store(true, Ordering::Release);
+                                let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
+                                DecodedFrames::None
+                            } else if decoder.uses_d3d11() {
+                                let replacement = recover_mf_d3d11_decoder(
+                                    false,
+                                    || SessionDecoder::open(profile, request, true),
+                                    || SessionDecoder::open(profile, request, false),
+                                )?;
+                                decoder = replacement;
+                                consecutive_decode_errors = 0;
+                                wait_idr = true;
+                                dec_needs_idr.store(true, Ordering::Release);
+                                let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
+                                DecodedFrames::None
+                            } else {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ConnectionReset,
+                                    error,
+                                ));
+                            }
+                        }
+                    };
+                    dec_last_ms.store(
+                        session_started
+                            .elapsed()
+                            .as_millis()
+                            .min((NO_DECODED_FRAME_MS - 1) as u128) as u64,
+                        Ordering::Release,
+                    );
+                    let hdr_pending = hdr_flag
+                        && dec_hdr.load(Ordering::Acquire) < 0
+                        && decoded.is_hdr_pending();
+                    if dec_video_tx
+                        .send(VideoEvent::Decoded {
+                            frames: decoded,
+                            hdr_pending,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(())
+            };
+            if let Err(err) = run() {
+                let _ = dec_video_tx_err.send(VideoEvent::Fatal(err));
+            }
+        });
+
+        let video_tx_err = video_tx.clone();
+        let rx_needs_idr = Arc::clone(&decode_needs_idr);
+        let rx_us_total = Arc::clone(&decode_us_total);
+        let rx_frame_count = Arc::clone(&decode_frame_count);
+        let rx_last_ms = Arc::clone(&last_decoded_ms);
+        scope.spawn(move || {
+            let run = || -> io::Result<()> {
                 let mut video = MediaSocket::open(video_channel, false)?;
                 video.ping()?;
                 let mut receiver = receiver;
-                let started = Instant::now();
-                let mut last_frame = None;
+                let started = session_started;
                 let mut last_ping = started;
                 let mut last_idr = started;
                 let mut rate_sample = started;
-                let mut decode_duration = Duration::ZERO;
-                let mut decode_count = 0u32;
-                let mut consecutive_decode_errors = 0u32;
                 let mut needs_idr = true;
                 let mut pending_frame: Option<(u32, Instant)> = None;
                 let mut clock = Timeline::default();
                 let mut video_data = [0; 4096];
                 while !worker_stopped.load(Ordering::Acquire) && !local_stop.load(Ordering::Acquire)
                 {
+                    if rx_needs_idr.swap(false, Ordering::AcqRel) {
+                        needs_idr = true;
+                        last_idr = Instant::now();
+                    }
                     let now = Instant::now();
                     let elapsed = now.duration_since(rate_sample);
                     if elapsed >= RATE_SAMPLE {
                         let mut sample = receiver.take_bitrate_metrics().sample(elapsed);
+                        let decode_count = rx_frame_count.swap(0, Ordering::AcqRel);
+                        let decode_us = rx_us_total.swap(0, Ordering::AcqRel);
                         sample.decode_ms = (decode_count > 0)
-                            .then(|| decode_duration.as_secs_f32() * 1000.0 / decode_count as f32);
+                            .then(|| decode_us as f32 / (decode_count as f32 * 1000.0));
                         rate_sample = now;
-                        decode_duration = Duration::ZERO;
-                        decode_count = 0;
                         let _ = video_tx.send(VideoEvent::Sample { sample });
                     }
                     if last_ping.elapsed() >= MEDIA_PING {
@@ -245,6 +436,7 @@ pub fn play(
                         video.set_burst_nonblocking(true)?;
                         let mut first = Some(first_size);
                         let mut burst_err: Option<io::Error> = None;
+                        let mut decoder_disconnected = false;
                         for _ in 0..2048 {
                             if worker_stopped.load(Ordering::Acquire)
                                 || local_stop.load(Ordering::Acquire)
@@ -264,6 +456,10 @@ pub fn play(
                             };
                             let mut next_event = Some(receiver.push(&mut video_data[..size]));
                             while let Some(event) = next_event.take() {
+                                if rx_needs_idr.swap(false, Ordering::AcqRel) {
+                                    needs_idr = true;
+                                    last_idr = Instant::now();
+                                }
                                 let complete = match &event {
                                     ReceiveEvent::Frame(unit) => Some(unit.number),
                                     _ => None,
@@ -278,113 +474,39 @@ pub fn play(
                                             needs_idr = false;
                                         }
                                         let timestamp = clock.sample(unit.timestamp_90khz);
-                                        let decode_started = Instant::now();
-                                        let decoded = match decoder.push(&unit.bytes, timestamp) {
-                                            Ok(decoded) => {
-                                                consecutive_decode_errors = 0;
-                                                decode_duration += decode_started.elapsed();
-                                                decode_count += 1;
-                                                decoded
+                                        match enqueue_decode_unit(
+                                            &decode_tx,
+                                            DecodeUnit {
+                                                bytes: unit.bytes,
+                                                timestamp,
+                                                keyframe: unit.keyframe,
+                                            },
+                                            worker_stopped,
+                                            local_stop,
+                                        ) {
+                                            EnqueueDecode::Queued => {
+                                                next_event = receiver.pop_ready();
                                             }
-                                            Err(error)
-                                                if profile.packed_444().is_some()
-                                                    && error.code()
-                                                        == windows::Win32::Media::MediaFoundation::MF_E_UNSUPPORTED_FORMAT =>
-                                            {
-                                                burst_err = Some(io::Error::new(
-                                                    io::ErrorKind::Unsupported,
-                                                    error,
-                                                ));
-                                                break;
-                                            }
-                                            Err(error)
-                                                if decoder.is_native_d3d11va()
-                                                    && is_dxgi_device_lost_hresult(error.code()) =>
-                                            {
+                                            EnqueueDecode::DroppedNeedKeyframe => {
                                                 needs_idr = true;
-                                                let _ = video_tx.send(VideoEvent::NeedKeyframe);
-                                                last_idr = Instant::now();
-                                                DecodedFrames::None
-                                            }
-                                            Err(error)
-                                                if decoder.uses_d3d11()
-                                                    && is_dxgi_device_lost_hresult(error.code()) =>
-                                            {
-                                                match recover_mf_d3d11_decoder(
-                                                    true,
-                                                    || SessionDecoder::open(profile, request, true),
-                                                    || SessionDecoder::open(profile, request, false),
-                                                ) {
-                                                    Ok(replacement) => {
-                                                        decoder = replacement;
-                                                        consecutive_decode_errors = 0;
-                                                        needs_idr = true;
-                                                        let _ =
-                                                            video_tx.send(VideoEvent::NeedKeyframe);
-                                                        last_idr = Instant::now();
-                                                        DecodedFrames::None
-                                                    }
-                                                    Err(err) => {
-                                                        burst_err = Some(err);
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            Err(error) => {
-                                                consecutive_decode_errors += 1;
-                                                if consecutive_decode_errors
-                                                    < MAX_CONSECUTIVE_DECODE_ERRORS
+                                                let promoted = receiver.pop_ready();
+                                                let promoted_is_idr = matches!(
+                                                    &promoted,
+                                                    Some(ReceiveEvent::Frame(u)) if u.keyframe
+                                                );
+                                                if !promoted_is_idr
+                                                    && last_idr.elapsed() >= IDR_DEBOUNCE
                                                 {
-                                                    needs_idr = true;
                                                     let _ = video_tx.send(VideoEvent::NeedKeyframe);
                                                     last_idr = Instant::now();
-                                                    DecodedFrames::None
-                                                } else if decoder.uses_d3d11() {
-                                                    match recover_mf_d3d11_decoder(
-                                                        false,
-                                                        || {
-                                                            SessionDecoder::open(
-                                                                profile, request, true,
-                                                            )
-                                                        },
-                                                        || {
-                                                            SessionDecoder::open(
-                                                                profile, request, false,
-                                                            )
-                                                        },
-                                                    ) {
-                                                        Ok(replacement) => {
-                                                            decoder = replacement;
-                                                            consecutive_decode_errors = 0;
-                                                            needs_idr = true;
-                                                            let _ = video_tx
-                                                                .send(VideoEvent::NeedKeyframe);
-                                                            last_idr = Instant::now();
-                                                            DecodedFrames::None
-                                                        }
-                                                        Err(err) => {
-                                                            burst_err = Some(err);
-                                                            break;
-                                                        }
-                                                    }
-                                                } else {
-                                                    burst_err = Some(io::Error::new(
-                                                        io::ErrorKind::ConnectionReset,
-                                                        error,
-                                                    ));
-                                                    break;
                                                 }
+                                                next_event = promoted;
                                             }
-                                        };
-                                        last_frame = Some(Instant::now());
-                                        let hdr_pending = hdr_flag
-                                            && worker_hdr.load(Ordering::Acquire) < 0
-                                            && decoded.is_hdr_pending();
-                                        let _ = video_tx.send(VideoEvent::Decoded {
-                                            frames: decoded,
-                                            hdr_pending,
-                                        });
-                                        next_event = receiver.pop_ready();
+                                            EnqueueDecode::Disconnected => {
+                                                decoder_disconnected = true;
+                                                break;
+                                            }
+                                        }
                                     }
                                     ReceiveEvent::NeedKeyframe => {
                                         needs_idr = true;
@@ -405,7 +527,7 @@ pub fn play(
                                     ReceiveEvent::Pending | ReceiveEvent::Discarded => {}
                                 }
                             }
-                            if burst_err.is_some() {
+                            if burst_err.is_some() || decoder_disconnected {
                                 break;
                             }
                         }
@@ -413,15 +535,23 @@ pub fn play(
                         if let Some(err) = burst_err {
                             return Err(err);
                         }
+                        if decoder_disconnected {
+                            return Ok(());
+                        }
                         match (pending_frame, receiver.pending_frame_number()) {
                             (Some((num, _)), Some(cur)) if num == cur => {}
                             (_, Some(cur)) => pending_frame = Some((cur, Instant::now())),
                             (_, None) => pending_frame = None,
                         }
                     }
-                    if last_frame.map_or(started.elapsed() >= STARTUP_TIMEOUT, |frame| {
-                        frame.elapsed() >= VIDEO_TIMEOUT
-                    }) {
+                    let last_ms = rx_last_ms.load(Ordering::Acquire);
+                    let timed_out = if last_ms == NO_DECODED_FRAME_MS {
+                        started.elapsed() >= STARTUP_TIMEOUT
+                    } else {
+                        let now_ms = started.elapsed().as_millis() as u64;
+                        Duration::from_millis(now_ms.saturating_sub(last_ms)) >= VIDEO_TIMEOUT
+                    };
+                    if timed_out {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             if hdr_flag && worker_hdr.load(Ordering::Acquire) < 0 {
@@ -440,8 +570,10 @@ pub fn play(
             }
         });
 
+        let mut pending_video_event: Option<VideoEvent> = None;
         while !stopped.load(Ordering::Acquire) {
             hooks.service_presentation()?;
+            audio_muted.store(hooks.muted(), Ordering::Relaxed);
             if !control.service(|kind, payload| {
                 if hdr && kind == HDR_STATUS {
                     if let Some(enabled) = payload.first() {
@@ -478,15 +610,22 @@ pub fn play(
             }
 
             let mut sent_control = false;
+            let mut handled_video_event = false;
             loop {
-                match video_rx.try_recv() {
+                let next_event = match pending_video_event.take() {
+                    Some(event) => Ok(event),
+                    None => video_rx.try_recv(),
+                };
+                match next_event {
                     Ok(VideoEvent::Observe {
                         latest_seen,
                         complete,
                     }) => {
+                        handled_video_event = true;
                         control.observe_video(latest_seen, complete);
                     }
                     Ok(VideoEvent::NeedKeyframe) => {
+                        handled_video_event = true;
                         control.request_keyframe()?;
                         sent_control = true;
                     }
@@ -494,6 +633,7 @@ pub fn play(
                         frames,
                         hdr_pending,
                     }) => {
+                        handled_video_event = true;
                         if hdr && host_hdr.is_none() && hdr_pending {
                             pending_hdr = Some(frames);
                         } else if frames.present(hooks, host_hdr == Some(true))? {
@@ -501,6 +641,7 @@ pub fn play(
                         }
                     }
                     Ok(VideoEvent::Sample { mut sample }) => {
+                        handled_video_event = true;
                         sample.rtt_ms = control.round_trip_time_ms();
                         hooks.bitrate_sample(sample);
                     }
@@ -555,22 +696,103 @@ pub fn play(
                 mouse.send(&mut control, modern, request.version[0])?;
                 sent_control = true;
             }
-            if last_audio_ping.elapsed() >= MEDIA_PING {
-                audio.ping()?;
-                last_audio_ping = Instant::now();
-            }
             if sent_control {
                 control.flush();
             }
-            for _ in 0..8 {
-                let Some(size) = audio.receive(&mut audio_data)? else {
-                    break;
-                };
-                audio_output.push(&audio_data[..size], hooks.muted());
+            if !handled_video_event
+                && !sent_control
+                && text.is_none()
+                && !stopped.load(Ordering::Acquire)
+            {
+                match video_rx.recv_timeout(MEDIA_POLL) {
+                    Ok(event) => pending_video_event = Some(event),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                }
             }
         }
         Ok(())
     })
+}
+
+struct DecodeUnit {
+    bytes: Vec<u8>,
+    timestamp: i64,
+    keyframe: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EnqueueDecode {
+    Queued,
+    DroppedNeedKeyframe,
+    Disconnected,
+}
+
+fn enqueue_decode_unit(
+    decode_tx: &mpsc::SyncSender<DecodeUnit>,
+    mut unit: DecodeUnit,
+    stopped: &AtomicBool,
+    local_stop: &AtomicBool,
+) -> EnqueueDecode {
+    let retry_limit = if unit.keyframe { 20 } else { 0 };
+    for attempt in 0..=retry_limit {
+        match decode_tx.try_send(unit) {
+            Ok(()) => return EnqueueDecode::Queued,
+            Err(mpsc::TrySendError::Full(returned)) => {
+                unit = returned;
+                if attempt == retry_limit
+                    || stopped.load(Ordering::Acquire)
+                    || local_stop.load(Ordering::Acquire)
+                {
+                    return EnqueueDecode::DroppedNeedKeyframe;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return EnqueueDecode::Disconnected,
+        }
+    }
+    EnqueueDecode::DroppedNeedKeyframe
+}
+
+#[cfg(windows)]
+struct TimerResolutionGuard(u32);
+
+#[cfg(windows)]
+impl TimerResolutionGuard {
+    fn new(period_ms: u32) -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uperiod: u32) -> u32;
+        }
+        const TIMERR_NOERROR: u32 = 0;
+        let active = unsafe { timeBeginPeriod(period_ms) == TIMERR_NOERROR };
+        Self(if active { period_ms } else { 0 })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TimerResolutionGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(uperiod: u32) -> u32;
+            }
+            unsafe {
+                timeEndPeriod(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct TimerResolutionGuard;
+
+#[cfg(not(windows))]
+impl TimerResolutionGuard {
+    fn new(_period_ms: u32) -> Self {
+        Self
+    }
 }
 
 enum SessionDecoder {
@@ -979,5 +1201,88 @@ mod tests {
             io::ErrorKind::BrokenPipe,
             "fatal"
         )));
+    }
+
+    #[test]
+    fn timer_resolution_guard_activates_1ms_and_drops_cleanly() {
+        let guard = TimerResolutionGuard::new(1);
+        #[cfg(windows)]
+        assert_eq!(guard.0, 1);
+        drop(guard);
+    }
+
+    #[test]
+    fn decode_queue_drops_non_idr_immediately_and_retries_idr_until_slot_or_stop() {
+        let (tx, rx) = mpsc::sync_channel::<DecodeUnit>(DECODE_QUEUE_CAPACITY);
+        let stopped = AtomicBool::new(false);
+        let local_stop = AtomicBool::new(false);
+
+        for i in 0..DECODE_QUEUE_CAPACITY {
+            assert_eq!(
+                enqueue_decode_unit(
+                    &tx,
+                    DecodeUnit {
+                        bytes: vec![i as u8],
+                        timestamp: i as i64,
+                        keyframe: false,
+                    },
+                    &stopped,
+                    &local_stop,
+                ),
+                EnqueueDecode::Queued
+            );
+        }
+
+        // Full queue: non-IDR drops immediately without blocking.
+        let started = Instant::now();
+        assert_eq!(
+            enqueue_decode_unit(
+                &tx,
+                DecodeUnit {
+                    bytes: vec![99],
+                    timestamp: 99,
+                    keyframe: false,
+                },
+                &stopped,
+                &local_stop,
+            ),
+            EnqueueDecode::DroppedNeedKeyframe
+        );
+        assert!(started.elapsed() < Duration::from_millis(5));
+
+        // Full queue + stop flag: IDR returns promptly instead of sleeping 20ms.
+        local_stop.store(true, Ordering::Release);
+        let started = Instant::now();
+        assert_eq!(
+            enqueue_decode_unit(
+                &tx,
+                DecodeUnit {
+                    bytes: vec![100],
+                    timestamp: 100,
+                    keyframe: true,
+                },
+                &stopped,
+                &local_stop,
+            ),
+            EnqueueDecode::DroppedNeedKeyframe
+        );
+        assert!(started.elapsed() < Duration::from_millis(5));
+
+        // Disconnected receiver surfaces Disconnected immediately.
+        local_stop.store(false, Ordering::Release);
+        drop(rx);
+        assert_eq!(
+            enqueue_decode_unit(
+                &tx,
+                DecodeUnit {
+                    bytes: vec![101],
+                    timestamp: 101,
+                    keyframe: true,
+                },
+                &stopped,
+                &local_stop,
+            ),
+            EnqueueDecode::Disconnected
+        );
     }
 }

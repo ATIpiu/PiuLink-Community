@@ -39,9 +39,49 @@ pub(super) fn send_media_ping(sock: &UdpSocket, ping: Option<&[u8; 16]>, seq: &m
     }
 }
 
+pub(super) const DECODE_QUEUE_CAPACITY: usize = 8;
+const VIDEO_BURST_MAX_DATAGRAMS: usize = 2048;
+
 pub(super) struct DecodeJob {
     pub(super) unit: AccessUnit,
     pub(super) recv_ms: i64,
+}
+
+pub(super) fn drain_udp_burst(
+    sock: &UdpSocket,
+    dgram: &mut [u8],
+    first_n: usize,
+    stopped: &AtomicBool,
+    mut on_datagram: impl FnMut(&mut [u8]) -> bool,
+) {
+    let _ = sock.set_nonblocking(true);
+    let mut first = Some(first_n);
+    for _ in 0..VIDEO_BURST_MAX_DATAGRAMS {
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+        let n = match first.take() {
+            Some(n) => n,
+            None => match sock.recv(dgram) {
+                Ok(n) if n > 0 => n,
+                Ok(_) => break,
+                Err(ref err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            },
+        };
+        if !on_datagram(&mut dgram[..n]) {
+            break;
+        }
+    }
+    let _ = sock.set_nonblocking(false);
+    let _ = sock.set_read_timeout(Some(super::connect::MEDIA_UDP_READ_TIMEOUT));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -58,7 +98,7 @@ pub(super) fn run_video_loop(
     terminated: Arc<AtomicBool>,
     start_gate: Arc<(Mutex<StartState>, std::sync::Condvar)>,
 ) {
-    let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(4);
+    let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(DECODE_QUEUE_CAPACITY);
     let first_frame_decoded = Arc::new(AtomicBool::new(false));
 
     let dec_stopped = Arc::clone(&stopped);
@@ -245,46 +285,50 @@ pub(super) fn run_video_loop(
         }
 
         match sock.recv(&mut dgram) {
-            Ok(n) if n > 0 => {
+            Ok(first_n) if first_n > 0 => {
                 any_traffic = true;
-                let recv_ms = monotonic_millis();
-                let mut next_ev = Some(receiver.push(&mut dgram[..n]));
                 let mut disconnected = false;
-                while let Some(ev) = next_ev.take() {
-                    if !matches!(ev, ReceiveEvent::Discarded) {
-                        window_bytes += n as u64;
-                        if let Some(seen) = receiver.latest_seen_frame() {
-                            if progress.update(seen, receiver.last_assembled()) {
-                                telemetry.video_frames_seen.store(seen, Ordering::Relaxed);
-                                if let Ok(mut slot) = telemetry.video_progress.lock() {
-                                    *slot = Some((progress.observed, progress.assembled));
+                drain_udp_burst(&sock, &mut dgram, first_n, &stopped, |packet| {
+                    let n = packet.len();
+                    let recv_ms = monotonic_millis();
+                    let mut next_ev = Some(receiver.push(packet));
+                    while let Some(ev) = next_ev.take() {
+                        if !matches!(ev, ReceiveEvent::Discarded) {
+                            window_bytes += n as u64;
+                            if let Some(seen) = receiver.latest_seen_frame() {
+                                if progress.update(seen, receiver.last_assembled()) {
+                                    telemetry.video_frames_seen.store(seen, Ordering::Relaxed);
+                                    if let Ok(mut slot) = telemetry.video_progress.lock() {
+                                        *slot = Some((progress.observed, progress.assembled));
+                                    }
                                 }
                             }
                         }
-                    }
-                    if telemetry.decode_needs_idr.swap(false, Ordering::AcqRel) {
-                        needs_idr = true;
-                        receiver.require_keyframe();
-                        if last_idr_req.elapsed() >= Duration::from_millis(120) {
-                            let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
-                            last_idr_req = Instant::now();
+                        if telemetry.decode_needs_idr.swap(false, Ordering::AcqRel) {
+                            needs_idr = true;
+                            receiver.require_keyframe();
+                            if last_idr_req.elapsed() >= Duration::from_millis(120) {
+                                let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
+                                last_idr_req = Instant::now();
+                            }
+                        }
+                        next_ev = handle_receive_event(
+                            ev,
+                            receiver,
+                            &mut needs_idr,
+                            recv_ms,
+                            &decode_tx,
+                            &cmd_tx,
+                            &mut last_idr_req,
+                            &stopped,
+                            &mut disconnected,
+                        );
+                        if disconnected {
+                            return false;
                         }
                     }
-                    next_ev = handle_receive_event(
-                        ev,
-                        receiver,
-                        &mut needs_idr,
-                        recv_ms,
-                        &decode_tx,
-                        &cmd_tx,
-                        &mut last_idr_req,
-                        &stopped,
-                        &mut disconnected,
-                    );
-                    if disconnected {
-                        break;
-                    }
-                }
+                    true
+                });
                 if disconnected {
                     break;
                 }

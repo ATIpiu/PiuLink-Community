@@ -147,29 +147,32 @@ HRESULT DetectLocalHost() {
     if (FAILED(engineType)) return engineType;
     constexpr auto key = L"SYSTEM\\CurrentControlSet\\Services\\SunshineService";
     HKEY service = nullptr;
-    auto status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_QUERY_VALUE, &service);
+    auto status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &service);
     if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND)
         return engine->SetVariableNumeric(L"PiuLinkInstallHost", 1);
-    if (status != ERROR_SUCCESS) {
-        engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, L"Unable to inspect SunshineService registration; proceeding with Host install.");
-        return engine->SetVariableNumeric(L"PiuLinkInstallHost", 1);
-    }
-    wchar_t path[32768]{};
-    DWORD bytes = sizeof(path);
-    status = RegGetValueW(service, nullptr, L"ImagePath", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, path, &bytes);
-    RegCloseKey(service);
-    if (status != ERROR_SUCCESS) {
-        engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, L"SunshineService ImagePath unavailable; proceeding with Host install.");
-        return engine->SetVariableNumeric(L"PiuLinkInstallHost", 1);
-    }
 
-    std::wstring image(path);
-    if (image.size() >= 2 && image.front() == L'"' && image.back() == L'"')
-        image = image.substr(1, image.size() - 2);
-    const auto tools = InstalledRoleFolder(roles[0]) + L"\\engine\\tools\\";
-    const bool ours = !_wcsicmp(image.c_str(), (tools + L"PiuLink.Engine.Service.exe").c_str()) ||
-                      !_wcsicmp(image.c_str(), (tools + L"sunshinesvc.exe").c_str());
-    if (!ours) {
+    bool ownershipKnown = false;
+    bool ours = false;
+    if (status == ERROR_SUCCESS) {
+        wchar_t path[32768]{};
+        DWORD bytes = sizeof(path);
+        status = RegGetValueW(service, nullptr, L"ImagePath", RRF_RT_REG_SZ, nullptr, path, &bytes);
+        RegCloseKey(service);
+        if (status == ERROR_SUCCESS) {
+            ownershipKnown = true;
+            std::wstring image(path);
+            if (image.size() >= 2 && image.front() == L'"' && image.back() == L'"')
+                image = image.substr(1, image.size() - 2);
+            const auto tools = InstalledRoleFolder(roles[0]) + L"\\engine\\tools\\";
+            ours = !_wcsicmp(image.c_str(), (tools + L"PiuLink.Engine.Service.exe").c_str()) ||
+                   !_wcsicmp(image.c_str(), (tools + L"sunshinesvc.exe").c_str());
+        } else {
+            engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, L"SunshineService ImagePath unavailable; treating service ownership as unknown.");
+        }
+    } else {
+        engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, L"Unable to inspect SunshineService registration; treating service ownership as unknown.");
+    }
+    if (!ownershipKnown || !ours) {
         // The legacy MSI removes SunshineService during a major upgrade.
         // Preserve another product's registration if it has taken over that name.
         const bool installedHost = GetFileAttributesW(roles[0].path.c_str()) != INVALID_FILE_ATTRIBUTES;

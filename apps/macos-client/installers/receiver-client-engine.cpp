@@ -300,7 +300,17 @@ int piulinkStartConnection(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION con
     params.height = config->height;
     params.fps = config->fps;
     params.bitrate_kbps = config->bitrate;
-    params.packet_size = config->packetSize;
+    int resolvedPacketSize = config->packetSize;
+    if (server->address &&
+        (std::strncmp(server->address, "127.", 4) == 0 ||
+         std::strcmp(server->address, "::1") == 0 ||
+         std::strcmp(server->address, "[::1]") == 0 ||
+         SDL_strcasecmp(server->address, "localhost") == 0)) {
+        if (resolvedPacketSize <= 0 || resolvedPacketSize > 1024) {
+            resolvedPacketSize = 1024;
+        }
+    }
+    params.packet_size = resolvedPacketSize;
     params.streaming_remotely = config->streamingRemotely;
     params.audio_configuration = config->audioConfiguration;
     params.supported_video_formats = config->supportedVideoFormats;

@@ -1070,24 +1070,23 @@ public class ComputerManagerService extends Service {
         retryThread.start();
     }
 
-    private static boolean isGenericHostName(String name) {
-        if (name == null) return true;
-        String trimmed = name.trim();
-        if (trimmed.isEmpty()) return true;
-        String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
-        if (lower.equals("unknown") || lower.equals("piulink") || lower.equals("remote device")
-                || lower.equals("localhost") || trimmed.equals("未知设备") || trimmed.equals("新主机")) {
+    static boolean isSameHostIdentity(ComputerDetails existing, ComputerDetails incoming) {
+        if (existing == null || incoming == null) return false;
+        if (existing.uuid != null && incoming.uuid != null &&
+                existing.uuid.equalsIgnoreCase(incoming.uuid)) {
             return true;
         }
-        return trimmed.matches("^[0-9.:\\[\\]]+$");
+        return incoming.serverCert != null && existing.serverCert != null &&
+                incoming.serverCert.equals(existing.serverCert);
     }
 
     private void addTuple(ComputerDetails details, boolean justPolled) {
         synchronized (pollingTuples) {
             for (PollingTuple tuple : pollingTuples) {
-                // Check if this is the same computer by UUID or pinned server certificate
-                if (tuple.computer.uuid.equalsIgnoreCase(details.uuid) ||
-                        (details.serverCert != null && details.serverCert.equals(tuple.computer.serverCert))) {
+                // Match only by strong host identity (UUID or pinned server certificate).
+                // Never merge distinct hosts solely by display name, as two independent
+                // machines may legitimately share the same hostname.
+                if (isSameHostIdentity(tuple.computer, details)) {
                     // Update the saved computer with potentially new details
                     tuple.computer.update(details);
                     if (justPolled) tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
@@ -1100,30 +1099,6 @@ public class ComputerManagerService extends Service {
 
                     // Found an entry so we're done
                     return;
-                }
-            }
-
-            // Reconcile stale offline/unpaired duplicate sharing the same non-generic hostname
-            // (e.g. after a host reinstall rotates its UUID and certificate).
-            if (details.state == ComputerDetails.State.ONLINE && !isGenericHostName(details.name)) {
-                for (PollingTuple tuple : pollingTuples) {
-                    if (tuple.computer.state != ComputerDetails.State.ONLINE &&
-                            !isGenericHostName(tuple.computer.name) &&
-                            tuple.computer.name.trim().equalsIgnoreCase(details.name.trim())) {
-                        String staleUuid = tuple.computer.uuid;
-                        tuple.computer.uuid = details.uuid;
-                        tuple.computer.update(details);
-                        if (justPolled) tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
-                        if (staleUuid != null && !staleUuid.equalsIgnoreCase(details.uuid)) {
-                            dbManager.deleteComputer(new ComputerDetails() {{ uuid = staleUuid; }});
-                        }
-                        dbManager.updateComputer(tuple.computer);
-                        if (pollingActive && tuple.thread == null) {
-                            tuple.thread = createPollingThread(tuple);
-                            tuple.thread.start();
-                        }
-                        return;
-                    }
                 }
             }
 

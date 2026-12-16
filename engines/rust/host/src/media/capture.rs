@@ -72,7 +72,11 @@ impl Capture {
     }
 
     pub(super) fn sent(&mut self, frame: &EncodedFrame, next_wire: u32) {
-        self.last_sent = frame.native_index.map(|index| {
+        self.record_sent(frame.native_index, next_wire);
+    }
+
+    pub(super) fn record_sent(&mut self, native_index: Option<u64>, next_wire: u32) {
+        self.last_sent = native_index.map(|index| {
             crate::video_control::SentPictures::record(self.last_sent, next_wire - 1, index)
         });
     }

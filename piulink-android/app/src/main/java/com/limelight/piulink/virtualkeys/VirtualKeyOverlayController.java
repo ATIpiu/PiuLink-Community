@@ -452,7 +452,8 @@ public final class VirtualKeyOverlayController {
         for (VirtualKeyLayoutStore.PresetCategory cat : VirtualKeyLayoutStore.catalogCategories()) {
             boolean hasKey = false;
             for (VirtualKeyLayoutStore.PresetEntry entry : cat.entries) {
-                if (VirtualKeyItem.TYPE_KEY.equals(entry.type)) {
+                if (VirtualKeyItem.TYPE_KEY.equals(entry.type)
+                        && !VirtualKeyInputDispatcher.isRedundantComboPrimaryKey(entry.vk, modifiers)) {
                     hasKey = true;
                     break;
                 }
@@ -472,7 +473,8 @@ public final class VirtualKeyOverlayController {
     private void showCustomComboKeyEntryDialog(byte modifiers, VirtualKeyLayoutStore.PresetCategory category) {
         List<VirtualKeyLayoutStore.PresetEntry> keyEntries = new ArrayList<>();
         for (VirtualKeyLayoutStore.PresetEntry entry : category.entries) {
-            if (VirtualKeyItem.TYPE_KEY.equals(entry.type)) {
+            if (VirtualKeyItem.TYPE_KEY.equals(entry.type)
+                    && !VirtualKeyInputDispatcher.isRedundantComboPrimaryKey(entry.vk, modifiers)) {
                 keyEntries.add(entry);
             }
         }

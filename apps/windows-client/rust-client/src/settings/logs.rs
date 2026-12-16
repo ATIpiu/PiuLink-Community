@@ -104,9 +104,10 @@ fn record_inner(code: &str, detail: &str) -> Result<(), String> {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .open(&path)
             .map_err(io_error)?;
-        if file.metadata().map_err(io_error)?.len() < SEGMENT_LIMIT {
+        let initial_len = file.metadata().map_err(io_error)?.len();
+        if initial_len < SEGMENT_LIMIT {
             file.write_all(row.as_bytes()).map_err(io_error)?;
-            rotated = segment > 0;
+            rotated = segment > 0 && initial_len == 0;
             break;
         }
     }

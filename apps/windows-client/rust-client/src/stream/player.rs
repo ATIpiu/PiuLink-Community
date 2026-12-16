@@ -117,14 +117,22 @@ impl Player {
         Ok(session)
     }
 }
+#[derive(Default)]
+struct StderrTail {
+    last_line: Option<String>,
+    eof: bool,
+}
+
 pub(super) struct Session {
     child: Child,
     _job: OwnedHandle,
-    last_stderr: Arc<Mutex<Option<String>>>,
+    last_stderr: Arc<(Mutex<StderrTail>, std::sync::Condvar)>,
 }
 
-fn spawn_stderr_tail(stderr: Option<ChildStderr>) -> Arc<Mutex<Option<String>>> {
-    let tail = Arc::new(Mutex::new(None));
+fn spawn_stderr_tail(
+    stderr: Option<ChildStderr>,
+) -> Arc<(Mutex<StderrTail>, std::sync::Condvar)> {
+    let tail = Arc::new((Mutex::new(StderrTail::default()), std::sync::Condvar::new()));
     if let Some(stderr) = stderr {
         let tail_ref = Arc::clone(&tail);
         thread::spawn(move || {
@@ -137,11 +145,17 @@ fn spawn_stderr_tail(stderr: Option<ChildStderr>) -> Arc<Mutex<Option<String>>> 
                 if trimmed.chars().count() > 200 {
                     clipped.push_str("...");
                 }
-                if let Ok(mut guard) = tail_ref.lock() {
-                    *guard = Some(clipped);
+                if let Ok(mut guard) = tail_ref.0.lock() {
+                    guard.last_line = Some(clipped);
                 }
             }
+            if let Ok(mut guard) = tail_ref.0.lock() {
+                guard.eof = true;
+                tail_ref.1.notify_all();
+            }
         });
+    } else if let Ok(mut guard) = tail.0.lock() {
+        guard.eof = true;
     }
     tail
 }
@@ -202,16 +216,24 @@ impl Session {
     }
 
     pub fn last_error(&self) -> Option<String> {
-        // Give the stderr reader a brief moment to flush the final line after process exit.
-        for _ in 0..5 {
-            if let Ok(guard) = self.last_stderr.lock() {
-                if guard.is_some() {
-                    return guard.clone();
-                }
+        // Wait briefly for the stderr reader to reach EOF so we capture the
+        // final diagnostic line rather than an earlier non-fatal message.
+        let deadline = Instant::now() + Duration::from_millis(120);
+        let (lock, cvar) = &*self.last_stderr;
+        let mut guard = lock.lock().ok()?;
+        while !guard.eof {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let Ok((next, wait_res)) = cvar.wait_timeout(guard, remaining) else {
+                return None;
+            };
+            guard = next;
+            if wait_res.timed_out() {
+                break;
             }
-            thread::sleep(Duration::from_millis(10));
         }
-        None
+        guard.last_line.clone()
     }
 
     pub fn poll(&mut self) -> Result<Option<ExitStatus>, String> {

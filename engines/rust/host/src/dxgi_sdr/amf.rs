@@ -344,6 +344,7 @@ pub struct Encoder {
     denominator: u32,
     last_idr_frame: u64,
     has_idr: bool,
+    wait_timer: super::windows_timer::Timer,
 }
 
 impl Drop for Encoder {
@@ -404,6 +405,8 @@ impl Encoder {
             denominator: settings.denominator.max(1),
             last_idr_frame: 0,
             has_idr: false,
+            wait_timer: super::windows_timer::Timer::open()
+                .context("creating AMF retry timer")?,
         };
         let query_ver: unsafe extern "C" fn(*mut u64) -> AmfResult = unsafe {
             let sym = GetProcAddress(encoder.library, s!("AMFQueryVersion"))
@@ -846,7 +849,9 @@ impl Encoder {
                             force_idr_props(surface, self.codec);
                         }
                     } else {
-                        thread::sleep(Duration::from_micros(200));
+                        self.wait_timer
+                            .wait_until(Instant::now() + Duration::from_micros(200))
+                            .context("waiting for AMF input slot")?;
                     }
                 }
                 other => bail!("AMF SubmitInput failed: {other}"),

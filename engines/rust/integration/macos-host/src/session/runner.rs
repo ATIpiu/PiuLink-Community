@@ -649,10 +649,7 @@ pub(super) fn send_video(
                         }
                         continue;
                     }
-                    Err(error)
-                        if error.kind() == io::ErrorKind::WouldBlock
-                            || error.raw_os_error() == Some(libc::ENOBUFS) =>
-                    {
+                    Err(error) if crate::control::is_transient_udp_error(&error) => {
                         if require_complete {
                             return Ok(false);
                         }

@@ -256,7 +256,7 @@ pub(super) struct VideoTx {
 impl VideoTx {
     pub(super) fn spawn(mut sender: Sender, sock: UdpSocket) -> Result<Self> {
         let initial_frame = sender.frame;
-        let (tx, rx) = mpsc::sync_channel::<VideoTxJob>(2);
+        let (tx, rx) = mpsc::sync_channel::<VideoTxJob>(4);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let error = Arc::new(std::sync::Mutex::new(None));
@@ -342,6 +342,43 @@ impl VideoTx {
         self.frame = next;
         Ok(())
     }
+
+    pub(super) fn try_enqueue(
+        &mut self,
+        to: SocketAddr,
+        frame: EncodedFrame,
+        captured: Option<Instant>,
+        mode: Mode,
+    ) -> Result<Option<EncodedFrame>> {
+        if let Ok(slot) = self.error.lock() {
+            if let Some(err) = slot.as_deref() {
+                anyhow::bail!("video transmit worker failed: {err}");
+            }
+        }
+        let next = self.next_wire_frame(&frame)?;
+        let tx = self.tx.as_ref().context("video transmit worker closed")?;
+        match tx.try_send(VideoTxJob {
+            to,
+            frame,
+            captured,
+            mode,
+            completion: None,
+        }) {
+            Ok(()) => {
+                self.frame = next;
+                Ok(None)
+            }
+            Err(mpsc::TrySendError::Full(job)) => Ok(Some(job.frame)),
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                if let Ok(slot) = self.error.lock() {
+                    if let Some(err) = slot.as_deref() {
+                        anyhow::bail!("video transmit worker failed: {err}");
+                    }
+                }
+                anyhow::bail!("video transmit worker exited");
+            }
+        }
+    }
 }
 
 impl Drop for VideoTx {
@@ -351,5 +388,68 @@ impl Drop for VideoTx {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_enqueue_returns_frame_without_blocking_when_channel_is_full() {
+        let (tx, _rx) = mpsc::sync_channel::<VideoTxJob>(4);
+        let mut video_tx = VideoTx {
+            tx: Some(tx),
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            error: Arc::new(std::sync::Mutex::new(None)),
+            frame: 1,
+            worker: None,
+        };
+        let to: SocketAddr = "127.0.0.1:47998".parse().unwrap();
+        let mode = Mode {
+            control_v13: true,
+            adaptive: false,
+            codec: crate::codec::Codec::Hevc,
+            encoder: crate::encoder_policy::Backend::Nvenc,
+            encoder_options: Default::default(),
+            width: 1920,
+            height: 1080,
+            fps: 120,
+            rate: crate::frame_rate::FrameRate::negotiated(120, 120),
+            packet: 1024,
+            min_fec: 2,
+            fec_percentage: 20,
+            reference_limit: 0,
+            csc: 0,
+            main10: false,
+            chroma444: false,
+            bitrate_kbps: 75_000,
+            link_kbps: 75_000,
+            audio_ms: 5,
+            audio_bps: 192_000,
+            audio_layout: crate::stream_budget::AudioLayout::standard(2, false).unwrap().0,
+            video_qos: false,
+            audio_qos: false,
+        };
+        let make_frame = |index: u64| EncodedFrame {
+            data: vec![0, 0, 0, 1, 0x41],
+            pts: Some(Duration::from_millis(index)),
+            key: false,
+            recovered: false,
+            native_index: Some(index),
+            skipped_before: 0,
+            rate_ack: None,
+            target_update: None,
+        };
+        for i in 1..=4 {
+            assert!(video_tx.try_enqueue(to, make_frame(i), None, mode).unwrap().is_none());
+        }
+        assert_eq!(video_tx.frame, 5);
+        let returned = video_tx
+            .try_enqueue(to, make_frame(5), None, mode)
+            .unwrap()
+            .expect("5th enqueue should return frame immediately instead of blocking");
+        assert_eq!(returned.native_index, Some(5));
+        assert_eq!(video_tx.frame, 5);
     }
 }

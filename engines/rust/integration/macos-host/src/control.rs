@@ -376,6 +376,45 @@ impl Drop for Finished {
     }
 }
 
+pub(crate) fn is_transient_udp_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NetworkDown
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::ENOBUFS
+                | libc::ENETDOWN
+                | libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::EHOSTDOWN
+                | libc::ECONNABORTED
+                | libc::EMSGSIZE
+        )
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        error.raw_os_error(),
+        Some(10040 | 10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
+    ) {
+        return true;
+    }
+    false
+}
+
 struct PeerSocket(UdpSocket, HostAddress);
 
 impl Socket for PeerSocket {
@@ -389,17 +428,7 @@ impl Socket for PeerSocket {
     fn send(&mut self, peer: SocketAddr, packet: &[u8]) -> io::Result<usize> {
         match self.0.send_to(packet, peer) {
             Ok(size) => Ok(size),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::WouldBlock
-                        | ErrorKind::Interrupted
-                        | ErrorKind::ConnectionReset
-                        | ErrorKind::ConnectionRefused
-                ) || error.raw_os_error() == Some(libc::ENOBUFS) =>
-            {
-                Ok(0)
-            }
+            Err(error) if is_transient_udp_error(&error) => Ok(0),
             Err(error) => Err(error),
         }
     }
@@ -418,17 +447,7 @@ impl Socket for PeerSocket {
                     return Ok(Some((peer, PacketReceived::Complete(size))));
                 }
                 Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::Interrupted
-                            | ErrorKind::ConnectionReset
-                            | ErrorKind::ConnectionRefused
-                    ) =>
-                {
-                    return Ok(None)
-                }
+                Err(error) if is_transient_udp_error(&error) => return Ok(None),
                 Err(error) => return Err(error),
             }
         }
@@ -584,7 +603,7 @@ fn serve(
         match host.service()?.map(|event| event.no_ref()) {
             Some(EventNoRef::Connect { peer, data }) => {
                 if selected.is_none() && data == token {
-                    host.peer_mut(peer).set_timeout(8, 1500, 8000);
+                    host.peer_mut(peer).set_timeout(32, 15_000, 30_000);
                     selected = Some((peer, Instant::now() + AUTH_TIMEOUT));
                 } else {
                     host.peer_mut(peer).disconnect_now(0);
@@ -611,7 +630,7 @@ fn serve(
                                 0,
                                 &Packet::reliable(hdr_record(key, seq)?.as_slice()),
                             )
-                            .map_err(io::Error::other)?;
+                            .map_err(|err| io::Error::new(ErrorKind::ConnectionAborted, err))?;
                         host.flush();
                     }
                     match kind {
@@ -634,7 +653,7 @@ fn serve(
                                     let ack = piulink_ack_record(key, seq, 0, 4)?;
                                     host.peer_mut(peer)
                                         .send(0, &Packet::reliable(ack.as_slice()))
-                                        .map_err(io::Error::other)?;
+                                        .map_err(|err| io::Error::new(ErrorKind::ConnectionAborted, err))?;
                                     host.flush();
                                 }
                                 (2 | 4, 0 | 1) => {
@@ -650,7 +669,7 @@ fn serve(
                                     )?;
                                     host.peer_mut(peer)
                                         .send(0, &Packet::reliable(ack.as_slice()))
-                                        .map_err(io::Error::other)?;
+                                        .map_err(|err| io::Error::new(ErrorKind::ConnectionAborted, err))?;
                                     host.flush();
                                 }
                                 (6, 0 | 1) => {
@@ -658,7 +677,7 @@ fn serve(
                                     let ack = piulink_ack_record(key, seq, 6, 0)?;
                                     host.peer_mut(peer)
                                         .send(0, &Packet::reliable(ack.as_slice()))
-                                        .map_err(io::Error::other)?;
+                                        .map_err(|err| io::Error::new(ErrorKind::ConnectionAborted, err))?;
                                     host.flush();
                                 }
                                 _ => {}
@@ -1123,5 +1142,25 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn transient_udp_errors_cover_network_roam_and_buffer_pressure() {
+        for kind in [
+            ErrorKind::WouldBlock,
+            ErrorKind::Interrupted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::NetworkDown,
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::HostUnreachable,
+        ] {
+            assert!(is_transient_udp_error(&io::Error::new(kind, "transient")));
+        }
+        assert!(!is_transient_udp_error(&io::Error::new(
+            ErrorKind::PermissionDenied,
+            "fatal"
+        )));
     }
 }

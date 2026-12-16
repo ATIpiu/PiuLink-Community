@@ -456,3 +456,60 @@ fn request_idr_bypasses_motion_backlog_limit_in_handle_receive_event() {
         "RequestIdr must still be enqueued even when high-frequency input fills the 512 backlog"
     );
 }
+
+#[test]
+fn lan_video_tuning_uses_4mib_rcvbuf_8_slot_decode_queue_and_nonblocking_burst_drain() {
+    use super::connect::{MEDIA_UDP_RCVBUF_BYTES, MEDIA_UDP_READ_TIMEOUT};
+    use super::media::{drain_udp_burst, DECODE_QUEUE_CAPACITY};
+    use std::net::UdpSocket;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    assert_eq!(MEDIA_UDP_RCVBUF_BYTES, 4 * 1024 * 1024);
+    assert_eq!(DECODE_QUEUE_CAPACITY, 8);
+
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_read_timeout(Some(MEDIA_UDP_READ_TIMEOUT)).unwrap();
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tx.connect(rx.local_addr().unwrap()).unwrap();
+
+    for idx in 0u8..5 {
+        tx.send(&[idx, idx.wrapping_add(1)]).unwrap();
+    }
+
+    let mut dgram = [0u8; 64];
+    let first_n = rx.recv(&mut dgram).unwrap();
+    let stopped = AtomicBool::new(false);
+    let mut drained = Vec::new();
+    drain_udp_burst(&rx, &mut dgram, first_n, &stopped, |pkt| {
+        drained.push(pkt[0]);
+        true
+    });
+
+    assert_eq!(drained, vec![0, 1, 2, 3, 4]);
+    // Verify blocking read timeout was restored after burst drain.
+    assert_eq!(rx.read_timeout().unwrap(), Some(MEDIA_UDP_READ_TIMEOUT));
+    assert!(rx.read_timeout().unwrap().unwrap() <= Duration::from_millis(50));
+}
+
+#[test]
+fn monotonic_millis_is_non_decreasing_and_not_unix_epoch_wall_clock() {
+    use super::state::monotonic_millis;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let t0 = monotonic_millis();
+    std::thread::sleep(Duration::from_millis(2));
+    let t1 = monotonic_millis();
+    assert!(t0 >= 0);
+    assert!(t1 >= t0, "monotonic_millis regressed: {t0} -> {t1}");
+
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    // Monotonic uptime must not match Unix wall-clock epoch (~1.7e12 ms).
+    assert!(
+        (unix_ms - t1).abs() > 1_000_000_000,
+        "monotonic_millis ({t1}) looks like Unix wall-clock ({unix_ms})"
+    );
+}

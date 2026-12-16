@@ -4,7 +4,6 @@ use std::{
         mpsc, Arc, Mutex,
     },
     thread::JoinHandle,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use piulink_wire::pointer;
@@ -164,9 +163,27 @@ pub(super) struct ActiveSession {
     pub(super) audio_thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(unix)]
 pub(super) fn monotonic_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc == 0 {
+        (ts.tv_sec as i64)
+            .saturating_mul(1000)
+            .saturating_add((ts.tv_nsec as i64) / 1_000_000)
+    } else {
+        0
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) fn monotonic_millis() -> i64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as i64
 }

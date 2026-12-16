@@ -335,5 +335,34 @@ impl ClientPlatformBridge for MacPlatformBridge {
 }
 
 pub fn is_retryable_error(code: i32) -> bool {
-    matches!(code, -100 | -101 | -408 | -410 | -411 | -500 | -501 | -508)
+    matches!(
+        code,
+        -100 | -101 | -408 | -410 | -411 | -500 | -501 | -502 | -503 | -508
+    )
+}
+
+/// Classifies mid-stream termination codes (`cl_connection_terminated_async`) that warrant
+/// automatic reconnect, including `-1` (unexpected ENet control disconnect).
+pub fn is_retryable_termination(code: i32) -> bool {
+    code == -1 || is_retryable_error(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_retryable_start_and_termination_errors() {
+        for code in [-100, -101, -408, -410, -411, -500, -501, -502, -503, -508] {
+            assert!(is_retryable_error(code));
+            assert!(is_retryable_termination(code));
+        }
+        // -1 at startup is STAGE_PLATFORM_INIT (fatal), but mid-stream it is ENet control disconnect.
+        assert!(!is_retryable_error(-1));
+        assert!(is_retryable_termination(-1));
+        for fatal in [0, -102, -103, -104, -401] {
+            assert!(!is_retryable_error(fatal));
+            assert!(!is_retryable_termination(fatal));
+        }
+    }
 }
