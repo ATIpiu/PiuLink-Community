@@ -198,7 +198,9 @@ pub fn apply_display_selection(
         None
     };
 
-    let gathered_windows = if req.gather_windows.unwrap_or(false) && !req.exclusive_display.unwrap_or(false) {
+    let gathered_windows = if req.gather_windows.unwrap_or(false)
+        || (wants_managed_vdd && req.exclusive_display.unwrap_or(false))
+    {
         gather_windows_to_primary()
     } else {
         0

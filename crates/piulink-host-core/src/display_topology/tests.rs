@@ -539,3 +539,30 @@ fn physical_restore_prioritizes_saved_primary_and_uses_safe_ccd_database_flags()
     assert_eq!(flags & 0x0200, 0);
     assert_eq!(flags & 0x1000, 0);
 }
+
+#[test]
+fn clamp_window_rect_brings_offscreen_and_oversized_windows_into_work_area() {
+    // 1. Window already inside 1920x1040 work area -> untouched (None).
+    assert_eq!(
+        mode_ops::clamp_window_rect_to_work_area(100, 80, 1100, 780, 0, 0, 1920, 1040),
+        None
+    );
+
+    // 2. Window from left secondary monitor (-2000, 120, -1000, 820) -> clamped to x=0, keeps size 1000x700.
+    assert_eq!(
+        mode_ops::clamp_window_rect_to_work_area(-2000, 120, -1000, 820, 0, 0, 1920, 1040),
+        Some((0, 120, 1000, 700))
+    );
+
+    // 3. Oversized window from 4K monitor (2200x1400) on 1280x672 Super Screen -> shrunk & placed at (0,0).
+    assert_eq!(
+        mode_ops::clamp_window_rect_to_work_area(500, 200, 2700, 1600, 0, 0, 1280, 672),
+        Some((0, 0, 1280, 672))
+    );
+
+    // 4. Partially off right/bottom edge -> pulled inside while keeping original size.
+    assert_eq!(
+        mode_ops::clamp_window_rect_to_work_area(1500, 600, 2300, 1200, 0, 0, 1920, 1040),
+        Some((1120, 440, 800, 600))
+    );
+}

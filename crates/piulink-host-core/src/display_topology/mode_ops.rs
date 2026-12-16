@@ -305,17 +305,87 @@ pub(super) fn restore_physical_primary_impl(physical_displays: &[String]) -> boo
     set_primary_by_windows_name_impl(first)
 }
 
+/// Pure helper that clamps a window rectangle `(left, top, right, bottom)` into the
+/// target work area `(wa_left, wa_top, wa_right, wa_bottom)`.
+///
+/// Returns `Some((new_x, new_y, new_w, new_h))` if the window was partially/fully
+/// outside the work area or larger than it; returns `None` if it already fits cleanly.
+pub(crate) fn clamp_window_rect_to_work_area(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    wa_left: i32,
+    wa_top: i32,
+    wa_right: i32,
+    wa_bottom: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let w = right - left;
+    let h = bottom - top;
+    let wa_w = wa_right - wa_left;
+    let wa_h = wa_bottom - wa_top;
+    if w <= 0 || h <= 0 || wa_w < 200 || wa_h < 120 {
+        return None;
+    }
+
+    let new_w = w.min(wa_w);
+    let new_h = h.min(wa_h);
+    let max_x = (wa_right - new_w).max(wa_left);
+    let max_y = (wa_bottom - new_h).max(wa_top);
+    let new_x = left.clamp(wa_left, max_x);
+    let new_y = top.clamp(wa_top, max_y);
+
+    if new_x == left && new_y == top && new_w == w && new_h == h {
+        None
+    } else {
+        Some((new_x, new_y, new_w, new_h))
+    }
+}
+
+#[cfg(windows)]
+unsafe fn is_manageable_app_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetWindowLongW, IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+
+    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+        return false;
+    }
+    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 {
+        return false;
+    }
+    let mut cls_buf = [0u16; 64];
+    let cls_len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+    if cls_len > 0 {
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "ForegroundStaging"
+                | "DummyDWMListenerWindow"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(windows)]
 pub(super) fn capture_windows_impl() -> Vec<WindowPlacementRecord> {
     use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
-        IsWindowVisible, IsZoomed,
+        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     };
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+        if !is_manageable_app_window(hwnd) {
             return 1;
         }
         let title_len = GetWindowTextLengthW(hwnd);
@@ -367,19 +437,18 @@ pub(super) fn gather_windows_impl() -> usize {
     use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, IsIconic,
-        IsWindowVisible, SetWindowPos, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
-        SWP_NOZORDER,
+        EnumWindows, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, SetWindowPos,
+        SystemParametersInfoW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE,
+        SWP_NOSIZE, SWP_NOZORDER,
     };
 
     struct GatherCtx {
-        screen_w: i32,
-        screen_h: i32,
+        work: RECT,
         moved: usize,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || GetWindowTextLengthW(hwnd) <= 0 {
+        if !is_manageable_app_window(hwnd) || GetWindowTextLengthW(hwnd) <= 0 {
             return 1;
         }
         let mut rect: RECT = std::mem::zeroed();
@@ -388,23 +457,32 @@ pub(super) fn gather_windows_impl() -> usize {
         }
         let w = rect.right - rect.left;
         let h = rect.bottom - rect.top;
-        if w <= 0 || h <= 0 {
+        if w < 120 || h < 80 || rect.left <= -30000 || rect.top <= -30000 {
             return 1;
         }
         let ctx = &mut *(lparam as *mut GatherCtx);
-        let cx = rect.left + w / 2;
-        let cy = rect.top + h / 2;
-        if cx < 0 || cx >= ctx.screen_w || cy < 0 || cy >= ctx.screen_h {
-            let new_x = 40.min((ctx.screen_w - w).max(0));
-            let new_y = 40.min((ctx.screen_h - h).max(0));
+        if let Some((new_x, new_y, new_w, new_h)) = clamp_window_rect_to_work_area(
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            ctx.work.left,
+            ctx.work.top,
+            ctx.work.right,
+            ctx.work.bottom,
+        ) {
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if new_w == w && new_h == h {
+                flags |= SWP_NOSIZE;
+            }
             if SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
                 new_x,
                 new_y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                new_w,
+                new_h,
+                flags,
             ) != 0
             {
                 ctx.moved += 1;
@@ -413,13 +491,24 @@ pub(super) fn gather_windows_impl() -> usize {
         1
     }
 
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
-    let mut ctx = GatherCtx {
-        screen_w,
-        screen_h,
-        moved: 0,
+    let mut work: RECT = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut work as *mut RECT as *mut _,
+            0,
+        )
     };
+    if ok == 0 || (work.right - work.left) < 320 || (work.bottom - work.top) < 240 {
+        work = RECT {
+            left: 0,
+            top: 0,
+            right: unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800),
+            bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600),
+        };
+    }
+    let mut ctx = GatherCtx { work, moved: 0 };
     unsafe {
         EnumWindows(Some(enum_proc), &mut ctx as *mut _ as LPARAM);
     }

@@ -202,6 +202,11 @@ pub fn enter_super_screen_with_preexisting(
         let _ = set_display_scale(&virt.windows_name, scale);
     }
 
+    // Clamp any off-screen or oversized app windows from the previous multi-monitor
+    // desktop cleanly into the Super Screen work area (original placements are already
+    // saved in `journal` for restoration on exit).
+    let _ = gather_windows_to_primary();
+
     let mut updated = if resized {
         enumerate_displays()
     } else {

@@ -195,6 +195,11 @@ impl DisplayRecoveryJournal {
     }
 
     pub fn repair_desktop(&self) -> Result<DisplayRepairReport> {
+        static REPAIR_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _guard = REPAIR_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(entry) = self.load_pending() else {
             return Ok(DisplayRepairReport {
                 had_pending_journal: false,
