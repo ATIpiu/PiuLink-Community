@@ -103,12 +103,12 @@ export const platforms = [
       {
         id: "harmony-client", title: "鸿蒙原生控制端", role: "mobile",
         description: "可通过 IP 核对主机并请求授权。真机安装前需自行签名。",
-        version: "0.1.22", arch: "ARM64 / x86_64", format: "HAP", bytes: 33118678,
-        url: published("harmony-0.1.22", "PiuLink-HarmonyOS-0.1.22-unsigned.hap"),
+        version: "0.1.23", arch: "ARM64 / x86_64", format: "HAP", bytes: 51847428,
+        url: published("harmony-0.1.23", "PiuLink-HarmonyOS-0.1.23-unsigned.hap"),
       },
     ],
     testNote: "已在 HarmonyOS 6.1.1 手机模拟器验证自定义视频尺寸及重启保存。鸿蒙实体设备尚待验证。",
-    source: repository + "/tree/harmony-0.1.22/apps/harmony-client",
+    source: repository + "/tree/harmony-0.1.23/apps/harmony-client",
   },
   {
     id: "linux",
