@@ -46,7 +46,12 @@ impl DeviceKey {
         }
         if let Some(provider) = &platform {
             if let Ok(handle) = create(provider, name) {
-                return Self::inspect(handle);
+                if let Ok(key) = Self::inspect(handle) {
+                    return Ok(key);
+                }
+                if let Ok(Some(stale)) = open(provider, name) {
+                    delete_key(stale);
+                }
             }
         }
         Self::inspect(create(&software, name).map_err(error)?)
@@ -59,13 +64,17 @@ impl DeviceKey {
             .chain([0])
             .flat_map(u16::to_le_bytes)
             .collect();
-        if group.as_slice() != expected
-            || u32::from_le_bytes(get(&handle, NCRYPT_LENGTH_PROPERTY)?) != 256
-            || u32::from_le_bytes(get(&handle, NCRYPT_EXPORT_POLICY_PROPERTY)?) != 0
-        {
+        let length = u32::from_le_bytes(get(&handle, NCRYPT_LENGTH_PROPERTY)?);
+        let export_policy = u32::from_le_bytes(get(&handle, NCRYPT_EXPORT_POLICY_PROPERTY)?);
+        if group.as_slice() != expected || !matches!(length, 256 | 0) || export_policy != 0 {
             return Err("本机设备签名密钥的类型或导出策略不受支持。".into());
         }
-        Ok(Self(handle))
+        let key = Self(handle);
+        // Windows TPM KSP reports Length == 0 for ECDSA_P256; verify the actual curve via public_key().
+        if length == 0 {
+            key.public_key()?;
+        }
+        Ok(key)
     }
 
     pub fn public_key(&self) -> Result<Vec<u8>, String> {
@@ -217,6 +226,12 @@ fn status(code: HRESULT) -> Result<(), HRESULT> {
     }
 }
 
+fn delete_key(mut handle: Handle) {
+    if unsafe { NCryptDeleteKey(handle.0, NCRYPT_SILENT_FLAG) } == 0 {
+        handle.0 = 0;
+    }
+}
+
 fn error(code: HRESULT) -> String {
     format!("无法读取或使用本机设备签名密钥（{:#010x}）。", code as u32)
 }
@@ -256,14 +271,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn temporary_cng_key_is_persisted_signs_and_cannot_export() {
+    fn exercise_persisted_cng_key(provider_handle: &Handle) {
         let name: Vec<_> = format!("PiuLink Rust stream test {}", uuid::Uuid::new_v4())
             .encode_utf16()
             .chain([0])
             .collect();
-        let software = provider(MS_KEY_STORAGE_PROVIDER).unwrap();
-        let mut key = DeviceKey::inspect(create(&software, name.as_ptr()).unwrap()).unwrap();
+        let key = DeviceKey::inspect(create(provider_handle, name.as_ptr()).unwrap()).unwrap();
         let result = (|| {
             let public = key.public_key()?;
             let signature = key.sign(b"test challenge")?;
@@ -289,9 +302,21 @@ mod tests {
             );
             Ok::<(), String>(())
         })();
-        if unsafe { NCryptDeleteKey(key.0 .0, NCRYPT_SILENT_FLAG) } == 0 {
-            key.0 .0 = 0;
-        }
+        delete_key(key.0);
         result.unwrap();
+    }
+
+    #[test]
+    fn temporary_cng_key_is_persisted_signs_and_cannot_export() {
+        let software = provider(MS_KEY_STORAGE_PROVIDER).unwrap();
+        exercise_persisted_cng_key(&software);
+    }
+
+    #[test]
+    fn platform_tpm_cng_key_passes_inspect_when_available() {
+        let Ok(platform) = provider(MS_PLATFORM_CRYPTO_PROVIDER) else {
+            return;
+        };
+        exercise_persisted_cng_key(&platform);
     }
 }
