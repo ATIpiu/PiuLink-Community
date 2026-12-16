@@ -586,7 +586,8 @@ pub(super) fn launch_birthday_side(
         let crypto = crypto.clone();
         let pkts_per_dst: usize = if target_addrs.len() <= 4 { 2 } else { 1 };
         let keepalive_interval_ms: u64 = 220;
-        let keepalive_rounds: usize = if is_sim { 14 } else { 20 };
+        // Keep the persistent socket pool alive across the entire multi-round scan window (~13s).
+        let keepalive_rounds: usize = if is_sim { 24 } else { 60 };
         tasks.push(tokio::spawn(async move {
             if start_after_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
@@ -687,7 +688,16 @@ pub(super) fn launch_birthday_side(
             }
             out
         };
-        let per_ip_count = (probe_count.saturating_add(256) / target_ips.len().max(1)).min(64_512);
+        // Multi-round non-repeating shuffled sweep: instead of stopping after a single 2s pass
+        // and sitting idle for the remaining 13s, advance continuously along a unique shuffled
+        // port cursor across up to 5 rounds (up to 10,240 unique ports) with a brief 120ms
+        // breather every 2048 ports so campus/ONT queues stay clean.
+        let total_budget = if is_sim {
+            probe_count.saturating_mul(2).clamp(1024, 4096)
+        } else {
+            probe_count.saturating_mul(5).clamp(2048, 12_288)
+        };
+        let per_ip_count = (total_budget / target_ips.len().max(1)).min(64_512);
         let mut per_ip_ports: Vec<(IpAddr, Vec<u16>)> = Vec::with_capacity(target_ips.len());
         for addr in &target_ips {
             let mut ports = build_birthday_spray_ports(addr.port(), remote_nat, per_ip_count);
@@ -713,9 +723,10 @@ pub(super) fn launch_birthday_side(
             if start_after_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
             }
-            let pace_start = tokio::time::Instant::now();
+            let mut pace_start = tokio::time::Instant::now();
+            let mut wave_idx = 0usize;
             let mut tx = 60_000u64;
-            for (idx, &dst) in schedule.iter().enumerate() {
+            for &dst in &schedule {
                 for _ in 0..2 {
                     let frame = PunchFrame {
                         kind: FrameKind::Ping,
@@ -728,8 +739,13 @@ pub(super) fn launch_birthday_side(
                     tx += 1;
                     let _ = sock.send_to(&frame.encode(&crypto), dst).await;
                 }
-                if (idx + 1) % 2 == 0 {
-                    let target_t = pace_start + Duration::from_millis((idx + 1) as u64);
+                wave_idx += 1;
+                if wave_idx % 2048 == 0 {
+                    tokio::time::sleep(Duration::from_millis(if is_sim { 30 } else { 120 })).await;
+                    pace_start = tokio::time::Instant::now();
+                    wave_idx = 0;
+                } else if wave_idx % 2 == 0 {
+                    let target_t = pace_start + Duration::from_millis(wave_idx as u64);
                     let now = tokio::time::Instant::now();
                     if target_t > now {
                         tokio::time::sleep_until(target_t).await;

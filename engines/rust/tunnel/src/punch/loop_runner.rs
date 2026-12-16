@@ -161,6 +161,27 @@ pub(super) async fn run_punch_loop(
                         let _ = sock.send_to(&frame.encode(&crypto), target).await;
                     }
                 }
+                // Continue steady Stage 0 keepalives across the full punch timeout window so
+                // slow-waking mobile peers or late-opening firewalls still converge.
+                let mut ka_idx = schedule_ms.len() as u64;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    ka_idx += 1;
+                    let frame = PunchFrame {
+                        kind: FrameKind::Ping,
+                        stage: 0,
+                        flags: 0,
+                        tx_id: base_tx + 1 + ka_idx,
+                        cand_id,
+                        send_ts_ms: started.elapsed().as_millis() as u32,
+                    };
+                    if is_wan_v4 {
+                        let _guard = ttl_lock.lock().await;
+                        let _ = sock.send_to(&frame.encode(&crypto), target).await;
+                    } else {
+                        let _ = sock.send_to(&frame.encode(&crypto), target).await;
+                    }
+                }
             }));
         }
     };
@@ -454,6 +475,45 @@ tokio::task::yield_now().await;
                             crypto,
                         );
                         stage_timer = tokio::time::Instant::now() + opts.total_timeout;
+                    } else if !opts.disable_sym_birthday
+                        && !stage2_done
+                        && !all_v4_srflx(&remote_cands).is_empty()
+                    {
+                        // Both sides looked Cone/Open, yet Stage 0 failed for 4.5s (e.g., hidden
+                        // symmetric NAT, legacy peer misclassified as Cone, or carrier port drift).
+                        // Escalate to a gentle BirthdaySpray fallback instead of idling until timeout.
+                        stage = 2;
+                        stage2_done = true;
+                        let start_after = 15u64;
+                        let (max_sockets, probe_count) = birthday_params(factory.as_ref());
+                        let gentle_sockets = max_sockets.min(48);
+                        let sync = StageSyncPayload {
+                            stage: 2,
+                            mode: SyncMode::BirthdaySpray,
+                            start_after_ms: start_after,
+                            anchor_addr: None,
+                            delta: 0,
+                            spray_sockets: gentle_sockets,
+                            probe_count,
+                            port_pool: probe.profile.v4_port_hint,
+                        };
+                        enqueue_stage_sync(&mut sig_tasks, sync);
+                        tokio::task::yield_now().await;
+                        launch_birthday_side(
+                            role,
+                            factory.as_ref(),
+                            probe,
+                            &r_hello.nat,
+                            all_v4_srflx(&remote_cands),
+                            start_after,
+                            gentle_sockets,
+                            probe_count,
+                            pool,
+                            &mut spray_tasks,
+                            started,
+                            crypto,
+                        );
+                        stage_timer = tokio::time::Instant::now() + opts.total_timeout;
                     }
                 } else if stage == 1 && now >= stage_timer && !opts.disable_sym_birthday && !stage2_done {
                     stage = 2;
@@ -689,6 +749,11 @@ tokio::task::yield_now().await;
                                 400
                             } else if !has_fast_path && any_multi_or_unknown {
                                 800
+                            } else if !local_kind.is_symmetric()
+                                && !remote_kind.is_symmetric()
+                                && !any_multi_or_unknown
+                            {
+                                4500
                             } else {
                                 1200
                             };
