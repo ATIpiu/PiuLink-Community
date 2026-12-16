@@ -5,6 +5,7 @@
 import { http } from '@kit.NetworkKit';
 import { parseAddressAndPort } from '../utils/NetHelper';
 import { Logger } from '../common/Logger';
+import { MoonBridge } from './streaming/MoonBridge';
 
 const TAG = 'InviteService';
 const MAX_INVITE_LENGTH = 2048;
@@ -27,6 +28,12 @@ export interface ParsedPiuLinkInvite {
   accessSecret?: string;
   lanHints: string[];
   isPresentation: boolean;
+}
+
+export interface P2pTunnelSession {
+  handle: number;
+  localAddress: string;
+  fileTransferPort: number;
 }
 
 interface ResolveV1Response {
@@ -199,6 +206,90 @@ export class InviteService {
       throw err as Error;
     } finally {
       client.destroy();
+    }
+  }
+
+  static startP2pTunnel(inviteUrl: string, localHttpPort?: number): P2pTunnelSession | null {
+    const trimmed = inviteUrl ? inviteUrl.trim() : '';
+    if (!trimmed) {
+      return null;
+    }
+    try {
+      const handle = MoonBridge.tunnelStartInvite(trimmed, localHttpPort ?? 0);
+      if (handle <= 0) {
+        Logger.warn(TAG, `startP2pTunnel failed: native handle=${handle}`);
+        return null;
+      }
+      const localAddress = MoonBridge.tunnelPeerAddress(handle);
+      const fileTransferPort = MoonBridge.tunnelFileTransferPort(handle);
+      const session: P2pTunnelSession = {
+        handle: handle,
+        localAddress: localAddress,
+        fileTransferPort: fileTransferPort
+      };
+      return session;
+    } catch (err) {
+      Logger.warn(TAG, `startP2pTunnel exception: ${(err as Error).message}`);
+      return null;
+    }
+  }
+
+  static startP2pTunnelJson(configJson: string): P2pTunnelSession | null {
+    if (!configJson) {
+      return null;
+    }
+    try {
+      const handle = MoonBridge.tunnelStartJson(configJson);
+      if (handle <= 0) {
+        Logger.warn(TAG, `startP2pTunnelJson failed: native handle=${handle}`);
+        return null;
+      }
+      const localAddress = MoonBridge.tunnelPeerAddress(handle);
+      const fileTransferPort = MoonBridge.tunnelFileTransferPort(handle);
+      const session: P2pTunnelSession = {
+        handle: handle,
+        localAddress: localAddress,
+        fileTransferPort: fileTransferPort
+      };
+      return session;
+    } catch (err) {
+      Logger.warn(TAG, `startP2pTunnelJson exception: ${(err as Error).message}`);
+      return null;
+    }
+  }
+
+  static isTunnelAlive(handle: number): boolean {
+    if (handle <= 0) {
+      return false;
+    }
+    try {
+      return MoonBridge.tunnelAlive(handle);
+    } catch (err) {
+      Logger.warn(TAG, `isTunnelAlive exception: ${(err as Error).message}`);
+      return false;
+    }
+  }
+
+  static getTunnelStats(handle: number): string {
+    if (handle <= 0) {
+      return '{}';
+    }
+    try {
+      return MoonBridge.tunnelStatsJson(handle);
+    } catch (err) {
+      Logger.warn(TAG, `getTunnelStats exception: ${(err as Error).message}`);
+      return '{}';
+    }
+  }
+
+  static stopP2pTunnel(handle: number): void {
+    if (handle <= 0) {
+      return;
+    }
+    try {
+      MoonBridge.tunnelStop(handle);
+    } catch (err) {
+      Logger.warn(TAG, `stopP2pTunnel exception: ${(err as Error).message}`);
     }
   }
 }

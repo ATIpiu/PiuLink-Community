@@ -24,7 +24,7 @@ import { BackgroundImage } from '../components/BackgroundImage';
 import { sensor } from '@kit.SensorServiceKit';
 import { OptionPickerDialog, OptionPickerDialogConfig, OptionItem } from '../components/dialogs/OptionPickerDialog';
 import { ConfirmDialog, ConfirmDialogConfig, InfoDialog, InfoDialogConfig } from '../components/dialogs/ConfirmDialog';
-import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { ComputerMenuHelper, ComputerMenuCallbacks } from '../viewmodel/ComputerMenuHelper';
 import { PcListActions, PcListUICallbacks } from '../viewmodel/PcListActions';
 import { PairingManager, PairState as PMPairState } from '../service/network/PairingManager';
@@ -43,6 +43,8 @@ import { AutoUnlockService } from '../service/AutoUnlockService';
 import { InviteService } from '../service/InviteService';
 import { DeviceAccess } from '../service/DeviceAccess';
 import { AddPcPageParams } from './AddPcPageV2';
+import { TransferPageParams } from './TransferPage';
+import { TerminalPageParams } from './TerminalPage';
 import { parseAddressAndPort } from '../utils/NetHelper';
 import { StringUtil } from '../utils/StringUtil';
 import { PreferencesUtil } from '../utils/PreferencesUtil';
@@ -1103,7 +1105,7 @@ struct PcListPageV2 {
       onQuitGame: (c) => this.actions!.quitGame(c),
       onSwitchDisplay: (c) => { this.handleSwitchDisplay(c); },
       onAppList: (c) => { this.actions!.showQuickAppLauncher(c); },
-      onPairFileTransfer: (c) => { this.handlePairFileTransfer(c); },
+      onPairFileTransfer: (c) => { this.openTransferPage(c); },
       onAutoUnlockConfig: (c) => { this.openAutoUnlockDialog(c); },
       onEditRemark: (c) => { this.openRemarkDialog(c); },
       onWake: (c) => this.actions!.wakeComputer(c),
@@ -1117,6 +1119,31 @@ struct PcListPageV2 {
     };
 
     const menuResult = ComputerMenuHelper.generateMenu(computer, callbacks);
+    if (computer.isOnline && computer.isPaired) {
+      let transferIdx = -1;
+      for (let i = 0; i < menuResult.options.length; i++) {
+        if (menuResult.options[i].title === '文件传输配对') {
+          menuResult.options[i].title = '文件传输';
+          menuResult.options[i].subtitle = '向主机发送文本、文件或管理传输配对';
+          transferIdx = i;
+          break;
+        }
+      }
+      const terminalActionKey = 'action_terminal_ssh';
+      menuResult.actionMap.set(terminalActionKey, () => {
+        this.openTerminalPage(computer);
+      });
+      const terminalOption: OptionItem = {
+        title: '远程终端 / SSH',
+        subtitle: '查看主机 SSH 就绪状态并一键复制或连接',
+        value: terminalActionKey
+      };
+      if (transferIdx >= 0) {
+        menuResult.options.splice(transferIdx + 1, 0, terminalOption);
+      } else {
+        menuResult.options.push(terminalOption);
+      }
+    }
     const displayName = this.getComputerRemark(computer.uuid, this.remarkVersion) || computer.name;
 
     // 设置配置
@@ -1223,34 +1250,42 @@ struct PcListPageV2 {
     }
   }
 
-  /** 文件传输配对 */
-  private async handlePairFileTransfer(computer: ObservableComputer): Promise<void> {
-    try {
-      ToastQueue.show({ message: '正在发起文件传输配对...', duration: 1500 });
-      const info = computer.toComputerInfo();
-      const host = parseAddressAndPort(selectBestAddress(info)).host;
-      if (!host) {
-        ToastQueue.show({ message: '未找到可用的主机地址', duration: 2000 });
-        return;
-      }
-      const deviceName = deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS';
-      const result = await HostCompanionService.pairFileTransfer(
-        host,
-        DEFAULT_COMPANION_PORT,
-        info.uuid,
-        deviceName,
-        undefined,
-        false,
-        info.serverCert
-      );
-      if (!result.error) {
-        ToastQueue.show({ message: `文件传输配对成功 (${result.status || 'ok'})`, duration: 2500 });
-      } else {
-        ToastQueue.show({ message: `文件传输配对失败: ${result.error}`, duration: 2500 });
-      }
-    } catch (err) {
-      ToastQueue.show({ message: `文件传输配对失败: ${(err as Error).message}`, duration: 2500 });
+  /** 打开文件传输页面 */
+  private openTransferPage(computer: ObservableComputer): void {
+    const info = computer.toComputerInfo();
+    const host = parseAddressAndPort(selectBestAddress(info)).host;
+    if (!host) {
+      ToastQueue.show({ message: '未找到可用的主机地址', duration: 2000 });
+      return;
     }
+    const displayName = this.getComputerRemark(computer.uuid, this.remarkVersion) || computer.name;
+    const params: TransferPageParams = {
+      computerUuid: info.uuid,
+      computerName: displayName,
+      host: host,
+      companionPort: DEFAULT_COMPANION_PORT,
+      serverCert: info.serverCert
+    };
+    AppNav.stack.pushPathByName('TransferPage', params);
+  }
+
+  /** 打开远程终端 / SSH 页面 */
+  private openTerminalPage(computer: ObservableComputer): void {
+    const info = computer.toComputerInfo();
+    const host = parseAddressAndPort(selectBestAddress(info)).host;
+    if (!host) {
+      ToastQueue.show({ message: '未找到可用的主机地址', duration: 2000 });
+      return;
+    }
+    const displayName = this.getComputerRemark(computer.uuid, this.remarkVersion) || computer.name;
+    const params: TerminalPageParams = {
+      computerUuid: info.uuid,
+      computerName: displayName,
+      host: host,
+      companionPort: DEFAULT_COMPANION_PORT,
+      serverCert: info.serverCert
+    };
+    AppNav.stack.pushPathByName('TerminalPage', params);
   }
 
   /** 打开修改设备备注弹窗 */

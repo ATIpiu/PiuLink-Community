@@ -25,6 +25,9 @@ cp -- "$port/AccessPrompt.ets" "$port/GlassMonitorArt.ets" entry/src/main/ets/co
 if [ -d "$port/parity-overlay" ]; then
   cp -r "$port/parity-overlay/"* entry/src/main/ets/
 fi
+if [ -d "$port/resources-overlay" ]; then
+  cp -r "$port/resources-overlay/"* entry/src/main/resources/
+fi
 core="$port/../../engines/rust/integration"
 native=nativelib/src/main/cpp
 "${PYTHON:-python3}" "$core/portable/client.py" harmony "$native/moonlight-common-c/src"
@@ -38,6 +41,12 @@ mkdir -p \
   "$rust_root/engines/rust/tunnel" \
   "$rust_root/crates/piulink-matte-ui"
 cp "$core/portable/"{Cargo.toml,Cargo.lock} "$core/portable/"*.rs "$rust_root/engines/rust/integration/portable/"
+if [ -d "$core/portable/nix-shim" ]; then
+  cp -r "$core/portable/nix-shim" "$rust_root/engines/rust/integration/portable/"
+fi
+if [ -d "$port/native-overlay" ]; then
+  cp -r "$port/native-overlay/"* "$native/"
+fi
 cp "$core/wire/"{Cargo.toml,Cargo.lock} "$core/wire/"*.rs "$rust_root/engines/rust/integration/wire/"
 cp -r "$port/../../engines/rust/apple-app/"* "$rust_root/engines/rust/apple-app/"
 cp -r "$port/../../engines/rust/client-core/"* "$rust_root/engines/rust/client-core/"

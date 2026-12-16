@@ -14,6 +14,7 @@ crate-type = ["staticlib"]
 [dependencies]
 aes-gcm = { version = "0.10.3", default-features = false, features = ["aes"] }
 cbc = "0.1.2"
+piulink-tunnel = { path = "../../tunnel" }
 piulink-wire = { path = "../wire" }
 roxmltree = { version = "0.21.2", default-features = false }
 sha1 = "0.10"
@@ -25,7 +26,6 @@ zeroize = "1"
 piulink-apple-app = { path = "../../apple-app", default-features = false }
 piulink-client-core = { path = "../../client-core" }
 piulink-client-engine = { path = "../../client-engine" }
-piulink-tunnel = { path = "../../tunnel" }
 
 [profile.release]
 panic = "abort"
@@ -33,3 +33,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+
+[patch.crates-io]
+nix = { path = "nix-shim" }

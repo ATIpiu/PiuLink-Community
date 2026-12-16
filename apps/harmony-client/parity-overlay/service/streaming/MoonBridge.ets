@@ -802,20 +802,61 @@ class MoonBridgeClass {
   }
 
   /**
-   * PiuLink 控制信道扩展（如动态帧率/分辨率/码率控制）。
-   * 当前 HarmonyOS 原生桥接层基于 moonlight-common-c（未导出 LiSendPiuLinkControl），
-   * 且 Rust portable 中的 piulink-client-engine 在 Cargo.toml 中对 target_env = "ohos" 禁用，
-   * 因此返回 -1（不支持）作为安全桩，避免链接错误并保持 UI 调用方编译通过。
+   * PiuLink 控制信道扩展（ENet 0x55A0 发送 / 0x55A1 ACK，例如 op=6 主机息屏）。
    */
-  sendPiuLinkControl(_op: number, _value: number): number {
-    return -1;
+  sendPiuLinkControl(op: number, value: number): number {
+    return nativeLib.sendPiuLinkControl(op, value) as number;
   }
 
   /**
-   * 查询 PiuLink 控制信道确认状态（当前原生层不支持，返回 -1）。
+   * 查询 PiuLink 控制信道确认状态（未收到 ACK 返回 -1）。
    */
-  getPiuLinkControlAck(_op: number): number {
-    return -1;
+  getPiuLinkControlAck(op: number): number {
+    return nativeLib.getPiuLinkControlAck(op) as number;
+  }
+
+  // ==========================================================================
+  // PiuLink P2P Tunnel (静态链接 piulink-tunnel)
+  // ==========================================================================
+
+  tunnelStartJson(configJson: string): number {
+    return nativeLib.tunnelStartJson(configJson) as number;
+  }
+
+  tunnelStartInvite(inviteUrl: string, localPort: number = 0): number {
+    return nativeLib.tunnelStartInvite(inviteUrl, localPort) as number;
+  }
+
+  tunnelStartInviteWithIdentity(
+    inviteUrl: string,
+    certPem: string | Uint8Array | ArrayBuffer,
+    keyPem: string | Uint8Array | ArrayBuffer,
+    pinnedDer?: Uint8Array | ArrayBuffer
+  ): number {
+    if (pinnedDer !== undefined) {
+      return nativeLib.tunnelStartInvite(inviteUrl, certPem, keyPem, pinnedDer) as number;
+    }
+    return nativeLib.tunnelStartInvite(inviteUrl, certPem, keyPem) as number;
+  }
+
+  tunnelAlive(handle: number): boolean {
+    return nativeLib.tunnelAlive(handle) as boolean;
+  }
+
+  tunnelPeerAddress(handle: number): string {
+    return (nativeLib.tunnelPeerAddress(handle) as string) || '';
+  }
+
+  tunnelStatsJson(handle: number): string {
+    return (nativeLib.tunnelStatsJson(handle) as string) || '{}';
+  }
+
+  tunnelFileTransferPort(handle: number): number {
+    return nativeLib.tunnelFileTransferPort(handle) as number;
+  }
+
+  tunnelStop(handle: number): void {
+    nativeLib.tunnelStop(handle);
   }
 
   // ==========================================================================

@@ -49,6 +49,8 @@ struct AddPcPageV2 {
   @State errorMessage: string = '';
 
   @State isValidInput: boolean = false;
+  @State isInviteInput: boolean = false;
+  @State forceP2pDirect: boolean = false;
   @State showSuccess: boolean = false;
   @State inputFocused: boolean = false;
   @State passwordFocused: boolean = false;
@@ -276,6 +278,7 @@ struct AddPcPageV2 {
             .onClick(() => {
               this.ipAddress = '';
               this.isValidInput = false;
+              this.isInviteInput = false;
               this.errorMessage = '';
             })
           }
@@ -365,6 +368,34 @@ struct AddPcPageV2 {
           .alignSelf(ItemAlign.Start)
       }
       .width('100%')
+
+      // PiuLink 邀请链接：强制 P2P 打洞直连开关
+      if (this.isInviteInput) {
+        Row({ space: 12 }) {
+          Column({ space: 2 }) {
+            Text('强制 P2P 打洞直连')
+              .fontSize(AppSizes.FontBody)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(AppColors.TextPrimary)
+            Text('跳过局域网地址探测，直接通过 P2P 隧道连接主机')
+              .fontSize(11)
+              .fontColor(AppColors.TextTertiary)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Toggle({ type: ToggleType.Switch, isOn: this.forceP2pDirect })
+            .selectedColor(AppColors.Primary)
+            .onChange((isOn: boolean) => {
+              this.forceP2pDirect = isOn;
+            })
+        }
+        .width('100%')
+        .padding({ left: AppSpacing.Medium, right: AppSpacing.Medium, top: 10, bottom: 10 })
+        .backgroundColor(AppColors.Background)
+        .borderRadius(AppSizes.RadiusLarge)
+        .border({ width: 1, color: AppColors.CardBorder })
+      }
 
       // 错误提示
       if (this.errorMessage) {
@@ -531,8 +562,13 @@ struct AddPcPageV2 {
 
   private validateInput(): void {
     const value = normalizeHostInput(this.ipAddress);
+    const localInvite = DeviceAccess.parseInvite(value);
+    const parsedInvite = InviteService.parseInvite(value);
+    const isPresentation = DeviceAccess.isPresentationLink(value);
 
-    if (DeviceAccess.parseInvite(value) || InviteService.parseInvite(value) || DeviceAccess.isPresentationLink(value)) {
+    this.isInviteInput = Boolean(localInvite || (parsedInvite && !parsedInvite.isPresentation && !isPresentation));
+
+    if (localInvite || parsedInvite || isPresentation) {
       this.isValidInput = true;
       this.errorMessage = '';
       return;
@@ -614,6 +650,7 @@ struct AddPcPageV2 {
         return;
       }
 
+      const rawInput = address;
       const localInvite = DeviceAccess.parseInvite(address);
       const parsedInvite = InviteService.parseInvite(address);
       const hints: string[] = localInvite
@@ -625,42 +662,60 @@ struct AddPcPageV2 {
 
       if (localInvite || parsedInvite) {
         address = '';
-        const probePorts: number[] = [this.getEffectivePort()];
-        if (!probePorts.includes(DEFAULT_HTTP_PORT)) probePorts.push(DEFAULT_HTTP_PORT);
-        if (!probePorts.includes(LEGACY_HTTP_PORT)) probePorts.push(LEGACY_HTTP_PORT);
-
-        const candidateHints: string[] = hints.slice();
-        if (candidateHints.length === 0 && parsedInvite && !parsedInvite.isPresentation) {
-          try {
-            const resolved = await InviteService.resolveV1(parsedInvite);
-            for (const addr of resolved) {
-              candidateHints.push(addr);
-            }
-          } catch (_e) {
-            // 忽略解析异常，下方统一报错
+        if (this.forceP2pDirect) {
+          this.statusMessage = '正在建立 P2P 打洞直连隧道...';
+          const tunnel = InviteService.startP2pTunnel(rawInput);
+          if (!tunnel || !tunnel.localAddress) {
+            throw new Error('P2P 打洞直连隧道建立失败，请检查网络或确认主机在线。');
           }
-        }
+          address = tunnel.localAddress;
+        } else {
+          const probePorts: number[] = [this.getEffectivePort()];
+          if (!probePorts.includes(DEFAULT_HTTP_PORT)) probePorts.push(DEFAULT_HTTP_PORT);
+          if (!probePorts.includes(LEGACY_HTTP_PORT)) probePorts.push(LEGACY_HTTP_PORT);
 
-        for (const hint of candidateHints) {
-          const endpoint = parseAddressAndPort(hint);
-          const base = endpoint.host.includes(':') ? '[' + endpoint.host + ']' : endpoint.host;
-          const ports = endpoint.port ? [endpoint.port] : probePorts;
-          for (const port of ports) {
-            const candidate = `${base}:${port}`;
+          const candidateHints: string[] = hints.slice();
+          if (candidateHints.length === 0 && parsedInvite && !parsedInvite.isPresentation) {
             try {
-              const info = await new NvHttp(candidate, null, ctx).getServerInfo();
-              if (!inviteUuid || info.uniqueId.toLowerCase() === inviteUuid) {
-                address = candidate;
-                break;
+              const resolved = await InviteService.resolveV1(parsedInvite);
+              for (const addr of resolved) {
+                candidateHints.push(addr);
               }
             } catch (_e) {
-              continue;
+              // 忽略解析异常，下方自动回退 P2P 隧道
             }
           }
-          if (address) break;
-        }
-        if (!address) {
-          throw new Error('当前网络无法通过邀请中的局域网地址找到主机，可改输可达 IP 地址直连。');
+
+          for (const hint of candidateHints) {
+            const endpoint = parseAddressAndPort(hint);
+            const base = endpoint.host.includes(':') ? '[' + endpoint.host + ']' : endpoint.host;
+            const ports = endpoint.port ? [endpoint.port] : probePorts;
+            for (const port of ports) {
+              const candidate = `${base}:${port}`;
+              try {
+                const info = await new NvHttp(candidate, null, ctx).getServerInfo();
+                if (!inviteUuid || info.uniqueId.toLowerCase() === inviteUuid) {
+                  address = candidate;
+                  break;
+                }
+              } catch (_e) {
+                continue;
+              }
+            }
+            if (address) break;
+          }
+
+          if (!address) {
+            this.statusMessage = '局域网不可达，正在尝试 P2P 打洞直连...';
+            const tunnel = InviteService.startP2pTunnel(rawInput);
+            if (tunnel && tunnel.localAddress) {
+              address = tunnel.localAddress;
+            }
+          }
+
+          if (!address) {
+            throw new Error('当前网络无法通过局域网或 P2P 直连找到主机，可改输可达 IP 地址直连。');
+          }
         }
       }
 
