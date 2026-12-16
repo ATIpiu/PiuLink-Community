@@ -10,8 +10,6 @@ import { Logger } from '../common/Logger';
 
 const TAG = 'DiagnosticUpload';
 const PRIMARY_ENDPOINT = 'https://47.93.41.226:8443/piulink/v1/diagnostics';
-const FALLBACK_ENDPOINT = 'https://atipiu.org:8443/piulink/v1/diagnostics';
-const ENDPOINTS: string[] = [PRIMARY_ENDPOINT, FALLBACK_ENDPOINT];
 const EVENTS_FILE = 'piulink-diagnostic-events.json';
 const MAX_STORED_EVENTS = 48;
 const MAX_PAYLOAD_BYTES = 16384;
@@ -146,13 +144,37 @@ export class DiagnosticUpload {
     );
   }
 
+  private static buildBoundedBody(platform: string, version: string, events: DiagnosticEvent[]): string {
+    const trimmed = events.slice(-MAX_STORED_EVENTS);
+    while (trimmed.length > 1) {
+      const candidate = JSON.stringify({
+        schema: 1,
+        platform: platform,
+        version: version,
+        events: trimmed
+      } as DiagnosticPayload);
+      if (candidate.length <= MAX_PAYLOAD_BYTES) {
+        return candidate;
+      }
+      trimmed.shift();
+    }
+    return JSON.stringify({
+      schema: 1,
+      platform: platform,
+      version: version,
+      events: trimmed
+    } as DiagnosticPayload);
+  }
+
   private static async postToEndpoints(body: string): Promise<DiagnosticUploadResult> {
     let lastError = '诊断上传失败';
-    for (let i = 0; i < ENDPOINTS.length; i++) {
-      const endpoint = ENDPOINTS[i];
+    // Direct connection first (bypass broken system proxies), then retry via system proxy on transport/5xx errors.
+    const proxyModes: boolean[] = [false, true];
+    for (let i = 0; i < proxyModes.length; i++) {
+      const useProxy = proxyModes[i];
       const client = http.createHttp();
       try {
-        const response = await client.request(endpoint, {
+        const response = await client.request(PRIMARY_ENDPOINT, {
           method: http.RequestMethod.POST,
           header: {
             'Content-Type': 'application/json'
@@ -160,6 +182,7 @@ export class DiagnosticUpload {
           extraData: body,
           expectDataType: http.HttpDataType.STRING,
           usingCache: false,
+          usingProxy: useProxy,
           connectTimeout: 8000,
           readTimeout: 15000
         });
@@ -172,12 +195,15 @@ export class DiagnosticUpload {
             return { ok: true, receiptId: id };
           }
           lastError = '服务器回执格式无效';
-        } else {
-          lastError = `服务器未确认接收 (HTTP ${response.responseCode})`;
+          return { ok: false, error: lastError };
+        }
+        lastError = `服务器未确认接收 (HTTP ${response.responseCode})`;
+        if (response.responseCode !== 502 && response.responseCode !== 503 && response.responseCode !== 504) {
+          return { ok: false, error: lastError };
         }
       } catch (err) {
         const msg = (err as Error).message || '网络请求异常';
-        Logger.warn(TAG, `Upload failed on ${endpoint}: ${msg}`);
+        Logger.warn(TAG, `Upload failed on ${PRIMARY_ENDPOINT} (proxy=${useProxy}): ${msg}`);
         lastError = msg;
       } finally {
         client.destroy();
@@ -213,13 +239,7 @@ export class DiagnosticUpload {
       }
     }
 
-    const payload: DiagnosticPayload = {
-      schema: 1,
-      platform: 'harmony-client',
-      version: appVersion || '1.0.0',
-      events: structured.slice(-MAX_STORED_EVENTS)
-    };
-    const body = JSON.stringify(payload);
+    const body = DiagnosticUpload.buildBoundedBody('harmony-client', appVersion || '1.0.0', structured);
     if (body.length > MAX_PAYLOAD_BYTES) {
       return { ok: false, error: '诊断摘要超出 16 KiB 上传限制' };
     }
@@ -236,13 +256,7 @@ export class DiagnosticUpload {
         level: 'info'
       }];
     }
-    const payload: DiagnosticPayload = {
-      schema: 1,
-      platform: 'harmony-client',
-      version: version,
-      events: events.slice(-MAX_STORED_EVENTS)
-    };
-    const body = JSON.stringify(payload);
+    const body = DiagnosticUpload.buildBoundedBody('harmony-client', version, events);
     if (body.length > MAX_PAYLOAD_BYTES) {
       throw new Error('诊断摘要超出 16 KiB 上传限制');
     }
