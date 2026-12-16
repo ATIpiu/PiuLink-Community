@@ -12,10 +12,14 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.RandomAccessFile;
+import java.net.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.Locale;
 import java.util.TimeZone;
@@ -31,8 +35,50 @@ import okhttp3.Response;
 /** Constructs a report from selected diagnostics. Never serialize the original log record. */
 public final class DiagnosticReport {
     private static final String URL = "https://47.93.41.226:8443/piulink/v1/diagnostics";
-    private static final Pattern EVENT = Pattern.compile("diag\\.start|legacy\\.(message|warning|severe|debug)|(?:stream|transfer)\\.android\\.[a-z_]{1,40}");
+    private static final long MIN_VALID_TIMESTAMP = 946684800L;
+    private static final long MAX_VALID_TIMESTAMP = 4102444800L;
+    private static final int MAX_EVENTS = 96;
+    private static final int MAX_PAYLOAD_BYTES = 16384;
+    private static final Pattern VERSION = Pattern.compile("[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,5}");
     private static final Pattern SYMBOL = Pattern.compile("[A-Za-z_$][A-Za-z0-9_.$]{0,158}");
+    private static final Set<String> ALLOWED_EVENTS = new HashSet<>(Arrays.asList(
+            "diag.start",
+            "legacy.debug", "legacy.error", "legacy.message", "legacy.severe", "legacy.warning",
+            "stream.android.cursor_mode", "stream.android.decoder_recovery",
+            "stream.android.hdr_mode", "stream.android.surface_state",
+            "stream.android.video_format", "stream.android.video_resumed",
+            "stream.android.video_stalled", "stream.android.video_transfer",
+            "transfer.android.authorized", "transfer.android.batch_completed",
+            "transfer.android.batch_failed", "transfer.android.batch_started",
+            "transfer.android.cleanup_failed", "transfer.android.committed",
+            "transfer.android.connected", "transfer.android.connecting",
+            "transfer.android.listener_failed", "transfer.android.network_callback_failed",
+            "transfer.android.notification_failed", "transfer.android.pair_attempt",
+            "transfer.android.pair_completed", "transfer.android.pair_refresh_failed",
+            "transfer.android.pair_started", "transfer.android.payload_sent",
+            "transfer.android.payload_started", "transfer.android.receive_completed",
+            "transfer.android.receive_failed", "transfer.android.receive_started",
+            "transfer.android.receiver_start_failed", "transfer.android.send_completed",
+            "transfer.android.send_failed", "transfer.android.send_started",
+            "transfer.android.share_opened", "transfer.android.share_parse_failed",
+            "transfer.android.storage_insert", "transfer.android.storage_open"
+    ));
+    private static final Set<String> ALLOWED_CONNECT_CODES = new HashSet<>(Arrays.asList(
+            "connect.resolve", "connect.host", "connect.pair", "connect.signal",
+            "connect.p2p", "connect.probe", "connect.rtsp", "connect.control",
+            "connect.video", "connect.audio", "connect.input", "connect.stream",
+            "connect.ended", "connect.auth", "connect.frame"
+    ));
+    private static final Set<String> ALLOWED_REASONS = new HashSet<>(Arrays.asList(
+            "timeout", "dns", "refused", "tls", "unreachable",
+            "rejected", "offline", "invalid", "protocol", "unknown"
+    ));
+    private static boolean isValidTimestamp(long time) {
+        return time >= MIN_VALID_TIMESTAMP && time <= MAX_VALID_TIMESTAMP;
+    }
+    private static String normalizeReason(String reason) {
+        return reason != null && ALLOWED_REASONS.contains(reason) ? reason : "unknown";
+    }
     private static AtomicFile crashFile(Context ctx) {
         return new AtomicFile(new File(ctx.getNoBackupFilesDir(), "diagnostic-crash.json"));
     }
@@ -115,12 +161,14 @@ public final class DiagnosticReport {
                     try {
                         JSONObject local = new JSONObject(lines[n]);
                         String code = local.getString("event");
-                        if (!EVENT.matcher(code).matches()) continue;
+                        if (!ALLOWED_EVENTS.contains(code)) continue;
+                        long ts = iso.parse(local.getString("ts")).getTime() / 1000;
+                        if (!isValidTimestamp(ts)) continue;
                         if (!code.startsWith("legacy.") || code.equals("legacy.severe")) {
                             milestones.remove(code);
                             milestones.put(code, recent.size());
                         }
-                        JSONObject event = entry(iso.parse(local.getString("ts")).getTime() / 1000, code);
+                        JSONObject event = entry(ts, code);
                         if (code.equals("transfer.android.pair_refresh_failed") &&
                                 "INFO".equals(local.optString("level"))) {
                             event.put("level", "warning");
@@ -179,7 +227,7 @@ public final class DiagnosticReport {
         if (message == null || message.isEmpty()) return null;
         String lower = message.toLowerCase(Locale.ROOT);
         if (lower.contains("timed out") || lower.contains("timeout")) return "timeout";
-        if (lower.contains("cancelled") || lower.contains("canceled")) return "cancelled";
+        if (lower.contains("cancelled") || lower.contains("canceled")) return "unknown";
         if (lower.contains("http 404") || lower.contains("offline")) return "offline";
         if (lower.contains("authentication failed") || lower.contains("http 401") || lower.contains("http 403")
                 || lower.contains("rejected") || lower.contains("signature") || lower.contains("ticket"))
@@ -198,10 +246,12 @@ public final class DiagnosticReport {
     // Keep the last eight failures separately so routine polling cannot bury a failed attempt.
     public static synchronized void connection(Context ctx, String stage, String reason, int value) {
         try {
+            String code = "connect." + stage;
+            if (!ALLOWED_CONNECT_CODES.contains(code)) return;
             android.content.SharedPreferences prefs = ctx.getSharedPreferences("diagnostic-connections", Context.MODE_PRIVATE);
             JSONArray rows = new JSONArray(prefs.getString("recent", "[]"));
             while (rows.length() >= 8) rows.remove(0);
-            rows.put(entry(System.currentTimeMillis()/1000, "connect." + stage).put("reason", reason).put("value", value));
+            rows.put(entry(System.currentTimeMillis()/1000, code).put("reason", normalizeReason(reason)).put("value", value));
             prefs.edit().putString("recent", rows.toString()).apply();
         } catch (Exception ignored) { }
     }
@@ -241,22 +291,97 @@ public final class DiagnosticReport {
         return trimmed + "\n" + env;
     }
 
-    public static String upload(Context ctx, String description) throws Exception {
-        description = description.trim();
-        if (description.length() > MAX_DESCRIPTION_LENGTH ||
-                description.chars().anyMatch(c -> Character.isISOControl(c) && c != '\n' && c != '\t')) {
+    static JSONObject buildReport(String versionName, String description, JSONArray rows) throws Exception {
+        String normalizedVersion = (versionName != null && VERSION.matcher(versionName).matches())
+                ? versionName : "0.0.0";
+        String cleaned = description == null ? "" : description.replace("\r\n", "\n").replace('\r', '\n').trim();
+        if (cleaned.length() > MAX_DESCRIPTION_LENGTH ||
+                cleaned.chars().anyMatch(c -> Character.isISOControl(c) && c != '\n' && c != '\t')) {
             throw new IllegalArgumentException("Invalid diagnostic description");
         }
-        String finalDescription = attachDeviceSummary(description);
+        String finalDescription = attachDeviceSummary(cleaned);
+        while (rows.length() > MAX_EVENTS) rows.remove(0);
+        if (rows.length() == 0) throw new java.io.IOException("没有可上传的日志");
+        JSONObject report = new JSONObject().put("schema", 1).put("platform", "android")
+                .put("version", normalizedVersion).put("events", rows);
+        if (!finalDescription.isEmpty()) report.put("description", finalDescription);
+        while (rows.length() > 1 && report.toString().getBytes(StandardCharsets.UTF_8).length > MAX_PAYLOAD_BYTES) {
+            rows.remove(0);
+        }
+        return report;
+    }
+
+    static void appendSanitizedConnections(JSONArray stored, JSONArray rows) {
+        if (stored == null) return;
+        int start = Math.max(0, stored.length() - 8);
+        for (int i = start; i < stored.length(); i++) {
+            JSONObject item = stored.optJSONObject(i);
+            if (item == null) continue;
+            String code = item.optString("code", "");
+            long time = item.optLong("time", 0);
+            if (!ALLOWED_CONNECT_CODES.contains(code) || !isValidTimestamp(time)) continue;
+            try {
+                JSONObject clean = entry(time, code)
+                        .put("reason", normalizeReason(item.optString("reason", "")));
+                if (item.has("value") && item.opt("value") instanceof Number) {
+                    clean.put("value", item.optInt("value"));
+                }
+                rows.put(clean);
+            } catch (Exception ignored) { }
+        }
+    }
+
+    private static void appendSanitizedCrash(JSONArray crash, JSONArray rows) {
+        if (crash == null) return;
+        int added = 0;
+        for (int i = 0; i < crash.length() && added < 33; i++) {
+            JSONObject item = crash.optJSONObject(i);
+            if (item == null) continue;
+            String code = item.optString("code", "");
+            long time = item.optLong("time", 0);
+            if ((!"crash.exception".equals(code) && !"crash.frame".equals(code)) || !isValidTimestamp(time)) continue;
+            String sym = item.optString("symbol", "");
+            if (!sym.isEmpty() && !SYMBOL.matcher(sym).matches()) continue;
+            String build = item.optString("build", "");
+            if (!build.isEmpty() && !VERSION.matcher(build).matches()) build = "";
+            try {
+                JSONObject clean = entry(time, code);
+                if (!sym.isEmpty()) clean.put("symbol", sym);
+                if (!build.isEmpty()) clean.put("build", build);
+                if (item.has("value") && item.opt("value") instanceof Number) {
+                    int v = item.optInt("value");
+                    if (v >= 0 && v <= 1000000) clean.put("value", v);
+                }
+                rows.put(clean);
+                added++;
+            } catch (Exception ignored) { }
+        }
+    }
+
+    private static OkHttpClient createHttpClient(boolean direct) {
+        OkHttpClient.Builder builder = new OkHttpClient.Builder()
+                .callTimeout(18, TimeUnit.SECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .retryOnConnectionFailure(true);
+        if (direct) builder.proxy(Proxy.NO_PROXY);
+        return builder.build();
+    }
+
+    public static String upload(Context ctx, String description) throws Exception {
         JSONArray rows = new JSONArray();
         recentEvents(LimeLog.getLogFiles(ctx), rows);
-        JSONArray failures = new JSONArray(ctx.getSharedPreferences("diagnostic-connections", Context.MODE_PRIVATE)
-                .getString("recent", "[]"));
-        for (int i = 0; i < Math.min(8, failures.length()); i++) rows.put(failures.getJSONObject(i));
+        try {
+            JSONArray failures = new JSONArray(ctx.getSharedPreferences("diagnostic-connections", Context.MODE_PRIVATE)
+                    .getString("recent", "[]"));
+            appendSanitizedConnections(failures, rows);
+        } catch (Exception ignored) { }
         AtomicFile file = crashFile(ctx);
         if (file.getBaseFile().exists() && file.getBaseFile().length() <= 24000) {
-            JSONArray crash = new JSONArray(new String(file.readFully(), StandardCharsets.UTF_8));
-            for (int i = 0; i < Math.min(33, crash.length()); i++) rows.put(crash.getJSONObject(i));
+            try {
+                JSONArray crash = new JSONArray(new String(file.readFully(), StandardCharsets.UTF_8));
+                appendSanitizedCrash(crash, rows);
+            } catch (Exception ignored) { }
         }
         if (Build.VERSION.SDK_INT >= 30) {
             ActivityManager manager = (ActivityManager)ctx.getSystemService(Context.ACTIVITY_SERVICE);
@@ -271,6 +396,7 @@ public final class DiagnosticReport {
                     default: continue;
                 }
                 long time = exit.getTimestamp()/1000;
+                if (!isValidTimestamp(time)) continue;
                 rows.put(entry(time, code).put("value", Math.max(0, Math.min(255, exit.getStatus()))));
                 if ("exit.native".equals(code) && Build.VERSION.SDK_INT >= 31 && !readNative) {
                     readNative = true;
@@ -280,22 +406,35 @@ public final class DiagnosticReport {
                 }
             }
         }
-        if (rows.length() == 0) throw new java.io.IOException("没有可上传的日志");
-        JSONObject report = new JSONObject().put("schema", 1).put("platform", "android")
-                .put("version", BuildConfig.VERSION_NAME).put("events", rows);
-        if (!finalDescription.isEmpty()) report.put("description", finalDescription);
-        OkHttpClient http = new OkHttpClient.Builder().callTimeout(18, TimeUnit.SECONDS)
-                .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build();
+        JSONObject report = buildReport(BuildConfig.VERSION_NAME, description, rows);
         byte[] payload = report.toString().getBytes(StandardCharsets.UTF_8);
-        if (payload.length > 16384) throw new java.io.IOException("诊断摘要超出大小限制");
+        if (payload.length > MAX_PAYLOAD_BYTES) throw new java.io.IOException("诊断摘要超出大小限制");
         Request request = new Request.Builder().url(URL).post(RequestBody.create(
                 MediaType.get("application/json"), payload)).build();
-        try (Response response = http.newCall(request).execute()) {
-            if (response.code() == 429) throw new java.io.IOException("提交过于频繁，请稍后再试");
-            if (response.code() != 201 || response.body() == null) throw new java.io.IOException("服务器未确认接收");
-            String id = response.body().source().readUtf8(20);
-            if (!id.matches("[a-f0-9]{20}")) throw new java.io.IOException("报告编号无效");
-            return id;
+        java.io.IOException lastError = null;
+        boolean[] attempts = { true, false };
+        for (int i = 0; i < attempts.length; i++) {
+            OkHttpClient http = createHttpClient(attempts[i]);
+            try (Response response = http.newCall(request).execute()) {
+                int code = response.code();
+                if (i + 1 < attempts.length && (code == 502 || code == 503 || code == 504)) {
+                    lastError = new java.io.IOException("服务器暂时不可用（HTTP " + code + "）");
+                    continue;
+                }
+                if (code == 429) throw new java.io.IOException("提交过于频繁，请稍后再试");
+                if (code != 201 || response.body() == null)
+                    throw new java.io.IOException("服务器未确认接收（HTTP " + code + "）");
+                String id = response.body().source().readUtf8(20);
+                if (!id.matches("[a-f0-9]{20}")) throw new java.io.IOException("报告编号无效");
+                return id;
+            } catch (java.io.IOException ex) {
+                if (i + 1 < attempts.length) {
+                    lastError = ex;
+                    continue;
+                }
+                throw ex;
+            }
         }
+        throw lastError != null ? lastError : new java.io.IOException("无法连接诊断服务器");
     }
 }

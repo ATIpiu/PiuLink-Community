@@ -18,6 +18,14 @@ const SEGMENT_LIMIT: u64 = 8 * 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 const DIAGNOSTIC_EVENTS: &str = include_str!("../../../../../services/diagnostics/events.txt");
 const ENDPOINT: &str = "https://47.93.41.226:8443/piulink/v1/diagnostics";
+const MIN_VALID_TIMESTAMP: i64 = 946_684_800;
+const MAX_VALID_TIMESTAMP: i64 = 4_102_444_800;
+const MAX_EVENTS: usize = 96;
+const MAX_PAYLOAD_BYTES: usize = 16384;
+
+fn valid_timestamp(time: i64) -> bool {
+    (MIN_VALID_TIMESTAMP..=MAX_VALID_TIMESTAMP).contains(&time)
+}
 
 pub(super) fn directory() -> Result<PathBuf, String> {
     Ok(system::local_app_data()?
@@ -238,6 +246,9 @@ fn project(line: &str) -> Option<Event> {
     let time = OffsetDateTime::parse(parsed.ts, &Rfc3339)
         .ok()?
         .unix_timestamp();
+    if !valid_timestamp(time) {
+        return None;
+    }
     let code = if allowed_code(parsed.event) {
         parsed.event
     } else {
@@ -311,7 +322,10 @@ fn collect() -> Result<Vec<Event>, String> {
         }) else {
             continue;
         };
-        if !item.code.starts_with("connect.") || !allowed_code(&item.code) {
+        if !valid_timestamp(item.time)
+            || !item.code.starts_with("connect.")
+            || !allowed_code(&item.code)
+        {
             continue;
         }
         let mut event = Event::basic(item.time, item.code);
@@ -326,7 +340,8 @@ fn collect() -> Result<Vec<Event>, String> {
         .into_iter()
         .take(40)
     {
-        if !matches!(item.code.as_str(), "crash.exception" | "crash.frame")
+        if !valid_timestamp(item.time)
+            || !matches!(item.code.as_str(), "crash.exception" | "crash.frame")
             || item.symbol.as_ref().is_some_and(|text| !symbol(text))
             || item
                 .build
@@ -338,7 +353,7 @@ fn collect() -> Result<Vec<Event>, String> {
         let mut event = Event::basic(item.time, item.code);
         event.symbol = item.symbol;
         event.build = item.build;
-        event.value = item.value;
+        event.value = item.value.filter(|&v| (0..=1_000_000).contains(&v));
         events.push(event);
     }
     Ok(events)
@@ -509,13 +524,25 @@ pub(super) fn build_report_value(version: &str, input: &str) -> Result<serde_jso
     if !valid_three_part(version) {
         return Err("无法读取用于诊断的安装版本。".into());
     }
-    let events = collect()?;
+    let mut events = collect()?;
     if events.is_empty() {
         return Err("没有可上传的诊断记录。".into());
     }
-    Ok(serde_json::json!({
-        "schema": 1, "platform": "windows-client", "version": version, "description": described, "events": events,
-    }))
+    if events.len() > MAX_EVENTS {
+        events.drain(..events.len() - MAX_EVENTS);
+    }
+    loop {
+        let payload = serde_json::json!({
+            "schema": 1, "platform": "windows-client", "version": version, "description": described, "events": events,
+        });
+        let size = serde_json::to_vec(&payload)
+            .map_err(|_| "无法生成诊断摘要。")?
+            .len();
+        if size <= MAX_PAYLOAD_BYTES || events.len() <= 1 {
+            return Ok(payload);
+        }
+        events.remove(0);
+    }
 }
 
 pub(super) fn preview_json(version: &str, input: &str) -> Result<String, String> {
@@ -533,22 +560,55 @@ pub(super) fn upload_preview(preview: &str) -> Result<String, String> {
     upload_value(&payload, ENDPOINT)
 }
 
-fn upload_value(payload: &serde_json::Value, endpoint: &str) -> Result<String, String> {
-    let data = serde_json::to_vec(payload).map_err(|_| "无法生成诊断摘要。")?;
-    if data.len() > 16384 {
-        return Err("摘要超出上传大小限制。".into());
-    }
-    let config = ureq::Agent::config_builder()
+fn build_upload_agent(direct: bool) -> ureq::Agent {
+    let mut builder = ureq::Agent::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(18)))
-        .build();
-    let http: ureq::Agent = config.into();
-    let mut response = http
-        .post(endpoint)
-        .header("Content-Type", "application/json")
-        .send(data.as_slice())
-        .map_err(|err| format!("无法连接诊断服务器（{err}）。"))?;
+        .timeout_global(Some(Duration::from_secs(18)));
+    if direct {
+        builder = builder.proxy(None);
+    }
+    builder.build().into()
+}
+
+fn upload_value(payload: &serde_json::Value, endpoint: &str) -> Result<String, String> {
+    let data = serde_json::to_vec(payload).map_err(|_| "无法生成诊断摘要。")?;
+    if data.len() > MAX_PAYLOAD_BYTES {
+        return Err("摘要超出上传大小限制。".into());
+    }
+    // Prefer direct connection to the Alibaba Cloud IP endpoint (bypassing stale local proxies),
+    // and fall back to environment proxy if direct access fails.
+    let mut last_err = None;
+    let mut response = None;
+    for direct in [true, false] {
+        let http = build_upload_agent(direct);
+        match http
+            .post(endpoint)
+            .header("Content-Type", "application/json")
+            .send(data.as_slice())
+        {
+            Ok(resp) if direct && matches!(resp.status().as_u16(), 502 | 503 | 504) => {
+                response = Some(resp);
+                continue;
+            }
+            Ok(resp) => {
+                response = Some(resp);
+                last_err = None;
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    let mut response = match response {
+        Some(resp) if last_err.is_none() => resp,
+        Some(resp) => resp,
+        None => {
+            let err = last_err.expect("attempt failed without error");
+            return Err(format!("无法连接诊断服务器（{err}）。"));
+        }
+    };
     match response.status().as_u16() {
         429 => return Err("提交过于频繁，请稍后重试。".into()),
         201 => {}
@@ -645,5 +705,47 @@ mod tests {
     #[test]
     fn diagnostics_endpoint_uses_canonical_rendezvous_origin() {
         assert_eq!(ENDPOINT, "https://47.93.41.226:8443/piulink/v1/diagnostics");
+    }
+
+    #[test]
+    fn project_rejects_out_of_range_timestamps() {
+        assert!(project(r#"{"ts":"1999-12-31T23:59:59Z","event":"app.start"}"#).is_none());
+        assert!(project(r#"{"ts":"2101-01-01T00:00:00Z","event":"app.start"}"#).is_none());
+        assert!(project(r#"{"ts":"2026-12-16T01:00:00Z","event":"app.start"}"#).is_some());
+    }
+
+    #[test]
+    fn upload_retries_on_transient_503() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let approved = serde_json::json!({"description":"retry", "events":[{"time":1765850000,"code":"app.start"}]});
+        let fixture = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("Content-Length") {
+                            length = value.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                if attempt == 0 {
+                    stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").unwrap();
+                } else {
+                    stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 20\r\n\r\naabbccddeeff00112233").unwrap();
+                }
+            }
+        });
+        assert_eq!(upload_value(&approved, &endpoint).unwrap(), "aabbccddeeff00112233");
+        fixture.join().unwrap();
     }
 }

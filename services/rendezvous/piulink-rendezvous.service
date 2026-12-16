@@ -4,6 +4,10 @@ After=network.target
 
 [Service]
 DynamicUser=yes
+LogsDirectory=piulink-rendezvous
+Environment=PIULINK_PUNCH_LOG_PATH=/var/log/piulink-rendezvous/punch-audit.jsonl
+# Optional: record full client/host peer IPs instead of /24 (IPv4) or /48 (IPv6) prefixes.
+# Environment=PIULINK_PUNCH_LOG_FULL_IP=1
 ExecStart=/usr/local/lib/piulink-rendezvous/server
 Restart=on-failure
 NoNewPrivileges=yes

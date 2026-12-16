@@ -151,15 +151,34 @@ static NSString *validatedReason(NSString *reason) {
     return (reason.length && [allowed containsObject:reason]) ? reason : @"unknown";
 }
 
+static BOOL isValidTimestamp(long long time) {
+    return time >= 946684800LL && time <= 4102444800LL;
+}
+
+static BOOL isAllowedConnectCode(NSString *code) {
+    static NSSet<NSString *> *allowed;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        allowed = [NSSet setWithArray:@[
+            @"connect.resolve", @"connect.host", @"connect.pair", @"connect.signal",
+            @"connect.p2p", @"connect.probe", @"connect.rtsp", @"connect.control",
+            @"connect.video", @"connect.audio", @"connect.input", @"connect.stream",
+            @"connect.ended", @"connect.auth", @"connect.frame"
+        ]];
+    });
+    return code.length > 0 && [allowed containsObject:code];
+}
+
 void PLConnectionFailureDetail(NSString *stage, NSString *reason, NSString *symbol, int port, int elapsedMs, int errorCode) {
+    (void)symbol; // Diagnostics server only permits `symbol` on crash.* events.
     if (!stage.length) return;
+    NSString *code = [@"connect." stringByAppendingString:stage];
+    if (!isAllowedConnectCode(code)) return;
     NSMutableDictionary *entry = [@{
         @"time": @(nowSeconds()),
-        @"code": [@"connect." stringByAppendingString:stage],
+        @"code": code,
         @"reason": validatedReason(reason),
     } mutableCopy];
-    NSString *cleanSymbol = sanitizeSymbol(symbol, nil);
-    if (cleanSymbol.length > 0) entry[@"symbol"] = cleanSymbol;
     if (port > 0 && port <= 65535) entry[@"port"] = @(port);
     if (elapsedMs >= 0 && elapsedMs <= 86400000) entry[@"elapsedMs"] = @(elapsedMs);
     if (errorCode != 0) entry[@"value"] = @(errorCode);
@@ -246,6 +265,80 @@ static UIViewController *topPresenterFor(UIViewController *owner) {
     return top;
 }
 
+static NSMutableArray *sanitizeEventsForUpload(NSArray *rawEvents) {
+    NSMutableArray *clean = [NSMutableArray array];
+    for (id item in rawEvents) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *dict = (NSDictionary *)item;
+        NSString *code = [dict[@"code"] isKindOfClass:NSString.class] ? dict[@"code"] : nil;
+        NSNumber *timeNum = [dict[@"time"] isKindOfClass:NSNumber.class] ? dict[@"time"] : nil;
+        if (!code.length || !timeNum || !isValidTimestamp(timeNum.longLongValue)) continue;
+
+        BOOL isConnect = isAllowedConnectCode(code);
+        BOOL isCrash = [code isEqualToString:@"crash.exception"] || [code isEqualToString:@"crash.frame"];
+        BOOL isNativeFrame = [code isEqualToString:@"crash.native_frame"];
+        BOOL isOtherAllowed = [code isEqualToString:@"app.start"] || [code isEqualToString:@"crash.signal"];
+        if (!isConnect && !isCrash && !isNativeFrame && !isOtherAllowed) continue;
+
+        NSMutableDictionary *entry = [@{ @"time": @(timeNum.longLongValue), @"code": code } mutableCopy];
+        if (isConnect) {
+            NSString *reason = [dict[@"reason"] isKindOfClass:NSString.class] ? dict[@"reason"] : nil;
+            if (reason.length) entry[@"reason"] = validatedReason(reason);
+            NSNumber *port = [dict[@"port"] isKindOfClass:NSNumber.class] ? dict[@"port"] : nil;
+            if (port && port.intValue > 0 && port.intValue <= 65535) entry[@"port"] = @(port.intValue);
+            NSNumber *elapsed = [dict[@"elapsedMs"] isKindOfClass:NSNumber.class] ? dict[@"elapsedMs"] : nil;
+            if (elapsed && elapsed.intValue >= 0 && elapsed.intValue <= 86400000) entry[@"elapsedMs"] = @(elapsed.intValue);
+            NSNumber *val = [dict[@"value"] isKindOfClass:NSNumber.class] ? dict[@"value"] : nil;
+            if (val && val.longLongValue >= INT32_MIN && val.longLongValue <= INT32_MAX) entry[@"value"] = @(val.intValue);
+        } else if (isNativeFrame) {
+            NSString *sym = [dict[@"symbol"] isKindOfClass:NSString.class] ? dict[@"symbol"] : nil;
+            if (![sym isEqualToString:@"ios_app"]) continue;
+            entry[@"symbol"] = sym;
+            NSNumber *val = [dict[@"value"] isKindOfClass:NSNumber.class] ? dict[@"value"] : nil;
+            if (val && val.longLongValue >= 0 && val.longLongValue <= INT32_MAX) entry[@"value"] = @(val.intValue);
+        } else {
+            if (isCrash) {
+                NSString *sym = [dict[@"symbol"] isKindOfClass:NSString.class] ? sanitizeSymbol(dict[@"symbol"], nil) : nil;
+                if (sym.length > 0) entry[@"symbol"] = sym;
+                NSString *build = [dict[@"build"] isKindOfClass:NSString.class] ? dict[@"build"] : nil;
+                if (isValidVersionString(build)) entry[@"build"] = build;
+            }
+            NSNumber *val = [dict[@"value"] isKindOfClass:NSNumber.class] ? dict[@"value"] : nil;
+            if (val && val.longLongValue >= 0 && val.longLongValue <= 1000000) entry[@"value"] = @(val.intValue);
+        }
+        [clean addObject:entry];
+    }
+    if (clean.count > 96) {
+        [clean removeObjectsInRange:NSMakeRange(0, clean.count - 96)];
+    }
+    if (clean.count == 0) {
+        [clean addObject:@{ @"time": @(nowSeconds()), @"code": @"app.start" }];
+    }
+    return clean;
+}
+
+static void sendUploadRequest(NSURLRequest *req, NSUInteger attemptsLeft,
+                              void (^completion)(BOOL accepted, NSString *idText, NSInteger statusCode)) {
+    NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    cfg.HTTPShouldSetCookies = NO;
+    cfg.URLCredentialStorage = nil;
+    cfg.timeoutIntervalForResource = 18;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:reporter delegateQueue:nil];
+    [[session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)response statusCode] : 0;
+        BOOL transient = error != nil || status == 502 || status == 503 || status == 504;
+        if (transient && attemptsLeft > 1) {
+            sendUploadRequest(req, attemptsLeft - 1, completion);
+            return;
+        }
+        NSString *idText = data.length == 20 ? [[NSString alloc] initWithData:data encoding:NSASCIIStringEncoding] : nil;
+        BOOL accepted = !error && status == 201 &&
+            idText.length == 20 && [idText rangeOfString:@"^[a-f0-9]{20}$" options:NSRegularExpressionSearch].location != NSNotFound;
+        completion(accepted, idText, status);
+    }] resume];
+    [session finishTasksAndInvalidate];
+}
+
 static void showUploadForm(UIViewController *owner, NSString *draft) {
     UIViewController *presenter = topPresenterFor(owner);
     if (!presenter.viewIfLoaded.window || presenter.presentedViewController || diagnosticUploadInFlight) return;
@@ -282,9 +375,10 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
         }
         NSMutableArray *events;
         @synchronized (PLReporter.class) {
-            events = [([NSUserDefaults.standardUserDefaults arrayForKey:EventsKey] ?: @[]) mutableCopy];
+            events = sanitizeEventsForUpload([NSUserDefaults.standardUserDefaults arrayForKey:EventsKey] ?: @[]);
         }
-        NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.0.0";
+        NSString *rawVersion = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        NSString *version = isValidVersionString(rawVersion) ? rawVersion : @"0.0.0";
         NSMutableDictionary *payload = [@{@"schema":@1, @"platform":@"ios", @"version":version, @"events":events} mutableCopy];
         payload[@"description"] = descriptionWithEnvironment(description);
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:
@@ -313,19 +407,16 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
         }
         diagnosticUploadInFlight = YES;
         [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-        cfg.HTTPShouldSetCookies = NO;
-        cfg.URLCredentialStorage = nil;
-        cfg.timeoutIntervalForResource = 18;
-        NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:reporter delegateQueue:nil];
-        [[session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            NSString *idText = data.length == 20 ? [[NSString alloc] initWithData:data encoding:NSASCIIStringEncoding] : nil;
-            BOOL accepted = !error && [(NSHTTPURLResponse *)response statusCode] == 201 &&
-                idText.length == 20 && [idText rangeOfString:@"^[a-f0-9]{20}$" options:NSRegularExpressionSearch].location != NSNotFound;
+        sendUploadRequest(req, 2, ^(BOOL accepted, NSString *idText, NSInteger statusCode) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 diagnosticUploadInFlight = NO;
+                NSString *failureMessage = statusCode == 429
+                    ? @"提交过于频繁，请稍后重试，本机记录已保留。"
+                    : (statusCode > 0
+                        ? [NSString stringWithFormat:@"服务器返回 HTTP %ld，请稍后重试，本机记录已保留。", (long)statusCode]
+                        : @"请稍后重试，本机记录已保留。");
                 UIAlertController *result = [UIAlertController alertControllerWithTitle:accepted ? @"上传成功" : @"上传失败"
-                    message:accepted ? [@"报告编号  " stringByAppendingString:idText] : @"请稍后重试，本机记录已保留。"
+                    message:accepted ? [@"报告编号  " stringByAppendingString:idText] : failureMessage
                     preferredStyle:UIAlertControllerStyleAlert];
                 [result addAction:[UIAlertAction actionWithTitle:accepted ? @"好" : @"关闭" style:UIAlertActionStyleCancel handler:nil]];
                 if (!accepted) {
@@ -339,8 +430,7 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
                     [target presentViewController:result animated:YES completion:nil];
                 }
             });
-        }] resume];
-        [session finishTasksAndInvalidate];
+        });
     }]];
     [presenter presentViewController:confirm animated:YES completion:nil];
 }

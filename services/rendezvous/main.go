@@ -260,6 +260,11 @@ func main() {
 			d.pruneExpired(now)
 		}
 	}()
+	go func() {
+		for now := range time.Tick(5 * time.Second) {
+			punches.PruneExpired(now)
+		}
+	}()
 	server := &http.Server{Addr: "127.0.0.1:5086", Handler: d, ReadTimeout: 4 * time.Second,
 		ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 4096}
 	log.Fatal(server.ListenAndServe())

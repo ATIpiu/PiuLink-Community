@@ -52,6 +52,7 @@ async fn nat_probe_classifies_all_nat_behaviors() {
         jitter_ms: 0,
         loss_rate: 0.0,
         seed: 101,
+        ..SimConfig::default()
     });
     let cases = vec![
         ("open", make_spec(1, Some(NatBehavior::Open), None, false, false), NatKind::Open),
@@ -347,6 +348,7 @@ async fn punch_v3_nat_matrix_benchmark() {
                 jitter_ms: 2,
                 loss_rate: 0.0,
                 seed: (c_idx as u64 + 1) * 1000 + t as u64,
+                ..SimConfig::default()
             });
             let hub = InMemorySignalHub::new(20);
             let (s_spec, h_spec) = (cell.make_pair)(t);
@@ -443,6 +445,7 @@ async fn punch_v3_weak_network_loss_and_latency() {
                 jitter_ms: 8,
                 loss_rate: 0.03,
                 seed: (c_idx as u64 + 50) * 1000 + t as u64,
+                ..SimConfig::default()
             });
             let hub = InMemorySignalHub::new(60);
             let (s_spec, h_spec) = (cell.make_pair)(t);
@@ -521,6 +524,7 @@ async fn punch_v3_quic_and_raw_end_to_end_over_sym_hard() {
         jitter_ms: 2,
         loss_rate: 0.0,
         seed: 9999,
+        ..SimConfig::default()
     });
     let hub = InMemorySignalHub::new(20);
     let id = "11111111222222223333333344444444";
@@ -607,4 +611,292 @@ async fn punch_v3_quic_and_raw_end_to_end_over_sym_hard() {
     s_w.abort();
     h_r.abort();
     h_w.abort();
+}
+
+#[tokio::test]
+async fn nat_probe_classifies_campus_nats() {
+    let inet = SimInternet::new(SimConfig {
+        latency_ms: 5,
+        jitter_ms: 2,
+        loss_rate: 0.0,
+        seed: 2026,
+        ..SimConfig::default()
+    });
+
+    let wan_sec = next_sim_wan_ip();
+    let cases = vec![
+        (
+            "address_dependent_inc",
+            make_spec(10, Some(NatBehavior::AddressDependent { delta: 2, base_port: 43000 }), None, false, false),
+            NatKind::SymEasyInc,
+        ),
+        (
+            "address_dependent_rand",
+            make_spec(11, Some(NatBehavior::AddressDependent { delta: 0, base_port: 49152 }), None, false, false),
+            NatKind::SymHard,
+        ),
+        (
+            "busy_campus_delta_32",
+            make_spec(12, Some(NatBehavior::SymEasyInc { delta: 32, base_port: 40000, jitter_prob: 0.0 }), None, false, false),
+            NatKind::SymEasyInc,
+        ),
+        (
+            "multi_wan",
+            make_spec(
+                13,
+                Some(NatBehavior::MultiWan {
+                    secondary_wan: wan_sec,
+                    inner: Box::new(NatBehavior::PortRestrictedCone),
+                }),
+                None,
+                false,
+                false,
+            ),
+            NatKind::MultiWan,
+        ),
+    ];
+
+    for (label, spec, expected) in cases {
+        let ep = inet.add_endpoint(spec);
+        let res = probe_nat_profile(ep, None, Some(sim_stun_endpoints()), None, &[]).await;
+        assert_eq!(
+            res.profile.v4_kind, expected,
+            "campus case {label}: got {:?}, expected {:?}",
+            res.profile.v4_kind, expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn punch_v3_campus_network_scenarios() {
+    struct CampusCell {
+        name: &'static str,
+        trials: usize,
+        min_pass: usize,
+        cfg: fn(usize) -> SimConfig,
+        make_pair: Box<dyn Fn(usize) -> (EndpointSpec, EndpointSpec)>,
+    }
+
+    let cells = vec![
+        CampusCell {
+            name: "Campus AddressDependent(+2) <-> PortRestricted",
+            trials: 5,
+            min_pass: 5,
+            cfg: |t| SimConfig {
+                latency_ms: 10,
+                jitter_ms: 3,
+                loss_rate: 0.0,
+                seed: 7000 + t as u64,
+                ..SimConfig::default()
+            },
+            make_pair: Box::new(|i| (
+                make_spec(1, Some(NatBehavior::AddressDependent { delta: 2, base_port: 43000 + (i as u16) * 100 }), None, false, false),
+                make_spec(2, Some(NatBehavior::PortRestrictedCone), None, false, false),
+            )),
+        },
+        CampusCell {
+            name: "Campus MultiWan(PortRest) <-> PortRestricted",
+            trials: 5,
+            min_pass: 5,
+            cfg: |t| SimConfig {
+                latency_ms: 10,
+                jitter_ms: 2,
+                loss_rate: 0.0,
+                seed: 7100 + t as u64,
+                ..SimConfig::default()
+            },
+            make_pair: Box::new(|_| {
+                let sec = next_sim_wan_ip();
+                (
+                    make_spec(
+                        1,
+                        Some(NatBehavior::MultiWan {
+                            secondary_wan: sec,
+                            inner: Box::new(NatBehavior::PortRestrictedCone),
+                        }),
+                        None,
+                        false,
+                        false,
+                    ),
+                    make_spec(2, Some(NatBehavior::PortRestrictedCone), None, false, false),
+                )
+            }),
+        },
+        CampusCell {
+            name: "Campus MultiWan(SymHard) <-> PortRestricted",
+            trials: 5,
+            min_pass: 4,
+            cfg: |t| SimConfig {
+                latency_ms: 10,
+                jitter_ms: 2,
+                loss_rate: 0.0,
+                seed: 7200 + t as u64,
+                ..SimConfig::default()
+            },
+            make_pair: Box::new(|_| {
+                let sec = next_sim_wan_ip();
+                (
+                    make_spec(
+                        1,
+                        Some(NatBehavior::MultiWan {
+                            secondary_wan: sec,
+                            inner: Box::new(NatBehavior::SymHardRandom { pool_start: 49152, pool_end: 65535 }),
+                        }),
+                        None,
+                        false,
+                        false,
+                    ),
+                    make_spec(2, Some(NatBehavior::PortRestrictedCone), None, false, false),
+                )
+            }),
+        },
+        CampusCell {
+            name: "Campus L3 Cross-/24 LAN (10.10.x <-> 10.20.x)",
+            trials: 3,
+            min_pass: 3,
+            cfg: |t| SimConfig {
+                latency_ms: 4,
+                jitter_ms: 1,
+                loss_rate: 0.0,
+                seed: 7300 + t as u64,
+                lan_routing: true,
+                rate_limit_pps: None,
+            },
+            make_pair: Box::new(|_| (
+                EndpointSpec {
+                    lan_v4: Some(Ipv4Addr::new(10, 10, 1, 5)),
+                    wan_v4: Some(next_sim_wan_ip()),
+                    nat_v4: Some(NatBehavior::SymHardRandom { pool_start: 32768, pool_end: 65535 }),
+                    v6: None,
+                    v6_firewall: false,
+                    upnp_enabled: false,
+                },
+                EndpointSpec {
+                    lan_v4: Some(Ipv4Addr::new(10, 20, 2, 8)),
+                    wan_v4: Some(next_sim_wan_ip()),
+                    nat_v4: Some(NatBehavior::SymHardRandom { pool_start: 32768, pool_end: 65535 }),
+                    v6: None,
+                    v6_firewall: false,
+                    upnp_enabled: false,
+                },
+            )),
+        },
+        CampusCell {
+            name: "Campus SymHard(1k block) <-> SymHard(1k block)",
+            trials: 5,
+            min_pass: 4,
+            cfg: |t| SimConfig {
+                latency_ms: 8,
+                jitter_ms: 2,
+                loss_rate: 0.0,
+                seed: 7400 + t as u64,
+                ..SimConfig::default()
+            },
+            make_pair: Box::new(|_| (
+                make_spec(1, Some(NatBehavior::SymHardRandom { pool_start: 49152, pool_end: 50175 }), None, false, false),
+                make_spec(2, Some(NatBehavior::SymHardRandom { pool_start: 52224, pool_end: 53247 }), None, false, false),
+            )),
+        },
+        CampusCell {
+            name: "Campus Loss(10%)+RateLimit(3kpps) Cone<->SymHard",
+            trials: 5,
+            min_pass: 4,
+            cfg: |t| SimConfig {
+                latency_ms: 20,
+                jitter_ms: 5,
+                loss_rate: 0.10,
+                seed: 7500 + t as u64,
+                lan_routing: false,
+                rate_limit_pps: Some(3000),
+            },
+            make_pair: Box::new(|_| (
+                make_spec(1, Some(NatBehavior::PortRestrictedCone), None, false, false),
+                make_spec(2, Some(NatBehavior::SymHardRandom { pool_start: 49152, pool_end: 65535 }), None, false, false),
+            )),
+        },
+    ];
+
+    eprintln!("\n=== PiuLink Punch v3 Campus Network Scenarios ===");
+    for (c_idx, cell) in cells.iter().enumerate() {
+        let mut passed = 0usize;
+        let mut total_ms = 0u128;
+        for t in 0..cell.trials {
+            let inet = SimInternet::new((cell.cfg)(t));
+            let hub = InMemorySignalHub::new(25);
+            let (s_spec, h_spec) = (cell.make_pair)(t);
+            let id = format!("{:032x}", 9000 + c_idx * 100 + t + 1);
+            match run_single_sim_punch(&inet, &hub, &id, s_spec, h_spec, Duration::from_secs(10)).await {
+                Ok((sp, _hp, ms)) => {
+                    if cell.name.contains("Cross-/24 LAN") {
+                        assert_eq!(
+                            sp.peer.ip(),
+                            std::net::IpAddr::V4(Ipv4Addr::new(10, 20, 2, 8)),
+                            "expected direct campus L3 LAN connection"
+                        );
+                    }
+                    passed += 1;
+                    total_ms += ms;
+                }
+                Err(err) => eprintln!("{} trial {} failed: {}", cell.name, t + 1, err),
+            }
+        }
+        let avg_ms = if passed > 0 { total_ms / passed as u128 } else { 0 };
+        let pct = (passed * 100) / cell.trials;
+        eprintln!(
+            "{:<52} | {}/{} ({:>3}%) | avg {}ms",
+            cell.name, passed, cell.trials, pct, avg_ms
+        );
+        assert!(
+            passed >= cell.min_pass,
+            "campus cell '{}' passed {}/{}, required >= {}",
+            cell.name,
+            passed,
+            cell.trials,
+            cell.min_pass
+        );
+    }
+}
+
+#[tokio::test]
+async fn punch_v3_reports_structured_punch_report() {
+    let inet = SimInternet::new(SimConfig {
+        latency_ms: 5,
+        jitter_ms: 0,
+        loss_rate: 0.0,
+        seed: 8888,
+        ..SimConfig::default()
+    });
+    let hub = InMemorySignalHub::new(10);
+    let id = "abcdef0123456789abcdef0123456789";
+    let _ = run_single_sim_punch(
+        &inet,
+        &hub,
+        id,
+        make_spec(1, Some(NatBehavior::PortRestrictedCone), None, false, false),
+        make_spec(2, Some(NatBehavior::PortRestrictedCone), None, false, false),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("connected");
+
+    // Allow the background report task to flush to the in-memory hub.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let src_envs = hub.recorded_envelopes(id, Role::Source).await;
+    let report_env = src_envs
+        .iter()
+        .find(|e| e.kind == "punch_report")
+        .expect("expected punch_report envelope from source");
+    let v: serde_json::Value = serde_json::from_str(&report_env.body).expect("valid json");
+    assert_eq!(v["outcome"], "connected");
+    assert_eq!(v["stage"], 0);
+    assert!(v["durationMs"].is_u64());
+    assert_eq!(v["winPath"], "srflx_v4");
+    assert_eq!(v["localNat"], "cone");
+    assert_eq!(v["remoteNat"], "cone");
+    assert_eq!(v["localDelta"], 0);
+    assert_eq!(v["remoteDelta"], 0);
+    assert_eq!(v["localV6"], false);
+    assert_eq!(v["remoteV6"], false);
+    assert_eq!(v["localUpnp"], false);
+    assert_eq!(v["remoteUpnp"], false);
 }

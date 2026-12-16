@@ -1,5 +1,5 @@
 use crate::{
-    nat_probe::{NatProfile, PortPoolHint},
+    nat_probe::{NatKind, NatProfile, PortPoolHint},
     Role,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -82,6 +82,32 @@ pub struct StageSyncPayload {
 #[serde(rename_all = "camelCase")]
 pub struct PunchWinPayload {
     pub cand_addr: SocketAddr,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PunchReportPayload {
+    pub outcome: String,
+    pub stage: u8,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub win_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_detail: Option<String>,
+    pub local_nat: NatKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_nat: Option<NatKind>,
+    pub local_delta: i16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_delta: Option<i16>,
+    pub local_v6: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_v6: Option<bool>,
+    pub local_upnp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_upnp: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -500,6 +526,13 @@ impl SignalV3Client {
         self.send_typed("punch_win", payload).await
     }
 
+    pub async fn send_punch_report(
+        &self,
+        payload: &PunchReportPayload,
+    ) -> Result<SignalAck, SignalError> {
+        self.send_typed("punch_report", payload).await
+    }
+
     async fn send_typed<T: Serialize>(
         &self,
         kind: &str,
@@ -706,6 +739,18 @@ pub mod test_support {
             };
             entry.peer_v2[idx] = true;
             entry.notify[1 - idx].notify_waiters();
+        }
+
+        pub async fn recorded_envelopes(&self, id: &str, role: Role) -> Vec<SignalEnvelope> {
+            let calls = self.calls.lock().await;
+            let idx = match role {
+                Role::Source => 0,
+                Role::Host => 1,
+            };
+            calls
+                .get(id)
+                .map(|entry| entry.events[idx].iter().map(|(_, env)| env.clone()).collect())
+                .unwrap_or_default()
         }
     }
 

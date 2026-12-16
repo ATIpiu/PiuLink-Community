@@ -126,6 +126,9 @@ pub async fn probe_stun_batch(
     let mut results: Vec<Option<SocketAddr>> = vec![None; targets.len()];
     let mut buf = [0u8; 512];
 
+    let has_diff_ip_target = targets.len() >= 2
+        && targets[1..].iter().any(|t| t.ip() != targets[0].ip());
+
     for (attempt_idx, &wait_ms) in delays_ms.iter().enumerate() {
         let mut sent_any = false;
         for (idx, &target) in targets.iter().enumerate() {
@@ -140,13 +143,51 @@ pub async fn probe_stun_batch(
         if !sent_any {
             break;
         }
-        let has_enough = |res: &[Option<SocketAddr>]| -> bool {
-            res.iter().all(Option::is_some)
-                || (targets.len() >= 2 && res[0].is_some() && res[1..].iter().any(Option::is_some))
+        let has_diff_ip_reply = |res: &[Option<SocketAddr>]| -> bool {
+            res[0].is_some()
+                && res
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .any(|(i, r)| r.is_some() && targets[i].ip() != targets[0].ip())
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
-        while !has_enough(&results) {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let has_same_ip_pair = |res: &[Option<SocketAddr>]| -> bool {
+            targets.len() >= 2 && res[0].is_some() && res[1..].iter().any(Option::is_some)
+        };
+        let effective_wait_ms = if has_diff_ip_target
+            && attempt_idx >= 1
+            && has_same_ip_pair(&results)
+        {
+            wait_ms.min(120)
+        } else {
+            wait_ms
+        };
+        let base_deadline = tokio::time::Instant::now() + Duration::from_millis(effective_wait_ms);
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+        loop {
+            if results.iter().all(Option::is_some) {
+                break;
+            }
+            if !has_diff_ip_target && has_same_ip_pair(&results) {
+                break;
+            }
+            if has_diff_ip_target {
+                if has_diff_ip_reply(&results) {
+                    // Got primary + different-IP STUN; allow a brief 40ms window for any remaining same-IP alt port.
+                    grace_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + Duration::from_millis(40)
+                    });
+                } else if has_same_ip_pair(&results) {
+                    // Primary + same-IP alt port replied; keep a 120ms window open for the different-IP sec STUN
+                    // so Address-Dependent Mapping NAT is not misclassified as Cone.
+                    grace_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + Duration::from_millis(120)
+                    });
+                }
+            }
+            let active_deadline = grace_deadline.unwrap_or(base_deadline);
+            let remaining = active_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;
             }
@@ -170,7 +211,9 @@ pub async fn probe_stun_batch(
                 Ok(Err(_)) | Err(_) => break,
             }
         }
-        if has_enough(&results)
+        if results.iter().all(Option::is_some)
+            || has_diff_ip_reply(&results)
+            || (!has_diff_ip_target && has_same_ip_pair(&results))
             || (attempt_idx >= 1 && results.iter().any(Option::is_some))
         {
             break;
@@ -270,7 +313,7 @@ pub async fn resolve_secondary_stun_v4(extra_stun: &[String], primary_ip: IpAddr
     for &(host, port) in DOMESTIC_STUN_FALLBACKS {
         set.spawn(async move { resolve_ipv4_addr(host, port).await });
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -314,7 +357,7 @@ pub async fn resolve_fallback_stun_v6(extra_stun: &[String]) -> Option<SocketAdd
     for &(host, port) in IPV6_STUN_FALLBACKS {
         set.spawn(async move { resolve_ipv6_addr(host, port).await });
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {

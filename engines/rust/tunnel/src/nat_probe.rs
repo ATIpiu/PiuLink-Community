@@ -83,6 +83,7 @@ pub struct ProbeResult {
     pub v6_local: Option<SocketAddr>,
     pub v6_srflx: Option<SocketAddr>,
     pub lan_v4: Vec<SocketAddr>,
+    pub extra_v4_socks: Vec<(Arc<dyn UdpSocketLike>, SocketAddr)>,
     pub primary_stun_v4: Option<SocketAddr>,
 }
 
@@ -291,7 +292,7 @@ pub async fn probe_nat_profile(
                         spawned_v6 += 1;
                         let iface_c = v6_iface.clone();
                         set.spawn(async move {
-                            let mapped = probe_binding(sock.as_ref(), stun6, &[150, 250]).await;
+                            let mapped = probe_binding(sock.as_ref(), stun6, &[200, 350]).await;
                             (idx, sock, iface_c, local, mapped)
                         });
                     }
@@ -358,7 +359,35 @@ pub async fn probe_nat_profile(
 
     let (chosen_v4, chosen_v6) = tokio::join!(v4_probe_fut, v6_probe_fut);
     let selected_local = chosen_v4.as_ref().map(|(_, _, local, _, _)| *local);
-    let lan_v4 = selected_local.filter(|addr| !addr.ip().is_unspecified()).into_iter().collect();
+    let mut lan_v4: Vec<SocketAddr> = Vec::new();
+    let mut seen_lan_ips: HashSet<IpAddr> = HashSet::new();
+    let mut extra_v4_socks: Vec<(Arc<dyn UdpSocketLike>, SocketAddr)> = Vec::new();
+    if let Some(local) = selected_local {
+        if !local.ip().is_unspecified() && crate::net_iface::usable(local.ip()) {
+            seen_lan_ips.insert(local.ip());
+            lan_v4.push(local);
+        }
+    }
+    for iface in &v4_ifaces {
+        if extra_v4_socks.len() >= 4 {
+            break;
+        }
+        let ip = IpAddr::V4(iface.ip);
+        if iface.ip.is_unspecified()
+            || !crate::net_iface::usable(ip)
+            || !seen_lan_ips.insert(ip)
+        {
+            continue;
+        }
+        if let Ok(sock) = factory.bind_v4(iface.ip, 0, iface.if_index) {
+            if let Ok(local) = sock.local_addr() {
+                if !local.ip().is_unspecified() {
+                    lan_v4.push(local);
+                    extra_v4_socks.push((sock, local));
+                }
+            }
+        }
+    }
     if mapped_local != selected_local {
         upnp_rx = None;
     }
@@ -449,6 +478,7 @@ pub async fn probe_nat_profile(
         v6_local,
         v6_srflx,
         lan_v4,
+        extra_v4_socks,
         primary_stun_v4: stun_targets.first().copied(),
     }
 }
@@ -535,7 +565,7 @@ pub fn classify_v4_nat(
     // Port-preserving symmetric NAT: first destination preserves local port, subsequent vary.
     if p1.port() == local.port() && p2.port() != p1.port() {
         match p3.map(|x| signed_port_diff(p2.port(), x.port())) {
-            Some(d) if (1..=16).contains(&d) || (-16..=-1).contains(&d) => {
+            Some(d) if (1..=64).contains(&d) || (-64..=-1).contains(&d) => {
                 return (NatKind::SymPortPreserve, d as i16, hint);
             }
             Some(_) => {
@@ -551,22 +581,84 @@ pub fn classify_v4_nat(
     let d23 = p3.map(|x| signed_port_diff(p2.port(), x.port()));
     let dsock = s2_mapped.map(|x| signed_port_diff(p1.port(), x.port()));
 
-    if (1..=16).contains(&d12) && d23.is_none_or(|d| (1..=32).contains(&d)) {
-        return (NatKind::SymEasyInc, d12 as i16, hint);
+    // Address-dependent port-preserving NAT: same-IP p1/p2 preserve local port, diff-IP p3 varies.
+    if p1.port() == local.port() && d12 == 0 {
+        if let Some(d) = d23.filter(|&d| d != 0) {
+            if (1..=64).contains(&d) || (-64..=-1).contains(&d) {
+                return (NatKind::SymPortPreserve, d as i16, hint);
+            }
+            if let Some(ds) = dsock.filter(|&ds| (1..=64).contains(&ds) || (-64..=-1).contains(&ds)) {
+                return (NatKind::SymPortPreserve, ds as i16, hint);
+            }
+        }
     }
-    if (-16..=-1).contains(&d12) && d23.is_none_or(|d| (-32..=-1).contains(&d)) {
-        return (NatKind::SymEasyDec, d12 as i16, hint);
+
+    // Relaxed sequential step detection (1..=64) to tolerate busy campus NAT background traffic.
+    if (1..=64).contains(&d12) && d23.is_none_or(|d| (1..=128).contains(&d)) {
+        let est = robust_pos_delta(&[
+            Some(d12),
+            d23.filter(|d| (1..=64).contains(d)),
+            dsock.filter(|d| (1..=64).contains(d)),
+        ]);
+        return (NatKind::SymEasyInc, est, hint);
     }
+    if (-64..=-1).contains(&d12) && d23.is_none_or(|d| (-128..=-1).contains(&d)) {
+        let est = robust_neg_delta(&[
+            Some(d12),
+            d23.filter(|d| (-64..=-1).contains(d)),
+            dsock.filter(|d| (-64..=-1).contains(d)),
+        ]);
+        return (NatKind::SymEasyDec, est, hint);
+    }
+
+    // Address-Dependent Mapping NAT: p1/p2 on same IP share port (d12 == 0), p3 on diff IP steps.
+    if d12 == 0 {
+        if let Some(d) = d23 {
+            if (1..=64).contains(&d) {
+                let est = robust_pos_delta(&[Some(d), dsock.filter(|x| (1..=64).contains(x))]);
+                return (NatKind::SymEasyInc, est, hint);
+            }
+            if (-64..=-1).contains(&d) {
+                let est = robust_neg_delta(&[Some(d), dsock.filter(|x| (-64..=-1).contains(x))]);
+                return (NatKind::SymEasyDec, est, hint);
+            }
+        }
+    }
+
     if let (Some(d2), Some(ds)) = (d23, dsock) {
-        if (1..=16).contains(&d2) && (1..=16).contains(&ds) {
+        if (1..=64).contains(&d2) && (1..=64).contains(&ds) {
             return (NatKind::SymEasyInc, d2.min(ds) as i16, hint);
         }
-        if (-16..=-1).contains(&d2) && (-16..=-1).contains(&ds) {
+        if (-64..=-1).contains(&d2) && (-64..=-1).contains(&ds) {
             return (NatKind::SymEasyDec, d2.max(ds) as i16, hint);
         }
     }
 
     (NatKind::SymHard, 0, hint)
+}
+
+fn robust_pos_delta(samples: &[Option<i32>]) -> i16 {
+    // Background traffic only adds positive port steals to an incrementing NAT,
+    // so the smallest positive step is the closest estimate of the true NAT delta.
+    samples
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|&d| d > 0)
+        .min()
+        .unwrap_or(1)
+        .clamp(1, 64) as i16
+}
+
+fn robust_neg_delta(samples: &[Option<i32>]) -> i16 {
+    samples
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|&d| d < 0)
+        .max()
+        .unwrap_or(-1)
+        .clamp(-64, -1) as i16
 }
 
 fn signed_port_diff(a: u16, b: u16) -> i32 {

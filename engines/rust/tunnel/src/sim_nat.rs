@@ -48,6 +48,17 @@ pub enum NatBehavior {
         pool_start: u16,
         pool_end: u16,
     },
+    /// Address-Dependent Mapping NAT (same external port for same dst IP regardless of dst port,
+    /// different external port for different dst IP). `delta == 0` uses random ports in 49152..=65535.
+    AddressDependent {
+        delta: u16,
+        base_port: u16,
+    },
+    /// Multi-WAN NAT with two public egress IPs selected by destination IP.
+    MultiWan {
+        secondary_wan: Ipv4Addr,
+        inner: Box<NatBehavior>,
+    },
     DoubleNat {
         inner: Box<NatBehavior>,
         outer: Box<NatBehavior>,
@@ -71,6 +82,8 @@ pub struct SimConfig {
     pub jitter_ms: u64,
     pub loss_rate: f64,
     pub seed: u64,
+    pub lan_routing: bool,
+    pub rate_limit_pps: Option<u32>,
 }
 
 impl Default for SimConfig {
@@ -80,6 +93,8 @@ impl Default for SimConfig {
             jitter_ms: 2,
             loss_rate: 0.0,
             seed: 42,
+            lan_routing: false,
+            rate_limit_pps: None,
         }
     }
 }
@@ -91,6 +106,8 @@ struct Gateway {
     eim_ext_to_in: HashMap<u16, SocketAddr>,
     sym_in_dst_to_ext: HashMap<(SocketAddr, SocketAddr), u16>,
     sym_ext_dst_to_in: HashMap<(u16, SocketAddr), SocketAddr>,
+    adm_in_ip_to_ext: HashMap<(SocketAddr, Ipv4Addr), u16>,
+    adm_ext_ip_to_in: HashMap<(u16, Ipv4Addr), SocketAddr>,
     sym_used_ports: HashSet<u16>,
     sym_preserve_used: HashSet<SocketAddr>,
     allowed_ips: HashMap<u16, HashSet<Ipv4Addr>>,
@@ -106,6 +123,7 @@ impl Gateway {
         let next_port = match &behavior {
             NatBehavior::SymEasyInc { base_port, .. } => *base_port,
             NatBehavior::SymEasyDec { base_port, .. } => *base_port,
+            NatBehavior::AddressDependent { base_port, .. } => *base_port,
             NatBehavior::SymPortPreserve { .. } => 41000,
             _ => 40000,
         };
@@ -116,6 +134,8 @@ impl Gateway {
             eim_ext_to_in: HashMap::new(),
             sym_in_dst_to_ext: HashMap::new(),
             sym_ext_dst_to_in: HashMap::new(),
+            adm_in_ip_to_ext: HashMap::new(),
+            adm_ext_ip_to_in: HashMap::new(),
             sym_used_ports: HashSet::new(),
             sym_preserve_used: HashSet::new(),
             allowed_ips: HashMap::new(),
@@ -213,18 +233,62 @@ impl Gateway {
             } => {
                 let start = pool_start.max(1024);
                 let end = pool_end.max(start);
-                loop {
+                let mut chosen = start;
+                for _ in 0..64 {
                     let p = self.rng.gen_range(start..=end);
+                    chosen = p;
                     if !self.sym_used_ports.contains(&p) {
-                        break p;
+                        break;
                     }
                 }
+                if self.sym_ext_dst_to_in.contains_key(&(chosen, remote)) {
+                    for _ in 0..64 {
+                        let p = self.rng.gen_range(start..=end);
+                        if !self.sym_ext_dst_to_in.contains_key(&(p, remote)) {
+                            chosen = p;
+                            break;
+                        }
+                    }
+                }
+                chosen
             }
             _ => self.alloc_eim_port(internal),
         };
         self.sym_used_ports.insert(port);
         self.sym_in_dst_to_ext.insert((internal, remote), port);
         self.sym_ext_dst_to_in.insert((port, remote), internal);
+        port
+    }
+
+    fn alloc_adm_port(&mut self, internal: SocketAddr, dst_ip: Ipv4Addr) -> u16 {
+        if let Some(&p) = self.upnp_in_to_ext.get(&internal) {
+            return p;
+        }
+        if let Some(&p) = self.adm_in_ip_to_ext.get(&(internal, dst_ip)) {
+            return p;
+        }
+        let port = match self.behavior {
+            NatBehavior::AddressDependent { delta: 0, .. } => loop {
+                let p = self.rng.gen_range(49152..=65535);
+                if !self.sym_used_ports.contains(&p) {
+                    break p;
+                }
+            },
+            NatBehavior::AddressDependent { delta, .. } => loop {
+                let p = self.next_port;
+                self.next_port = self.next_port.wrapping_add(delta.max(1));
+                if self.next_port < 1024 {
+                    self.next_port = 32768;
+                }
+                if !self.sym_used_ports.contains(&p) {
+                    break p;
+                }
+            },
+            _ => self.alloc_eim_port(internal),
+        };
+        self.sym_used_ports.insert(port);
+        self.adm_in_ip_to_ext.insert((internal, dst_ip), port);
+        self.adm_ext_ip_to_in.insert((port, dst_ip), internal);
         port
     }
 
@@ -248,6 +312,11 @@ impl Gateway {
                 self.allowed_peers.entry(p).or_default().insert(dst);
                 p
             }
+            NatBehavior::AddressDependent { .. } => {
+                let p = self.alloc_adm_port(internal, *dst_v4.ip());
+                self.allowed_peers.entry(p).or_default().insert(dst);
+                p
+            }
             NatBehavior::SymPortPreserve { .. }
             | NatBehavior::SymEasyInc { .. }
             | NatBehavior::SymEasyDec { .. }
@@ -256,7 +325,9 @@ impl Gateway {
                 self.allowed_peers.entry(p).or_default().insert(dst);
                 p
             }
-            NatBehavior::DoubleNat { .. } | NatBehavior::Ipv6StatefulFirewall => {
+            NatBehavior::DoubleNat { .. }
+            | NatBehavior::MultiWan { .. }
+            | NatBehavior::Ipv6StatefulFirewall => {
                 unreachable!("flattened in endpoint gateways")
             }
         };
@@ -288,6 +359,15 @@ impl Gateway {
                     .is_some_and(|set| set.contains(&src))
                     .then_some(internal)
             }
+            NatBehavior::AddressDependent { .. } => self
+                .adm_ext_ip_to_in
+                .get(&(ext_port, *src_v4.ip()))
+                .copied()
+                .filter(|_| {
+                    self.allowed_peers
+                        .get(&ext_port)
+                        .is_some_and(|set| set.contains(&src))
+                }),
             NatBehavior::SymPortPreserve { .. }
             | NatBehavior::SymEasyInc { .. }
             | NatBehavior::SymEasyDec { .. }
@@ -300,7 +380,9 @@ impl Gateway {
                         .get(&ext_port)
                         .is_some_and(|set| set.contains(&src))
                 }),
-            NatBehavior::DoubleNat { .. } | NatBehavior::Ipv6StatefulFirewall => None,
+            NatBehavior::DoubleNat { .. }
+            | NatBehavior::MultiWan { .. }
+            | NatBehavior::Ipv6StatefulFirewall => None,
         }
     }
 
@@ -332,15 +414,19 @@ impl Gateway {
 struct EndpointState {
     spec: EndpointSpec,
     gateways: Vec<Gateway>,
+    multi_wan_gateways: Vec<Gateway>,
     v4_sockets: HashMap<SocketAddr, mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>>,
     v6_sockets: HashMap<SocketAddr, mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>>,
     v6_allowed: HashSet<(SocketAddr, SocketAddr)>,
     next_ephemeral: u16,
+    rate_window_start: std::time::Instant,
+    rate_window_pkts: u32,
 }
 
 impl EndpointState {
     fn new(spec: EndpointSpec, seed: u64) -> Self {
         let mut gateways = Vec::new();
+        let mut multi_wan_gateways = Vec::new();
         if let (Some(wan_ip), Some(nat)) = (spec.wan_v4, spec.nat_v4.clone()) {
             match nat {
                 NatBehavior::DoubleNat { inner, outer } => {
@@ -348,6 +434,13 @@ impl EndpointState {
                     let cgnat_ip = Ipv4Addr::new(100, 64, wan_ip.octets()[2], wan_ip.octets()[3]);
                     gateways.push(Gateway::new(cgnat_ip, *inner, seed ^ 0x1111));
                     gateways.push(Gateway::new(wan_ip, *outer, seed ^ 0x2222));
+                }
+                NatBehavior::MultiWan {
+                    secondary_wan,
+                    inner,
+                } => {
+                    multi_wan_gateways.push(Gateway::new(wan_ip, (*inner).clone(), seed ^ 0x4444));
+                    multi_wan_gateways.push(Gateway::new(secondary_wan, *inner, seed ^ 0x5555));
                 }
                 NatBehavior::Ipv6StatefulFirewall => {}
                 other => {
@@ -358,10 +451,31 @@ impl EndpointState {
         Self {
             spec,
             gateways,
+            multi_wan_gateways,
             v4_sockets: HashMap::new(),
             v6_sockets: HashMap::new(),
             v6_allowed: HashSet::new(),
             next_ephemeral: 50000,
+            rate_window_start: std::time::Instant::now(),
+            rate_window_pkts: 0,
+        }
+    }
+
+    fn owns_wan_ip(&self, ip: Ipv4Addr) -> bool {
+        if !self.multi_wan_gateways.is_empty() {
+            self.multi_wan_gateways.iter().any(|gw| gw.wan_ip == ip)
+        } else {
+            self.spec.wan_v4 == Some(ip)
+        }
+    }
+
+    fn select_multi_wan_idx(&self, dst_ip: Ipv4Addr) -> usize {
+        if IpAddr::V4(dst_ip) == SIM_STUN_1_PRIMARY.ip() {
+            0
+        } else if IpAddr::V4(dst_ip) == SIM_STUN_2_PRIMARY.ip() {
+            1 % self.multi_wan_gateways.len()
+        } else {
+            (dst_ip.octets()[3] as usize) % self.multi_wan_gateways.len()
         }
     }
 
@@ -444,6 +558,19 @@ impl SimInternet {
         let action = {
             let mut world = self.world.lock().unwrap();
             let cfg = world.config.clone();
+            if let Some(max_pps) = cfg.rate_limit_pps {
+                let sender = &mut world.endpoints[sender_id];
+                let now = std::time::Instant::now();
+                if now.duration_since(sender.rate_window_start) >= Duration::from_millis(100) {
+                    sender.rate_window_start = now;
+                    sender.rate_window_pkts = 0;
+                }
+                let budget_per_100ms = (max_pps / 10).max(1);
+                if sender.rate_window_pkts >= budget_per_100ms {
+                    return;
+                }
+                sender.rate_window_pkts += 1;
+            }
             if cfg.loss_rate > 0.0 && world.rng.gen_bool(cfg.loss_rate.clamp(0.0, 0.99)) {
                 return;
             }
@@ -456,15 +583,47 @@ impl SimInternet {
 
             match (local_src, dst) {
                 (SocketAddr::V4(_), SocketAddr::V4(dst_v4)) => {
+                    // Campus L3 direct LAN routing (bypasses NAT gateways when lan_routing is enabled)
+                    if cfg.lan_routing {
+                        if let Some(idx) = world
+                            .endpoints
+                            .iter()
+                            .position(|ep| ep.spec.lan_v4 == Some(*dst_v4.ip()))
+                        {
+                            let target = &world.endpoints[idx];
+                            if let Some(tx) = target.v4_sockets.get(&dst).cloned() {
+                                return {
+                                    let data = payload;
+                                    if delay_ms == 0 {
+                                        let _ = tx.send((data, local_src));
+                                    } else {
+                                        tokio::spawn(async move {
+                                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                            let _ = tx.send((data, local_src));
+                                        });
+                                    }
+                                };
+                            }
+                            return;
+                        }
+                    }
+
                     let mut wan_src = local_src;
+                    let mut used_multi_wan_idx: Option<usize> = None;
                     {
                         let sender = &mut world.endpoints[sender_id];
-                        for gw in &mut sender.gateways {
-                            wan_src = gw.translate_outbound(wan_src, dst);
+                        if !sender.multi_wan_gateways.is_empty() {
+                            let gw_idx = sender.select_multi_wan_idx(*dst_v4.ip());
+                            wan_src = sender.multi_wan_gateways[gw_idx].translate_outbound(wan_src, dst);
+                            used_multi_wan_idx = Some(gw_idx);
+                        } else {
+                            for gw in &mut sender.gateways {
+                                wan_src = gw.translate_outbound(wan_src, dst);
+                            }
                         }
                     }
                     // Low-TTL warmup creates outbound NAT state on sender's gateway(s), then dies in transit.
-                    if ttl_v4 <= 3 {
+                    if ttl_v4 <= 6 {
                         return;
                     }
                     if dst == SIM_STUN_1_PRIMARY
@@ -475,12 +634,20 @@ impl SimInternet {
                             let mut cur_dst = wan_src;
                             let sender = &mut world.endpoints[sender_id];
                             let mut ok = true;
-                            for gw in sender.gateways.iter().rev() {
-                                if let Some(inner) = gw.translate_inbound(dst, cur_dst) {
+                            if let Some(gw_idx) = used_multi_wan_idx {
+                                if let Some(inner) = sender.multi_wan_gateways[gw_idx].translate_inbound(dst, cur_dst) {
                                     cur_dst = inner;
                                 } else {
                                     ok = false;
-                                    break;
+                                }
+                            } else {
+                                for gw in sender.gateways.iter().rev() {
+                                    if let Some(inner) = gw.translate_inbound(dst, cur_dst) {
+                                        cur_dst = inner;
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
                                 }
                             }
                             if ok {
@@ -504,12 +671,22 @@ impl SimInternet {
                         let target_idx = world
                             .endpoints
                             .iter()
-                            .position(|ep| ep.spec.wan_v4 == Some(*dst_v4.ip()));
+                            .position(|ep| ep.owns_wan_ip(*dst_v4.ip()));
                         if let Some(idx) = target_idx {
                             let target = &world.endpoints[idx];
                             let mut cur_dst = dst;
                             let mut accepted = true;
-                            if target.spec.wan_v4 == Some(*dst_v4.ip()) {
+                            if !target.multi_wan_gateways.is_empty() {
+                                if let Some(gw) = target.multi_wan_gateways.iter().find(|gw| gw.wan_ip == *dst_v4.ip()) {
+                                    if let Some(inner) = gw.translate_inbound(wan_src, cur_dst) {
+                                        cur_dst = inner;
+                                    } else {
+                                        accepted = false;
+                                    }
+                                } else {
+                                    accepted = false;
+                                }
+                            } else if target.spec.wan_v4 == Some(*dst_v4.ip()) {
                                 for gw in target.gateways.iter().rev() {
                                     if let Some(inner) = gw.translate_inbound(wan_src, cur_dst) {
                                         cur_dst = inner;

@@ -1,8 +1,9 @@
 use super::{
-    best_v4_srflx, birthday_params, compute_start_after, has_plausible_lan, launch_birthday_side,
-    launch_cone_predict_sweep, launch_dual_predict_side, launch_sym_easy_side, path_bonus,
-    refresh_for_kind, FrameKind, IncomingPacket, PunchCrypto, PunchFrame, PunchOptions, SocketPool,
-    WinResult, WonCandidate,
+    all_v4_srflx, birthday_params, compute_start_after, has_plausible_lan,
+    is_plausible_lan_target, launch_birthday_side, launch_cone_predict_sweep,
+    launch_dual_predict_side, launch_sym_easy_side, path_bonus, refresh_for_kind, FrameKind,
+    IncomingPacket, PunchCrypto, PunchFrame, PunchOptions, PunchTelemetry, SocketPool, WinResult,
+    WonCandidate,
 };
 use crate::{
     nat_probe::{NatKind, ProbeResult},
@@ -37,6 +38,7 @@ pub(super) async fn run_punch_loop(
     mut pending_upnp: Option<tokio::sync::oneshot::Receiver<Option<UpnpLease>>>,
     active_upnp_lease: &mut Option<UpnpLease>,
     v4_sock_idx: Option<usize>,
+    extra_v4_sock_idxs: &[usize],
     v6_sock_idx: Option<usize>,
     local_sig_rtt: u32,
     sig: &Arc<SignalV3Client>,
@@ -47,6 +49,7 @@ pub(super) async fn run_punch_loop(
     opts: &PunchOptions,
     started: Instant,
     stopping: Arc<AtomicBool>,
+    telemetry: &mut PunchTelemetry,
 ) -> Result<WinResult, String> {
     let deadline = tokio::time::Instant::now() + opts.total_timeout;
     let mut remote_hello: Option<HelloPayload> = None;
@@ -90,62 +93,97 @@ pub(super) async fn run_punch_loop(
         let target = cand.addr;
         let cand_id = cand.id;
         let is_v6 = target.is_ipv6();
-        let sock_idx = if is_v6 { v6_sock_idx } else { v4_sock_idx };
-        let Some(sidx) = sock_idx else { return };
-        let sock = pool.entries[sidx].sock.clone();
+        let is_lan_v4 = cand.kind == CandidateKind::LanV4;
+        let sock_idxs: Vec<usize> = if is_v6 {
+            v6_sock_idx.into_iter().collect()
+        } else if is_lan_v4 {
+            v4_sock_idx
+                .into_iter()
+                .chain(extra_v4_sock_idxs.iter().copied())
+                .collect()
+        } else {
+            v4_sock_idx.into_iter().collect()
+        };
+        if sock_idxs.is_empty() {
+            return;
+        }
         let is_wan_v4 = matches!(cand.kind, CandidateKind::SrflxV4 | CandidateKind::UpnpV4);
-        let crypto = crypto.clone();
-        let ttl_lock = v4_ttl_lock.clone();
-        let base_tx = *tx_seq;
-        *tx_seq += 16;
+        for sidx in sock_idxs {
+            let sock = pool.entries[sidx].sock.clone();
+            let crypto = crypto.clone();
+            let ttl_lock = v4_ttl_lock.clone();
+            let base_tx = *tx_seq;
+            *tx_seq += 16;
 
-        tasks.push(tokio::spawn(async move {
-            if is_wan_v4 {
-                {
-                    let _guard = ttl_lock.lock().await;
-                    let _ = sock.set_ttl_v4(3);
+            tasks.push(tokio::spawn(async move {
+                if is_wan_v4 {
+                    {
+                        let _guard = ttl_lock.lock().await;
+                        let _ = sock.set_ttl_v4(6);
+                        let frame = PunchFrame {
+                            kind: FrameKind::Ping,
+                            stage: 0,
+                            flags: 1,
+                            tx_id: base_tx,
+                            cand_id,
+                            send_ts_ms: started.elapsed().as_millis() as u32,
+                        };
+                        let _ = sock.send_to(&frame.encode(&crypto), target).await;
+                        let _ = sock.set_ttl_v4(64);
+                    }
+                    tokio::time::sleep(Duration::from_millis(6)).await;
+                }
+                let schedule_ms = if is_wan_v4 {
+                    &[0u64, 100, 260, 520, 900, 1400, 2200, 3400, 4800][..]
+                } else {
+                    &[0u64, 60, 160, 340, 680, 1100, 2000, 3200][..]
+                };
+                for (idx, &wait) in schedule_ms.iter().enumerate() {
+                    if idx > 0 {
+                        let prev = schedule_ms[idx - 1];
+                        tokio::time::sleep(Duration::from_millis(wait - prev)).await;
+                    }
                     let frame = PunchFrame {
                         kind: FrameKind::Ping,
                         stage: 0,
-                        flags: 1,
-                        tx_id: base_tx,
+                        flags: 0,
+                        tx_id: base_tx + 1 + idx as u64,
                         cand_id,
                         send_ts_ms: started.elapsed().as_millis() as u32,
                     };
-                    let _ = sock.send_to(&frame.encode(&crypto), target).await;
-                    let _ = sock.set_ttl_v4(64);
+                    if is_wan_v4 {
+                        let _guard = ttl_lock.lock().await;
+                        let _ = sock.send_to(&frame.encode(&crypto), target).await;
+                    } else {
+                        let _ = sock.send_to(&frame.encode(&crypto), target).await;
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(6)).await;
-            }
-            let schedule_ms = if is_wan_v4 {
-                &[0u64, 100, 260, 520, 900, 1400, 2200, 3400, 4800][..]
-            } else {
-                &[0u64, 60, 160, 340, 680, 1100, 2000, 3200][..]
-            };
-            for (idx, &wait) in schedule_ms.iter().enumerate() {
-                if idx > 0 {
-                    let prev = schedule_ms[idx - 1];
-                    tokio::time::sleep(Duration::from_millis(wait - prev)).await;
-                }
-                let frame = PunchFrame {
-                    kind: FrameKind::Ping,
-                    stage: 0,
-                    flags: 0,
-                    tx_id: base_tx + 1 + idx as u64,
-                    cand_id,
-                    send_ts_ms: started.elapsed().as_millis() as u32,
-                };
-                if is_wan_v4 {
-                    let _guard = ttl_lock.lock().await;
-                    let _ = sock.send_to(&frame.encode(&crypto), target).await;
-                } else {
-                    let _ = sock.send_to(&frame.encode(&crypto), target).await;
-                }
-            }
-        }));
+            }));
+        }
     };
 
+    let local_has_v6_cand = probe.profile.v6_reachable
+        || probe.v6_srflx.is_some()
+        || probe.v6_local.is_some_and(|a| {
+            matches!(a.ip(), std::net::IpAddr::V6(ip) if crate::net_iface::is_global_ipv6(ip))
+        });
+
+    let classify_win_path =
+        |peer: SocketAddr, stage: u8, kinds: &HashMap<SocketAddr, CandidateKind>| -> String {
+            if peer.is_ipv6() {
+                return "v6".to_owned();
+            }
+            match kinds.get(&peer) {
+                Some(CandidateKind::LanV4) => "lan_v4".to_owned(),
+                Some(CandidateKind::UpnpV4) => "upnp_v4".to_owned(),
+                _ if stage == 1 => "predicted".to_owned(),
+                _ if stage >= 2 => "birthday".to_owned(),
+                _ => "srflx_v4".to_owned(),
+            }
+        };
+
     loop {
+        telemetry.stage = stage;
         if stopping.load(Ordering::Acquire) {
             abort_all(&mut stage0_tasks).await;
             abort_all(&mut spray_tasks).await;
@@ -214,6 +252,9 @@ pub(super) async fn run_punch_loop(
                     let remote_kind = r_hello.nat.v4_kind;
                     let any_easy_sym = local_kind.is_easy_sym() || remote_kind.is_easy_sym();
                     let any_sym = local_kind.is_symmetric() || remote_kind.is_symmetric();
+                    let any_multi_or_unknown =
+                        matches!(local_kind, NatKind::MultiWan | NatKind::Unknown)
+                            || matches!(remote_kind, NatKind::MultiWan | NatKind::Unknown);
 
                     if any_easy_sym && !stage1_done {
                         stage = 1;
@@ -223,7 +264,7 @@ pub(super) async fn run_punch_loop(
                         } else {
                             SyncMode::PredictDelta
                         };
-                        let peer_srflx = best_v4_srflx(&remote_cands);
+                        let peer_srflx_list = all_v4_srflx(&remote_cands);
                         let local_srflx = probe.v4_srflx.first().copied();
                         let fresh_enough = started.elapsed() < Duration::from_millis(1500);
 
@@ -290,15 +331,16 @@ tokio::task::yield_now().await;
 tokio::task::yield_now().await;
 
                                 if local_kind.is_easy_sym() && !remote_kind.is_easy_sym() {
-                                    if let Some(dst) = peer_srflx {
+                                    if !peer_srflx_list.is_empty() {
                                         launch_sym_easy_side(
                                             factory.as_ref(),
                                             probe,
                                             pool,
                                             &mut spray_tasks,
-                                            dst,
+                                            peer_srflx_list,
                                             start_after,
                                             8,
+                                            v4_ttl_lock.clone(),
                                             started,
                                             crypto,
                                         );
@@ -361,7 +403,10 @@ tokio::task::yield_now().await;
                             1400
                         };
                         stage_timer = tokio::time::Instant::now() + Duration::from_millis(stage1_wait_ms);
-                    } else if any_sym && !opts.disable_sym_birthday && !stage2_done {
+                    } else if (any_sym || any_multi_or_unknown)
+                        && !opts.disable_sym_birthday
+                        && !stage2_done
+                    {
                         stage = 2;
                         stage2_done = true;
                         let start_after = 15u64;
@@ -383,7 +428,7 @@ tokio::task::yield_now().await;
                             factory.as_ref(),
                             probe,
                             &r_hello.nat,
-                            best_v4_srflx(&remote_cands),
+                            all_v4_srflx(&remote_cands),
                             start_after,
                             spray_sockets,
                             probe_count,
@@ -440,7 +485,7 @@ tokio::task::yield_now().await;
                             factory.as_ref(),
                             probe,
                             &r_hello.nat,
-                            best_v4_srflx(&remote_cands),
+                            all_v4_srflx(&remote_cands),
                             local_start_after,
                             spray_sockets,
                             probe_count,
@@ -474,7 +519,7 @@ tokio::task::yield_now().await;
                         factory.as_ref(),
                         probe,
                         &r_hello.nat,
-                        best_v4_srflx(&remote_cands),
+                        all_v4_srflx(&remote_cands),
                         0,
                         spray_sockets,
                         probe_count,
@@ -551,14 +596,24 @@ tokio::task::yield_now().await;
                     }
                     Some(PeerSignalEvent::Hello(h)) => {
                         let first_hello = remote_hello.is_none();
+                        let mut new_cands = Vec::new();
                         for c in &h.candidates {
                             if !crate::net_iface::usable(c.addr.ip()) {
                                 continue;
                             }
                             remote_cand_kinds.insert(c.addr, c.kind);
                             remote_cands.push(c.clone());
+                            new_cands.push(c.clone());
+                        }
+                        for c in &new_cands {
                             if c.kind != CandidateKind::LanV4
-                                || has_plausible_lan(&probe.lan_v4, lan_netmask, std::slice::from_ref(c))
+                                || is_plausible_lan_target(
+                                    &probe.lan_v4,
+                                    &probe.v4_srflx,
+                                    lan_netmask,
+                                    c,
+                                    &remote_cands,
+                                )
                             {
                                 spawn_stage0_for_cand(
                                     c,
@@ -571,8 +626,22 @@ tokio::task::yield_now().await;
                             }
                         }
                         if first_hello {
-                            let plausible_lan = has_plausible_lan(&probe.lan_v4, lan_netmask, &remote_cands);
-                            let both_v6 = probe.profile.v6_reachable && h.nat.v6_reachable;
+                            telemetry.remote_nat = Some(h.nat.v4_kind);
+                            telemetry.remote_delta = Some(h.nat.v4_delta);
+                            telemetry.remote_v6 = Some(h.nat.v6_reachable);
+                            telemetry.remote_upnp = Some(h.nat.upnp_mapped);
+
+                            let plausible_lan = has_plausible_lan(
+                                &probe.lan_v4,
+                                &probe.v4_srflx,
+                                lan_netmask,
+                                &remote_cands,
+                            );
+                            let remote_has_v6_cand = h.nat.v6_reachable
+                                || remote_cands.iter().any(|c| {
+                                    matches!(c.kind, CandidateKind::HostV6 | CandidateKind::SrflxV6)
+                                });
+                            let both_v6 = local_has_v6_cand && remote_has_v6_cand;
                             let has_open_or_upnp = probe.profile.upnp_mapped
                                 || h.nat.upnp_mapped
                                 || probe.profile.v4_kind == NatKind::Open
@@ -580,6 +649,9 @@ tokio::task::yield_now().await;
                             let has_fast_path = plausible_lan || both_v6 || has_open_or_upnp;
                             let local_kind = probe.profile.v4_kind;
                             let remote_kind = h.nat.v4_kind;
+                            let any_multi_or_unknown =
+                                matches!(local_kind, NatKind::MultiWan | NatKind::Unknown)
+                                    || matches!(remote_kind, NatKind::MultiWan | NatKind::Unknown);
                             let stage0_ms = if !has_fast_path
                                 && (local_kind.is_symmetric() || remote_kind.is_symmetric())
                             {
@@ -593,13 +665,21 @@ tokio::task::yield_now().await;
                                 && !has_open_or_upnp
                                 && (local_kind.is_symmetric() || remote_kind.is_symmetric())
                             {
-                                350
+                                400
+                            } else if !has_fast_path && any_multi_or_unknown {
+                                800
                             } else {
                                 1200
                             };
                             stage_timer = tokio::time::Instant::now() + Duration::from_millis(stage0_ms);
                             if role == Role::Source && !h.fingerprint.is_empty() {
                                 if let Some((win_idx, win_peer)) = source_acked {
+                                    telemetry.stage = stage;
+                                    telemetry.win_path = Some(classify_win_path(
+                                        win_peer,
+                                        stage,
+                                        &remote_cand_kinds,
+                                    ));
                                     abort_all(&mut stage0_tasks).await;
                                     abort_all(&mut spray_tasks).await;
                                     abort_all(&mut sig_tasks).await;
@@ -614,17 +694,27 @@ tokio::task::yield_now().await;
                         }
                     }
                     Some(PeerSignalEvent::Candidates(cands)) => {
+                        let mut new_cands = Vec::new();
                         for c in cands.candidates {
                             if !crate::net_iface::usable(c.addr.ip()) {
                                 continue;
                             }
                             remote_cand_kinds.insert(c.addr, c.kind);
                             remote_cands.push(c.clone());
+                            new_cands.push(c);
+                        }
+                        for c in &new_cands {
                             if c.kind != CandidateKind::LanV4
-                                || has_plausible_lan(&probe.lan_v4, lan_netmask, std::slice::from_ref(&c))
+                                || is_plausible_lan_target(
+                                    &probe.lan_v4,
+                                    &probe.v4_srflx,
+                                    lan_netmask,
+                                    c,
+                                    &remote_cands,
+                                )
                             {
                                 spawn_stage0_for_cand(
-                                    &c,
+                                    c,
                                     pool,
                                     &mut stage0_tasks,
                                     started,
@@ -641,15 +731,17 @@ tokio::task::yield_now().await;
                                     if probe.profile.v4_kind.is_easy_sym() {
                                         if sync.probe_count == 192 && sync.anchor_addr.is_some() {
                                             // Fast zero-RTT PredictDelta: Source already used Host's Hello anchor.
-                                            if let Some(dst) = best_v4_srflx(&remote_cands) {
+                                            let targets = all_v4_srflx(&remote_cands);
+                                            if !targets.is_empty() {
                                                 launch_sym_easy_side(
                                                     factory.as_ref(),
                                                     probe,
                                                     pool,
                                                     &mut spray_tasks,
-                                                    dst,
+                                                    targets,
                                                     0,
                                                     8,
+                                                    v4_ttl_lock.clone(),
                                                     started,
                                                     crypto,
                                                 );
@@ -670,15 +762,17 @@ tokio::task::yield_now().await;
                                             };
                                             enqueue_stage_sync(&mut sig_tasks, reply);
 tokio::task::yield_now().await;
-                                            if let Some(dst) = best_v4_srflx(&remote_cands) {
+                                            let targets = all_v4_srflx(&remote_cands);
+                                            if !targets.is_empty() {
                                                 launch_sym_easy_side(
                                                     factory.as_ref(),
                                                     probe,
                                                     pool,
                                                     &mut spray_tasks,
-                                                    dst,
+                                                    targets,
                                                     40,
                                                     8,
+                                                    v4_ttl_lock.clone(),
                                                     started,
                                                     crypto,
                                                 );
@@ -793,7 +887,7 @@ tokio::task::yield_now().await;
                                             factory.as_ref(),
                                             probe,
                                             &r_hello.nat,
-                                            best_v4_srflx(&remote_cands),
+                                            all_v4_srflx(&remote_cands),
                                             sync.start_after_ms,
                                             bounded_sockets,
                                             bounded_probes,
@@ -866,12 +960,22 @@ tokio::task::yield_now().await;
                                 let wait_ms = if stage >= 1 {
                                     0
                                 } else {
-                                    let plausible_lan =
-                                        has_plausible_lan(&probe.lan_v4, lan_netmask, &remote_cands);
-                                    let both_v6 = probe.profile.v6_reachable
-                                        && remote_hello
-                                            .as_ref()
-                                            .is_some_and(|h| h.nat.v6_reachable);
+                                    let plausible_lan = has_plausible_lan(
+                                        &probe.lan_v4,
+                                        &probe.v4_srflx,
+                                        lan_netmask,
+                                        &remote_cands,
+                                    );
+                                    let remote_has_v6_cand = remote_hello
+                                        .as_ref()
+                                        .is_some_and(|h| h.nat.v6_reachable)
+                                        || remote_cands.iter().any(|c| {
+                                            matches!(
+                                                c.kind,
+                                                CandidateKind::HostV6 | CandidateKind::SrflxV6
+                                            )
+                                        });
+                                    let both_v6 = local_has_v6_cand && remote_has_v6_cand;
                                     if (plausible_lan && score < 900)
                                         || (both_v6 && score < 250)
                                     {
@@ -923,6 +1027,12 @@ tokio::task::yield_now().await;
                                     source_acked = Some((sock_idx, src));
                                     continue;
                                 };
+                                telemetry.stage = stage;
+                                telemetry.win_path = Some(classify_win_path(
+                                    src,
+                                    stage,
+                                    &remote_cand_kinds,
+                                ));
                                 abort_all(&mut stage0_tasks).await;
                                 abort_all(&mut spray_tasks).await;
                                 abort_all(&mut sig_tasks).await;
@@ -938,6 +1048,12 @@ tokio::task::yield_now().await;
 
                 if role == Role::Host {
                     if let Some((win_idx, win_peer)) = host_acked {
+                        telemetry.stage = stage;
+                        telemetry.win_path = Some(classify_win_path(
+                            win_peer,
+                            stage,
+                            &remote_cand_kinds,
+                        ));
                         abort_all(&mut stage0_tasks).await;
                         abort_all(&mut spray_tasks).await;
                         abort_all(&mut sig_tasks).await;

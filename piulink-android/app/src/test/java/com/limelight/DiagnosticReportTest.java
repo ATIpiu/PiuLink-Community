@@ -139,4 +139,45 @@ public class DiagnosticReportTest {
         }
         assertFalse(rows.toString().contains("private"));
     }
+
+    @Test public void unallowlistedTransferEventsAreFilteredOut() throws Exception {
+        File file = logs.newFile("piulink-android-20261126-00.jsonl");
+        Files.write(file.toPath(), java.util.Arrays.asList(
+                line("diag.start", 1),
+                line("transfer.android.tunnel_connected", 2),
+                line("transfer.android.direct_fallback", 3),
+                line("transfer.android.connected", 4)
+        ), StandardCharsets.UTF_8);
+        JSONArray rows = new JSONArray();
+        DiagnosticReport.recentEvents(new File[]{file}, rows);
+        assertEquals(2, rows.length());
+        assertEquals("diag.start", rows.getJSONObject(0).getString("code"));
+        assertEquals("transfer.android.connected", rows.getJSONObject(1).getString("code"));
+    }
+
+    @Test public void cancelledReasonAndPersistedBadReasonsAreSanitized() throws Exception {
+        assertEquals("unknown", DiagnosticReport.connectionReason(
+                punchFailure("direct ICE checks cancelled by user")));
+        JSONArray stored = new JSONArray();
+        stored.put(new JSONObject().put("time", 1765850000L).put("code", "connect.p2p").put("reason", "cancelled").put("value", 0));
+        stored.put(new JSONObject().put("time", 100L).put("code", "connect.p2p").put("reason", "timeout").put("value", 0));
+        stored.put(new JSONObject().put("time", 1765850001L).put("code", "connect.bogus").put("reason", "timeout").put("value", 0));
+        JSONArray out = new JSONArray();
+        DiagnosticReport.appendSanitizedConnections(stored, out);
+        assertEquals(1, out.length());
+        assertEquals("unknown", out.getJSONObject(0).getString("reason"));
+    }
+
+    @Test public void buildReportTrimsOversizedPayloadsAndNormalizesCrLf() throws Exception {
+        JSONArray rows = new JSONArray();
+        for (int i = 0; i < 120; i++) {
+            rows.put(new JSONObject().put("time", 1765850000L + i).put("code", "crash.frame")
+                    .put("symbol", "com.limelight.VeryLongClassNameForSizeTrimmingVerification.methodNumber" + i)
+                    .put("value", i));
+        }
+        JSONObject report = DiagnosticReport.buildReport("0.3.394", "line1\r\nline2", rows);
+        assertTrue(report.getJSONArray("events").length() <= 96);
+        assertTrue(report.toString().getBytes(StandardCharsets.UTF_8).length <= 16384);
+        assertTrue(report.getString("description").startsWith("line1\nline2"));
+    }
 }

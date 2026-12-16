@@ -217,7 +217,10 @@ public final class LogActivity extends ThemedActivity {
                     worker.execute(() -> {
                         String receipt;
                         try { receipt = DiagnosticReport.upload(getApplicationContext(), draft); }
-                        catch (Exception ex) { receipt = null; }
+                        catch (Exception ex) {
+                            LimeLog.warning("Diagnostic upload failed: " + ex.getMessage());
+                            receipt = null;
+                        }
                         final String result = receipt;
                         runOnUiThread(() -> {
                             if (isFinishing() || isDestroyed()) return;

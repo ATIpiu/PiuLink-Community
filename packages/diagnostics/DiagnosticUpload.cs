@@ -16,8 +16,14 @@ namespace PiuLink.Diagnostics;
 internal static class DiagnosticUpload
 {
     private const string Endpoint = "https://47.93.41.226:8443/piulink/v1/diagnostics";
+    private const long MinValidTimestamp = 946684800;
+    private const long MaxValidTimestamp = 4102444800;
+    private const int MaxEvents = 96;
     private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
         { Timeout = TimeSpan.FromSeconds(18) };
+    private static readonly HttpClient DirectHttp = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false })
+        { Timeout = TimeSpan.FromSeconds(18) };
+    private static bool IsValidTimestamp(long time) => time is >= MinValidTimestamp and <= MaxValidTimestamp;
     private static readonly Regex Symbol = new(@"^[A-Za-z_$][A-Za-z0-9_.$]{0,158}$");
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
         { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
@@ -131,7 +137,7 @@ internal static class DiagnosticUpload
         try {
             var stored = JsonSerializer.Deserialize<List<Event>>(File.ReadAllText(file), Json) ?? [];
             return stored.Where(e => e?.Code != null && e.Code.StartsWith("connect.", StringComparison.Ordinal) && Codes.Value.Contains(e.Code)
-                && IsConnectionReason(e.Reason))
+                && IsValidTimestamp(e.Time) && IsConnectionReason(e.Reason))
                 .TakeLast(8).Select(e => new Event(e.Time, e.Code, Value: e.Value, Reason: e.Reason,
                     Port: e.Port is > 0 and <= 65535 ? e.Port : null,
                     ElapsedMs: e.ElapsedMs is >= 0 and <= 86400000 ? e.ElapsedMs : null,
@@ -155,7 +161,8 @@ internal static class DiagnosticUpload
                        message.StartsWith("Could not ", StringComparison.Ordinal) ||
                        message.Contains(" failed", StringComparison.OrdinalIgnoreCase) ||
                        message.Contains("timed out", StringComparison.OrdinalIgnoreCase) ? "app.error" : null;
-            return code == null ? null : new(stamp.ToUnixTimeSeconds(), code);
+            long unix = stamp.ToUnixTimeSeconds();
+            return code == null || !IsValidTimestamp(unix) ? null : new(unix, code);
         }
         try {
             using var doc = JsonDocument.Parse(line);
@@ -163,8 +170,10 @@ internal static class DiagnosticUpload
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("ts", out var ts) ||
                 ts.ValueKind != JsonValueKind.String || !ts.TryGetDateTimeOffset(out var date) ||
                 !root.TryGetProperty("event", out var id) || id.ValueKind != JsonValueKind.String) return null;
+            long unix = date.ToUnixTimeSeconds();
+            if (!IsValidTimestamp(unix)) return null;
             var code = id.GetString()!;
-            return new(date.ToUnixTimeSeconds(), Codes.Value.Contains(code) ? code : "app.event");
+            return new(unix, Codes.Value.Contains(code) ? code : "app.event");
         } catch (JsonException) { return null; }
     }
 
@@ -196,9 +205,11 @@ internal static class DiagnosticUpload
             try {
                 var saved = JsonSerializer.Deserialize<List<Event>>(File.ReadAllText(crash.FullName), Json);
                 if (saved != null) events.AddRange(saved.Where(e => e?.Code is "crash.exception" or "crash.frame"
+                    && IsValidTimestamp(e.Time)
                     && (e.Symbol == null || Symbol.IsMatch(e.Symbol))
                     && (e.Build == null || Regex.IsMatch(e.Build, @"^\d{1,4}\.\d{1,4}\.\d{1,5}$")))
-                    .Take(40).Select(e => new Event(e.Time, e.Code, e.Symbol, e.Value, e.Build)));
+                    .Take(40).Select(e => new Event(e.Time, e.Code, e.Symbol,
+                        e.Value is >= 0 and <= 1000000 ? e.Value : null, e.Build)));
             } catch (JsonException) { /* Keep other valid events when crash data is incomplete. */ }
         }
         return events;
@@ -278,6 +289,7 @@ internal static class DiagnosticUpload
             throw new ArgumentException("请将问题描述控制在 500 字以内，并删除不可显示的控制字符。");
         var finalDescription = AttachDeviceSummary(string.IsNullOrEmpty(cleaned) ? null : cleaned);
         var events = (await Task.Run(Collect).ConfigureAwait(false)).ToList();
+        if (events.Count > MaxEvents) events.RemoveRange(0, events.Count - MaxEvents);
         var payloadObj = new { schema = 1, platform, version = Version, description = finalDescription, events };
         while (events.Count > 1 && JsonSerializer.SerializeToUtf8Bytes(payloadObj, Json).Length > 16384)
             events.RemoveAt(0);
@@ -290,16 +302,46 @@ internal static class DiagnosticUpload
     public static async Task<string> SendAsync(string? description = null) =>
         await SendPreparedAsync(await PrepareAsync(description).ConfigureAwait(false)).ConfigureAwait(false);
 
+    private static async Task<HttpResponseMessage> PostWithFallbackAsync(byte[] payload, HttpClient? customClient)
+    {
+        HttpClient[] clients = customClient is not null ? [customClient] : [DirectHttp, Http];
+        Exception? lastError = null;
+        HttpResponseMessage? lastResponse = null;
+        for (int i = 0; i < clients.Length; i++)
+        {
+            using var body = new ByteArrayContent(payload);
+            body.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+            try
+            {
+                var response = await clients[i].PostAsync(Endpoint, body).ConfigureAwait(false);
+                int status = (int)response.StatusCode;
+                if (i + 1 < clients.Length && status is 502 or 503 or 504)
+                {
+                    lastResponse?.Dispose();
+                    lastResponse = response;
+                    continue;
+                }
+                lastResponse?.Dispose();
+                return response;
+            }
+            catch (Exception ex) when (i + 1 < clients.Length && (ex is HttpRequestException or TaskCanceledException or TimeoutException))
+            {
+                lastError = ex;
+            }
+        }
+        if (lastResponse is not null) return lastResponse;
+        throw lastError ?? new IOException("无法连接诊断服务器，请稍后重试。");
+    }
+
     internal static async Task<string> SendPreparedAsync(JsonElement report, HttpClient? http = null)
     {
         if (report.GetProperty("events").GetArrayLength() == 0) throw new InvalidOperationException("没有可上传的诊断记录。");
         var payload = JsonSerializer.SerializeToUtf8Bytes(report, Json);
         if (payload.Length > 16384) throw new IOException("摘要超出上传大小限制。");
-        using var body = new ByteArrayContent(payload);
-        body.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
-        using var response = await (http ?? Http).PostAsync(Endpoint, body).ConfigureAwait(false);
-        if ((int)response.StatusCode == 429) throw new IOException("提交过于频繁，请稍后重试。");
-        if ((int)response.StatusCode != 201) throw new IOException("服务器未确认接收，请稍后重试。");
+        using var response = await PostWithFallbackAsync(payload, http).ConfigureAwait(false);
+        int status = (int)response.StatusCode;
+        if (status == 429) throw new IOException("提交过于频繁，请稍后重试。");
+        if (status != 201) throw new IOException($"服务器未确认接收（HTTP {status}），请稍后重试。");
         var id = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
         if (!Regex.IsMatch(id, "^[a-f0-9]{20}\\z")) throw new IOException("服务器回执无效。");
         return id;

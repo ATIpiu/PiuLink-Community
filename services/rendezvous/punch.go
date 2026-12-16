@@ -51,12 +51,14 @@ type call struct {
 	v3Seen      [2]bool
 	v3Events    [2][]signalEvent
 	v3Wake      [2]chan struct{}
+	diag        *punchCallDiag
 }
 type punchState struct {
 	sync.Mutex
 	calls    map[string]*call
 	hosts    map[string]hostPoll
 	hostWake map[string]chan struct{}
+	logger   *punchAuditLogger
 }
 type hostPoll struct {
 	cert         string
@@ -157,10 +159,30 @@ func (d *directory) online(room string) bool {
 	e, ok := d.rooms[room]
 	return ok && d.now().Before(e.until)
 }
-func (s *punchState) prune(now time.Time) {
+func (s *punchState) pruneLocked(now time.Time) []punchAuditRecord {
+	fullIP := s.auditLogger().useFullIP()
+	var flushed []punchAuditRecord
 	for id, c := range s.calls {
 		if !now.Before(c.expires) {
+			if c.diag == nil || !c.diag.flushed {
+				d := c.ensureDiag(now)
+				d.flushed = true
+				rec := c.buildAuditRecord(now, "expired", fullIP)
+				if rec.CallID == "" {
+					rec.CallID = id
+				}
+				flushed = append(flushed, rec)
+			}
 			delete(s.calls, id)
+			continue
+		}
+		if c.diag != nil && !c.diag.flushed && !c.diag.flushAfter.IsZero() && !now.Before(c.diag.flushAfter) {
+			c.diag.flushed = true
+			rec := c.buildAuditRecord(now, "report_grace", fullIP)
+			if rec.CallID == "" {
+				rec.CallID = id
+			}
+			flushed = append(flushed, rec)
 		}
 	}
 	for id, h := range s.hosts {
@@ -168,6 +190,14 @@ func (s *punchState) prune(now time.Time) {
 			delete(s.hosts, id)
 		}
 	}
+	return flushed
+}
+
+func (s *punchState) PruneExpired(now time.Time) {
+	s.Lock()
+	flushed := s.pruneLocked(now)
+	s.Unlock()
+	s.emitAudits(flushed)
 }
 func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d *directory) {
 	now := d.now()
@@ -199,11 +229,13 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		if minTTL := wait + 35*time.Second; minTTL > pollTTL {
 			pollTTL = minTTL
 		}
+		peerHeader := r.Header.Get("X-PiuLink-Peer")
 		s.Lock()
-		s.prune(now)
+		flushed := s.pruneLocked(now)
 		s.hosts[room] = hostPoll{cert: req.Cert, until: now.Add(pollTTL), publicDirect: status, busy: busy}
 		if busy {
 			s.Unlock()
+			s.emitAudits(flushed)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -211,18 +243,22 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		// A lost poll reply must not consume it. New offers take precedence over retries.
 		if next := s.nextOfferLocked(room, now); next != nil {
 			next.lastOffered = now
+			next.recordHostOfferDelivered(peerHeader, now)
 			reply := map[string]any{"offer": next.offer, "ticket": next.tickets[1]}
 			s.Unlock()
+			s.emitAudits(flushed)
 			sendJSON(w, reply)
 			return
 		}
 		if wait <= 0 {
 			s.Unlock()
+			s.emitAudits(flushed)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		ch := s.hostWakeChanLocked(room)
 		s.Unlock()
+		s.emitAudits(flushed)
 
 		w.Header().Set("Preference-Applied", "wait="+strconv.Itoa(int(wait/time.Second)))
 		timer := time.NewTimer(wait)
@@ -236,18 +272,21 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 
 		nowAfter := d.now()
 		s.Lock()
-		s.prune(nowAfter)
+		flushedAfter := s.pruneLocked(nowAfter)
 		if d.online(room) {
 			s.hosts[room] = hostPoll{cert: req.Cert, until: nowAfter.Add(hostPollBaseTTL), publicDirect: status, busy: false}
 			if next := s.nextOfferLocked(room, nowAfter); next != nil {
 				next.lastOffered = nowAfter
+				next.recordHostOfferDelivered(peerHeader, nowAfter)
 				reply := map[string]any{"offer": next.offer, "ticket": next.tickets[1]}
 				s.Unlock()
+				s.emitAudits(flushedAfter)
 				sendJSON(w, reply)
 				return
 			}
 		}
 		s.Unlock()
+		s.emitAudits(flushedAfter)
 		w.WriteHeader(http.StatusNoContent)
 	case prefix + "v2/identity":
 		s.Lock()
@@ -275,9 +314,11 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 			w.WriteHeader(400)
 			return
 		}
+		var flushed []punchAuditRecord
+		defer func() { s.emitAudits(flushed) }()
 		s.Lock()
 		defer s.Unlock()
-		s.prune(now)
+		flushed = s.pruneLocked(now)
 		host, ok := s.hosts[key]
 		if !ok {
 			w.WriteHeader(404)
@@ -312,7 +353,8 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 			w.WriteHeader(429)
 			return
 		}
-		c := &call{room: key, offer: o, expires: now.Add(65 * time.Second), tickets: [2]string{newTicket(), newTicket()}}
+		c := &call{room: key, offer: o, expires: now.Add(65 * time.Second), tickets: [2]string{newTicket(), newTicket()}, diag: newPunchCallDiag(now)}
+		c.recordPeerIP(0, r.Header.Get("X-PiuLink-Peer"), now)
 		s.calls[o.ID] = c
 		s.wakeHostLocked(key)
 		sendJSON(w, map[string]string{"ticket": c.tickets[0]})
@@ -349,10 +391,12 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 				return
 			}
 		}
-		if c.ice[role] == nil {
+		first := c.ice[role] == nil
+		if first {
 			c.ice[role] = &info
 			s.wakeV3Locked(c, 1-role)
 		}
+		c.recordV2Exchange(role, r.Header.Get("X-PiuLink-Peer"), &info, first, now)
 		if peer := c.ice[1-role]; peer != nil {
 			sendJSON(w, peer)
 		} else {
@@ -397,6 +441,12 @@ func (s *punchState) serveV3(w http.ResponseWriter, r *http.Request, key string,
 			w.WriteHeader(400)
 			return
 		}
+		var toFlush *punchAuditRecord
+		defer func() {
+			if toFlush != nil {
+				s.emitAudit(*toFlush)
+			}
+		}()
 		s.Lock()
 		defer s.Unlock()
 		c := s.calls[req.ID]
@@ -423,6 +473,10 @@ func (s *punchState) serveV3(w http.ResponseWriter, r *http.Request, key string,
 		}
 		c.v3Events[role] = append(c.v3Events[role], ev)
 		c.v3Seen[role] = true
+		toFlush = c.recordV3Signal(role, r.Header.Get("X-PiuLink-Peer"), trimmed, now, s.auditLogger().useFullIP())
+		if toFlush != nil && toFlush.CallID == "" {
+			toFlush.CallID = req.ID
+		}
 		s.wakeV3Locked(c, 1-role)
 		extra := extraStunServers
 		if extra == nil {
@@ -489,6 +543,7 @@ func (s *punchState) serveV3(w http.ResponseWriter, r *http.Request, key string,
 			w.WriteHeader(403)
 			return
 		}
+		c.recordPeerIP(role, r.Header.Get("X-PiuLink-Peer"), now)
 		resp := collect(c, role, now)
 		events := resp["events"].([]signalEvent)
 		if len(events) > 0 || resp["peerMode"] == "v2" || waitMs == 0 {

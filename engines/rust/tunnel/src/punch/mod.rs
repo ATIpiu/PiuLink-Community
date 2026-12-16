@@ -14,8 +14,9 @@ pub use strategies::stratified_random_ports;
 use conn::{IncomingPacket, PunchedConn, SocketPool};
 use frame::{FrameKind, PunchCrypto, PunchFrame};
 use loop_runner::run_punch_loop;
-use rendezvous::{path_bonus, WinResult, WonCandidate};
+use rendezvous::{path_bonus, PunchTelemetry, WinResult, WonCandidate};
 use strategies::{
-    best_v4_srflx, birthday_params, compute_start_after, has_plausible_lan, launch_birthday_side,
-    launch_cone_predict_sweep, launch_dual_predict_side, launch_sym_easy_side, refresh_for_kind,
+    all_v4_srflx, birthday_params, compute_start_after, has_plausible_lan,
+    is_plausible_lan_target, launch_birthday_side, launch_cone_predict_sweep,
+    launch_dual_predict_side, launch_sym_easy_side, refresh_for_kind,
 };

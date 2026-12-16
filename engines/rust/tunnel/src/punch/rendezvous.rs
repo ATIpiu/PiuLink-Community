@@ -5,7 +5,7 @@ use crate::{
     nat_probe::{probe_nat_profile, NatKind, ProbeResult},
     signal_v3::{
         CandidateKind, CandidatesPayload, HelloPayload, HttpSignalTransport, PeerSignalEvent,
-        SignalCandidate, SignalTransport, SignalV3Client,
+        PunchReportPayload, SignalCandidate, SignalTransport, SignalV3Client,
     },
     transport::{OsSocketFactory, UdpSocketFactory},
     Role, SocketBinder,
@@ -179,11 +179,16 @@ pub async fn rendezvous_v3_with_deps(
         (Some(sock), Some(local)) => Some(pool.add(sock, local)),
         _ => None,
     };
+    let mut extra_v4_sock_idxs = Vec::with_capacity(probe.extra_v4_socks.len());
+    for (sock, local) in &probe.extra_v4_socks {
+        extra_v4_sock_idxs.push(pool.add(sock.clone(), *local));
+    }
     let v6_sock_idx = match (probe.v6_sock.clone(), probe.v6_local) {
         (Some(sock), Some(local)) => Some(pool.add(sock, local)),
         _ => None,
     };
 
+    let mut telemetry = PunchTelemetry::default();
     let outcome = run_punch_loop(
         role,
         factory,
@@ -192,6 +197,7 @@ pub async fn rendezvous_v3_with_deps(
         pending_upnp,
         &mut active_upnp_lease,
         v4_sock_idx,
+        &extra_v4_sock_idxs,
         v6_sock_idx,
         ack.rtt_ms,
         &sig,
@@ -202,15 +208,44 @@ pub async fn rendezvous_v3_with_deps(
         &opts,
         started,
         stopping,
+        &mut telemetry,
     )
     .await;
 
     poll_handle.abort();
     let _ = poll_handle.await;
 
+    let build_report = |outcome_str: &str,
+                        win_path: Option<String>,
+                        fail_reason: Option<String>,
+                        fail_detail: Option<String>| {
+        PunchReportPayload {
+            outcome: outcome_str.to_owned(),
+            stage: telemetry.stage,
+            duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            win_path,
+            fail_reason,
+            fail_detail,
+            local_nat: probe.profile.v4_kind,
+            remote_nat: telemetry.remote_nat,
+            local_delta: probe.profile.v4_delta,
+            remote_delta: telemetry.remote_delta,
+            local_v6: probe.profile.v6_reachable,
+            remote_v6: telemetry.remote_v6,
+            local_upnp: probe.profile.upnp_mapped,
+            remote_upnp: telemetry.remote_upnp,
+        }
+    };
+
     match outcome {
         Ok(WinResult::FallbackToV2) => {
             pool.close_all_except(None).await;
+            let report = build_report("fallback_v2", None, None, None);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(600),
+                sig.send_punch_report(&report),
+            )
+            .await;
             Ok(RendezvousOutcome::FallbackToV2)
         }
         Ok(WinResult::Won {
@@ -240,6 +275,16 @@ pub async fn rendezvous_v3_with_deps(
                 Role::Source => fingerprint,
                 Role::Host => host_fingerprint.unwrap_or("").to_owned(),
             };
+            // Report connected outcome asynchronously with a 600ms timeout so data-plane startup is never delayed.
+            let report = build_report("connected", telemetry.win_path.clone(), None, None);
+            let sig_c = sig.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(600),
+                    sig_c.send_punch_report(&report),
+                )
+                .await;
+            });
             Ok(RendezvousOutcome::Connected(Path {
                 connection: conn,
                 local,
@@ -250,9 +295,37 @@ pub async fn rendezvous_v3_with_deps(
         }
         Err(err) => {
             pool.close_all_except(None).await;
+            if err != "cancelled" {
+                let fail_reason = if err.starts_with("direct punch v3 timed out") {
+                    "timeout"
+                } else {
+                    "error"
+                };
+                let report = build_report(
+                    "failed",
+                    None,
+                    Some(fail_reason.to_owned()),
+                    Some(err.clone()),
+                );
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(600),
+                    sig.send_punch_report(&report),
+                )
+                .await;
+            }
             Err(err)
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct PunchTelemetry {
+    pub(super) stage: u8,
+    pub(super) win_path: Option<String>,
+    pub(super) remote_nat: Option<NatKind>,
+    pub(super) remote_delta: Option<i16>,
+    pub(super) remote_v6: Option<bool>,
+    pub(super) remote_upnp: Option<bool>,
 }
 
 pub(super) enum WinResult {
