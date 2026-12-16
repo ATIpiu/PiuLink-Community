@@ -26,6 +26,30 @@ public final class VirtualKeyInputDispatcher {
         this.sink = sink;
     }
 
+    public synchronized void setKeyComboPressed(int vk, byte modifiers, boolean down) {
+        if (modifiers == 0) {
+            setKeyPressed(vk, down);
+            return;
+        }
+        int[] modVks = {
+                (modifiers & KeyboardPacket.MODIFIER_CTRL) != 0 ? 0xA2 : 0,
+                (modifiers & KeyboardPacket.MODIFIER_ALT) != 0 ? 0xA4 : 0,
+                (modifiers & KeyboardPacket.MODIFIER_SHIFT) != 0 ? 0xA0 : 0,
+                (modifiers & KeyboardPacket.MODIFIER_META) != 0 ? 0x5B : 0
+        };
+        if (down) {
+            for (int modVk : modVks) {
+                if (modVk != 0) setKeyPressed(modVk, true);
+            }
+            setKeyPressed(vk, true);
+        } else {
+            setKeyPressed(vk, false);
+            for (int i = modVks.length - 1; i >= 0; i--) {
+                if (modVks[i] != 0) setKeyPressed(modVks[i], false);
+            }
+        }
+    }
+
     public synchronized void setKeyPressed(int vk, boolean down) {
         int normalizedVk = vk & 0xFF;
         if (normalizedVk == 0) {

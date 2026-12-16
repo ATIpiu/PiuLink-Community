@@ -135,7 +135,7 @@ func (l *punchAuditLogger) useFullIP() bool {
 }
 
 func shouldDropAuditRecord(rec punchAuditRecord) bool {
-	if isSuccessOutcome(rec.Outcome) {
+	if isSuccessOutcome(rec.Outcome) || isCancelledOutcome(rec.Outcome) {
 		return true
 	}
 	// Legacy v2 calls do not send punch_report; if both sides exchanged ICE, do not treat expiry as failure.
@@ -622,6 +622,15 @@ func isSuccessOutcome(outcome string) bool {
 	}
 }
 
+func isCancelledOutcome(outcome string) bool {
+	switch strings.ToLower(strings.TrimSpace(outcome)) {
+	case "cancelled", "canceled":
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *call) buildPeerSummary(role int, fullIP bool) punchPeerSummary {
 	d := c.diag
 	p := &d.peers[role]
@@ -736,7 +745,9 @@ func (c *call) buildAuditRecord(now time.Time, _ string, fullIP bool) punchAudit
 	cr, hr := d.peers[0].report, d.peers[1].report
 	if cr != nil || hr != nil {
 		primary, secondary := cr, hr
-		if primary == nil || (!isSuccessOutcome(primary.Outcome) && secondary != nil && isSuccessOutcome(secondary.Outcome)) {
+		if primary == nil ||
+			(!isSuccessOutcome(primary.Outcome) && secondary != nil && isSuccessOutcome(secondary.Outcome)) ||
+			(isCancelledOutcome(primary.Outcome) && secondary != nil && !isCancelledOutcome(secondary.Outcome)) {
 			primary, secondary = secondary, primary
 		}
 		if primary != nil {

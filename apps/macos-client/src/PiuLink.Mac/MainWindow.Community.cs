@@ -15,7 +15,7 @@ public sealed partial class MainWindow
     private static readonly (string Label, string Url)[] CommunityLinks =
     [
         ("GitHub 开源主页", "https://github.com/ATIpiu/PiuLink-Community"),
-        ("QQ 交流与反馈", "https://blog.atipiu.org/community/"),
+        ("QQ 交流与反馈", "https://blog.atipiu.org/piulink/#community"),
         ("提交 GitHub Issue", "https://github.com/ATIpiu/PiuLink-Community/issues/new/choose"),
         ("个人博客", "https://blog.atipiu.org/"),
         ("哔哩哔哩", "https://space.bilibili.com/113593166"),

@@ -148,14 +148,20 @@ HRESULT DetectLocalHost() {
     constexpr auto key = L"SYSTEM\\CurrentControlSet\\Services\\SunshineService";
     HKEY service = nullptr;
     auto status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_QUERY_VALUE, &service);
-    if (status == ERROR_FILE_NOT_FOUND)
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND)
         return engine->SetVariableNumeric(L"PiuLinkInstallHost", 1);
-    if (status != ERROR_SUCCESS) return HRESULT_FROM_WIN32(status);
+    if (status != ERROR_SUCCESS) {
+        engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, L"Unable to inspect SunshineService registration; proceeding with Host install.");
+        return engine->SetVariableNumeric(L"PiuLinkInstallHost", 1);
+    }
     wchar_t path[32768]{};
     DWORD bytes = sizeof(path);
-    status = RegGetValueW(service, nullptr, L"ImagePath", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr, path, &bytes);
+    status = RegGetValueW(service, nullptr, L"ImagePath", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, path, &bytes);
     RegCloseKey(service);
-    if (status != ERROR_SUCCESS) return HRESULT_FROM_WIN32(status);
+    if (status != ERROR_SUCCESS) {
+        engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, L"SunshineService ImagePath unavailable; proceeding with Host install.");
+        return engine->SetVariableNumeric(L"PiuLinkInstallHost", 1);
+    }
 
     std::wstring image(path);
     if (image.size() >= 2 && image.front() == L'"' && image.back() == L'"')

@@ -580,10 +580,10 @@ h3 {
 .community-heading p, .community-note { color: #b6afaa; line-height: 1.6; }
 .community-heading p { margin: 8px 0 0; }
 .community-heading a { color: var(--paper); }
-.community-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.community-grid { display: grid; grid-template-columns: minmax(0, 320px); gap: 16px; }
 .community-topic { padding: 20px; border: 1px solid #393638; border-radius: 12px; background: #17191e; }
 .community-topic h3 { margin: 0 0 16px; }
-.community-codes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.community-codes { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .community-codes a { display: grid; gap: 8px; color: #d8d1cb; font-size: 14px; }
 .community-codes img { display: block; width: 100%; border-radius: 6px; background: white; }
 .community-codes a:hover { color: white; }

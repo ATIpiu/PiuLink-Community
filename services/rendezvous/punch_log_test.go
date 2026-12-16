@@ -398,12 +398,18 @@ func TestPunchAuditDailyFilesRotationAnd7DayRetention(t *testing.T) {
 	cap := &auditCapture{}
 	logger := cap.logger(false, basePath, 350, func() time.Time { return curTime })
 
-	// Emitting a success record must NOT write anything.
+	// Emitting a success or cancelled record must NOT write anything.
 	logger.emit(punchAuditRecord{
 		Timestamp: curTime.Format(time.RFC3339),
 		CallID:    "aaaaaaaaaaaa",
 		Protocol:  "v3",
 		Outcome:   "connected",
+	})
+	logger.emit(punchAuditRecord{
+		Timestamp: curTime.Format(time.RFC3339),
+		CallID:    "bbbbbbbbbbbb",
+		Protocol:  "v3",
+		Outcome:   "cancelled",
 	})
 	todayFile := filepath.Join(dir, "punch-audit-2026-12-16.jsonl")
 	if _, err := os.Stat(todayFile); !os.IsNotExist(err) {

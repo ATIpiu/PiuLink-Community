@@ -6,6 +6,10 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
     time::{Duration, SystemTime},
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -14,14 +18,33 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 const LOG_LIMIT: u64 = 256 * 1024;
-const SEGMENT_LIMIT: u64 = 8 * 1024 * 1024;
-const RETENTION: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+const SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const PRUNE_HIGH_WATER_BYTES: u64 = (MAX_TOTAL_BYTES * 4) / 5;
+const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const CLEANUP_INTERVAL_SECS: u64 = 15 * 60;
+const BREADCRUMB_CAP: usize = 128;
+const MAX_RECENT_EVENTS: usize = 48;
 const DIAGNOSTIC_EVENTS: &str = include_str!("../../../../../services/diagnostics/events.txt");
 const ENDPOINT: &str = "https://47.93.41.226:8443/piulink/v1/diagnostics";
 const MIN_VALID_TIMESTAMP: i64 = 946_684_800;
 const MAX_VALID_TIMESTAMP: i64 = 4_102_444_800;
 const MAX_EVENTS: usize = 96;
 const MAX_PAYLOAD_BYTES: usize = 16384;
+
+static LAST_CLEANUP_SECS: AtomicU64 = AtomicU64::new(0);
+static BREADCRUMBS: OnceLock<Mutex<VecDeque<(i64, String, String)>>> = OnceLock::new();
+
+fn push_breadcrumb(time: i64, code: &str, detail: &str) {
+    let ring = BREADCRUMBS.get_or_init(|| Mutex::new(VecDeque::with_capacity(BREADCRUMB_CAP)));
+    if let Ok(mut guard) = ring.lock() {
+        if guard.len() >= BREADCRUMB_CAP {
+            guard.pop_front();
+        }
+        let clipped: String = detail.trim().chars().take(256).collect();
+        guard.push_back((time, code.to_owned(), clipped));
+    }
+}
 
 fn valid_timestamp(time: i64) -> bool {
     (MIN_VALID_TIMESTAMP..=MAX_VALID_TIMESTAMP).contains(&time)
@@ -58,6 +81,7 @@ fn record_inner(code: &str, detail: &str) -> Result<(), String> {
     let timestamp = now.format(&Rfc3339).map_err(|_| "无法格式化日志时间。")?;
     let trimmed = detail.trim();
     let bounded_detail: String = trimmed.chars().take(1024).collect();
+    push_breadcrumb(now.unix_timestamp(), code, &bounded_detail);
     let mut obj = serde_json::json!({
         "ts": timestamp,
         "level": if code == "app.error" || code.starts_with("connect.") { "ERR" } else { "INFO" },
@@ -68,6 +92,7 @@ fn record_inner(code: &str, detail: &str) -> Result<(), String> {
         obj["detail"] = serde_json::Value::String(bounded_detail);
     }
     let row = obj.to_string() + "\r\n";
+    let mut rotated = false;
     for segment in 0..32 {
         let path = directory.join(format!("{stem}-{segment:02}.jsonl"));
         if fs::symlink_metadata(&path).is_ok_and(|metadata| !plain(&metadata)) {
@@ -81,20 +106,49 @@ fn record_inner(code: &str, detail: &str) -> Result<(), String> {
             .map_err(io_error)?;
         if file.metadata().map_err(io_error)?.len() < SEGMENT_LIMIT {
             file.write_all(row.as_bytes()).map_err(io_error)?;
+            rotated = segment > 0;
             break;
         }
     }
-    if code == "app.start" {
-        let now = SystemTime::now();
-        let mut total = 0;
-        for (modified, size, path) in files(&directory)? {
-            total += size;
-            if total > 48 * 1024 * 1024
-                || now
-                    .duration_since(modified)
-                    .is_ok_and(|age| age > RETENTION)
-            {
-                let _ = fs::remove_file(path);
+    let now_secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev = LAST_CLEANUP_SECS.load(Ordering::Relaxed);
+    if code == "app.start" || rotated || now_secs.saturating_sub(prev) >= CLEANUP_INTERVAL_SECS {
+        LAST_CLEANUP_SECS.store(now_secs, Ordering::Relaxed);
+        let _ = prune_directory(&directory, SystemTime::now(), RETENTION, MAX_TOTAL_BYTES);
+    }
+    Ok(())
+}
+
+fn prune_directory(
+    directory: &Path,
+    now: SystemTime,
+    retention: Duration,
+    max_total_bytes: u64,
+) -> Result<(), String> {
+    let entries = files(directory)?;
+    let mut kept = Vec::with_capacity(entries.len());
+    let mut total = 0u64;
+    // `files()` returns entries sorted newest-first.
+    for (modified, size, path) in entries {
+        if now.duration_since(modified).is_ok_and(|age| age > retention) {
+            let _ = fs::remove_file(path);
+            continue;
+        }
+        total = total.saturating_add(size);
+        kept.push((size, path));
+    }
+    if total > max_total_bytes {
+        let target = (max_total_bytes * 4) / 5;
+        let _ = PRUNE_HIGH_WATER_BYTES;
+        while total > target {
+            let Some((size, path)) = kept.pop() else {
+                break;
+            };
+            if fs::remove_file(path).is_ok() {
+                total = total.saturating_sub(size);
             }
         }
     }
@@ -239,6 +293,80 @@ impl Event {
 struct LegacyLog<'a> {
     ts: &'a str,
     event: &'a str,
+    #[serde(default)]
+    detail: Option<&'a str>,
+}
+
+fn classify_reason(detail: &str) -> Option<String> {
+    let lower = detail.to_ascii_lowercase();
+    for (needle, reason) in [
+        ("timeout", "timeout"),
+        ("timed out", "timeout"),
+        ("超时", "timeout"),
+        ("rejected", "rejected"),
+        ("拒绝", "rejected"),
+        ("offline", "offline"),
+        ("离线", "offline"),
+        ("unreachable", "unreachable"),
+        ("不可达", "unreachable"),
+        ("refused", "refused"),
+        ("tls", "tls"),
+        ("cert", "tls"),
+        ("证书", "tls"),
+        ("dns", "dns"),
+        ("protocol", "protocol"),
+        ("invalid", "invalid"),
+        ("unknown", "unknown"),
+    ] {
+        if lower.contains(needle) {
+            return Some(reason.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_elapsed_ms(detail: &str) -> Option<u32> {
+    for token in detail.split_whitespace() {
+        if let Some(raw) = token
+            .strip_prefix("ms=")
+            .or_else(|| token.strip_prefix("elapsedMs="))
+            .or_else(|| token.strip_prefix("elapsed_ms="))
+        {
+            if let Ok(ms) = raw.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u32>() {
+                if ms <= 86_400_000 {
+                    return Some(ms);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_symbol(detail: &str) -> Option<String> {
+    for token in detail.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')'));
+        if trimmed.starts_with("s_") && symbol(trimmed) {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("player_exit:") {
+        let code = detail
+            .split("player_exit:")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().find(|t| t.chars().any(|c| c.is_ascii_digit())))
+            .unwrap_or("err");
+        let digits: String = code.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(16).collect();
+        let sym = if digits.is_empty() {
+            "player_exit".to_owned()
+        } else {
+            format!("player_exit_{digits}")
+        };
+        if symbol(&sym) {
+            return Some(sym);
+        }
+    }
+    None
 }
 
 fn project(line: &str) -> Option<Event> {
@@ -254,7 +382,13 @@ fn project(line: &str) -> Option<Event> {
     } else {
         "app.event"
     };
-    Some(Event::basic(time, code.into()))
+    let mut event = Event::basic(time, code.into());
+    if let Some(detail) = parsed.detail.filter(|d| !d.trim().is_empty()) {
+        event.reason = classify_reason(detail);
+        event.elapsed_ms = extract_elapsed_ms(detail);
+        event.symbol = extract_symbol(detail);
+    }
+    Some(event)
 }
 
 #[derive(Deserialize)]
@@ -291,10 +425,21 @@ fn collect() -> Result<Vec<Event>, String> {
     let directory = directory()?;
     let mut recent = VecDeque::new();
     let files = files(&directory)?;
-    for (_, _, path) in files.into_iter().take(2).rev() {
+    for (_, _, path) in files.into_iter().take(4).rev() {
         for line in tail(&path, 65536)?.0.lines() {
             if let Some(event) = project(line) {
-                if recent.len() == 20 {
+                if let Some(last) = recent.back_mut() {
+                    let prev: &mut Event = last;
+                    if prev.code == event.code
+                        && prev.reason == event.reason
+                        && prev.symbol == event.symbol
+                    {
+                        prev.time = event.time;
+                        prev.value = Some(prev.value.unwrap_or(1).saturating_add(1));
+                        continue;
+                    }
+                }
+                if recent.len() == MAX_RECENT_EVENTS {
                     recent.pop_front();
                 }
                 recent.push_back(event);
@@ -747,5 +892,44 @@ mod tests {
         });
         assert_eq!(upload_value(&approved, &endpoint).unwrap(), "aabbccddeeff00112233");
         fixture.join().unwrap();
+    }
+
+    #[test]
+    fn project_extracts_reason_elapsed_and_session_symbol() {
+        let line = r#"{"ts":"2026-12-16T10:00:00Z","level":"ERR","event":"connect.ended","detail":"s_deadbeef ms=1420 player_exit: 1 (d3d11 init timeout)"}"#;
+        let projected = project(line).expect("valid log line");
+        assert_eq!(projected.code, "connect.ended");
+        assert_eq!(projected.reason.as_deref(), Some("timeout"));
+        assert_eq!(projected.elapsed_ms, Some(1420));
+        assert_eq!(projected.symbol.as_deref(), Some("s_deadbeef"));
+
+        let fallback_line = r#"{"ts":"2026-12-16T10:00:00Z","level":"ERR","event":"connect.ended","detail":"player_exit: 1"}"#;
+        let projected_fallback = project(fallback_line).expect("valid player_exit line");
+        assert_eq!(projected_fallback.symbol.as_deref(), Some("player_exit_1"));
+    }
+
+    #[test]
+    fn prune_directory_enforces_7_day_retention_and_total_cap() {
+        let dir = std::env::temp_dir().join(format!("piulink-logs-prune-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let now = SystemTime::now();
+        let write_with_age = |name: &str, size: usize, age_secs: u64| {
+            let path = dir.join(name);
+            fs::write(&path, vec![b'x'; size]).unwrap();
+            let file = OpenOptions::new().write(true).open(&path).unwrap();
+            let times = fs::FileTimes::new().set_modified(now - Duration::from_secs(age_secs));
+            file.set_times(times).unwrap();
+        };
+
+        write_with_age("piulink-client-20261201-rust-00.jsonl", 100, 8 * 24 * 3600);
+        write_with_age("piulink-client-20261214-rust-00.jsonl", 60, 2 * 24 * 3600);
+        write_with_age("piulink-client-20261215-rust-00.jsonl", 60, 24 * 3600);
+        write_with_age("piulink-client-20261216-rust-00.jsonl", 60, 60);
+
+        prune_directory(&dir, now, Duration::from_secs(7 * 24 * 3600), 150).unwrap();
+        assert!(!dir.join("piulink-client-20261201-rust-00.jsonl").exists());
+        assert!(!dir.join("piulink-client-20261214-rust-00.jsonl").exists());
+        assert!(dir.join("piulink-client-20261216-rust-00.jsonl").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

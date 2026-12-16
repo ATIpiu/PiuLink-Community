@@ -287,13 +287,15 @@ fn run_stream(
     ) {
         return Err("画面模式、编码或声道设置无效。".into());
     }
+    let session_id = next_session_id();
+    let started = Instant::now();
     let address = crate::devices::Endpoint::parse_persisted(request.address)?.moonlight_target();
     let player = Player::find()?;
     let label = request.label.unwrap_or(&address);
     let announcement = match request.paired_route {
         Some(peer) => peer.advertisement(),
         None => match stream_advertisement_cancellable(&address, Some(cancel))
-            .inspect_err(|err| log_failure(cancel, "connect.host", format!("host: {err}")))
+            .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.host", format!("host: {err}")))
         {
             Ok(announcement) => announcement,
             Err(error) if request.report_route_failure => {
@@ -337,7 +339,7 @@ fn run_stream(
             cancel,
             request.on_progress,
         )
-        .inspect_err(|err| log_failure(cancel, "connect.auth", format!("auth: {err}")))
+        .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.auth", format!("auth: {err}")))
     };
     let permit = authorize()?;
     cancelled(cancel)?;
@@ -346,7 +348,7 @@ fn run_stream(
         Some(host) => host,
         None => {
             newly_paired = PairedHost::from_advertisement(&announcement)
-                .inspect_err(|err| log_failure(cancel, "connect.pair", format!("pair: {err}")))?;
+                .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.pair", format!("pair: {err}")))?;
             &newly_paired
         }
     };
@@ -359,7 +361,7 @@ fn run_stream(
                 return Err("Sunshine 主机没有公布虚拟显示驱动支持，无法启动隐私屏。".into());
             }
             let lease = Lease::foundation(host, port, request.privacy);
-            return playback(&player, &lease, &address, app, &request, mode, label, false, prompts, cancel);
+            return playback(&player, &lease, &address, app, &request, mode, label, false, prompts, cancel, &session_id, started);
         }
     }
     // Only a route already authenticated with the profile's original certificate
@@ -371,7 +373,7 @@ fn run_stream(
     }
     (request.on_progress)("正在准备主机显示器…");
     let inventory = Inventory::read(host, port, Instant::now() + Duration::from_secs(15), cancel)
-        .inspect_err(|err| log_failure(cancel, "connect.control", format!("inventory: {err}")))?;
+        .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.control", format!("inventory: {err}")))?;
     let mut mode = mode;
     if request.settings.resolution == "1920x1080" && request.settings.frames_per_second == 60 {
         if let Some(target) = inventory
@@ -421,7 +423,7 @@ fn run_stream(
     drop(permit);
     let lease = prepared
         .map_err(PrepareError::message)
-        .inspect_err(|err| log_failure(cancel, "connect.control", format!("lease_prepare: {err}")))?;
+        .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.control", format!("lease_prepare: {err}")))?;
     if let Some(control) = request.reconfigure {
         control.publish_displays(inventory.to_command_displays());
     }
@@ -436,11 +438,13 @@ fn run_stream(
         inventory.live(),
         prompts,
         cancel,
+        &session_id,
+        started,
     );
     let released = lease.finish();
     match (outcome, released) {
         (Ok(PlaybackEnd::Closed | PlaybackEnd::Reconfigure(_)), Err(err)) => {
-            log_failure(cancel, "connect.control", format!("lease_finish: {err}"));
+            log_session_failure(cancel, &session_id, started, "connect.control", format!("lease_finish: {err}"));
             Err("串流已结束，未能确认主机恢复了显示器设置。".into())
         }
         (outcome, _) => outcome,
@@ -459,6 +463,8 @@ fn playback(
     live: bool,
     prompts: &PromptBridge<'_>,
     cancel: &AtomicBool,
+    session_id: &str,
+    started: Instant,
 ) -> Result<PlaybackEnd, String> {
     let settings = request.settings;
     let reconfigure = request.reconfigure;
@@ -476,7 +482,7 @@ fn playback(
         request.reconfigure_app_id,
         request.app_id,
     )
-    .inspect_err(|err| log_failure(cancel, "connect.rtsp", format!("rtsp_negotiate: {err}")))?;
+    .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.rtsp", format!("rtsp_negotiate: {err}")))?;
     let application = parameters.application.clone();
     let recovery = || {
         let mut peer = RecoveryPeer::from_host(lease.host);
@@ -490,7 +496,7 @@ fn playback(
     drop(parameters);
     let startup = session
         .startup(&mut pipe, cancel)
-        .inspect_err(|err| log_failure(cancel, "connect.frame", format!("startup_frame: {err}")))?;
+        .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.frame", format!("startup_frame: {err}")))?;
     if matches!(startup, StartOutcome::Interrupted) {
         return if request.auto_reconnect {
             Ok(PlaybackEnd::Interrupted(recovery()))
@@ -498,7 +504,7 @@ fn playback(
             Err("远端连接在显示首帧前中断。".into())
         };
     }
-    crate::settings::record_event("app.event");
+    crate::settings::record_event_detail("app.event", format!("{session_id} ms={} stream_connected", started.elapsed().as_millis()));
     if let Some(control) = reconfigure {
         control.set_ready(true);
     }
@@ -525,8 +531,16 @@ fn playback(
                     break Ok(PlaybackEnd::Interrupted(recovery()));
                 }
                 Ok(Some(exit)) => {
-                    log_failure(cancel, "connect.ended", format!("player_exit: {exit}"));
-                    break Err(format!("播放器异常退出（{exit}）。"));
+                    let last_err = session.last_error();
+                    let detail = match last_err.as_deref() {
+                        Some(err) => format!("player_exit: {exit} ({err})"),
+                        None => format!("player_exit: {exit}"),
+                    };
+                    log_session_failure(cancel, &session_id, started, "connect.ended", detail);
+                    break Err(match last_err {
+                        Some(err) => format!("播放器异常退出（{exit}：{err}）。"),
+                        None => format!("播放器异常退出（{exit}）。"),
+                    });
                 }
                 Ok(None) => {
                     if reconfigure.is_some_and(ReconfigureControl::is_requested) {
@@ -546,10 +560,10 @@ fn playback(
             Ok(Ok(())) => {}
             Ok(Err(err)) if err == CANCELLED => {}
             Ok(Err(err)) => {
-                log_failure(cancel, "connect.control", format!("control_thread: {err}"));
+                log_session_failure(cancel, &session_id, started, "connect.control", format!("control_thread: {err}"));
             }
             Err(_) => {
-                log_failure(cancel, "connect.control", "control_thread panicked");
+                log_session_failure(cancel, &session_id, started, "connect.control", "control_thread panicked");
             }
         }
         if let Some(clipboard_thread) = clipboard_thread {
@@ -772,9 +786,24 @@ fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
-fn log_failure(cancel: &AtomicBool, code: &str, detail: impl AsRef<str>) {
+fn next_session_id() -> String {
+    let id = Uuid::new_v4().as_u128() as u32;
+    format!("s_{id:08x}")
+}
+
+fn log_session_failure(
+    cancel: &AtomicBool,
+    session_id: &str,
+    started: Instant,
+    code: &str,
+    detail: impl AsRef<str>,
+) {
     if !cancel.load(Ordering::Acquire) {
-        crate::settings::record_event_detail(code, detail);
+        let ms = started.elapsed().as_millis();
+        crate::settings::record_event_detail(
+            code,
+            format!("{session_id} ms={ms} {}", detail.as_ref()),
+        );
     }
 }
 

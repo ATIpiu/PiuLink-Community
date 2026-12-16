@@ -407,14 +407,115 @@ public final class VirtualKeyOverlayController {
 
     private void showAddCategoryDialog() {
         List<VirtualKeyLayoutStore.PresetCategory> categories = VirtualKeyLayoutStore.catalogCategories();
-        String[] names = new String[categories.size()];
+        String[] names = new String[categories.size() + 1];
+        names[0] = "自定义组合键…";
         for (int i = 0; i < categories.size(); i++) {
-            names[i] = categories.get(i).name;
+            names[i + 1] = categories.get(i).name;
         }
         new TouchDialog(activity)
                 .setTitle(R.string.vk_add_category_title)
-                .setItems(names, (d, idx) -> showAddPresetDialog(categories.get(idx)))
+                .setItems(names, (d, idx) -> {
+                    if (idx == 0) {
+                        showCustomComboModifiersDialog();
+                    } else {
+                        showAddPresetDialog(categories.get(idx - 1));
+                    }
+                })
                 .show();
+    }
+
+    private void showCustomComboModifiersDialog() {
+        final String[] modNames = {"Ctrl", "Alt", "Shift", "Win"};
+        final byte[] modFlags = {
+                com.limelight.nvstream.input.KeyboardPacket.MODIFIER_CTRL,
+                com.limelight.nvstream.input.KeyboardPacket.MODIFIER_ALT,
+                com.limelight.nvstream.input.KeyboardPacket.MODIFIER_SHIFT,
+                com.limelight.nvstream.input.KeyboardPacket.MODIFIER_META
+        };
+        final boolean[] checked = new boolean[modNames.length];
+        new TouchDialog(activity)
+                .setTitle("选择组合修饰键")
+                .setMultiChoiceItems(modNames, checked, (dialog, which, isChecked) -> checked[which] = isChecked)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton("下一步：选主按键", (dialog, which) -> {
+                    byte mods = 0;
+                    for (int i = 0; i < modFlags.length; i++) {
+                        if (checked[i]) mods |= modFlags[i];
+                    }
+                    showCustomComboKeyCategoryDialog(mods);
+                })
+                .show();
+    }
+
+    private void showCustomComboKeyCategoryDialog(byte modifiers) {
+        List<VirtualKeyLayoutStore.PresetCategory> keyCategories = new ArrayList<>();
+        for (VirtualKeyLayoutStore.PresetCategory cat : VirtualKeyLayoutStore.catalogCategories()) {
+            boolean hasKey = false;
+            for (VirtualKeyLayoutStore.PresetEntry entry : cat.entries) {
+                if (VirtualKeyItem.TYPE_KEY.equals(entry.type)) {
+                    hasKey = true;
+                    break;
+                }
+            }
+            if (hasKey) keyCategories.add(cat);
+        }
+        String[] names = new String[keyCategories.size()];
+        for (int i = 0; i < keyCategories.size(); i++) {
+            names[i] = keyCategories.get(i).name;
+        }
+        new TouchDialog(activity)
+                .setTitle("选择主按键分类")
+                .setItems(names, (d, idx) -> showCustomComboKeyEntryDialog(modifiers, keyCategories.get(idx)))
+                .show();
+    }
+
+    private void showCustomComboKeyEntryDialog(byte modifiers, VirtualKeyLayoutStore.PresetCategory category) {
+        List<VirtualKeyLayoutStore.PresetEntry> keyEntries = new ArrayList<>();
+        for (VirtualKeyLayoutStore.PresetEntry entry : category.entries) {
+            if (VirtualKeyItem.TYPE_KEY.equals(entry.type)) {
+                keyEntries.add(entry);
+            }
+        }
+        String[] titles = new String[keyEntries.size()];
+        for (int i = 0; i < keyEntries.size(); i++) {
+            titles[i] = keyEntries.get(i).title;
+        }
+        new TouchDialog(activity)
+                .setTitle(category.name)
+                .setItems(titles, (d, idx) -> {
+                    VirtualKeyLayoutStore.PresetEntry entry = keyEntries.get(idx);
+                    String label = formatComboLabel(modifiers, entry.label);
+                    float offset = (items.size() % 5 - 2) * 0.03f;
+                    float sizeDp = Math.max(entry.sizeDp, label.length() >= 4 ? 66f : 56f);
+                    VirtualKeyItem created = new VirtualKeyItem(
+                            "vk_combo_" + java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 8),
+                            VirtualKeyItem.TYPE_KEY,
+                            label,
+                            entry.vk,
+                            modifiers,
+                            (byte) 0,
+                            (byte) 0,
+                            0.50f + offset,
+                            0.50f + offset,
+                            sizeDp,
+                            false);
+                    items.add(created);
+                    selectedId = created.id;
+                    VirtualKeyLayoutStore.saveLayout(activity, items);
+                    rebuildViews();
+                })
+                .show();
+    }
+
+    private static String formatComboLabel(byte modifiers, String keyLabel) {
+        if (modifiers == 0) return keyLabel;
+        StringBuilder sb = new StringBuilder();
+        if ((modifiers & com.limelight.nvstream.input.KeyboardPacket.MODIFIER_CTRL) != 0) sb.append("C+");
+        if ((modifiers & com.limelight.nvstream.input.KeyboardPacket.MODIFIER_ALT) != 0) sb.append("A+");
+        if ((modifiers & com.limelight.nvstream.input.KeyboardPacket.MODIFIER_SHIFT) != 0) sb.append("S+");
+        if ((modifiers & com.limelight.nvstream.input.KeyboardPacket.MODIFIER_META) != 0) sb.append("W+");
+        sb.append(keyLabel);
+        return sb.toString();
     }
 
     private void showAddPresetDialog(VirtualKeyLayoutStore.PresetCategory category) {

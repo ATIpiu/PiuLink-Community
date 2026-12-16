@@ -77,6 +77,7 @@ pub(super) async fn run_punch_loop(
     let mut source_acked: Option<(usize, SocketAddr)> = None;
     let mut host_acked: Option<(usize, SocketAddr)> = None;
     let mut tx_seq: u64 = 1;
+    let mut rx_packets: u64 = 0;
     let v4_ttl_lock = Arc::new(AsyncMutex::new(()));
     let lan_netmask = probe.v4_iface.as_ref().and_then(|iface| iface.netmask);
     let mut sig_tasks: Vec<JoinHandle<()>> = Vec::new();
@@ -219,11 +220,13 @@ pub(super) async fn run_punch_loop(
             abort_all(&mut spray_tasks).await;
             abort_all(&mut sig_tasks).await;
             return Err(format!(
-                "direct punch v3 timed out (local={:?}, remote={:?}, stage={}, remote_delta={:?})",
+                "direct punch v3 timed out (local={:?}, remote={:?}, stage={}, remote_delta={:?}, remote_cands={}, rx_packets={})",
                 probe.profile.v4_kind,
                 remote_hello.as_ref().map(|h| h.nat.v4_kind),
                 stage,
-                remote_hello.as_ref().map(|h| h.nat.v4_delta)
+                remote_hello.as_ref().map(|h| h.nat.v4_delta),
+                remote_cands.len(),
+                rx_packets
             ));
         }
 
@@ -1060,6 +1063,7 @@ tokio::task::yield_now().await;
                 let Some(IncomingPacket::Punch { sock_idx, src, frame }) = pkt else {
                     continue;
                 };
+                rx_packets = rx_packets.saturating_add(1);
                 match frame.kind {
                     FrameKind::Ping => {
                         let pong = PunchFrame {

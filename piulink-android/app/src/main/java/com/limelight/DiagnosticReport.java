@@ -267,6 +267,23 @@ public final class DiagnosticReport {
         return "stream";
     }
 
+    static String streamReason(int errorCode) {
+        switch (errorCode) {
+            case -508:
+            case -408:
+            case -110:
+                return "timeout";
+            case -501:
+            case -502:
+            case -100:
+            case -101:
+            case -111:
+                return "unreachable";
+            default:
+                return "protocol";
+        }
+    }
+
     public static final int MAX_DESCRIPTION_LENGTH = 500;
 
     private static String deviceSummary() {

@@ -1,12 +1,12 @@
 use serde::Deserialize;
 use std::{
     env,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
     ptr::null,
-    sync::atomic::AtomicBool,
+    sync::{atomic::AtomicBool, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -74,7 +74,7 @@ impl Player {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .env("PIULINK_ENGINE_PIPE", &pipe.name)
             .env(
                 "PIULINK_SESSION_RECONNECT",
@@ -93,9 +93,12 @@ impl Player {
                 if live { "1" } else { "0" },
             );
         let job = create_job()?;
+        let mut child = command.spawn().map_err(|_| "无法启动整合端播放器。")?;
+        let last_stderr = spawn_stderr_tail(child.stderr.take());
         let mut session = Session {
-            child: command.spawn().map_err(|_| "无法启动整合端播放器。")?,
+            child,
             _job: job,
+            last_stderr,
         };
         if unsafe {
             AssignProcessToJobObject(session._job.as_raw_handle(), session.child.as_raw_handle())
@@ -117,6 +120,30 @@ impl Player {
 pub(super) struct Session {
     child: Child,
     _job: OwnedHandle,
+    last_stderr: Arc<Mutex<Option<String>>>,
+}
+
+fn spawn_stderr_tail(stderr: Option<ChildStderr>) -> Arc<Mutex<Option<String>>> {
+    let tail = Arc::new(Mutex::new(None));
+    if let Some(stderr) = stderr {
+        let tail_ref = Arc::clone(&tail);
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let mut clipped = trimmed.chars().take(200).collect::<String>();
+                if trimmed.chars().count() > 200 {
+                    clipped.push_str("...");
+                }
+                if let Ok(mut guard) = tail_ref.lock() {
+                    *guard = Some(clipped);
+                }
+            }
+        });
+    }
+    tail
 }
 
 pub(super) enum StartOutcome {
@@ -143,7 +170,10 @@ impl Session {
                 if exit.code() == Some(10) {
                     return Ok(StartOutcome::Interrupted);
                 }
-                return Err(format!("播放器在显示远端首帧前退出（状态 {exit}）。"));
+                return Err(match self.last_error() {
+                    Some(detail) => format!("播放器在显示远端首帧前退出（状态 {exit}：{detail}）。"),
+                    None => format!("播放器在显示远端首帧前退出（状态 {exit}）。"),
+                });
             }
             if !connected {
                 connected = pipe.poll_connection(self.child.id())?;
@@ -169,6 +199,19 @@ impl Session {
             }
             wait(cancel, Duration::from_millis(10))?;
         }
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        // Give the stderr reader a brief moment to flush the final line after process exit.
+        for _ in 0..5 {
+            if let Ok(guard) = self.last_stderr.lock() {
+                if guard.is_some() {
+                    return guard.clone();
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        None
     }
 
     pub fn poll(&mut self) -> Result<Option<ExitStatus>, String> {

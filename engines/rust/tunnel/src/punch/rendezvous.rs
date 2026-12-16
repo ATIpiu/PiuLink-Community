@@ -275,12 +275,13 @@ pub async fn rendezvous_v3_with_deps(
                 Role::Source => fingerprint,
                 Role::Host => host_fingerprint.unwrap_or("").to_owned(),
             };
-            // Report connected outcome asynchronously with a 600ms timeout so data-plane startup is never delayed.
+            // Report connected outcome asynchronously with a generous timeout so data-plane startup
+            // is never delayed while still avoiding spurious v3_expired_no_report audit entries.
             let report = build_report("connected", telemetry.win_path.clone(), None, None);
             let sig_c = sig.clone();
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(
-                    Duration::from_millis(600),
+                    Duration::from_millis(2500),
                     sig_c.send_punch_report(&report),
                 )
                 .await;
@@ -295,7 +296,17 @@ pub async fn rendezvous_v3_with_deps(
         }
         Err(err) => {
             pool.close_all_except(None).await;
-            if err != "cancelled" {
+            if err == "cancelled" {
+                let report = build_report("cancelled", None, Some("cancelled".to_owned()), None);
+                let sig_c = sig.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        sig_c.send_punch_report(&report),
+                    )
+                    .await;
+                });
+            } else {
                 let fail_reason = if err.starts_with("direct punch v3 timed out") {
                     "timeout"
                 } else {
@@ -308,7 +319,7 @@ pub async fn rendezvous_v3_with_deps(
                     Some(err.clone()),
                 );
                 let _ = tokio::time::timeout(
-                    Duration::from_millis(600),
+                    Duration::from_millis(1500),
                     sig.send_punch_report(&report),
                 )
                 .await;

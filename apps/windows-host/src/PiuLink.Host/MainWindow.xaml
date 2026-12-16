@@ -674,7 +674,7 @@
                           ToolTip="打开 GitHub 开源仓库" />
                   <Button Content="BUG 反馈群"
                           Style="{StaticResource MatteCommunityPillButtonStyle}"
-                          Tag="https://blog.atipiu.org/community/"
+                          Tag="https://blog.atipiu.org/piulink/#community"
                           Click="OpenCommunityLink_Click"
                           ToolTip="加入 QQ 交流与 BUG 反馈群" />
                   <Button Content="B站 @ATIPIU"
@@ -825,7 +825,7 @@
                           ToolTip="打开 GitHub 开源仓库" />
                   <Button Content="BUG 反馈群"
                           Style="{StaticResource SidebarCommunityLinkStyle}"
-                          Tag="https://blog.atipiu.org/community/"
+                          Tag="https://blog.atipiu.org/piulink/#community"
                           Click="OpenCommunityLink_Click"
                           ToolTip="加入 QQ 交流与 BUG 反馈群" />
                   <Button Content="B站 @ATIPIU"

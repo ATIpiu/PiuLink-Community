@@ -403,7 +403,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         applyBitrateFeedback(0, missing, missing, (int)(MoonBridge.getEstimatedRttInfo() >> 32), nowMs);
                     }
                 }
-                if ((receiveStalled || renderStalled) && !videoStallReported) {
+                if (activityResumed && !streamPageStopped && (receiveStalled || renderStalled) && !videoStallReported) {
                     videoStallReported = true;
                     LimeLog.errEvent("stream.android.video_stalled", "stream",
                             "video stopped after connection", null, null,
@@ -6608,7 +6608,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     @Override
     public void stageFailed(final String stage, final int portFlags, final int errorCode) {
-        DiagnosticReport.connection(this, DiagnosticReport.streamStage(stage), "protocol", errorCode);
+        DiagnosticReport.connection(this, DiagnosticReport.streamStage(stage), DiagnosticReport.streamReason(errorCode), errorCode);
         showStageFailure(stage, portFlags, errorCode, null);
     }
 
@@ -6668,7 +6668,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     @Override
     public void connectionTerminated(final int errorCode) {
-        if (errorCode != 0) DiagnosticReport.connection(this, "ended", "protocol", errorCode);
+        if (errorCode != 0) DiagnosticReport.connection(this, "ended", DiagnosticReport.streamReason(errorCode), errorCode);
         runOnUiThread(this::stopRemoteMicrophone);
         autoBitrateHandler.removeCallbacks(autoBitrateStableSample);
         autoBitrateHandler.removeCallbacks(contentAdaptiveControlRetry);

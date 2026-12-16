@@ -1247,32 +1247,30 @@ function Changelog() {
 }
 
 const communityGroups = [
-  ["算法前沿讨论", "algorithm"],
-  ["AI 科技生产力工具", "productivity"],
-  ["AI 娱乐工具", "entertainment"],
+  ["AI 工具交流群 1", "entertainment", 1],
 ];
 
 function Community() {
   return (
     <section id="community" className="wrap community" aria-labelledby="community-title">
       <div className="community-heading">
-        <div><h2 id="community-title">一起交流</h2><p>加入 ATIPIU 的 QQ 社群，聊算法、工具与创作，也可以在群里反馈 PiuLink 的使用问题和 BUG。</p></div>
-        <a href="https://blog.atipiu.org/community/">查看博客社群页面 <Icon name="external" size={14} /></a>
+        <div><h2 id="community-title">一起交流</h2><p>加入「AI 工具交流群 1」QQ 群，交流 AI 工具使用、PiuLink 联机问题与 BUG 反馈。</p></div>
+        <a href="https://blog.atipiu.org/assets/community/qq-entertainment-1.jpg">查看群二维码原图 <Icon name="external" size={14} /></a>
       </div>
       <div className="community-grid">
-        {communityGroups.map(([name, slug]) => (
-          <div className="community-topic" key={slug}>
-            <h3>{name}</h3>
-            <div className="community-codes">
-              {[1, 2].map(number => {
-                const url = `https://blog.atipiu.org/assets/community/qq-${slug}-${number}.jpg`;
-                return <a href={url} key={number}><img src={url} alt={`${name} QQ 群 ${number} 二维码`} loading="lazy" /><span>QQ 群 {number} · 查看原图</span></a>;
-              })}
+        {communityGroups.map(([name, slug, number]) => {
+          const url = `https://blog.atipiu.org/assets/community/qq-${slug}-${number}.jpg`;
+          return (
+            <div className="community-topic" key={slug}>
+              <h3>{name}</h3>
+              <div className="community-codes">
+                <a href={url}><img src={url} alt={`${name} 二维码`} loading="lazy" /><span>{name} · 查看原图</span></a>
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
-      <p className="community-note">用 QQ 扫码加入，同一主题的 1、2 群任选其一；手机可打开原图后保存识别。入群情况以 QQ 提示为准。</p>
+      <p className="community-note">用 QQ 扫码加入「AI 工具交流群 1」；手机可打开原图后保存识别。入群情况以 QQ 提示为准。</p>
     </section>
   );
 }

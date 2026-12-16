@@ -89,6 +89,12 @@ public class DiagnosticReportTest {
         assertEquals("warning", rows.getJSONObject(0).getString("level"));
     }
 
+    @Test public void streamReasonMapsTimeoutAndUnreachableCodes() {
+        assertEquals("timeout", DiagnosticReport.streamReason(-508));
+        assertEquals("unreachable", DiagnosticReport.streamReason(-501));
+        assertEquals("protocol", DiagnosticReport.streamReason(-1));
+    }
+
     @Test public void playbackReportKeepsOnlyBoundedStateValues() throws Exception {
         File file = logs.newFile("piulink-android-20261126-00.jsonl");
         String[] events = {"video_format", "video_transfer", "decoder_recovery",

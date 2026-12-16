@@ -37,7 +37,9 @@ impl DeviceKey {
         let platform = provider(MS_PLATFORM_CRYPTO_PROVIDER).ok();
         if let Some(provider) = &platform {
             if let Ok(Some(handle)) = open(provider, name) {
-                return Self::inspect(handle);
+                if let Ok(key) = Self::inspect(handle) {
+                    return Ok(key);
+                }
             }
         }
         let software = provider(MS_KEY_STORAGE_PROVIDER)?;
@@ -66,7 +68,9 @@ impl DeviceKey {
             .collect();
         let length = u32::from_le_bytes(get(&handle, NCRYPT_LENGTH_PROPERTY)?);
         let export_policy = u32::from_le_bytes(get(&handle, NCRYPT_EXPORT_POLICY_PROPERTY)?);
-        if group.as_slice() != expected || !matches!(length, 256 | 0) || export_policy != 0 {
+        let exportable =
+            (export_policy & (NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG)) != 0;
+        if group.as_slice() != expected || !matches!(length, 256 | 0) || exportable {
             return Err("本机设备签名密钥的类型或导出策略不受支持。".into());
         }
         let key = Self(handle);

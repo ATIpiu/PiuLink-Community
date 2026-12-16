@@ -79,7 +79,7 @@ static inline UIButton *PLCommunityButton(NSString *title, NSString *symbol, NSS
 }
 
 static NSString * const PLCommunityGitHub = @"https://github.com/ATIpiu/PiuLink-Community";
-static NSString * const PLCommunityFeedback = @"https://blog.atipiu.org/community/";
+static NSString * const PLCommunityFeedback = @"https://blog.atipiu.org/piulink/#community";
 static NSString * const PLCommunityBilibili = @"https://space.bilibili.com/113593166";
 
 static inline void PLPresentAbout(UIViewController *presenter) {

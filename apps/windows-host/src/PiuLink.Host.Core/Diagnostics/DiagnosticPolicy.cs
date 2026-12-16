@@ -11,9 +11,9 @@ public enum DiagnosticLevel
 public static class DiagnosticPolicy
 {
     public const DiagnosticLevel MinimumLevel = DiagnosticLevel.Info;
-    public const int RetentionDays = 3;
-    public const long MaxFileBytes = 8L * 1024 * 1024;
-    public const long MaxTotalBytes = 48L * 1024 * 1024;
+    public const int RetentionDays = 7;
+    public const long MaxFileBytes = 4L * 1024 * 1024;
+    public const long MaxTotalBytes = 64L * 1024 * 1024;
     public const int QueueCapacity = 4096;
     public static readonly TimeSpan CleanupInterval = TimeSpan.FromMinutes(15);
 }

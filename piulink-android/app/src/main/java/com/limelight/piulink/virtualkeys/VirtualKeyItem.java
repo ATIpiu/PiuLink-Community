@@ -25,6 +25,7 @@ public final class VirtualKeyItem {
     public final String type;
     public final String label;
     public final int vk;
+    public final byte modifiers;
     public final byte mouseButton;
     public final byte scrollDelta;
     public float xPercent;
@@ -43,10 +44,26 @@ public final class VirtualKeyItem {
             float yPercent,
             float sizeDp,
             boolean toggle) {
+        this(id, type, label, vk, (byte) 0, mouseButton, scrollDelta, xPercent, yPercent, sizeDp, toggle);
+    }
+
+    public VirtualKeyItem(
+            String id,
+            String type,
+            String label,
+            int vk,
+            byte modifiers,
+            byte mouseButton,
+            byte scrollDelta,
+            float xPercent,
+            float yPercent,
+            float sizeDp,
+            boolean toggle) {
         this.id = Objects.requireNonNull(id, "id");
         this.type = Objects.requireNonNull(type, "type");
         this.label = label != null ? label : "";
         this.vk = vk;
+        this.modifiers = modifiers;
         this.mouseButton = mouseButton;
         this.scrollDelta = scrollDelta;
         this.xPercent = clamp(xPercent, MIN_PERCENT, MAX_PERCENT);
@@ -60,7 +77,7 @@ public final class VirtualKeyItem {
     }
 
     public VirtualKeyItem copy() {
-        return new VirtualKeyItem(id, type, label, vk, mouseButton, scrollDelta, xPercent, yPercent, sizeDp, toggle);
+        return new VirtualKeyItem(id, type, label, vk, modifiers, mouseButton, scrollDelta, xPercent, yPercent, sizeDp, toggle);
     }
 
     public void setPositionPercent(float x, float y) {
@@ -78,6 +95,7 @@ public final class VirtualKeyItem {
         obj.put("type", type);
         obj.put("label", label);
         obj.put("vk", vk);
+        if (modifiers != 0) obj.put("modifiers", (int) modifiers);
         obj.put("mouseButton", (int) mouseButton);
         obj.put("scrollDelta", (int) scrollDelta);
         obj.put("xPercent", (double) xPercent);
@@ -98,13 +116,14 @@ public final class VirtualKeyItem {
         }
         String label = obj.optString("label", "");
         int vk = obj.optInt("vk", 0);
+        byte modifiers = (byte) obj.optInt("modifiers", 0);
         byte mouseButton = (byte) obj.optInt("mouseButton", 0);
         byte scrollDelta = (byte) obj.optInt("scrollDelta", 0);
         float xPercent = (float) obj.optDouble("xPercent", 0.5);
         float yPercent = (float) obj.optDouble("yPercent", 0.5);
         float sizeDp = (float) obj.optDouble("sizeDp", TYPE_WASD_WHEEL.equals(type) || TYPE_ARROW_WHEEL.equals(type) ? 156.0 : 54.0);
         boolean toggle = obj.optBoolean("toggle", false);
-        return new VirtualKeyItem(id, type, label, vk, mouseButton, scrollDelta, xPercent, yPercent, sizeDp, toggle);
+        return new VirtualKeyItem(id, type, label, vk, modifiers, mouseButton, scrollDelta, xPercent, yPercent, sizeDp, toggle);
     }
 
     public static boolean isKnownType(String type) {

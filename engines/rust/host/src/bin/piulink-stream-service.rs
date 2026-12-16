@@ -333,9 +333,18 @@ fn open_stream_host_log(local_app_data: &OsStr) -> Option<std::fs::File> {
         return None;
     }
     let path = dir.join("stream-host.log");
+    let backup = dir.join("stream-host.log.1");
+    let retention = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+    if let Ok(meta) = std::fs::metadata(&backup) {
+        if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > retention) {
+            let _ = std::fs::remove_file(&backup);
+        }
+    }
     if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() >= STREAM_HOST_LOG_MAX_BYTES {
-            let backup = dir.join("stream-host.log.1");
+        let expired = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > retention);
+        if expired {
+            let _ = std::fs::remove_file(&path);
+        } else if meta.len() >= STREAM_HOST_LOG_MAX_BYTES {
             let _ = std::fs::remove_file(&backup);
             if let Err(err) = std::fs::rename(&path, &backup) {
                 eprintln!("Service: failed to rotate stream-host.log: {err}");

@@ -1238,7 +1238,7 @@ public partial class MainWindow
             "💬",
             "QQ 交流与 BUG 反馈群",
             "blog.atipiu.org/community · 群内直连问题排查与交流",
-            "https://blog.atipiu.org/community/"));
+            "https://blog.atipiu.org/piulink/#community"));
         communityRows.Children.Add(CreateAboutDivider());
         communityRows.Children.Add(CreateAboutActionRow(
             "🐛",

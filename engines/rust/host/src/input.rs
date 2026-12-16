@@ -493,7 +493,15 @@ fn send_unicode_char(ch: char, inject: fn(&[INPUT]) -> Result<usize>) -> Result<
 
 fn send_unicode(bytes: &[u8], prefer_scancode: bool, inject: fn(&[INPUT]) -> Result<usize>) -> Result<()> {
     let text = std::str::from_utf8(bytes).unwrap_or_default();
-    for ch in text.chars() {
+    let total_chars = text.chars().count();
+    let pacing = if total_chars > 32 {
+        Duration::from_millis(2)
+    } else {
+        Duration::from_millis(20)
+    };
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let mut handled_scancode = false;
         if prefer_scancode {
             if let Some(events) = ascii_char_events(ch) {
                 let delivered = inject(&events)?;
@@ -503,10 +511,15 @@ fn send_unicode(bytes: &[u8], prefer_scancode: bool, inject: fn(&[INPUT]) -> Res
                     }
                     return Err(InputRejected.into());
                 }
-                continue;
+                handled_scancode = true;
             }
         }
-        send_unicode_char(ch, inject)?;
+        if !handled_scancode {
+            send_unicode_char(ch, inject)?;
+        }
+        if chars.peek().is_some() {
+            std::thread::sleep(pacing);
+        }
     }
     Ok(())
 }

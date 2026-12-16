@@ -39,7 +39,7 @@ pub(super) const EMBEDDED_ICO: &[u8] = include_bytes!("../../../../../assets/bra
 
 pub(super) const URL_GITHUB_REPO: &str = "https://github.com/ATIpiu/PiuLink-Community";
 pub(super) const URL_OFFICIAL_DOWNLOAD: &str = "https://blog.atipiu.org/piulink/";
-pub(super) const URL_QQ_GROUP: &str = "https://blog.atipiu.org/community/";
+pub(super) const URL_QQ_GROUP: &str = "https://blog.atipiu.org/piulink/#community";
 pub(super) const URL_GITHUB_ISSUES: &str = "https://github.com/ATIpiu/PiuLink-Community/issues/new/choose";
 pub(super) const URL_BLOG: &str = "https://blog.atipiu.org/";
 pub(super) const URL_BILIBILI: &str = "https://space.bilibili.com/113593166";

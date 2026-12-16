@@ -271,7 +271,7 @@ public final class VirtualKeyButtonView extends View {
 
     private void sendAction(boolean down) {
         if (VirtualKeyItem.TYPE_KEY.equals(item.type)) {
-            dispatcher.setKeyPressed(item.vk, down);
+            dispatcher.setKeyComboPressed(item.vk, item.modifiers, down);
         } else if (VirtualKeyItem.TYPE_MOUSE_BUTTON.equals(item.type)) {
             dispatcher.setMouseButtonPressed(item.mouseButton, down);
         }
