@@ -477,34 +477,8 @@ fn ascii_char_events(ch: char) -> Option<Vec<INPUT>> {
     Some(events)
 }
 
-fn send_unicode(bytes: &[u8], prefer_scancode: bool, inject: fn(&[INPUT]) -> Result<usize>) -> Result<()> {
-    if prefer_scancode {
-        let text = std::str::from_utf8(bytes).unwrap_or_default();
-        for ch in text.chars() {
-            if let Some(events) = ascii_char_events(ch) {
-                let delivered = inject(&events)?;
-                if delivered != events.len() {
-                    if events.len() == 4 && delivered > 0 && delivered < 4 {
-                        let _ = inject(&events[3..4]);
-                    }
-                    return Err(InputRejected.into());
-                }
-            } else {
-                let mut units = [0u16; 2];
-                let encoded = ch.encode_utf16(&mut units);
-                let mut events = Vec::with_capacity(encoded.len() * 2);
-                for &unit in encoded.iter() {
-                    events.push(keyboard_input(0, unit, KEYEVENTF_UNICODE));
-                }
-                for &unit in encoded.iter() {
-                    events.push(keyboard_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
-                }
-                submit_unicode(&events, inject)?;
-            }
-        }
-        return Ok(());
-    }
-    let events: Vec<_> = crate::unicode_input::events(bytes)
+fn send_unicode_char(ch: char, inject: fn(&[INPUT]) -> Result<usize>) -> Result<()> {
+    let events: Vec<_> = crate::unicode_input::char_events(ch)
         .map(|(unit, up)| {
             let flags = if up {
                 KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
@@ -515,6 +489,26 @@ fn send_unicode(bytes: &[u8], prefer_scancode: bool, inject: fn(&[INPUT]) -> Res
         })
         .collect();
     submit_unicode(&events, inject)
+}
+
+fn send_unicode(bytes: &[u8], prefer_scancode: bool, inject: fn(&[INPUT]) -> Result<usize>) -> Result<()> {
+    let text = std::str::from_utf8(bytes).unwrap_or_default();
+    for ch in text.chars() {
+        if prefer_scancode {
+            if let Some(events) = ascii_char_events(ch) {
+                let delivered = inject(&events)?;
+                if delivered != events.len() {
+                    if events.len() == 4 && delivered > 0 && delivered < 4 {
+                        let _ = inject(&events[3..4]);
+                    }
+                    return Err(InputRejected.into());
+                }
+                continue;
+            }
+        }
+        send_unicode_char(ch, inject)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn send_secure_text(text: &str) -> Result<()> {
@@ -1029,7 +1023,7 @@ mod tests {
 
     #[test]
     fn partial_unicode_submission_releases_only_delivered_key_downs() {
-        let text = "A🚀";
+        let text = "🚀";
         let events: Vec<_> = crate::unicode_input::events(text.as_bytes())
             .map(|(unit, up)| {
                 let flags = if up {
