@@ -35,7 +35,7 @@ jobs:
             # Verify the exact staged Git blob bytes match the signature before committing.
             git show :updates/channels.json > /tmp/staged-channels.json
             git show :updates/channels.json.sig > /tmp/staged-channels.json.sig
-            cargo run --release --manifest-path updates/builder/Cargo.toml -- verify /tmp/staged-channels.json /tmp/staged-channels.json.sig
+            cargo run --release --locked --manifest-path engines/rust/tunnel/Cargo.toml --bin piulink-update-map -- verify /tmp/staged-channels.json /tmp/staged-channels.json.sig
             git commit -m "Index verified release assets for $TAG"
             if git push origin HEAD:main; then exit 0; fi
           done

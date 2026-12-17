@@ -163,6 +163,10 @@ impl VideoSink for LinuxVideoSink {
             }
         }
     }
+
+    fn decoded_frame_count(&self) -> Option<u64> {
+        Some(self.frames_decoded.load(Ordering::Acquire))
+    }
 }
 
 impl ClientPlatformBridge for LinuxPlatformBridge {

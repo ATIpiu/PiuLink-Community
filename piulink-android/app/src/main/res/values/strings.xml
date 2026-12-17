@@ -612,6 +612,10 @@
     <string name="pair_host_rejected">The PC rejected pairing (code %1$d). Open PiuLink Host and check whether this device is allowed, then try again.</string>
     <string name="stream_launch_rejected">The PC rejected this session. Check device authorization on the PC.</string>
     <string name="stream_launch_rejected_403">The PC rejected this stream request (HTTP 403). The PC may be locked, just rebooted, or this device needs authorization. Unlock the PC or confirm this device in PiuLink Host, then retry or re-pair.</string>
+    <string name="stream_launch_rejected_403_unauthenticated">The PC did not recognize this device\'s pairing certificate (HTTP 403). Check paired devices in PiuLink Host, and re-pair if the pairing was removed or reset.</string>
+    <string name="stream_launch_rejected_403_permit_missing">The PC\'s launch approval is missing or expired (HTTP 403). This usually happens right after reboot or at the lock/PIN screen. You do not need to delete pairing—wait a moment or unlock the PC and retry.</string>
+    <string name="stream_launch_rejected_403_display_not_prepared">The PC\'s display preparation did not complete (HTTP 403). You do not need to delete pairing—check the PC display/virtual display status and retry.</string>
+    <string name="stream_launch_rejected_403_gate_not_ready">The PC\'s launch approval and display preparation are not ready yet (HTTP 403), which can happen at the lock/PIN screen or right after startup. You do not need to delete pairing—unlock the PC, verify PiuLink Host is running, and retry.</string>
     <string name="stream_launch_disconnected">The network connection was interrupted while opening the desktop. Reconnect and try again.</string>
     <string name="stream_launch_timeout">The PC did not respond to the launch request in time.</string>
     <string name="stream_launch_tls">The secure connection to the PC could not be verified. Check pairing and the identity of the PC.</string>

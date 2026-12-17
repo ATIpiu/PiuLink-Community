@@ -54,7 +54,7 @@ pub(super) enum StallAction {
 
 #[derive(Debug, Default)]
 pub(super) struct VideoStallWatchdog {
-    last_decode_submit: Option<Instant>,
+    last_output_progress: Option<Instant>,
     idr_stage: u8,
 }
 
@@ -63,18 +63,18 @@ impl VideoStallWatchdog {
         &mut self,
         first_frame_decoded: bool,
         now: Instant,
-        last_decode_submit: Instant,
+        last_output_progress: Instant,
     ) -> StallAction {
         if !first_frame_decoded {
-            self.last_decode_submit = None;
+            self.last_output_progress = None;
             self.idr_stage = 0;
             return StallAction::None;
         }
-        if self.last_decode_submit != Some(last_decode_submit) {
-            self.last_decode_submit = Some(last_decode_submit);
+        if self.last_output_progress != Some(last_output_progress) {
+            self.last_output_progress = Some(last_output_progress);
             self.idr_stage = 0;
         }
-        let elapsed = now.saturating_duration_since(last_decode_submit);
+        let elapsed = now.saturating_duration_since(last_output_progress);
         if elapsed >= POST_FIRST_FRAME_STALL_TIMEOUT {
             StallAction::Terminate
         } else if elapsed >= POST_FIRST_FRAME_IDR_SECOND && self.idr_stage < 2 {
@@ -149,10 +149,12 @@ pub(super) fn run_video_loop(
     let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(DECODE_QUEUE_CAPACITY);
     let first_frame_decoded = Arc::new(AtomicBool::new(false));
     let last_decode_submit_ms = Arc::new(AtomicU64::new(0));
+    let last_decode_output_ms = Arc::new(AtomicU64::new(0));
 
     let dec_stopped = Arc::clone(&stopped);
     let dec_first_decoded = Arc::clone(&first_frame_decoded);
     let dec_last_submit_ms = Arc::clone(&last_decode_submit_ms);
+    let dec_last_output_ms = Arc::clone(&last_decode_output_ms);
     let dec_telemetry = Arc::clone(&telemetry);
     let dec_cmd_tx = cmd_tx.clone();
     let decode_thread = match thread::Builder::new()
@@ -161,6 +163,7 @@ pub(super) fn run_video_loop(
             let Some(mut video_sink) = platform::bridge().and_then(|b| b.open_video_sink()) else {
                 return;
             };
+            let mut prev_output_count = video_sink.decoded_frame_count();
             let mut wait_idr = false;
             while let Ok(job) = decode_rx.recv() {
                 if dec_stopped.load(Ordering::Acquire) {
@@ -206,14 +209,23 @@ pub(super) fn run_video_loop(
                     dec_telemetry.decode_needs_idr.store(true, Ordering::Release);
                     let _ = dec_cmd_tx.enqueue(SessionCommand::RequestIdr, true);
                 } else {
-                    dec_last_submit_ms.store(
-                        started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                        Ordering::Release,
-                    );
-                    dec_first_decoded.store(true, Ordering::Release);
-                    dec_telemetry
-                        .video_frames_decoded
-                        .store(job.unit.number, Ordering::Release);
+                    let now_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    dec_last_submit_ms.store(now_ms, Ordering::Release);
+                    let output_advanced = match video_sink.decoded_frame_count() {
+                        Some(count) => {
+                            let advanced = prev_output_count.map_or(count > 0, |prev| count > prev);
+                            prev_output_count = Some(count);
+                            advanced
+                        }
+                        None => true,
+                    };
+                    if output_advanced {
+                        dec_last_output_ms.store(now_ms, Ordering::Release);
+                        dec_first_decoded.store(true, Ordering::Release);
+                        dec_telemetry
+                            .video_frames_decoded
+                            .store(job.unit.number, Ordering::Release);
+                    }
                 }
             }
         }) {
@@ -258,9 +270,11 @@ pub(super) fn run_video_loop(
         }
         if first_decoded {
             let now = Instant::now();
+            let last_decode_output_at =
+                started + Duration::from_millis(last_decode_output_ms.load(Ordering::Acquire));
             let last_decode_submit_at =
                 started + Duration::from_millis(last_decode_submit_ms.load(Ordering::Acquire));
-            match stall_watchdog.poll(true, now, last_decode_submit_at) {
+            match stall_watchdog.poll(true, now, last_decode_output_at) {
                 StallAction::None => {}
                 StallAction::RequestIdr => {
                     if last_idr_req.elapsed() >= Duration::from_millis(120) {
@@ -270,7 +284,8 @@ pub(super) fn run_video_loop(
                 }
                 StallAction::Terminate => {
                     eprintln!(
-                        "pl-client-engine: post-first-frame video stall ({}ms since last decode submit, {}ms since last video packet); terminating",
+                        "pl-client-engine: post-first-frame video stall ({}ms since last decode output, {}ms since last decode submit, {}ms since last video packet); terminating",
+                        now.saturating_duration_since(last_decode_output_at).as_millis(),
                         now.saturating_duration_since(last_decode_submit_at).as_millis(),
                         now.saturating_duration_since(last_video_packet_at).as_millis(),
                     );
@@ -611,5 +626,28 @@ mod tests {
             wd.poll(true, t1 + POST_FIRST_FRAME_STALL_TIMEOUT, t1),
             StallAction::Terminate
         );
+    }
+
+    #[test]
+    fn stall_watchdog_triggers_when_submits_continue_with_zero_output() {
+        let mut wd = VideoStallWatchdog::default();
+        let t0 = Instant::now();
+        // Simulate 15+ seconds where decode submissions keep arriving every second,
+        // but actual decoded output never advances past t0.
+        let mut idr_requests = 0;
+        let mut terminated_at = None;
+        for sec in 1..=20 {
+            let now = t0 + Duration::from_secs(sec);
+            match wd.poll(true, now, t0) {
+                StallAction::None => {}
+                StallAction::RequestIdr => idr_requests += 1,
+                StallAction::Terminate => {
+                    terminated_at = Some(sec);
+                    break;
+                }
+            }
+        }
+        assert_eq!(idr_requests, 2);
+        assert_eq!(terminated_at, Some(15));
     }
 }

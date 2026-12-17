@@ -25,12 +25,12 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
 | Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.319](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.319) |
-| macOS | [Apple Silicon / Intel DMG](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.43](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.43) |
+| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.43](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.43) |
 | Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.2.5](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-suite-0.2.5) |
 | Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.401](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.401) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.23](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.23) |
 
-1. **安装与首次使用**：Windows 直接安装单一整合版 `PiuLink-Windows-*-win-x64.exe`（缺失 WebView2 时自动引导安装，内置系统托盘与开机自启）；macOS 推荐打开 `.dmg` 拖入「应用程序」，首次授权支持置顶拖拽引导窗直接拖入系统设置；Linux 安装单包 `piulink-suite_*_amd64.deb`。
+1. **安装与首次使用**：Windows 直接安装单一整合版 `PiuLink-Windows-*-win-x64.exe`（缺失 WebView2 时自动引导安装，内置系统托盘与开机自启）；macOS 官网当前发布未签名 `.zip`（Apple Silicon / Intel），解压后将 `PiuLink.app` 拖入「应用程序」并在「系统设置 → 隐私与安全性」允许运行（Apple Silicon 本地完整构建也支持打包 `.dmg`）；Linux 安装单包 `piulink-suite_*_amd64.deb`。
 2. **连接电脑**：同一局域网下可直接自动发现或手动添加地址；跨网使用时在被控电脑设置连接密码并开启 P2P 邀请，扫码或粘贴链接即可直连（PiuLink 不提供音视频中转，局域网使用无需账号）。
 3. **串流与控制**：选择「桌面」或已配置的应用开始串流。Android 客户端可在「设置 → 触控 → 触控板鼠标速度」调节 `0.5×` 至 `4×`，支持桌面快捷栏、文件互传、远端麦克风回传与远程终端。
 4. **Windows 远端麦克风**：全新 Windows 电脑如需麦克风回传，请安装配套的 PiuLink 虚拟麦克风驱动并在远端录音应用中选择对应输入。[虚拟麦克风驱动与打包说明](apps/windows-host/audio-driver/README.md)

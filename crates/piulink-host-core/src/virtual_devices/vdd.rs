@@ -293,6 +293,11 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
         let params = format!("{verb} \"{instance_id}\"");
         let code = run_elevated_executable(&pnputil, &params, pnputil.parent(), true)?;
         if code != 0 && code != 3010 {
+            if code == 1167 {
+                bail!(
+                    "Elevated pnputil {verb} failed for {instance_id} (exit 1167: device not connected or phantom). Reinstall the virtual display driver or reboot Windows and retry."
+                );
+            }
             bail!("Elevated pnputil {verb} failed for {instance_id} (exit {code}).");
         }
 
@@ -330,11 +335,21 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
         }
 
         // Prefer bundled drivers/display/MttVDD.inf via SetupAPI (works on Win10 without WinGet/devcon).
+        let mut bundled_diag = String::new();
         if let Some(bundled_inf) = find_bundled_vdd_inf() {
-            if super::vdd_setup::install_piulink_virtual_display(&bundled_inf).is_ok() {
-                let after = inspect_vdd(None);
-                if after.installed {
-                    return Ok(after);
+            match super::vdd_setup::install_piulink_virtual_display(&bundled_inf) {
+                Ok(()) => {
+                    let after = inspect_vdd(None);
+                    if after.installed {
+                        return Ok(after);
+                    }
+                    bundled_diag = format!(
+                        " (bundled INF {} completed without registering Root\\MttVDD)",
+                        bundled_inf.display()
+                    );
+                }
+                Err(err) => {
+                    bundled_diag = format!(" (bundled INF install failed: {err})");
                 }
             }
         }
@@ -353,7 +368,7 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
             ];
             let out = Command::new("winget.exe").args(args).output();
             match out {
-                Err(err) => bail!("Failed to launch winget: {err}"),
+                Err(err) => bail!("Failed to launch winget: {err}{bundled_diag}"),
                 Ok(output) => {
                     if !output.status.success() {
                         winget_diag = format!(
@@ -770,6 +785,12 @@ fn inspect_vdd_windows(expected_instance_id: Option<&str>) -> VddDeviceInfo {
 
     if let Some(enabled_dev) = candidates.iter().find(|c| c.state_known && c.enabled) {
         return enabled_dev.clone();
+    }
+    if let Some(disabled_dev) = candidates
+        .iter()
+        .find(|c| c.state_known && matches!(c.problem_code, None | Some(CM_PROB_DISABLED)))
+    {
+        return disabled_dev.clone();
     }
     candidates
         .into_iter()

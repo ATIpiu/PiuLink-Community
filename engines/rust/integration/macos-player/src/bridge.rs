@@ -213,6 +213,10 @@ impl VideoSink for MacVideoSink {
             _ => 0,
         }
     }
+
+    fn decoded_frame_count(&self) -> Option<u64> {
+        Some(self.frames_decoded.load(Ordering::Acquire))
+    }
 }
 
 struct MacAudioSink {

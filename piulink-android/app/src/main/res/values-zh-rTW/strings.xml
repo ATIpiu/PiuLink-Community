@@ -285,6 +285,10 @@
     <string name="pair_host_rejected">主機拒絕配對（錯誤碼 %1$d）。請在電腦上開啟 PiuLink 被控端，檢查裝置授權後再試。</string>
     <string name="stream_launch_rejected">主機拒絕本次串流。請在電腦上檢查裝置授權。</string>
     <string name="stream_launch_rejected_403">電腦拒絕了本次串流請求（HTTP 403）。可能是電腦未解鎖、剛重新啟動，或該裝置授權已失效。請在電腦端解鎖並在 PiuLink 被控端確認授權後重試，必要時重新配對。</string>
+    <string name="stream_launch_rejected_403_unauthenticated">電腦未認可目前裝置的配對憑證（HTTP 403）。請在電腦端 PiuLink 檢查已配對裝置，若曾重設或移除授權，請重新配對。</string>
+    <string name="stream_launch_rejected_403_permit_missing">電腦端本次開流授權尚未就緒或已過期（HTTP 403），常見於電腦剛重新啟動或處於鎖定/PIN 畫面。無需刪除配對，請稍候或解鎖電腦後直接重試。</string>
+    <string name="stream_launch_rejected_403_display_not_prepared">電腦端顯示準備尚未就緒（HTTP 403），可能是虛擬螢幕或螢幕切換未完成。無需刪除配對，請檢查電腦顯示狀態後直接重試。</string>
+    <string name="stream_launch_rejected_403_gate_not_ready">電腦端開流審批與顯示準備尚未就緒（HTTP 403），常見於電腦剛啟動或處於鎖定/PIN 畫面。無需刪除配對，請解鎖電腦並確認 PiuLink 被控端運作正常後重試。</string>
     <string name="stream_launch_disconnected">開啟桌面時網路連線中斷。請重新連線後再試。</string>
     <string name="stream_launch_timeout">主機未及時回應啟動請求。</string>
     <string name="stream_launch_tls">無法驗證與主機的安全連線。請檢查配對與主機身分。</string>

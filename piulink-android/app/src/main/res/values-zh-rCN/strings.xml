@@ -589,6 +589,10 @@
     <string name="pair_host_rejected">主机拒绝了配对（错误码 %1$d）。请在电脑上打开 PiuLink 被控端，检查该设备的授权后重试。</string>
     <string name="stream_launch_rejected">主机拒绝了本次串流。请在电脑上检查设备授权。</string>
     <string name="stream_launch_rejected_403">电脑拒绝了本次串流请求（HTTP 403）。可能是电脑未解锁、刚重启，或该设备授权已失效。请在电脑端解锁并在 PiuLink 被控端确认授权后重试，必要时重新配对。</string>
+    <string name="stream_launch_rejected_403_unauthenticated">电脑未认可当前设备的配对证书（HTTP 403）。请在电脑端 PiuLink 检查已配对设备，如曾重置或删除授权，请重新配对。</string>
+    <string name="stream_launch_rejected_403_permit_missing">电脑端本次开流授权未就绪或已过期（HTTP 403），常见于电脑刚重启或处于锁屏/PIN 界面。无需删除配对，请稍等或解锁电脑后直接重试。</string>
+    <string name="stream_launch_rejected_403_display_not_prepared">电脑端显示准备尚未就绪（HTTP 403），可能是虚拟屏或屏幕切换未完成。无需删除配对，请检查电脑显示状态后直接重试。</string>
+    <string name="stream_launch_rejected_403_gate_not_ready">电脑端开流审批与显示准备尚未就绪（HTTP 403），常见于电脑刚启动或处于锁屏/PIN 界面。无需删除配对，请解锁电脑并确认 PiuLink 被控端运行正常后重试。</string>
     <string name="stream_launch_disconnected">打开桌面时网络连接中断。请重新连接后重试。</string>
     <string name="stream_launch_timeout">主机未及时响应启动请求。</string>
     <string name="stream_launch_tls">无法验证与主机的安全连接。请检查配对和主机身份。</string>

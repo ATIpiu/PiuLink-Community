@@ -6660,7 +6660,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
         String reason = DiagnosticReport.connectionReason(failure);
         DiagnosticReport.connection(this, "stream", reason, code);
-        int detail = code == 403 ? R.string.stream_launch_rejected_403 : switch (reason) {
+        int mapped403Detail = code == 403 ? resolveHttp403DetailRes(serverMessage) : 0;
+        int detail = code == 403
+                ? (mapped403Detail != 0 ? mapped403Detail : R.string.stream_launch_rejected_403)
+                : switch (reason) {
             case "rejected" -> R.string.stream_launch_rejected;
             case "unreachable" -> R.string.stream_launch_disconnected;
             case "timeout" -> R.string.stream_launch_timeout;
@@ -6669,12 +6672,41 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             default -> R.string.stream_launch_unconfirmed;
         };
         String detailText = getString(detail);
-        if (serverMessage != null && !serverMessage.trim().isEmpty()) {
+        if (mapped403Detail != 0) {
+            // Structured 403 reason is already mapped to a targeted user-facing action;
+            // do not append the generic re-pair hint.
+            if (serverMessage != null && !serverMessage.trim().isEmpty()) {
+                detailText = detailText + "\n\n(" + serverMessage.trim() + ")";
+            }
+        } else if (serverMessage != null && !serverMessage.trim().isEmpty()) {
             detailText = serverMessage.trim() + "\n\n" + detailText;
         } else if (code != 403 && failure != null && failure.getMessage() != null && !failure.getMessage().trim().isEmpty()) {
             detailText = failure.getMessage().trim() + "\n\n" + detailText;
         }
         showStageFailure(appName, 0, code, detailText);
+    }
+
+    private static int resolveHttp403DetailRes(String serverMessage) {
+        if (serverMessage == null) {
+            return 0;
+        }
+        String lower = serverMessage.trim().toLowerCase(java.util.Locale.ROOT);
+        if (lower.isEmpty()) {
+            return 0;
+        }
+        if (lower.contains("not authenticated") || lower.contains("unauthenticated")) {
+            return R.string.stream_launch_rejected_403_unauthenticated;
+        }
+        if (lower.contains("launch permit and display preparation") || lower.contains("launch_gate_not_ready")) {
+            return R.string.stream_launch_rejected_403_gate_not_ready;
+        }
+        if (lower.contains("launch permit") || lower.contains("launch_permit_missing")) {
+            return R.string.stream_launch_rejected_403_permit_missing;
+        }
+        if (lower.contains("display preparation") || lower.contains("display_not_prepared")) {
+            return R.string.stream_launch_rejected_403_display_not_prepared;
+        }
+        return 0;
     }
 
     @Override
