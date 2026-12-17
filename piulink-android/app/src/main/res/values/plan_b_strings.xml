@@ -9,6 +9,10 @@
     <string name="settings_quick_smart_display">Smart Super Display</string>
     <string name="settings_quick_resolution">Resolution</string>
     <string name="settings_quick_fps">Frame rate</string>
+    <string name="settings_custom_fps">Custom</string>
+    <string name="settings_custom_fps_title">Custom frame rate</string>
+    <string name="settings_custom_fps_hint">15–240 FPS</string>
+    <string name="settings_custom_fps_invalid">Enter a frame rate between 15 and 240</string>
     <string name="settings_quick_theme_dark">Dark</string>
     <string name="settings_quick_theme_light">Light</string>
     <string name="settings_quick_host_audio">Play audio on PC too</string>
