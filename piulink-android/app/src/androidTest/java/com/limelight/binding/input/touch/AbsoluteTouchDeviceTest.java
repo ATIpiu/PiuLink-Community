@@ -20,7 +20,7 @@ public class AbsoluteTouchDeviceTest {
                 @Override public void sendMouseButtonDown(byte button) { buttons.append('D'); }
                 @Override public void sendMouseButtonUp(byte button) { buttons.append('U'); }
             };
-            AbsoluteTouchContext touch = new AbsoluteTouchContext(connection, 0, new View(context), () -> {}, (x, y) -> {});
+            AbsoluteTouchContext touch = new AbsoluteTouchContext(connection, 0, new View(context), () -> {}, (x, y) -> {}, null);
             touch.touchDownEvent(10, 10, 1000, true);
             touch.touchUpEvent(10, 10, 1020);
             touch.touchDownEvent(10, 10, 1050, true);

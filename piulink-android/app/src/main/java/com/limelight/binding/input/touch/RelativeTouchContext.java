@@ -50,6 +50,11 @@ public class RelativeTouchContext implements TouchContext {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable onPrimaryTap;
     private final MouseMotion onMouseMove;
+    private final ButtonListener buttonListener;
+
+    public interface ButtonListener {
+        void onMouseButtonDown(byte button);
+    }
 
     private final Runnable dragTimer = () -> dispatch(DRAG_DEADLINE, 0, 0, 0, 0, 0, false);
     private final Runnable releaseLeftTap = () -> expireTap(MouseButtonPacket.BUTTON_LEFT);
@@ -58,13 +63,14 @@ public class RelativeTouchContext implements TouchContext {
     public RelativeTouchContext(NvConnection conn, int actionIndex,
                                 int referenceWidth, int referenceHeight,
                                 View view, PreferenceConfiguration prefConfig, Runnable onPrimaryTap,
-                                MouseMotion onMouseMove) {
+                                MouseMotion onMouseMove, ButtonListener buttonListener) {
         this.conn = conn;
         this.actionIndex = actionIndex;
         this.targetView = view;
         this.prefConfig = prefConfig;
         this.onPrimaryTap = onPrimaryTap;
         this.onMouseMove = onMouseMove;
+        this.buttonListener = buttonListener;
         state = ByteBuffer.allocateDirect(nativeStateSize()).order(ByteOrder.nativeOrder());
         int touchSlop = ViewConfiguration.get(view.getContext()).getScaledTouchSlop();
         if (!nativeInit(state, actionIndex, referenceWidth, referenceHeight, touchSlop)) {
@@ -142,7 +148,10 @@ public class RelativeTouchContext implements TouchContext {
         }
         if (dx != 0 || dy != 0) onMouseMove.move(dx, dy);
         if (scroll != 0) conn.sendMouseHighResScroll(scroll);
-        if (press != 0) conn.sendMouseButtonDown(press);
+        if (press != 0) {
+            if (buttonListener != null) buttonListener.onMouseButtonDown(press);
+            conn.sendMouseButtonDown(press);
+        }
         if (tapDelay > 0) {
             Runnable release;
             if (press == MouseButtonPacket.BUTTON_LEFT) {
