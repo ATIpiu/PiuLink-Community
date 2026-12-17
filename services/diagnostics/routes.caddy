@@ -2,7 +2,7 @@ handle /piulink/v1/diagnostics {
     @is_post method POST
     handle @is_post {
         request_body {
-            max_size 16KiB
+            max_size 32KiB
         }
         reverse_proxy unix//run/piulink-diagnostics.sock {
             header_up X-PiuLink-Peer {http.request.remote.host}

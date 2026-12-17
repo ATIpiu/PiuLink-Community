@@ -6659,7 +6659,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             serverMessage = hostErr.getErrorMessage();
         }
         String reason = DiagnosticReport.connectionReason(failure);
-        DiagnosticReport.connection(this, "stream", reason, code);
+        String failureDetail = serverMessage != null && !serverMessage.isEmpty()
+                ? "http=" + code + " " + serverMessage
+                : (failure != null ? failure.getMessage() : null);
+        DiagnosticReport.connection(this, "stream", reason, code,
+                failure != null ? failure.getClass().getSimpleName() : null, failureDetail);
         int mapped403Detail = code == 403 ? resolveHttp403DetailRes(serverMessage) : 0;
         int detail = code == 403
                 ? (mapped403Detail != 0 ? mapped403Detail : R.string.stream_launch_rejected_403)

@@ -971,7 +971,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
                 final String toastMessage = message;
                 if (!success && !requiresDeviceAccess && !pairingCancelled)
-                    DiagnosticReport.connection(PcView.this, "pair", failureReason, failureCode);
+                    DiagnosticReport.connection(PcView.this, "pair", failureReason, failureCode, null, toastMessage);
                 final boolean toastSuccess = success;
                 final boolean openAuthorization = requiresDeviceAccess;
                 runOnUiThread(new Runnable() {

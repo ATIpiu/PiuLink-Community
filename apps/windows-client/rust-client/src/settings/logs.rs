@@ -30,7 +30,8 @@ const ENDPOINT: &str = "https://47.93.41.226:8443/piulink/v1/diagnostics";
 const MIN_VALID_TIMESTAMP: i64 = 946_684_800;
 const MAX_VALID_TIMESTAMP: i64 = 4_102_444_800;
 const MAX_EVENTS: usize = 96;
-const MAX_PAYLOAD_BYTES: usize = 16384;
+const MAX_PAYLOAD_BYTES: usize = 32768;
+const MAX_DETAIL_CHARS: usize = 240;
 
 static LAST_CLEANUP_SECS: AtomicU64 = AtomicU64::new(0);
 static BREADCRUMBS: OnceLock<Mutex<VecDeque<(i64, String, String)>>> = OnceLock::new();
@@ -273,6 +274,8 @@ struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     build: Option<String>,
 }
 
@@ -288,6 +291,7 @@ impl Event {
             status: None,
             elapsed_ms: None,
             symbol: None,
+            detail: None,
             build: None,
         }
     }
@@ -315,23 +319,45 @@ fn normalize_level(raw: &str) -> Option<&'static str> {
 
 fn allows_reason_code(code: &str) -> bool {
     code.starts_with("connect.")
-        || code == "app.error"
-        || code == "web.error"
+        || code.starts_with("stream.")
+        || code.starts_with("pair.")
+        || code.starts_with("p2p.")
+        || code.starts_with("host.")
+        || code.starts_with("engine.")
+        || code.starts_with("display.")
+        || matches!(
+            code,
+            "app.error" | "web.error" | "legacy.error" | "legacy.severe" | "legacy.warning" | "diag.snapshot"
+        )
         || code.ends_with("_failed")
         || code.ends_with(".failed")
 }
 
 fn allows_symbol_code(code: &str) -> bool {
-    code == "crash.frame"
-        || code == "crash.exception"
-        || code == "app.error"
-        || code.starts_with("connect.")
+    matches!(
+        code,
+        "crash.frame"
+            | "crash.exception"
+            | "app.error"
+            | "web.error"
+            | "legacy.error"
+            | "legacy.severe"
+            | "legacy.warning"
+            | "diag.snapshot"
+    ) || code.starts_with("connect.")
+        || code.starts_with("stream.")
+        || code.starts_with("pair.")
+        || code.starts_with("p2p.")
+        || code.starts_with("host.")
+        || code.starts_with("engine.")
+        || code.starts_with("display.")
         || code.ends_with("_failed")
         || code.ends_with(".failed")
 }
 
 fn is_priority_event(event: &Event) -> bool {
     matches!(event.level.as_deref(), Some("error" | "warning"))
+        || event.code == "diag.snapshot"
         || event.code.starts_with("connect.")
         || event.code.starts_with("crash.")
         || event.code.starts_with("exit.")
@@ -340,6 +366,7 @@ fn is_priority_event(event: &Event) -> bool {
         || event.code.ends_with(".failed")
         || event.code.ends_with("_unhandled")
         || event.code == "legacy.severe"
+        || event.code == "legacy.error"
 }
 
 fn select_priority_window(mut events: Vec<Event>, max_len: usize) -> Vec<Event> {
@@ -363,22 +390,78 @@ fn classify_reason(detail: &str) -> Option<String> {
         ("timed out", "timeout"),
         ("超时", "timeout"),
         ("rejected", "rejected"),
+        ("401", "rejected"),
+        ("403", "rejected"),
         ("拒绝", "rejected"),
         ("offline", "offline"),
+        ("404", "offline"),
         ("离线", "offline"),
         ("unreachable", "unreachable"),
         ("不可达", "unreachable"),
         ("refused", "refused"),
         ("tls", "tls"),
         ("cert", "tls"),
+        ("ssl", "tls"),
         ("证书", "tls"),
         ("dns", "dns"),
+        ("codec", "codec"),
+        ("d3d11", "codec"),
+        ("decode", "codec"),
+        ("nvdec", "codec"),
+        ("display", "display"),
+        ("monitor", "display"),
+        ("audio", "audio"),
+        ("service", "service"),
+        ("503", "service"),
+        ("暂不可用", "service"),
+        ("not installed", "not_installed"),
+        ("没有安装", "not_installed"),
+        ("未安装", "not_installed"),
+        ("nat", "nat"),
+        ("ice", "nat"),
+        ("stun", "nat"),
+        ("proxy", "proxy"),
+        ("permission", "permission"),
+        ("denied", "permission"),
+        ("cancel", "cancelled"),
+        ("busy", "busy"),
+        ("0xc000", "crash"),
+        ("crash", "crash"),
         ("protocol", "protocol"),
         ("invalid", "invalid"),
         ("unknown", "unknown"),
     ] {
         if lower.contains(needle) {
             return Some(reason.to_owned());
+        }
+    }
+    None
+}
+
+fn sanitize_event_detail(raw: &str) -> Option<String> {
+    let scrubbed = sanitize_app_only_description(&raw.replace("\r\n", " ").replace(['\r', '\n', '\t'], " "));
+    let collapsed = scrubbed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = collapsed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_DETAIL_CHARS)
+        .collect();
+    let trimmed = clipped.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn extract_status(detail: &str) -> Option<u16> {
+    for token in detail.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '=');
+        if let Some(raw) = cleaned
+            .strip_prefix("status=")
+            .or_else(|| cleaned.strip_prefix("http="))
+        {
+            if let Ok(code) = raw.parse::<u16>() {
+                if (100..=599).contains(&code) {
+                    return Some(code);
+                }
+            }
         }
     }
     None
@@ -450,9 +533,11 @@ fn project(line: &str) -> Option<Event> {
             event.reason = classify_reason(detail);
         }
         event.elapsed_ms = extract_elapsed_ms(detail);
+        event.status = extract_status(detail);
         if allows_symbol_code(&event.code) {
             event.symbol = extract_symbol(detail);
         }
+        event.detail = sanitize_event_detail(detail);
     }
     Some(event)
 }
@@ -499,6 +584,7 @@ fn collect() -> Result<Vec<Event>, String> {
                         && prev.level == event.level
                         && prev.reason == event.reason
                         && prev.symbol == event.symbol
+                        && prev.detail == event.detail
                     {
                         prev.time = event.time;
                         prev.value = Some(prev.value.unwrap_or(1).saturating_add(1));
@@ -509,7 +595,35 @@ fn collect() -> Result<Vec<Event>, String> {
             }
         }
     }
+    let total_scanned = all_recent.len();
+    let error_scanned = all_recent.iter().filter(|e| is_priority_event(e)).count();
+    let last_error_hint = all_recent
+        .iter()
+        .rev()
+        .find(|e| is_priority_event(e))
+        .map(|e| {
+            let mut s = e.code.clone();
+            if let Some(r) = &e.reason {
+                s.push_str(" reason=");
+                s.push_str(r);
+            }
+            if let Some(d) = &e.detail {
+                s.push_str(" ");
+                s.push_str(&d.chars().take(120).collect::<String>());
+            }
+            s
+        })
+        .unwrap_or_else(|| "none".into());
     let mut events = select_priority_window(all_recent, MAX_RECENT_EVENTS);
+    let now_ts = OffsetDateTime::now_utc().unix_timestamp();
+    if valid_timestamp(now_ts) {
+        let mut snap = Event::basic(now_ts, "diag.snapshot".into());
+        snap.level = Some("info".into());
+        snap.detail = sanitize_event_detail(&format!(
+            "scanned={total_scanned} priority={error_scanned} last_err=({last_error_hint})"
+        ));
+        events.push(snap);
+    }
     let connections = existing_events(&directory.join("diagnostic-connections.json"), 4096);
     let limit = connections.len().saturating_sub(8);
     for item in connections.into_iter().skip(limit) {
@@ -526,6 +640,18 @@ fn collect() -> Result<Vec<Event>, String> {
                     | "invalid"
                     | "protocol"
                     | "rejected"
+                    | "cancelled"
+                    | "permission"
+                    | "busy"
+                    | "unsupported"
+                    | "codec"
+                    | "display"
+                    | "audio"
+                    | "service"
+                    | "nat"
+                    | "proxy"
+                    | "crash"
+                    | "not_installed"
             )
         }) else {
             continue;

@@ -11,14 +11,18 @@ import { Logger } from '../common/Logger';
 const TAG = 'DiagnosticUpload';
 const PRIMARY_ENDPOINT = 'https://47.93.41.226:8443/piulink/v1/diagnostics';
 const EVENTS_FILE = 'piulink-diagnostic-events.json';
-const MAX_STORED_EVENTS = 48;
-const MAX_PAYLOAD_BYTES = 16384;
+const MAX_STORED_EVENTS = 64;
+const MAX_PAYLOAD_BYTES = 32768;
+const MAX_DETAIL_LENGTH = 240;
 const RECEIPT_REGEX = /^[a-f0-9]{20}$/;
 const VERSION_REGEX = /^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,5}$/;
+const SYMBOL_REGEX = /^[A-Za-z_$][A-Za-z0-9_.$]{0,158}$/;
 const ALLOWED_LEVELS = new Set<string>(['debug', 'info', 'warning', 'error']);
 const ALLOWED_REASONS = new Set<string>([
   'timeout', 'dns', 'refused', 'tls', 'unreachable',
-  'rejected', 'offline', 'invalid', 'protocol', 'unknown'
+  'rejected', 'offline', 'invalid', 'protocol', 'unknown',
+  'cancelled', 'permission', 'busy', 'unsupported', 'codec',
+  'display', 'audio', 'service', 'nat', 'proxy', 'crash', 'not_installed'
 ]);
 const ALLOWED_CODES = new Set<string>([
   'app.error', 'app.event', 'app.process_unhandled', 'app.start', 'app.ui_unhandled',
@@ -27,13 +31,18 @@ const ALLOWED_CODES = new Set<string>([
   'connect.input', 'connect.stream', 'connect.ended', 'connect.auth', 'connect.frame',
   'connect.applist', 'connect.serverinfo',
   'crash.exception', 'crash.frame', 'crash.native_frame', 'crash.signal',
-  'diag.start', 'exit.anr', 'exit.crash', 'exit.memory', 'exit.native'
+  'diag.snapshot', 'diag.start', 'exit.anr', 'exit.crash', 'exit.memory', 'exit.native',
+  'p2p.connected', 'p2p.ice_failed', 'p2p.relay_fallback', 'p2p.stun_failed',
+  'pair.completed', 'pair.failed', 'pair.rejected', 'pair.started',
+  'stream.decode_failed', 'stream.encode_failed', 'stream.ended', 'stream.error',
+  'stream.first_frame', 'stream.start'
 ]);
 
 export interface DiagnosticEvent {
   time: number;
   code: string;
   symbol?: string;
+  detail?: string;
   value?: number;
   build?: string;
   reason?: string;
@@ -119,15 +128,37 @@ export class DiagnosticUpload {
     return ALLOWED_CODES.has(trimmed) ? trimmed : 'app.event';
   }
 
+  private static sanitizeDetail(raw?: string): string | undefined {
+    if (!raw) return undefined;
+    let s = raw
+      .replace(/(?:https?|piulink|rtsp|ws|wss):\/\/[^\s"'<>]+/gi, '[url]')
+      .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [redacted]')
+      .replace(/\b(password|passwd|pwd|secret|token|permit|pin|authorization|invite|apikey|api_key)\s*([:=])\s*[^\s,;"'&]+/gi, '$1$2[redacted]')
+      .replace(/(?:[A-Za-z]:[/\\]Users[/\\]|\/Users\/|\/home\/|\/data\/storage\/)[^\s"'<>]+/gi, '[path]')
+      .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g, '[ip]')
+      .replace(/\[?(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%[a-z0-9._-]+)?\]?(?::\d{1,5})?/gi, '[ip]')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!s) return undefined;
+    if (s.length > MAX_DETAIL_LENGTH) {
+      s = s.substring(0, MAX_DETAIL_LENGTH).trim();
+    }
+    return s || undefined;
+  }
+
   private static allowsReason(code: string): boolean {
-    return code.startsWith('connect.') || code === 'app.error' || code.endsWith('_failed') || code.endsWith('.failed');
+    return code.startsWith('connect.') || code.startsWith('stream.') || code.startsWith('pair.')
+      || code.startsWith('p2p.') || code === 'app.error' || code === 'diag.snapshot'
+      || code.endsWith('_failed') || code.endsWith('.failed');
   }
 
   private static isPriorityEvent(ev: DiagnosticEvent): boolean {
     if (ev.level === 'error' || ev.level === 'warning') return true;
     const c = ev.code || '';
-    return c.startsWith('connect.') || c.startsWith('crash.') || c.startsWith('exit.')
-      || c.endsWith('.error') || c.endsWith('_failed') || c.endsWith('.failed') || c.endsWith('_unhandled');
+    return c === 'diag.snapshot' || c.startsWith('connect.') || c.startsWith('crash.') || c.startsWith('exit.')
+      || c.endsWith('.error') || c.endsWith('_failed') || c.endsWith('.failed') || c.endsWith('_unhandled')
+      || c === 'pair.rejected';
   }
 
   private static trimPriorityFirst(events: DiagnosticEvent[], maxCount: number): DiagnosticEvent[] {
@@ -156,6 +187,11 @@ export class DiagnosticUpload {
       const normReason = raw.reason.trim().toLowerCase();
       ev.reason = ALLOWED_REASONS.has(normReason) ? normReason : 'unknown';
     }
+    if (raw.symbol && SYMBOL_REGEX.test(raw.symbol) && DiagnosticUpload.allowsReason(code)) {
+      ev.symbol = raw.symbol;
+    }
+    const cleanDetail = DiagnosticUpload.sanitizeDetail(raw.detail);
+    if (cleanDetail) ev.detail = cleanDetail;
     if (raw.port !== undefined && raw.port > 0 && raw.port <= 65535) ev.port = Math.floor(raw.port);
     if (raw.elapsedMs !== undefined && raw.elapsedMs >= 0 && raw.elapsedMs <= 86400000) ev.elapsedMs = Math.round(raw.elapsedMs);
     if (raw.status !== undefined && raw.status >= 100 && raw.status <= 599) ev.status = Math.floor(raw.status);
@@ -192,7 +228,9 @@ export class DiagnosticUpload {
     port?: number,
     elapsedMs?: number,
     status?: number,
-    filesDir?: string
+    filesDir?: string,
+    detail?: string,
+    symbol?: string
   ): void {
     const dir = filesDir || DiagnosticUpload.filesDir;
     if (!dir) return;
@@ -203,7 +241,9 @@ export class DiagnosticUpload {
       reason: reason,
       port: port,
       elapsedMs: elapsedMs,
-      status: status
+      status: status,
+      detail: detail,
+      symbol: symbol
     });
 
     const list = DiagnosticUpload.loadEvents(dir);
@@ -218,6 +258,8 @@ export class DiagnosticUpload {
     elapsedMs?: number,
     filesDir?: string
   ): void {
+    const rawMsg = typeof err === 'string' ? err : (err.message || err.name || '');
+    const sym = typeof err === 'string' ? undefined : (err.name && SYMBOL_REGEX.test(err.name) ? err.name : undefined);
     DiagnosticUpload.recordEvent(
       `connect.${stage}`,
       'error',
@@ -225,13 +267,30 @@ export class DiagnosticUpload {
       port,
       elapsedMs,
       undefined,
-      filesDir
+      filesDir,
+      rawMsg,
+      sym
     );
   }
 
   private static buildBoundedBody(platform: string, version: string, events: DiagnosticEvent[]): string {
     const normVersion = DiagnosticUpload.normalizeVersion(version);
     const sanitized = events.map((e) => DiagnosticUpload.sanitizeEvent(e));
+    let priorityCount = 0;
+    let lastErr = 'none';
+    for (let i = 0; i < sanitized.length; i++) {
+      const e = sanitized[i];
+      if (DiagnosticUpload.isPriorityEvent(e) && e.code !== 'diag.snapshot') {
+        priorityCount++;
+        lastErr = `${e.code}${e.reason ? ' reason=' + e.reason : ''}${e.detail ? ' ' + e.detail.substring(0, 100) : ''}`;
+      }
+    }
+    sanitized.push(DiagnosticUpload.sanitizeEvent({
+      time: Math.floor(Date.now() / 1000),
+      code: 'diag.snapshot',
+      level: 'info',
+      detail: `events=${sanitized.length} priority=${priorityCount} last_err=(${lastErr})`
+    }));
     const trimmed = DiagnosticUpload.trimPriorityFirst(sanitized, MAX_STORED_EVENTS);
     while (trimmed.length > 1) {
       const candidate = JSON.stringify({
@@ -311,7 +370,8 @@ export class DiagnosticUpload {
       structured.push({
         time: nowSec,
         code: code,
-        level: isErr ? 'error' : 'info'
+        level: isErr ? 'error' : 'info',
+        detail: code === 'app.event' ? raw : undefined
       });
     }
     if (structured.length === 0) {

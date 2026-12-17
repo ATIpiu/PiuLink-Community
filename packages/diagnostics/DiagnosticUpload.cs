@@ -19,6 +19,8 @@ internal static class DiagnosticUpload
     private const long MinValidTimestamp = 946684800;
     private const long MaxValidTimestamp = 4102444800;
     private const int MaxEvents = 96;
+    private const int MaxPayloadBytes = 32768;
+    private const int MaxDetailLength = 240;
     private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
         { Timeout = TimeSpan.FromSeconds(18) };
     private static readonly HttpClient DirectHttp = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false })
@@ -35,7 +37,7 @@ internal static class DiagnosticUpload
     private static readonly string Version = typeof(DiagnosticUpload).Assembly.GetName().Version?.ToString(3) is { } v
         && Regex.IsMatch(v, @"^\d{1,4}\.\d{1,4}\.\d{1,5}$") ? v : "0.0.0";
     private sealed record Event(long Time, string Code, string? Level = null, string? Symbol = null, int? Value = null, string? Build = null, string? Reason = null,
-        int? Port = null, int? ElapsedMs = null, int? Status = null);
+        int? Port = null, int? ElapsedMs = null, int? Status = null, string? Detail = null);
 
     private static string? NormalizeLevel(string? raw) => raw?.Trim().ToLowerInvariant() switch {
         "debug" or "dbg" => "debug",
@@ -47,6 +49,7 @@ internal static class DiagnosticUpload
 
     private static bool IsPriorityEvent(Event e) =>
         e.Level is "error" or "warning"
+        || e.Code == "diag.snapshot"
         || e.Code.StartsWith("connect.", StringComparison.Ordinal)
         || e.Code.StartsWith("crash.", StringComparison.Ordinal)
         || e.Code.StartsWith("exit.", StringComparison.Ordinal)
@@ -54,7 +57,18 @@ internal static class DiagnosticUpload
         || e.Code.EndsWith("_failed", StringComparison.Ordinal)
         || e.Code.EndsWith(".failed", StringComparison.Ordinal)
         || e.Code.EndsWith("_unhandled", StringComparison.Ordinal)
-        || e.Code == "legacy.severe";
+        || e.Code == "legacy.severe"
+        || e.Code == "legacy.error";
+
+    private static string? SanitizeDetail(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var clean = SanitizeDescription(raw);
+        clean = Regex.Replace(clean, @"\s+", " ").Trim();
+        clean = new string(clean.Where(c => !char.IsControl(c)).ToArray());
+        if (clean.Length == 0) return null;
+        return SafeTruncate(clean, MaxDetailLength);
+    }
 
     private static void TrimToLimitPriorityFirst(List<Event> events, int maxCount)
     {
@@ -144,9 +158,11 @@ internal static class DiagnosticUpload
                 var rows = SavedConnections(file);
                 long time = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 var last = rows.LastOrDefault();
+                string? sym = error?.GetType().Name is { } errName && Symbol.IsMatch(errName) ? errName : null;
+                string? detail = SanitizeDetail(error?.Message);
                 if (last?.Code == code && last.Reason == reason && last.Value == value && last.Port == port &&
-                    last.Status == status && time - last.Time is >= 0 and < 60) return;
-                rows.Add(new(time, code, Value: value, Reason: reason, Port: port, ElapsedMs: elapsedMs, Status: status));
+                    last.Status == status && last.Detail == detail && time - last.Time is >= 0 and < 60) return;
+                rows.Add(new(time, code, Level: "error", Symbol: sym, Value: value, Reason: reason, Port: port, ElapsedMs: elapsedMs, Status: status, Detail: detail));
                 var pending = file + "." + Environment.ProcessId + ".tmp";
                 File.WriteAllText(pending, JsonSerializer.Serialize(rows.TakeLast(8), Json));
                 File.Move(pending, file, true);
@@ -156,20 +172,25 @@ internal static class DiagnosticUpload
 
     private static bool IsConnectionReason(string? reason) =>
         reason is "timeout" or "tls" or "dns" or "refused" or "offline" or "unreachable"
-            or "unknown" or "invalid" or "protocol" or "rejected";
+            or "unknown" or "invalid" or "protocol" or "rejected"
+            or "cancelled" or "permission" or "busy" or "unsupported" or "codec"
+            or "display" or "audio" or "service" or "nat" or "proxy" or "crash" or "not_installed";
 
     private static List<Event> SavedConnections(string file)
     {
         var info = new FileInfo(file);
-        if (!info.Exists || info.LinkTarget != null || info.Length > 4096) return [];
+        if (!info.Exists || info.LinkTarget != null || info.Length > 8192) return [];
         try {
             var stored = JsonSerializer.Deserialize<List<Event>>(File.ReadAllText(file), Json) ?? [];
             return stored.Where(e => e?.Code != null && e.Code.StartsWith("connect.", StringComparison.Ordinal) && Codes.Value.Contains(e.Code)
                 && IsValidTimestamp(e.Time) && IsConnectionReason(e.Reason))
-                .TakeLast(8).Select(e => new Event(e.Time, e.Code, Value: e.Value, Reason: e.Reason,
+                .TakeLast(8).Select(e => new Event(e.Time, e.Code, Level: "error",
+                    Symbol: e.Symbol != null && Symbol.IsMatch(e.Symbol) ? e.Symbol : null,
+                    Value: e.Value, Reason: e.Reason,
                     Port: e.Port is > 0 and <= 65535 ? e.Port : null,
                     ElapsedMs: e.ElapsedMs is >= 0 and <= 86400000 ? e.ElapsedMs : null,
-                    Status: e.Status is >= 100 and <= 599 ? e.Status : null)).ToList();
+                    Status: e.Status is >= 100 and <= 599 ? e.Status : null,
+                    Detail: SanitizeDetail(e.Detail))).ToList();
         } catch (JsonException) { return []; }
     }
 
@@ -190,7 +211,9 @@ internal static class DiagnosticUpload
                        message.Contains(" failed", StringComparison.OrdinalIgnoreCase) ||
                        message.Contains("timed out", StringComparison.OrdinalIgnoreCase) ? "app.error" : null;
             long unix = stamp.ToUnixTimeSeconds();
-            return code == null || !IsValidTimestamp(unix) ? null : new(unix, code, Level: code == "app.start" ? "info" : "error");
+            if (code == null || !IsValidTimestamp(unix)) return null;
+            string? detail = code == "app.start" ? null : SanitizeDetail(message);
+            return new(unix, code, Level: code == "app.start" ? "info" : "error", Detail: detail);
         }
         try {
             using var doc = JsonDocument.Parse(line);
@@ -200,10 +223,33 @@ internal static class DiagnosticUpload
                 !root.TryGetProperty("event", out var id) || id.ValueKind != JsonValueKind.String) return null;
             long unix = date.ToUnixTimeSeconds();
             if (!IsValidTimestamp(unix)) return null;
-            var code = id.GetString()!;
+            var rawCode = id.GetString()!;
+            var code = Codes.Value.Contains(rawCode) ? rawCode : "app.event";
             string? level = root.TryGetProperty("level", out var lvl) && lvl.ValueKind == JsonValueKind.String
                 ? NormalizeLevel(lvl.GetString()) : null;
-            return new(unix, Codes.Value.Contains(code) ? code : "app.event", Level: level);
+            string? sym = null;
+            var detailParts = new List<string>();
+            if (root.TryGetProperty("module", out var mod) && mod.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(mod.GetString()))
+                detailParts.Add("[" + mod.GetString()!.Trim() + "]");
+            if (root.TryGetProperty("message", out var msg) && msg.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(msg.GetString()))
+                detailParts.Add(msg.GetString()!.Trim());
+            if (root.TryGetProperty("exception", out var exc) && exc.ValueKind == JsonValueKind.Object) {
+                if (exc.TryGetProperty("type", out var excType) && excType.ValueKind == JsonValueKind.String) {
+                    var typeName = excType.GetString();
+                    if (!string.IsNullOrEmpty(typeName) && Symbol.IsMatch(typeName)) sym = typeName;
+                }
+                if (exc.TryGetProperty("message", out var excMsg) && excMsg.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(excMsg.GetString()))
+                    detailParts.Add("ex=" + excMsg.GetString()!.Trim());
+            }
+            bool includeDetail = level is "error" or "warning" || code != "legacy.message";
+            string? detail = includeDetail && detailParts.Count > 0 ? SanitizeDetail(string.Join(" ", detailParts)) : null;
+            bool allowSym = sym != null && (code is "crash.frame" or "crash.exception" or "app.error" or "web.error" or "legacy.error" or "legacy.severe" or "legacy.warning" or "diag.snapshot"
+                || code.StartsWith("connect.", StringComparison.Ordinal) || code.StartsWith("stream.", StringComparison.Ordinal)
+                || code.StartsWith("pair.", StringComparison.Ordinal) || code.StartsWith("p2p.", StringComparison.Ordinal)
+                || code.StartsWith("host.", StringComparison.Ordinal) || code.StartsWith("engine.", StringComparison.Ordinal)
+                || code.StartsWith("display.", StringComparison.Ordinal) || code.EndsWith("_failed", StringComparison.Ordinal)
+                || code.EndsWith(".failed", StringComparison.Ordinal));
+            return new(unix, code, Level: level, Symbol: allowSym ? sym : null, Detail: detail);
         } catch (JsonException) { return null; }
     }
 
@@ -227,8 +273,22 @@ internal static class DiagnosticUpload
                 recent.Add(item);
             }
         }
+        if (platform.EndsWith("-host", StringComparison.Ordinal)) {
+            CollectStreamHostErrors(recent);
+        }
+        int totalScanned = recent.Count;
+        int priorityScanned = recent.Count(IsPriorityEvent);
+        var lastPriority = recent.LastOrDefault(IsPriorityEvent);
+        string lastErrSummary = lastPriority is null
+            ? "none"
+            : $"{lastPriority.Code}{(lastPriority.Reason != null ? " reason=" + lastPriority.Reason : "")}{(lastPriority.Detail != null ? " " + SafeTruncate(lastPriority.Detail, 120) : "")}";
         TrimToLimitPriorityFirst(recent, 48);
         var events = recent;
+        long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (IsValidTimestamp(nowUnix)) {
+            events.Add(new Event(nowUnix, "diag.snapshot", Level: "info",
+                Detail: SanitizeDetail($"scanned={totalScanned} priority={priorityScanned} last_err=({lastErrSummary})")));
+        }
         events.AddRange(SavedConnections(Path.Combine(directory, Connections)));
         var crash = new FileInfo(Path.Combine(directory, CrashName));
         if (crash.Exists && crash.LinkTarget == null && crash.Length <= 24000) {
@@ -243,6 +303,41 @@ internal static class DiagnosticUpload
             } catch (JsonException) { /* Keep other valid events when crash data is incomplete. */ }
         }
         return events;
+    }
+
+    private static void CollectStreamHostErrors(List<Event> target)
+    {
+        var logFile = new FileInfo(Path.Combine(directory, "stream-host.log"));
+        if (!logFile.Exists || logFile.LinkTarget != null || logFile.Length == 0) return;
+        try {
+            using var data = new FileStream(logFile.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var tail = new byte[(int)Math.Min(32768L, data.Length)];
+            var start = data.Length - tail.Length;
+            data.Position = start;
+            int length = data.ReadAtLeast(tail, tail.Length, throwOnEndOfStream: false);
+            var extracted = new List<Event>();
+            long fallbackNow = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            foreach (var rawLine in Encoding.UTF8.GetString(tail, 0, length).Split('\n').Skip(start > 0 ? 1 : 0)) {
+                var line = rawLine.Trim();
+                if (line.Length == 0) continue;
+                bool isErr = line.Contains("ERROR", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("PANIC", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("FATAL", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("failed", StringComparison.OrdinalIgnoreCase);
+                bool isWarn = !isErr && line.Contains("WARN", StringComparison.OrdinalIgnoreCase);
+                if (!isErr && !isWarn) continue;
+                long ts = fallbackNow;
+                var spaceIdx = line.IndexOf(' ');
+                if (spaceIdx > 8 && DateTimeOffset.TryParse(line[..spaceIdx], out var parsed)) {
+                    var unix = parsed.ToUnixTimeSeconds();
+                    if (IsValidTimestamp(unix)) ts = unix;
+                }
+                var detail = SanitizeDetail("[stream-host] " + line);
+                if (detail == null) continue;
+                extracted.Add(new Event(ts, isErr ? "legacy.error" : "legacy.warning", Level: isErr ? "error" : "warning", Detail: detail));
+            }
+            target.AddRange(extracted.TakeLast(12));
+        } catch { /* Best-effort stream-host log extraction only. */ }
     }
 
     internal const int MaxDescriptionLength = 500;
@@ -321,7 +416,7 @@ internal static class DiagnosticUpload
         var events = (await Task.Run(Collect).ConfigureAwait(false)).ToList();
         TrimToLimitPriorityFirst(events, MaxEvents);
         var payloadObj = new { schema = 1, platform, version = Version, description = finalDescription, events };
-        while (events.Count > 1 && JsonSerializer.SerializeToUtf8Bytes(payloadObj, Json).Length > 16384) {
+        while (events.Count > 1 && JsonSerializer.SerializeToUtf8Bytes(payloadObj, Json).Length > MaxPayloadBytes) {
             int dropIdx = events.FindIndex(e => !IsPriorityEvent(e));
             events.RemoveAt(dropIdx >= 0 ? dropIdx : 0);
         }
@@ -369,7 +464,7 @@ internal static class DiagnosticUpload
     {
         if (report.GetProperty("events").GetArrayLength() == 0) throw new InvalidOperationException("没有可上传的诊断记录。");
         var payload = JsonSerializer.SerializeToUtf8Bytes(report, Json);
-        if (payload.Length > 16384) throw new IOException("摘要超出上传大小限制。");
+        if (payload.Length > MaxPayloadBytes) throw new IOException("摘要超出上传大小限制。");
         using var response = await PostWithFallbackAsync(payload, http).ConfigureAwait(false);
         int status = (int)response.StatusCode;
         if (status == 429) throw new IOException("提交过于频繁，请稍后重试。");
