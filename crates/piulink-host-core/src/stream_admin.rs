@@ -166,8 +166,19 @@ fn read_stream_admin_credentials() -> Option<(String, String)> {
     None
 }
 
+fn prelogin_admin_credentials() -> Option<(String, String)> {
+    if std::env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_none() {
+        return None;
+    }
+    let token = std::env::var("PIULINK_PRELOGIN_ADMIN_TOKEN").ok()?;
+    if token.len() < 32 {
+        return None;
+    }
+    Some(("piulink-prelogin".to_string(), token))
+}
+
 fn auth_header_from_credentials() -> Result<String> {
-    let Some((user, pass)) = read_stream_admin_credentials() else {
+    let Some((user, pass)) = prelogin_admin_credentials().or_else(read_stream_admin_credentials) else {
         anyhow::bail!("Stream host admin credentials not found in Windows Credential Manager.");
     };
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
@@ -291,11 +302,7 @@ pub fn enroll_stream_client(
     peer_cert_der: &[u8],
     peer_fp_upper: &str,
 ) -> Result<()> {
-    let Some((user, pass)) = read_stream_admin_credentials() else {
-        bail!("Stream host admin credentials not found in Windows Credential Manager.");
-    };
-    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-    let auth_header = format!("Basic {basic}");
+    let auth_header = auth_header_from_credentials()?;
     let cert_pem = der_to_pem_certificate(peer_cert_der);
     let owner_lower = peer_fp_upper.to_ascii_lowercase();
 
@@ -320,11 +327,7 @@ pub fn arm_stream_launch(
     peer_fp_upper: &str,
     peer_ip: IpAddr,
 ) -> Result<()> {
-    let Some((user, pass)) = read_stream_admin_credentials() else {
-        bail!("Stream host admin credentials not found in Windows Credential Manager.");
-    };
-    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-    let auth_header = format!("Basic {basic}");
+    let auth_header = auth_header_from_credentials()?;
     post_admin_json(
         STREAM_ADMIN_PORT,
         expected_spki_upper,
@@ -346,11 +349,7 @@ pub fn notify_stream_prepared(
     peer_fp_upper: &str,
     output_name: Option<&str>,
 ) -> Result<()> {
-    let Some((user, pass)) = read_stream_admin_credentials() else {
-        bail!("Stream host admin credentials not found in Windows Credential Manager.");
-    };
-    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-    let auth_header = format!("Basic {basic}");
+    let auth_header = auth_header_from_credentials()?;
     let mut body = serde_json::json!({
         "requestId": request_id.to_ascii_lowercase(),
         "owner": peer_fp_upper.to_ascii_lowercase(),
@@ -376,11 +375,7 @@ pub fn abort_stream_prepared(
     request_id: &str,
     peer_fp_upper: &str,
 ) -> Result<()> {
-    let Some((user, pass)) = read_stream_admin_credentials() else {
-        bail!("Stream host admin credentials not found in Windows Credential Manager.");
-    };
-    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-    let auth_header = format!("Basic {basic}");
+    let auth_header = auth_header_from_credentials()?;
     post_admin_json(
         STREAM_ADMIN_PORT,
         expected_spki_upper,
@@ -509,11 +504,20 @@ pub struct StreamAdminDisplay {
 pub struct StreamHostState {
     pub active_streams: u32,
     pub current_application_id: u32,
+    pub launch_pending: bool,
+    pub display_prepared: bool,
+    pub busy: bool,
     pub live_video_resize: bool,
     pub live_video_frame_rate: bool,
     pub per_session_capture_output: bool,
     pub live_display_inventory: bool,
     pub displays: Vec<StreamAdminDisplay>,
+}
+
+impl StreamHostState {
+    pub fn is_busy(&self) -> bool {
+        self.active_streams > 0 || self.launch_pending || self.display_prepared || self.busy
+    }
 }
 
 fn parse_stream_host_state(val: &serde_json::Value) -> StreamHostState {
@@ -560,15 +564,32 @@ fn parse_stream_host_state(val: &serde_json::Value) -> StreamHostState {
         })
         .unwrap_or_default();
 
+    let active_streams = val
+        .get("activeStreams")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let launch_pending = val
+        .get("launchPending")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let display_prepared = val
+        .get("displayPrepared")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let busy = val
+        .get("busy")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(active_streams > 0 || launch_pending || display_prepared);
+
     StreamHostState {
-        active_streams: val
-            .get("activeStreams")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32,
+        active_streams,
         current_application_id: val
             .get("currentApplicationId")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32,
+        launch_pending,
+        display_prepared,
+        busy,
         live_video_resize: val
             .get("liveVideoResize")
             .and_then(|v| v.as_bool())
@@ -900,10 +921,30 @@ mod tests {
         let (req_line, _) = handle.join().unwrap();
         assert_eq!(req_line, "GET /api/piulink/state HTTP/1.1");
         assert_eq!(state.active_streams, 1);
+        assert!(state.is_busy());
         assert!(state.live_video_resize);
         assert_eq!(state.displays.len(), 1);
         assert!(state.displays[0].is_primary);
         assert_eq!(state.displays[0].display_name, "\\\\.\\DISPLAY1");
+
+        let (port_pending, spki_pending, handle_pending) = spawn_mock_admin(
+            200,
+            serde_json::json!({
+                "activeStreams": 0,
+                "currentApplicationId": 0,
+                "launchPending": true,
+                "displayPrepared": true,
+                "busy": true
+            }),
+        );
+        let pending_state =
+            get_stream_state_at(port_pending, Some(&spki_pending), "Basic dGVzdDp0ZXN0").unwrap();
+        let _ = handle_pending.join().unwrap();
+        assert_eq!(pending_state.active_streams, 0);
+        assert!(pending_state.launch_pending);
+        assert!(pending_state.display_prepared);
+        assert!(pending_state.busy);
+        assert!(pending_state.is_busy());
     }
 
     #[test]

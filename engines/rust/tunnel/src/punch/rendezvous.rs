@@ -307,16 +307,12 @@ pub async fn rendezvous_v3_with_deps(
                     .await;
                 });
             } else {
-                let fail_reason = if err.starts_with("direct punch v3 timed out") {
-                    "timeout"
-                } else {
-                    "error"
-                };
+                let (fail_reason, fail_detail) = classify_and_sanitize_fail_detail(&err);
                 let report = build_report(
                     "failed",
                     None,
                     Some(fail_reason.to_owned()),
-                    Some(err.clone()),
+                    Some(fail_detail),
                 );
                 let _ = tokio::time::timeout(
                     Duration::from_millis(1500),
@@ -450,6 +446,187 @@ pub(super) fn path_bonus(kind: Option<CandidateKind>, peer: SocketAddr) -> i32 {
                 100
             }
         }
+    }
+}
+
+const MAX_FAIL_DETAIL_CHARS: usize = 160;
+
+fn classify_and_sanitize_fail_detail(err: &str) -> (&'static str, String) {
+    let reason = if err.starts_with("direct punch v3 timed out") {
+        "timeout"
+    } else if err == "cancelled" {
+        "cancelled"
+    } else if err.contains("no direct UDP candidates") {
+        "no_candidates"
+    } else if err.contains("socket") || err.contains("TTL") {
+        "socket_error"
+    } else if err.contains("signal") {
+        "signal_error"
+    } else {
+        "error"
+    };
+    (reason, sanitize_fail_detail(err))
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "token"
+            | "ticket"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "proof"
+            | "signature"
+            | "sig"
+            | "wrapped"
+            | "key"
+            | "auth"
+            | "authorization"
+            | "cookie"
+    )
+}
+
+fn looks_like_ip_or_socket(s: &str) -> bool {
+    if s.parse::<SocketAddr>().is_ok() || s.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        let base = inner.split('%').next().unwrap_or(inner);
+        if base.parse::<std::net::Ipv6Addr>().is_ok() {
+            return true;
+        }
+    }
+    if let Some(bracket_end) = s.find("]:") {
+        if let Some(inner) = s[..bracket_end].strip_prefix('[') {
+            let base = inner.split('%').next().unwrap_or(inner);
+            let port = &s[bracket_end + 2..];
+            if base.parse::<std::net::Ipv6Addr>().is_ok() && port.parse::<u16>().is_ok() {
+                return true;
+            }
+        }
+    }
+    if let Some((base, _zone)) = s.split_once('%') {
+        if base.parse::<std::net::Ipv6Addr>().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_long_token(s: &str) -> bool {
+    s.len() >= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'='))
+}
+
+fn redact_value_token(tok: &str) -> String {
+    let lead_trim = |c: char| matches!(c, '(' | '{' | '\'' | '"' | '<');
+    let trail_trim = |c: char| matches!(c, ')' | '}' | ',' | ';' | '.' | '\'' | '"' | '>');
+
+    let start = tok.find(|c| !lead_trim(c)).unwrap_or(tok.len());
+    let rest = &tok[start..];
+    let end_rel = rest
+        .rfind(|c| !trail_trim(c))
+        .map(|i| i + rest[i..].chars().next().map_or(0, char::len_utf8))
+        .unwrap_or(0);
+    let prefix = &tok[..start];
+    let core = &rest[..end_rel];
+    let suffix = &rest[end_rel..];
+
+    if core.is_empty() {
+        return tok.to_owned();
+    }
+    if looks_like_ip_or_socket(core) {
+        return format!("{prefix}<ip>{suffix}");
+    }
+    if looks_like_long_token(core) {
+        return format!("{prefix}<redacted>{suffix}");
+    }
+    tok.to_owned()
+}
+
+fn sanitize_fail_detail(raw: &str) -> String {
+    let mut normalized = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch == '\r' || ch == '\n' || ch == '\t' || ch.is_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else if !ch.is_control() {
+            normalized.push(ch);
+            prev_space = false;
+        }
+    }
+    let normalized = normalized.trim();
+    if normalized.is_empty() {
+        return String::new();
+    }
+
+    let mut out_words = Vec::new();
+    let mut redact_next = false;
+    for word in normalized.split(' ') {
+        if redact_next {
+            out_words.push("<redacted>".to_owned());
+            redact_next = false;
+            continue;
+        }
+        if word.eq_ignore_ascii_case("bearer") {
+            out_words.push(word.to_owned());
+            redact_next = true;
+            continue;
+        }
+        if let Some((lhs, rhs)) = word.split_once('=') {
+            let clean_key = lhs.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            if is_sensitive_key(clean_key) {
+                let trail = rhs
+                    .rfind(|c: char| !matches!(c, ')' | '}' | ',' | ';' | '.' | '\'' | '"' | '>'))
+                    .map(|i| &rhs[i + rhs[i..].chars().next().map_or(0, char::len_utf8)..])
+                    .unwrap_or("");
+                out_words.push(format!("{lhs}=<redacted>{trail}"));
+                continue;
+            }
+            out_words.push(format!("{lhs}={}", redact_value_token(rhs)));
+            continue;
+        }
+        out_words.push(redact_value_token(word));
+    }
+
+    let joined = out_words.join(" ");
+    joined.chars().take(MAX_FAIL_DETAIL_CHARS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_fail_detail_redacts_ips_control_chars_and_tokens() {
+        let raw = "dial 203.0.113.42:51820\r\npeer=[2001:db8::1]:443\x07 ipv6 2001:db8:abcd::56 token=supersecret123 Bearer eyJhbGciOiJIUzI1NiJ9";
+        let (reason, detail) = classify_and_sanitize_fail_detail(raw);
+        assert_eq!(reason, "error");
+        assert!(!detail.contains("203.0.113.42"), "IPv4 leaked: {detail}");
+        assert!(!detail.contains("2001:db8"), "IPv6 leaked: {detail}");
+        assert!(!detail.contains('\n') && !detail.contains('\r') && !detail.contains('\x07'));
+        assert!(!detail.contains("supersecret123"), "token leaked: {detail}");
+        assert!(!detail.contains("eyJhbGciOiJIUzI1NiJ9"), "bearer leaked: {detail}");
+        assert!(detail.contains("<ip>"));
+        assert!(detail.contains("token=<redacted>"));
+        assert!(detail.contains("Bearer <redacted>"));
+    }
+
+    #[test]
+    fn sanitize_fail_detail_preserves_timeout_summary_and_truncates_utf8() {
+        let timeout_msg = "direct punch v3 timed out (local=SymHard, remote=Some(SymHard), stage=2, remote_delta=Some(0), remote_cands=3, rx_packets=0)";
+        let (reason, detail) = classify_and_sanitize_fail_detail(timeout_msg);
+        assert_eq!(reason, "timeout");
+        assert_eq!(detail, timeout_msg);
+
+        let long_cn = "打洞失败".repeat(60);
+        let (_, truncated) = classify_and_sanitize_fail_detail(&long_cn);
+        assert_eq!(truncated.chars().count(), MAX_FAIL_DETAIL_CHARS);
     }
 }
 

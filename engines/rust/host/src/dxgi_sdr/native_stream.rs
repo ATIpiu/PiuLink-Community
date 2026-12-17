@@ -19,11 +19,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use windows::core::Interface;
 use windows::Win32::Graphics::{
     Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
     Direct3D11::*,
     Dxgi::Common::*,
-    Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_OUTPUT_DESC},
+    Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, DXGI_OUTPUT_DESC},
     Gdi::HMONITOR,
 };
 
@@ -651,6 +652,19 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
         _ => anyhow::bail!("missing native capture frame"),
     };
     let device = unsafe { first.GetDevice()? };
+    if use_amf {
+        if let Ok(dxgi_device) = device.cast::<IDXGIDevice>() {
+            if let Ok(adapter) = unsafe { dxgi_device.GetAdapter() } {
+                if let Ok(desc) = unsafe { adapter.GetDesc() } {
+                    ensure!(
+                        desc.VendorId == 0x1002,
+                        "native AMF requires an AMD capture adapter (captured display is on vendor 0x{:04x})",
+                        desc.VendorId
+                    );
+                }
+            }
+        }
+    }
     let (format, rows) = surface_format(main10, chroma444);
     let mut surface = None;
     unsafe {

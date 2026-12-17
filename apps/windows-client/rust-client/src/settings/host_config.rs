@@ -271,7 +271,7 @@ pub(crate) fn parse_host_engine_config(content: &str) -> HostEngineConfig {
             }
             "ping_timeout" => {
                 if let Ok(v) = value.parse::<i32>() {
-                    if v >= -1 {
+                    if v == -1 || v >= 1 {
                         cfg.ping_timeout = v;
                     }
                 }
@@ -289,7 +289,7 @@ fn host_engine_managed_entries(cfg: &HostEngineConfig) -> Vec<(&'static str, Opt
         (!cleaned.is_empty()).then_some(cleaned)
     };
     let fec = cfg.fec_percentage.clamp(1, 255);
-    let ping = cfg.ping_timeout.max(-1);
+    let ping = if cfg.ping_timeout <= 0 { -1 } else { cfg.ping_timeout };
     vec![
         ("capture", normalize_allowed_option(&cfg.capture, ALLOWED_CAPTURE)),
         ("encoder", normalize_allowed_option(&cfg.encoder, ALLOWED_ENCODER)),

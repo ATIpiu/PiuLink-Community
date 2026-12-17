@@ -29,9 +29,13 @@ jobs:
           for attempt in 1 2 3 4; do
             git fetch origin main
             git reset --hard origin/main
-            python3 tools/update-release-catalog.py "$TAG"
+            python3 tools/update-release-catalog.py --require-signature "$TAG"
             git add -- updates
             if git diff --cached --quiet; then exit 0; fi
+            # Verify the exact staged Git blob bytes match the signature before committing.
+            git show :updates/channels.json > /tmp/staged-channels.json
+            git show :updates/channels.json.sig > /tmp/staged-channels.json.sig
+            cargo run --release --manifest-path updates/builder/Cargo.toml -- verify /tmp/staged-channels.json /tmp/staged-channels.json.sig
             git commit -m "Index verified release assets for $TAG"
             if git push origin HEAD:main; then exit 0; fi
           done

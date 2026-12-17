@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 type auditCapture struct {
@@ -548,5 +549,185 @@ func TestPunchStatsSummaryAggregationAndFlush(t *testing.T) {
 	}
 	if len(statsLines) != 1 {
 		t.Fatalf("expected 1 stats callback line, got %d", len(statsLines))
+	}
+}
+
+func TestPunchAuditConflictAndPeerOutcomeCombinations(t *testing.T) {
+	now := time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)
+	cap := &auditCapture{}
+	var statsLines []string
+	logger := cap.logger(false, "", 0, func() time.Time { return now })
+	logger.statsInterval = 5 * time.Minute
+	logger.emitStatsLog = func(line string) {
+		statsLines = append(statsLines, line)
+	}
+	s, d, owner, hostID, room, cert := setupPunchTestEnv(t, &now, logger)
+
+	// 1. Client ok + Host fail -> conflict (not dropped, counted as failed, not ok)
+	id1 := strings.Repeat("a", 32)
+	c1 := openTestCall(t, s, d, room, cert, id1, "203.0.113.10", now)
+	h1 := pollHostTicket(t, s, d, owner, hostID, cert, "198.51.100.10")
+	sendV3Signal(t, s, d, c1, id1, "203.0.113.10", makeEnvelopePayload(t, "punch_report", 1, "P1", map[string]any{
+		"outcome": "connected", "stage": 0, "durationMs": 150, "winPath": "srflx_v4", "localNat": "cone",
+	}))
+	sendV3Signal(t, s, d, h1, id1, "198.51.100.10", makeEnvelopePayload(t, "punch_report", 1, "P2", map[string]any{
+		"outcome": "failed", "stage": 1, "durationMs": 4000, "failReason": "timeout", "failDetail": "host timed out", "localNat": "sym_hard",
+	}))
+
+	// 2. Host ok + Client fail -> conflict (reverse role order)
+	id2 := strings.Repeat("b", 32)
+	c2 := openTestCall(t, s, d, room, cert, id2, "203.0.113.11", now)
+	h2 := pollHostTicket(t, s, d, owner, hostID, cert, "198.51.100.11")
+	sendV3Signal(t, s, d, h2, id2, "198.51.100.11", makeEnvelopePayload(t, "punch_report", 1, "P1", map[string]any{
+		"outcome": "connected", "stage": 2, "durationMs": 220, "winPath": "birthday", "localNat": "cone",
+	}))
+	sendV3Signal(t, s, d, c2, id2, "203.0.113.11", makeEnvelopePayload(t, "punch_report", 1, "P2", map[string]any{
+		"outcome": "failed", "stage": 2, "durationMs": 5000, "failReason": "sym_hard_timeout", "failDetail": "client timed out", "localNat": "sym_hard",
+	}))
+
+	// 3. Both fail -> failed (not dropped)
+	id3 := strings.Repeat("c", 32)
+	c3 := openTestCall(t, s, d, room, cert, id3, "203.0.113.12", now)
+	h3 := pollHostTicket(t, s, d, owner, hostID, cert, "198.51.100.12")
+	sendV3Signal(t, s, d, c3, id3, "203.0.113.12", makeEnvelopePayload(t, "punch_report", 1, "P1", map[string]any{
+		"outcome": "failed", "stage": 2, "failReason": "timeout", "localNat": "sym_hard",
+	}))
+	sendV3Signal(t, s, d, h3, id3, "198.51.100.12", makeEnvelopePayload(t, "punch_report", 1, "P2", map[string]any{
+		"outcome": "failed", "stage": 2, "failReason": "timeout", "localNat": "sym_hard",
+	}))
+
+	// 4. Both cancel -> cancelled (dropped from audit, counted as cancelled)
+	id4 := strings.Repeat("d", 32)
+	c4 := openTestCall(t, s, d, room, cert, id4, "203.0.113.13", now)
+	h4 := pollHostTicket(t, s, d, owner, hostID, cert, "198.51.100.13")
+	sendV3Signal(t, s, d, c4, id4, "203.0.113.13", makeEnvelopePayload(t, "punch_report", 1, "P1", map[string]any{
+		"outcome": "cancelled", "failReason": "cancelled",
+	}))
+	sendV3Signal(t, s, d, h4, id4, "198.51.100.13", makeEnvelopePayload(t, "punch_report", 1, "P2", map[string]any{
+		"outcome": "cancelled", "failReason": "cancelled",
+	}))
+
+	// 5. Single-peer report (only host reports success) -> flushed after grace, dropped from audit, counted as OK
+	id5 := strings.Repeat("e", 32)
+	_ = openTestCall(t, s, d, room, cert, id5, "203.0.113.14", now)
+	h5 := pollHostTicket(t, s, d, owner, hostID, cert, "198.51.100.14")
+	sendV3Signal(t, s, d, h5, id5, "198.51.100.14", makeEnvelopePayload(t, "punch_report", 1, "P1", map[string]any{
+		"outcome": "connected", "stage": 0, "winPath": "lan_v4", "localNat": "cone",
+	}))
+
+	now = now.Add(punchReportGrace + time.Second)
+	s.PruneExpired(now)
+
+	recs, _ := cap.snapshot()
+	if len(recs) != 3 {
+		t.Fatalf("expected 3 emitted audit records (2 conflicts + 1 both-failed), got %d: %+v", len(recs), recs)
+	}
+	byID := map[string]punchAuditRecord{}
+	for _, r := range recs {
+		byID[r.CallID] = r
+	}
+
+	r1 := byID[id1[:12]]
+	if r1.Outcome != "conflict" || r1.Reason != "timeout" || r1.WinPath != "srflx_v4" {
+		t.Fatalf("client-ok/host-fail conflict mismatch: %+v", r1)
+	}
+	if r1.Client.Outcome != "connected" || r1.Host.Outcome != "failed" || r1.Host.Reason != "timeout" {
+		t.Fatalf("client-ok/host-fail peer outcomes not preserved: client=%+v host=%+v", r1.Client, r1.Host)
+	}
+
+	r2 := byID[id2[:12]]
+	if r2.Outcome != "conflict" || r2.Reason != "sym_hard_timeout" || r2.WinPath != "birthday" {
+		t.Fatalf("host-ok/client-fail conflict mismatch: %+v", r2)
+	}
+	if r2.Host.Outcome != "connected" || r2.Client.Outcome != "failed" || r2.Client.Reason != "sym_hard_timeout" {
+		t.Fatalf("host-ok/client-fail peer outcomes not preserved: client=%+v host=%+v", r2.Client, r2.Host)
+	}
+
+	r3 := byID[id3[:12]]
+	if r3.Outcome != "failed" || r3.Reason != "timeout" {
+		t.Fatalf("both-fail mismatch: %+v", r3)
+	}
+
+	// Verify stats: 5 total = 1 OK (single-peer host ok) + 3 Failed (2 conflicts + 1 both-fail) + 1 Cancelled.
+	logger.flushStats(now)
+	if len(statsLines) != 1 {
+		t.Fatalf("expected 1 stats line, got %d", len(statsLines))
+	}
+	var sum punchStatsSummary
+	if err := json.Unmarshal([]byte(statsLines[0]), &sum); err != nil {
+		t.Fatalf("unmarshal stats: %v", err)
+	}
+	if sum.Total != 5 || sum.OK != 1 || sum.Failed != 3 || sum.Cancelled != 1 {
+		t.Fatalf("expected total=5 ok=1 failed=3 cancelled=1, got %+v", sum)
+	}
+	if sum.ByProto["v3"] == nil || sum.ByProto["v3"].OK != 1 || sum.ByProto["v3"].Failed != 3 || sum.ByProto["v3"].Cancelled != 1 {
+		t.Fatalf("unexpected byProto[v3] counts: %+v", sum.ByProto["v3"])
+	}
+}
+
+func TestPunchAuditSanitizationAndEnumAllowlisting(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	cap := &auditCapture{}
+	s, d, owner, hostID, room, cert := setupPunchTestEnv(t, &now, cap.logger(false, "", 0, func() time.Time { return now }))
+
+	callID := strings.Repeat("f", 32)
+	cTicket := openTestCall(t, s, d, room, cert, callID, "203.0.113.10", now)
+	hTicket := pollHostTicket(t, s, d, owner, hostID, cert, "198.51.100.20")
+
+	sendV3Signal(t, s, d, cTicket, callID, "203.0.113.10", makeEnvelopePayload(t, "hello", 1, "P1", map[string]any{
+		"nat": map[string]any{
+			"v4Kind":     "custom_evil_nat\nline2",
+			"v4PortHint": "bogus_pool",
+		},
+	}))
+	sendV3Signal(t, s, d, cTicket, callID, "203.0.113.10", makeEnvelopePayload(t, "stage_sync", 2, "P2", map[string]any{
+		"stage": 1, "mode": "untrusted_mode",
+	}))
+	sendV3Signal(t, s, d, cTicket, callID, "203.0.113.10", makeEnvelopePayload(t, "punch_report", 3, "P3", map[string]any{
+		"outcome":    "arbitrary_outcome_payload",
+		"winPath":    "arbitrary_win_path",
+		"failReason": "arbitrary_fail_reason",
+		"failDetail": "dial 203.0.113.42:51820\r\npeer=[2001:db8::1]:443\x07 v6=2001:db8:abcd::56 token=supersecret123 Bearer mysecrettoken " + strings.Repeat("Z", 40),
+		"localNat":   "evil_local_nat",
+		"remoteNat":  "evil_remote_nat",
+	}))
+	sendV3Signal(t, s, d, hTicket, callID, "198.51.100.20", makeEnvelopePayload(t, "punch_report", 1, "P4", map[string]any{
+		"outcome": "failed", "failReason": "timeout",
+	}))
+
+	recs, lines := cap.snapshot()
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 record, got %d", len(recs))
+	}
+	rec := recs[0]
+	if rec.Outcome != "other" {
+		t.Fatalf("expected non-allowlisted outcome normalized to other, got %q", rec.Outcome)
+	}
+	if rec.WinPath != "other" || rec.Reason != "other" {
+		t.Fatalf("expected non-allowlisted winPath/reason normalized to other, got winPath=%q reason=%q", rec.WinPath, rec.Reason)
+	}
+	if rec.Client.NatKind != "other" || rec.Client.PortPool != "other" || rec.Host.NatKind != "other" {
+		t.Fatalf("expected non-allowlisted nat/portPool normalized to other, got client=%+v host=%+v", rec.Client, rec.Host)
+	}
+	if len(rec.Modes) != 1 || rec.Modes[0] != "other" {
+		t.Fatalf("expected non-allowlisted mode normalized to other, got %v", rec.Modes)
+	}
+	for _, forbidden := range []string{"203.0.113.42", "51820", "2001:db8", "\n", "\r", "\x07", "supersecret123", "mysecrettoken", strings.Repeat("Z", 40)} {
+		if strings.Contains(rec.Detail, forbidden) || strings.Contains(lines[0], forbidden) {
+			t.Fatalf("forbidden substring %q leaked in detail=%q line=%s", forbidden, rec.Detail, lines[0])
+		}
+	}
+	if !strings.Contains(rec.Detail, "<ip>") || !strings.Contains(rec.Detail, "<redacted>") {
+		t.Fatalf("expected redaction markers in detail, got %q", rec.Detail)
+	}
+
+	// Verify UTF-8 rune-safe truncation (multi-byte CJK characters must never be split mid-rune).
+	longUTF8 := strings.Repeat("打洞失败", 60)
+	truncated := sanitizeDiagText(longUTF8)
+	if !utf8.ValidString(truncated) {
+		t.Fatalf("truncated diag text is not valid UTF-8: %q", truncated)
+	}
+	if utf8.RuneCountInString(truncated) != maxDiagTextLen {
+		t.Fatalf("expected %d runes, got %d", maxDiagTextLen, utf8.RuneCountInString(truncated))
 	}
 }

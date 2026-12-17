@@ -4669,7 +4669,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         return null;
     }
 
-    private void showTvReconnect(boolean automatic, int retryMessage) {
+    private void showTvReconnect(boolean automatic, int retryMessage, int reconnectAttempt) {
         if (leavingStream || streamPageStopped || isFinishing() || isDestroyed()) return;
         AlertDialog dialog = new TouchDialog(this)
                 .setTitle(R.string.tv_connection_lost)
@@ -4687,32 +4687,34 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             retry.setOnClickListener(v -> {
                 retry.setVisibility(View.GONE);
                 dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();
-                waitForTvNetwork(dialog, SystemClock.elapsedRealtime());
+                waitForTvNetwork(dialog, SystemClock.elapsedRealtime(), 1);
             });
         }
         stopConnection(() -> {
             if (tvReconnectDialog != dialog || isFinishing() || isDestroyed()) return;
             if (automatic) {
                 long started = SystemClock.elapsedRealtime();
-                reconnectHandler.postDelayed(() -> waitForTvNetwork(dialog, started), P2P_RECONNECT_DELAY_MS);
+                long delayMs = P2pReconnectPolicy.retryDelayMs(reconnectAttempt);
+                reconnectHandler.postDelayed(
+                        () -> waitForTvNetwork(dialog, started, reconnectAttempt + 1), delayMs);
             } else {
                 offerTvRetry(dialog, retryMessage);
             }
         });
     }
 
-    private void waitForTvNetwork(AlertDialog dialog, long started) {
+    private void waitForTvNetwork(AlertDialog dialog, long started, int nextAttempt) {
         if (tvReconnectDialog != dialog || leavingStream || streamPageStopped || isFinishing() || isDestroyed()) return;
         android.net.ConnectivityManager network = getSystemService(android.net.ConnectivityManager.class);
         boolean online = network != null && network.getActiveNetwork() != null;
         switch (P2pReconnectPolicy.tvNetworkStep(online, SystemClock.elapsedRealtime() - started)) {
             case CONNECT:
                 dismissTvReconnect();
-                prepareReplacementStream(1);
+                prepareReplacementStream(nextAttempt);
                 break;
             case WAIT:
                 dialog.setMessage(getString(R.string.tv_network_wait));
-                reconnectHandler.postDelayed(() -> waitForTvNetwork(dialog, started), 500);
+                reconnectHandler.postDelayed(() -> waitForTvNetwork(dialog, started, nextAttempt), 500);
                 break;
             case OFFER_RETRY:
                 offerTvRetry(dialog, R.string.tv_network_timeout);
@@ -6707,7 +6709,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
                     if (television && privatePeerPath && errorCode == -1 && "RTSP handshake".equals(stage)) {
                         int priorAttempts = getIntent().getIntExtra(EXTRA_P2P_RECONNECT_ATTEMPT, 0);
-                        showTvReconnect(priorAttempts == 0, R.string.tv_handshake_retry);
+                        showTvReconnect(priorAttempts == 0, R.string.tv_handshake_retry, priorAttempts);
                         return;
                     }
 
@@ -6788,7 +6790,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     if (television && (automatic || P2pReconnectPolicy.offerManualTvRetry(errorCode, privatePeerPath, reconnectAttempt, exiting))) {
                         displayedFailureDialog = true;
                         LimeLog.warning("TV stream interrupted: " + errorCode + ", automatic retry=" + automatic);
-                        showTvReconnect(automatic, R.string.tv_network_timeout);
+                        showTvReconnect(automatic, R.string.tv_network_timeout, reconnectAttempt);
                         return;
                     }
                     if (automatic) {

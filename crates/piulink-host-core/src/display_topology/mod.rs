@@ -31,7 +31,7 @@ pub use recovery::{
     capture_physical_monitor_modes, capture_window_placements, compute_dpi_scale_info,
     ensure_physical_display_not_undersized, gather_windows_to_primary, mode_already_matches,
     output_key, plan_undersized_physical_display_mode, restore_from_journal_entry,
-    restore_primary_scales_and_windows, select_closest_refresh_mode,
+    restore_primary_scales_and_windows, select_closest_refresh_mode, JournalRestoreOutcome,
 };
 pub use selection::{
     activate_exclusive_display, activate_physical_displays_keeping_virtual,

@@ -226,13 +226,21 @@ pub fn fec_percentage(config: &str) -> u32 {
         .unwrap_or(20)
 }
 
-/// Sunshine defaults to 10 seconds. The sentinel `-1` means keep that default.
+/// Defaults to 20 seconds (`DEFAULT_PING_TIMEOUT`). The sentinel `-1` keeps that default.
+/// `0` is rejected because a zero deadline would immediately expire before accepting RTSP.
 pub fn ping_timeout(config: &str) -> Duration {
-    let milliseconds = option(config, "ping_timeout")
+    let parsed = option(config, "ping_timeout")
         // Intentionally use strict decimal parsing. Pinned Sunshine's byte
         // accumulator interprets a one-byte typo such as `x` as 72 ms.
-        .and_then(|value| value.trim().parse::<i32>().ok())
-        .filter(|value| *value >= -1)
+        .and_then(|value| value.trim().parse::<i32>().ok());
+    if parsed == Some(0) {
+        eprintln!(
+            "Config: ping_timeout=0 is invalid and would block RTSP; using default {} ms",
+            DEFAULT_PING_TIMEOUT.as_millis()
+        );
+    }
+    let milliseconds = parsed
+        .filter(|value| *value == -1 || *value >= 1)
         .unwrap_or(-1);
     if milliseconds == -1 {
         DEFAULT_PING_TIMEOUT
@@ -532,13 +540,13 @@ mod display_config_tests {
     fn ping_timeout_uses_the_configured_default_sentinel_and_bounds() {
         assert_eq!(ping_timeout(""), Duration::from_secs(20));
         assert_eq!(ping_timeout("ping_timeout=-1"), Duration::from_secs(20));
-        assert_eq!(ping_timeout("ping_timeout=0"), Duration::ZERO);
+        assert_eq!(ping_timeout("ping_timeout=0"), Duration::from_secs(20));
         assert_eq!(ping_timeout("ping_timeout=1"), Duration::from_millis(1));
         assert_eq!(
             ping_timeout("ping_timeout=2147483647"),
             Duration::from_millis(i32::MAX as u64)
         );
-        for value in ["-2", "2147483648", "not-a-number", "x"] {
+        for value in ["-2", "0", "2147483648", "not-a-number", "x"] {
             assert_eq!(
                 ping_timeout(&format!("ping_timeout={value}")),
                 Duration::from_secs(20),

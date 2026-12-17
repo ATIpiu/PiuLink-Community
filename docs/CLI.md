@@ -71,12 +71,14 @@ $hostCli = "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe"
 & $hostCli upload-logs --dry-run --json
 ```
 
-如需将脱敏摘要上传以便进一步排查，AI 必须先把 `--dry-run --json` 返回的 `payload`（仅含版本号、粗粒度系统/架构信息与事件码白名单，不含用户名、电脑名、IP 地址、密钥、邀请链接或文件路径）展示给用户；非交互管道未传 `--yes` 时会以退出码 `2` 拒绝上传，**仅在用户明确允许后**才通过交互确认或传入 `--yes` 发起上传：
+如需将脱敏摘要上传以便进一步排查，AI 必须先把 `--dry-run --json` 返回的 `payload`（仅含版本号、粗粒度系统/架构信息与优先保留 ERROR/WARN 的事件码白名单，不含用户名、电脑名、IP 地址、密钥、邀请链接或文件路径）展示给用户；非交互管道未传 `--yes` 时会以退出码 `2` 拒绝上传，**仅在用户明确允许后**才通过交互确认或传入 `--yes` 发起上传：
 
 ```powershell
 & $client upload-logs --yes --json --description "切换分辨率后超时"
 & $hostCli upload-logs --yes --json
 ```
+
+排查连接或串流问题时，建议优先筛选 `ERROR`/`WARN` 报错事件（避免整份全量日志粘贴），并在需要双端对照时同时收集电脑端与手机端/另一端上传后的 20 位 `receipt` 回执编号，通过受鉴权的只读诊断查询接口（`GET /piulink/v1/diagnostics?receipts=<id1>,<id2>&priority_only=1`）进行多端联合排查。详情见 [PiuLink AI 诊断 Skill](../skills/piulink-diagnose/SKILL.md)。
 
 ## 从源码运行
 

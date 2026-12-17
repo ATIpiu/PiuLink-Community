@@ -560,12 +560,24 @@ pub(super) fn disable_mttvdd_cleanly(host_fp: Option<&str>) {
     }
 }
 
+/// Real restoration outcome returned by [`restore_from_journal_entry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalRestoreOutcome {
+    pub restored_windows: usize,
+    pub physical_restored: bool,
+    pub virtual_display_cleared: bool,
+    pub succeeded: bool,
+}
+
 /// Restores saved physical displays, DPI scales, MttVDD state, and window placements
-/// from a pending `DisplayRecoveryEntry`. Returns `(restored_window_count, physical_restored)`.
-pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> (usize, bool) {
+/// from a pending `DisplayRecoveryEntry`, returning the real restoration outcome.
+pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> JournalRestoreOutcome {
     #[cfg(windows)]
     {
         let preferred_primary = entry.primary_monitor_path.as_deref();
+        let physical_needed = !entry.physical_displays.is_empty()
+            || entry.primary_monitor_path.is_some()
+            || !entry.monitor_modes.is_empty();
         let mut physical_restored =
             restore_available_physical_displays_with_primary(preferred_primary);
         // Wait briefly for sleeping DisplayPort monitors to wake before checking whether a
@@ -583,27 +595,55 @@ pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> (usize, bool)
             }
         }
 
-        if should_teardown_vdd_on_journal_restore(entry) && has_known_physical_display() {
-            disable_mttvdd_cleanly(None);
-            // Wait for Windows PnP topology reload after disabling MttVDD before restoring primary & DPI scales.
-            std::thread::sleep(std::time::Duration::from_millis(600));
-            // Ensure no virtual path remains attached to the active desktop if pnputil lacked elevation.
-            if enumerate_displays().iter().any(|d| d.is_virtual) {
-                if restore_available_physical_displays_with_primary(preferred_primary) {
-                    physical_restored = true;
+        let physical_online_before_vdd = has_known_physical_display();
+        let teardown_needed = should_teardown_vdd_on_journal_restore(entry);
+        let virtual_display_cleared = if teardown_needed {
+            if physical_online_before_vdd {
+                disable_mttvdd_cleanly(None);
+                // Wait for Windows PnP topology reload after disabling MttVDD before restoring primary & DPI scales.
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                // Ensure no virtual path remains attached to the active desktop if pnputil lacked elevation.
+                if enumerate_displays().iter().any(|d| d.is_virtual) {
+                    if restore_available_physical_displays_with_primary(preferred_primary) {
+                        physical_restored = true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                !enumerate_displays().iter().any(|d| d.is_virtual)
+            } else {
+                false
             }
-        } else if physical_restored {
-            std::thread::sleep(std::time::Duration::from_millis(350));
-        }
+        } else {
+            if physical_restored {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+            }
+            false
+        };
 
         let (restored_windows, primary_restored) = restore_primary_scales_and_windows(entry);
-        (restored_windows, physical_restored || primary_restored)
+        let physical_online_after = has_known_physical_display();
+        let actual_physical_restored = if physical_needed {
+            physical_online_after && (physical_restored || primary_restored || physical_online_before_vdd)
+        } else {
+            physical_restored || primary_restored
+        };
+        let succeeded = (!physical_needed || actual_physical_restored)
+            && (!teardown_needed || virtual_display_cleared);
+        JournalRestoreOutcome {
+            restored_windows,
+            physical_restored: actual_physical_restored,
+            virtual_display_cleared,
+            succeeded,
+        }
     }
     #[cfg(not(windows))]
     {
         let _ = entry;
-        (0, false)
+        JournalRestoreOutcome {
+            restored_windows: 0,
+            physical_restored: false,
+            virtual_display_cleared: false,
+            succeeded: false,
+        }
     }
 }

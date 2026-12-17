@@ -2,6 +2,7 @@
 
 ## 入口与开发
 - [项目首页与快速连接](../README.md)
+- [用户文档与知识库](user-guide/README.md)
 - [贡献与多端开发说明](../CONTRIBUTING.md)
 - [开发环境、构建和测试](DEVELOPMENT.md)
 - [Windows 命令行](CLI.md)

@@ -125,7 +125,11 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                 "stop" => run_sc(&["stop", "PiuLinkRustStream"])?,
                 "restart" | "restartEngine" => {
                     let _ = run_sc(&["stop", "PiuLinkRustStream"]);
-                    std::thread::sleep(Duration::from_millis(600));
+                    wait_for_service_stopped(
+                        "PiuLinkRustStream",
+                        Duration::from_secs(10),
+                        Duration::from_millis(150),
+                    )?;
                     run_sc(&["start", "PiuLinkRustStream"])?;
                 }
                 "wingetVdd" => {
@@ -556,6 +560,37 @@ fn save_tray_prefs(prefs: &TrayPrefs) -> Result<(), String> {
     fs::write(path, body).map_err(|e| format!("写入托盘配置失败：{e}"))
 }
 
+fn wait_for_service_stopped_with(
+    mut poll_state: impl FnMut() -> piulink_host_core::service_control::ServiceRunState,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<(), String> {
+    use piulink_host_core::service_control::ServiceRunState;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match poll_state() {
+            ServiceRunState::Stopped | ServiceRunState::NotInstalled => return Ok(()),
+            _ => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("等待流媒体服务停止超时，请稍后重试。".to_string());
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+fn wait_for_service_stopped(
+    service_name: &str,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<(), String> {
+    wait_for_service_stopped_with(
+        || piulink_host_core::service_control::query_service_status(service_name).state,
+        timeout,
+        interval,
+    )
+}
+
 fn run_sc(args: &[&str]) -> Result<(), String> {
     let output = ProcessCommand::new("sc.exe")
         .args(args)
@@ -657,5 +692,29 @@ mod tests {
             assert_eq!(state.host_port, DEFAULT_HOST_PORT);
             assert!(state.languages.is_some());
         }
+    }
+
+    #[test]
+    fn wait_for_service_stopped_polls_until_stopped_or_times_out() {
+        use piulink_host_core::service_control::ServiceRunState;
+        let mut states = vec![
+            ServiceRunState::Running,
+            ServiceRunState::StopPending,
+            ServiceRunState::Stopped,
+        ]
+        .into_iter();
+        let res = wait_for_service_stopped_with(
+            || states.next().unwrap_or(ServiceRunState::Stopped),
+            Duration::from_millis(500),
+            Duration::from_millis(5),
+        );
+        assert!(res.is_ok());
+
+        let timeout_res = wait_for_service_stopped_with(
+            || ServiceRunState::StopPending,
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+        );
+        assert!(timeout_res.is_err());
     }
 }

@@ -255,10 +255,21 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                         .as_deref()
                         .is_some_and(|id| id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID));
                 let allow_shared = !req.exclusive_display.unwrap_or(false) && !wants_managed_vdd;
-                let _ = crate::stream_admin::arm_stream_launch(host_fp, &request_id, fp, peer_ip);
-                let mut joined_shared = false;
-                match crate::stream_admin::prepare_display_lease_shared(
-                    host_fp,
+                if let Err(err) = ctx.arm_stream_launch(&request_id, fp, peer_ip) {
+                    let detail = err.to_string();
+                    let status = if detail.contains("409") { 409 } else { 503 };
+                    let code = if status == 409 {
+                        "stream_active"
+                    } else {
+                        "stream_launch_arm_failed"
+                    };
+                    return write_json_response(
+                        reader.into_inner(),
+                        status,
+                        &serde_json::json!({"error": code, "detail": detail}),
+                    );
+                }
+                let joined_shared = match ctx.prepare_display_lease_shared(
                     &request_id,
                     fp,
                     false,
@@ -266,29 +277,45 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     mode_str.as_deref(),
                     allow_shared,
                 ) {
-                    Ok(joined) => {
-                        joined_shared = joined;
-                    }
+                    Ok(joined) => joined,
                     Err(err) => {
-                        if err.to_string().contains("409") {
+                        let detail = err.to_string();
+                        if detail.contains("409") {
                             return write_json_response(
                                 reader.into_inner(),
                                 409,
-                                &serde_json::json!({"error": "stream_active", "retrySamePermit": true}),
+                                &serde_json::json!({"error": "stream_active", "retrySamePermit": true, "detail": detail}),
                             );
                         }
+                        return write_json_response(
+                            reader.into_inner(),
+                            503,
+                            &serde_json::json!({"error": "display_lease_prepare_failed", "detail": detail}),
+                        );
                     }
-                }
+                };
                 if joined_shared {
-                    let _ = crate::stream_admin::prepare_display_lease_shared(
-                        host_fp,
+                    if let Err(err) = ctx.prepare_display_lease_shared(
                         &request_id,
                         fp,
                         true,
                         None,
                         mode_str.as_deref(),
                         true,
-                    );
+                    ) {
+                        let detail = err.to_string();
+                        let status = if detail.contains("409") { 409 } else { 503 };
+                        let code = if status == 409 {
+                            "stream_active"
+                        } else {
+                            "display_lease_prepare_failed"
+                        };
+                        return write_json_response(
+                            reader.into_inner(),
+                            status,
+                            &serde_json::json!({"error": code, "detail": detail}),
+                        );
+                    }
                     let selected_display_id = ctx
                         .selected_display_id
                         .lock()
@@ -308,10 +335,20 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     // Snapshot clean physical display topology (primary monitor, DPI scales,
                     // modes, windows) BEFORE enabling MttVDD so PnP arrival cannot pollute
                     // the recovery baseline recorded by `apply_display_selection`.
-                    crate::display_topology::snapshot_super_screen_recovery_if_missing(
+                    if let Err(err) = crate::display_topology::snapshot_super_screen_recovery_if_missing(
                         ctx.recovery.as_ref(),
                         Some(false),
-                    );
+                    ) {
+                        let _ = crate::stream_admin::abort_stream_prepared(host_fp, &request_id, fp);
+                        return write_json_response(
+                            reader.into_inner(),
+                            503,
+                            &serde_json::json!({
+                                "error": "display_recovery_snapshot_failed",
+                                "detail": err.to_string()
+                            }),
+                        );
+                    }
                     let _ = crate::stream_admin::virtual_display_enable(host_fp, &request_id, fp);
                     if !has_available_mttvdd_target() {
                         for _ in 0..30 {
@@ -350,24 +387,72 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                         req.exclusive_display.unwrap_or(false);
 
                     if let Some(fp) = peer_fp {
-                        if crate::stream_admin::prepare_display_lease(
-                            host_fp,
+                        if let Err(err) = ctx.prepare_display_lease_shared(
                             &request_id,
                             fp,
                             true,
                             Some(&outcome.selected_display_id),
                             mode_str.as_deref(),
-                        )
-                        .is_err()
-                        {
-                            let _ = crate::stream_admin::prepare_display_lease(
-                                host_fp,
+                            false,
+                        ) {
+                            let detail = err.to_string();
+                            if device_id_trimmed.is_some() {
+                                // A specific monitor was requested; do not silently drop the
+                                // selected display ID to None. Return a re-selectable error.
+                                let _ = crate::stream_admin::abort_stream_prepared(
+                                    host_fp,
+                                    &request_id,
+                                    fp,
+                                );
+                                let status = if detail.contains("400") || detail.contains("409") {
+                                    409
+                                } else {
+                                    503
+                                };
+                                let code = if status == 409 {
+                                    "display_output_unavailable"
+                                } else {
+                                    "display_lease_prepare_failed"
+                                };
+                                return write_json_response(
+                                    reader.into_inner(),
+                                    status,
+                                    &serde_json::json!({
+                                        "error": code,
+                                        "detail": detail,
+                                        "reselectDisplay": status == 409,
+                                    }),
+                                );
+                            }
+                            if let Err(fallback_err) = ctx.prepare_display_lease_shared(
                                 &request_id,
                                 fp,
                                 true,
                                 None,
                                 mode_str.as_deref(),
-                            );
+                                false,
+                            ) {
+                                let _ = crate::stream_admin::abort_stream_prepared(
+                                    host_fp,
+                                    &request_id,
+                                    fp,
+                                );
+                                let fb_detail = fallback_err.to_string();
+                                let status = if fb_detail.contains("409") { 409 } else { 503 };
+                                let code = if status == 409 {
+                                    "stream_active"
+                                } else {
+                                    "display_lease_prepare_failed"
+                                };
+                                return write_json_response(
+                                    reader.into_inner(),
+                                    status,
+                                    &serde_json::json!({
+                                        "error": code,
+                                        "detail": fb_detail,
+                                    }),
+                                );
+                            }
                         }
                     }
 
@@ -446,12 +531,19 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                             expires_at: now + DISPLAY_LEASE_TTL,
                         });
                         if let Some(fp) = peer_fp {
-                            let _ = crate::stream_admin::arm_stream_launch(
-                                Some(&ctx.host_fingerprint),
-                                &req.request_id,
-                                fp,
-                                peer_ip,
-                            );
+                            if let Err(err) = ctx.arm_stream_launch(&req.request_id, fp, peer_ip) {
+                                *guard = None;
+                                let detail = err.to_string();
+                                let status = if detail.contains("409") { 409 } else { 503 };
+                                return write_json_response(
+                                    reader.into_inner(),
+                                    status,
+                                    &serde_json::json!({
+                                        "error": "stream_launch_arm_failed",
+                                        "detail": detail,
+                                    }),
+                                );
+                            }
                         }
                         true
                     }
@@ -460,6 +552,7 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     if guard.as_ref().is_some_and(|l| l.owner == owner) {
                         *guard = None;
                     }
+                    let has_active_lease = guard.as_ref().is_some_and(|l| l.expires_at > now);
                     if let Some(fp) = peer_fp {
                         let _ = crate::stream_admin::abort_stream_prepared(
                             Some(&ctx.host_fingerprint),
@@ -467,10 +560,11 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                             fp,
                         );
                     }
-                    let active_streams = crate::stream_admin::get_stream_state(Some(&ctx.host_fingerprint))
-                        .map(|s| s.active_streams > 0)
-                        .unwrap_or(false);
-                    if !active_streams {
+                    // Only restore desktop when no unexpired companion lease remains AND
+                    // stream admin explicitly confirms idle (never treat admin poll errors as idle).
+                    let confirmed_idle = !has_active_lease
+                        && matches!(ctx.get_stream_state(), Ok(s) if !s.is_busy());
+                    if confirmed_idle {
                         *ctx.selected_display_id
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = None;

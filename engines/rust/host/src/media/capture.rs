@@ -358,55 +358,80 @@ impl Capture {
                         deadline.is_none_or(|end| Instant::now() < end),
                         "capture request expired"
                     );
-                    let mut capture = match Self::spawn(
-                        spawn_mode, executable, capture_source, wake_idle_desktop, secure_desktop, input, deadline,
-                    ) {
-                        Ok(capture) => capture,
-                        Err(error) => {
-                            eprintln!("Starting desktop encoder: {error}");
-                            continue;
-                        }
-                    };
-                    let timeout = deadline.map_or(CAPTURE_START_TIMEOUT, |end| {
-                        let remaining = end.saturating_duration_since(Instant::now());
-                        let per_source = if secure_desktop && has_later_source {
-                            remaining
-                                .saturating_sub(Duration::from_millis(1200))
-                                .max(Duration::from_millis(800))
-                                .min(Duration::from_millis(2200))
-                        } else {
-                            CAPTURE_START_TIMEOUT
-                        };
-                        // Leave time to open the same source with legacy input if
-                        // this resolution fails despite a successful hardware probe.
-                        per_source.min(if matches!(input, EncoderInput::Hardware(_)) {
-                            remaining / 2
-                        } else {
-                            remaining
-                        })
-                    });
-                    if let Ok(frame) = capture.frames.recv_timeout(timeout) {
-                        capture.first = Some(frame);
-                        eprintln!("Video encoder selected: {} {}", m.encoder.name(), m.codec.format());
-                        let color = capture_source.color(m);
-                        eprintln!(
-                            "Video capture route: {} ({}) / {:?}, {}-bit, {} range",
-                            capture_source.route(),
-                            if matches!(input, EncoderInput::Shared(_)) {
-                                "shared GPU"
-                            } else if matches!(capture_source, DesktopSource::Native { .. }) {
-                                "local GPU"
-                            } else {
-                                "raw capture"
-                            },
-                            color.standard,
-                            color.bit_depth,
-                            if color.full_range { "full" } else { "limited" },
+                    let mut mode_variants = vec![spawn_mode];
+                    // Mirror probe_ffmpeg's AMF #410 fallback: if h264_amf fails with
+                    // default ultralowlatency, retry once with lowlatency.
+                    if spawn_mode.encoder == Backend::AmdVce
+                        && spawn_mode.codec == Codec::Avc
+                        && !matches!(capture_source, DesktopSource::Native { .. })
+                        && spawn_mode.encoder_options.amf.usage.unwrap_or("ultralowlatency")
+                            == "ultralowlatency"
+                    {
+                        let mut fallback_mode = spawn_mode;
+                        fallback_mode.encoder_options.amf.usage = Some("lowlatency");
+                        mode_variants.push(fallback_mode);
+                    }
+                    for variant_mode in mode_variants {
+                        ensure!(
+                            deadline.is_none_or(|end| Instant::now() < end),
+                            "capture request expired"
                         );
-                        if let Some(hardware) = capture.hardware {
-                            eprintln!("FFmpeg hardware frame input: {hardware:?}");
+                        let mut capture = match Self::spawn(
+                            variant_mode,
+                            executable,
+                            capture_source,
+                            wake_idle_desktop,
+                            secure_desktop,
+                            input,
+                            deadline,
+                        ) {
+                            Ok(capture) => capture,
+                            Err(error) => {
+                                eprintln!("Starting desktop encoder: {error}");
+                                continue;
+                            }
+                        };
+                        let timeout = deadline.map_or(CAPTURE_START_TIMEOUT, |end| {
+                            let remaining = end.saturating_duration_since(Instant::now());
+                            let per_source = if has_later_source {
+                                remaining
+                                    .saturating_sub(Duration::from_millis(1200))
+                                    .max(Duration::from_millis(800))
+                                    .min(Duration::from_millis(2200))
+                            } else {
+                                CAPTURE_START_TIMEOUT
+                            };
+                            // Leave time to open the same source with legacy input if
+                            // this resolution fails despite a successful hardware probe.
+                            per_source.min(if matches!(input, EncoderInput::Hardware(_)) {
+                                remaining / 2
+                            } else {
+                                remaining
+                            })
+                        });
+                        if let Ok(frame) = capture.frames.recv_timeout(timeout) {
+                            capture.first = Some(frame);
+                            eprintln!("Video encoder selected: {} {}", m.encoder.name(), m.codec.format());
+                            let color = capture_source.color(m);
+                            eprintln!(
+                                "Video capture route: {} ({}) / {:?}, {}-bit, {} range",
+                                capture_source.route(),
+                                if matches!(input, EncoderInput::Shared(_)) {
+                                    "shared GPU"
+                                } else if matches!(capture_source, DesktopSource::Native { .. }) {
+                                    "local GPU"
+                                } else {
+                                    "raw capture"
+                                },
+                                color.standard,
+                                color.bit_depth,
+                                if color.full_range { "full" } else { "limited" },
+                            );
+                            if let Some(hardware) = capture.hardware {
+                                eprintln!("FFmpeg hardware frame input: {hardware:?}");
+                            }
+                            return Ok(capture);
                         }
-                        return Ok(capture);
                     }
                 }
             }

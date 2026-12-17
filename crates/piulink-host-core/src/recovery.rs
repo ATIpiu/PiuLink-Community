@@ -70,7 +70,13 @@ pub struct DisplayRepairReport {
     pub restored_displays: Vec<String>,
     pub restored_windows: usize,
     pub virtual_display_cleared: bool,
+    #[serde(default = "default_true")]
+    pub succeeded: bool,
     pub message: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +201,13 @@ impl DisplayRecoveryJournal {
     }
 
     pub fn repair_desktop(&self) -> Result<DisplayRepairReport> {
+        self.repair_desktop_with(crate::display_topology::restore_from_journal_entry)
+    }
+
+    pub(crate) fn repair_desktop_with(
+        &self,
+        restore: impl FnOnce(&DisplayRecoveryEntry) -> crate::display_topology::JournalRestoreOutcome,
+    ) -> Result<DisplayRepairReport> {
         static REPAIR_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         let _guard = REPAIR_LOCK
             .get_or_init(|| std::sync::Mutex::new(()))
@@ -206,6 +219,7 @@ impl DisplayRecoveryJournal {
                 restored_displays: Vec::new(),
                 restored_windows: 0,
                 virtual_display_cleared: false,
+                succeeded: true,
                 message: "No pending display recovery journal; desktop topology is clean."
                     .to_string(),
             });
@@ -215,32 +229,43 @@ impl DisplayRecoveryJournal {
             "REPAIR_START primary={:?} scales={:?} phys={:?}",
             entry.primary_monitor_path, entry.monitor_scales, entry.physical_displays,
         ));
-        let (live_restored_windows, physical_restored) =
-            crate::display_topology::restore_from_journal_entry(&entry);
-        let restored_windows = if live_restored_windows > 0 {
-            live_restored_windows
+        let outcome = restore(&entry);
+        let restored_windows = outcome.restored_windows;
+        let restored_displays = if outcome.physical_restored {
+            entry.physical_displays.clone()
         } else {
-            entry.window_placements.len()
+            Vec::new()
         };
-        let restored_displays = entry.physical_displays.clone();
-        let virtual_display_cleared =
-            entry.virtual_display_active || entry.super_screen_active || entry.vdd_initially_enabled == Some(false);
-        self.clear()?;
+        let virtual_display_cleared = outcome.virtual_display_cleared;
+        if outcome.succeeded {
+            self.clear()?;
+        }
         self.append_diag_line(&format!(
-            "REPAIR_DONE physical_restored={} restored_windows={}",
-            physical_restored, restored_windows
+            "REPAIR_DONE succeeded={} physical_restored={} virtual_cleared={} restored_windows={} journal_kept={}",
+            outcome.succeeded,
+            outcome.physical_restored,
+            virtual_display_cleared,
+            restored_windows,
+            !outcome.succeeded,
         ));
 
-        let msg = if physical_restored {
-            "Desktop recovery complete (physical display topology and windows restored)."
+        let msg = if outcome.succeeded {
+            if outcome.physical_restored {
+                "Desktop recovery complete (physical display topology and windows restored)."
+            } else {
+                "Desktop recovery complete."
+            }
+        } else if outcome.physical_restored || virtual_display_cleared {
+            "Desktop recovery partially succeeded; recovery journal retained for retry."
         } else {
-            "Desktop recovery complete."
+            "Desktop recovery failed; recovery journal retained for retry."
         };
         Ok(DisplayRepairReport {
             had_pending_journal: true,
             restored_displays,
             restored_windows,
             virtual_display_cleared,
+            succeeded: outcome.succeeded,
             message: msg.to_string(),
         })
     }
@@ -427,6 +452,96 @@ mod tests {
         assert_eq!(reloaded.monitor_modes, modes);
         assert_eq!(reloaded.primary_monitor_path, entry.primary_monitor_path);
         assert_eq!(reloaded.monitor_scales, entry.monitor_scales);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_desktop_preserves_journal_on_failure_and_reports_real_window_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-truthful-recovery-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("display-recovery.json");
+        let journal = DisplayRecoveryJournal::new(path);
+
+        let placements = vec![
+            WindowPlacementRecord {
+                hwnd: 1,
+                title: "Window A".to_string(),
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            },
+            WindowPlacementRecord {
+                hwnd: 2,
+                title: "Window B".to_string(),
+                left: 100,
+                top: 100,
+                right: 900,
+                bottom: 700,
+            },
+        ];
+        journal
+            .begin_session_with_details(
+                vec![r"\\.\DISPLAY1".to_string()],
+                true,
+                placements,
+                Some(false),
+                vec![],
+                true,
+            )
+            .unwrap();
+
+        // Failed restoration must NOT clear journal and must NOT fabricate restored_windows.
+        let failed = journal
+            .repair_desktop_with(|_| crate::display_topology::JournalRestoreOutcome {
+                restored_windows: 0,
+                physical_restored: false,
+                virtual_display_cleared: false,
+                succeeded: false,
+            })
+            .unwrap();
+        assert!(failed.had_pending_journal);
+        assert!(!failed.succeeded);
+        assert_eq!(failed.restored_windows, 0);
+        assert!(failed.restored_displays.is_empty());
+        assert!(!failed.virtual_display_cleared);
+        assert!(
+            journal.load_pending().is_some(),
+            "failed recovery must retain journal for retry"
+        );
+
+        // Partial restoration (physical restored, virtual still stuck) must also retain journal.
+        let partial = journal
+            .repair_desktop_with(|_| crate::display_topology::JournalRestoreOutcome {
+                restored_windows: 1,
+                physical_restored: true,
+                virtual_display_cleared: false,
+                succeeded: false,
+            })
+            .unwrap();
+        assert!(!partial.succeeded);
+        assert_eq!(partial.restored_windows, 1);
+        assert_eq!(partial.restored_displays, vec![r"\\.\DISPLAY1".to_string()]);
+        assert!(!partial.virtual_display_cleared);
+        assert!(journal.load_pending().is_some());
+
+        // Full success clears journal and still reports real restored_windows (0 here, not 2).
+        let ok = journal
+            .repair_desktop_with(|_| crate::display_topology::JournalRestoreOutcome {
+                restored_windows: 0,
+                physical_restored: true,
+                virtual_display_cleared: true,
+                succeeded: true,
+            })
+            .unwrap();
+        assert!(ok.succeeded);
+        assert_eq!(ok.restored_windows, 0);
+        assert!(ok.virtual_display_cleared);
+        assert!(journal.load_pending().is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

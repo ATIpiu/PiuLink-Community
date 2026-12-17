@@ -5,7 +5,7 @@ use crate::virtual_devices::{
     ensure_vdd_curated_settings, ensure_vdd_custom_mode, inspect_vdd, set_vdd_enabled,
     set_vdd_monitor_count,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 /// Returns `true` if exiting Super Screen should tear down / disable the virtual display.
 /// If a virtual display was already active before Super Screen was entered (`virtual_was_preexisting`),
@@ -49,12 +49,12 @@ pub fn enter_super_screen(
 pub fn snapshot_super_screen_recovery_if_missing(
     journal: Option<&DisplayRecoveryJournal>,
     virtual_was_preexisting_override: Option<bool>,
-) {
+) -> Result<()> {
     let Some(j) = journal else {
-        return;
+        return Ok(());
     };
     if j.load_pending().is_some() {
-        return;
+        return Ok(());
     }
     let displays_before = enumerate_displays();
     let vdd_before = inspect_vdd(None);
@@ -87,7 +87,7 @@ pub fn snapshot_super_screen_recovery_if_missing(
     let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
         (None, Vec::new());
     let monitor_modes = capture_physical_monitor_modes(&displays_before);
-    let _ = j.begin_session_with_hardware_details(
+    j.begin_session_with_hardware_details(
         physical,
         true,
         placements,
@@ -101,7 +101,9 @@ pub fn snapshot_super_screen_recovery_if_missing(
         primary_monitor_path,
         monitor_scales,
         monitor_modes,
-    );
+    )
+    .context("Failed to write display recovery journal before entering Super Screen")?;
+    Ok(())
 }
 
 /// Same as [`enter_super_screen`], with an optional pre-captured `virtual_was_preexisting` flag
@@ -120,7 +122,7 @@ pub fn enter_super_screen_with_preexisting(
         }
     }
     if let Some(hz) = fps {
-        if !(10..=480).contains(&hz) {
+        if !(15..=240).contains(&hz) {
             bail!("Invalid Super Screen refresh rate: {hz}");
         }
     }
@@ -131,7 +133,7 @@ pub fn enter_super_screen_with_preexisting(
     }
 
     let vdd_before = inspect_vdd(None);
-    snapshot_super_screen_recovery_if_missing(journal, virtual_was_preexisting_override);
+    snapshot_super_screen_recovery_if_missing(journal, virtual_was_preexisting_override)?;
 
     let _ = ensure_vdd_curated_settings();
     if let (Some(w), Some(h)) = (width, height) {
@@ -191,7 +193,7 @@ pub fn enter_super_screen_with_preexisting(
             (virt.width, virt.height, virt.refresh_rate, false)
         } else {
             let (aw, ah, af) = resize_display_mode(&virt.windows_name, w, h, fps)
-                .unwrap_or((virt.width, virt.height, fps.unwrap_or(virt.refresh_rate)));
+                .unwrap_or((virt.width, virt.height, virt.refresh_rate));
             (aw, ah, af, true)
         }
     } else {
@@ -485,9 +487,11 @@ pub fn exit_super_screen(
     let pending = journal.and_then(|j| j.load_pending());
 
     if let Some(entry) = &pending {
-        let _ = restore_from_journal_entry(entry);
-        if let Some(j) = journal {
-            let _ = j.clear();
+        let outcome = restore_from_journal_entry(entry);
+        if outcome.succeeded {
+            if let Some(j) = journal {
+                let _ = j.clear();
+            }
         }
     } else {
         let _ = restore_available_physical_displays();

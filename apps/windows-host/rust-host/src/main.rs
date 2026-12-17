@@ -39,6 +39,7 @@ struct HostArgs {
     companion_port: Option<u16>,
     loopback: bool,
     silent: bool,
+    prelogin_bridge: bool,
     exit: bool,
     status: bool,
     repair_desktop: bool,
@@ -57,7 +58,11 @@ fn parse_args(args: &[String]) -> Result<HostArgs> {
         match args[i].as_str() {
             "-h" | "--help" => parsed.help = true,
             "--loopback" => parsed.loopback = true,
-            "--silent" => parsed.silent = true,
+            "--silent" | "--sign-in" => parsed.silent = true,
+            "--prelogin-bridge" => {
+                parsed.prelogin_bridge = true;
+                parsed.silent = true;
+            }
             "--exit" => parsed.exit = true,
             "--status" => parsed.status = true,
             "--repair-desktop" => parsed.repair_desktop = true,
@@ -391,6 +396,10 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
+    if args.prelogin_bridge {
+        return run_prelogin_bridge(&config, &args);
+    }
+
     #[cfg(windows)]
     let _instance_guard = SingleInstanceGuard::acquire(pipe_name)?;
 
@@ -452,6 +461,8 @@ fn run() -> Result<()> {
     if let Some(id) = &tls_identity {
         companion_ctx = companion_ctx.with_tls_identity(id);
     }
+    let companion_ctx_watch = companion_ctx.clone();
+    let companion_ctx_exit = companion_ctx.clone();
     let companion = DisplayCompanionServer::start_with_context(bind_addr, companion_ctx).ok();
 
     let invite_bridge = PreloginInviteBridge::new(config.root_dir.join("prelogin-invite.json"));
@@ -607,11 +618,9 @@ fn run() -> Result<()> {
         let stop_watch = stop.clone();
         let recovery_watch = recovery;
         let state_watch = state.clone();
-        let host_fp_watch = host_fp_for_bg;
+        let host_fp_watch = host_fp_for_bg.clone();
         std::thread::spawn(move || {
-            const ORPHAN_IDLE_POLLS: u32 = 10; // ~15s idle grace for launch-gate pre-stream prepare
-            let mut saw_active = false;
-            let mut idle_pending_polls: u32 = 0;
+            let mut watcher = RecoveryWatcherState::default();
 
             let poll_streams = || {
                 piulink_host_core::stream_admin::get_stream_state_on_port(
@@ -621,58 +630,35 @@ fn run() -> Result<()> {
             };
 
             // Recover any orphaned display-recovery.json left over from a prior crash/restart
-            // when no streaming session is currently active.
+            // only when admin explicitly confirms idle and no companion lease is active.
             if recovery_watch.load_pending().is_some() {
                 if let Ok(st) = poll_streams() {
                     if let Ok(mut rt) = state_watch.lock() {
                         rt.active_stream_count = st.active_streams;
                     }
-                    if st.active_streams == 0 {
+                    if !st.is_busy() && !companion_ctx_watch.has_active_lease() {
                         let _ = recovery_watch.repair_desktop();
-                    } else {
-                        saw_active = true;
+                    } else if st.active_streams > 0 {
+                        watcher.saw_active = true;
                     }
                 }
             }
 
             while !stop_watch.load(std::sync::atomic::Ordering::Relaxed) {
-                match poll_streams() {
-                    Ok(st) => {
-                        if let Ok(mut rt) = state_watch.lock() {
-                            rt.active_stream_count = st.active_streams;
-                        }
-                        if st.active_streams > 0 {
-                            saw_active = true;
-                            idle_pending_polls = 0;
-                        } else if saw_active {
-                            saw_active = false;
-                            idle_pending_polls = 0;
-                            std::thread::sleep(std::time::Duration::from_millis(350));
-                            let still_idle = poll_streams()
-                                .map(|s| s.active_streams == 0)
-                                .unwrap_or(true);
-                            if still_idle && recovery_watch.load_pending().is_some() {
-                                let _ = recovery_watch.repair_desktop();
-                            }
-                        } else if recovery_watch.load_pending().is_some() {
-                            idle_pending_polls = idle_pending_polls.saturating_add(1);
-                            if idle_pending_polls >= ORPHAN_IDLE_POLLS {
-                                idle_pending_polls = 0;
-                                let still_idle = poll_streams()
-                                    .map(|s| s.active_streams == 0)
-                                    .unwrap_or(true);
-                                if still_idle && recovery_watch.load_pending().is_some() {
-                                    let _ = recovery_watch.repair_desktop();
-                                }
-                            }
-                        } else {
-                            idle_pending_polls = 0;
-                        }
+                let poll = poll_streams();
+                if let Ok(ref st) = poll {
+                    if let Ok(mut rt) = state_watch.lock() {
+                        rt.active_stream_count = st.active_streams;
                     }
-                    Err(_) => {
-                        if let Ok(mut rt) = state_watch.lock() {
-                            rt.active_stream_count = 0;
-                        }
+                }
+                let has_pending = recovery_watch.load_pending().is_some();
+                let has_lease = companion_ctx_watch.has_active_lease();
+                if watcher.step(poll.as_ref().ok(), has_lease, has_pending) {
+                    // Final confirmation poll before repairing; defer on any poll error or activity.
+                    let confirmed_idle = !companion_ctx_watch.has_active_lease()
+                        && matches!(poll_streams(), Ok(s) if !s.is_busy());
+                    if confirmed_idle && recovery_watch.load_pending().is_some() {
+                        let _ = recovery_watch.repair_desktop();
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -698,15 +684,165 @@ fn run() -> Result<()> {
     drop(companion);
     terminal_mgr.shutdown();
     if real_host_mode && recovery_exit.load_pending().is_some() {
-        let idle = piulink_host_core::stream_admin::get_stream_state(None)
-            .map(|s| s.active_streams == 0)
-            .unwrap_or(true);
-        if idle {
+        let confirmed_idle = !companion_ctx_exit.has_active_lease()
+            && matches!(
+                piulink_host_core::stream_admin::get_stream_state_on_port(
+                    admin_port_for_bg,
+                    host_fp_for_bg.as_deref(),
+                ),
+                Ok(s) if !s.is_busy()
+            );
+        if confirmed_idle {
             let _ = recovery_exit.repair_desktop();
         }
     }
     Ok(())
 }
+
+const POST_STREAM_GRACE_POLLS: u32 = 3; // >= 4.5s across 1500ms polls after active_streams drops to 0
+const ORPHAN_IDLE_POLLS: u32 = 10; // ~15s idle grace for pre-stream prepare
+
+#[derive(Debug, Default)]
+struct RecoveryWatcherState {
+    saw_active: bool,
+    post_stream_idle_polls: u32,
+    orphan_idle_polls: u32,
+}
+
+impl RecoveryWatcherState {
+    /// Advances one 1.5s poll tick and returns `true` when desktop recovery should be attempted.
+    /// Admin poll errors (`state.is_none()`), active/pending stream state (`state.is_busy()`),
+    /// and unexpired companion display leases all defer recovery.
+    fn step(
+        &mut self,
+        state: Option<&piulink_host_core::stream_admin::StreamHostState>,
+        has_active_lease: bool,
+        has_pending_journal: bool,
+    ) -> bool {
+        let Some(st) = state else {
+            // Admin poll error -> unknown state; defer recovery and do not advance idle counters.
+            return false;
+        };
+        if st.active_streams > 0 {
+            self.saw_active = true;
+            self.post_stream_idle_polls = 0;
+            self.orphan_idle_polls = 0;
+            return false;
+        }
+        if st.is_busy() || has_active_lease {
+            self.post_stream_idle_polls = 0;
+            self.orphan_idle_polls = 0;
+            return false;
+        }
+        if self.saw_active {
+            self.post_stream_idle_polls = self.post_stream_idle_polls.saturating_add(1);
+            if self.post_stream_idle_polls >= POST_STREAM_GRACE_POLLS {
+                self.saw_active = false;
+                self.post_stream_idle_polls = 0;
+                self.orphan_idle_polls = 0;
+                return has_pending_journal;
+            }
+            return false;
+        }
+        if has_pending_journal {
+            self.orphan_idle_polls = self.orphan_idle_polls.saturating_add(1);
+            if self.orphan_idle_polls >= ORPHAN_IDLE_POLLS {
+                self.orphan_idle_polls = 0;
+                return true;
+            }
+        } else {
+            self.orphan_idle_polls = 0;
+        }
+        false
+    }
+}
+
+/// Runs headless pre-login companion + direct invite bridge spawned by `piulink-stream-service`
+/// (`--prelogin-bridge`) until `PIULINK_PRELOGIN_HANDOFF_EVENT` is signaled on user sign-in.
+fn run_prelogin_bridge(config: &HostConfig, args: &HostArgs) -> Result<()> {
+    let authority_path = config.root_dir.join("device-access.json");
+    let mut authority = DeviceAccessAuthority::open(authority_path)?;
+    let tls_identity = HostTlsIdentity::load_or_create(&config.root_dir).ok();
+    if let Some(id) = &tls_identity {
+        let _ = authority.set_host_fingerprint(&id.spki_fingerprint_sha256_upper);
+    }
+    let host_fingerprint = tls_identity
+        .as_ref()
+        .map(|id| id.spki_fingerprint_sha256_upper.clone())
+        .unwrap_or_else(|| authority.host_fingerprint().to_string());
+    let shared_authority = Arc::new(Mutex::new(authority));
+    let recovery = DisplayRecoveryJournal::new(config.root_dir.join("display-recovery.json"));
+
+    let companion_port = args.companion_port.unwrap_or(COMPANION_PORT);
+    let bind_ip: [u8; 4] = if args.loopback {
+        [127, 0, 0, 1]
+    } else {
+        [0, 0, 0, 0]
+    };
+    let bind_addr: SocketAddr = (bind_ip, companion_port).into();
+    let mut companion_ctx = CompanionContext::new(host_fingerprint)
+        .with_authority(shared_authority.clone())
+        .with_paired_state_path(config.root_dir.join("state.json"))
+        .with_recovery(recovery)
+        .with_os_clipboard(false);
+    if let Some(id) = &tls_identity {
+        companion_ctx = companion_ctx.with_tls_identity(id);
+    }
+    let companion = DisplayCompanionServer::start_with_context(bind_addr, companion_ctx).ok();
+
+    let direct_exe = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("piulink-direct.exe")))
+        .unwrap_or_else(|| PathBuf::from("piulink-direct.exe"));
+    let direct_invite_runner = DirectInviteRunner::spawn(
+        shared_authority,
+        config.root_dir.clone(),
+        direct_exe,
+    );
+
+    wait_for_prelogin_handoff_event();
+
+    // Release TCP 48011 immediately on handoff so the signed-in user's PiuLink.Host can bind it.
+    drop(companion);
+    drop(direct_invite_runner);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn wait_for_prelogin_handoff_event() {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenEventW, WaitForSingleObject, INFINITE};
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    let Ok(event_name) = std::env::var("PIULINK_PRELOGIN_HANDOFF_EVENT") else {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    };
+    let trimmed = event_name.trim();
+    if trimmed.is_empty() {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+    let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe { OpenEventW(SYNCHRONIZE, 0, wide.as_ptr()) };
+    if handle.is_null() {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+    loop {
+        let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+        if wait == WAIT_OBJECT_0 {
+            break;
+        }
+    }
+    unsafe { CloseHandle(handle) };
+}
+
+#[cfg(not(windows))]
+fn wait_for_prelogin_handoff_event() {}
 
 #[cfg(windows)]
 fn enable_per_monitor_v2_dpi_awareness() {
@@ -765,5 +901,51 @@ mod tests {
 
         let audio = parse_args(&["--save-setup-audio".into()]).unwrap();
         assert_eq!(audio.audio_action.as_deref(), Some("--save-setup-audio"));
+
+        let prelogin = parse_args(&["--prelogin-bridge".into()]).unwrap();
+        assert!(prelogin.prelogin_bridge);
+        assert!(prelogin.silent);
+
+        let sign_in = parse_args(&["--sign-in".into()]).unwrap();
+        assert!(sign_in.silent);
+        assert!(!sign_in.prelogin_bridge);
+    }
+
+    #[test]
+    fn recovery_watcher_respects_grace_window_leases_pending_gates_and_poll_errors() {
+        use piulink_host_core::stream_admin::StreamHostState;
+
+        let mk = |active: u32, launch_pending: bool, display_prepared: bool| StreamHostState {
+            active_streams: active,
+            current_application_id: 0,
+            launch_pending,
+            display_prepared,
+            busy: active > 0 || launch_pending || display_prepared,
+            live_video_resize: true,
+            live_video_frame_rate: true,
+            per_session_capture_output: true,
+            live_display_inventory: true,
+            displays: Vec::new(),
+        };
+
+        let mut watcher = RecoveryWatcherState::default();
+        // Active stream starts.
+        assert!(!watcher.step(Some(&mk(1, false, false)), false, true));
+        assert!(watcher.saw_active);
+
+        // Stream drops to 0, but admin poll errors must NEVER trigger recovery.
+        assert!(!watcher.step(None, false, true));
+        assert!(!watcher.step(None, false, true));
+
+        // Unexpired companion lease or pending launch gate defers recovery.
+        assert!(!watcher.step(Some(&mk(0, true, false)), false, true));
+        assert!(!watcher.step(Some(&mk(0, false, true)), false, true));
+        assert!(!watcher.step(Some(&mk(0, false, false)), true, true));
+
+        // Confirmed idle requires POST_STREAM_GRACE_POLLS consecutive polls (>= 4.5s).
+        for _ in 0..(POST_STREAM_GRACE_POLLS - 1) {
+            assert!(!watcher.step(Some(&mk(0, false, false)), false, true));
+        }
+        assert!(watcher.step(Some(&mk(0, false, false)), false, true));
     }
 }

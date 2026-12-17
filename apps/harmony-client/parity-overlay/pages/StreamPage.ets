@@ -355,6 +355,7 @@ struct StreamPage {
   private touchpadSensitivity: number = 1.5;     // 触控板灵敏度
   private hostScreenOff: boolean = false;        // 被控端息屏状态
   private lockOnDisconnect: boolean = false;     // 断开后锁定主机状态
+  private lockOnDisconnectPollGen: number = 0;   // 防止并发切换竞态
   private superScreenActive: boolean = false;    // 超级屏状态
   private cachedDisplays: StreamDisplayItem[] = [];
   private companionPort: number = DEFAULT_COMPANION_PORT;
@@ -1103,27 +1104,41 @@ struct StreamPage {
    * 断开后锁定主机切换（op=7）：等待主机 0x55A1 ACK 确认后再更新开关状态
    */
   private async toggleLockOnDisconnect(enabled: boolean): Promise<void> {
+    const gen = ++this.lockOnDisconnectPollGen;
     const previous = this.lockOnDisconnect;
-    const expected = enabled ? 1 : 0;
-    const rc = MoonBridge.sendPiuLinkControl(7, expected);
+    const requestValue = enabled ? 1 : 0;
+    const expectedAck = enabled ? 2 : 1;
+    const rc = MoonBridge.sendPiuLinkControl(7, requestValue);
     if (rc < 0) {
-      this.lockOnDisconnect = previous;
-      ToastQueue.show({ message: '当前主机或协议版本暂不支持断开后自动锁屏', duration: 2200 });
+      if (this.lockOnDisconnectPollGen === gen) {
+        this.lockOnDisconnect = previous;
+        ToastQueue.show({ message: '当前主机或协议版本暂不支持断开后自动锁屏', duration: 2200 });
+      }
       return;
     }
     ToastQueue.show({ message: '正在等待主机确认断开后锁屏...', duration: 1200 });
     const deadline = Date.now() + 1500;
     while (Date.now() < deadline) {
+      if (this.lockOnDisconnectPollGen !== gen || this.pageDisposed) {
+        return;
+      }
       const ack = MoonBridge.getPiuLinkControlAck(7);
-      if (ack === expected) {
+      if (ack === expectedAck) {
         this.lockOnDisconnect = enabled;
         ToastQueue.show({ message: enabled ? '断开后锁定主机 · 已开启' : '断开后锁定主机 · 已关闭', duration: 1800 });
         return;
       }
+      if (ack === 0) {
+        this.lockOnDisconnect = previous;
+        ToastQueue.show({ message: '当前主机或协议版本暂不支持断开后自动锁屏', duration: 2200 });
+        return;
+      }
       await new Promise<void>(resolve => setTimeout(resolve, 50));
     }
-    this.lockOnDisconnect = previous;
-    ToastQueue.show({ message: '主机未确认断开后锁屏设置，已保留原状态', duration: 2200 });
+    if (this.lockOnDisconnectPollGen === gen && !this.pageDisposed) {
+      this.lockOnDisconnect = previous;
+      ToastQueue.show({ message: '主机未确认断开后锁屏设置，已保留原状态', duration: 2200 });
+    }
   }
 
   /**

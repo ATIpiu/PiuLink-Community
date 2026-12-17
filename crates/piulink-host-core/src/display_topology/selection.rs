@@ -7,7 +7,7 @@ use crate::virtual_devices::{
     ensure_vdd_curated_settings, ensure_vdd_custom_mode, inspect_vdd, set_vdd_enabled,
     set_vdd_monitor_count,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 /// Validates a `DisplaySelectionRequest` before mutating topology.
 pub fn validate_selection_request(req: &DisplaySelectionRequest) -> Result<()> {
@@ -89,7 +89,7 @@ pub fn apply_display_selection(
             let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
                 (None, Vec::new());
             let monitor_modes = capture_physical_monitor_modes(&displays);
-            let _ = j.begin_session_with_hardware_details(
+            j.begin_session_with_hardware_details(
                 physical,
                 wants_managed_vdd || req.enable_virtual_display.unwrap_or(false),
                 placements,
@@ -107,7 +107,8 @@ pub fn apply_display_selection(
                 primary_monitor_path,
                 monitor_scales,
                 monitor_modes,
-            );
+            )
+            .context("Failed to write display recovery journal before mutating display topology")?;
         }
     }
 

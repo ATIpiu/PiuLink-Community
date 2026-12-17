@@ -47,6 +47,31 @@ enum PrepareOutcome {
     Conflict(&'static str),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchGateRejection {
+    MissingPermit,
+    DisplayNotPrepared,
+    MissingPermitAndDisplay,
+}
+
+impl LaunchGateRejection {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::MissingPermit => "launch_permit_missing",
+            Self::DisplayNotPrepared => "display_not_prepared",
+            Self::MissingPermitAndDisplay => "launch_gate_not_ready",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::MissingPermit => "Launch permit is missing or expired",
+            Self::DisplayNotPrepared => "Display preparation gate is not ready",
+            Self::MissingPermitAndDisplay => "Launch permit and display preparation gate are not ready",
+        }
+    }
+}
+
 impl Gate {
     fn arm(&self, id: &str, owner: [u8; 32], address: HostAddress) -> Result<()> {
         ensure!(
@@ -162,6 +187,14 @@ impl Gate {
         self.launch_checked_with_share(id, cert, address, mode, |output, _shared| start(output))
     }
 
+    pub fn pending_state(&self) -> (bool, bool) {
+        let grants = self.0.lock().unwrap();
+        let now = Instant::now();
+        let launch_pending = grants.permit.as_ref().is_some_and(|p| p.expires > now);
+        let display_prepared = grants.display.as_ref().is_some_and(|l| l.expires > now);
+        (launch_pending, display_prepared)
+    }
+
     pub fn launch_checked_with_share<T, E>(
         &self,
         id: Option<&String>,
@@ -170,6 +203,18 @@ impl Gate {
         mode: Option<&String>,
         start: impl FnOnce(Option<String>, bool) -> std::result::Result<Option<T>, E>,
     ) -> Option<std::result::Result<Option<T>, E>> {
+        self.launch_checked_with_share_diagnosed(id, cert, address, mode, start)
+            .ok()
+    }
+
+    pub fn launch_checked_with_share_diagnosed<T, E>(
+        &self,
+        id: Option<&String>,
+        cert: &[u8],
+        address: HostAddress,
+        mode: Option<&String>,
+        start: impl FnOnce(Option<String>, bool) -> std::result::Result<Option<T>, E>,
+    ) -> std::result::Result<std::result::Result<Option<T>, E>, LaunchGateRejection> {
         let (permit, display, output, shared) = {
             let mut grants = self.0.lock().unwrap();
             let owner = <[u8; 32]>::from(Sha256::digest(cert));
@@ -186,21 +231,32 @@ impl Gate {
                     && l.expires > now
             });
             if !permitted || !prepared {
+                let rejection = match (permitted, prepared) {
+                    (false, true) => LaunchGateRejection::MissingPermit,
+                    (true, false) => LaunchGateRejection::DisplayNotPrepared,
+                    _ => LaunchGateRejection::MissingPermitAndDisplay,
+                };
                 let permit_address = grants.permit.as_ref().map(|p| p.address);
                 let display_mode = grants.display.as_ref().map(|l| l.mode.as_str());
                 eprintln!(
-                    "Host launch gate rejected (403): permitted={permitted}, prepared={prepared}, request_id={id:?}, address={address:?}, permit_address={permit_address:?}, mode={mode:?}, display_mode={display_mode:?}"
+                    "Host launch gate rejected (403, {}): permitted={permitted}, prepared={prepared}, request_id={id:?}, address={address:?}, permit_address={permit_address:?}, mode={mode:?}, display_mode={display_mode:?}",
+                    rejection.code()
                 );
-                return None;
+                return Err(rejection);
             }
-            let permit = grants.permit.take()?;
+            let Some(permit) = grants.permit.take() else {
+                return Err(LaunchGateRejection::MissingPermit);
+            };
             if permit.address != address {
                 eprintln!(
                     "Host launch gate accepted cross-address request: request_id={id:?}, permit_address={:?}, launch_address={address:?}",
                     permit.address
                 );
             }
-            let display = grants.display.take()?;
+            let Some(display) = grants.display.take() else {
+                grants.permit = Some(permit);
+                return Err(LaunchGateRejection::DisplayNotPrepared);
+            };
             let output = display.output.clone();
             let shared = display.shared;
             (permit, display, output, shared)
@@ -215,7 +271,7 @@ impl Gate {
                 grants.display = Some(display);
             }
         }
-        Some(outcome)
+        Ok(outcome)
     }
 }
 
@@ -601,10 +657,26 @@ fn handle<R: BufRead>(
             }
             Some("/api/piulink/state") => {
                 let (current_app, playing) = host.sessions.status();
+                let (launch_pending, display_prepared) = host
+                    .gate
+                    .as_ref()
+                    .map(|g| g.pending_state())
+                    .unwrap_or((false, false));
+                let busy = playing > 0 || launch_pending || display_prepared;
                 (
                     200,
-                    json!({"activeStreams":playing,"currentApplicationId":current_app.unwrap_or(0),
-                    "liveVideoResize":true,"liveVideoFrameRate":true,"perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::management_displays()}),
+                    json!({
+                        "activeStreams": playing,
+                        "currentApplicationId": current_app.unwrap_or(0),
+                        "launchPending": launch_pending,
+                        "displayPrepared": display_prepared,
+                        "busy": busy,
+                        "liveVideoResize": true,
+                        "liveVideoFrameRate": true,
+                        "perSessionCaptureOutput": true,
+                        "liveDisplayInventory": true,
+                        "displays": crate::display::management_displays()
+                    }),
                 )
             }
             Some("/api/config") if host.sessions.is_stopping() => {
@@ -1171,6 +1243,39 @@ mod tests {
             gate.prepare(&json!({"requestId": id2, "owner": owner_a, "mode": mode, "ready": true}), || true).unwrap(),
             PrepareOutcome::Conflict("stream active")
         );
+    }
+
+    #[test]
+    fn launch_gate_rejection_distinguishes_missing_permit_and_unprepared_display_and_tracks_pending_state() {
+        let gate = Gate::default();
+        let id = uuid::Uuid::new_v4().to_string();
+        let owner: [u8; 32] = Sha256::digest(b"diag-client").into();
+        let peer = "192.0.2.9".parse().unwrap();
+        let mode = String::from("1920x1080x60");
+
+        assert_eq!(gate.pending_state(), (false, false));
+
+        let both_missing: std::result::Result<std::result::Result<Option<()>, ()>, LaunchGateRejection> =
+            gate.launch_checked_with_share_diagnosed(Some(&id), b"diag-client", peer, Some(&mode), |_, _| Ok(Some(())));
+        assert_eq!(both_missing, Err(LaunchGateRejection::MissingPermitAndDisplay));
+
+        gate.arm(&id, owner, peer).unwrap();
+        assert_eq!(gate.pending_state(), (true, false));
+
+        let display_missing: std::result::Result<std::result::Result<Option<()>, ()>, LaunchGateRejection> =
+            gate.launch_checked_with_share_diagnosed(Some(&id), b"diag-client", peer, Some(&mode), |_, _| Ok(Some(())));
+        assert_eq!(display_missing, Err(LaunchGateRejection::DisplayNotPrepared));
+
+        let display = json!({"requestId": id, "owner": hex::encode(owner), "mode": mode, "ready": true});
+        gate.prepare(&display, || false).unwrap();
+        assert_eq!(gate.pending_state(), (true, true));
+
+        gate.revoke(Some(owner));
+        assert_eq!(gate.pending_state(), (false, true));
+
+        let permit_missing: std::result::Result<std::result::Result<Option<()>, ()>, LaunchGateRejection> =
+            gate.launch_checked_with_share_diagnosed(Some(&id), b"diag-client", peer, Some(&mode), |_, _| Ok(Some(())));
+        assert_eq!(permit_missing, Err(LaunchGateRejection::MissingPermit));
     }
 
     #[test]

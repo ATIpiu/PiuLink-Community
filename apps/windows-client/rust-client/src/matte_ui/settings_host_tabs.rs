@@ -570,11 +570,11 @@ pub(super) fn render_host_network_tab(mut state: Signal<MatteUiState>) -> Elemen
                                     return;
                                 }
                                 let Ok(ping) = ping_raw.parse::<i32>() else {
-                                    state.write().host_engine_error = "心跳超时须为 -1 或非负整数（毫秒）。".to_string();
+                                    state.write().host_engine_error = "心跳超时须为 -1（默认 20 秒）或正整数（毫秒）。".to_string();
                                     return;
                                 };
-                                if ping < -1 {
-                                    state.write().host_engine_error = "心跳超时须大于或等于 -1（-1 表示默认 20 秒）。".to_string();
+                                if ping < -1 || ping == 0 {
+                                    state.write().host_engine_error = "心跳超时须为 -1（默认 20 秒）或正整数（毫秒），不可为 0。".to_string();
                                     return;
                                 }
                                 let cfg = {

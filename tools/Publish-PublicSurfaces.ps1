@@ -46,12 +46,22 @@ function Deploy-VpsDelta([string]$DistDir, [string]$HostName, [string]$Slug) {
         throw 'Refusing VPS deployment: dist/index.html does not use /piulink/assets/.'
     }
     $includeItems = @('index.html', 'assets')
-    if (Test-Path -LiteralPath (Join-Path $DistDir 'help') -PathType Container) {
+    $hasHelp = Test-Path -LiteralPath (Join-Path $DistDir 'help') -PathType Container
+    $hasSitemap = Test-Path -LiteralPath (Join-Path $DistDir 'sitemap.xml') -PathType Leaf
+    if ($hasHelp) {
         $includeItems += 'help'
     }
-    if (Test-Path -LiteralPath (Join-Path $DistDir 'sitemap.xml') -PathType Leaf) {
+    if ($hasSitemap) {
         $includeItems += 'sitemap.xml'
     }
+    $removeTargets = @('"$rel/piulink/assets"', '"$rel/piulink/index.html"')
+    if ($hasHelp) {
+        $removeTargets += '"$rel/piulink/help"'
+    }
+    if ($hasSitemap) {
+        $removeTargets += '"$rel/piulink/sitemap.xml"'
+    }
+    $removeCmd = "rm -rf $($removeTargets -join ' ')"
     $deltaTgz = Join-Path ([IO.Path]::GetTempPath()) "piulink-delta-$Slug.tgz"
     $remoteTgz = "/tmp/piulink-delta-$Slug.tgz"
     & tar -C $DistDir -czf $deltaTgz @includeItems
@@ -65,9 +75,10 @@ suffix=`$(cut -d- -f1 /proc/sys/kernel/random/uuid)
 rel="/var/www/atipiu-blog/releases/piulink-$Slug-`$suffix"
 mkdir -p "`$rel"
 cp -al /var/www/atipiu-blog/current/. "`$rel/"
-rm -rf "`$rel/piulink/assets" "`$rel/piulink/index.html"
+$removeCmd
 tar -xzf "$remoteTgz" -C "`$rel/piulink"
 chmod -R a+rX "`$rel/piulink/assets"
+[ -d "`$rel/piulink/help" ] && chmod -R a+rX "`$rel/piulink/help"
 chmod 644 "`$rel/piulink/index.html"
 [ -f "`$rel/piulink/sitemap.xml" ] && chmod 644 "`$rel/piulink/sitemap.xml"
 ln -sfn "`$rel" /var/www/atipiu-blog/current_tmp

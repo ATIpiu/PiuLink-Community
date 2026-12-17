@@ -48,6 +48,20 @@ pub struct CompanionContext {
         Arc<Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
     pub(super) microphone_in_use_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub(super) authorized_peers: Arc<Mutex<HashMap<String, Instant>>>,
+    #[cfg(test)]
+    pub(super) test_arm_stream_launch:
+        Option<Arc<dyn Fn(&str, &str, std::net::IpAddr) -> anyhow::Result<()> + Send + Sync>>,
+    #[cfg(test)]
+    pub(super) test_prepare_display_lease: Option<
+        Arc<
+            dyn Fn(&str, &str, bool, Option<&str>, Option<&str>, bool) -> anyhow::Result<bool>
+                + Send
+                + Sync,
+        >,
+    >,
+    #[cfg(test)]
+    pub(super) test_get_stream_state:
+        Option<Arc<dyn Fn() -> anyhow::Result<crate::stream_admin::StreamHostState> + Send + Sync>>,
 }
 
 impl CompanionContext {
@@ -88,7 +102,72 @@ impl CompanionContext {
             microphone_active_usb_probe: Arc::new(Mutex::new(None)),
             microphone_in_use_probe: None,
             authorized_peers: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            test_arm_stream_launch: None,
+            #[cfg(test)]
+            test_prepare_display_lease: None,
+            #[cfg(test)]
+            test_get_stream_state: None,
         }
+    }
+
+    pub fn has_active_lease(&self) -> bool {
+        let now = Instant::now();
+        self.lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|l| l.expires_at > now)
+    }
+
+    pub(super) fn arm_stream_launch(
+        &self,
+        request_id: &str,
+        peer_fp: &str,
+        peer_ip: std::net::IpAddr,
+    ) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_arm_stream_launch {
+            return hook(request_id, peer_fp, peer_ip);
+        }
+        crate::stream_admin::arm_stream_launch(
+            Some(self.host_fingerprint.as_str()),
+            request_id,
+            peer_fp,
+            peer_ip,
+        )
+    }
+
+    pub(super) fn prepare_display_lease_shared(
+        &self,
+        request_id: &str,
+        peer_fp: &str,
+        ready: bool,
+        output_name: Option<&str>,
+        mode: Option<&str>,
+        shared: bool,
+    ) -> anyhow::Result<bool> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_prepare_display_lease {
+            return hook(request_id, peer_fp, ready, output_name, mode, shared);
+        }
+        crate::stream_admin::prepare_display_lease_shared(
+            Some(self.host_fingerprint.as_str()),
+            request_id,
+            peer_fp,
+            ready,
+            output_name,
+            mode,
+            shared,
+        )
+    }
+
+    pub(super) fn get_stream_state(&self) -> anyhow::Result<crate::stream_admin::StreamHostState> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_get_stream_state {
+            return hook();
+        }
+        crate::stream_admin::get_stream_state(Some(self.host_fingerprint.as_str()))
     }
 
     pub fn with_os_clipboard(mut self, enabled: bool) -> Self {

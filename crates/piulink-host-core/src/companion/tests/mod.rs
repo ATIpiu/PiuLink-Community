@@ -401,9 +401,11 @@ pub(super) fn start_paired_test_server() -> (
     let host_fp = auth.host_fingerprint().to_string();
     auth.register_device(&client_id.fingerprint_sha256_upper, "Test Tablet", true)
         .unwrap();
-    let ctx = CompanionContext::new(host_fp.clone())
+    let mut ctx = CompanionContext::new(host_fp.clone())
         .with_authority(Arc::new(Mutex::new(auth)))
         .with_tls_identity(&host_id);
+    ctx.test_arm_stream_launch = Some(Arc::new(|_, _, _| Ok(())));
+    ctx.test_prepare_display_lease = Some(Arc::new(|_, _, _, _, _, _| Ok(false)));
     let server =
         DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx)
             .unwrap();
@@ -532,6 +534,162 @@ fn post_displays_select_validates_parity_rules_and_selects_primary() {
     assert!(serde_json::to_vec(&j).unwrap().len() <= 4096);
 
     server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn post_displays_select_propagates_arm_and_prepare_errors_and_never_drops_specific_monitor() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-comp-select-err-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host_id = HostTlsIdentity::load_or_create(&dir).unwrap();
+    let client_id = HostTlsIdentity::generate().unwrap();
+    let mut auth = DeviceAccessAuthority::open(dir.join("device-access.json")).unwrap();
+    let host_fp = auth.host_fingerprint().to_string();
+    auth.register_device(&client_id.fingerprint_sha256_upper, "Test Tablet", true)
+        .unwrap();
+    let shared_auth = Arc::new(Mutex::new(auth));
+
+    // 1. arm_stream_launch failure -> 503 stream_launch_arm_failed (never 200 ready)
+    let mut ctx_arm_fail = CompanionContext::new(host_fp.clone())
+        .with_authority(shared_auth.clone())
+        .with_tls_identity(&host_id);
+    ctx_arm_fail.test_arm_stream_launch =
+        Some(Arc::new(|_, _, _| Err(anyhow::anyhow!("admin unreachable"))));
+    let mut srv_arm =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_arm_fail)
+            .unwrap();
+    let (st, j) = send_mtls_http(
+        srv_arm.local_addr(),
+        &client_id,
+        "POST",
+        "/v1/displays/select",
+        Some(&serde_json::json!({ "exclusive": false })),
+    );
+    assert_eq!(st, 503, "{j}");
+    assert_eq!(j["error"], "stream_launch_arm_failed");
+    srv_arm.stop();
+
+    // 2. prepare_display_lease_shared non-409 error -> 503 display_lease_prepare_failed
+    let mut ctx_prep_fail = CompanionContext::new(host_fp.clone())
+        .with_authority(shared_auth.clone())
+        .with_tls_identity(&host_id);
+    ctx_prep_fail.test_arm_stream_launch = Some(Arc::new(|_, _, _| Ok(())));
+    ctx_prep_fail.test_prepare_display_lease =
+        Some(Arc::new(|_, _, _, _, _, _| Err(anyhow::anyhow!("connection refused"))));
+    let mut srv_prep =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_prep_fail)
+            .unwrap();
+    let (st, j) = send_mtls_http(
+        srv_prep.local_addr(),
+        &client_id,
+        "POST",
+        "/v1/displays/select",
+        Some(&serde_json::json!({ "exclusive": false })),
+    );
+    assert_eq!(st, 503, "{j}");
+    assert_eq!(j["error"], "display_lease_prepare_failed");
+    srv_prep.stop();
+
+    // 3. Specific monitor requested + final prepare_display_lease fails with HTTP 400 ->
+    //    must NOT silently fall back to output=None; returns 409 display_output_unavailable.
+    let active_display_id = crate::companion::enumerate_displays()
+        .into_iter()
+        .find(|d| !d.is_virtual)
+        .or_else(|| crate::companion::enumerate_displays().into_iter().next())
+        .map(|d| d.device_id)
+        .unwrap_or_else(|| "headless-fallback".to_string());
+    let saw_none_fallback = Arc::new(AtomicBool::new(false));
+    let saw_none_flag = saw_none_fallback.clone();
+    let mut ctx_specific = CompanionContext::new(host_fp.clone())
+        .with_authority(shared_auth.clone())
+        .with_tls_identity(&host_id);
+    ctx_specific.test_arm_stream_launch = Some(Arc::new(|_, _, _| Ok(())));
+    ctx_specific.test_prepare_display_lease = Some(Arc::new(move |_, _, ready, output, _, _| {
+        if !ready {
+            return Ok(false);
+        }
+        if output.is_none() {
+            saw_none_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(false);
+        }
+        Err(anyhow::anyhow!("Stream admin /api/piulink/prepared failed with HTTP 400"))
+    }));
+    let mut srv_specific =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_specific)
+            .unwrap();
+    let (st, j) = send_mtls_http(
+        srv_specific.local_addr(),
+        &client_id,
+        "POST",
+        "/v1/displays/select",
+        Some(&serde_json::json!({
+            "exclusive": false,
+            "deviceId": active_display_id,
+        })),
+    );
+    assert_eq!(st, 409, "{j}");
+    assert_eq!(j["error"], "display_output_unavailable");
+    assert_eq!(j["reselectDisplay"], true);
+    assert!(
+        !saw_none_fallback.load(std::sync::atomic::Ordering::SeqCst),
+        "must not silently fall back to output=None when specific monitor was requested"
+    );
+    srv_specific.stop();
+
+    // 4. /v1/displays/lease release when admin state poll errors must defer desktop repair.
+    let recovery = crate::recovery::DisplayRecoveryJournal::new(dir.join("display-recovery.json"));
+    recovery
+        .begin_session(vec![r"\\.\DISPLAY1".to_string()], true, vec![])
+        .unwrap();
+    let mut ctx_lease = CompanionContext::new(host_fp)
+        .with_authority(shared_auth)
+        .with_tls_identity(&host_id)
+        .with_recovery(recovery.clone());
+    ctx_lease.test_get_stream_state =
+        Some(Arc::new(|| Err(anyhow::anyhow!("admin poll timeout"))));
+    let mut srv_lease =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_lease)
+            .unwrap();
+    let (st, j) = send_mtls_http(
+        srv_lease.local_addr(),
+        &client_id,
+        "POST",
+        "/v1/displays/lease",
+        Some(&serde_json::json!({
+            "requestId": "44444444-4444-4444-8444-444444444444",
+            "action": "release"
+        })),
+    );
+    assert_eq!(st, 200, "{j}");
+    assert!(
+        recovery.load_pending().is_some(),
+        "lease release must NOT repair/clear recovery journal when admin poll fails"
+    );
+    srv_lease.stop();
+
+    // 5. /v1/displays/session rejects live FPS > 240 (unified with live_capture.rs).
+    let (dir2, client_id2, _, mut srv_fps) = start_paired_test_server();
+    let (st, j) = send_mtls_http(
+        srv_fps.local_addr(),
+        &client_id2,
+        "POST",
+        "/v1/displays/session",
+        Some(&serde_json::json!({
+            "sessionId": "55555555-5555-4555-8555-555555555555",
+            "action": "enter-super-screen",
+            "width": 1920,
+            "height": 1080,
+            "fps": 300
+        })),
+    );
+    assert_eq!(st, 400, "{j}");
+    assert_eq!(j["error"], "invalid_request");
+    srv_fps.stop();
+    let _ = std::fs::remove_dir_all(&dir2);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

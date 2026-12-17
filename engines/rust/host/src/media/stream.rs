@@ -129,12 +129,13 @@ pub fn stream(
         thread::Builder::new()
             .name("piulink-capture-prewarm".into())
             .spawn(move || {
+                let prewarm_deadline = Instant::now() + Duration::from_secs(9);
                 let result = Capture::start_with_notice(
                     prewarm_mode,
                     prewarm_output.as_deref(),
                     prewarm_method.as_deref(),
                     prewarm_adapter.as_deref(),
-                    None,
+                    Some(prewarm_deadline),
                     true,
                     prewarm_feeds.as_ref(),
                     |_| Ok(()),
@@ -300,7 +301,7 @@ pub fn stream(
                         output,
                         capture_method,
                         capture_adapter,
-                        None,
+                        Some(Instant::now() + Duration::from_secs(9)),
                         true,
                         feeds,
                         |hdr| {
@@ -323,7 +324,7 @@ pub fn stream(
                         mode.audio_layout,
                         route,
                         mode.audio_qos,
-                        crate::session_timeout::Deadline::at(session_started, ping_timeout),
+                        crate::session_timeout::Deadline::new(ping_timeout),
                     )
                     .map_err(|e| eprintln!("Audio: worker could not start: {e}"))
                     .ok();

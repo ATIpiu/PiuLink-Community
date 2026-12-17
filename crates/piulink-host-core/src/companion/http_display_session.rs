@@ -91,21 +91,21 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     }
                     _ => false,
                 };
-                let fps_ok = cmd.fps.is_none_or(|f| (15..=480).contains(&f));
+                let fps_ok = cmd.fps.is_none_or(|f| (15..=240).contains(&f));
                 dims_ok && fps_ok && cmd.expected_count.is_none()
             }
             "stream-mode" => {
                 cmd.key.as_deref().is_some_and(is_valid_hex64)
                     && cmd.width.is_some_and(|w| (320..=8192).contains(&w) && w % 2 == 0)
                     && cmd.height.is_some_and(|h| (320..=8192).contains(&h) && h % 2 == 0)
-                    && cmd.fps.is_some_and(|f| (15..=480).contains(&f))
+                    && cmd.fps.is_some_and(|f| (15..=240).contains(&f))
                     && cmd.expected_count.is_none()
             }
             "resize" | "resize-stream" | "resize-display-stream" => {
                 cmd.key.as_deref().is_some_and(|k| !k.trim().is_empty())
                     && cmd.width.is_some_and(|w| w > 0)
                     && cmd.height.is_some_and(|h| h > 0)
-                    && cmd.fps.is_none_or(|f| (15..=480).contains(&f))
+                    && cmd.fps.is_none_or(|f| (15..=240).contains(&f))
                     && cmd.expected_count.is_none()
             }
             "enable" | "disable" => {
@@ -480,6 +480,19 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 );
             }
             "enter-super-screen" => {
+                let prev_exclusive = *ctx
+                    .exclusive_display
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let prev_selected = ctx
+                    .selected_display_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let prev_virtual_preexisting = *ctx
+                    .super_screen_virtual_preexisting
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let virtual_was_preexisting = detect_preexisting_virtual_display(
                     *ctx.virtual_extension_active
                         .lock()
@@ -495,10 +508,22 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     .unwrap_or_else(|e| e.into_inner()) = virtual_was_preexisting;
                 // Snapshot the clean physical desktop (primary monitor, DPI scales, modes,
                 // windows) BEFORE enabling MttVDD so PnP arrival cannot pollute the baseline.
-                crate::display_topology::snapshot_super_screen_recovery_if_missing(
+                if let Err(err) = crate::display_topology::snapshot_super_screen_recovery_if_missing(
                     ctx.recovery.as_ref(),
                     Some(virtual_was_preexisting),
-                );
+                ) {
+                    *ctx.super_screen_virtual_preexisting
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = prev_virtual_preexisting;
+                    return write_json_response(
+                        reader.into_inner(),
+                        503,
+                        &serde_json::json!({
+                            "error": "display_recovery_snapshot_failed",
+                            "detail": err.to_string(),
+                        }),
+                    );
+                }
                 let hold_active = peer_fp.is_some_and(|fp| {
                     crate::stream_admin::live_topology_hold(host_fp, &cmd.session_id, fp, 7000)
                         .is_ok()
@@ -627,18 +652,48 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                 ) {
                                     Ok(v) => encoded_video = Some(v),
                                     Err(err) => {
-                                        if err.to_string().contains("failed with HTTP")
-                                            || crate::stream_admin::get_stream_state(host_fp).is_ok()
-                                        {
-                                            return write_json_response(
-                                                reader.into_inner(),
-                                                409,
-                                                &serde_json::json!({
-                                                    "error": "outputs_changed",
-                                                    "detail": err.to_string(),
-                                                }),
+                                        if hold_active {
+                                            let _ = crate::stream_admin::live_topology_hold(
+                                                host_fp,
+                                                &cmd.session_id,
+                                                fp,
+                                                0,
                                             );
                                         }
+                                        if let Some(r) = ctx.recovery.as_ref() {
+                                            let _ = r.repair_desktop();
+                                        } else {
+                                            let _ = crate::display_topology::restore_available_physical_displays();
+                                        }
+                                        *ctx.exclusive_display
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = prev_exclusive;
+                                        *ctx.selected_display_id
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = prev_selected;
+                                        *ctx.super_screen_virtual_preexisting
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) =
+                                            prev_virtual_preexisting;
+                                        let detail = err.to_string();
+                                        let status = if detail.contains("failed with HTTP") {
+                                            409
+                                        } else {
+                                            503
+                                        };
+                                        let code = if status == 409 {
+                                            "outputs_changed"
+                                        } else {
+                                            "live_capture_switch_failed"
+                                        };
+                                        return write_json_response(
+                                            reader.into_inner(),
+                                            status,
+                                            &serde_json::json!({
+                                                "error": code,
+                                                "detail": detail,
+                                            }),
+                                        );
                                     }
                                 }
                             }

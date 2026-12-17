@@ -2,7 +2,7 @@ use std::{
     io,
     net::UdpSocket,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
@@ -41,6 +41,53 @@ pub(super) fn send_media_ping(sock: &UdpSocket, ping: Option<&[u8; 16]>, seq: &m
 
 pub(super) const DECODE_QUEUE_CAPACITY: usize = 8;
 const VIDEO_BURST_MAX_DATAGRAMS: usize = 2048;
+const POST_FIRST_FRAME_IDR_FIRST: Duration = Duration::from_secs(5);
+const POST_FIRST_FRAME_IDR_SECOND: Duration = Duration::from_secs(10);
+const POST_FIRST_FRAME_STALL_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StallAction {
+    None,
+    RequestIdr,
+    Terminate,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct VideoStallWatchdog {
+    last_decode_submit: Option<Instant>,
+    idr_stage: u8,
+}
+
+impl VideoStallWatchdog {
+    pub(super) fn poll(
+        &mut self,
+        first_frame_decoded: bool,
+        now: Instant,
+        last_decode_submit: Instant,
+    ) -> StallAction {
+        if !first_frame_decoded {
+            self.last_decode_submit = None;
+            self.idr_stage = 0;
+            return StallAction::None;
+        }
+        if self.last_decode_submit != Some(last_decode_submit) {
+            self.last_decode_submit = Some(last_decode_submit);
+            self.idr_stage = 0;
+        }
+        let elapsed = now.saturating_duration_since(last_decode_submit);
+        if elapsed >= POST_FIRST_FRAME_STALL_TIMEOUT {
+            StallAction::Terminate
+        } else if elapsed >= POST_FIRST_FRAME_IDR_SECOND && self.idr_stage < 2 {
+            self.idr_stage = 2;
+            StallAction::RequestIdr
+        } else if elapsed >= POST_FIRST_FRAME_IDR_FIRST && self.idr_stage < 1 {
+            self.idr_stage = 1;
+            StallAction::RequestIdr
+        } else {
+            StallAction::None
+        }
+    }
+}
 
 pub(super) struct DecodeJob {
     pub(super) unit: AccessUnit,
@@ -98,11 +145,14 @@ pub(super) fn run_video_loop(
     terminated: Arc<AtomicBool>,
     start_gate: Arc<(Mutex<StartState>, std::sync::Condvar)>,
 ) {
+    let started = Instant::now();
     let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(DECODE_QUEUE_CAPACITY);
     let first_frame_decoded = Arc::new(AtomicBool::new(false));
+    let last_decode_submit_ms = Arc::new(AtomicU64::new(0));
 
     let dec_stopped = Arc::clone(&stopped);
     let dec_first_decoded = Arc::clone(&first_frame_decoded);
+    let dec_last_submit_ms = Arc::clone(&last_decode_submit_ms);
     let dec_telemetry = Arc::clone(&telemetry);
     let dec_cmd_tx = cmd_tx.clone();
     let decode_thread = match thread::Builder::new()
@@ -156,6 +206,10 @@ pub(super) fn run_video_loop(
                     dec_telemetry.decode_needs_idr.store(true, Ordering::Release);
                     let _ = dec_cmd_tx.enqueue(SessionCommand::RequestIdr, true);
                 } else {
+                    dec_last_submit_ms.store(
+                        started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                        Ordering::Release,
+                    );
                     dec_first_decoded.store(true, Ordering::Release);
                     dec_telemetry
                         .video_frames_decoded
@@ -176,9 +230,10 @@ pub(super) fn run_video_loop(
         }
     };
 
-    let started = Instant::now();
     let mut last_ping = started;
     let mut last_idr_req = started;
+    let mut last_video_packet_at = started;
+    let mut stall_watchdog = VideoStallWatchdog::default();
     let mut any_traffic = false;
     let mut needs_idr = true;
     let mut dgram = [0u8; 4096];
@@ -189,8 +244,10 @@ pub(super) fn run_video_loop(
     let mut partial_frame_since: Option<(u32, Instant)> = None;
 
     while !stopped.load(Ordering::Acquire) {
-        if decode_thread.is_finished() || (!first_frame_decoded.load(Ordering::Acquire)
-            && started.elapsed() >= Duration::from_secs(12)) {
+        let first_decoded = first_frame_decoded.load(Ordering::Acquire);
+        if decode_thread.is_finished()
+            || (!first_decoded && started.elapsed() >= Duration::from_secs(12))
+        {
             if wait_until_started(&start_gate)
                 && !stopped.load(Ordering::Acquire)
                 && !terminated.swap(true, Ordering::AcqRel)
@@ -198,6 +255,34 @@ pub(super) fn run_video_loop(
                 platform::cl_connection_terminated_async(if any_traffic { -101 } else { -100 });
             }
             break;
+        }
+        if first_decoded {
+            let now = Instant::now();
+            let last_decode_submit_at =
+                started + Duration::from_millis(last_decode_submit_ms.load(Ordering::Acquire));
+            match stall_watchdog.poll(true, now, last_decode_submit_at) {
+                StallAction::None => {}
+                StallAction::RequestIdr => {
+                    if last_idr_req.elapsed() >= Duration::from_millis(120) {
+                        let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
+                        last_idr_req = now;
+                    }
+                }
+                StallAction::Terminate => {
+                    eprintln!(
+                        "pl-client-engine: post-first-frame video stall ({}ms since last decode submit, {}ms since last video packet); terminating",
+                        now.saturating_duration_since(last_decode_submit_at).as_millis(),
+                        now.saturating_duration_since(last_video_packet_at).as_millis(),
+                    );
+                    if wait_until_started(&start_gate)
+                        && !stopped.load(Ordering::Acquire)
+                        && !terminated.swap(true, Ordering::AcqRel)
+                    {
+                        platform::cl_connection_terminated_async(-101);
+                    }
+                    break;
+                }
+            }
         }
         if telemetry.decode_needs_idr.swap(false, Ordering::AcqRel) {
             needs_idr = true;
@@ -294,6 +379,7 @@ pub(super) fn run_video_loop(
                     let mut next_ev = Some(receiver.push(packet));
                     while let Some(ev) = next_ev.take() {
                         if !matches!(ev, ReceiveEvent::Discarded) {
+                            last_video_packet_at = Instant::now();
                             window_bytes += n as u64;
                             if let Some(seen) = receiver.latest_seen_frame() {
                                 if progress.update(seen, receiver.last_assembled()) {
@@ -447,5 +533,83 @@ pub(super) fn run_audio_loop(
                 thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        StallAction, VideoStallWatchdog, POST_FIRST_FRAME_IDR_FIRST, POST_FIRST_FRAME_IDR_SECOND,
+        POST_FIRST_FRAME_STALL_TIMEOUT,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stall_watchdog_ignores_pre_first_frame_phase() {
+        let mut wd = VideoStallWatchdog::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            wd.poll(false, t0 + Duration::from_secs(20), t0),
+            StallAction::None
+        );
+    }
+
+    #[test]
+    fn stall_watchdog_requests_idr_twice_then_terminates() {
+        let mut wd = VideoStallWatchdog::default();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            wd.poll(true, t0 + POST_FIRST_FRAME_IDR_FIRST - Duration::from_millis(1), t0),
+            StallAction::None
+        );
+        assert_eq!(
+            wd.poll(true, t0 + POST_FIRST_FRAME_IDR_FIRST, t0),
+            StallAction::RequestIdr
+        );
+        // Does not repeat first-stage IDR request before second threshold.
+        assert_eq!(
+            wd.poll(true, t0 + POST_FIRST_FRAME_IDR_FIRST + Duration::from_secs(1), t0),
+            StallAction::None
+        );
+        assert_eq!(
+            wd.poll(true, t0 + POST_FIRST_FRAME_IDR_SECOND, t0),
+            StallAction::RequestIdr
+        );
+        // Does not repeat second-stage IDR request before termination timeout.
+        assert_eq!(
+            wd.poll(true, t0 + POST_FIRST_FRAME_IDR_SECOND + Duration::from_secs(1), t0),
+            StallAction::None
+        );
+        assert_eq!(
+            wd.poll(true, t0 + POST_FIRST_FRAME_STALL_TIMEOUT, t0),
+            StallAction::Terminate
+        );
+    }
+
+    #[test]
+    fn stall_watchdog_resets_when_new_frame_is_submitted() {
+        let mut wd = VideoStallWatchdog::default();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            wd.poll(true, t0 + POST_FIRST_FRAME_IDR_FIRST, t0),
+            StallAction::RequestIdr
+        );
+        // Alive host responds to IDR probe with a fresh frame at t0 + 6s.
+        let t1 = t0 + Duration::from_secs(6);
+        assert_eq!(wd.poll(true, t1, t1), StallAction::None);
+        assert_eq!(
+            wd.poll(true, t1 + POST_FIRST_FRAME_IDR_FIRST - Duration::from_millis(1), t1),
+            StallAction::None
+        );
+        assert_eq!(
+            wd.poll(true, t1 + POST_FIRST_FRAME_IDR_FIRST, t1),
+            StallAction::RequestIdr
+        );
+        assert_eq!(
+            wd.poll(true, t1 + POST_FIRST_FRAME_STALL_TIMEOUT, t1),
+            StallAction::Terminate
+        );
     }
 }
