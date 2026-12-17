@@ -42,6 +42,7 @@ public final class VirtualKeyOverlayController {
     private String selectedId;
 
     private HorizontalScrollView editToolbarWrapper;
+    private AlertDialog activeWheelDialog;
     private TextView opacityButton;
     private TextView biggerButton;
     private TextView smallerButton;
@@ -469,48 +470,107 @@ public final class VirtualKeyOverlayController {
 
     private void configureWheelDialog(VirtualKeyItem item) {
         if (item == null || !item.isCustomWheel()) return;
+        if (activeWheelDialog != null) {
+            activeWheelDialog.dismiss();
+            activeWheelDialog = null;
+        }
         String[] dirNames = activity.getResources().getStringArray(R.array.vk_direction_names);
-        String[] titles = new String[VirtualKeyItem.WHEEL_SLOT_COUNT];
         String notSet = activity.getString(R.string.vk_config_not_set);
-        for (int i = 0; i < titles.length; i++) {
+        int textColor = resolveThemeColor(android.R.attr.textColorPrimary, 0xFFF0F4FA);
+
+        LinearLayout content = new LinearLayout(activity);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(8), 0, dp(8), dp(4));
+
+        for (int i = 0; i < VirtualKeyItem.WHEEL_SLOT_COUNT; i++) {
+            final int direction = i;
             VirtualKeySlot slot = item.getWheelSlot(i);
             String value = (slot != null && !slot.isEmpty() && slot.label != null && !slot.label.trim().isEmpty())
                     ? slot.label : notSet;
-            titles[i] = dirNames[i] + "：" + value;
+            TextView row = new TextView(activity);
+            row.setText(dirNames[i] + "：" + value);
+            row.setTextSize(16f);
+            row.setTextColor(textColor);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(12), dp(12), dp(12), dp(12));
+            android.graphics.drawable.Drawable rowBg = resolveThemeDrawable(android.R.attr.selectableItemBackground);
+            if (rowBg != null) {
+                android.graphics.drawable.Drawable.ConstantState state = rowBg.getConstantState();
+                row.setBackground(state != null ? state.newDrawable(activity.getResources()) : rowBg);
+            }
+            row.setClickable(true);
+            row.setOnClickListener(v -> {
+                if (activeWheelDialog != null) {
+                    activeWheelDialog.dismiss();
+                    activeWheelDialog = null;
+                }
+                showWheelDirectionDialog(item, direction, dirNames[direction]);
+            });
+            content.addView(row, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
-        AlertDialog.Builder builder = new TouchDialog(activity).setTitle(R.string.vk_config_wheel_title);
-        builder.setItems(titles, (d, idx) -> showWheelDirectionDialog(item, idx, dirNames[idx]));
-        builder.setNegativeButton(android.R.string.cancel, null);
-        AlertDialog dialog = builder.show();
-        attachWheelModeSwitch(dialog, item);
-    }
 
-    private void attachWheelModeSwitch(AlertDialog dialog, VirtualKeyItem item) {
-        View cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
-        if (cancel == null || !(cancel.getParent() instanceof ViewGroup)) return;
-        ViewGroup parent = (ViewGroup) cancel.getParent();
+        View divider = new View(activity);
+        divider.setBackgroundColor(0x33FFFFFF);
+        LinearLayout.LayoutParams dividerLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+        dividerLp.setMargins(dp(12), dp(4), dp(12), dp(4));
+        content.addView(divider, dividerLp);
+
+        LinearLayout footer = new LinearLayout(activity);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        footer.setPadding(dp(12), dp(2), dp(12), dp(2));
+
         android.widget.Switch toggle = new android.widget.Switch(activity);
         toggle.setText(R.string.vk_config_hold_release);
-        toggle.setTextSize(13f);
+        toggle.setTextSize(14f);
+        toggle.setTextColor(textColor);
         toggle.setChecked(item.holdUntilRelease);
-        int pad = dp(6);
-        toggle.setPadding(pad, dp(2), pad, dp(2));
         toggle.setOnCheckedChangeListener((buttonView, isChecked) -> {
             item.holdUntilRelease = isChecked;
             VirtualKeyLayoutStore.saveLayout(activity, items);
         });
-        ViewGroup.LayoutParams lp;
-        if (parent instanceof LinearLayout) {
-            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            llp.gravity = Gravity.CENTER_VERTICAL;
-            llp.setMarginStart(dp(12));
-            lp = llp;
-        } else {
-            lp = new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        footer.addView(toggle, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        content.addView(footer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
+        scroll.setFillViewport(true);
+        scroll.addView(content, new android.widget.ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        AlertDialog.Builder builder = new TouchDialog(activity).setTitle(R.string.vk_config_wheel_title);
+        builder.setView(scroll);
+        AlertDialog dialog = builder.create();
+        activeWheelDialog = dialog;
+        dialog.setOnDismissListener(d -> {
+            if (activeWheelDialog == dialog) activeWheelDialog = null;
+        });
+        dialog.show();
+    }
+
+    private int resolveThemeColor(int attr, int fallback) {
+        android.util.TypedValue tv = new android.util.TypedValue();
+        if (activity.getTheme().resolveAttribute(attr, tv, true)) {
+            if (tv.type >= android.util.TypedValue.TYPE_FIRST_COLOR_INT
+                    && tv.type <= android.util.TypedValue.TYPE_LAST_COLOR_INT) {
+                return tv.data;
+            }
+            if (tv.resourceId != 0) {
+                return androidx.core.content.ContextCompat.getColor(activity, tv.resourceId);
+            }
         }
-        parent.addView(toggle, Math.max(0, parent.indexOfChild(cancel)), lp);
+        return fallback;
+    }
+
+    private android.graphics.drawable.Drawable resolveThemeDrawable(int attr) {
+        android.util.TypedValue tv = new android.util.TypedValue();
+        if (activity.getTheme().resolveAttribute(attr, tv, true) && tv.resourceId != 0) {
+            return androidx.core.content.ContextCompat.getDrawable(activity, tv.resourceId);
+        }
+        return null;
     }
 
     private void showWheelDirectionDialog(VirtualKeyItem item, int direction, String dirName) {

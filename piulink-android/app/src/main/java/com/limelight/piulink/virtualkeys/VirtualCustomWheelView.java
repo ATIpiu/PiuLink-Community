@@ -344,6 +344,9 @@ public final class VirtualCustomWheelView extends View {
                 if (event.getPointerId(index) != activePointerId) {
                     return false;
                 }
+                if (item.holdUntilRelease && activeDirection != VirtualKeyDirection.DIRECTION_NONE) {
+                    tapSlot(activeDirection);
+                }
                 releaseActiveInput();
                 return true;
             }
@@ -411,16 +414,10 @@ public final class VirtualCustomWheelView extends View {
 
         int next = VirtualKeyDirection.computeSector(dx, dy, radius);
         if (next != activeDirection) {
-            if (item.holdUntilRelease) {
-                if (activeDirection != VirtualKeyDirection.DIRECTION_NONE) {
-                    releaseSlot(activeDirection);
+            if (next != VirtualKeyDirection.DIRECTION_NONE) {
+                if (!item.holdUntilRelease) {
+                    tapSlot(next);
                 }
-                if (next != VirtualKeyDirection.DIRECTION_NONE) {
-                    pressSlot(next);
-                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                }
-            } else if (next != VirtualKeyDirection.DIRECTION_NONE) {
-                tapSlot(next);
                 performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             }
             activeDirection = next;
@@ -429,32 +426,13 @@ public final class VirtualCustomWheelView extends View {
     }
 
     private void releaseDirection() {
-        if (activeDirection != VirtualKeyDirection.DIRECTION_NONE) {
-            if (item.holdUntilRelease) {
-                releaseSlot(activeDirection);
-            }
-            activeDirection = VirtualKeyDirection.DIRECTION_NONE;
-        }
-    }
-
-    private void pressSlot(int direction) {
-        VirtualKeySlot slot = item.getWheelSlot(direction);
-        if (slot != null && !slot.isEmpty()) {
-            dispatcher.setKeyComboPressed(slot.vk, slot.modifiers, true);
-        }
+        activeDirection = VirtualKeyDirection.DIRECTION_NONE;
     }
 
     private void tapSlot(int direction) {
         VirtualKeySlot slot = item.getWheelSlot(direction);
         if (slot != null && !slot.isEmpty()) {
             dispatcher.setKeyComboPressed(slot.vk, slot.modifiers, true);
-            dispatcher.setKeyComboPressed(slot.vk, slot.modifiers, false);
-        }
-    }
-
-    private void releaseSlot(int direction) {
-        VirtualKeySlot slot = item.getWheelSlot(direction);
-        if (slot != null && !slot.isEmpty()) {
             dispatcher.setKeyComboPressed(slot.vk, slot.modifiers, false);
         }
     }
