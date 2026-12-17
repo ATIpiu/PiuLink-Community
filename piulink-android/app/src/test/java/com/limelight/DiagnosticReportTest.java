@@ -139,10 +139,10 @@ public class DiagnosticReportTest {
 
         JSONArray rows = new JSONArray();
         DiagnosticReport.recentEvents(new File[]{previous, current}, rows);
-        assertEquals(20, rows.length());
+        assertEquals(36, rows.length());
         assertEquals("stream.android.video_stalled", rows.getJSONObject(0).getString("code"));
         assertEquals("diag.start", rows.getJSONObject(1).getString("code"));
-        assertEquals("transfer.android.pair_refresh_failed", rows.getJSONObject(19).getString("code"));
+        assertEquals("transfer.android.pair_refresh_failed", rows.getJSONObject(rows.length() - 1).getString("code"));
         long prior = 0;
         for (int i = 0; i < rows.length(); i++) {
             JSONObject event = rows.getJSONObject(i);
