@@ -3,13 +3,13 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::cell::Cell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use windows::{
     core::{Error, Interface, PCWSTR},
     Win32::{
         Foundation::{
-            DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, S_OK, WAIT_ABANDONED, WAIT_OBJECT_0,
-            WAIT_TIMEOUT,
+            DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, HANDLE, S_OK,
+            WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
@@ -39,7 +39,7 @@ use windows_sys::Win32::{
     Foundation::INVALID_HANDLE_VALUE,
     System::{
         Memory::{
-            CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP, FILE_MAP_READ,
+            CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP,
             FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
         },
         Threading::{CreateEventW, SetEvent},
@@ -125,22 +125,39 @@ pub(crate) struct Published {
 
 const SLOT_COUNT: usize = 3;
 pub(crate) const HANDLE_COUNT: usize = SLOT_COUNT + 2;
+const MAX_READERS: usize = 16;
+
+#[repr(C)]
+struct SharedMetadata {
+    token: AtomicU64,
+    reader_events: [AtomicUsize; MAX_READERS],
+}
 
 struct Latest(MEMORY_MAPPED_VIEW_ADDRESS);
 
 impl Latest {
     fn map(handle: &OwnedHandle, access: FILE_MAP) -> Result<Self> {
-        let view = unsafe { MapViewOfFile(handle.as_raw_handle(), access, 0, 0, size_of::<u64>()) };
+        let view = unsafe {
+            MapViewOfFile(handle.as_raw_handle(), access, 0, 0, size_of::<SharedMetadata>())
+        };
         if view.Value.is_null() {
             return Err(Error::from_thread()).context("mapping shared capture metadata");
         }
         Ok(Self(view))
     }
 
-    fn token(&self) -> &AtomicU64 {
+    fn metadata(&self) -> &SharedMetadata {
         // The page-file mapping starts zeroed and page aligned. Both processes
-        // access this word only with native 64-bit atomic operations.
-        unsafe { AtomicU64::from_ptr(self.0.Value.cast()) }
+        // access these fields only with native atomic operations.
+        unsafe { &*self.0.Value.cast::<SharedMetadata>() }
+    }
+
+    fn token(&self) -> &AtomicU64 {
+        &self.metadata().token
+    }
+
+    fn reader_events(&self) -> &[AtomicUsize; MAX_READERS] {
+        &self.metadata().reader_events
     }
 }
 
@@ -195,7 +212,7 @@ impl Published {
         let metadata = unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0,
-                size_of::<u64>() as u32, std::ptr::null(),
+                size_of::<SharedMetadata>() as u32, std::ptr::null(),
             )
         };
         if metadata.is_null() {
@@ -264,7 +281,7 @@ impl Published {
             if copied.is_some() {
                 self.generation = generation;
                 self.next = (index + 1) % SLOT_COUNT;
-                unsafe { SetEvent(self.ready.as_raw_handle()) };
+                notify_readers(&self.ready, &self.latest);
                 return Ok(true);
             }
         }
@@ -276,9 +293,85 @@ pub(crate) struct Reader {
     publisher: OwnedHandle,
     latest: Latest,
     event: OwnedHandle,
+    reader_slot: Option<usize>,
     last_read: Cell<u64>,
     textures: Vec<ID3D11Texture2D>,
     mutexes: Vec<IDXGIKeyedMutex>,
+}
+
+fn notify_readers(ready: &OwnedHandle, latest: &Latest) {
+    unsafe { SetEvent(ready.as_raw_handle()) };
+    for slot in latest.reader_events() {
+        let handle = slot.load(Ordering::Acquire);
+        if handle != 0 {
+            unsafe { SetEvent(handle as _) };
+        }
+    }
+}
+
+fn close_remote_handle(publisher: &OwnedHandle, remote: usize) {
+    unsafe {
+        let _ = DuplicateHandle(
+            HANDLE(publisher.as_raw_handle()),
+            HANDLE(remote as _),
+            HANDLE::default(),
+            std::ptr::null_mut(),
+            0,
+            false,
+            DUPLICATE_CLOSE_SOURCE,
+        );
+    }
+}
+
+fn register_reader_event(
+    publisher: &OwnedHandle,
+    latest: &Latest,
+    fallback_event: usize,
+) -> Result<(OwnedHandle, Option<usize>)> {
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+    if event.is_null() {
+        return Err(Error::from_thread()).context("creating shared capture reader event");
+    }
+    let event = unsafe { OwnedHandle::from_raw_handle(event) };
+    let mut remote = HANDLE::default();
+    unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            HANDLE(event.as_raw_handle()),
+            HANDLE(publisher.as_raw_handle()),
+            &mut remote,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+    }
+    .context("registering shared capture reader event")?;
+    let remote_raw = remote.0 as usize;
+    for (idx, slot) in latest.reader_events().iter().enumerate() {
+        if slot
+            .compare_exchange(0, remote_raw, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Ok((event, Some(idx)));
+        }
+    }
+    close_remote_handle(publisher, remote_raw);
+    Ok((duplicate_handle(publisher, fallback_event)?, None))
+}
+
+fn unregister_reader_event(publisher: &OwnedHandle, latest: &Latest, slot: Option<usize>) {
+    if let Some(idx) = slot {
+        let remote = latest.reader_events()[idx].swap(0, Ordering::AcqRel);
+        if remote != 0 {
+            close_remote_handle(publisher, remote);
+        }
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        unregister_reader_event(&self.publisher, &self.latest, self.reader_slot);
+    }
 }
 
 fn duplicate_handle(publisher: &OwnedHandle, handle: usize) -> Result<OwnedHandle> {
@@ -309,8 +402,8 @@ impl Reader {
         }
         .context("opening capture publisher")?;
         let publisher = unsafe { OwnedHandle::from_raw_handle(publisher.0) };
-        let latest = Latest::map(&duplicate_handle(&publisher, handles[0])?, FILE_MAP_READ)?;
-        let event = duplicate_handle(&publisher, handles[1])?;
+        let latest = Latest::map(&duplicate_handle(&publisher, handles[0])?, FILE_MAP_WRITE)?;
+        let (event, reader_slot) = register_reader_event(&publisher, &latest, handles[1])?;
 
         let device: ID3D11Device1 = open_device(adapter)?.cast()?;
         let mut textures = Vec::with_capacity(SLOT_COUNT);
@@ -338,6 +431,7 @@ impl Reader {
             publisher,
             latest,
             event,
+            reader_slot,
             last_read: Cell::new(0),
             textures,
             mutexes,
@@ -559,6 +653,100 @@ mod tests {
             .read_candidate::<()>(superseded, 100, |_| panic!("superseded slot was read"))?
             .is_none());
         assert_eq!(fast.read(100, |slot| sample(&fast.textures()[slot]))?, Some(37));
+        Ok(())
+    }
+
+    fn test_notifier_pair() -> Result<(OwnedHandle, OwnedHandle, Latest, OwnedHandle)> {
+        let metadata = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                size_of::<SharedMetadata>() as u32,
+                std::ptr::null(),
+            )
+        };
+        if metadata.is_null() {
+            return Err(Error::from_thread()).context("creating test metadata");
+        }
+        let metadata = unsafe { OwnedHandle::from_raw_handle(metadata) };
+        let latest = Latest::map(&metadata, FILE_MAP_WRITE)?;
+        let ready = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if ready.is_null() {
+            return Err(Error::from_thread()).context("creating test ready event");
+        }
+        let ready = unsafe { OwnedHandle::from_raw_handle(ready) };
+        let publisher = unsafe {
+            OpenProcess(PROCESS_DUP_HANDLE | PROCESS_SYNCHRONIZE, false, std::process::id())
+        }?;
+        let publisher = unsafe { OwnedHandle::from_raw_handle(publisher.0) };
+        Ok((metadata, ready, latest, publisher))
+    }
+
+    #[test]
+    fn multi_reader_wakeup_signals_every_registered_reader() -> Result<()> {
+        let (_metadata, ready, latest, publisher) = test_notifier_pair()?;
+        let (event1, slot1) =
+            register_reader_event(&publisher, &latest, ready.as_raw_handle() as usize)?;
+        let (event2, slot2) =
+            register_reader_event(&publisher, &latest, ready.as_raw_handle() as usize)?;
+        assert!(slot1.is_some());
+        assert!(slot2.is_some());
+        assert_ne!(slot1, slot2);
+
+        let raw1 = event1.as_raw_handle() as usize;
+        let raw2 = event2.as_raw_handle() as usize;
+        let t1 = std::thread::spawn(move || unsafe { WaitForSingleObject(HANDLE(raw1 as _), 2_000) });
+        let t2 = std::thread::spawn(move || unsafe { WaitForSingleObject(HANDLE(raw2 as _), 2_000) });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        notify_readers(&ready, &latest);
+
+        assert_eq!(t1.join().unwrap(), WAIT_OBJECT_0);
+        assert_eq!(t2.join().unwrap(), WAIT_OBJECT_0);
+
+        // Auto-reset per-reader events must not remain signaled after waking.
+        assert_eq!(
+            unsafe { WaitForSingleObject(HANDLE(event1.as_raw_handle()), 20) },
+            WAIT_TIMEOUT
+        );
+        assert_eq!(
+            unsafe { WaitForSingleObject(HANDLE(event2.as_raw_handle()), 20) },
+            WAIT_TIMEOUT
+        );
+
+        unregister_reader_event(&publisher, &latest, slot1);
+        unregister_reader_event(&publisher, &latest, slot2);
+        Ok(())
+    }
+
+    #[test]
+    fn unregister_reader_frees_slot_for_new_reader() -> Result<()> {
+        let (_metadata, ready, latest, publisher) = test_notifier_pair()?;
+        let mut readers = Vec::new();
+        for _ in 0..MAX_READERS {
+            let (event, slot) =
+                register_reader_event(&publisher, &latest, ready.as_raw_handle() as usize)?;
+            assert!(slot.is_some());
+            readers.push((event, slot));
+        }
+        // When all slots are full, a new reader falls back to the shared event.
+        let (_fallback_event, fallback_slot) =
+            register_reader_event(&publisher, &latest, ready.as_raw_handle() as usize)?;
+        assert!(fallback_slot.is_none());
+
+        // Freeing one slot allows a subsequent reader to register its own slot.
+        let (_ev, freed_slot) = readers.pop().unwrap();
+        unregister_reader_event(&publisher, &latest, freed_slot);
+        let (_reused_event, reused_slot) =
+            register_reader_event(&publisher, &latest, ready.as_raw_handle() as usize)?;
+        assert_eq!(reused_slot, freed_slot);
+
+        unregister_reader_event(&publisher, &latest, reused_slot);
+        for (_ev, slot) in readers {
+            unregister_reader_event(&publisher, &latest, slot);
+        }
         Ok(())
     }
 }

@@ -374,14 +374,16 @@ pub fn teardown_virtual_display_with_primary(
 
 /// Snapshots the current physical display topology (modes, primary hardware path, DPI scales,
 /// and window placements) into `journal` if no pending recovery entry exists yet.
-/// Used before enabling a virtual extension display (`extend-virtual`) so closing it later
-/// restores exact physical resolutions (e.g. 4K) and DPI scales.
-pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJournal>) {
+/// Used before non-Super-Screen topology mutations (`extend-virtual`, `resize`, `disable`,
+/// `enable`) so disconnecting restores exact physical resolutions (e.g. 4K) and DPI scales
+/// without marking Super Screen / exclusive mode as active.
+/// Returns `true` if a new pending recovery entry was written.
+pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJournal>) -> bool {
     let Some(j) = journal else {
-        return;
+        return false;
     };
     if j.load_pending().is_some() {
-        return;
+        return false;
     }
     let displays_before = enumerate_displays();
     let vdd_before = inspect_vdd(None);
@@ -395,7 +397,7 @@ pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJou
         .map(|d| d.windows_name.clone())
         .collect();
     if physical.is_empty() {
-        return;
+        return false;
     }
     let placements = capture_window_placements();
     let scales: Vec<(String, u32)> = displays_before
@@ -417,7 +419,7 @@ pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJou
     let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
         (None, Vec::new());
     let monitor_modes = capture_physical_monitor_modes(&displays_before);
-    let _ = j.begin_session_with_hardware_details(
+    j.begin_session_with_hardware_details(
         physical,
         false,
         placements,
@@ -427,11 +429,12 @@ pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJou
             None
         },
         scales,
-        true,
+        false,
         primary_monitor_path,
         monitor_scales,
         monitor_modes,
-    );
+    )
+    .is_ok()
 }
 
 /// Step 3 of zero-disconnect physical return (called ONLY AFTER `live_switch_capture` succeeds):

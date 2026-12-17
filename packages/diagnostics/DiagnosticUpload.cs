@@ -32,9 +32,37 @@ internal static class DiagnosticUpload
         using var reader = new StreamReader(stream);
         return reader.ReadToEnd().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
     });
-    private static readonly string Version = typeof(DiagnosticUpload).Assembly.GetName().Version!.ToString(3);
-    private sealed record Event(long Time, string Code, string? Symbol = null, int? Value = null, string? Build = null, string? Reason = null,
+    private static readonly string Version = typeof(DiagnosticUpload).Assembly.GetName().Version?.ToString(3) is { } v
+        && Regex.IsMatch(v, @"^\d{1,4}\.\d{1,4}\.\d{1,5}$") ? v : "0.0.0";
+    private sealed record Event(long Time, string Code, string? Level = null, string? Symbol = null, int? Value = null, string? Build = null, string? Reason = null,
         int? Port = null, int? ElapsedMs = null, int? Status = null);
+
+    private static string? NormalizeLevel(string? raw) => raw?.Trim().ToLowerInvariant() switch {
+        "debug" or "dbg" => "debug",
+        "info" or "inf" => "info",
+        "warn" or "warning" => "warning",
+        "err" or "error" or "fatal" or "severe" => "error",
+        _ => null
+    };
+
+    private static bool IsPriorityEvent(Event e) =>
+        e.Level is "error" or "warning"
+        || e.Code.StartsWith("connect.", StringComparison.Ordinal)
+        || e.Code.StartsWith("crash.", StringComparison.Ordinal)
+        || e.Code.StartsWith("exit.", StringComparison.Ordinal)
+        || e.Code.EndsWith(".error", StringComparison.Ordinal)
+        || e.Code.EndsWith("_failed", StringComparison.Ordinal)
+        || e.Code.EndsWith(".failed", StringComparison.Ordinal)
+        || e.Code.EndsWith("_unhandled", StringComparison.Ordinal)
+        || e.Code == "legacy.severe";
+
+    private static void TrimToLimitPriorityFirst(List<Event> events, int maxCount)
+    {
+        while (events.Count > maxCount) {
+            int dropIdx = events.FindIndex(e => !IsPriorityEvent(e));
+            events.RemoveAt(dropIdx >= 0 ? dropIdx : 0);
+        }
+    }
     private static string directory = "", platform = "";
     private const string CrashName = "diagnostic-crash.json";
 
@@ -54,12 +82,12 @@ internal static class DiagnosticUpload
             var events = new List<Event>();
             for (Exception? cause = error; cause != null && events.Count < 20; cause = cause.InnerException) {
                 string? name = cause.GetType().FullName;
-                events.Add(new(time, "crash.exception", name != null && Symbol.IsMatch(name) ? name : null, Build: Version));
+                events.Add(new(time, "crash.exception", Level: "error", Symbol: name != null && Symbol.IsMatch(name) ? name : null, Build: Version));
                 foreach (var frame in new StackTrace(cause, true).GetFrames().Take(10)) {
                     var method = frame.GetMethod();
                     var site = method?.DeclaringType?.FullName + "." + method?.Name;
                     site = site.Replace('+', '.').Replace('<', '_').Replace('>', '_');
-                    if (Symbol.IsMatch(site)) events.Add(new(time, "crash.frame", site, frame.GetFileLineNumber()));
+                    if (Symbol.IsMatch(site)) events.Add(new(time, "crash.frame", Level: "error", Symbol: site, Value: frame.GetFileLineNumber()));
                 }
             }
             Directory.CreateDirectory(directory);
@@ -162,7 +190,7 @@ internal static class DiagnosticUpload
                        message.Contains(" failed", StringComparison.OrdinalIgnoreCase) ||
                        message.Contains("timed out", StringComparison.OrdinalIgnoreCase) ? "app.error" : null;
             long unix = stamp.ToUnixTimeSeconds();
-            return code == null || !IsValidTimestamp(unix) ? null : new(unix, code);
+            return code == null || !IsValidTimestamp(unix) ? null : new(unix, code, Level: code == "app.start" ? "info" : "error");
         }
         try {
             using var doc = JsonDocument.Parse(line);
@@ -173,13 +201,15 @@ internal static class DiagnosticUpload
             long unix = date.ToUnixTimeSeconds();
             if (!IsValidTimestamp(unix)) return null;
             var code = id.GetString()!;
-            return new(unix, Codes.Value.Contains(code) ? code : "app.event");
+            string? level = root.TryGetProperty("level", out var lvl) && lvl.ValueKind == JsonValueKind.String
+                ? NormalizeLevel(lvl.GetString()) : null;
+            return new(unix, Codes.Value.Contains(code) ? code : "app.event", Level: level);
         } catch (JsonException) { return null; }
     }
 
     private static List<Event> Collect()
     {
-        var recent = new Queue<Event>();
+        var recent = new List<Event>();
         bool plain = platform is "macos-client" or "linux-client";
         var pattern = plain ? "piulink-*.log" : platform.EndsWith("-host", StringComparison.Ordinal) ? "piulink-host-*.jsonl" : "piulink-client-*.jsonl";
         if (!Directory.Exists(directory)) return [];
@@ -194,11 +224,11 @@ internal static class DiagnosticUpload
             foreach (var line in Encoding.UTF8.GetString(tail, 0, length).Split('\n').Skip(start > 0 ? 1 : 0)) {
                 var item = Project(line.TrimStart('\uFEFF'), plain);
                 if (item == null) continue;
-                if (recent.Count == 20) recent.Dequeue();
-                recent.Enqueue(item);
+                recent.Add(item);
             }
         }
-        var events = recent.ToList();
+        TrimToLimitPriorityFirst(recent, 48);
+        var events = recent;
         events.AddRange(SavedConnections(Path.Combine(directory, Connections)));
         var crash = new FileInfo(Path.Combine(directory, CrashName));
         if (crash.Exists && crash.LinkTarget == null && crash.Length <= 24000) {
@@ -208,8 +238,8 @@ internal static class DiagnosticUpload
                     && IsValidTimestamp(e.Time)
                     && (e.Symbol == null || Symbol.IsMatch(e.Symbol))
                     && (e.Build == null || Regex.IsMatch(e.Build, @"^\d{1,4}\.\d{1,4}\.\d{1,5}$")))
-                    .Take(40).Select(e => new Event(e.Time, e.Code, e.Symbol,
-                        e.Value is >= 0 and <= 1000000 ? e.Value : null, e.Build)));
+                    .Take(40).Select(e => new Event(e.Time, e.Code, Level: "error", Symbol: e.Symbol,
+                        Value: e.Value is >= 0 and <= 1000000 ? e.Value : null, Build: e.Build)));
             } catch (JsonException) { /* Keep other valid events when crash data is incomplete. */ }
         }
         return events;
@@ -289,10 +319,12 @@ internal static class DiagnosticUpload
             throw new ArgumentException("请将问题描述控制在 500 字以内，并删除不可显示的控制字符。");
         var finalDescription = AttachDeviceSummary(string.IsNullOrEmpty(cleaned) ? null : cleaned);
         var events = (await Task.Run(Collect).ConfigureAwait(false)).ToList();
-        if (events.Count > MaxEvents) events.RemoveRange(0, events.Count - MaxEvents);
+        TrimToLimitPriorityFirst(events, MaxEvents);
         var payloadObj = new { schema = 1, platform, version = Version, description = finalDescription, events };
-        while (events.Count > 1 && JsonSerializer.SerializeToUtf8Bytes(payloadObj, Json).Length > 16384)
-            events.RemoveAt(0);
+        while (events.Count > 1 && JsonSerializer.SerializeToUtf8Bytes(payloadObj, Json).Length > 16384) {
+            int dropIdx = events.FindIndex(e => !IsPriorityEvent(e));
+            events.RemoveAt(dropIdx >= 0 ? dropIdx : 0);
+        }
         return JsonSerializer.SerializeToElement(payloadObj, Json);
     }
 

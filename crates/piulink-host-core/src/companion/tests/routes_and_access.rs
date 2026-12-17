@@ -926,3 +926,308 @@ fn session_disable_physical_secondary_monitor_disables_only_target_and_refuses_l
     server.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn make_test_physical_display(
+    capture_index: u32,
+    device_id: &str,
+    name: &str,
+    windows_name: &str,
+    x: i32,
+    is_primary: bool,
+) -> CompanionDisplay {
+    CompanionDisplay {
+        capture_index,
+        device_id: device_id.to_string(),
+        name: name.to_string(),
+        windows_name: windows_name.to_string(),
+        session_output_key: Some(capture_key_hex(windows_name)),
+        bounds: Some(CompanionBounds {
+            x,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }),
+        width: 1920,
+        height: 1080,
+        refresh_rate: 60,
+        is_primary,
+        is_virtual: false,
+        is_selected: is_primary,
+        scale_percent: Some(100),
+        scale_options: vec![100, 125, 150],
+        modes: Vec::new(),
+    }
+}
+
+#[test]
+fn session_three_monitor_disable_one_then_enable_exclusive_succeeds() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-comp-b151-3mon-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host_id = HostTlsIdentity::generate().unwrap();
+    let client_id = HostTlsIdentity::generate().unwrap();
+    let auth = Arc::new(Mutex::new(
+        DeviceAccessAuthority::open(dir.join("da.json")).unwrap(),
+    ));
+    auth.lock()
+        .unwrap()
+        .register_device(&client_id.fingerprint_sha256_upper, "AndroidClient", true)
+        .unwrap();
+
+    let recovery = crate::recovery::DisplayRecoveryJournal::new(dir.join("recovery.json"));
+    let key1 = capture_key_hex(r"\\.\DISPLAY1");
+    let key3 = capture_key_hex(r"\\.\DISPLAY3");
+    let displays_state = Arc::new(Mutex::new(vec![
+        make_test_physical_display(0, "phys-1", "Monitor 1", r"\\.\DISPLAY1", 0, true),
+        make_test_physical_display(1, "phys-2", "Monitor 2", r"\\.\DISPLAY2", 1920, false),
+        make_test_physical_display(2, "phys-3", "Monitor 3", r"\\.\DISPLAY3", 3840, false),
+    ]));
+    let activated_targets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let enum_state = displays_state.clone();
+    let dis_state = displays_state.clone();
+    let act_state = displays_state.clone();
+    let act_log = activated_targets.clone();
+
+    let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+        .with_authority(auth)
+        .with_tls_identity(&host_id)
+        .with_recovery(recovery.clone())
+        .with_display_enumerator(move || enum_state.lock().unwrap().clone())
+        .with_display_disabler(move |win_name| {
+            let mut guard = dis_state.lock().unwrap();
+            let remaining = crate::display_topology::plan_disable_display(
+                guard.clone(),
+                win_name,
+                |d| d.windows_name.clone(),
+            )?;
+            *guard = remaining;
+            Ok(true)
+        })
+        .with_exclusive_display_activator(move |win_name, _virtual_only| {
+            act_log.lock().unwrap().push(win_name.to_string());
+            let mut guard = act_state.lock().unwrap();
+            guard.retain(|d| d.windows_name == win_name);
+            Ok(true)
+        });
+    let mut server =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let addr = server.local_addr();
+    let sid = "77777777-7777-4777-8777-777777777771";
+
+    // Disable 1 of 3 monitors -> 2 remain, recovery snapshot exists with super_screen_active=false.
+    let (st, j) = send_mtls_http(
+        addr,
+        &client_id,
+        "POST",
+        "/v1/displays/session",
+        Some(&serde_json::json!({
+            "sessionId": sid,
+            "action": "disable",
+            "key": key3
+        })),
+    );
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(j["outputs"].as_array().unwrap().len(), 2);
+    if let Some(pending) = recovery.load_pending() {
+        assert!(!pending.super_screen_active);
+    }
+
+    let (st_inv, inv) = send_mtls_http(addr, &client_id, "GET", "/v1/displays", None);
+    assert_eq!(st_inv, 200);
+    assert_eq!(inv["exclusiveDisplay"], false);
+
+    // Subsequent enable-exclusive must succeed (not 409 output_protected).
+    let (st, j) = send_mtls_http(
+        addr,
+        &client_id,
+        "POST",
+        "/v1/displays/session",
+        Some(&serde_json::json!({
+            "sessionId": sid,
+            "action": "enable",
+            "key": key1
+        })),
+    );
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(
+        *activated_targets.lock().unwrap(),
+        vec![r"\\.\DISPLAY1".to_string()]
+    );
+    assert_eq!(j["outputs"].as_array().unwrap().len(), 1);
+
+    let (st_inv2, inv2) = send_mtls_http(addr, &client_id, "GET", "/v1/displays", None);
+    assert_eq!(st_inv2, 200);
+    assert_eq!(inv2["exclusiveDisplay"], true);
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_failed_disable_cleans_up_snapshot_and_does_not_mark_exclusive() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-comp-b151-faildis-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host_id = HostTlsIdentity::generate().unwrap();
+    let client_id = HostTlsIdentity::generate().unwrap();
+    let auth = Arc::new(Mutex::new(
+        DeviceAccessAuthority::open(dir.join("da.json")).unwrap(),
+    ));
+    auth.lock()
+        .unwrap()
+        .register_device(&client_id.fingerprint_sha256_upper, "AndroidClient", true)
+        .unwrap();
+
+    let recovery = crate::recovery::DisplayRecoveryJournal::new(dir.join("recovery.json"));
+    let key1 = capture_key_hex(r"\\.\DISPLAY1");
+    let key2 = capture_key_hex(r"\\.\DISPLAY2");
+    let displays_state = Arc::new(Mutex::new(vec![
+        make_test_physical_display(0, "phys-1", "Monitor 1", r"\\.\DISPLAY1", 0, true),
+        make_test_physical_display(1, "phys-2", "Monitor 2", r"\\.\DISPLAY2", 1920, false),
+    ]));
+
+    let enum_state = displays_state.clone();
+    let act_state = displays_state.clone();
+
+    let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+        .with_authority(auth)
+        .with_tls_identity(&host_id)
+        .with_recovery(recovery.clone())
+        .with_display_enumerator(move || enum_state.lock().unwrap().clone())
+        .with_display_disabler(|_win_name| Err(anyhow::anyhow!("ccd disable failed")))
+        .with_exclusive_display_activator(move |win_name, _virtual_only| {
+            let mut guard = act_state.lock().unwrap();
+            guard.retain(|d| d.windows_name == win_name);
+            Ok(true)
+        });
+    let mut server =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let addr = server.local_addr();
+    let sid = "77777777-7777-4777-8777-777777777772";
+
+    let (st, j) = send_mtls_http(
+        addr,
+        &client_id,
+        "POST",
+        "/v1/displays/session",
+        Some(&serde_json::json!({
+            "sessionId": sid,
+            "action": "disable",
+            "key": key2
+        })),
+    );
+    assert_eq!(st, 409, "{j}");
+    assert_eq!(j["error"], "output_unavailable");
+    assert!(recovery.load_pending().is_none());
+
+    let (st_inv, inv) = send_mtls_http(addr, &client_id, "GET", "/v1/displays", None);
+    assert_eq!(st_inv, 200);
+    assert_eq!(inv["exclusiveDisplay"], false);
+
+    // Subsequent enable must still succeed.
+    let (st, j) = send_mtls_http(
+        addr,
+        &client_id,
+        "POST",
+        "/v1/displays/session",
+        Some(&serde_json::json!({
+            "sessionId": sid,
+            "action": "enable",
+            "key": key1
+        })),
+    );
+    assert_eq!(st, 200, "{j}");
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_enable_ok_false_returns_409_without_marking_exclusive() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-comp-b151-enfalse-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host_id = HostTlsIdentity::generate().unwrap();
+    let client_id = HostTlsIdentity::generate().unwrap();
+    let auth = Arc::new(Mutex::new(
+        DeviceAccessAuthority::open(dir.join("da.json")).unwrap(),
+    ));
+    auth.lock()
+        .unwrap()
+        .register_device(&client_id.fingerprint_sha256_upper, "AndroidClient", true)
+        .unwrap();
+
+    let recovery = crate::recovery::DisplayRecoveryJournal::new(dir.join("recovery.json"));
+    let key1 = capture_key_hex(r"\\.\DISPLAY1");
+    let displays_state = Arc::new(Mutex::new(vec![
+        make_test_physical_display(0, "phys-1", "Monitor 1", r"\\.\DISPLAY1", 0, true),
+        make_test_physical_display(1, "phys-2", "Monitor 2", r"\\.\DISPLAY2", 1920, false),
+    ]));
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let enum_state = displays_state.clone();
+    let act_state = displays_state.clone();
+    let act_attempts = attempts.clone();
+
+    let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+        .with_authority(auth)
+        .with_tls_identity(&host_id)
+        .with_recovery(recovery.clone())
+        .with_display_enumerator(move || enum_state.lock().unwrap().clone())
+        .with_exclusive_display_activator(move |win_name, _virtual_only| {
+            let n = act_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                return Ok(false);
+            }
+            let mut guard = act_state.lock().unwrap();
+            guard.retain(|d| d.windows_name == win_name);
+            Ok(true)
+        });
+    let mut server =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let addr = server.local_addr();
+    let sid = "77777777-7777-4777-8777-777777777773";
+
+    let (st, j) = send_mtls_http(
+        addr,
+        &client_id,
+        "POST",
+        "/v1/displays/session",
+        Some(&serde_json::json!({
+            "sessionId": sid,
+            "action": "enable",
+            "key": key1
+        })),
+    );
+    assert_eq!(st, 409, "{j}");
+    assert_eq!(j["error"], "output_unavailable");
+    assert!(recovery.load_pending().is_none());
+
+    let (st_inv, inv) = send_mtls_http(addr, &client_id, "GET", "/v1/displays", None);
+    assert_eq!(st_inv, 200);
+    assert_eq!(inv["exclusiveDisplay"], false);
+
+    // Second enable (returning Ok(true)) must succeed, proving exclusive_display wasn't set.
+    let (st2, j2) = send_mtls_http(
+        addr,
+        &client_id,
+        "POST",
+        "/v1/displays/session",
+        Some(&serde_json::json!({
+            "sessionId": sid,
+            "action": "enable",
+            "key": key1
+        })),
+    );
+    assert_eq!(st2, 200, "{j2}");
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

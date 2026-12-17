@@ -1,0 +1,65 @@
+handle /piulink/v1/diagnostics {
+    @is_post method POST
+    handle @is_post {
+        request_body {
+            max_size 16KiB
+        }
+        reverse_proxy unix//run/piulink-diagnostics.sock {
+            header_up X-PiuLink-Peer {http.request.remote.host}
+            header_up -Authorization
+            header_up -Cookie
+            header_up -Referer
+        }
+    }
+    @is_get method GET
+    handle @is_get {
+        reverse_proxy unix//run/piulink-diagnostics.sock {
+            header_up X-PiuLink-Peer {http.request.remote.host}
+            header_up -Cookie
+            header_up -Referer
+        }
+    }
+    respond 405
+}
+
+handle /piulink/v1/diagnostics/* {
+    @wrong_method not method GET
+    respond @wrong_method 405
+    reverse_proxy unix//run/piulink-diagnostics.sock {
+        header_up X-PiuLink-Peer {http.request.remote.host}
+        header_up -Cookie
+        header_up -Referer
+    }
+}
+
+# Serve the two web client assets independently of the live invitation process.
+handle /piulink/web {
+    @wrong_method not method GET HEAD
+    respond @wrong_method 405
+    @has_query expression `{http.request.uri.query} != ""`
+    respond @has_query 404
+    header {
+        Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+        Cache-Control no-cache
+    }
+    root * /usr/local/lib/piulink-diagnostics/assets
+    rewrite * /web.html
+    file_server
+}
+handle /piulink/web.js {
+    @wrong_method not method GET HEAD
+    respond @wrong_method 405
+    @has_query expression `{http.request.uri.query} != ""`
+    respond @has_query 404
+    header {
+        Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+        Cache-Control no-cache
+    }
+    root * /usr/local/lib/piulink-diagnostics/assets
+    rewrite * /web.js
+    file_server
+}

@@ -660,100 +660,122 @@ struct AddPcPageV2 {
         ? localInvite.uuid
         : (parsedInvite ? parsedInvite.hostUuid.toLowerCase() : '');
 
-      if (localInvite || parsedInvite) {
-        address = '';
-        if (this.forceP2pDirect) {
-          this.statusMessage = '正在建立 P2P 打洞直连隧道...';
-          const tunnel = InviteService.startP2pTunnel(rawInput);
-          if (!tunnel || !tunnel.localAddress) {
-            throw new Error('P2P 打洞直连隧道建立失败，请检查网络或确认主机在线。');
-          }
-          address = tunnel.localAddress;
-        } else {
-          const probePorts: number[] = [this.getEffectivePort()];
-          if (!probePorts.includes(DEFAULT_HTTP_PORT)) probePorts.push(DEFAULT_HTTP_PORT);
-          if (!probePorts.includes(LEGACY_HTTP_PORT)) probePorts.push(LEGACY_HTTP_PORT);
-
-          const candidateHints: string[] = hints.slice();
-          if (candidateHints.length === 0 && parsedInvite && !parsedInvite.isPresentation) {
-            try {
-              const resolved = await InviteService.resolveV1(parsedInvite);
-              for (const addr of resolved) {
-                candidateHints.push(addr);
-              }
-            } catch (_e) {
-              // 忽略解析异常，下方自动回退 P2P 隧道
+      let startedTunnelHandle = -1;
+      try {
+        if (localInvite || parsedInvite) {
+          address = '';
+          if (this.forceP2pDirect) {
+            this.statusMessage = '正在建立 P2P 打洞直连隧道...';
+            const tunnel = InviteService.startP2pTunnel(rawInput);
+            if (!tunnel || !tunnel.localAddress) {
+              throw new Error('P2P 打洞直连隧道建立失败，请检查网络或确认主机在线。');
             }
-          }
+            startedTunnelHandle = tunnel.handle;
+            address = tunnel.localAddress;
+          } else {
+            const probePorts: number[] = [this.getEffectivePort()];
+            if (!probePorts.includes(DEFAULT_HTTP_PORT)) probePorts.push(DEFAULT_HTTP_PORT);
+            if (!probePorts.includes(LEGACY_HTTP_PORT)) probePorts.push(LEGACY_HTTP_PORT);
 
-          for (const hint of candidateHints) {
-            const endpoint = parseAddressAndPort(hint);
-            const base = endpoint.host.includes(':') ? '[' + endpoint.host + ']' : endpoint.host;
-            const ports = endpoint.port ? [endpoint.port] : probePorts;
-            for (const port of ports) {
-              const candidate = `${base}:${port}`;
+            const candidateHints: string[] = hints.slice();
+            if (candidateHints.length === 0 && parsedInvite && !parsedInvite.isPresentation) {
               try {
-                const info = await new NvHttp(candidate, null, ctx).getServerInfo();
-                if (!inviteUuid || info.uniqueId.toLowerCase() === inviteUuid) {
-                  address = candidate;
-                  break;
+                const resolved = await InviteService.resolveV1(parsedInvite);
+                for (const addr of resolved) {
+                  candidateHints.push(addr);
                 }
               } catch (_e) {
-                continue;
+                // 忽略解析异常，下方自动回退 P2P 隧道
               }
             }
-            if (address) break;
-          }
 
-          if (!address) {
-            this.statusMessage = '局域网不可达，正在尝试 P2P 打洞直连...';
-            const tunnel = InviteService.startP2pTunnel(rawInput);
-            if (tunnel && tunnel.localAddress) {
-              address = tunnel.localAddress;
+            for (const hint of candidateHints) {
+              const endpoint = parseAddressAndPort(hint);
+              const base = endpoint.host.includes(':') ? '[' + endpoint.host + ']' : endpoint.host;
+              const ports = endpoint.port ? [endpoint.port] : probePorts;
+              for (const port of ports) {
+                const candidate = `${base}:${port}`;
+                try {
+                  const info = await new NvHttp(candidate, null, ctx).getServerInfo();
+                  if (!inviteUuid || info.uniqueId.toLowerCase() === inviteUuid) {
+                    address = candidate;
+                    break;
+                  }
+                } catch (_e) {
+                  continue;
+                }
+              }
+              if (address) break;
+            }
+
+            if (!address) {
+              this.statusMessage = '局域网不可达，正在尝试 P2P 打洞直连...';
+              const tunnel = InviteService.startP2pTunnel(rawInput);
+              if (tunnel && tunnel.localAddress) {
+                startedTunnelHandle = tunnel.handle;
+                address = tunnel.localAddress;
+              }
+            }
+
+            if (!address) {
+              throw new Error('当前网络无法通过局域网或 P2P 直连找到主机，可改输可达 IP 地址直连。');
             }
           }
+        }
 
-          if (!address) {
-            throw new Error('当前网络无法通过局域网或 P2P 直连找到主机，可改输可达 IP 地址直连。');
+        const result = await this.computerManager.addComputer(address);
+        if (localInvite && result) {
+          if (result.uuid.toLowerCase() !== localInvite.uuid) {
+            throw new Error('目标主机标识已改变。');
           }
+          DeviceAccess.rememberInvite(localInvite);
         }
-      }
 
-      const result = await this.computerManager.addComputer(address);
-      if (localInvite && result) {
-        if (result.uuid.toLowerCase() !== localInvite.uuid) {
-          throw new Error('目标主机标识已改变。');
+        if (!result) {
+          if (startedTunnelHandle > 0) {
+            InviteService.stopP2pTunnel(startedTunnelHandle);
+            startedTunnelHandle = -1;
+          }
+          this.errorMessage = '无法连接到主机，请检查地址是否正确';
+          this.isAdding = false;
+          this.statusMessage = '';
+          return;
         }
-        DeviceAccess.rememberInvite(localInvite);
-      }
 
-      if (!result) {
-        this.errorMessage = '无法连接到主机，请检查地址是否正确';
-        this.isAdding = false;
-        this.statusMessage = '';
-        return;
-      }
+        if (startedTunnelHandle > 0) {
+          this.computerManager.registerP2pTunnel(result.uuid, startedTunnelHandle);
+          startedTunnelHandle = -1;
+        }
+        if ((localInvite || parsedInvite) && result.inviteLink !== rawInput) {
+          await this.computerManager.updateComputer(result.uuid, { inviteLink: rawInput });
+        }
 
-      // 如果用户输入了连接密码且主机尚未配对，立即完成 DeviceAccess 密码授权
-      if (enteredPassword.length > 0 && result.pairState !== PairState.PAIRED) {
-        this.statusMessage = '正在使用密码授权...';
-        const bestAddr = selectBestAddress(result);
-        const info = await NvHttp.fromComputer(result, ctx).getServerInfo();
-        const manager = new PairingManager(bestAddr, result.uuid, ctx, result.httpPort);
-        await manager.initialize();
-        const host = parseAddressAndPort(bestAddr).host;
-        const grant = await DeviceAccess.authorize(
-          host,
-          result.uuid,
-          result.serverCert || '',
-          ctx,
-          info.companionPort
-        );
-        await this.computerManager.updateComputer(result.uuid, {
-          pairState: PairState.PAIRED,
-          serverCert: grant.cert
-        });
-        DeviceAccess.rememberGrant(result.uuid, host, grant);
+        // 如果用户输入了连接密码且主机尚未配对，立即完成 DeviceAccess 密码授权
+        if (enteredPassword.length > 0 && result.pairState !== PairState.PAIRED) {
+          this.statusMessage = '正在使用密码授权...';
+          const bestAddr = selectBestAddress(result);
+          const info = await NvHttp.fromComputer(result, ctx).getServerInfo();
+          const manager = new PairingManager(bestAddr, result.uuid, ctx, result.httpPort);
+          await manager.initialize();
+          const host = parseAddressAndPort(bestAddr).host;
+          const grant = await DeviceAccess.authorize(
+            host,
+            result.uuid,
+            result.serverCert || '',
+            ctx,
+            info.companionPort
+          );
+          await this.computerManager.updateComputer(result.uuid, {
+            pairState: PairState.PAIRED,
+            serverCert: grant.cert
+          });
+          DeviceAccess.rememberGrant(result.uuid, host, grant);
+        }
+      } catch (innerErr) {
+        if (startedTunnelHandle > 0) {
+          InviteService.stopP2pTunnel(startedTunnelHandle);
+        }
+        throw innerErr;
       }
 
       this.getUIContext().animateTo({ duration: AppAnimation.Normal, curve: Curve.EaseOut }, () => {

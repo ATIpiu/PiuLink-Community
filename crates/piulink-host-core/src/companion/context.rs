@@ -27,6 +27,8 @@ pub struct CompanionContext {
     pub(super) clipboard_state: Arc<Mutex<ClipboardSnapshotState>>,
     pub(super) display_enumerator: Option<Arc<dyn Fn() -> Vec<CompanionDisplay> + Send + Sync>>,
     pub(super) display_disabler: Option<Arc<dyn Fn(&str) -> anyhow::Result<bool> + Send + Sync>>,
+    pub(super) exclusive_display_activator:
+        Option<Arc<dyn Fn(&str, bool) -> anyhow::Result<bool> + Send + Sync>>,
     pub(super) terminal_handler: Option<TerminalRouteHandler>,
     pub approval_callback: Option<Arc<dyn Fn(&str, &str) -> ApprovalDecision + Send + Sync>>,
     pub approval_wait_timeout: Duration,
@@ -63,6 +65,7 @@ impl CompanionContext {
             clipboard_state: Arc::new(Mutex::new(ClipboardSnapshotState::default())),
             display_enumerator: None,
             display_disabler: None,
+            exclusive_display_activator: None,
             terminal_handler: None,
             approval_callback: None,
             approval_wait_timeout: Duration::ZERO,
@@ -115,6 +118,14 @@ impl CompanionContext {
         F: Fn(&str) -> anyhow::Result<bool> + Send + Sync + 'static,
     {
         self.display_disabler = Some(Arc::new(disabler));
+        self
+    }
+
+    pub fn with_exclusive_display_activator<F>(mut self, activator: F) -> Self
+    where
+        F: Fn(&str, bool) -> anyhow::Result<bool> + Send + Sync + 'static,
+    {
+        self.exclusive_display_activator = Some(Arc::new(activator));
         self
     }
 

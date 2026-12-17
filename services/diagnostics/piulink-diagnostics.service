@@ -1,0 +1,27 @@
+[Unit]
+Description=PiuLink diagnostic report collector
+Requires=piulink-diagnostics.socket
+After=piulink-diagnostics.socket
+
+[Service]
+ExecStart=/usr/local/lib/piulink-diagnostics/server
+EnvironmentFile=-/etc/piulink/diagnostics.env
+DynamicUser=yes
+StateDirectory=piulink-diagnostics
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+MemoryMax=64M
+CPUQuota=30%
+TasksMax=32
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

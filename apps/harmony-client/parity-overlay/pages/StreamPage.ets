@@ -1100,17 +1100,30 @@ struct StreamPage {
   }
 
   /**
-   * 断开后锁定主机切换（op=7）
+   * 断开后锁定主机切换（op=7）：等待主机 0x55A1 ACK 确认后再更新开关状态
    */
-  private toggleLockOnDisconnect(enabled: boolean): void {
-    const rc = MoonBridge.sendPiuLinkControl(7, enabled ? 1 : 0);
+  private async toggleLockOnDisconnect(enabled: boolean): Promise<void> {
+    const previous = this.lockOnDisconnect;
+    const expected = enabled ? 1 : 0;
+    const rc = MoonBridge.sendPiuLinkControl(7, expected);
     if (rc < 0) {
-      this.lockOnDisconnect = false;
+      this.lockOnDisconnect = previous;
       ToastQueue.show({ message: '当前主机或协议版本暂不支持断开后自动锁屏', duration: 2200 });
       return;
     }
-    this.lockOnDisconnect = enabled;
-    ToastQueue.show({ message: enabled ? '断开后锁定主机 · 已开启' : '断开后锁定主机 · 已关闭', duration: 1800 });
+    ToastQueue.show({ message: '正在等待主机确认断开后锁屏...', duration: 1200 });
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline) {
+      const ack = MoonBridge.getPiuLinkControlAck(7);
+      if (ack === expected) {
+        this.lockOnDisconnect = enabled;
+        ToastQueue.show({ message: enabled ? '断开后锁定主机 · 已开启' : '断开后锁定主机 · 已关闭', duration: 1800 });
+        return;
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, 50));
+    }
+    this.lockOnDisconnect = previous;
+    ToastQueue.show({ message: '主机未确认断开后锁屏设置，已保留原状态', duration: 2200 });
   }
 
   /**

@@ -41,6 +41,7 @@ import { connection } from '@kit.NetworkKit';
 import { common } from '@kit.AbilityKit';
 import { buffer } from '@kit.ArkTS';
 import { Logger } from '../common/Logger';
+import { InviteService } from './InviteService';
 
 /**
  * 地址解析结果
@@ -127,6 +128,8 @@ export class ComputerManager {
   private offlineCount: Map<string, number> = new Map();
   /** mDNS 并发发现去重锁（按规范化地址/主机名串行保护） */
   private mdnsInFlight: Set<string> = new Set();
+  /** 已建立的 P2P 隧道句柄（key=computer uuid） */
+  private p2pTunnels: Map<string, number> = new Map();
 
   /**
    * ServerInfo 缓存（key=computer uuid）。
@@ -952,6 +955,8 @@ export class ComputerManager {
     this.offlineCount.delete(uuid);
     this.invalidateServerInfoCache(key);
     this.invalidateServerInfoCache(uuid);
+    this.stopP2pTunnel(key);
+    this.stopP2pTunnel(uuid);
     await this.saveComputers();
     this.notifyListChanged();
   }
@@ -1119,26 +1124,88 @@ export class ComputerManager {
    * （UNKNOWN→INITIAL_POLL_TRIES，其他→OFFLINE_POLL_TRIES）后才转 OFFLINE，
    * 期间保留原状态，避免短暂网络抖动 / Sunshine 重启时的误报闪烁。
    */
+  registerP2pTunnel(uuid: string, handle: number): void {
+    if (!uuid || handle <= 0) {
+      return;
+    }
+    const existing = this.p2pTunnels.get(uuid);
+    if (existing !== undefined && existing !== handle) {
+      InviteService.stopP2pTunnel(existing);
+    }
+    this.p2pTunnels.set(uuid, handle);
+  }
+
+  stopP2pTunnel(uuid: string): void {
+    const handle = this.p2pTunnels.get(uuid);
+    if (handle !== undefined) {
+      this.p2pTunnels.delete(uuid);
+      InviteService.stopP2pTunnel(handle);
+    }
+  }
+
+  private async ensureP2pTunnelAddress(computer: ComputerInfo): Promise<string | null> {
+    const inviteLink = computer.inviteLink?.trim();
+    if (!inviteLink) {
+      return null;
+    }
+    const existing = this.p2pTunnels.get(computer.uuid);
+    if (existing !== undefined && InviteService.isTunnelAlive(existing)) {
+      const addr = computer.localAddress || computer.address;
+      if (addr && isLoopbackAddress(addr)) {
+        return addr;
+      }
+    } else if (existing !== undefined) {
+      this.p2pTunnels.delete(computer.uuid);
+      InviteService.stopP2pTunnel(existing);
+    }
+
+    const session = InviteService.startP2pTunnel(inviteLink);
+    if (!session || !session.localAddress) {
+      return null;
+    }
+    this.p2pTunnels.set(computer.uuid, session.handle);
+    return session.localAddress;
+  }
+
   async pollComputer(computer: ComputerInfo): Promise<boolean> {
-    const addresses = collectKnownAddresses(computer);
-    if (addresses.length === 0) {
+    const hasAliveTunnel = (() => {
+      const h = this.p2pTunnels.get(computer.uuid);
+      return h !== undefined && InviteService.isTunnelAlive(h);
+    })();
+    const addresses = collectKnownAddresses(computer).filter(
+      addr => hasAliveTunnel || !isLoopbackAddress(addr)
+    );
+    if (addresses.length === 0 && !computer.inviteLink) {
       // 没有任何地址可试，直接认定离线；强制 OFFLINE 后计数不再被读取，清除即可
       computer.state = ComputerState.OFFLINE;
       this.offlineCount.delete(computer.uuid);
       return false;
     }
 
-    Logger.info('ComputerManager', `ComputerManager: 轮询 ${computer.name}，地址: ${addresses.join(', ')}`);
+    if (addresses.length > 0) {
+      Logger.info('ComputerManager', `ComputerManager: 轮询 ${computer.name}，地址: ${addresses.join(', ')}`);
 
-    // 并行尝试所有地址，取第一个成功的结果
-    const successResult = await this.raceForFirstSuccess(
-      addresses.map(addr => this.tryPollAddress(addr, computer))
-    );
+      // 并行尝试所有地址，取第一个成功的结果
+      const successResult = await this.raceForFirstSuccess(
+        addresses.map(addr => this.tryPollAddress(addr, computer))
+      );
 
-    if (successResult?.serverInfo) {
-      this.updateComputerFromPoll(computer, successResult);
-      // offlineCount 由 mergeServerInfo 统一清除，这里不重复
-      return true;
+      if (successResult?.serverInfo) {
+        this.updateComputerFromPoll(computer, successResult);
+        // offlineCount 由 mergeServerInfo 统一清除，这里不重复
+        return true;
+      }
+    }
+
+    if (computer.inviteLink) {
+      const tunnelAddress = await this.ensureP2pTunnelAddress(computer);
+      if (tunnelAddress) {
+        const tunnelResult = await this.tryPollAddress(tunnelAddress, computer);
+        if (tunnelResult.serverInfo) {
+          this.updateComputerFromPoll(computer, tunnelResult);
+          return true;
+        }
+      }
     }
 
     this.handlePollFailure(computer);

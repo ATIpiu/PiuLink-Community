@@ -389,10 +389,10 @@ pub(crate) mod tests {
     use crate::video_header::pl_write_header;
     use crate::video_sender::{pl_video_shard, pl_video_source};
 
-    const VERSION: [i32; 4] = [7, 1, 450, -1];
-    const KEY: [u8; 16] = [7; 16];
+    pub(crate) const VERSION: [i32; 4] = [7, 1, 450, -1];
+    pub(crate) const KEY: [u8; 16] = [7; 16];
     const CAPACITY: usize = 64;
-    const PACKET_SIZE: u32 = (CAPACITY + NV) as u32;
+    pub(crate) const PACKET_SIZE: u32 = (CAPACITY + NV) as u32;
     const SHARD_SIZE: usize = PREFIX + CAPACITY;
 
     #[test]
@@ -554,7 +554,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn packetize(data: &[u8], frame: u32, idr: bool, cipher: &mut VideoCipher) -> Vec<Vec<u8>> {
+    pub(crate) fn packetize(data: &[u8], frame: u32, idr: bool, cipher: &mut VideoCipher) -> Vec<Vec<u8>> {
         let mut header = [0; 8];
         assert!(pl_write_header(
             &mut header,

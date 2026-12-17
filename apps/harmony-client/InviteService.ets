@@ -343,6 +343,35 @@ export class InviteService {
     }
   }
 
+  static startP2pTunnelWithIdentity(
+    inviteUrl: string,
+    certPem: string | Uint8Array,
+    keyPem: string | Uint8Array,
+    pinnedDer?: Uint8Array
+  ): P2pTunnelSession | null {
+    const trimmed = inviteUrl ? inviteUrl.trim() : '';
+    if (!trimmed) {
+      return null;
+    }
+    try {
+      const handle = MoonBridge.tunnelStartInviteWithIdentity(trimmed, certPem, keyPem, pinnedDer);
+      if (handle <= 0) {
+        Logger.warn(TAG, `startP2pTunnelWithIdentity failed: native handle=${handle}`);
+        return null;
+      }
+      const localAddress = MoonBridge.tunnelPeerAddress(handle);
+      const fileTransferPort = MoonBridge.tunnelFileTransferPort(handle);
+      return {
+        handle: handle,
+        localAddress: localAddress,
+        fileTransferPort: fileTransferPort
+      };
+    } catch (err) {
+      Logger.warn(TAG, `startP2pTunnelWithIdentity exception: ${(err as Error).message}`);
+      return null;
+    }
+  }
+
   static startP2pTunnelJson(configJson: string): P2pTunnelSession | null {
     if (!configJson) {
       return null;

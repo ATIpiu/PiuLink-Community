@@ -259,6 +259,8 @@ struct Event {
     time: i64,
     code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     value: Option<i32>,
@@ -279,6 +281,7 @@ impl Event {
         Self {
             time,
             code,
+            level: None,
             reason: None,
             value: None,
             port: None,
@@ -295,7 +298,62 @@ struct LegacyLog<'a> {
     ts: &'a str,
     event: &'a str,
     #[serde(default)]
+    level: Option<&'a str>,
+    #[serde(default)]
     detail: Option<&'a str>,
+}
+
+fn normalize_level(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "debug" | "dbg" => Some("debug"),
+        "info" | "inf" => Some("info"),
+        "warn" | "warning" => Some("warning"),
+        "err" | "error" | "fatal" | "severe" => Some("error"),
+        _ => None,
+    }
+}
+
+fn allows_reason_code(code: &str) -> bool {
+    code.starts_with("connect.")
+        || code == "app.error"
+        || code == "web.error"
+        || code.ends_with("_failed")
+        || code.ends_with(".failed")
+}
+
+fn allows_symbol_code(code: &str) -> bool {
+    code == "crash.frame"
+        || code == "crash.exception"
+        || code == "app.error"
+        || code.starts_with("connect.")
+        || code.ends_with("_failed")
+        || code.ends_with(".failed")
+}
+
+fn is_priority_event(event: &Event) -> bool {
+    matches!(event.level.as_deref(), Some("error" | "warning"))
+        || event.code.starts_with("connect.")
+        || event.code.starts_with("crash.")
+        || event.code.starts_with("exit.")
+        || event.code.ends_with(".error")
+        || event.code.ends_with("_failed")
+        || event.code.ends_with(".failed")
+        || event.code.ends_with("_unhandled")
+        || event.code == "legacy.severe"
+}
+
+fn select_priority_window(mut events: Vec<Event>, max_len: usize) -> Vec<Event> {
+    if events.len() <= max_len {
+        return events;
+    }
+    while events.len() > max_len {
+        if let Some(idx) = events.iter().position(|e| !is_priority_event(e)) {
+            events.remove(idx);
+        } else {
+            events.remove(0);
+        }
+    }
+    events
 }
 
 fn classify_reason(detail: &str) -> Option<String> {
@@ -384,10 +442,17 @@ fn project(line: &str) -> Option<Event> {
         "app.event"
     };
     let mut event = Event::basic(time, code.into());
+    if let Some(lvl) = parsed.level.and_then(normalize_level) {
+        event.level = Some(lvl.to_owned());
+    }
     if let Some(detail) = parsed.detail.filter(|d| !d.trim().is_empty()) {
-        event.reason = classify_reason(detail);
+        if allows_reason_code(&event.code) {
+            event.reason = classify_reason(detail);
+        }
         event.elapsed_ms = extract_elapsed_ms(detail);
-        event.symbol = extract_symbol(detail);
+        if allows_symbol_code(&event.code) {
+            event.symbol = extract_symbol(detail);
+        }
     }
     Some(event)
 }
@@ -424,14 +489,14 @@ fn existing_events(path: &Path, limit: u64) -> Vec<SavedEvent> {
 
 fn collect() -> Result<Vec<Event>, String> {
     let directory = directory()?;
-    let mut recent = VecDeque::new();
+    let mut all_recent: Vec<Event> = Vec::new();
     let files = files(&directory)?;
     for (_, _, path) in files.into_iter().take(4).rev() {
         for line in tail(&path, 65536)?.0.lines() {
             if let Some(event) = project(line) {
-                if let Some(last) = recent.back_mut() {
-                    let prev: &mut Event = last;
+                if let Some(prev) = all_recent.last_mut() {
                     if prev.code == event.code
+                        && prev.level == event.level
                         && prev.reason == event.reason
                         && prev.symbol == event.symbol
                     {
@@ -440,14 +505,11 @@ fn collect() -> Result<Vec<Event>, String> {
                         continue;
                     }
                 }
-                if recent.len() == MAX_RECENT_EVENTS {
-                    recent.pop_front();
-                }
-                recent.push_back(event);
+                all_recent.push(event);
             }
         }
     }
-    let mut events: Vec<_> = recent.into();
+    let mut events = select_priority_window(all_recent, MAX_RECENT_EVENTS);
     let connections = existing_events(&directory.join("diagnostic-connections.json"), 4096);
     let limit = connections.len().saturating_sub(8);
     for item in connections.into_iter().skip(limit) {
@@ -674,9 +736,7 @@ pub(super) fn build_report_value(version: &str, input: &str) -> Result<serde_jso
     if events.is_empty() {
         return Err("没有可上传的诊断记录。".into());
     }
-    if events.len() > MAX_EVENTS {
-        events.drain(..events.len() - MAX_EVENTS);
-    }
+    events = select_priority_window(events, MAX_EVENTS);
     loop {
         let payload = serde_json::json!({
             "schema": 1, "platform": "windows-client", "version": version, "description": described, "events": events,
@@ -687,7 +747,11 @@ pub(super) fn build_report_value(version: &str, input: &str) -> Result<serde_jso
         if size <= MAX_PAYLOAD_BYTES || events.len() <= 1 {
             return Ok(payload);
         }
-        events.remove(0);
+        if let Some(idx) = events.iter().position(|e| !is_priority_event(e)) {
+            events.remove(idx);
+        } else {
+            events.remove(0);
+        }
     }
 }
 
@@ -907,6 +971,35 @@ mod tests {
         let fallback_line = r#"{"ts":"2026-12-16T10:00:00Z","level":"ERR","event":"connect.ended","detail":"player_exit: 1"}"#;
         let projected_fallback = project(fallback_line).expect("valid player_exit line");
         assert_eq!(projected_fallback.symbol.as_deref(), Some("player_exit_1"));
+        assert_eq!(projected_fallback.level.as_deref(), Some("error"));
+    }
+
+    #[test]
+    fn project_omits_reason_and_symbol_on_non_error_events() {
+        let info_line = r#"{"ts":"2026-12-16T10:00:00Z","level":"INFO","event":"app.event","detail":"s_deadbeef timeout player_exit: 1"}"#;
+        let projected = project(info_line).expect("valid info line");
+        assert_eq!(projected.code, "app.event");
+        assert_eq!(projected.level.as_deref(), Some("info"));
+        assert!(projected.reason.is_none());
+        assert!(projected.symbol.is_none());
+    }
+
+    #[test]
+    fn select_priority_window_preserves_errors_under_info_flood() {
+        let mut events = Vec::new();
+        let mut err_ev = Event::basic(1770000001, "connect.p2p".into());
+        err_ev.level = Some("error".into());
+        err_ev.reason = Some("timeout".into());
+        events.push(err_ev);
+        for i in 0..80 {
+            let mut info_ev = Event::basic(1770000010 + i, "app.event".into());
+            info_ev.level = Some("info".into());
+            events.push(info_ev);
+        }
+        let selected = select_priority_window(events, 20);
+        assert_eq!(selected.len(), 20);
+        assert_eq!(selected[0].code, "connect.p2p");
+        assert_eq!(selected[0].reason.as_deref(), Some("timeout"));
     }
 
     #[test]

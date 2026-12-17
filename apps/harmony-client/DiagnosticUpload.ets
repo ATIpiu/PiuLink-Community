@@ -14,6 +14,21 @@ const EVENTS_FILE = 'piulink-diagnostic-events.json';
 const MAX_STORED_EVENTS = 48;
 const MAX_PAYLOAD_BYTES = 16384;
 const RECEIPT_REGEX = /^[a-f0-9]{20}$/;
+const VERSION_REGEX = /^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,5}$/;
+const ALLOWED_LEVELS = new Set<string>(['debug', 'info', 'warning', 'error']);
+const ALLOWED_REASONS = new Set<string>([
+  'timeout', 'dns', 'refused', 'tls', 'unreachable',
+  'rejected', 'offline', 'invalid', 'protocol', 'unknown'
+]);
+const ALLOWED_CODES = new Set<string>([
+  'app.error', 'app.event', 'app.process_unhandled', 'app.start', 'app.ui_unhandled',
+  'connect.resolve', 'connect.host', 'connect.pair', 'connect.signal', 'connect.p2p',
+  'connect.probe', 'connect.rtsp', 'connect.control', 'connect.video', 'connect.audio',
+  'connect.input', 'connect.stream', 'connect.ended', 'connect.auth', 'connect.frame',
+  'connect.applist', 'connect.serverinfo',
+  'crash.exception', 'crash.frame', 'crash.native_frame', 'crash.signal',
+  'diag.start', 'exit.anr', 'exit.crash', 'exit.memory', 'exit.native'
+]);
 
 export interface DiagnosticEvent {
   time: number;
@@ -84,11 +99,80 @@ export class DiagnosticUpload {
     }
   }
 
+  private static normalizeVersion(raw: string): string {
+    let v = (raw || '').trim();
+    if (v.startsWith('v') || v.startsWith('V')) v = v.substring(1);
+    const sep = v.search(/[-+]/);
+    if (sep > 0) v = v.substring(0, sep);
+    return VERSION_REGEX.test(v) ? v : '0.0.0';
+  }
+
+  private static normalizeLevel(raw?: string): string {
+    const lower = (raw || '').trim().toLowerCase();
+    if (lower === 'err' || lower === 'fatal' || lower === 'severe') return 'error';
+    if (lower === 'warn') return 'warning';
+    return ALLOWED_LEVELS.has(lower) ? lower : 'info';
+  }
+
+  private static normalizeCode(raw: string): string {
+    const trimmed = (raw || '').trim();
+    return ALLOWED_CODES.has(trimmed) ? trimmed : 'app.event';
+  }
+
+  private static allowsReason(code: string): boolean {
+    return code.startsWith('connect.') || code === 'app.error' || code.endsWith('_failed') || code.endsWith('.failed');
+  }
+
+  private static isPriorityEvent(ev: DiagnosticEvent): boolean {
+    if (ev.level === 'error' || ev.level === 'warning') return true;
+    const c = ev.code || '';
+    return c.startsWith('connect.') || c.startsWith('crash.') || c.startsWith('exit.')
+      || c.endsWith('.error') || c.endsWith('_failed') || c.endsWith('.failed') || c.endsWith('_unhandled');
+  }
+
+  private static trimPriorityFirst(events: DiagnosticEvent[], maxCount: number): DiagnosticEvent[] {
+    const list = events.slice();
+    while (list.length > maxCount) {
+      const idx = list.findIndex((e) => !DiagnosticUpload.isPriorityEvent(e));
+      list.splice(idx >= 0 ? idx : 0, 1);
+    }
+    return list;
+  }
+
+  private static utf8ByteLength(text: string): number {
+    return new util.TextEncoder().encodeInto(text).byteLength;
+  }
+
+  private static sanitizeEvent(raw: DiagnosticEvent): DiagnosticEvent {
+    const code = DiagnosticUpload.normalizeCode(raw.code);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const time = (raw.time >= 946684800 && raw.time <= 4102444800) ? Math.floor(raw.time) : nowSec;
+    const ev: DiagnosticEvent = {
+      time,
+      code,
+      level: DiagnosticUpload.normalizeLevel(raw.level)
+    };
+    if (raw.reason && DiagnosticUpload.allowsReason(code)) {
+      const normReason = raw.reason.trim().toLowerCase();
+      ev.reason = ALLOWED_REASONS.has(normReason) ? normReason : 'unknown';
+    }
+    if (raw.port !== undefined && raw.port > 0 && raw.port <= 65535) ev.port = Math.floor(raw.port);
+    if (raw.elapsedMs !== undefined && raw.elapsedMs >= 0 && raw.elapsedMs <= 86400000) ev.elapsedMs = Math.round(raw.elapsedMs);
+    if (raw.status !== undefined && raw.status >= 100 && raw.status <= 599) ev.status = Math.floor(raw.status);
+    if (raw.value !== undefined && Number.isFinite(raw.value)) {
+      const v = Math.floor(raw.value);
+      if (code.startsWith('connect.') || (v >= 0 && v <= 1000000)) {
+        ev.value = v;
+      }
+    }
+    return ev;
+  }
+
   private static saveEvents(dir: string, events: DiagnosticEvent[]): void {
     if (!dir) return;
     const path = `${dir}/${EVENTS_FILE}`;
     try {
-      const trimmed = events.slice(-MAX_STORED_EVENTS);
+      const trimmed = DiagnosticUpload.trimPriorityFirst(events, MAX_STORED_EVENTS);
       const data = JSON.stringify(trimmed);
       const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
       try {
@@ -112,15 +196,15 @@ export class DiagnosticUpload {
   ): void {
     const dir = filesDir || DiagnosticUpload.filesDir;
     if (!dir) return;
-    const ev: DiagnosticEvent = {
+    const ev = DiagnosticUpload.sanitizeEvent({
       time: Math.floor(Date.now() / 1000),
       code: code,
-      level: level
-    };
-    if (reason) ev.reason = reason;
-    if (port !== undefined && port > 0 && port <= 65535) ev.port = port;
-    if (elapsedMs !== undefined && elapsedMs >= 0 && elapsedMs <= 86400000) ev.elapsedMs = Math.round(elapsedMs);
-    if (status !== undefined && status >= 100 && status <= 599) ev.status = status;
+      level: level,
+      reason: reason,
+      port: port,
+      elapsedMs: elapsedMs,
+      status: status
+    });
 
     const list = DiagnosticUpload.loadEvents(dir);
     list.push(ev);
@@ -146,23 +230,26 @@ export class DiagnosticUpload {
   }
 
   private static buildBoundedBody(platform: string, version: string, events: DiagnosticEvent[]): string {
-    const trimmed = events.slice(-MAX_STORED_EVENTS);
+    const normVersion = DiagnosticUpload.normalizeVersion(version);
+    const sanitized = events.map((e) => DiagnosticUpload.sanitizeEvent(e));
+    const trimmed = DiagnosticUpload.trimPriorityFirst(sanitized, MAX_STORED_EVENTS);
     while (trimmed.length > 1) {
       const candidate = JSON.stringify({
         schema: 1,
         platform: platform,
-        version: version,
+        version: normVersion,
         events: trimmed
       } as DiagnosticPayload);
-      if (candidate.length <= MAX_PAYLOAD_BYTES) {
+      if (DiagnosticUpload.utf8ByteLength(candidate) <= MAX_PAYLOAD_BYTES) {
         return candidate;
       }
-      trimmed.shift();
+      const idx = trimmed.findIndex((e) => !DiagnosticUpload.isPriorityEvent(e));
+      trimmed.splice(idx >= 0 ? idx : 0, 1);
     }
     return JSON.stringify({
       schema: 1,
       platform: platform,
-      version: version,
+      version: normVersion,
       events: trimmed
     } as DiagnosticPayload);
   }
@@ -219,10 +306,12 @@ export class DiagnosticUpload {
     for (let i = 0; i < events.length; i++) {
       const raw = events[i].trim();
       if (!raw) continue;
+      const code = DiagnosticUpload.normalizeCode(raw);
+      const isErr = raw.toLowerCase().includes('error') || raw.toLowerCase().includes('fail');
       structured.push({
         time: nowSec,
-        code: raw.length > 64 ? raw.substring(0, 64) : raw,
-        level: 'info'
+        code: code,
+        level: isErr ? 'error' : 'info'
       });
     }
     if (structured.length === 0) {
@@ -241,7 +330,7 @@ export class DiagnosticUpload {
     }
 
     const body = DiagnosticUpload.buildBoundedBody('harmony-client', appVersion || '1.0.0', structured);
-    if (body.length > MAX_PAYLOAD_BYTES) {
+    if (DiagnosticUpload.utf8ByteLength(body) > MAX_PAYLOAD_BYTES) {
       return { ok: false, error: '诊断摘要超出 16 KiB 上传限制' };
     }
     return DiagnosticUpload.postToEndpoints(body);
@@ -258,7 +347,7 @@ export class DiagnosticUpload {
       }];
     }
     const body = DiagnosticUpload.buildBoundedBody('harmony-client', version, events);
-    if (body.length > MAX_PAYLOAD_BYTES) {
+    if (DiagnosticUpload.utf8ByteLength(body) > MAX_PAYLOAD_BYTES) {
       throw new Error('诊断摘要超出 16 KiB 上传限制');
     }
     const res = await DiagnosticUpload.postToEndpoints(body);

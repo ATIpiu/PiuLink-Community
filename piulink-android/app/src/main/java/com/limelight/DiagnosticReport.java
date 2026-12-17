@@ -141,13 +141,42 @@ public final class DiagnosticReport {
         } catch (Throwable e) { file.failWrite(out); throw e; }
     }
 
+    private static boolean isPriorityEvent(JSONObject event) {
+        if (event == null) return false;
+        String level = event.optString("level", "");
+        if ("error".equals(level) || "warning".equals(level)) return true;
+        String code = event.optString("code", "");
+        return code.startsWith("connect.")
+                || code.startsWith("crash.")
+                || code.startsWith("exit.")
+                || code.endsWith(".error")
+                || code.endsWith("_failed")
+                || code.endsWith(".failed")
+                || code.endsWith("_unhandled")
+                || "legacy.severe".equals(code)
+                || "legacy.error".equals(code)
+                || "legacy.warning".equals(code)
+                || "stream.android.video_stalled".equals(code);
+    }
+
+    private static void removeLowestPriority(JSONArray rows) {
+        for (int i = 0; i < rows.length(); i++) {
+            if (!isPriorityEvent(rows.optJSONObject(i))) {
+                rows.remove(i);
+                return;
+            }
+        }
+        if (rows.length() > 0) rows.remove(0);
+    }
+
     static void recentEvents(File[] files, JSONArray rows) throws Exception {
         SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
         iso.setTimeZone(TimeZone.getTimeZone("UTC"));
         ArrayList<JSONObject> recent = new ArrayList<>();
-        // Keep the most recent occurrence of each meaningful event even after discovery
-        // emits a burst of generic log messages. The upload still contains at most 20.
+        // Keep the most recent priority (ERROR/WARN/failure) events and meaningful milestones
+        // even after discovery emits a burst of routine info messages.
         LinkedHashMap<String, Integer> milestones = new LinkedHashMap<>();
+        ArrayList<Integer> priorityIndices = new ArrayList<>();
         for (int i = Math.max(0, files.length - 2); i < files.length; i++) {
             if (!files[i].getName().matches("piulink-android-[0-9]{8}-[0-9]+\\.jsonl")) continue;
             try (RandomAccessFile file = new RandomAccessFile(files[i], "r")) {
@@ -164,13 +193,18 @@ public final class DiagnosticReport {
                         if (!ALLOWED_EVENTS.contains(code)) continue;
                         long ts = iso.parse(local.getString("ts")).getTime() / 1000;
                         if (!isValidTimestamp(ts)) continue;
-                        if (!code.startsWith("legacy.") || code.equals("legacy.severe")) {
+                        if (!code.startsWith("legacy.") || code.equals("legacy.severe")
+                                || code.equals("legacy.error") || code.equals("legacy.warning")) {
                             milestones.remove(code);
                             milestones.put(code, recent.size());
                         }
                         JSONObject event = entry(ts, code);
-                        if (code.equals("transfer.android.pair_refresh_failed") &&
-                                "INFO".equals(local.optString("level"))) {
+                        String rawLevel = local.optString("level", "");
+                        if (code.equals("transfer.android.pair_refresh_failed") && "INFO".equals(rawLevel)) {
+                            event.put("level", "warning");
+                        } else if ("ERROR".equalsIgnoreCase(rawLevel) || "SEVERE".equalsIgnoreCase(rawLevel)) {
+                            event.put("level", "error");
+                        } else if ("WARN".equalsIgnoreCase(rawLevel) || "WARNING".equalsIgnoreCase(rawLevel)) {
                             event.put("level", "warning");
                         }
                         if (code.equals("stream.android.video_stalled")) {
@@ -186,14 +220,29 @@ public final class DiagnosticReport {
                             Integer state = playbackState(code, local.optJSONObject("fields"));
                             if (state != null) event.put("value", state);
                         }
+                        if (isPriorityEvent(event)) {
+                            priorityIndices.add(recent.size());
+                        }
                         recent.add(event);
                     } catch (Exception ignored) { /* A partial line may be visible during rotation. */ }
                 }
             } catch (java.io.FileNotFoundException ignored) { }
         }
-        TreeSet<Integer> selected = new TreeSet<>(milestones.values());
-        while (selected.size() > 14) selected.pollFirst();
-        for (int i = recent.size() - 1; i >= 0 && selected.size() < 20; i--) selected.add(i);
+        TreeSet<Integer> selected = new TreeSet<>();
+        int maxRecent = 36;
+        // 1) Reserve up to 24 newest ERROR/WARN/failure events first.
+        for (int i = priorityIndices.size() - 1; i >= 0 && selected.size() < 24; i--) {
+            selected.add(priorityIndices.get(i));
+        }
+        // 2) Add meaningful milestones up to 30 total.
+        ArrayList<Integer> milestoneList = new ArrayList<>(milestones.values());
+        for (int i = milestoneList.size() - 1; i >= 0 && selected.size() < 30; i--) {
+            selected.add(milestoneList.get(i));
+        }
+        // 3) Fill remaining slots up to 36 with newest context events.
+        for (int i = recent.size() - 1; i >= 0 && selected.size() < maxRecent; i--) {
+            selected.add(i);
+        }
         for (int index : selected) rows.put(recent.get(index));
     }
 
@@ -323,13 +372,13 @@ public final class DiagnosticReport {
             throw new IllegalArgumentException("Invalid diagnostic description");
         }
         String finalDescription = attachDeviceSummary(cleaned);
-        while (rows.length() > MAX_EVENTS) rows.remove(0);
+        while (rows.length() > MAX_EVENTS) removeLowestPriority(rows);
         if (rows.length() == 0) throw new java.io.IOException("没有可上传的日志");
         JSONObject report = new JSONObject().put("schema", 1).put("platform", "android")
                 .put("version", normalizedVersion).put("events", rows);
         if (!finalDescription.isEmpty()) report.put("description", finalDescription);
         while (rows.length() > 1 && report.toString().getBytes(StandardCharsets.UTF_8).length > MAX_PAYLOAD_BYTES) {
-            rows.remove(0);
+            removeLowestPriority(rows);
         }
         return report;
     }

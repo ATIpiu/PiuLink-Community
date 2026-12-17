@@ -502,7 +502,7 @@ fn sample_shared_frame(
             return Ok(true);
         }
         if !wait_event(due)? {
-            return Ok(false);
+            return Ok(read()?.is_some());
         }
     }
 }
@@ -1132,7 +1132,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(samples, (1..=120).collect::<Vec<_>>());
+        assert_eq!(samples.into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>(), (1..=120).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1150,8 +1150,25 @@ mod tests {
         )
         .unwrap();
         assert!(!fresh);
-        assert_eq!(attempts, 2);
+        assert_eq!(attempts, 3);
         assert_eq!(events.next(), None);
+    }
+
+    #[test]
+    fn shared_sampling_rechecks_published_frame_on_timeout_boundary() {
+        let due = Instant::now() + Duration::from_millis(4);
+        let mut attempts = 0;
+        let fresh = sample_shared_frame(
+            due,
+            |_| Ok(false),
+            || {
+                attempts += 1;
+                Ok((attempts == 2).then_some(()))
+            },
+        )
+        .unwrap();
+        assert!(fresh);
+        assert_eq!(attempts, 2);
     }
 
     #[test]

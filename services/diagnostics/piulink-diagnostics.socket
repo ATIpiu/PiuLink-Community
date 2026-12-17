@@ -1,0 +1,13 @@
+[Unit]
+Description=PiuLink private diagnostic upload socket
+
+[Socket]
+ListenStream=/run/piulink-diagnostics.sock
+SocketUser=root
+SocketGroup=caddy
+SocketMode=0660
+Backlog=32
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

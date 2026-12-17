@@ -835,16 +835,44 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 };
                 // Snapshot all active physical displays before turning off other physical
                 // monitors so disconnecting the stream automatically restores them.
-                snapshot_physical_recovery_if_missing(ctx.recovery.as_ref());
-                if let Err(err) = activate_exclusive_display(&target.windows_name, false) {
-                    return write_json_response(
-                        reader.into_inner(),
-                        409,
-                        &serde_json::json!({
-                            "error": "output_unavailable",
-                            "detail": err.to_string(),
-                        }),
-                    );
+                let created_snapshot = snapshot_physical_recovery_if_missing(ctx.recovery.as_ref());
+                let activate_res = if let Some(activator) = &ctx.exclusive_display_activator {
+                    activator(&target.windows_name, false)
+                } else {
+                    activate_exclusive_display(&target.windows_name, false)
+                };
+                match activate_res {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if created_snapshot {
+                            if let Some(r) = ctx.recovery.as_ref() {
+                                let _ = r.clear();
+                            }
+                        }
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({
+                                "error": "output_unavailable",
+                                "detail": "failed to activate exclusive display",
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        if created_snapshot {
+                            if let Some(r) = ctx.recovery.as_ref() {
+                                let _ = r.clear();
+                            }
+                        }
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({
+                                "error": "output_unavailable",
+                                "detail": err.to_string(),
+                            }),
+                        );
+                    }
                 }
                 *ctx.exclusive_display
                     .lock()
@@ -869,9 +897,11 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         }),
                     );
                 }
-                if !target.is_virtual {
-                    snapshot_physical_recovery_if_missing(ctx.recovery.as_ref());
-                }
+                let created_snapshot = if !target.is_virtual {
+                    snapshot_physical_recovery_if_missing(ctx.recovery.as_ref())
+                } else {
+                    false
+                };
                 if target.is_virtual && inspect_vdd(None).installed {
                     let _ = set_vdd_enabled(false);
                 } else {
@@ -880,21 +910,44 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     } else {
                         disable_display(&target.windows_name)
                     };
-                    if let Err(err) = disable_res {
-                        let err_msg = err.to_string();
-                        let err_code = if err_msg.contains("output_protected") {
-                            "output_protected"
-                        } else {
-                            "output_unavailable"
-                        };
-                        return write_json_response(
-                            reader.into_inner(),
-                            409,
-                            &serde_json::json!({
-                                "error": err_code,
-                                "detail": err_msg,
-                            }),
-                        );
+                    match disable_res {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if created_snapshot {
+                                if let Some(r) = ctx.recovery.as_ref() {
+                                    let _ = r.clear();
+                                }
+                            }
+                            return write_json_response(
+                                reader.into_inner(),
+                                409,
+                                &serde_json::json!({
+                                    "error": "output_unavailable",
+                                    "detail": "failed to disable display",
+                                }),
+                            );
+                        }
+                        Err(err) => {
+                            if created_snapshot {
+                                if let Some(r) = ctx.recovery.as_ref() {
+                                    let _ = r.clear();
+                                }
+                            }
+                            let err_msg = err.to_string();
+                            let err_code = if err_msg.contains("output_protected") {
+                                "output_protected"
+                            } else {
+                                "output_unavailable"
+                            };
+                            return write_json_response(
+                                reader.into_inner(),
+                                409,
+                                &serde_json::json!({
+                                    "error": err_code,
+                                    "detail": err_msg,
+                                }),
+                            );
+                        }
                     }
                     let _ = crate::display_topology::gather_windows_to_primary();
                 }

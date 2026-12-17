@@ -471,10 +471,14 @@ pub fn stream(
                 .take()
                 .map_or_else(|| capture.frames.try_recv(), Ok)
             {
-                Ok(frame) => {
+                Ok(mut frame) => {
+                    if let Some(ack) = frame.rate_ack.take() {
+                        if capture.rate_request.is_some() {
+                            capture.rate_applied(ack, &mut mode)?;
+                        }
+                    }
                     let captured = capture.presentation_time(frame.pts);
                     let next_wire = video_tx.next_wire_frame(&frame)?;
-                    let rate_ack = frame.rate_ack;
                     let target_update = frame.target_update;
                     let is_key = frame.key;
                     let native_index = frame.native_index;
@@ -493,11 +497,6 @@ pub fn stream(
                     };
                     if enqueued {
                         capture.record_sent(native_index, next_wire);
-                        if let Some(ack) = rate_ack {
-                            if capture.rate_request.is_some() {
-                                capture.rate_applied(ack, &mut mode)?;
-                            }
-                        }
                         if let Some(kbps) = target_update {
                             rates.reply(1, kbps, &control, key)?;
                         }

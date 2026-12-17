@@ -136,17 +136,27 @@ fn spawn_stderr_tail(
     if let Some(stderr) = stderr {
         let tail_ref = Arc::clone(&tail);
         thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let mut clipped = trimmed.chars().take(200).collect::<String>();
-                if trimmed.chars().count() > 200 {
-                    clipped.push_str("...");
-                }
-                if let Ok(mut guard) = tail_ref.0.lock() {
-                    guard.last_line = Some(clipped);
+            use std::io::BufRead as _;
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::with_capacity(256);
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let mut clipped = trimmed.chars().take(200).collect::<String>();
+                        if trimmed.chars().count() > 200 {
+                            clipped.push_str("...");
+                        }
+                        if let Ok(mut guard) = tail_ref.0.lock() {
+                            guard.last_line = Some(clipped);
+                        }
+                    }
                 }
             }
             if let Ok(mut guard) = tail_ref.0.lock() {

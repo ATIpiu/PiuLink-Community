@@ -140,22 +140,6 @@ pub fn play(
     }
     let _hdr_metadata_guard = HdrMetadataGuard;
 
-    enum VideoEvent {
-        Observe {
-            latest_seen: Option<u32>,
-            complete: Option<u32>,
-        },
-        NeedKeyframe,
-        Decoded {
-            frames: DecodedFrames,
-            hdr_pending: bool,
-        },
-        Sample {
-            sample: BitrateSample,
-        },
-        Fatal(io::Error),
-    }
-
     let video_channel = setup.video;
     let worker_hdr = Arc::clone(&host_hdr_state);
     let (video_tx, video_rx) = mpsc::channel::<VideoEvent>();
@@ -338,13 +322,7 @@ pub fn play(
                             }
                         }
                     };
-                    dec_last_ms.store(
-                        session_started
-                            .elapsed()
-                            .as_millis()
-                            .min((NO_DECODED_FRAME_MS - 1) as u128) as u64,
-                        Ordering::Release,
-                    );
+                    record_decoded_frame(&decoded, &dec_last_ms, session_started);
                     let hdr_pending = hdr_flag
                         && dec_hdr.load(Ordering::Acquire) < 0
                         && decoded.is_hdr_pending();
@@ -412,10 +390,19 @@ pub fn play(
                         (Some((num, since)), Some(cur)) if num == cur => {
                             if since.elapsed() >= PENDING_FRAME_TIMEOUT && receiver.expire_pending()
                             {
-                                needs_idr = true;
-                                if last_idr.elapsed() >= IDR_DEBOUNCE {
-                                    let _ = video_tx.send(VideoEvent::NeedKeyframe);
-                                    last_idr = Instant::now();
+                                if drain_receive_events(
+                                    ReceiveEvent::NeedKeyframe,
+                                    &mut receiver,
+                                    &rx_needs_idr,
+                                    &mut needs_idr,
+                                    &mut last_idr,
+                                    &video_tx,
+                                    &mut clock,
+                                    &decode_tx,
+                                    worker_stopped,
+                                    local_stop,
+                                ) {
+                                    return Ok(());
                                 }
                                 pending_frame =
                                     receiver.pending_frame_number().map(|n| (n, Instant::now()));
@@ -440,78 +427,20 @@ pub fn play(
                                     None => break,
                                 },
                             };
-                            let mut next_event = Some(receiver.push(&mut video_data[..size]));
-                            while let Some(event) = next_event.take() {
-                                if rx_needs_idr.swap(false, Ordering::AcqRel) {
-                                    needs_idr = true;
-                                    last_idr = Instant::now();
-                                }
-                                let complete = match &event {
-                                    ReceiveEvent::Frame(unit) => Some(unit.number),
-                                    _ => None,
-                                };
-                                let _ = video_tx.send(VideoEvent::Observe {
-                                    latest_seen: receiver.latest_seen_frame(),
-                                    complete,
-                                });
-                                match event {
-                                    ReceiveEvent::Frame(unit) if unit.keyframe || !needs_idr => {
-                                        if unit.keyframe {
-                                            needs_idr = false;
-                                        }
-                                        let timestamp = clock.sample(unit.timestamp_90khz);
-                                        match enqueue_decode_unit(
-                                            &decode_tx,
-                                            DecodeUnit {
-                                                bytes: unit.bytes,
-                                                timestamp,
-                                                keyframe: unit.keyframe,
-                                            },
-                                            worker_stopped,
-                                            local_stop,
-                                        ) {
-                                            EnqueueDecode::Queued => {
-                                                next_event = receiver.pop_ready();
-                                            }
-                                            EnqueueDecode::DroppedNeedKeyframe => {
-                                                needs_idr = true;
-                                                let promoted = receiver.pop_ready();
-                                                let promoted_is_idr = matches!(
-                                                    &promoted,
-                                                    Some(ReceiveEvent::Frame(u)) if u.keyframe
-                                                );
-                                                if !promoted_is_idr
-                                                    && last_idr.elapsed() >= IDR_DEBOUNCE
-                                                {
-                                                    let _ = video_tx.send(VideoEvent::NeedKeyframe);
-                                                    last_idr = Instant::now();
-                                                }
-                                                next_event = promoted;
-                                            }
-                                            EnqueueDecode::Disconnected => {
-                                                decoder_disconnected = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    ReceiveEvent::NeedKeyframe => {
-                                        needs_idr = true;
-                                        let promoted = receiver.pop_ready();
-                                        let promoted_is_idr = matches!(
-                                            &promoted,
-                                            Some(ReceiveEvent::Frame(u)) if u.keyframe
-                                        );
-                                        if !promoted_is_idr && last_idr.elapsed() >= IDR_DEBOUNCE {
-                                            let _ = video_tx.send(VideoEvent::NeedKeyframe);
-                                            last_idr = Instant::now();
-                                        }
-                                        next_event = promoted;
-                                    }
-                                    ReceiveEvent::Frame(_) => {
-                                        next_event = receiver.pop_ready();
-                                    }
-                                    ReceiveEvent::Pending | ReceiveEvent::Discarded => {}
-                                }
+                            if drain_receive_events(
+                                receiver.push(&mut video_data[..size]),
+                                &mut receiver,
+                                &rx_needs_idr,
+                                &mut needs_idr,
+                                &mut last_idr,
+                                &video_tx,
+                                &mut clock,
+                                &decode_tx,
+                                worker_stopped,
+                                local_stop,
+                            ) {
+                                decoder_disconnected = true;
+                                break;
                             }
                             if decoder_disconnected {
                                 break;
@@ -528,13 +457,8 @@ pub fn play(
                     } else {
                         video.wait_readable(MEDIA_POLL);
                     }
-                    let last_ms = rx_last_ms.load(Ordering::Acquire);
-                    let timed_out = if last_ms == NO_DECODED_FRAME_MS {
-                        started.elapsed() >= STARTUP_TIMEOUT
-                    } else {
-                        let now_ms = started.elapsed().as_millis() as u64;
-                        Duration::from_millis(now_ms.saturating_sub(last_ms)) >= VIDEO_TIMEOUT
-                    };
+                    let timed_out =
+                        is_video_timed_out(rx_last_ms.load(Ordering::Acquire), started.elapsed());
                     if timed_out {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
@@ -699,6 +623,106 @@ pub fn play(
     })
 }
 
+enum VideoEvent {
+    Observe {
+        latest_seen: Option<u32>,
+        complete: Option<u32>,
+    },
+    NeedKeyframe,
+    Decoded {
+        frames: DecodedFrames,
+        hdr_pending: bool,
+    },
+    Sample {
+        sample: BitrateSample,
+    },
+    Fatal(io::Error),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_receive_events(
+    initial: ReceiveEvent,
+    receiver: &mut VideoReceiver,
+    rx_needs_idr: &AtomicBool,
+    needs_idr: &mut bool,
+    last_idr: &mut Instant,
+    video_tx: &mpsc::Sender<VideoEvent>,
+    clock: &mut Timeline,
+    decode_tx: &mpsc::SyncSender<DecodeUnit>,
+    worker_stopped: &AtomicBool,
+    local_stop: &AtomicBool,
+) -> bool {
+    let mut next_event = Some(initial);
+    while let Some(event) = next_event.take() {
+        if rx_needs_idr.swap(false, Ordering::AcqRel) {
+            *needs_idr = true;
+            *last_idr = Instant::now();
+        }
+        let complete = match &event {
+            ReceiveEvent::Frame(unit) => Some(unit.number),
+            _ => None,
+        };
+        let _ = video_tx.send(VideoEvent::Observe {
+            latest_seen: receiver.latest_seen_frame(),
+            complete,
+        });
+        match event {
+            ReceiveEvent::Frame(unit) if unit.keyframe || !*needs_idr => {
+                if unit.keyframe {
+                    *needs_idr = false;
+                }
+                let timestamp = clock.sample(unit.timestamp_90khz);
+                match enqueue_decode_unit(
+                    decode_tx,
+                    DecodeUnit {
+                        bytes: unit.bytes,
+                        timestamp,
+                        keyframe: unit.keyframe,
+                    },
+                    worker_stopped,
+                    local_stop,
+                ) {
+                    EnqueueDecode::Queued => {
+                        next_event = receiver.pop_ready();
+                    }
+                    EnqueueDecode::DroppedNeedKeyframe => {
+                        *needs_idr = true;
+                        let promoted = receiver.pop_ready();
+                        let promoted_is_idr = matches!(
+                            &promoted,
+                            Some(ReceiveEvent::Frame(u)) if u.keyframe
+                        );
+                        if !promoted_is_idr && last_idr.elapsed() >= IDR_DEBOUNCE {
+                            let _ = video_tx.send(VideoEvent::NeedKeyframe);
+                            *last_idr = Instant::now();
+                        }
+                        next_event = promoted;
+                    }
+                    EnqueueDecode::Disconnected => return true,
+                }
+            }
+            ReceiveEvent::NeedKeyframe => {
+                *needs_idr = true;
+                let promoted = receiver.pop_ready();
+                let promoted_is_idr = matches!(
+                    &promoted,
+                    Some(ReceiveEvent::Frame(u)) if u.keyframe
+                );
+                if !promoted_is_idr && last_idr.elapsed() >= IDR_DEBOUNCE {
+                    let _ = video_tx.send(VideoEvent::NeedKeyframe);
+                    *last_idr = Instant::now();
+                }
+                next_event = promoted;
+            }
+            ReceiveEvent::Frame(_) => {
+                next_event = receiver.pop_ready();
+            }
+            ReceiveEvent::Pending | ReceiveEvent::Discarded => {}
+        }
+    }
+    false
+}
+
 struct DecodeUnit {
     bytes: Vec<u8>,
     timestamp: i64,
@@ -846,6 +870,15 @@ enum DecodedFrames {
 }
 
 impl DecodedFrames {
+    fn has_frames(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Sdr(frames) => !frames.is_empty(),
+            Self::Hdr(frames) => !frames.is_empty(),
+            Self::Yuv444(frames) => !frames.is_empty(),
+        }
+    }
+
     fn is_hdr_pending(&self) -> bool {
         match self {
             Self::Hdr(frames) => !frames.is_empty(),
@@ -870,6 +903,31 @@ impl DecodedFrames {
             }
             Self::Yuv444(_) | Self::Hdr(_) | Self::None => Ok(false),
         }
+    }
+}
+
+fn record_decoded_frame(
+    decoded: &DecodedFrames,
+    last_ms: &AtomicU64,
+    session_started: Instant,
+) {
+    if decoded.has_frames() {
+        last_ms.store(
+            session_started
+                .elapsed()
+                .as_millis()
+                .min((NO_DECODED_FRAME_MS - 1) as u128) as u64,
+            Ordering::Release,
+        );
+    }
+}
+
+fn is_video_timed_out(last_ms: u64, elapsed: Duration) -> bool {
+    if last_ms == NO_DECODED_FRAME_MS {
+        elapsed >= STARTUP_TIMEOUT
+    } else {
+        let now_ms = elapsed.as_millis() as u64;
+        Duration::from_millis(now_ms.saturating_sub(last_ms)) >= VIDEO_TIMEOUT
     }
 }
 
@@ -1345,5 +1403,147 @@ mod tests {
             ),
             EnqueueDecode::Disconnected
         );
+    }
+
+    #[test]
+    fn expire_pending_drains_promoted_complete_keyframe_without_new_packets() {
+        use crate::receive::tests::{packetize, KEY, PACKET_SIZE, VERSION};
+        use crate::video_cipher::VideoCipher;
+
+        let mut receiver = VideoReceiver::new(Some(&KEY), PACKET_SIZE, VERSION).unwrap();
+        let mut cipher = VideoCipher::new(&KEY).unwrap();
+
+        // Incomplete head frame 10 (push only shard 0 of a multi-shard frame).
+        let mut frame10 = packetize(&vec![0x10; 120], 10, false, &mut cipher);
+        assert!(frame10.len() > 1);
+        assert_eq!(receiver.push(&mut frame10[0]), ReceiveEvent::Pending);
+        assert_eq!(receiver.pending_frame_number(), Some(10));
+
+        // Complete second frame 11 (keyframe) buffered behind incomplete frame 10.
+        let keyframe11_bytes = vec![0x22; 40];
+        let mut frame11 = packetize(&keyframe11_bytes, 11, true, &mut cipher);
+        for shard in &mut frame11 {
+            assert_eq!(receiver.push(shard), ReceiveEvent::Pending);
+        }
+
+        // Expire incomplete head frame 10 -> frame 11 is promoted and ready.
+        assert!(receiver.expire_pending());
+
+        let (video_tx, video_rx) = mpsc::channel();
+        let (decode_tx, decode_rx) = mpsc::sync_channel(DECODE_QUEUE_CAPACITY);
+        let rx_needs_idr = AtomicBool::new(false);
+        let stopped = AtomicBool::new(false);
+        let local_stop = AtomicBool::new(false);
+        let mut needs_idr = false;
+        let mut last_idr = Instant::now() - IDR_DEBOUNCE - Duration::from_millis(10);
+        let mut clock = Timeline::default();
+
+        let disconnected = drain_receive_events(
+            ReceiveEvent::NeedKeyframe,
+            &mut receiver,
+            &rx_needs_idr,
+            &mut needs_idr,
+            &mut last_idr,
+            &video_tx,
+            &mut clock,
+            &decode_tx,
+            &stopped,
+            &local_stop,
+        );
+        assert!(!disconnected);
+        assert!(!needs_idr);
+        assert_eq!(receiver.pending_frame_number(), None);
+
+        // Frame 11 must be enqueued for decode without waiting for another UDP packet.
+        let queued = decode_rx.try_recv().expect("promoted keyframe should be queued");
+        assert!(queued.keyframe);
+        assert_eq!(queued.bytes, keyframe11_bytes);
+
+        // Promoted frame was already a keyframe, so no new NeedKeyframe should be requested.
+        let mut saw_need_keyframe = false;
+        while let Ok(ev) = video_rx.try_recv() {
+            if matches!(ev, VideoEvent::NeedKeyframe) {
+                saw_need_keyframe = true;
+            }
+        }
+        assert!(!saw_need_keyframe);
+
+        // Now verify the non-keyframe case: incomplete frame 12 + complete P-frame 13.
+        let mut frame12 = packetize(&vec![0x12; 120], 12, false, &mut cipher);
+        assert!(frame12.len() > 1);
+        assert_eq!(receiver.push(&mut frame12[0]), ReceiveEvent::Pending);
+        let mut frame13 = packetize(&vec![0x33; 40], 13, false, &mut cipher);
+        for shard in &mut frame13 {
+            assert_eq!(receiver.push(shard), ReceiveEvent::Pending);
+        }
+        assert!(receiver.expire_pending());
+
+        let mut last_idr = Instant::now() - IDR_DEBOUNCE - Duration::from_millis(10);
+        let disconnected = drain_receive_events(
+            ReceiveEvent::NeedKeyframe,
+            &mut receiver,
+            &rx_needs_idr,
+            &mut needs_idr,
+            &mut last_idr,
+            &video_tx,
+            &mut clock,
+            &decode_tx,
+            &stopped,
+            &local_stop,
+        );
+        assert!(!disconnected);
+        assert!(needs_idr);
+        assert!(decode_rx.try_recv().is_err());
+        let mut saw_need_keyframe = false;
+        while let Ok(ev) = video_rx.try_recv() {
+            if matches!(ev, VideoEvent::NeedKeyframe) {
+                saw_need_keyframe = true;
+            }
+        }
+        assert!(saw_need_keyframe);
+    }
+
+    #[test]
+    fn zero_output_and_none_decoded_frames_do_not_update_watchdog() {
+        const PICTURE: &[u8] = include_bytes!("../test-data/white-640x360.h264");
+
+        let last_ms = AtomicU64::new(NO_DECODED_FRAME_MS);
+        let session_started = Instant::now() - Duration::from_millis(50);
+
+        // Zero-output variants must leave dec_last_ms untouched at NO_DECODED_FRAME_MS.
+        record_decoded_frame(&DecodedFrames::None, &last_ms, session_started);
+        assert_eq!(last_ms.load(Ordering::Acquire), NO_DECODED_FRAME_MS);
+
+        record_decoded_frame(&DecodedFrames::Sdr(Vec::new()), &last_ms, session_started);
+        record_decoded_frame(&DecodedFrames::Hdr(Vec::new()), &last_ms, session_started);
+        record_decoded_frame(&DecodedFrames::Yuv444(Vec::new()), &last_ms, session_started);
+        assert_eq!(last_ms.load(Ordering::Acquire), NO_DECODED_FRAME_MS);
+        assert!(is_video_timed_out(
+            last_ms.load(Ordering::Acquire),
+            STARTUP_TIMEOUT
+        ));
+
+        // A real non-empty decoded frame updates dec_last_ms and clears startup timeout.
+        let mut decoder = crate::Decoder::open_software(crate::Codec::H264, 640, 360, 30).unwrap();
+        let mut frames = decoder.push(PICTURE, 1_000_000).unwrap();
+        frames.extend(decoder.finish().unwrap());
+        assert!(!frames.is_empty());
+
+        record_decoded_frame(&DecodedFrames::Sdr(frames), &last_ms, session_started);
+        let recorded = last_ms.load(Ordering::Acquire);
+        assert!(recorded < NO_DECODED_FRAME_MS);
+        assert!(!is_video_timed_out(
+            recorded,
+            Duration::from_millis(recorded) + VIDEO_TIMEOUT - Duration::from_millis(1)
+        ));
+
+        // Subsequent DecodedFrames::None / empty output must not push dec_last_ms forward.
+        let later_session_started = Instant::now() - VIDEO_TIMEOUT;
+        record_decoded_frame(&DecodedFrames::None, &last_ms, later_session_started);
+        assert_eq!(last_ms.load(Ordering::Acquire), recorded);
+        assert!(is_video_timed_out(
+            last_ms.load(Ordering::Acquire),
+            Duration::from_millis(recorded) + VIDEO_TIMEOUT
+        ));
     }
 }

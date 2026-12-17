@@ -16,12 +16,40 @@ static NSString *const EventsKey = @"PiuLinkDiagnosticEventsV1";
 static long long nowSeconds(void) {
     return (long long)NSDate.date.timeIntervalSince1970;
 }
+static BOOL isPriorityEventDict(NSDictionary *dict) {
+    if (![dict isKindOfClass:NSDictionary.class]) return NO;
+    NSString *level = [dict[@"level"] isKindOfClass:NSString.class] ? dict[@"level"] : nil;
+    if ([level isEqualToString:@"error"] || [level isEqualToString:@"warning"]) return YES;
+    NSString *code = [dict[@"code"] isKindOfClass:NSString.class] ? dict[@"code"] : @"";
+    return [code hasPrefix:@"connect."]
+        || [code hasPrefix:@"crash."]
+        || [code hasPrefix:@"exit."]
+        || [code hasSuffix:@".error"]
+        || [code hasSuffix:@"_failed"]
+        || [code hasSuffix:@".failed"]
+        || [code hasSuffix:@"_unhandled"];
+}
+
+static void removeLowestPriorityEvent(NSMutableArray *events) {
+    for (NSUInteger i = 0; i < events.count; i++) {
+        if (!isPriorityEventDict(events[i])) {
+            [events removeObjectAtIndex:i];
+            return;
+        }
+    }
+    if (events.count > 0) {
+        [events removeObjectAtIndex:0];
+    }
+}
+
 static void appendEvents(NSArray *events) {
     @synchronized (PLReporter.class) {
         NSUserDefaults *store = NSUserDefaults.standardUserDefaults;
         NSMutableArray *saved = [([store arrayForKey:EventsKey] ?: @[]) mutableCopy];
         [saved addObjectsFromArray:events];
-        if (saved.count > 64) [saved removeObjectsInRange:NSMakeRange(0, saved.count - 64)];
+        while (saved.count > 64) {
+            removeLowestPriorityEvent(saved);
+        }
         [store setObject:saved forKey:EventsKey];
     }
 }
@@ -308,8 +336,8 @@ static NSMutableArray *sanitizeEventsForUpload(NSArray *rawEvents) {
         }
         [clean addObject:entry];
     }
-    if (clean.count > 96) {
-        [clean removeObjectsInRange:NSMakeRange(0, clean.count - 96)];
+    while (clean.count > 96) {
+        removeLowestPriorityEvent(clean);
     }
     if (clean.count == 0) {
         [clean addObject:@{ @"time": @(nowSeconds()), @"code": @"app.start" }];
@@ -386,7 +414,7 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
         req.HTTPMethod = @"POST";
         req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
         while (req.HTTPBody && req.HTTPBody.length > 16384 && events.count > 1) {
-            [events removeObjectAtIndex:0];
+            removeLowestPriorityEvent(events);
             payload[@"events"] = events;
             req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
         }
