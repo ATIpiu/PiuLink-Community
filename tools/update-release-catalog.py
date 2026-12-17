@@ -166,8 +166,9 @@ def main(
                             channels[legacy] = record
                     break
     # Keep previous maps available to downloads that are already in progress.
+    # Always write LF line endings so Ed25519 signatures match GitHub raw bytes across OSes.
     new = catalog.with_suffix(".tmp")
-    new.write_text(json.dumps(channels, indent=2) + "\n", "utf-8")
+    new.write_text(json.dumps(channels, indent=2) + "\n", encoding="utf-8", newline="\n")
     new.replace(catalog)
 
     sig_path = dist / "channels.json.sig"
