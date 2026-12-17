@@ -62,8 +62,8 @@ export const platforms = [
       {
         id: "mac-arm64", title: "Apple Silicon 控制端", role: "client",
         description: "100% 纯 Rust 架构，内置 VideoToolbox 原生硬解播放器与直连工具（仅 7.15 MiB）。",
-        version: "0.1.41", arch: "ARM64", format: "ZIP", bytes: 7705689,
-        url: published("macos-0.1.41", "PiuLink-Mac-0.1.41-osx-arm64-unsigned.zip"),
+        version: "0.1.42", arch: "ARM64", format: "ZIP", bytes: 7705780,
+        url: published("macos-0.1.42", "PiuLink-Mac-0.1.42-osx-arm64-unsigned.zip"),
       },
       {
         id: "mac-x64", title: "Intel 控制端", role: "client",
@@ -73,7 +73,7 @@ export const platforms = [
       },
     ],
     note: "应用未签名、未公证。已在 Apple Silicon 构建机验证 100% 纯 Rust 原生播放器与编解码探测通过。",
-    source: repository + "/tree/macos-0.1.41/apps/macos-client",
+    source: repository + "/tree/macos-0.1.42/apps/macos-client",
   },
   {
     id: "ios",
@@ -85,16 +85,16 @@ export const platforms = [
         role: "mobile",
         description:
           "适用于 iOS / iPadOS 15 及以上。下载后须自行签名才能安装。",
-        version: "0.1.21",
+        version: "0.1.22",
         arch: "ARM64",
         format: "IPA",
-        bytes: 6669351,
-        url: published("ios-0.1.21", "PiuLink-iOS-0.1.21-arm64-unsigned.ipa"),
+        bytes: 6724584,
+        url: published("ios-0.1.22", "PiuLink-iOS-0.1.22-arm64-unsigned.ipa"),
       },
     ],
     testNote: "iPhone 模拟器已验证桌面画面、声音和键鼠输入。实体 iPhone 和 iPad 尚未实测。",
     note: "支持 IP 直连和主机授权。VoiceOver 可读出带封面的应用名称。",
-    source: repository + "/tree/ios-0.1.21/apps/ios-client",
+    source: repository + "/tree/ios-0.1.22/apps/ios-client",
   },
   {
     id: "harmony",
