@@ -26,7 +26,7 @@ pub fn request_idr() {
 }
 
 pub fn send_piulink_control(op: i32, value: i32) -> i32 {
-    if !(0..=6).contains(&op) {
+    if !(0..=7).contains(&op) {
         return -1;
     }
     with_session(-2, |tx, tel| {
@@ -46,7 +46,7 @@ pub fn send_piulink_control(op: i32, value: i32) -> i32 {
 }
 
 pub fn get_piulink_ack(op: i32) -> i32 {
-    if !(0..=6).contains(&op) {
+    if !(0..=7).contains(&op) {
         return -1;
     }
     with_session(-1, |_, tel| tel.piulink_acks[op as usize].load(Ordering::Acquire))

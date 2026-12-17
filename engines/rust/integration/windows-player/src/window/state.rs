@@ -123,7 +123,7 @@ pub(super) struct State {
     pub(super) paint_buffer: RefCell<PaintBuffer>,
     pub(super) full_color_range: bool,
     pub(super) enable_vsync: bool,
-    pub(super) key_policy: SystemKeyPolicy,
+    pub(super) key_policy: Cell<SystemKeyPolicy>,
     pub(super) system_keys: RefCell<Option<SystemKeys>>,
 }
 
@@ -246,7 +246,7 @@ pub(super) fn new_state(
         paint_buffer: RefCell::new(PaintBuffer::default()),
         full_color_range: config.color_range == "full",
         enable_vsync: config.enable_vsync.unwrap_or(true),
-        key_policy: SystemKeyPolicy::from_setting(&config.capture_system_keys),
+        key_policy: Cell::new(SystemKeyPolicy::from_setting(&config.capture_system_keys)),
         system_keys: RefCell::new(None),
         fullscreen_on_ready: Cell::new(matches!(
             config.display_mode.as_str(),

@@ -1280,7 +1280,7 @@ function AboutProduct() {
     <h2 id="about-title">关于 PiuLink</h2>
     <p>PiuLink 是基于纯 Rust 串流引擎的跨平台远程桌面与游戏串流工具。用手机、平板、电视或另一台电脑连接自己的电脑，访问桌面和应用，并使用键鼠、触控或手柄。</p>
     <p>Windows 整合版包含控制端和被控端，其他平台的功能、安装和测试范围见各平台下载说明。建议先在同一局域网完成配对；异地直连取决于网络，邀请功能属于实验功能，PiuLink 不提供音视频中转。</p>
-    <p><a href={base + "help/beginners.html"}>中文安装指南</a> · <a href={base + "help/beginners-en.html"}>English installation guide</a> · <a href={base + "help/about-en.html"}>About PiuLink in English</a></p>
+    <p><a href={base + "help/docs.html"}>官方用户文档</a> · <a href={base + "help/beginners.html"}>中文安装指南</a> · <a href={base + "help/beginners-en.html"}>English installation guide</a> · <a href={base + "help/about-en.html"}>About PiuLink in English</a></p>
   </section>;
 }
 
@@ -1322,6 +1322,7 @@ export function Experience() {
             <a className="current-link" href="#downloads">
               所有平台
             </a>
+            <a href={base + "help/docs.html"}>用户文档</a>
             <a href={base + "help/beginners.html"}>新手指南</a>
             <a href={repository + "/issues/new/choose"}>BUG 反馈</a>
             <a className="repo-link" href={repository}>

@@ -122,6 +122,11 @@ impl State {
         let view_only = Some(self.view_only());
         let host_screen_off = Some(controls.host_screen_off.load(Ordering::Acquire));
         let lock_on_disconnect = Some(controls.lock_on_disconnect.load(Ordering::Acquire));
+        let capture_system_keys = Some(
+            self.key_policy
+                .get()
+                .captures(self.windowed.get().is_some()),
+        );
         self.menu_open.set(true);
         let action = stream_bar::native_menu(
             window,
@@ -132,6 +137,7 @@ impl State {
             view_only,
             host_screen_off,
             lock_on_disconnect,
+            capture_system_keys,
         );
         self.menu_open.set(false);
         self.pointer_lock_suspended.set(false);
@@ -218,6 +224,21 @@ impl State {
                     operation: 7,
                     value: u32::from(next),
                 });
+            }
+            stream_bar::TOGGLE_SYSTEM_KEYS => {
+                use crate::system_keys::Policy as SystemKeyPolicy;
+                let active = self
+                    .key_policy
+                    .get()
+                    .captures(self.windowed.get().is_some());
+                if active {
+                    self.key_policy.set(SystemKeyPolicy::Never);
+                    stream_bar::push_hot_apply_toast("完全发送本机按键 · 已关闭");
+                } else {
+                    self.key_policy.set(SystemKeyPolicy::Always);
+                    stream_bar::push_hot_apply_toast("完全发送本机按键 · 已开启");
+                }
+                self.update_system_keys(window);
             }
             _ => {}
         }

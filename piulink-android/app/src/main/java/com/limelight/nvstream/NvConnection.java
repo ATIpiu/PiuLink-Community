@@ -108,6 +108,14 @@ public class NvConnection {
         return readControl(6, -1);
     }
 
+    public boolean setLockOnDisconnect(boolean enabled) {
+        return sendControl(7, enabled ? 1 : 0);
+    }
+
+    public int getLockOnDisconnectState() {
+        return readControl(7, -1);
+    }
+
     private ConnectionContext context;
     private static Semaphore connectionAllowed = new Semaphore(1);
     private static final ReentrantLock sessionControl = new ReentrantLock();

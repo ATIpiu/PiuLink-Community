@@ -49,4 +49,10 @@
     <string name="stream_toast_host_screen_off">Host screen · Off</string>
     <string name="stream_toast_host_screen_on">Host screen · Restored</string>
     <string name="stream_toast_host_screen_off_unsupported">Host screen off is not supported by this host</string>
+    <string name="stream_lock_on_disconnect">Lock host on disconnect</string>
+    <string name="stream_toast_lock_on_disconnect_on">Lock host on disconnect · On</string>
+    <string name="stream_toast_lock_on_disconnect_off">Lock host on disconnect · Off</string>
+    <string name="stream_toast_lock_on_disconnect_unsupported">Lock on disconnect is not supported by this host</string>
+    <string name="stream_send_ctrl_alt_del">Send Ctrl+Alt+Del</string>
+    <string name="stream_toast_sent_ctrl_alt_del">Sent Ctrl+Alt+Del</string>
 </resources>

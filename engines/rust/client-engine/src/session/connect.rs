@@ -434,6 +434,7 @@ pub(super) fn start_session(
             AtomicI32::new(-1),
             AtomicI32::new(0),
             AtomicI32::new(-1),
+            AtomicI32::new(-1),
         ],
         video_frames_seen: AtomicU32::new(0),
         video_frames_decoded: AtomicU32::new(0),

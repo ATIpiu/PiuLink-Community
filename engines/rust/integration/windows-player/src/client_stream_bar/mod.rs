@@ -38,7 +38,7 @@ pub use render::{
 };
 pub(crate) use theme::{
     SEND_CTRL_ALT_DEL, TOGGLE_COMPACT, TOGGLE_HOST_SCREEN_OFF, TOGGLE_LOCK_ON_DISCONNECT,
-    TOGGLE_VIEW_ONLY,
+    TOGGLE_SYSTEM_KEYS, TOGGLE_VIEW_ONLY,
 };
 #[allow(unused_imports)]
 pub use theme::{

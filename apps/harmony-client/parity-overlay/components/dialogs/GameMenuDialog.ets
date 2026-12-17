@@ -87,6 +87,7 @@ export interface GameMenuCallbacks {
   onSwitchCustomKeyProfile?: (name: string) => void;
   // ── 新增 4-Tab 对齐回调 ──
   onToggleHostScreenOff?: (off: boolean) => void;
+  onToggleLockOnDisconnect?: (enabled: boolean) => void;
   onToggleSuperScreen?: (enter: boolean) => Promise<boolean>;
   onRefreshDisplays?: () => Promise<StreamDisplayItem[]>;
   onSwitchCaptureDisplay?: (outputId: string, label: string) => Promise<boolean>;
@@ -157,6 +158,7 @@ export struct GameMenuDialog {
   keyInterceptorEnabled: boolean = false;
   /** 新增初始状态（由 StreamPage 打开菜单时传入） */
   hostScreenOff: boolean = false;
+  lockOnDisconnect: boolean = false;
   superScreenActive: boolean = false;
   initialDisplays: StreamDisplayItem[] = [];
   touchpadSensitivity: number = 1.5;
@@ -174,6 +176,7 @@ export struct GameMenuDialog {
 
   // ── 屏幕 Tab 状态 ──
   @State private hostScreenOffLocal: boolean = false;
+  @State private lockOnDisconnectLocal: boolean = false;
   @State private superScreenActiveLocal: boolean = false;
   @State private isTogglingSuperScreen: boolean = false;
   @State private hostDisplays: StreamDisplayItem[] = [];
@@ -253,6 +256,7 @@ export struct GameMenuDialog {
     this.dpiScaleOptions = null;
 
     this.hostScreenOffLocal = this.hostScreenOff;
+    this.lockOnDisconnectLocal = this.lockOnDisconnect;
     this.superScreenActiveLocal = this.superScreenActive;
     this.hostDisplays = this.initialDisplays.slice();
     this.isPanZoomActiveLocal = this.isPanZoomActive;
@@ -987,6 +991,33 @@ export struct GameMenuDialog {
           .onChange((isOn: boolean) => {
             this.hostScreenOffLocal = isOn;
             this.callbacks.onToggleHostScreenOff?.(isOn);
+          })
+      }
+      .width('100%')
+
+      Row().width('100%').height(1).backgroundColor(StreamMenuColors.Divider)
+
+      Row() {
+        Column({ space: 2 }) {
+          Text('断开后锁定主机')
+            .fontSize(OV_FONT_LG)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(StreamMenuColors.TextBright)
+          Text('串流退出或断开后自动锁定目标 Windows 主机桌面')
+            .fontSize(OV_FONT_SM)
+            .fontColor(StreamMenuColors.TextFaint)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.lockOnDisconnectLocal })
+          .selectedColor(StreamMenuColors.AccentBlue)
+          .switchPointColor(StreamMenuColors.OnAccent)
+          .width(42)
+          .height(22)
+          .onChange((isOn: boolean) => {
+            this.lockOnDisconnectLocal = isOn;
+            this.callbacks.onToggleLockOnDisconnect?.(isOn);
           })
       }
       .width('100%')

@@ -354,6 +354,7 @@ struct StreamPage {
   private autoPipEnabled: boolean = false;       // 切后台自动画中画
   private touchpadSensitivity: number = 1.5;     // 触控板灵敏度
   private hostScreenOff: boolean = false;        // 被控端息屏状态
+  private lockOnDisconnect: boolean = false;     // 断开后锁定主机状态
   private superScreenActive: boolean = false;    // 超级屏状态
   private cachedDisplays: StreamDisplayItem[] = [];
   private companionPort: number = DEFAULT_COMPANION_PORT;
@@ -1099,6 +1100,20 @@ struct StreamPage {
   }
 
   /**
+   * 断开后锁定主机切换（op=7）
+   */
+  private toggleLockOnDisconnect(enabled: boolean): void {
+    const rc = MoonBridge.sendPiuLinkControl(7, enabled ? 1 : 0);
+    if (rc < 0) {
+      this.lockOnDisconnect = false;
+      ToastQueue.show({ message: '当前主机或协议版本暂不支持断开后自动锁屏', duration: 2200 });
+      return;
+    }
+    this.lockOnDisconnect = enabled;
+    ToastQueue.show({ message: enabled ? '断开后锁定主机 · 已开启' : '断开后锁定主机 · 已关闭', duration: 1800 });
+  }
+
+  /**
    * 超级屏（进入 / 退出）
    */
   private async toggleSuperScreen(enter: boolean): Promise<boolean> {
@@ -1588,6 +1603,9 @@ struct StreamPage {
       onToggleHostScreenOff: (off: boolean) => {
         this.toggleHostScreenOff(off);
       },
+      onToggleLockOnDisconnect: (enabled: boolean) => {
+        this.toggleLockOnDisconnect(enabled);
+      },
       onToggleSuperScreen: async (enter: boolean): Promise<boolean> => {
         return await this.toggleSuperScreen(enter);
       },
@@ -1796,6 +1814,7 @@ struct StreamPage {
         keyInterceptorAvailable: InputInterceptorService.getInstance().isInjectApiAvailable(),
         keyInterceptorEnabled: InputInterceptorService.getInstance().isActive(),
         hostScreenOff: this.hostScreenOff,
+        lockOnDisconnect: this.lockOnDisconnect,
         superScreenActive: this.superScreenActive,
         initialDisplays: this.cachedDisplays,
         touchpadSensitivity: this.touchpadSensitivity,

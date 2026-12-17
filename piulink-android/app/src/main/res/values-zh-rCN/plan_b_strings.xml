@@ -49,4 +49,10 @@
     <string name="stream_toast_host_screen_off">被控端息屏 · 已开启</string>
     <string name="stream_toast_host_screen_on">被控端息屏 · 已关闭</string>
     <string name="stream_toast_host_screen_off_unsupported">当前主机暂不支持被控端息屏</string>
+    <string name="stream_lock_on_disconnect">断开后锁定主机</string>
+    <string name="stream_toast_lock_on_disconnect_on">断开后锁定主机 · 已开启</string>
+    <string name="stream_toast_lock_on_disconnect_off">断开后锁定主机 · 已关闭</string>
+    <string name="stream_toast_lock_on_disconnect_unsupported">当前主机暂不支持断开后自动锁屏</string>
+    <string name="stream_send_ctrl_alt_del">发送 Ctrl+Alt+Del</string>
+    <string name="stream_toast_sent_ctrl_alt_del">已发送 Ctrl+Alt+Del</string>
 </resources>

@@ -87,6 +87,7 @@ struct MacStreamUiState {
     bool hud = false;
     bool localCursor = true;
     bool hostScreenOff = false;
+    bool lockOnDisconnect = false;
     bool compact = false;
     bool fullscreen = false;
     bool autoBitrate = true;
@@ -2458,6 +2459,32 @@ void ipcLoop() {
     piulinkSendPiuLinkControl(6, nextOff ? 1 : 0);
 }
 
+- (void)onToggleLockOnDisconnect:(id)sender {
+    (void)sender;
+    bool nextLock = false;
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        nextLock = !gUiState.lockOnDisconnect;
+    }
+    piulinkSendPiuLinkControl(7, nextLock ? 1 : 0);
+}
+
+- (void)onSendCtrlAltDel:(id)sender {
+    (void)sender;
+    extern int piulinkSendKeyboardEvent(short code, char action, char flags);
+    const short vkCtrl = static_cast<short>(0x8000 | 0x11);
+    const short vkAlt = static_cast<short>(0x8000 | 0x12);
+    const short vkDel = static_cast<short>(0x8000 | 0x2E);
+    const char modCtrl = 0x02;
+    const char modCtrlAlt = 0x06;
+    piulinkSendKeyboardEvent(vkCtrl, 0x03, modCtrl);
+    piulinkSendKeyboardEvent(vkAlt, 0x03, modCtrlAlt);
+    piulinkSendKeyboardEvent(vkDel, 0x03, modCtrlAlt);
+    piulinkSendKeyboardEvent(vkDel, 0x04, modCtrlAlt);
+    piulinkSendKeyboardEvent(vkAlt, 0x04, modCtrl);
+    piulinkSendKeyboardEvent(vkCtrl, 0x04, 0x00);
+}
+
 - (void)onToggleCompact:(id)sender {
     (void)sender;
     bool nextCompact = false;
@@ -2664,6 +2691,19 @@ void ipcLoop() {
     screenOffItem.target = self;
     screenOffItem.state = snapshot.hostScreenOff ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:screenOffItem];
+
+    NSMenuItem* lockDisconnectItem = [[[NSMenuItem alloc] initWithTitle:@"断开后锁定主机"
+                                                                 action:@selector(onToggleLockOnDisconnect:)
+                                                          keyEquivalent:@""] autorelease];
+    lockDisconnectItem.target = self;
+    lockDisconnectItem.state = snapshot.lockOnDisconnect ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:lockDisconnectItem];
+
+    NSMenuItem* cadItem = [[[NSMenuItem alloc] initWithTitle:@"发送 Ctrl+Alt+Del"
+                                                      action:@selector(onSendCtrlAltDel:)
+                                               keyEquivalent:@""] autorelease];
+    cadItem.target = self;
+    [menu addItem:cadItem];
 
     NSMenuItem* refreshItem = [[[NSMenuItem alloc] initWithTitle:@"刷新远端屏幕列表"
                                                           action:@selector(onRefreshDisplays:)
@@ -2907,6 +2947,12 @@ void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double rec
             gUiState.hostScreenOff = true;
         } else if (ack6 == 1 || ack6 == 0) {
             gUiState.hostScreenOff = false;
+        }
+        const int ack7 = piulinkGetPiuLinkControlAck(7);
+        if (ack7 == 2) {
+            gUiState.lockOnDisconnect = true;
+        } else if (ack7 == 1 || ack7 == 0) {
+            gUiState.lockOnDisconnect = false;
         }
         gTelemetry = {
             fps, renderedFps, receivedMbps, lossPercent, rttMs,

@@ -152,7 +152,7 @@ impl State {
             && !self.stop.load(Ordering::Relaxed)
             && self.controls.focused.load(Ordering::Relaxed)
             && IsIconic(window) == 0
-            && self.key_policy.captures(self.windowed.get().is_some())
+            && self.key_policy.get().captures(self.windowed.get().is_some())
         {
             window
         } else {

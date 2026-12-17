@@ -91,6 +91,8 @@ pub(crate) const SEND_CTRL_ALT_DEL: i32 = 13;
 pub(super) const SEND_CTRL_ALT_DEL_MENU_ITEM: usize = 46;
 pub(crate) const TOGGLE_LOCK_ON_DISCONNECT: i32 = 14;
 pub(super) const LOCK_ON_DISCONNECT_MENU_ITEM: usize = 47;
+pub(crate) const TOGGLE_SYSTEM_KEYS: i32 = 15;
+pub(super) const SYSTEM_KEYS_MENU_ITEM: usize = 48;
 
 pub(super) const DISPLAY_PENDING: i32 = 1;
 pub(super) const DISPLAY_APPLIED: i32 = 2;

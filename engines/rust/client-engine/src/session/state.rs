@@ -96,7 +96,7 @@ pub(super) fn wait_until_started(
 pub(super) struct SharedTelemetry {
     pub(super) video_progress: Mutex<Option<(u64, u64)>>,
     pub(super) rtt_packed: AtomicU64,
-    pub(super) piulink_acks: [AtomicI32; 7],
+    pub(super) piulink_acks: [AtomicI32; 8],
     pub(super) video_frames_seen: AtomicU32,
     pub(super) video_frames_decoded: AtomicU32,
     pub(super) decode_needs_idr: AtomicBool,

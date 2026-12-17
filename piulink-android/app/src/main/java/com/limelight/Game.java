@@ -293,6 +293,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private TextView hostScreenOffMenuButton;
     private boolean hostScreenOffEnabled;
     private int hostScreenOffPollGen;
+    private TextView lockOnDisconnectMenuButton;
+    private boolean lockOnDisconnectEnabled;
+    private int lockOnDisconnectPollGen;
     private TextView virtualKeysMenuButton;
     private TextView virtualKeysEditMenuButton;
     private com.limelight.piulink.virtualkeys.VirtualKeyOverlayController virtualKeyOverlay;
@@ -3777,6 +3780,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         LinearLayout screenOptionsCard = createStreamBentoSection(screen, R.string.stream_section_display_options);
         hostScreenOffMenuButton = addStreamBentoSwitch(screenOptionsCard, R.string.stream_host_screen_off, hostScreenOffEnabled);
         hostScreenOffMenuButton.setOnClickListener(v -> setHostScreenOffEnabled(!hostScreenOffEnabled));
+        lockOnDisconnectMenuButton = addStreamBentoSwitch(screenOptionsCard, R.string.stream_lock_on_disconnect, lockOnDisconnectEnabled);
+        lockOnDisconnectMenuButton.setOnClickListener(v -> setLockOnDisconnectEnabled(!lockOnDisconnectEnabled));
         if (television) {
             TextView display = addStreamBentoRow(screenOptionsCard, R.drawable.ic_computer, R.string.quick_switch_screen,
                     true, view -> revealStreamMonitors());
@@ -3813,6 +3818,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         // Right Bento Column Top: Keyboard & Shortcuts merged into one clean card
         LinearLayout keyboardCard = createStreamBentoSection(streamInputRightCol, R.string.stream_section_keyboard);
         addInputQuickActionPair(keyboardCard);
+        addStreamBentoRow(keyboardCard, R.drawable.ic_stream_keyboard, R.string.stream_send_ctrl_alt_del,
+                false, view -> sendCtrlAltDel());
         streamInputShortcutsCard = keyboardCard;
         if (!television || UiHelper.isTouchscreenClient(this)) {
             virtualKeysMenuButton = addStreamBentoSwitch(keyboardCard, R.string.menu_virtual_keys,
@@ -4870,6 +4877,59 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
     }
 
+    private void setLockOnDisconnectEnabled(boolean enabled) {
+        if (!connected || conn == null || !conn.supportsPiuLinkControl() || !conn.setLockOnDisconnect(enabled)) {
+            updateStreamMenuSettingStates();
+            showStreamToast(getString(R.string.stream_toast_lock_on_disconnect_unsupported));
+            return;
+        }
+        final int gen = ++lockOnDisconnectPollGen;
+        final boolean previous = lockOnDisconnectEnabled;
+        pollLockOnDisconnectAck(gen, enabled, previous, 0);
+    }
+
+    private void pollLockOnDisconnectAck(int gen, boolean targetEnabled, boolean previous, int attempt) {
+        if (gen != lockOnDisconnectPollGen || isFinishing() || isDestroyed()) return;
+        int ack = (connected && conn != null) ? conn.getLockOnDisconnectState() : -1;
+        if (ack == 2) {
+            lockOnDisconnectEnabled = true;
+            updateStreamMenuSettingStates();
+            showStreamToast(getString(R.string.stream_toast_lock_on_disconnect_on));
+            return;
+        }
+        if (ack == 1) {
+            lockOnDisconnectEnabled = false;
+            updateStreamMenuSettingStates();
+            showStreamToast(getString(R.string.stream_toast_lock_on_disconnect_off));
+            return;
+        }
+        if (ack == 0 || attempt >= 15) {
+            lockOnDisconnectEnabled = ack == 0 ? false : previous;
+            updateStreamMenuSettingStates();
+            showStreamToast(getString(R.string.stream_toast_lock_on_disconnect_unsupported));
+            return;
+        }
+        if (streamMenuPanel != null) {
+            streamMenuPanel.postDelayed(() -> pollLockOnDisconnectAck(gen, targetEnabled, previous, attempt + 1), 100);
+        }
+    }
+
+    private void sendCtrlAltDel() {
+        if (!connected || conn == null) return;
+        final short vkCtrl = (short) (0x8000 | 0x11);
+        final short vkAlt = (short) (0x8000 | 0x12);
+        final short vkDel = (short) (0x8000 | 0x2E);
+        final byte modCtrl = KeyboardPacket.MODIFIER_CTRL;
+        final byte modCtrlAlt = (byte) (KeyboardPacket.MODIFIER_CTRL | KeyboardPacket.MODIFIER_ALT);
+        conn.sendKeyboardInput(vkCtrl, KeyboardPacket.KEY_DOWN, modCtrl, (byte) 0);
+        conn.sendKeyboardInput(vkAlt, KeyboardPacket.KEY_DOWN, modCtrlAlt, (byte) 0);
+        conn.sendKeyboardInput(vkDel, KeyboardPacket.KEY_DOWN, modCtrlAlt, (byte) 0);
+        conn.sendKeyboardInput(vkDel, KeyboardPacket.KEY_UP, modCtrlAlt, (byte) 0);
+        conn.sendKeyboardInput(vkAlt, KeyboardPacket.KEY_UP, modCtrl, (byte) 0);
+        conn.sendKeyboardInput(vkCtrl, KeyboardPacket.KEY_UP, (byte) 0, (byte) 0);
+        showStreamToast(getString(R.string.stream_toast_sent_ctrl_alt_del));
+    }
+
     private void setLocalCursorEnabled(boolean enabled) {
         prefConfig.localCursor = enabled;
         android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
@@ -4905,6 +4965,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             ((android.widget.Switch)hostScreenOffMenuButton).setChecked(hostScreenOffEnabled);
         else updateBooleanMenuButton(hostScreenOffMenuButton,
                 R.string.stream_host_screen_off, hostScreenOffEnabled);
+        if (lockOnDisconnectMenuButton instanceof android.widget.Switch)
+            ((android.widget.Switch)lockOnDisconnectMenuButton).setChecked(lockOnDisconnectEnabled);
+        else updateBooleanMenuButton(lockOnDisconnectMenuButton,
+                R.string.stream_lock_on_disconnect, lockOnDisconnectEnabled);
         if (localCursorMenuButton instanceof android.widget.Switch)
             ((android.widget.Switch)localCursorMenuButton).setChecked(prefConfig.localCursor);
         else updateBooleanMenuButton(localCursorMenuButton,

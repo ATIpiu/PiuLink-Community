@@ -15,7 +15,7 @@ for (const platform of platforms) {
     if (item.portable) assert.ok(html.includes(item.portable.url), item.portable.url);
   }
 }
-for (const file of ['beginners.html', 'beginners-en.html', 'about-en.html']) {
+for (const file of ['docs.html', 'beginners.html', 'beginners-en.html', 'about-en.html']) {
   const doc = readFileSync(new URL('../dist/help/' + file, import.meta.url), 'utf8');
   assert.ok(doc.includes('https://blog.atipiu.org/piulink/help/' + file), file);
   assert.match(doc, /<h1>/);
