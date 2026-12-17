@@ -4993,6 +4993,7 @@ dependencies = [
  "quinn",
  "rand 0.8.8",
  "rcgen 0.14.12",
+ "ring",
  "rsa 0.9.10",
  "rustls",
  "rustls-pemfile",

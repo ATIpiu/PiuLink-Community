@@ -68,7 +68,32 @@ def find_verified_local_asset(name: str, expected_digest: str, expected_size: in
     return None
 
 
-def main(tags: list[str], local_dirs: list[Path] | None = None):
+def resolve_signing_key(explicit_path: str | None) -> tuple[str, dict[str, str]] | None:
+    if explicit_path:
+        path = Path(explicit_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"Signing key file not found: {path}")
+        return str(path), os.environ.copy()
+    if os.environ.get("PIULINK_UPDATE_SIGNING_KEY", "").strip():
+        return "-", os.environ.copy()
+    env_file = os.environ.get("PIULINK_UPDATE_SIGNING_KEY_FILE", "").strip()
+    if env_file:
+        path = Path(env_file).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"PIULINK_UPDATE_SIGNING_KEY_FILE not found: {path}")
+        return str(path), os.environ.copy()
+    default_key = Path.home() / ".piulink-keys" / "update-signing-ed25519.pkcs8.b64"
+    if default_key.is_file():
+        return str(default_key), os.environ.copy()
+    return None
+
+
+def main(
+    tags: list[str],
+    local_dirs: list[Path] | None = None,
+    signing_key: str | None = None,
+    require_signature: bool = False,
+):
     local_dirs = [d.resolve() for d in (local_dirs or [])]
     for tag in tags:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,150}", tag):
@@ -145,6 +170,26 @@ def main(tags: list[str], local_dirs: list[Path] | None = None):
     new.write_text(json.dumps(channels, indent=2) + "\n", "utf-8")
     new.replace(catalog)
 
+    sig_path = dist / "channels.json.sig"
+    resolved_key = resolve_signing_key(signing_key)
+    if resolved_key is not None:
+        key_arg, env = resolved_key
+        subprocess.run([str(builder), "sign", str(catalog), key_arg, str(sig_path)], check=True, env=env)
+        subprocess.run([str(builder), "verify", str(catalog), str(sig_path)], check=True)
+        print(f"Signed and verified {sig_path}")
+    elif require_signature:
+        raise RuntimeError(
+            "No update signing key available. Provide --signing-key, PIULINK_UPDATE_SIGNING_KEY, "
+            "or place the key at ~/.piulink-keys/update-signing-ed25519.pkcs8.b64."
+        )
+    else:
+        print(
+            "WARNING: updates/channels.json was updated WITHOUT refreshing updates/channels.json.sig "
+            "(no Ed25519 signing key configured). Run `piulink-update-map sign updates/channels.json <key>` "
+            "before publishing so new clients accept the catalog.",
+            file=sys.stderr,
+        )
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -156,5 +201,15 @@ if __name__ == "__main__":
         default=[],
         help="Optional local directory containing built installers to reuse if SHA-256 and size match GitHub.",
     )
+    parser.add_argument(
+        "--signing-key",
+        default=None,
+        help="Optional path to Ed25519 PKCS#8 signing key file (defaults to PIULINK_UPDATE_SIGNING_KEY or ~/.piulink-keys/update-signing-ed25519.pkcs8.b64).",
+    )
+    parser.add_argument(
+        "--require-signature",
+        action="store_true",
+        help="Fail if no Ed25519 signing key is available to sign updates/channels.json.",
+    )
     parsed = parser.parse_args()
-    main(parsed.tags, [Path(p) for p in parsed.local_dirs])
+    main(parsed.tags, [Path(p) for p in parsed.local_dirs], parsed.signing_key, parsed.require_signature)

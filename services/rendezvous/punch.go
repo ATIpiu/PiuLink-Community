@@ -55,10 +55,30 @@ type call struct {
 }
 type punchState struct {
 	sync.Mutex
-	calls    map[string]*call
-	hosts    map[string]hostPoll
-	hostWake map[string]chan struct{}
-	logger   *punchAuditLogger
+	calls           map[string]*call
+	hosts           map[string]hostPoll
+	hostWake        map[string]chan struct{}
+	logger          *punchAuditLogger
+	openLimiter     *ipRateLimiter
+	identityLimiter *ipRateLimiter
+}
+
+func (s *punchState) openRateLimiter() *ipRateLimiter {
+	s.Lock()
+	defer s.Unlock()
+	if s.openLimiter == nil {
+		s.openLimiter = newIPRateLimiter(20, time.Minute, 4096)
+	}
+	return s.openLimiter
+}
+
+func (s *punchState) identityRateLimiter() *ipRateLimiter {
+	s.Lock()
+	defer s.Unlock()
+	if s.identityLimiter == nil {
+		s.identityLimiter = newIPRateLimiter(60, time.Minute, 4096)
+	}
+	return s.identityLimiter
 }
 type hostPoll struct {
 	cert         string
@@ -196,7 +216,15 @@ func (s *punchState) pruneLocked(now time.Time) []punchAuditRecord {
 func (s *punchState) PruneExpired(now time.Time) {
 	s.Lock()
 	flushed := s.pruneLocked(now)
+	openLim := s.openLimiter
+	idLim := s.identityLimiter
 	s.Unlock()
+	if openLim != nil {
+		openLim.prune(now)
+	}
+	if idLim != nil {
+		idLim.prune(now)
+	}
 	s.emitAudits(flushed)
 	s.auditLogger().maybeFlushStats(now)
 }
@@ -290,6 +318,17 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		s.emitAudits(flushedAfter)
 		w.WriteHeader(http.StatusNoContent)
 	case prefix + "v2/identity":
+		if peer := r.Header.Get("X-PiuLink-Peer"); peer != "" {
+			if ok, retry := s.identityRateLimiter().allow(peer, now); !ok {
+				secs := int(retry.Seconds()) + 1
+				if secs < 1 {
+					secs = 1
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+		}
 		s.Lock()
 		h := s.hosts[key]
 		s.Unlock()
@@ -303,6 +342,17 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		}
 		sendJSON(w, reply)
 	case prefix + "v2/open":
+		if peer := r.Header.Get("X-PiuLink-Peer"); peer != "" {
+			if ok, retry := s.openRateLimiter().allow(peer, now); !ok {
+				secs := int(retry.Seconds()) + 1
+				if secs < 1 {
+					secs = 1
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+		}
 		if !d.online(key) {
 			w.WriteHeader(404)
 			return

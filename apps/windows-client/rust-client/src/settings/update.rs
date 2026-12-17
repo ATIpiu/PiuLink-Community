@@ -61,9 +61,12 @@ pub(super) fn check(
     cancelled: &AtomicBool,
 ) -> Result<Option<Release>, String> {
     let installed = version(&installation.version).ok_or("整合版版本记录无效，请检查安装。")?;
-    let cdn_raw = format!("{CDN}{RAW}");
-    fallback_chain(&[OFFICIAL, &cdn_raw, RAW], |origin| {
+    // Never fetch update metadata (`channels.json` / `.sig`) through third-party proxies.
+    fallback_chain(&[OFFICIAL, RAW], |origin| {
         let data = metadata(&format!("{origin}channels.json"), 256 << 10, cancelled)?;
+        let sig = metadata(&format!("{origin}channels.json.sig"), 256, cancelled)?;
+        piulink_tunnel::updates::verify_catalog_signature(&data, &sig)
+            .map_err(|_| "更新清单签名校验失败，已拒绝本次更新。".to_string())?;
         parse_catalog(&data, installed)
     })
 }
@@ -91,8 +94,7 @@ pub(super) fn prepare(
             release,
         });
     }
-    let cdn_raw = format!("{CDN}{RAW}");
-    let blocks = fallback_chain(&[OFFICIAL, &cdn_raw, RAW], |origin| {
+    let blocks = fallback_chain(&[OFFICIAL, RAW], |origin| {
         let data = metadata(
             &format!("{origin}maps/{}.gz", release.map_sha256),
             2 << 20,
@@ -619,11 +621,15 @@ mod tests {
     #[test]
     fn accepts_existing_manifest_and_refuses_changed_or_unsafe_output_fields() {
         let data = include_bytes!("../../../../../updates/channels.json");
+        let sig = include_bytes!("../../../../../updates/channels.json.sig");
+        piulink_tunnel::updates::verify_catalog_signature(data, sig).unwrap();
         let accept = parse_catalog(data, [0, 0, 0]).unwrap().unwrap();
         assert!(parse_catalog(data, [999, 0, 0]).unwrap().is_none());
         let mut unsafe_catalog: serde_json::Value = serde_json::from_slice(data).unwrap();
         unsafe_catalog["win-suite"]["name"] = "../PiuLink-Windows-fake-win-x64.exe".into();
-        assert!(parse_catalog(&serde_json::to_vec(&unsafe_catalog).unwrap(), [0, 0, 0]).is_err());
+        let tampered = serde_json::to_vec(&unsafe_catalog).unwrap();
+        assert!(piulink_tunnel::updates::verify_catalog_signature(&tampered, sig).is_err());
+        assert!(parse_catalog(&tampered, [0, 0, 0]).is_err());
         assert!(version("0.2.01").is_none());
         assert!(version(&accept.version).is_some());
     }
@@ -807,9 +813,8 @@ mod tests {
     }
 
     #[test]
-    fn delta_map_fallback_tries_official_before_cdn_and_raw_and_stops_on_cancel() {
-        let cdn_raw = format!("{CDN}{RAW}");
-        let origins = [OFFICIAL, cdn_raw.as_str(), RAW];
+    fn delta_map_fallback_tries_official_before_raw_without_third_party_proxy() {
+        let origins = [OFFICIAL, RAW];
         let mut tried = Vec::new();
         let value = fallback_chain(&origins, |origin| {
             tried.push(origin.to_owned());
@@ -834,7 +839,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value, "from-raw");
-        assert_eq!(tried, vec![OFFICIAL.to_owned(), cdn_raw.clone(), RAW.to_owned()]);
+        assert_eq!(tried, vec![OFFICIAL.to_owned(), RAW.to_owned()]);
 
         tried.clear();
         let err = fallback_chain(&origins, |origin| {

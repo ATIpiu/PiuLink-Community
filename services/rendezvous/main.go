@@ -76,9 +76,19 @@ type entry struct {
 }
 type directory struct {
 	sync.Mutex
-	rooms    map[string]entry
-	now      func() time.Time
-	webRooms map[string]*webRoom
+	rooms          map[string]entry
+	now            func() time.Time
+	webRooms       map[string]*webRoom
+	resolveLimiter *ipRateLimiter
+}
+
+func (d *directory) resolveRateLimiter() *ipRateLimiter {
+	d.Lock()
+	defer d.Unlock()
+	if d.resolveLimiter == nil {
+		d.resolveLimiter = newIPRateLimiter(60, time.Minute, 4096)
+	}
+	return d.resolveLimiter
 }
 
 func (d *directory) pruneExpired(now time.Time) {
@@ -93,7 +103,11 @@ func (d *directory) pruneExpired(now time.Time) {
 			delete(d.webRooms, k)
 		}
 	}
+	limiter := d.resolveLimiter
 	d.Unlock()
+	if limiter != nil {
+		limiter.prune(now)
+	}
 }
 
 func roomKey(owner, hostID string) string {
@@ -204,6 +218,17 @@ func (d *directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.ContentLength != 0 {
 			w.WriteHeader(400)
 			return
+		}
+		if peer := r.Header.Get("X-PiuLink-Peer"); peer != "" {
+			if ok, retry := d.resolveRateLimiter().allow(peer, d.now()); !ok {
+				secs := int(retry.Seconds()) + 1
+				if secs < 1 {
+					secs = 1
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
 		}
 		d.Lock()
 		e, exists := d.rooms[bearer]

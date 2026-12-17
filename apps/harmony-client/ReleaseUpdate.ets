@@ -11,6 +11,35 @@ const assets = 'https://github.com/ATIpiu/PiuLink-Community/releases/download/';
 const cdn = 'https://gh-proxy.org/';
 const maxBlock = 256 * 1024;
 const hashPattern = /^[a-f0-9]{64}$/;
+const sigPattern = /^[a-f0-9]{128}$/;
+// Offline Ed25519 public key (must match engines/rust/tunnel/src/updates.rs).
+const catalogPublicKeyHex = '28efaf4b602229c16a1396184a14a0dbfd0c4913301260020cf6d3796bb987c1';
+// ASN.1 SPKI prefix for Ed25519 (OID 1.3.101.112) + 32-byte public key.
+const ed25519SpkiPrefixHex = '302a300506032b6570032100';
+const catalogSignatureDomain = 'piulink-update-catalog-v1\n';
+
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+async function verifyCatalogSignature(catalogBytes: Uint8Array, sigBytes: Uint8Array): Promise<void> {
+  const sigText = decode(sigBytes.buffer.slice(sigBytes.byteOffset, sigBytes.byteOffset + sigBytes.byteLength)).trim();
+  if (!sigPattern.test(sigText)) throw new Error('更新目录签名格式无效');
+  const spki = hexToBytes(ed25519SpkiPrefixHex + catalogPublicKeyHex);
+  const keyPair = await cryptoFramework.createAsyKeyGenerator('Ed25519').convertKey({ data: spki }, null);
+  const domainBytes = new util.TextEncoder().encodeInto(catalogSignatureDomain);
+  const message = new Uint8Array(domainBytes.length + catalogBytes.length);
+  message.set(domainBytes, 0);
+  message.set(catalogBytes, domainBytes.length);
+  const verifier = cryptoFramework.createVerify('Ed25519');
+  await verifier.init(keyPair.pubKey);
+  const ok = await verifier.verify({ data: message }, { data: hexToBytes(sigText) });
+  if (!ok) throw new Error('更新目录签名校验失败');
+}
 export interface HapRelease { version: string; name: string; tag: string; bytes: number; sha256: string; mapSha256: string; cdnUrl?: string }
 interface Block { n: number; h: string }
 interface Span { start: number; end: number }
@@ -39,7 +68,12 @@ export async function checkRelease(installed: string): Promise<HapRelease | unde
 async function checkCatalog(origin: string, installed: string): Promise<HapRelease | undefined> {
   const res = await get(origin + 'channels.json', 256 * 1024);
   if (res.responseCode !== 200) throw new Error('无法读取更新目录');
-  const catalog = JSON.parse(decode(res.result as ArrayBuffer)) as Record<string, HapRelease>;
+  const sigRes = await get(origin + 'channels.json.sig', 256);
+  if (sigRes.responseCode !== 200) throw new Error('无法读取更新目录签名');
+  const catalogBuf = res.result as ArrayBuffer;
+  const sigBuf = sigRes.result as ArrayBuffer;
+  await verifyCatalogSignature(new Uint8Array(catalogBuf), new Uint8Array(sigBuf));
+  const catalog = JSON.parse(decode(catalogBuf)) as Record<string, HapRelease>;
   const r = catalog['harmony-client'];
   const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
   if (!r || !version.test(r.version) || !version.test(installed) ||
@@ -69,10 +103,7 @@ async function sha(bytes: Uint8Array): Promise<string> {
 
 async function blocks(r: HapRelease): Promise<Block[]> {
   try { return await readBlocks(official, r); }
-  catch {
-    try { return await readBlocks(cdn + raw, r); }
-    catch { return await readBlocks(raw, r); }
-  }
+  catch { return await readBlocks(raw, r); }
 }
 
 async function readBlocks(origin: string, r: HapRelease): Promise<Block[]> {

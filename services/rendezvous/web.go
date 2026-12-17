@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"crypto/sha512"
 	_ "embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,10 +16,17 @@ import (
 )
 
 //go:embed web.html
-var webPage []byte
+var webPageRaw []byte
 
 //go:embed web.js
 var webScript []byte
+
+var webPage = func() []byte {
+	sum := sha512.Sum384(webScript)
+	sri := "sha384-" + base64.StdEncoding.EncodeToString(sum[:])
+	tag := `<script src="./web.js" integrity="` + sri + `" crossorigin="anonymous" defer></script>`
+	return bytes.Replace(webPageRaw, []byte(`<script src="./web.js" defer></script>`), []byte(tag), 1)
+}()
 
 type webRoom struct {
 	until, offerUntil time.Time
@@ -47,6 +57,9 @@ func (d *directory) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 	if r.URL.RawQuery != "" {
 		http.NotFound(w, r)

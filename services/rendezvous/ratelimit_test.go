@@ -1,0 +1,85 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestIPRateLimiterWindowAndCap(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	lim := newIPRateLimiter(2, time.Minute, 2)
+
+	if ok, _ := lim.allow("203.0.113.10", now); !ok {
+		t.Fatal("first request should be allowed")
+	}
+	if ok, _ := lim.allow("203.0.113.10", now); !ok {
+		t.Fatal("second request should be allowed")
+	}
+	if ok, retry := lim.allow("203.0.113.10", now); ok || retry <= 0 {
+		t.Fatalf("third request should be rate limited, got ok=%v retry=%v", ok, retry)
+	}
+
+	// Second distinct IP fits inside maxEntries=2.
+	if ok, _ := lim.allow("203.0.113.11", now); !ok {
+		t.Fatal("second IP should be allowed")
+	}
+	// Third distinct IP rejected while table is saturated.
+	if ok, _ := lim.allow("203.0.113.12", now); ok {
+		t.Fatal("saturated limiter should shed new unknown IPs")
+	}
+
+	// After window expires, quotas reset and stale entries are reclaimed.
+	now = now.Add(61 * time.Second)
+	if ok, _ := lim.allow("203.0.113.10", now); !ok {
+		t.Fatal("request after window reset should be allowed")
+	}
+	if ok, _ := lim.allow("203.0.113.12", now); !ok {
+		t.Fatal("new IP should be allowed after expired entries are pruned")
+	}
+}
+
+func TestV2OpenRateLimitedByPeerIP(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	d := &directory{rooms: map[string]entry{}, webRooms: map[string]*webRoom{}, now: func() time.Time { return now }}
+	state := &punchState{calls: map[string]*call{}, hosts: map[string]hostPoll{}, hostWake: map[string]chan struct{}{}}
+	room := strings.Repeat("a", 64)
+
+	for i := 0; i < 20; i++ {
+		r := httptest.NewRequest("POST", prefix+"v2/open", strings.NewReader(`{}`))
+		r.Header.Set("X-PiuLink-Peer", "198.51.100.7")
+		w := httptest.NewRecorder()
+		state.serve(w, r, room, d)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("request %d returned %d want 404 before limit", i, w.Code)
+		}
+	}
+
+	r := httptest.NewRequest("POST", prefix+"v2/open", strings.NewReader(`{}`))
+	r.Header.Set("X-PiuLink-Peer", "198.51.100.7")
+	w := httptest.NewRecorder()
+	state.serve(w, r, room, d)
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After, got %d (%q)", w.Code, w.Header().Get("Retry-After"))
+	}
+}
+
+func TestWebPageInjectsSRIAndSecurityHeaders(t *testing.T) {
+	d := &directory{now: time.Now}
+	w := httptest.NewRecorder()
+	d.ServeHTTP(w, httptest.NewRequest("GET", prefix+"web", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /piulink/web returned %d", w.Code)
+	}
+	if w.Header().Get("X-Frame-Options") != "DENY" ||
+		w.Header().Get("Cross-Origin-Opener-Policy") != "same-origin" ||
+		w.Header().Get("Cross-Origin-Resource-Policy") != "same-origin" {
+		t.Fatalf("missing security headers: %v", w.Header())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, `integrity="sha384-`) || !strings.Contains(body, `crossorigin="anonymous"`) {
+		t.Fatalf("expected SRI integrity attribute in web.html, got: %s", body)
+	}
+}

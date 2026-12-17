@@ -1,4 +1,9 @@
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use ring::{
+    rand::SystemRandom,
+    signature::{Ed25519KeyPair, KeyPair as _, UnparsedPublicKey, ED25519},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,6 +23,100 @@ const CDN: &str = "https://gh-proxy.org/";
 const MAX_SIZE: u64 = 1 << 30;
 const MIN_BLOCK: usize = 16 << 10;
 const MAX_BLOCK: usize = 256 << 10;
+const CATALOG_SIGNATURE_DOMAIN: &[u8] = b"piulink-update-catalog-v1\n";
+
+/// Offline Ed25519 public key used to verify `updates/channels.json.sig`.
+pub const CATALOG_SIGNING_PUBLIC_KEY_HEX: &str =
+    "28efaf4b602229c16a1396184a14a0dbfd0c4913301260020cf6d3796bb987c1";
+
+fn decode_hex_exact<const N: usize>(text: &str) -> Result<[u8; N], String> {
+    let trimmed = text.trim();
+    if trimmed.len() != N * 2 {
+        return Err("invalid hex length".into());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = [0u8; N];
+    for i in 0..N {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err("invalid hex character".into()),
+    }
+}
+
+fn catalog_signing_message(catalog_bytes: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(CATALOG_SIGNATURE_DOMAIN.len() + catalog_bytes.len());
+    msg.extend_from_slice(CATALOG_SIGNATURE_DOMAIN);
+    msg.extend_from_slice(catalog_bytes);
+    msg
+}
+
+pub fn generate_signing_keypair() -> Result<(Vec<u8>, [u8; 32]), String> {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| "failed to generate Ed25519 keypair".to_string())?;
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| "failed to parse generated Ed25519 keypair".to_string())?;
+    let pub_bytes: [u8; 32] = pair
+        .public_key()
+        .as_ref()
+        .try_into()
+        .map_err(|_| "unexpected Ed25519 public key length".to_string())?;
+    Ok((pkcs8.as_ref().to_vec(), pub_bytes))
+}
+
+pub fn decode_pkcs8_key_material(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if Ed25519KeyPair::from_pkcs8(raw).is_ok() {
+        return Ok(raw.to_vec());
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| "invalid signing key encoding".to_string())?;
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Ok(decoded) = BASE64_STANDARD.decode(compact.as_bytes()) {
+        if Ed25519KeyPair::from_pkcs8(&decoded).is_ok() {
+            return Ok(decoded);
+        }
+    }
+    Err("invalid Ed25519 PKCS#8 private key".into())
+}
+
+pub fn sign_catalog_bytes(catalog_bytes: &[u8], pkcs8_key: &[u8]) -> Result<String, String> {
+    let key_der = decode_pkcs8_key_material(pkcs8_key)?;
+    let pair = Ed25519KeyPair::from_pkcs8(&key_der)
+        .map_err(|_| "invalid Ed25519 PKCS#8 private key".to_string())?;
+    let msg = catalog_signing_message(catalog_bytes);
+    let sig = pair.sign(&msg);
+    Ok(hex_lower(sig.as_ref()))
+}
+
+pub fn verify_catalog_signature_with_key(
+    catalog_bytes: &[u8],
+    sig_bytes: &[u8],
+    public_key: &[u8; 32],
+) -> Result<(), String> {
+    let sig_text =
+        std::str::from_utf8(sig_bytes).map_err(|_| "invalid catalog signature encoding".to_string())?;
+    let sig = decode_hex_exact::<64>(sig_text)
+        .map_err(|_| "invalid catalog signature format".to_string())?;
+    let msg = catalog_signing_message(catalog_bytes);
+    UnparsedPublicKey::new(&ED25519, public_key)
+        .verify(&msg, &sig)
+        .map_err(|_| "update catalog signature verification failed".to_string())
+}
+
+pub fn verify_catalog_signature(catalog_bytes: &[u8], sig_bytes: &[u8]) -> Result<(), String> {
+    let public_key = decode_hex_exact::<32>(CATALOG_SIGNING_PUBLIC_KEY_HEX)
+        .map_err(|_| "invalid built-in catalog public key".to_string())?;
+    verify_catalog_signature_with_key(catalog_bytes, sig_bytes, &public_key)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Block {
@@ -358,6 +457,8 @@ fn apply_macos_quarantine(path: &Path) {
 
 fn check_catalog(origin: &str, channel: &str, installed: [u32; 3]) -> Result<Option<Release>, String> {
     let data = read_url(&format!("{origin}channels.json"), 256 << 10)?;
+    let sig = read_url(&format!("{origin}channels.json.sig"), 256)?;
+    verify_catalog_signature(&data, &sig)?;
     check_catalog_bytes(&data, channel, installed)
 }
 
@@ -391,8 +492,10 @@ fn check_catalog_bytes(
 }
 
 fn try_metadata_origins<T>(mut fetch: impl FnMut(&str) -> Result<T, String>) -> Result<T, String> {
-    let cdn_raw = format!("{CDN}{RAW}");
-    let origins = [OFFICIAL, cdn_raw.as_str(), RAW];
+    // Never fetch update metadata (`channels.json` / `.sig` / block maps) through
+    // third-party proxies such as `gh-proxy.org`. Only official and GitHub raw origins
+    // are allowed for metadata; third-party CDN is restricted to hash-verified binaries.
+    let origins = [OFFICIAL, RAW];
     let mut errors = Vec::with_capacity(origins.len());
     for origin in origins {
         match fetch(origin) {
@@ -715,15 +818,16 @@ mod tests {
     }
 
     #[test]
-    fn metadata_origins_fall_back_official_then_cdn_then_raw() {
+    fn metadata_origins_fall_back_official_then_raw_without_third_party_proxy() {
         let mut tried = Vec::new();
         let err = try_metadata_origins::<()> (|origin| {
             tried.push(origin.to_string());
             Err(format!("fail:{origin}"))
         })
         .unwrap_err();
-        assert_eq!(tried, vec![OFFICIAL.to_string(), format!("{CDN}{RAW}"), RAW.to_string()]);
-        assert!(err.contains(OFFICIAL) && err.contains(CDN) && err.contains(RAW));
+        assert_eq!(tried, vec![OFFICIAL.to_string(), RAW.to_string()]);
+        assert!(err.contains(OFFICIAL) && err.contains(RAW));
+        assert!(!err.contains(CDN));
 
         let mut tried_ok = Vec::new();
         let hit = try_metadata_origins(|origin| {
@@ -737,6 +841,19 @@ mod tests {
         .unwrap();
         assert_eq!(hit, "from-official");
         assert_eq!(tried_ok, vec![OFFICIAL.to_string()]);
+    }
+
+    #[test]
+    fn ed25519_catalog_signature_roundtrip_and_tamper_rejection() {
+        let (pkcs8, pub_key) = generate_signing_keypair().unwrap();
+        let payload = br#"{"win-suite":{"version":"0.2.304"}}"#;
+        let sig_hex = sign_catalog_bytes(payload, &pkcs8).unwrap();
+        assert_eq!(sig_hex.len(), 128);
+        verify_catalog_signature_with_key(payload, sig_hex.as_bytes(), &pub_key).unwrap();
+
+        let tampered = br#"{"win-suite":{"version":"0.2.305"}}"#;
+        assert!(verify_catalog_signature_with_key(tampered, sig_hex.as_bytes(), &pub_key).is_err());
+        assert!(verify_catalog_signature_with_key(payload, b"not-a-sig", &pub_key).is_err());
     }
 
     #[test]
@@ -755,6 +872,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("channel {channel} did not report an update"));
             assert_eq!(&found, expected, "channel {channel} mismatch");
         }
+    }
+
+    #[test]
+    fn real_channels_json_signature_is_valid() {
+        let catalog = include_bytes!("../../../../updates/channels.json");
+        let sig = include_bytes!("../../../../updates/channels.json.sig");
+        verify_catalog_signature(catalog, sig)
+            .expect("updates/channels.json.sig must match built-in Ed25519 public key");
     }
 
     #[test]
