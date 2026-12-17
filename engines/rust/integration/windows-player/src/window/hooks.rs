@@ -86,12 +86,8 @@ impl PlaybackHooks for Hooks {
             }
             self.first_reported = true;
         } else if self.last_startup_notice.elapsed() >= Duration::from_secs(1) {
-            if let Err(err) = self.report_pending_presentation() {
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    self.degrade_telemetry();
-                } else {
-                    return Err(err);
-                }
+            if self.report_pending_presentation().is_err() {
+                self.degrade_telemetry();
             }
         }
         Ok(())
@@ -258,6 +254,23 @@ impl PlaybackHooks for Hooks {
             } else {
                 self.controls.host_screen_off.store(false, Ordering::Release);
                 stream_bar::push_hot_apply_toast("当前主机暂不支持被控端息屏");
+            }
+        } else if operation == 7 {
+            if value == 2 {
+                self.controls
+                    .lock_on_disconnect
+                    .store(true, Ordering::Release);
+                stream_bar::push_hot_apply_toast("断开后锁定主机 · 已开启");
+            } else if value == 1 {
+                self.controls
+                    .lock_on_disconnect
+                    .store(false, Ordering::Release);
+                stream_bar::push_hot_apply_toast("断开后锁定主机 · 已关闭");
+            } else {
+                self.controls
+                    .lock_on_disconnect
+                    .store(false, Ordering::Release);
+                stream_bar::push_hot_apply_toast("当前主机暂不支持断开后自动锁屏");
             }
         }
     }

@@ -492,7 +492,20 @@ pub(crate) fn is_transient_udp_error(error: &io::Error) -> bool {
             | io::ErrorKind::Interrupted
     ) || matches!(
         error.raw_os_error(),
-        Some(10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
+        Some(
+            996 | 997
+                | 10035
+                | 10036
+                | 10037
+                | 10050
+                | 10051
+                | 10052
+                | 10053
+                | 10054
+                | 10055
+                | 10061
+                | 10065
+        )
     )
 }
 
@@ -511,7 +524,9 @@ mod udp_error_tests {
 
     #[test]
     fn transient_udp_errors_cover_windows_icmp_connreset_and_refused() {
-        for code in [10050, 10051, 10052, 10053, 10054, 10055, 10061, 10065] {
+        for code in [
+            996, 997, 10035, 10036, 10037, 10050, 10051, 10052, 10053, 10054, 10055, 10061, 10065,
+        ] {
             assert!(is_transient_udp_error(&io::Error::from_raw_os_error(code)));
         }
         assert!(is_transient_udp_error(&io::Error::new(

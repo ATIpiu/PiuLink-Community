@@ -50,6 +50,9 @@ mod tests {
         assert_eq!(extension(6, 0), Some(Extension::HostScreenOff(false)));
         assert_eq!(extension(6, 1), Some(Extension::HostScreenOff(true)));
         assert_eq!(extension(6, 2), None);
+        assert_eq!(extension(7, 0), Some(Extension::LockOnDisconnect(false)));
+        assert_eq!(extension(7, 1), Some(Extension::LockOnDisconnect(true)));
+        assert_eq!(extension(7, 2), None);
     }
     #[test]
     fn lost_ranges_cannot_cross_encoder_generations_or_unsent_pictures() {
@@ -79,6 +82,7 @@ pub enum Extension {
     CurrentBitrate,
     CursorHidden(bool),
     HostScreenOff(bool),
+    LockOnDisconnect(bool),
     Change(RateRequest),
 }
 
@@ -113,6 +117,7 @@ pub fn extension(operation: u32, value: u32) -> Option<Extension> {
         // while its cursor negotiation can be active.
         (2 | 4, 0 | 1) => Some(Extension::CursorHidden(value == 1)),
         (6, 0 | 1) => Some(Extension::HostScreenOff(value == 1)),
+        (7, 0 | 1) => Some(Extension::LockOnDisconnect(value == 1)),
         (1, _) => Some(Extension::Reply(0)),
         _ => None,
     }

@@ -9,7 +9,7 @@ use std::{
     ptr::null_mut,
 };
 use windows_sys::Win32::{
-    Foundation::ERROR_NO_DATA,
+    Foundation::{ERROR_IO_PENDING, ERROR_NO_DATA},
     System::Pipes::{
         GetNamedPipeServerProcessId, PeekNamedPipe, SetNamedPipeHandleState, PIPE_NOWAIT,
     },
@@ -138,7 +138,15 @@ impl Bridge {
             )
         } == 0
         {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(code) if code == ERROR_NO_DATA as i32 || code == ERROR_IO_PENDING as i32
+            ) {
+                available = 0;
+            } else {
+                return Err(error);
+            }
         }
         if available != 0 {
             let mut input = [0; 4096];
@@ -253,7 +261,15 @@ impl Bridge {
                 Ok(written) => {
                     self.outgoing.drain(..written);
                 }
-                Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => break,
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(code)
+                            if code == ERROR_NO_DATA as i32 || code == ERROR_IO_PENDING as i32
+                    ) =>
+                {
+                    break
+                }
                 Err(error) => return Err(error),
             }
         }

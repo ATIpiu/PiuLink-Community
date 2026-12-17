@@ -121,6 +121,7 @@ impl State {
         let compact = Some(self.compact.get().is_some());
         let view_only = Some(self.view_only());
         let host_screen_off = Some(controls.host_screen_off.load(Ordering::Acquire));
+        let lock_on_disconnect = Some(controls.lock_on_disconnect.load(Ordering::Acquire));
         self.menu_open.set(true);
         let action = stream_bar::native_menu(
             window,
@@ -130,6 +131,7 @@ impl State {
             compact,
             view_only,
             host_screen_off,
+            lock_on_disconnect,
         );
         self.menu_open.set(false);
         self.pointer_lock_suspended.set(false);
@@ -182,6 +184,38 @@ impl State {
                 let next = !controls.host_screen_off.load(Ordering::Acquire);
                 self.enqueue(Input::Extension {
                     operation: 6,
+                    value: u32::from(next),
+                });
+            }
+            stream_bar::SEND_CTRL_ALT_DEL => {
+                if !self.view_only() {
+                    const VK_CONTROL_U8: u8 = 0x11;
+                    const VK_MENU_U8: u8 = 0x12;
+                    const VK_DELETE_U8: u8 = 0x2E;
+                    const MOD_CTRL: u8 = 0x02;
+                    const MOD_CTRL_ALT: u8 = 0x06;
+                    for (code, released, modifiers) in [
+                        (VK_CONTROL_U8, false, MOD_CTRL),
+                        (VK_MENU_U8, false, MOD_CTRL_ALT),
+                        (VK_DELETE_U8, false, MOD_CTRL_ALT),
+                        (VK_DELETE_U8, true, MOD_CTRL_ALT),
+                        (VK_MENU_U8, true, MOD_CTRL),
+                        (VK_CONTROL_U8, true, 0),
+                    ] {
+                        self.enqueue(Input::Key {
+                            code,
+                            released,
+                            modifiers,
+                            flags: 0,
+                        });
+                    }
+                    stream_bar::push_hot_apply_toast("已发送 Ctrl+Alt+Del");
+                }
+            }
+            stream_bar::TOGGLE_LOCK_ON_DISCONNECT => {
+                let next = !controls.lock_on_disconnect.load(Ordering::Acquire);
+                self.enqueue(Input::Extension {
+                    operation: 7,
                     value: u32::from(next),
                 });
             }

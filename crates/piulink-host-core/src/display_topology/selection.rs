@@ -181,7 +181,11 @@ pub fn apply_display_selection(
             .ok_or_else(|| anyhow::anyhow!("No active displays available"))?,
     };
 
-    if !already_isolated && req.exclusive_display == Some(true) && target.device_id != "headless-fallback" {
+    if !already_isolated
+        && req.exclusive_display == Some(true)
+        && target.device_id != "headless-fallback"
+        && !is_already_sole_active_display(&displays, &target)
+    {
         if !activate_exclusive_display(&target.windows_name, target.is_virtual)? {
             bail!("Failed to isolate selected display exclusively");
         }
@@ -479,6 +483,20 @@ pub fn disable_display(windows_name: &str) -> Result<bool> {
     }
 }
 
+/// Returns true when `target` is already the sole active display in `displays`,
+/// so exclusive isolation requires no `SetDisplayConfig` topology change.
+fn is_already_sole_active_display(
+    displays: &[CompanionDisplay],
+    target: &CompanionDisplay,
+) -> bool {
+    displays.len() == 1
+        && (displays[0].device_id == target.device_id
+            || (!target.windows_name.is_empty()
+                && displays[0]
+                    .windows_name
+                    .eq_ignore_ascii_case(&target.windows_name)))
+}
+
 /// Activates *only* the specified display (`windows_name`) via `SetDisplayConfig`,
 /// detaching all other monitors from the desktop.
 pub fn activate_exclusive_display(windows_name: &str, virtual_only: bool) -> Result<bool> {
@@ -490,5 +508,39 @@ pub fn activate_exclusive_display(windows_name: &str, virtual_only: bool) -> Res
     {
         let _ = (windows_name, virtual_only);
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod sole_display_tests {
+    use super::*;
+
+    fn sample_display(id: &str, win: &str, is_virtual: bool) -> CompanionDisplay {
+        CompanionDisplay {
+            capture_index: 0,
+            device_id: id.to_string(),
+            windows_name: win.to_string(),
+            name: id.to_string(),
+            session_output_key: None,
+            bounds: None,
+            is_primary: true,
+            is_virtual,
+            scale_percent: None,
+            scale_options: Vec::new(),
+            modes: Vec::new(),
+            is_selected: false,
+            width: 1920,
+            height: 1080,
+            refresh_rate: 60,
+        }
+    }
+
+    #[test]
+    fn sole_active_virtual_display_is_already_isolated() {
+        let target = sample_display("vdd-1", r"\\.\DISPLAY1", true);
+        assert!(is_already_sole_active_display(&[target.clone()], &target));
+
+        let other = sample_display("phys-2", r"\\.\DISPLAY2", false);
+        assert!(!is_already_sole_active_display(&[target.clone(), other], &target));
     }
 }

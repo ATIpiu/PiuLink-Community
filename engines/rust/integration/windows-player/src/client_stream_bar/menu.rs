@@ -10,8 +10,10 @@ use super::{
 };
 use super::theme::{
     BITRATES, BITRATE, COMPACT_MENU_ITEM, DISCONNECT, DISPLAY_MODE, FIRST_DISPLAY_TOKEN,
-    FRAME_RATES, HOST_SCREEN_OFF_MENU_ITEM, REFRESH_DISPLAY_MENU, SIZE_EDGES, TOGGLE_COMPACT,
-    TOGGLE_HOST_SCREEN_OFF, TOGGLE_MICROPHONE, TOGGLE_VIEW_ONLY, VIEW_ONLY_MENU_ITEM,
+    FRAME_RATES, HOST_SCREEN_OFF_MENU_ITEM, LOCK_ON_DISCONNECT_MENU_ITEM, REFRESH_DISPLAY_MENU,
+    SEND_CTRL_ALT_DEL, SEND_CTRL_ALT_DEL_MENU_ITEM, SIZE_EDGES, TOGGLE_COMPACT,
+    TOGGLE_HOST_SCREEN_OFF, TOGGLE_LOCK_ON_DISCONNECT, TOGGLE_MICROPHONE, TOGGLE_VIEW_ONLY,
+    VIEW_ONLY_MENU_ITEM,
 };
 #[cfg(target_os = "windows")]
 use super::theme::{MINIMIZE, TOGGLE_CURSOR, TOGGLE_FULLSCREEN, TOGGLE_MUTE, TOGGLE_STATS};
@@ -57,6 +59,8 @@ pub(super) fn menu_action(id: usize) -> MenuAction {
         COMPACT_MENU_ITEM => (TOGGLE_COMPACT, 0),
         VIEW_ONLY_MENU_ITEM => (TOGGLE_VIEW_ONLY, 0),
         HOST_SCREEN_OFF_MENU_ITEM => (TOGGLE_HOST_SCREEN_OFF, 0),
+        SEND_CTRL_ALT_DEL_MENU_ITEM => (SEND_CTRL_ALT_DEL, 0),
+        LOCK_ON_DISCONNECT_MENU_ITEM => (TOGGLE_LOCK_ON_DISCONNECT, 0),
         id if (FIRST_DISPLAY_TOKEN as usize..=i32::MAX as usize).contains(&id) => {
             (DISPLAY_MODE, id as i32)
         }
@@ -77,7 +81,9 @@ pub unsafe extern "C" fn pl_client_stream_menu_show(
 ) -> MenuAction {
     #[cfg(target_os = "windows")]
     {
-        show_menu(window, state, tick, context, None, None, None, None, None)
+        show_menu(
+            window, state, tick, context, None, None, None, None, None, None,
+        )
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -102,6 +108,7 @@ pub(crate) unsafe fn native_menu(
     compact: Option<bool>,
     view_only: Option<bool>,
     host_screen_off: Option<bool>,
+    lock_on_disconnect: Option<bool>,
 ) -> MenuAction {
     show_menu(
         window,
@@ -113,6 +120,7 @@ pub(crate) unsafe fn native_menu(
         compact,
         view_only,
         host_screen_off,
+        lock_on_disconnect,
     )
 }
 
@@ -127,6 +135,7 @@ unsafe fn show_menu(
     compact: Option<bool>,
     view_only: Option<bool>,
     host_screen_off: Option<bool>,
+    lock_on_disconnect: Option<bool>,
 ) -> MenuAction {
     let (Some(state), Some(menu)) = (state.as_ref(), Menu::new()) else {
         return MenuAction::default();
@@ -245,27 +254,30 @@ unsafe fn show_menu(
     }
 
     // Bento Group 2: 输入 (Input)
-    if view_only.is_some() || state.local_cursor_available {
-        menu.append(SEPARATOR, 0, "");
-        menu.append(DISABLED, 0, local("— Input —", "— 输入 —"));
-        if let Some(view_only) = view_only {
-            menu.append(
-                checked(view_only),
-                VIEW_ONLY_MENU_ITEM,
-                local(
-                    "View-only mode\tCtrl+Alt+Shift+W",
-                    "观看模式（仅查看）\tCtrl+Alt+Shift+W",
-                ),
-            );
-        }
-        if state.local_cursor_available {
-            menu.append(
-                0,
-                TOGGLE_CURSOR as usize,
-                local("Toggle local cursor", "切换本地鼠标指针"),
-            );
-        }
+    menu.append(SEPARATOR, 0, "");
+    menu.append(DISABLED, 0, local("— Input —", "— 输入 —"));
+    if let Some(view_only) = view_only {
+        menu.append(
+            checked(view_only),
+            VIEW_ONLY_MENU_ITEM,
+            local(
+                "View-only mode\tCtrl+Alt+Shift+W",
+                "观看模式（仅查看）\tCtrl+Alt+Shift+W",
+            ),
+        );
     }
+    if state.local_cursor_available {
+        menu.append(
+            0,
+            TOGGLE_CURSOR as usize,
+            local("Toggle local cursor", "切换本地鼠标指针"),
+        );
+    }
+    menu.append(
+        if view_only == Some(true) { DISABLED } else { 0 },
+        SEND_CTRL_ALT_DEL_MENU_ITEM,
+        local("Send Ctrl+Alt+Del", "发送 Ctrl+Alt+Del"),
+    );
 
     // Bento Group 3: 连接 (Connection)
     menu.append(SEPARATOR, 0, "");
@@ -345,6 +357,13 @@ unsafe fn show_menu(
         if !microphone.detail.is_empty() {
             menu.append(DISABLED, 0, &microphone.detail.replace('&', "&&"));
         }
+    }
+    if let Some(lock) = lock_on_disconnect {
+        menu.append(
+            checked(lock),
+            LOCK_ON_DISCONNECT_MENU_ITEM,
+            local("Lock host on disconnect", "断开后锁定主机"),
+        );
     }
     menu.append(SEPARATOR, 0, "");
     menu.append(

@@ -124,7 +124,7 @@ fn is_transient_udp_send_error(error: &io::Error) -> bool {
             | io::ErrorKind::HostUnreachable
     ) || matches!(
         error.raw_os_error(),
-        Some(10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
+        Some(996 | 997 | 10035 | 10036 | 10037 | 10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
     )
 }
 

@@ -260,11 +260,13 @@ pub fn run() -> io::Result<()> {
             let result = config
                 .setup()
                 .and_then(|request| play(&request, &stop, &mut hooks));
-            let detail = match result.as_ref().map_err(io::Error::kind) {
+            let detail = match result.as_ref() {
                 Ok(()) => 0,
-                Err(kind) if retryable(kind) => 1,
-                Err(io::ErrorKind::Unsupported) if config.enable_yuv444 => 4,
-                Err(io::ErrorKind::Unsupported) => 2,
+                Err(error) if retryable_error(error) => 1,
+                Err(error) if error.kind() == io::ErrorKind::Unsupported && config.enable_yuv444 => {
+                    4
+                }
+                Err(error) if error.kind() == io::ErrorKind::Unsupported => 2,
                 Err(_) => 3,
             };
             PostMessageW(hooks.window as HWND, SESSION_ENDED, detail, 0);
@@ -293,6 +295,8 @@ pub fn retryable(kind: io::ErrorKind) -> bool {
     matches!(
         kind,
         TimedOut
+            | WouldBlock
+            | Interrupted
             | BrokenPipe
             | ConnectionReset
             | ConnectionAborted
@@ -304,6 +308,14 @@ pub fn retryable(kind: io::ErrorKind) -> bool {
             | HostUnreachable
             | AddrNotAvailable
     )
+}
+
+pub fn retryable_error(error: &io::Error) -> bool {
+    retryable(error.kind())
+        || matches!(
+            error.raw_os_error(),
+            Some(996 | 997 | 10035 | 10036 | 10037)
+        )
 }
 
 unsafe fn start_wait_animation(window: HWND) {

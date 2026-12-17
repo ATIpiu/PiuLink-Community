@@ -87,6 +87,10 @@ pub(crate) const TOGGLE_VIEW_ONLY: i32 = 11;
 pub(super) const VIEW_ONLY_MENU_ITEM: usize = 44;
 pub(crate) const TOGGLE_HOST_SCREEN_OFF: i32 = 12;
 pub(super) const HOST_SCREEN_OFF_MENU_ITEM: usize = 45;
+pub(crate) const SEND_CTRL_ALT_DEL: i32 = 13;
+pub(super) const SEND_CTRL_ALT_DEL_MENU_ITEM: usize = 46;
+pub(crate) const TOGGLE_LOCK_ON_DISCONNECT: i32 = 14;
+pub(super) const LOCK_ON_DISCONNECT_MENU_ITEM: usize = 47;
 
 pub(super) const DISPLAY_PENDING: i32 = 1;
 pub(super) const DISPLAY_APPLIED: i32 = 2;

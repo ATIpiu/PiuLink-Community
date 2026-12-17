@@ -107,7 +107,7 @@ pub fn play(
     hooks.negotiated_video(setup.video_profile);
     let hdr = setup.video_profile.bit_depth() == 10;
     let control_protocol = NegotiatedControl::select(request.version, setup.encryption)?;
-    let mut audio = MediaSocket::open(setup.audio, false)?;
+    let mut audio = MediaSocket::open(setup.audio)?;
     let audio_key = (setup.encryption & 4 != 0).then_some((request.key, request.key_id));
     audio.ping()?;
     let modern = request.version[3] < 0;
@@ -199,32 +199,24 @@ pub fn play(
                             &audio_data[..first_size],
                             audio_muted_worker.load(Ordering::Relaxed),
                         );
-                        let _ = audio.set_burst_nonblocking(true);
-                        let mut burst_err = None;
                         for _ in 0..7 {
                             if worker_stopped.load(Ordering::Acquire)
                                 || local_stop.load(Ordering::Acquire)
                             {
                                 break;
                             }
-                            match audio.receive(&mut audio_data) {
-                                Ok(Some(size)) => {
+                            match audio.receive(&mut audio_data)? {
+                                Some(size) => {
                                     audio_output.push(
                                         &audio_data[..size],
                                         audio_muted_worker.load(Ordering::Relaxed),
                                     );
                                 }
-                                Ok(None) => break,
-                                Err(err) => {
-                                    burst_err = Some(err);
-                                    break;
-                                }
+                                None => break,
                             }
                         }
-                        let _ = audio.set_burst_nonblocking(false);
-                        if let Some(err) = burst_err {
-                            return Err(err);
-                        }
+                    } else {
+                        audio.wait_readable(MEDIA_POLL);
                     }
                 }
                 Ok(())
@@ -380,7 +372,7 @@ pub fn play(
         let rx_last_ms = Arc::clone(&last_decoded_ms);
         scope.spawn(move || {
             let run = || -> io::Result<()> {
-                let mut video = MediaSocket::open(video_channel, false)?;
+                let mut video = MediaSocket::open(video_channel)?;
                 video.ping()?;
                 let mut receiver = receiver;
                 let started = session_started;
@@ -433,9 +425,7 @@ pub fn play(
                         (_, None) => pending_frame = None,
                     }
                     if let Some(first_size) = video.receive(&mut video_data)? {
-                        video.set_burst_nonblocking(true)?;
                         let mut first = Some(first_size);
-                        let mut burst_err: Option<io::Error> = None;
                         let mut decoder_disconnected = false;
                         for _ in 0..2048 {
                             if worker_stopped.load(Ordering::Acquire)
@@ -445,13 +435,9 @@ pub fn play(
                             }
                             let size = match first.take() {
                                 Some(size) => size,
-                                None => match video.receive(&mut video_data) {
-                                    Ok(Some(size)) => size,
-                                    Ok(None) => break,
-                                    Err(error) => {
-                                        burst_err = Some(error);
-                                        break;
-                                    }
+                                None => match video.receive(&mut video_data)? {
+                                    Some(size) => size,
+                                    None => break,
                                 },
                             };
                             let mut next_event = Some(receiver.push(&mut video_data[..size]));
@@ -527,13 +513,9 @@ pub fn play(
                                     ReceiveEvent::Pending | ReceiveEvent::Discarded => {}
                                 }
                             }
-                            if burst_err.is_some() || decoder_disconnected {
+                            if decoder_disconnected {
                                 break;
                             }
-                        }
-                        let _ = video.set_burst_nonblocking(false);
-                        if let Some(err) = burst_err {
-                            return Err(err);
                         }
                         if decoder_disconnected {
                             return Ok(());
@@ -543,6 +525,8 @@ pub fn play(
                             (_, Some(cur)) => pending_frame = Some((cur, Instant::now())),
                             (_, None) => pending_frame = None,
                         }
+                    } else {
+                        video.wait_readable(MEDIA_POLL);
                     }
                     let last_ms = rx_last_ms.load(Ordering::Acquire);
                     let timed_out = if last_ms == NO_DECODED_FRAME_MS {
@@ -957,6 +941,53 @@ fn set_udp_recv_buffer(socket: &UdpSocket, bytes: i32) {
 #[cfg(not(windows))]
 fn set_udp_recv_buffer(_socket: &UdpSocket, _bytes: i32) {}
 
+#[cfg(windows)]
+fn wait_udp_readable(socket: &UdpSocket, timeout: Duration) {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)]
+    struct FdSet {
+        fd_count: u32,
+        fd_array: [usize; 1],
+    }
+    #[repr(C)]
+    struct TimeVal {
+        tv_sec: i32,
+        tv_usec: i32,
+    }
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn select(
+            nfds: i32,
+            readfds: *mut FdSet,
+            writefds: *mut FdSet,
+            exceptfds: *mut FdSet,
+            timeout: *const TimeVal,
+        ) -> i32;
+    }
+    let mut readfds = FdSet {
+        fd_count: 1,
+        fd_array: [socket.as_raw_socket() as usize],
+    };
+    let tv = TimeVal {
+        tv_sec: timeout.as_secs().min(i32::MAX as u64) as i32,
+        tv_usec: timeout.subsec_micros() as i32,
+    };
+    unsafe {
+        let _ = select(
+            0,
+            &mut readfds,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &tv,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_udp_readable(_socket: &UdpSocket, timeout: Duration) {
+    thread::sleep(timeout);
+}
+
 struct MediaSocket {
     socket: UdpSocket,
     payload: Option<[u8; 16]>,
@@ -964,17 +995,16 @@ struct MediaSocket {
 }
 
 impl MediaSocket {
-    fn open(channel: Channel, nonblocking: bool) -> io::Result<Self> {
+    fn open(channel: Channel) -> io::Result<Self> {
         let socket = UdpSocket::bind(wildcard(channel.peer))?;
         // Windows defaults UDP SO_RCVBUF to 64 KiB, which overflows on LAN IDR bursts
         // while the playback loop is decoding/presenting a frame.
         set_udp_recv_buffer(&socket, 4 * 1024 * 1024);
         socket.connect(channel.peer)?;
-        if nonblocking {
-            socket.set_nonblocking(true)?;
-        } else {
-            socket.set_read_timeout(Some(MEDIA_POLL))?;
-        }
+        // Keep the socket permanently nonblocking and use select() when idle.
+        // Avoids per-burst FIONBIO/SO_RCVTIMEO toggling, which can trigger
+        // Winsock ERROR_IO_PENDING (os error 997) under Windows LSP/WFP drivers.
+        socket.set_nonblocking(true)?;
         Ok(Self {
             socket,
             payload: channel.ping,
@@ -999,12 +1029,8 @@ impl MediaSocket {
         }
     }
 
-    fn set_burst_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        self.socket.set_nonblocking(nonblocking)?;
-        if !nonblocking {
-            self.socket.set_read_timeout(Some(MEDIA_POLL))?;
-        }
-        Ok(())
+    fn wait_readable(&self, timeout: Duration) {
+        wait_udp_readable(&self.socket, timeout);
     }
 
     fn receive(&self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
@@ -1031,7 +1057,21 @@ fn is_transient_media_udp_error(error: &io::Error) -> bool {
             | io::ErrorKind::HostUnreachable
     ) || matches!(
         error.raw_os_error(),
-        Some(10040 | 10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
+        Some(
+            996 | 997
+                | 10035
+                | 10036
+                | 10037
+                | 10040
+                | 10050
+                | 10051
+                | 10052
+                | 10053
+                | 10054
+                | 10055
+                | 10061
+                | 10065
+        )
     )
 }
 
@@ -1179,7 +1219,10 @@ mod tests {
 
     #[test]
     fn media_socket_treats_wsa_connreset_and_connrefused_as_transient() {
-        for code in [10040, 10050, 10051, 10052, 10053, 10054, 10055, 10061, 10065] {
+        for code in [
+            996, 997, 10035, 10036, 10037, 10040, 10050, 10051, 10052, 10053, 10054, 10055,
+            10061, 10065,
+        ] {
             assert!(is_transient_media_udp_error(&io::Error::from_raw_os_error(
                 code
             )));
@@ -1201,6 +1244,24 @@ mod tests {
             io::ErrorKind::BrokenPipe,
             "fatal"
         )));
+    }
+
+    #[test]
+    fn wait_udp_readable_returns_on_packet_and_on_timeout() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let addr = rx.local_addr().unwrap();
+
+        let started = Instant::now();
+        wait_udp_readable(&rx, Duration::from_millis(5));
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(b"hello", addr).unwrap();
+        wait_udp_readable(&rx, Duration::from_millis(50));
+        let mut buf = [0u8; 16];
+        let (n, _) = rx.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hello");
     }
 
     #[test]

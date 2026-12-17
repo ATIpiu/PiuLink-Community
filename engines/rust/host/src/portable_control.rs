@@ -408,7 +408,7 @@ fn is_transient_udp_error(error: &io::Error) -> bool {
     #[cfg(windows)]
     if matches!(
         error.raw_os_error(),
-        Some(10040 | 10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
+        Some(996 | 997 | 10035 | 10036 | 10037 | 10040 | 10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
     ) {
         return true;
     }

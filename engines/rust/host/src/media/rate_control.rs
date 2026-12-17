@@ -16,6 +16,7 @@ pub(super) struct RateControl {
     pending: VecDeque<RateRequest>,
     applying: Option<(u32, mpsc::Receiver<u32>)>,
     screen_blanker: crate::display_power::HostScreenBlanker,
+    lock_on_disconnect: bool,
 }
 
 impl RateControl {
@@ -40,6 +41,12 @@ impl RateControl {
                 let ack = crate::display_power::screen_off_ack(off, ok);
                 self.reply(operation, ack, endpoint, key)?;
                 eprintln!("Host screen off request: off={off}, acknowledgement={ack}");
+            }
+            Some(Extension::LockOnDisconnect(enabled)) => {
+                self.lock_on_disconnect = enabled;
+                let ack = if enabled { 2 } else { 1 };
+                self.reply(operation, ack, endpoint, key)?;
+                eprintln!("Host lock on disconnect request: enabled={enabled}, acknowledgement={ack}");
             }
             Some(Extension::CurrentBitrate) => self.bitrate_requested = true,
             Some(Extension::Change(request)) => {
@@ -168,3 +175,24 @@ impl RateControl {
         endpoint.send(record).context("sending control reply")
     }
 }
+
+impl Drop for RateControl {
+    fn drop(&mut self) {
+        if self.lock_on_disconnect {
+            lock_workstation_on_disconnect();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn lock_workstation_on_disconnect() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn LockWorkStation() -> i32;
+    }
+    let ok = unsafe { LockWorkStation() != 0 };
+    eprintln!("Host lock on disconnect executed: ok={ok}");
+}
+
+#[cfg(not(windows))]
+fn lock_workstation_on_disconnect() {}

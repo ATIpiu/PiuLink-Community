@@ -152,5 +152,8 @@ pub(super) fn is_transient_udp_error(error: &io::Error) -> bool {
             | io::ErrorKind::WouldBlock
             | io::ErrorKind::TimedOut
             | io::ErrorKind::Interrupted
-    ) || matches!(error.raw_os_error(), Some(10054 | 10061))
+    ) || matches!(
+        error.raw_os_error(),
+        Some(996 | 997 | 10035 | 10036 | 10037 | 10054 | 10061)
+    )
 }

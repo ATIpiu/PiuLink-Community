@@ -568,6 +568,12 @@ pub fn activate_exclusive_display_impl(
     let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
         .map(|(paths, _)| paths)
         .unwrap_or_default();
+    if !windows_name.trim().is_empty()
+        && active_paths.len() == 1
+        && get_source_name(&active_paths[0]).eq_ignore_ascii_case(windows_name)
+    {
+        return Ok(true);
+    }
     let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
         return Ok(false);
     };
@@ -577,11 +583,21 @@ pub fn activate_exclusive_display_impl(
         // Match the exact currently active path for `windows_name` first so we isolate
         // the exact physical/virtual monitor target rather than another target sharing
         // the same GPU source ID in `QDC_ALL_PATHS`.
-        if let Some(exact_active) = active_paths.iter().find(|p| {
-            p.target.target_available != 0
-                && get_source_name(p).eq_ignore_ascii_case(windows_name)
-                && (!virtual_only || is_virtual_path(p))
-        }) {
+        // Fall back to any active path matching `windows_name` even if a third-party
+        // virtual/headless driver is not in `is_virtual_path` or leaves `target_available == 0`.
+        let exact_active = active_paths
+            .iter()
+            .find(|p| {
+                p.target.target_available != 0
+                    && get_source_name(p).eq_ignore_ascii_case(windows_name)
+                    && (!virtual_only || is_virtual_path(p))
+            })
+            .or_else(|| {
+                active_paths
+                    .iter()
+                    .find(|p| get_source_name(p).eq_ignore_ascii_case(windows_name))
+            });
+        if let Some(exact_active) = exact_active {
             candidates.push(*exact_active);
             for p in &all_paths {
                 if p.target.target_available != 0
@@ -602,6 +618,16 @@ pub fn activate_exclusive_display_impl(
                 })
                 .cloned()
                 .collect();
+            if candidates.is_empty() && virtual_only {
+                candidates = all_paths
+                    .iter()
+                    .filter(|p| {
+                        p.target.target_available != 0
+                            && get_source_name(p).eq_ignore_ascii_case(windows_name)
+                    })
+                    .cloned()
+                    .collect();
+            }
         }
     }
     if candidates.is_empty() && virtual_only {

@@ -36,7 +36,10 @@ pub use render::{
     pl_client_stream_bar_draw, pl_client_stream_bar_height, pl_client_stream_bar_hit,
     pl_client_stream_bar_width, pl_client_stream_drawer_draw,
 };
-pub(crate) use theme::{TOGGLE_COMPACT, TOGGLE_HOST_SCREEN_OFF, TOGGLE_VIEW_ONLY};
+pub(crate) use theme::{
+    SEND_CTRL_ALT_DEL, TOGGLE_COMPACT, TOGGLE_HOST_SCREEN_OFF, TOGGLE_LOCK_ON_DISCONNECT,
+    TOGGLE_VIEW_ONLY,
+};
 #[allow(unused_imports)]
 pub use theme::{
     compute_drawer_layout, compute_shortcut_rail_layout, current_hot_apply_toast,

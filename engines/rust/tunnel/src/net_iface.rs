@@ -124,7 +124,7 @@ pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
     #[cfg(windows)]
     if matches!(
         err.raw_os_error(),
-        Some(10040 | 10050 | 10051 | 10052 | 10054 | 10055 | 10061 | 10065)
+        Some(996 | 997 | 10035 | 10036 | 10037 | 10040 | 10050 | 10051 | 10052 | 10054 | 10055 | 10061 | 10065)
     ) {
         return true;
     }
@@ -160,7 +160,7 @@ pub(crate) fn is_transient_udp_send_error(err: &io::Error) -> bool {
     #[cfg(windows)]
     if matches!(
         err.raw_os_error(),
-        Some(10055 | 10054 | 10040 | 10051 | 10065 | 10049)
+        Some(996 | 997 | 10035 | 10036 | 10037 | 10055 | 10054 | 10040 | 10051 | 10065 | 10049)
     ) {
         return true;
     }
