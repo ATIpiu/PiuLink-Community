@@ -775,7 +775,7 @@ struct AddPcPageV2 {
         if (startedTunnelHandle > 0) {
           InviteService.stopP2pTunnel(startedTunnelHandle);
         }
-        throw innerErr;
+        throw innerErr instanceof Error ? innerErr : new Error(String(innerErr));
       }
 
       this.getUIContext().animateTo({ duration: AppAnimation.Normal, curve: Curve.EaseOut }, () => {
