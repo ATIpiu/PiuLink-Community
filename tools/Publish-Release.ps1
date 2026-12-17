@@ -565,6 +565,7 @@ if (-not $SkipPush) {
     try {
         $stagedPaths = @(
             'updates/channels.json',
+            'updates/channels.json.sig',
             'updates/maps/',
             'sites/downloads/src/catalog.js',
             'sites/downloads/src/device.js',
