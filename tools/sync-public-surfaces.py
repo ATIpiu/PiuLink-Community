@@ -165,7 +165,7 @@ def sync_readme(channels: dict) -> None:
         ),
         (
             r"\| macOS \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
-            f'| macOS | [Apple Silicon / Intel DMG](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [{channels["mac-arm64"]["version"]}]({REPO_URL}/releases/tag/{channels["mac-arm64"]["tag"]}) |',
+            f'| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [{channels["mac-arm64"]["version"]}]({REPO_URL}/releases/tag/{channels["mac-arm64"]["tag"]}) |',
             "README macOS row",
         ),
         (
