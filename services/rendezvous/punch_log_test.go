@@ -445,3 +445,108 @@ func TestPunchAuditDailyFilesRotationAnd7DayRetention(t *testing.T) {
 		}
 	}
 }
+
+func TestPunchStatsSummaryAggregationAndFlush(t *testing.T) {
+	dir := t.TempDir()
+	auditBase := filepath.Join(dir, "punch-audit.jsonl")
+	curTime := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	var statsLines []string
+	logger := &punchAuditLogger{
+		path:          auditBase,
+		statsInterval: 5 * time.Minute,
+		maxBytes:      defaultPunchLogMaxBytes,
+		retentionDays: defaultPunchLogRetentionDays,
+		now:           func() time.Time { return curTime },
+		emitStdLog:    func(string) {},
+		emitStatsLog: func(line string) {
+			statsLines = append(statsLines, line)
+		},
+	}
+
+	s0, s2 := 0, 2
+	// 2 successes (dropped from audit, counted in stats), 1 failure, 1 cancelled, 1 host_never_joined.
+	logger.emit(punchAuditRecord{
+		Timestamp: curTime.Format(time.RFC3339),
+		CallID:    "111111111111",
+		Protocol:  "v3",
+		Outcome:   "ok",
+		WinPath:   "srflx_v4",
+		Stage:     &s0,
+		Client:    punchPeerSummary{PeerIP: "203.0.113.0/24", NatKind: "cone"},
+		Host:      punchPeerSummary{PeerIP: "198.51.100.0/24", NatKind: "cone"},
+	})
+	logger.emit(punchAuditRecord{
+		Timestamp: curTime.Add(10 * time.Second).Format(time.RFC3339),
+		CallID:    "222222222222",
+		Protocol:  "v3",
+		Outcome:   "connected",
+		WinPath:   "birthday",
+		Stage:     &s2,
+		Client:    punchPeerSummary{PeerIP: "203.0.113.0/24", NatKind: "sym_hard"},
+		Host:      punchPeerSummary{PeerIP: "198.51.100.0/24", NatKind: "cone"},
+	})
+	logger.emit(punchAuditRecord{
+		Timestamp: curTime.Add(20 * time.Second).Format(time.RFC3339),
+		CallID:    "333333333333",
+		Protocol:  "v3",
+		Outcome:   "failed",
+		Reason:    "timeout",
+		Stage:     &s2,
+		Client:    punchPeerSummary{PeerIP: "203.0.113.0/24", NatKind: "sym_hard"},
+		Host:      punchPeerSummary{PeerIP: "198.51.100.0/24", NatKind: "cone"},
+	})
+	logger.emit(punchAuditRecord{
+		Timestamp: curTime.Add(30 * time.Second).Format(time.RFC3339),
+		CallID:    "444444444444",
+		Protocol:  "v3",
+		Outcome:   "cancelled",
+		Client:    punchPeerSummary{NatKind: "cone"},
+		Host:      punchPeerSummary{NatKind: "cone"},
+	})
+	logger.emit(punchAuditRecord{
+		Timestamp: curTime.Add(40 * time.Second).Format(time.RFC3339),
+		CallID:    "555555555555",
+		Protocol:  "v3",
+		Outcome:   "host_never_joined",
+		Client:    punchPeerSummary{NatKind: "cone"},
+		Host:      punchPeerSummary{NotJoined: true},
+	})
+
+	// Not yet past statsInterval -> no stats file yet.
+	statsFile := filepath.Join(dir, "punch-stats-2026-12-17.jsonl")
+	if _, err := os.Stat(statsFile); !os.IsNotExist(err) {
+		t.Fatalf("expected stats file not flushed before interval")
+	}
+
+	// Advance past 5m interval and flush via maybeFlushStats.
+	curTime = curTime.Add(6 * time.Minute)
+	logger.maybeFlushStats(curTime)
+
+	raw, err := os.ReadFile(statsFile)
+	if err != nil {
+		t.Fatalf("expected stats file %s: %v", statsFile, err)
+	}
+	if strings.Contains(string(raw), "203.0.113") || strings.Contains(string(raw), "198.51.100") {
+		t.Fatalf("stats summary must not contain any peer IPs: %s", string(raw))
+	}
+	var sum punchStatsSummary
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &sum); err != nil {
+		t.Fatalf("unmarshal stats summary: %v", err)
+	}
+	if sum.Total != 5 || sum.OK != 2 || sum.Failed != 1 || sum.Cancelled != 1 || sum.HostNeverJoined != 1 {
+		t.Fatalf("unexpected totals: %+v", sum)
+	}
+	if sum.ByWinPath["srflx_v4"] != 1 || sum.ByWinPath["birthday"] != 1 {
+		t.Fatalf("unexpected winPath breakdown: %+v", sum.ByWinPath)
+	}
+	if sum.ByStageOK["0"] != 1 || sum.ByStageOK["2"] != 1 || sum.ByStageFail["2"] != 1 {
+		t.Fatalf("unexpected stage breakdown: ok=%+v fail=%+v", sum.ByStageOK, sum.ByStageFail)
+	}
+	if got := sum.ByNatPair["sym_hard->cone"]; got == nil || got.OK != 1 || got.Failed != 1 {
+		t.Fatalf("unexpected sym_hard->cone counts: %+v", got)
+	}
+	if len(statsLines) != 1 {
+		t.Fatalf("expected 1 stats callback line, got %d", len(statsLines))
+	}
+}

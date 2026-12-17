@@ -826,6 +826,28 @@ pub(super) fn build_birthday_spray_ports(
         // into non-repeating stratified random ports.
         ports.extend_from_slice(&predict_window);
         ports.extend_from_slice(&predict_window);
+    } else if anchor_port >= 1024 {
+        // For SymHard / MultiWan / Unknown / hidden-sym Cone:
+        // 1) Immediate neighborhood around STUN anchor (±32 ports, ~65ms) catches port-drifting
+        //    MultiWan or mildly shifting NATs almost instantly.
+        let anchor = anchor_port as i32;
+        push_predict(anchor);
+        for offset in 1..=32i32 {
+            push_predict(anchor + offset);
+            push_predict(anchor - offset);
+        }
+        ports.extend_from_slice(&predict_window);
+
+        // 2) Shuffled 1024-port aligned CGNAT Port Block Allocation (PBA) block around anchor
+        //    (~1s) catches carrier/campus per-user PBA blocks before full-range birthday spray.
+        let mut rng = rand::rngs::StdRng::from_entropy();
+        let block_lo = (anchor_port & !0x03FF).max(1024);
+        let block_hi = block_lo.saturating_add(1023);
+        let mut block: Vec<u16> = (block_lo..=block_hi)
+            .filter(|p| seen.insert(*p))
+            .collect();
+        block.shuffle(&mut rng);
+        ports.extend(block);
     }
 
     for port in stratified_random_ports(remote_nat.v4_port_hint, random_count) {
@@ -903,27 +925,48 @@ pub(super) fn build_hard_target_addrs(
 pub fn stratified_random_ports(hint: PortPoolHint, count: usize) -> Vec<u16> {
     let count = count.min(64_512);
     let mut rng = rand::rngs::StdRng::from_entropy();
-    let (primary_start, primary_end, primary_ratio): (u16, u16, usize) = match hint {
-        PortPoolHint::Iana49k => (49152, 65535, (count * 80) / 100),
-        PortPoolHint::High32k => (32768, 65535, (count * 80) / 100),
-        PortPoolHint::Full => (32768, 65535, (count * 60) / 100),
-    };
+    let (primary_start, primary_end, primary_ratio, primary_weight): (u16, u16, usize, usize) =
+        match hint {
+            PortPoolHint::Iana49k => (49152, 65535, (count * 80) / 100, 4),
+            PortPoolHint::High32k => (32768, 65535, (count * 80) / 100, 4),
+            PortPoolHint::Full => (32768, 65535, (count * 60) / 100, 3),
+        };
 
     let mut primary_pool: Vec<u16> = (primary_start..=primary_end).collect();
     primary_pool.shuffle(&mut rng);
-    let mut chosen: Vec<u16> = primary_pool.into_iter().take(primary_ratio).collect();
-    let mut seen: HashSet<u16> = chosen.iter().copied().collect();
+    let primary: Vec<u16> = primary_pool.into_iter().take(primary_ratio).collect();
 
-    if chosen.len() < count {
-        let mut rest: Vec<u16> = (1024..primary_start).collect();
-        rest.shuffle(&mut rng);
-        for p in rest {
-            if chosen.len() >= count {
+    let rest_target = count.saturating_sub(primary.len());
+    let mut rest_pool: Vec<u16> = (1024..primary_start).collect();
+    rest_pool.shuffle(&mut rng);
+    let rest: Vec<u16> = rest_pool.into_iter().take(rest_target).collect();
+
+    // Interleave primary (high) and rest (low) pools so peers with low-range NAT ports
+    // are probed within the first 1-2s instead of waiting until all high ports finish.
+    let mut chosen = Vec::with_capacity(primary.len() + rest.len());
+    let mut p_it = primary.into_iter();
+    let mut r_it = rest.into_iter();
+    let rest_weight = if primary_weight == 3 { 2 } else { 1 };
+    while chosen.len() < count {
+        let mut progressed = false;
+        for _ in 0..primary_weight {
+            if let Some(p) = p_it.next() {
+                chosen.push(p);
+                progressed = true;
+            } else {
                 break;
             }
-            if seen.insert(p) {
-                chosen.push(p);
+        }
+        for _ in 0..rest_weight {
+            if let Some(r) = r_it.next() {
+                chosen.push(r);
+                progressed = true;
+            } else {
+                break;
             }
+        }
+        if !progressed {
+            break;
         }
     }
     chosen
@@ -980,5 +1023,42 @@ mod tests {
         let cone_nat = sample_nat(NatKind::Cone, 0);
         let addrs = build_hard_target_addrs(low_target, Vec::new(), &cone_nat);
         assert_eq!(addrs, vec![low_target]);
+    }
+
+    #[test]
+    fn birthday_spray_ports_prioritizes_anchor_neighborhood_and_pba_block_for_sym_hard() {
+        let mut sym_hard = sample_nat(NatKind::SymHard, 0);
+        sym_hard.v4_port_hint = PortPoolHint::Full;
+        let anchor: u16 = 41_500;
+        let ports = build_birthday_spray_ports(anchor, &sym_hard, 2048);
+
+        // First 65 ports must cover anchor and ±32 neighborhood.
+        assert_eq!(ports[0], anchor);
+        let near: HashSet<u16> = ports[..65].iter().copied().collect();
+        for offset in -32i32..=32 {
+            assert!(near.contains(&((anchor as i32 + offset) as u16)));
+        }
+
+        // First 1024 ports must completely cover the aligned 1024-port PBA block [40960..=41983].
+        let block_lo = anchor & !0x03FF;
+        let block_hi = block_lo + 1023;
+        let prefix: HashSet<u16> = ports[..1024].iter().copied().collect();
+        for p in block_lo..=block_hi {
+            assert!(prefix.contains(&p), "missing PBA port {p} in first 1024 spray ports");
+        }
+
+        // All ports must be unique.
+        let unique: HashSet<u16> = ports.iter().copied().collect();
+        assert_eq!(unique.len(), ports.len());
+    }
+
+    #[test]
+    fn stratified_random_ports_interleaves_high_and_low_pools() {
+        let ports = stratified_random_ports(PortPoolHint::Full, 2000);
+        assert_eq!(ports.len(), 2000);
+        let first_100 = &ports[..100];
+        let high_count = first_100.iter().filter(|&&p| p >= 32768).count();
+        let low_count = first_100.iter().filter(|&&p| p < 32768).count();
+        assert!(high_count >= 50 && low_count >= 30, "expected interleaved high/low in first 100: high={high_count}, low={low_count}");
     }
 }

@@ -756,7 +756,7 @@ tokio::task::yield_now().await;
                                 && !remote_kind.is_symmetric()
                                 && !any_multi_or_unknown
                             {
-                                4500
+                                3200
                             } else {
                                 1200
                             };
@@ -1075,7 +1075,15 @@ tokio::task::yield_now().await;
                             send_ts_ms: frame.send_ts_ms,
                         };
                         let sock = pool.entries[sock_idx].sock.clone();
-                        let _ = sock.send_to(&pong.encode(crypto), src).await;
+                        let pong_bytes = pong.encode(crypto);
+                        let _ = sock.send_to(&pong_bytes, src).await;
+                        // Under Stage 1/2 spray or on unknown source addresses, send a duplicate Pong
+                        // immediately so 5-10% mobile/campus packet loss does not drop a lucky hit.
+                        let is_unknown_src = !remote_cand_kinds.contains_key(&src);
+                        let is_spray_sock = Some(sock_idx) != v4_sock_idx && Some(sock_idx) != v6_sock_idx;
+                        if stage >= 1 || is_unknown_src || is_spray_sock {
+                            let _ = sock.send_to(&pong_bytes, src).await;
+                        }
                         // Triggered reverse Ping so the peer also sees bidirectional confirmation
                         let now = Instant::now();
                         let should_trigger = triggered_last
@@ -1094,10 +1102,11 @@ tokio::task::yield_now().await;
                             tx_seq += 1;
                             let _ = sock.send_to(&ping.encode(crypto), src).await;
                         }
-                        // Dynamic source-address observation: if peer's real source address is not in
-                        // known candidates (port drift / multi-layer NAT), launch a deduplicated
-                        // lightweight directed burst (2 pkts every 200ms x 4 rounds).
-                        if !remote_cand_kinds.contains_key(&src)
+                        // Dynamic source-address / spray-socket reinforcement: once any Ping arrives
+                        // from an unobserved peer address or on a Stage 1/2 ephemeral socket, launch a
+                        // deduplicated directed burst (Pong + Ping every 180ms x 4 rounds) so a
+                        // one-way pinhole reliably locks in bidirectionally even under packet loss.
+                        if (is_unknown_src || is_spray_sock)
                             && observed_src_tasks.insert((sock_idx, src))
                         {
                             let sock_c = sock.clone();
@@ -1105,9 +1114,11 @@ tokio::task::yield_now().await;
                             let base_tx = tx_seq;
                             tx_seq += 16;
                             let cur_stage = stage;
+                            let pong_dup = pong_bytes;
                             stage0_tasks.push(tokio::spawn(async move {
                                 for round in 0..4u64 {
-                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    tokio::time::sleep(Duration::from_millis(180)).await;
+                                    let _ = sock_c.send_to(&pong_dup, src).await;
                                     for pkt_i in 0..2u64 {
                                         let ping = PunchFrame {
                                             kind: FrameKind::Ping,
@@ -1207,6 +1218,8 @@ tokio::task::yield_now().await;
                             let _ = sock.send_to(&encoded, src).await;
                             let _ = sock.send_to(&encoded, src).await;
                             tokio::time::sleep(Duration::from_millis(15)).await;
+                            let _ = sock.send_to(&encoded, src).await;
+                            tokio::time::sleep(Duration::from_millis(30)).await;
                             let _ = sock.send_to(&encoded, src).await;
                             host_acked = Some((sock_idx, src));
                         }

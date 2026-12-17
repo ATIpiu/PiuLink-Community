@@ -198,6 +198,7 @@ func (s *punchState) PruneExpired(now time.Time) {
 	flushed := s.pruneLocked(now)
 	s.Unlock()
 	s.emitAudits(flushed)
+	s.auditLogger().maybeFlushStats(now)
 }
 func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d *directory) {
 	now := d.now()

@@ -16,6 +16,7 @@ import (
 const (
 	defaultPunchLogMaxBytes      int64 = 20 * 1024 * 1024 // 20 MiB per day file
 	defaultPunchLogRetentionDays int   = 7
+	defaultPunchStatsInterval          = 10 * time.Minute
 	punchReportGrace                   = 5 * time.Second
 	maxDiagTextLen                     = 160
 )
@@ -25,6 +26,7 @@ type punchAuditRecord struct {
 	CallID            string           `json:"callId"`
 	Protocol          string           `json:"proto"`
 	Outcome           string           `json:"outcome"`
+	WinPath           string           `json:"winPath,omitempty"`
 	Reason            string           `json:"reason,omitempty"`
 	Detail            string           `json:"detail,omitempty"`
 	Stage             *int             `json:"stage,omitempty"`
@@ -34,6 +36,50 @@ type punchAuditRecord struct {
 	SamePublicSlash24 *bool            `json:"same24,omitempty"`
 	Client            punchPeerSummary `json:"client"`
 	Host              punchPeerSummary `json:"host"`
+}
+
+type punchOutcomeCounts struct {
+	OK        int `json:"ok,omitempty"`
+	Failed    int `json:"failed,omitempty"`
+	Cancelled int `json:"cancelled,omitempty"`
+	Expired   int `json:"expired,omitempty"`
+	Other     int `json:"other,omitempty"`
+}
+
+type punchStatsSummary struct {
+	Timestamp            string                         `json:"ts"`
+	WindowStart          string                         `json:"windowStart"`
+	WindowSec            int64                          `json:"windowSec"`
+	Total                int                            `json:"total"`
+	OK                   int                            `json:"ok"`
+	Failed               int                            `json:"failed"`
+	Cancelled            int                            `json:"cancelled"`
+	HostNeverJoined      int                            `json:"hostNeverJoined"`
+	V3ExpiredNoReport    int                            `json:"v3ExpiredNoReport"`
+	V2CompletedOrExpired int                            `json:"v2CompletedOrExpired"`
+	Other                int                            `json:"other"`
+	ByProto              map[string]*punchOutcomeCounts `json:"byProto,omitempty"`
+	ByNatPair            map[string]*punchOutcomeCounts `json:"byNatPair,omitempty"`
+	ByWinPath            map[string]int                 `json:"byWinPath,omitempty"`
+	ByStageOK            map[string]int                 `json:"byStageOk,omitempty"`
+	ByStageFail          map[string]int                 `json:"byStageFail,omitempty"`
+}
+
+type punchStatsBucket struct {
+	windowStart          time.Time
+	total                int
+	ok                   int
+	failed               int
+	cancelled            int
+	hostNeverJoined      int
+	v3ExpiredNoReport    int
+	v2CompletedOrExpired int
+	other                int
+	byProto              map[string]*punchOutcomeCounts
+	byNatPair            map[string]*punchOutcomeCounts
+	byWinPath            map[string]int
+	byStageOK            map[string]int
+	byStageFail          map[string]int
 }
 
 type punchPeerSummary struct {
@@ -102,27 +148,51 @@ type punchCallDiag struct {
 }
 
 type punchAuditLogger struct {
-	mu            sync.Mutex
-	path          string
-	fullIP        bool
-	maxBytes      int64
-	retentionDays int
-	lastPruneDay  string
-	now           func() time.Time
-	emitStdLog    func(line string)
+	mu                sync.Mutex
+	path              string
+	statsPath         string
+	statsInterval     time.Duration
+	stats             *punchStatsBucket
+	lastStatsPruneDay string
+	fullIP            bool
+	maxBytes          int64
+	retentionDays     int
+	lastPruneDay      string
+	now               func() time.Time
+	emitStdLog        func(line string)
+	emitStatsLog      func(line string)
 }
 
 var defaultPunchLogger = newPunchAuditLoggerFromEnv()
 
 func newPunchAuditLoggerFromEnv() *punchAuditLogger {
 	fullIPRaw := strings.TrimSpace(strings.ToLower(os.Getenv("PIULINK_PUNCH_LOG_FULL_IP")))
+	auditPath := strings.TrimSpace(os.Getenv("PIULINK_PUNCH_LOG_PATH"))
+	statsPath := strings.TrimSpace(os.Getenv("PIULINK_PUNCH_STATS_PATH"))
+	if statsPath == "" && auditPath != "" {
+		statsPath = deriveStatsPath(auditPath)
+	}
 	return &punchAuditLogger{
-		path:          strings.TrimSpace(os.Getenv("PIULINK_PUNCH_LOG_PATH")),
+		path:          auditPath,
+		statsPath:     statsPath,
+		statsInterval: defaultPunchStatsInterval,
 		fullIP:        fullIPRaw == "1" || fullIPRaw == "true",
 		maxBytes:      defaultPunchLogMaxBytes,
 		retentionDays: defaultPunchLogRetentionDays,
 		now:           time.Now,
 	}
+}
+
+func deriveStatsPath(auditPath string) string {
+	dir, _, ext := splitLogBase(auditPath)
+	if ext == "" {
+		ext = ".jsonl"
+	}
+	name := "punch-stats" + ext
+	if dir == "" || dir == "." {
+		return name
+	}
+	return filepath.Join(dir, name)
 }
 
 func (l *punchAuditLogger) useFullIP() bool {
@@ -146,17 +216,32 @@ func shouldDropAuditRecord(rec punchAuditRecord) bool {
 }
 
 func (l *punchAuditLogger) emit(rec punchAuditRecord) {
-	if l == nil || shouldDropAuditRecord(rec) {
+	if l == nil {
+		return
+	}
+
+	l.mu.Lock()
+	nowFn := l.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC()
+	l.recordStatsLocked(rec, now)
+	if l.shouldFlushStatsLocked(now) {
+		l.flushStatsLocked(now)
+	}
+	if shouldDropAuditRecord(rec) {
+		l.mu.Unlock()
 		return
 	}
 	encoded, err := json.Marshal(rec)
 	if err != nil {
+		l.mu.Unlock()
 		log.Printf("punch_audit marshal error: %v", err)
 		return
 	}
 	line := string(encoded)
 
-	l.mu.Lock()
 	stdLog := l.emitStdLog
 	path := l.path
 	maxBytes := l.maxBytes
@@ -167,11 +252,6 @@ func (l *punchAuditLogger) emit(rec punchAuditRecord) {
 	if retention <= 0 {
 		retention = defaultPunchLogRetentionDays
 	}
-	nowFn := l.now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-	now := nowFn().UTC()
 	if stdLog != nil {
 		stdLog(line)
 	} else {
@@ -189,6 +269,210 @@ func (l *punchAuditLogger) emit(rec punchAuditRecord) {
 		}
 	}
 	l.mu.Unlock()
+}
+
+func (l *punchAuditLogger) maybeFlushStats(now time.Time) {
+	if l == nil {
+		return
+	}
+	now = now.UTC()
+	l.mu.Lock()
+	if l.shouldFlushStatsLocked(now) {
+		l.flushStatsLocked(now)
+	}
+	l.mu.Unlock()
+}
+
+func (l *punchAuditLogger) flushStats(now time.Time) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.flushStatsLocked(now.UTC())
+	l.mu.Unlock()
+}
+
+func (l *punchAuditLogger) effectiveStatsIntervalLocked() time.Duration {
+	if l.statsInterval > 0 {
+		return l.statsInterval
+	}
+	return defaultPunchStatsInterval
+}
+
+func (l *punchAuditLogger) effectiveStatsPathLocked() string {
+	if l.statsPath != "" {
+		return l.statsPath
+	}
+	if l.path != "" {
+		return deriveStatsPath(l.path)
+	}
+	return ""
+}
+
+func (l *punchAuditLogger) shouldFlushStatsLocked(now time.Time) bool {
+	if l.stats == nil || l.stats.total == 0 {
+		return false
+	}
+	if now.Format("2006-01-02") != l.stats.windowStart.Format("2006-01-02") {
+		return true
+	}
+	return now.Sub(l.stats.windowStart) >= l.effectiveStatsIntervalLocked()
+}
+
+func addOutcomeCount(m map[string]*punchOutcomeCounts, key string, rec punchAuditRecord) {
+	c := m[key]
+	if c == nil {
+		c = &punchOutcomeCounts{}
+		m[key] = c
+	}
+	switch {
+	case isSuccessOutcome(rec.Outcome):
+		c.OK++
+	case isCancelledOutcome(rec.Outcome):
+		c.Cancelled++
+	case rec.Outcome == "failed":
+		c.Failed++
+	case rec.Outcome == "v3_expired_no_report" || rec.Outcome == "v2_completed_or_expired" || rec.Outcome == "host_never_joined":
+		c.Expired++
+	default:
+		c.Other++
+	}
+}
+
+func (l *punchAuditLogger) recordStatsLocked(rec punchAuditRecord, now time.Time) {
+	if l.stats != nil && l.stats.total > 0 && now.Format("2006-01-02") != l.stats.windowStart.Format("2006-01-02") {
+		l.flushStatsLocked(now)
+	}
+	if l.stats == nil {
+		l.stats = &punchStatsBucket{
+			windowStart: now,
+			byProto:     map[string]*punchOutcomeCounts{},
+			byNatPair:   map[string]*punchOutcomeCounts{},
+			byWinPath:   map[string]int{},
+			byStageOK:   map[string]int{},
+			byStageFail: map[string]int{},
+		}
+	}
+	b := l.stats
+	b.total++
+	switch {
+	case isSuccessOutcome(rec.Outcome):
+		b.ok++
+		if rec.WinPath != "" {
+			b.byWinPath[rec.WinPath]++
+		}
+		if rec.Stage != nil {
+			b.byStageOK[stageKey(*rec.Stage)]++
+		}
+	case isCancelledOutcome(rec.Outcome):
+		b.cancelled++
+	case rec.Outcome == "failed":
+		b.failed++
+		if rec.Stage != nil {
+			b.byStageFail[stageKey(*rec.Stage)]++
+		}
+	case rec.Outcome == "host_never_joined":
+		b.hostNeverJoined++
+	case rec.Outcome == "v3_expired_no_report":
+		b.v3ExpiredNoReport++
+	case rec.Outcome == "v2_completed_or_expired":
+		b.v2CompletedOrExpired++
+	default:
+		b.other++
+	}
+
+	protoKey := rec.Protocol
+	if protoKey == "" {
+		protoKey = "none"
+	}
+	addOutcomeCount(b.byProto, protoKey, rec)
+
+	cNat := rec.Client.NatKind
+	if cNat == "" {
+		cNat = "unknown"
+	}
+	hNat := rec.Host.NatKind
+	if hNat == "" {
+		hNat = "unknown"
+	}
+	addOutcomeCount(b.byNatPair, cNat+"->"+hNat, rec)
+}
+
+func stageKey(stage int) string {
+	switch stage {
+	case 0:
+		return "0"
+	case 1:
+		return "1"
+	case 2:
+		return "2"
+	case 3:
+		return "3"
+	default:
+		return "other"
+	}
+}
+
+func (l *punchAuditLogger) flushStatsLocked(now time.Time) {
+	if l.stats == nil || l.stats.total == 0 {
+		return
+	}
+	b := l.stats
+	l.stats = nil
+
+	windowSec := int64(now.Sub(b.windowStart).Seconds())
+	if windowSec < 0 {
+		windowSec = 0
+	}
+	summary := punchStatsSummary{
+		Timestamp:            now.Format(time.RFC3339),
+		WindowStart:          b.windowStart.Format(time.RFC3339),
+		WindowSec:            windowSec,
+		Total:                b.total,
+		OK:                   b.ok,
+		Failed:               b.failed,
+		Cancelled:            b.cancelled,
+		HostNeverJoined:      b.hostNeverJoined,
+		V3ExpiredNoReport:    b.v3ExpiredNoReport,
+		V2CompletedOrExpired: b.v2CompletedOrExpired,
+		Other:                b.other,
+		ByProto:              b.byProto,
+		ByNatPair:            b.byNatPair,
+		ByWinPath:            b.byWinPath,
+		ByStageOK:            b.byStageOK,
+		ByStageFail:          b.byStageFail,
+	}
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		log.Printf("punch_stats marshal error: %v", err)
+		return
+	}
+	line := string(encoded)
+	if l.emitStatsLog != nil {
+		l.emitStatsLog(line)
+	}
+	statsPath := l.effectiveStatsPathLocked()
+	if statsPath == "" {
+		return
+	}
+	maxBytes := l.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultPunchLogMaxBytes
+	}
+	retention := l.retentionDays
+	if retention <= 0 {
+		retention = defaultPunchLogRetentionDays
+	}
+	// Write under the windowStart date so a midnight rollover closes out the prior day's file cleanly.
+	dailyPath := dailyLogPath(statsPath, b.windowStart)
+	if err := appendJSONLWithRotation(dailyPath, append(encoded, '\n'), maxBytes); err != nil {
+		log.Printf("punch_stats file write error (%s): %v", dailyPath, err)
+	}
+	today := now.Format("2006-01-02")
+	if l.lastStatsPruneDay != today {
+		l.lastStatsPruneDay = today
+		pruneOldDailyLogs(statsPath, now, retention)
+	}
 }
 
 func splitLogBase(basePath string) (dir, stem, ext string) {
@@ -752,6 +1036,7 @@ func (c *call) buildAuditRecord(now time.Time, _ string, fullIP bool) punchAudit
 		}
 		if primary != nil {
 			rec.Outcome = primary.Outcome
+			rec.WinPath = primary.WinPath
 			rec.Reason = primary.FailReason
 			rec.Detail = primary.FailDetail
 			rec.Stage = primary.Stage
@@ -762,6 +1047,9 @@ func (c *call) buildAuditRecord(now time.Time, _ string, fullIP bool) punchAudit
 		if secondary != nil {
 			if rec.Outcome == "" {
 				rec.Outcome = secondary.Outcome
+			}
+			if rec.WinPath == "" {
+				rec.WinPath = secondary.WinPath
 			}
 			if rec.Reason == "" {
 				rec.Reason = secondary.FailReason
