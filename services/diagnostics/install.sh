@@ -44,11 +44,15 @@ systemctl daemon-reload
 systemctl start piulink-diagnostics.socket
 systemctl restart piulink-diagnostics.service
 check=$(curl -sS -o /dev/null -w '%{http_code}' --unix-socket /run/piulink-diagnostics.sock http://localhost/piulink/v1/diagnostics)
-test "$check" = 405
+case "$check" in
+    401|405) ;;
+    *) echo "Unexpected status from diagnostics socket: $check" >&2; exit 1 ;;
+esac
 systemctl reload caddy
 url=https://atipiu.org:8443/piulink
 resolve=atipiu.org:8443:127.0.0.1
-test "$(curl --resolve "$resolve" -sS -o /dev/null -w '%{http_code}' "$url/v1/diagnostics")" = 405
+caddy_check=$(curl --resolve "$resolve" -sS -o /dev/null -w '%{http_code}' "$url/v1/diagnostics")
+test "$caddy_check" = "$check"
 curl --resolve "$resolve" -fsS "$url/web.js" | grep 'piulink-diagnostic-events' >/dev/null
 curl --resolve "$resolve" -fsS "$url/join" >/dev/null
 systemctl enable piulink-diagnostics.socket piulink-diagnostics.service

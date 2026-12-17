@@ -40,7 +40,7 @@ pub const FORBIDDEN_LEGACY_ARTIFACTS: &[&str] = &[
 ];
 
 pub const DEB_DEPENDS: &str = "libc6";
-pub const DEB_RECOMMENDS: &str = "libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, libavcodec62 | libavcodec61 | libavcodec60 | libavcodec-extra, libpipewire-0.3-0t64 | libpipewire-0.3-0, libpulse0, libx11-6, libxtst6, libva2, fonts-noto-cjk | fonts-wqy-microhei";
+pub const DEB_RECOMMENDS: &str = "libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, libavcodec62 | libavcodec61 | libavcodec60 | libavcodec-extra, libpipewire-0.3-0t64 | libpipewire-0.3-0, libpulse0, pulseaudio-utils, libx11-6, libxtst6, libva2, fonts-noto-cjk | fonts-wqy-microhei";
 
 pub const FALLBACK_COPYRIGHT: &str = "\
 PiuLink Integrated Suite for Linux (Pure Rust)\n\

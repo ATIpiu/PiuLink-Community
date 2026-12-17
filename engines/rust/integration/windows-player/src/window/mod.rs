@@ -255,6 +255,18 @@ pub fn run() -> io::Result<()> {
             operation: 0,
             value: 0,
         });
+        if state.controls.host_screen_off.load(Ordering::Acquire) {
+            let _ = state.input.send(Input::Extension {
+                operation: 6,
+                value: 1,
+            });
+        }
+        if state.controls.lock_on_disconnect.load(Ordering::Acquire) {
+            let _ = state.input.send(Input::Extension {
+                operation: 7,
+                value: 1,
+            });
+        }
         state.sync_remote_cursor();
         let worker = thread::spawn(move || {
             let result = config

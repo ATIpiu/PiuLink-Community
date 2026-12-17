@@ -925,3 +925,40 @@ pub(super) fn send_device_access_tls_proof(
     read_framed_json(&mut tls).unwrap()
 }
 
+#[test]
+fn companion_hot_reloads_stream_host_cert_when_created_after_startup() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-comp-hot-reload-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let initial = HostTlsIdentity::load_or_create(&dir).unwrap();
+    let authority = Arc::new(Mutex::new(
+        DeviceAccessAuthority::open(dir.join("device-access.json")).unwrap(),
+    ));
+    let ctx = CompanionContext::new(&initial.spki_fingerprint_sha256_upper)
+        .with_identity_dir(&dir)
+        .with_authority(authority.clone())
+        .with_tls_identity(&initial);
+
+    let (_, fp_before) = ctx.live_tls_and_fingerprint();
+    assert_eq!(fp_before, initial.spki_fingerprint_sha256_upper);
+
+    // Simulate piulink-stream-host generating host.pem / host-key.pem 1s after PiuLink.Host started.
+    let stream_cert = HostTlsIdentity::generate().unwrap();
+    std::fs::write(dir.join("host.pem"), &stream_cert.cert_pem).unwrap();
+    std::fs::write(dir.join("host-key.pem"), &stream_cert.key_pem).unwrap();
+
+    let (cfg_after, fp_after) = ctx.live_tls_and_fingerprint();
+    assert!(cfg_after.is_some());
+    assert_eq!(fp_after, stream_cert.spki_fingerprint_sha256_upper);
+    assert_ne!(fp_after, fp_before);
+    assert_eq!(
+        authority.lock().unwrap().host_fingerprint(),
+        stream_cert.spki_fingerprint_sha256_upper
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+

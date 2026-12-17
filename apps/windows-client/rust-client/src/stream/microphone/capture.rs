@@ -4,12 +4,12 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use windows::{
-    core::Interface,
+    core::{Interface, HSTRING},
     Win32::{
         Media::Audio::{
             eCapture, eCommunications, eConsole, AudioCategory_Communications,
             AudioClientProperties, Endpoints::IAudioEndpointVolume, IAudioCaptureClient,
-            IAudioClient, IAudioClient2, IMMDeviceEnumerator, MMDeviceEnumerator,
+            IAudioClient, IAudioClient2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
             AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
             AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
             AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
@@ -44,8 +44,31 @@ pub(super) struct Source {
     capacity: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointCandidate<'a> {
+    Device(&'a str),
+    Communications,
+    Console,
+}
+
+#[derive(Debug)]
+enum OpenError {
+    Muted,
+    Windows(#[allow(dead_code)] windows::core::Error),
+}
+
+impl From<windows::core::Error> for OpenError {
+    fn from(err: windows::core::Error) -> Self {
+        Self::Windows(err)
+    }
+}
+
 impl Source {
     pub(super) fn open() -> Result<Self, Failure> {
+        Self::open_device(None)
+    }
+
+    pub(super) fn open_device(selected_device: Option<&str>) -> Result<Self, Failure> {
         let format = WAVEFORMATEX {
             wFormatTag: 1,
             nChannels: 1,
@@ -58,40 +81,12 @@ impl Source {
         unsafe {
             let endpoints: IMMDeviceEnumerator =
                 local(CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL))?;
-            let endpoint = local(
-                endpoints
-                    .GetDefaultAudioEndpoint(eCapture, eCommunications)
-                    .or_else(|_| endpoints.GetDefaultAudioEndpoint(eCapture, eConsole)),
-            )?;
-            let volume = endpoint
-                .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
-                .ok();
-            require_unmuted(volume.as_ref())?;
-            let client: IAudioClient = local(endpoint.Activate(CLSCTX_ALL, None))?;
-            if let Ok(communications) = client.cast::<IAudioClient2>() {
-                let properties = AudioClientProperties {
-                    cbSize: size_of::<AudioClientProperties>() as u32,
-                    eCategory: AudioCategory_Communications,
-                    ..Default::default()
-                };
-                let _ = communications.SetClientProperties(&properties);
-            }
-            local(client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                1_000_000,
-                0,
-                &format,
-                None,
-            ))?;
-            let capacity = local(client.GetBufferSize())?;
-            let capture = local(client.GetService())?;
-            local(client.Start())?;
-            Ok(Self {
-                client,
-                capture,
-                capacity,
-            })
+            open_with_candidates(
+                selected_device,
+                |candidate| open_candidate(&endpoints, candidate, &format),
+                |_| Failure::LocalCapture,
+                |_| Failure::SelectedLocalCapture,
+            )
         }
     }
 
@@ -152,10 +147,81 @@ impl Drop for Source {
     }
 }
 
-fn require_unmuted(volume: Option<&IAudioEndpointVolume>) -> Result<(), Failure> {
+fn open_with_candidates<T, E>(
+    selected_device: Option<&str>,
+    mut try_open: impl FnMut(EndpointCandidate<'_>) -> Result<T, E>,
+    map_default_err: impl FnOnce(E) -> Failure,
+    map_selected_err: impl FnOnce(E) -> Failure,
+) -> Result<T, Failure> {
+    if let Some(device_id) = selected_device.map(str::trim).filter(|id| !id.is_empty()) {
+        // Never silently switch to another physical mic when the user picked a specific one.
+        return try_open(EndpointCandidate::Device(device_id)).map_err(map_selected_err);
+    }
+
+    match try_open(EndpointCandidate::Communications) {
+        Ok(source) => Ok(source),
+        Err(primary_err) => match try_open(EndpointCandidate::Console) {
+            Ok(source) => Ok(source),
+            // Preserve the primary eCommunications error when both default roles fail.
+            Err(_) => Err(map_default_err(primary_err)),
+        },
+    }
+}
+
+unsafe fn open_candidate(
+    endpoints: &IMMDeviceEnumerator,
+    candidate: EndpointCandidate<'_>,
+    format: &WAVEFORMATEX,
+) -> Result<Source, OpenError> {
+    let endpoint = match candidate {
+        EndpointCandidate::Device(device_id) => endpoints.GetDevice(&HSTRING::from(device_id))?,
+        EndpointCandidate::Communications => {
+            endpoints.GetDefaultAudioEndpoint(eCapture, eCommunications)?
+        }
+        EndpointCandidate::Console => endpoints.GetDefaultAudioEndpoint(eCapture, eConsole)?,
+    };
+    open_endpoint(&endpoint, format)
+}
+
+unsafe fn open_endpoint(
+    endpoint: &IMMDevice,
+    format: &WAVEFORMATEX,
+) -> Result<Source, OpenError> {
+    let volume = endpoint
+        .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+        .ok();
+    require_unmuted(volume.as_ref())?;
+    let client: IAudioClient = endpoint.Activate(CLSCTX_ALL, None)?;
+    if let Ok(communications) = client.cast::<IAudioClient2>() {
+        let properties = AudioClientProperties {
+            cbSize: size_of::<AudioClientProperties>() as u32,
+            eCategory: AudioCategory_Communications,
+            ..Default::default()
+        };
+        let _ = communications.SetClientProperties(&properties);
+    }
+    client.Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        1_000_000,
+        0,
+        format,
+        None,
+    )?;
+    let capacity = client.GetBufferSize()?;
+    let capture = client.GetService()?;
+    client.Start()?;
+    Ok(Source {
+        client,
+        capture,
+        capacity,
+    })
+}
+
+fn require_unmuted(volume: Option<&IAudioEndpointVolume>) -> Result<(), OpenError> {
     if let Some(volume) = volume {
-        if unsafe { local(volume.GetMute())? }.as_bool() {
-            return Err(Failure::LocalCapture);
+        if unsafe { volume.GetMute()? }.as_bool() {
+            return Err(OpenError::Muted);
         }
     }
     Ok(())
@@ -163,4 +229,110 @@ fn require_unmuted(volume: Option<&IAudioEndpointVolume>) -> Result<(), Failure>
 
 fn local<T>(result: windows::core::Result<T>) -> Result<T, Failure> {
     result.map_err(|_| Failure::LocalCapture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_selection_uses_communications_without_touching_console_when_it_succeeds() {
+        let mut tried = Vec::new();
+        let result = open_with_candidates(
+            None,
+            |candidate| {
+                tried.push(format!("{candidate:?}"));
+                match candidate {
+                    EndpointCandidate::Communications => Ok("comm-client"),
+                    _ => Err("unexpected"),
+                }
+            },
+            |_| Failure::LocalCapture,
+            |_| Failure::SelectedLocalCapture,
+        );
+        assert_eq!(result, Ok("comm-client"));
+        assert_eq!(tried, vec!["Communications"]);
+    }
+
+    #[test]
+    fn default_selection_falls_back_to_console_when_communications_init_fails() {
+        let mut tried = Vec::new();
+        let result = open_with_candidates(
+            None,
+            |candidate| {
+                tried.push(format!("{candidate:?}"));
+                match candidate {
+                    EndpointCandidate::Communications => Err("activate-or-init-failed"),
+                    EndpointCandidate::Console => Ok("console-client"),
+                    EndpointCandidate::Device(_) => Err("unexpected"),
+                }
+            },
+            |_| Failure::LocalCapture,
+            |_| Failure::SelectedLocalCapture,
+        );
+        assert_eq!(result, Ok("console-client"));
+        assert_eq!(tried, vec!["Communications", "Console"]);
+    }
+
+    #[test]
+    fn default_selection_preserves_primary_error_when_both_default_roles_fail() {
+        let mut tried = Vec::new();
+        let mut captured_primary = None;
+        let result: Result<&str, Failure> = open_with_candidates(
+            None,
+            |candidate| {
+                tried.push(format!("{candidate:?}"));
+                match candidate {
+                    EndpointCandidate::Communications => Err("primary-comm-error"),
+                    EndpointCandidate::Console => Err("secondary-console-error"),
+                    EndpointCandidate::Device(_) => Err("unexpected"),
+                }
+            },
+            |err| {
+                captured_primary = Some(err);
+                Failure::LocalCapture
+            },
+            |_| Failure::SelectedLocalCapture,
+        );
+        assert_eq!(result, Err(Failure::LocalCapture));
+        assert_eq!(captured_primary, Some("primary-comm-error"));
+        assert_eq!(tried, vec!["Communications", "Console"]);
+    }
+
+    #[test]
+    fn explicit_device_selection_does_not_silently_fallback_on_failure() {
+        let mut tried = Vec::new();
+        let result: Result<&str, Failure> = open_with_candidates(
+            Some("mic-usb-1"),
+            |candidate| {
+                tried.push(format!("{candidate:?}"));
+                Err("device-init-failed")
+            },
+            |_| Failure::LocalCapture,
+            |_| Failure::SelectedLocalCapture,
+        );
+        assert_eq!(result, Err(Failure::SelectedLocalCapture));
+        assert_eq!(tried, vec!["Device(\"mic-usb-1\")"]);
+        assert!(Failure::SelectedLocalCapture.message().contains("改选其他麦克风"));
+    }
+
+    #[test]
+    fn blank_selected_device_is_treated_as_default_selection() {
+        let mut tried = Vec::new();
+        let result = open_with_candidates(
+            Some("   "),
+            |candidate| {
+                tried.push(format!("{candidate:?}"));
+                match candidate {
+                    EndpointCandidate::Communications => Err("comm-failed"),
+                    EndpointCandidate::Console => Ok("console-client"),
+                    EndpointCandidate::Device(_) => Err("unexpected"),
+                }
+            },
+            |_| Failure::LocalCapture,
+            |_| Failure::SelectedLocalCapture,
+        );
+        assert_eq!(result, Ok("console-client"));
+        assert_eq!(tried, vec!["Communications", "Console"]);
+    }
 }

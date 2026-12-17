@@ -154,6 +154,14 @@ impl XdgPaths {
         self.data_dir.join("host-key.pem")
     }
 
+    pub fn stream_host_cert_file(&self) -> PathBuf {
+        self.sunshine_dir.join("host.pem")
+    }
+
+    pub fn stream_host_key_file(&self) -> PathBuf {
+        self.sunshine_dir.join("host-key.pem")
+    }
+
     pub fn sunshine_conf_file(&self) -> PathBuf {
         self.sunshine_dir.join("sunshine.conf")
     }
@@ -444,18 +452,37 @@ pub fn compute_cert_sha256_fingerprint(cert_der: &[u8]) -> String {
     encode_upper_hex(&digest)
 }
 
-/// Generates a fresh self-signed X.509 host certificate + private key and computes
+/// Generates a fresh self-signed RSA-2048 X.509 host certificate + private key and computes
 /// its canonical SPKI SHA-256 fingerprint.
+///
+/// Using RSA-2048 ensures the same identity can be shared across:
+/// - TCP `48011` Companion/Device Access TLS + Marker `0x02` fingerprint
+/// - TCP `48984` `piulink-stream-host` (`sunshine_dir/host.pem` / `host-key.pem`)
+/// - P2P Direct Invite offer unwrapping (`RsaPrivateKey`) and `hostKey`
 pub fn generate_host_tls_identity() -> Result<HostTlsIdentity> {
-    let certified = rcgen::generate_simple_self_signed(vec![
+    use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+    use rsa::RsaPrivateKey;
+
+    let mut rng = rand::thread_rng();
+    let private_key =
+        RsaPrivateKey::new(&mut rng, 2048).context("generate RSA-2048 host TLS key")?;
+    let key_pem = private_key
+        .to_pkcs8_pem(LineEnding::LF)
+        .context("encode host RSA private key as PKCS#8 PEM")?
+        .to_string();
+    let rcgen_key =
+        rcgen::KeyPair::from_pem(&key_pem).context("load host RSA private key into rcgen")?;
+    let params = rcgen::CertificateParams::new(vec![
         "localhost".to_string(),
         "piulink-linux-host".to_string(),
         "127.0.0.1".to_string(),
     ])
-    .context("generate self-signed host X.509 certificate")?;
-    let cert_der = certified.cert.der().to_vec();
-    let cert_pem = certified.cert.pem();
-    let key_pem = certified.signing_key.serialize_pem();
+    .context("prepare host X.509 certificate params")?;
+    let cert = params
+        .self_signed(&rcgen_key)
+        .context("generate self-signed host X.509 certificate")?;
+    let cert_der = cert.der().to_vec();
+    let cert_pem = cert.pem();
     let fingerprint = compute_spki_sha256_fingerprint(&cert_der)?;
     Ok(HostTlsIdentity {
         cert_pem,
@@ -465,7 +492,7 @@ pub fn generate_host_tls_identity() -> Result<HostTlsIdentity> {
     })
 }
 
-fn try_load_host_tls_identity(cert_path: &Path, key_path: &Path) -> Result<HostTlsIdentity> {
+pub fn try_load_host_tls_identity(cert_path: &Path, key_path: &Path) -> Result<HostTlsIdentity> {
     let cert_pem = fs::read_to_string(cert_path)
         .with_context(|| format!("read host cert PEM from {}", cert_path.display()))?;
     let key_pem = fs::read_to_string(key_path)
@@ -504,18 +531,27 @@ fn try_load_host_tls_identity(cert_path: &Path, key_path: &Path) -> Result<HostT
 }
 
 /// Loads the persisted self-signed Host X.509 cert + private key from `paths`,
-/// or generates and atomically persists them (`0600` on Unix) if missing/corrupt.
+/// preferring `paths.stream_host_cert_file()` (`sunshine_dir/host.pem`) /
+/// `paths.stream_host_key_file()` (`sunshine_dir/host-key.pem`) so TCP 48011,
+/// TCP 48984 (`piulink-stream-host`), and Direct Invite always share one identity.
+///
+/// If missing or invalid, generates a fresh RSA-2048 identity and atomically
+/// persists it (`0600` on Unix) to `sunshine_dir/host.pem` + `host-key.pem`
+/// (and mirrors it to `host-cert.pem` + `host-key.pem` in `data_dir`).
 pub fn load_or_create_host_tls_identity(paths: &XdgPaths) -> Result<HostTlsIdentity> {
-    let cert_path = paths.host_cert_file();
-    let key_path = paths.host_key_file();
-    if cert_path.exists() && key_path.exists() {
-        if let Ok(identity) = try_load_host_tls_identity(&cert_path, &key_path) {
+    let stream_cert_path = paths.stream_host_cert_file();
+    let stream_key_path = paths.stream_host_key_file();
+    if stream_cert_path.exists() && stream_key_path.exists() {
+        if let Ok(identity) = try_load_host_tls_identity(&stream_cert_path, &stream_key_path) {
             return Ok(identity);
         }
     }
     let identity = generate_host_tls_identity()?;
-    write_atomic_private(&cert_path, identity.cert_pem.as_bytes())?;
-    write_atomic_private(&key_path, identity.key_pem.as_bytes())?;
+    // Persist into sunshine_dir first so piulink-stream-host loads the exact same cert on startup.
+    let _ = write_atomic_private(&stream_cert_path, identity.cert_pem.as_bytes());
+    let _ = write_atomic_private(&stream_key_path, identity.key_pem.as_bytes());
+    write_atomic_private(&paths.host_cert_file(), identity.cert_pem.as_bytes())?;
+    write_atomic_private(&paths.host_key_file(), identity.key_pem.as_bytes())?;
     Ok(identity)
 }
 
@@ -575,6 +611,18 @@ impl HostStateStore {
         }
         if data.host_fingerprint != tls_identity.fingerprint {
             data.host_fingerprint = tls_identity.fingerprint.clone();
+            if data.invite.enabled {
+                if let Some(ref owner_token) = data.invite.owner_token {
+                    if let Ok(link) = crate::invite::format_invite_link_with_host_key(
+                        &data.host_id,
+                        owner_token,
+                        &data.invite.service_url,
+                        &data.host_fingerprint,
+                    ) {
+                        data.invite.last_link = Some(link);
+                    }
+                }
+            }
             needs_save = true;
         }
         if data.access_password_sha256.is_none() {
@@ -730,30 +778,8 @@ impl HostStateStore {
             }
             *existing = device;
         } else {
-            let trimmed = device.name.trim();
-            let is_generic = trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("remote device")
-                || trimmed.eq_ignore_ascii_case("piulink")
-                || trimmed.eq_ignore_ascii_case("unknown")
-                || trimmed == "未知设备";
-            if !is_generic {
-                let superseded: Vec<String> = self
-                    .data
-                    .devices
-                    .iter()
-                    .filter(|d| d.name.trim().eq_ignore_ascii_case(trimmed))
-                    .map(|d| d.fingerprint.clone())
-                    .collect();
-                self.data
-                    .devices
-                    .retain(|d| !d.name.trim().eq_ignore_ascii_case(trimmed));
-                for fp in superseded {
-                    let _ = remove_sunshine_paired_cert(
-                        &self.paths.sunshine_dir.join("state.json"),
-                        &fp,
-                    );
-                }
-            }
+            // Never revoke an existing paired device merely because a new client
+            // advertises the same human-readable device name.
             self.data.devices.push(device);
         }
         self.save()?;
@@ -961,9 +987,9 @@ mod tests {
         let id1 = generate_host_tls_identity().unwrap();
         let id2 = generate_host_tls_identity().unwrap();
 
-        // Write mismatched cert (from id1) + key (from id2).
-        write_atomic_private(&paths.host_cert_file(), id1.cert_pem.as_bytes()).unwrap();
-        write_atomic_private(&paths.host_key_file(), id2.key_pem.as_bytes()).unwrap();
+        // Write mismatched cert (from id1) + key (from id2) to stream_host paths.
+        write_atomic_private(&paths.stream_host_cert_file(), id1.cert_pem.as_bytes()).unwrap();
+        write_atomic_private(&paths.stream_host_key_file(), id2.key_pem.as_bytes()).unwrap();
 
         let recovered = load_or_create_host_tls_identity(&paths).unwrap();
         assert_ne!(recovered.fingerprint, id1.fingerprint);
@@ -974,9 +1000,15 @@ mod tests {
 
         // Now corrupt the key DER inside valid PEM armor.
         let corrupt_key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
-        write_atomic_private(&paths.host_key_file(), corrupt_key.as_bytes()).unwrap();
+        write_atomic_private(&paths.stream_host_key_file(), corrupt_key.as_bytes()).unwrap();
         let recovered2 = load_or_create_host_tls_identity(&paths).unwrap();
         assert_ne!(recovered2.fingerprint, recovered.fingerprint);
+
+        // If stream_host host.pem/host-key.pem exist and are valid, they take precedence over host-cert.pem.
+        write_atomic_private(&paths.host_cert_file(), id1.cert_pem.as_bytes()).unwrap();
+        write_atomic_private(&paths.host_key_file(), id1.key_pem.as_bytes()).unwrap();
+        let preferred = load_or_create_host_tls_identity(&paths).unwrap();
+        assert_eq!(preferred.fingerprint, recovered2.fingerprint);
 
         let _ = fs::remove_dir_all(&dir);
     }

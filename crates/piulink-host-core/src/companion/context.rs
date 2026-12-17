@@ -11,6 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub(super) struct LiveTlsState {
+    fingerprint: String,
+    tls_config: Option<Arc<ServerConfig>>,
+}
+
 #[derive(Clone)]
 pub struct CompanionContext {
     pub host_fingerprint: String,
@@ -20,6 +25,8 @@ pub struct CompanionContext {
     pub file_transfer: Option<FileTransferManager>,
     pub ssh: Option<SshManager>,
     pub tls_config: Option<Arc<ServerConfig>>,
+    pub(super) identity_dir: Option<std::path::PathBuf>,
+    pub(super) live_tls: Arc<Mutex<LiveTlsState>>,
     pub allow_os_clipboard: bool,
     pub(super) clipboard_reader:
         Option<Arc<dyn Fn() -> anyhow::Result<ClipboardReadOutcome> + Send + Sync>>,
@@ -66,17 +73,24 @@ pub struct CompanionContext {
 
 impl CompanionContext {
     pub fn new(host_fingerprint: impl Into<String>) -> Self {
+        let host_fingerprint = host_fingerprint.into();
         let tls_config = HostTlsIdentity::generate()
             .ok()
             .and_then(|id| id.build_server_config().ok());
+        let live_tls = Arc::new(Mutex::new(LiveTlsState {
+            fingerprint: host_fingerprint.clone(),
+            tls_config: tls_config.clone(),
+        }));
         Self {
-            host_fingerprint: host_fingerprint.into(),
+            host_fingerprint,
             authority: None,
             paired_state_path: None,
             recovery: None,
             file_transfer: None,
             ssh: None,
             tls_config,
+            identity_dir: None,
+            live_tls,
             allow_os_clipboard: false,
             clipboard_reader: None,
             clipboard_writer: None,
@@ -357,9 +371,45 @@ impl CompanionContext {
 
     pub fn with_tls_identity(mut self, identity: &HostTlsIdentity) -> Self {
         if let Ok(cfg) = identity.build_server_config() {
-            self.tls_config = Some(cfg);
+            self.tls_config = Some(cfg.clone());
+            if let Ok(mut live) = self.live_tls.lock() {
+                live.fingerprint = identity.spki_fingerprint_sha256_upper.clone();
+                live.tls_config = Some(cfg);
+            }
         }
         self
+    }
+
+    pub fn with_identity_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.identity_dir = Some(dir.into());
+        self
+    }
+
+    /// Returns the active TLS server config and SPKI fingerprint, hot-reloading
+    /// `host.pem` / `host-key.pem` if `piulink-stream-host` created or rotated it
+    /// after `DisplayCompanionServer` started.
+    pub fn live_tls_and_fingerprint(&self) -> (Option<Arc<ServerConfig>>, String) {
+        let Some(dir) = &self.identity_dir else {
+            return (self.tls_config.clone(), self.host_fingerprint.clone());
+        };
+        if let Some(stream_id) = HostTlsIdentity::load_stream_cert(dir) {
+            let mut live = self.live_tls.lock().unwrap_or_else(|e| e.into_inner());
+            if live.fingerprint != stream_id.spki_fingerprint_sha256_upper || live.tls_config.is_none()
+            {
+                if let Ok(cfg) = stream_id.build_server_config() {
+                    live.fingerprint = stream_id.spki_fingerprint_sha256_upper;
+                    live.tls_config = Some(cfg);
+                    if let Some(authority) = &self.authority {
+                        if let Ok(mut auth) = authority.lock() {
+                            let _ = auth.set_host_fingerprint(&live.fingerprint);
+                        }
+                    }
+                }
+            }
+            return (live.tls_config.clone(), live.fingerprint.clone());
+        }
+        let live = self.live_tls.lock().unwrap_or_else(|e| e.into_inner());
+        (live.tls_config.clone(), live.fingerprint.clone())
     }
 
     pub(super) fn is_paired_in_state_json(&self, fingerprint: &str) -> bool {

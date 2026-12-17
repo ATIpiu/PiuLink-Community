@@ -247,9 +247,11 @@ impl PlaybackHooks for Hooks {
         } else if operation == 6 {
             if value == 2 {
                 self.controls.host_screen_off.store(true, Ordering::Release);
+                super::state::save_host_screen_off(true);
                 stream_bar::push_hot_apply_toast("被控端息屏 · 已开启");
             } else if value == 1 {
                 self.controls.host_screen_off.store(false, Ordering::Release);
+                super::state::save_host_screen_off(false);
                 stream_bar::push_hot_apply_toast("被控端息屏 · 已关闭");
             } else {
                 self.controls.host_screen_off.store(false, Ordering::Release);
@@ -260,11 +262,13 @@ impl PlaybackHooks for Hooks {
                 self.controls
                     .lock_on_disconnect
                     .store(true, Ordering::Release);
+                super::state::save_lock_on_disconnect(true);
                 stream_bar::push_hot_apply_toast("断开后锁定主机 · 已开启");
             } else if value == 1 {
                 self.controls
                     .lock_on_disconnect
                     .store(false, Ordering::Release);
+                super::state::save_lock_on_disconnect(false);
                 stream_bar::push_hot_apply_toast("断开后锁定主机 · 已关闭");
             } else {
                 self.controls

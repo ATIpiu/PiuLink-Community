@@ -43,9 +43,12 @@ impl MacRuntime {
         }
 
         let local_ips = local_rfc1918_ipv4s();
-        if !local_ips.is_empty() {
-            state.host_settings.addresses = local_ips.iter().map(|ip| format!("{ip}:{port}")).collect();
-        }
+        state.host_settings.addresses = if local_ips.is_empty() {
+            vec![format!("127.0.0.1:{port}")]
+        } else {
+            local_ips.iter().map(|ip| format!("{ip}:{port}")).collect()
+        };
+        state.host_settings.auto_start = self.has_auto_start();
 
         // Probe helpers (non-fatal if absent or denied)
         self.probe_helpers(state);
@@ -448,6 +451,12 @@ impl MacRuntime {
         }
         let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         g.logs.join("\n")
+    }
+
+    pub fn has_auto_start(&self) -> bool {
+        home_dir()
+            .join("Library/LaunchAgents/labs.atipiu.piulink.mac.plist")
+            .is_file()
     }
 
     pub fn set_auto_start(&self, enabled: bool) -> Result<(), String> {

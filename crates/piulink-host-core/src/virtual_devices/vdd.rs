@@ -106,6 +106,275 @@ fn set_vdd_enabled_cfgmgr32(instance_id: &str, enabled: bool) -> Result<()> {
     Ok(())
 }
 
+const PNP_EXIT_REBOOT_REQUIRED: i32 = 3010;
+const PNP_EXIT_DEVICE_NOT_CONNECTED: i32 = 1167;
+const PNP_EXIT_NO_MORE_ITEMS: i32 = 259;
+const PNP_EXIT_NOT_FOUND: i32 = 1168;
+
+pub(super) fn should_attempt_1167_recovery(enabled: bool, exit_code: Option<i32>) -> bool {
+    enabled && exit_code == Some(PNP_EXIT_DEVICE_NOT_CONNECTED)
+}
+
+pub(super) fn is_remove_device_ignorable_exit(exit_code: Option<i32>) -> bool {
+    matches!(
+        exit_code,
+        Some(0 | PNP_EXIT_REBOOT_REQUIRED | PNP_EXIT_NO_MORE_ITEMS | PNP_EXIT_NOT_FOUND)
+    )
+}
+
+pub(super) fn recover_vdd_1167_with_ops<FRemove, FReinstall, FResolve, FEnable>(
+    stale_instance_id: &str,
+    mut remove_device: FRemove,
+    mut reinstall_and_scan: FReinstall,
+    mut resolve_instance_id: FResolve,
+    mut enable_device: FEnable,
+) -> Result<String>
+where
+    FRemove: FnMut(&str) -> Result<()>,
+    FReinstall: FnMut() -> Result<()>,
+    FResolve: FnMut() -> Option<String>,
+    FEnable: FnMut(&str) -> Result<()>,
+{
+    remove_device(stale_instance_id)?;
+    reinstall_and_scan()?;
+    let target_instance_id = resolve_instance_id().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Removed phantom virtual display {stale_instance_id}, but no MttVDD device appeared after reinstall and device scan."
+        )
+    })?;
+    if !is_allowed_vdd_instance_id(&target_instance_id) {
+        bail!("Recovered virtual display device ({target_instance_id}) did not match PiuLink's safety allow-list.");
+    }
+    enable_device(&target_instance_id)?;
+    Ok(target_instance_id)
+}
+
+pub(super) fn find_driver_store_vdd_inf_in(repo_dir: &Path, want_arm64: bool) -> Option<PathBuf> {
+    let entries = fs::read_dir(repo_dir).ok()?;
+    let mut preferred = None;
+    let mut fallback = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let dname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !dname.starts_with("mttvdd.inf_") {
+            continue;
+        }
+        let inf_candidate = fs::read_dir(&p).ok().and_then(|files| {
+            files.flatten().find_map(|f| {
+                let fp = f.path();
+                if fp.is_file()
+                    && f.file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case("mttvdd.inf")
+                {
+                    Some(fp)
+                } else {
+                    None
+                }
+            })
+        });
+        let Some(inf_path) = inf_candidate else {
+            continue;
+        };
+        let is_arm_dir = dname.contains("_arm64_");
+        let is_x64_dir = dname.contains("_amd64_") || dname.contains("_x86_");
+        if (want_arm64 && is_arm_dir) || (!want_arm64 && is_x64_dir) {
+            preferred = Some(inf_path);
+            break;
+        }
+        if fallback.is_none() {
+            fallback = Some(inf_path);
+        }
+    }
+    preferred.or(fallback)
+}
+
+#[cfg(windows)]
+fn resolve_pnputil_path() -> PathBuf {
+    let system32 = std::env::var("SystemRoot")
+        .map(|r| PathBuf::from(r).join("System32").join("pnputil.exe"))
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\pnputil.exe"));
+    if system32.is_file() {
+        system32
+    } else {
+        PathBuf::from("pnputil.exe")
+    }
+}
+
+#[cfg(windows)]
+fn find_driver_store_vdd_inf() -> Option<PathBuf> {
+    let repo = std::env::var("SystemRoot")
+        .map(|r| {
+            PathBuf::from(r)
+                .join("System32")
+                .join("DriverStore")
+                .join("FileRepository")
+        })
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\DriverStore\FileRepository"));
+    find_driver_store_vdd_inf_in(&repo, cfg!(target_arch = "aarch64"))
+}
+
+#[cfg(windows)]
+fn find_vdd_recovery_assets() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+    let bundled_inf = find_bundled_vdd_inf();
+    let (winget_inf, devcon, settings) = find_winget_vdd_assets();
+    let inf = bundled_inf
+        .or(winget_inf)
+        .or_else(find_driver_store_vdd_inf);
+    (inf, devcon, settings)
+}
+
+pub(super) fn build_1167_recovery_ps_script(
+    pnputil: &Path,
+    instance_id: &str,
+    inf_path: Option<&Path>,
+    devcon_path: Option<&Path>,
+) -> String {
+    let pnputil_lit = pnputil.to_string_lossy().replace('\'', "''");
+    let inst_lit = instance_id.replace('\'', "''");
+
+    let reinstall_block = match (devcon_path, inf_path) {
+        (Some(devcon), Some(inf)) => {
+            let devcon_lit = devcon.to_string_lossy().replace('\'', "''");
+            let inf_lit = inf.to_string_lossy().replace('\'', "''");
+            format!(
+                "& '{devcon_lit}' install '{inf_lit}' 'Root\\MttVDD' | Out-Null\n\
+                 $instRc = if ($LASTEXITCODE -eq 1) {{ 3010 }} else {{ $LASTEXITCODE }}\n\
+                 if ($instRc -ne 0 -and $instRc -ne 3010) {{ exit $instRc }}\n"
+            )
+        }
+        (None, Some(inf)) => {
+            let inf_lit = inf.to_string_lossy().replace('\'', "''");
+            format!(
+                "& '{pnputil_lit}' /add-driver '{inf_lit}' /install | Out-Null\n\
+                 $instRc = $LASTEXITCODE\n\
+                 if ($instRc -ne 0 -and $instRc -ne 259 -and $instRc -ne 3010) {{ exit $instRc }}\n"
+            )
+        }
+        _ => String::new(),
+    };
+
+    format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         & '{pnputil_lit}' /remove-device '{inst_lit}' | Out-Null\n\
+         $rmRc = $LASTEXITCODE\n\
+         if ($rmRc -ne 0 -and $rmRc -ne 3010 -and $rmRc -ne 259 -and $rmRc -ne 1168) {{ exit $rmRc }}\n\
+         {reinstall_block}\
+         & '{pnputil_lit}' /scan-devices | Out-Null\n\
+         $targetId = '{inst_lit}'\n\
+         $enumPath = 'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\ROOT\\DISPLAY'\n\
+         if (Test-Path $enumPath) {{\n\
+             foreach ($k in Get-ChildItem -Path $enumPath -ErrorAction SilentlyContinue) {{\n\
+                 $hw = (Get-ItemProperty -Path $k.PSPath -Name HardwareID -ErrorAction SilentlyContinue).HardwareID\n\
+                 if (($hw -join ' ') -match 'MttVDD') {{\n\
+                     $targetId = 'ROOT\\DISPLAY\\' + $k.PSChildName\n\
+                     break\n\
+                 }}\n\
+             }}\n\
+         }}\n\
+         & '{pnputil_lit}' /enable-device $targetId | Out-Null\n\
+         $enRc = $LASTEXITCODE\n\
+         if ($enRc -eq 3010) {{ exit 0 }}\n\
+         exit $enRc"
+    )
+}
+
+#[cfg(windows)]
+fn recover_vdd_1167_direct(pnputil: &Path, stale_instance_id: &str) -> Result<String> {
+    use std::process::Command;
+
+    recover_vdd_1167_with_ops(
+        stale_instance_id,
+        |inst| {
+            let out = Command::new(pnputil)
+                .args(["/remove-device", inst])
+                .output()?;
+            let code = out.status.code();
+            if !out.status.success() && !is_remove_device_ignorable_exit(code) {
+                bail!(
+                    "pnputil /remove-device failed for {inst} (exit {:?}): {} {}",
+                    code,
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok(())
+        },
+        || {
+            let (inf_path, devcon_path, settings_path) = find_vdd_recovery_assets();
+            let vdd_dir = get_vdd_settings_dir();
+            let target_settings = vdd_dir.join("vdd_settings.xml");
+            if !target_settings.is_file() {
+                if let Some(src_settings) = settings_path.filter(|p| p.is_file()) {
+                    let _ = fs::create_dir_all(&vdd_dir);
+                    let _ = fs::copy(src_settings, &target_settings);
+                }
+            }
+
+            if let Some(inf) = inf_path {
+                if let Err(setup_err) = super::vdd_setup::install_piulink_virtual_display(&inf) {
+                    if let Some(devcon) = devcon_path {
+                        let out = Command::new(&devcon)
+                            .args(["install", &inf.to_string_lossy(), r"Root\MttVDD"])
+                            .output()?;
+                        let code = out.status.code();
+                        if !out.status.success() && code != Some(1) && code != Some(3010) {
+                            bail!(
+                                "SetupAPI reinstall failed ({setup_err}) and devcon install failed (exit {:?}): {} {}",
+                                code,
+                                String::from_utf8_lossy(&out.stdout).trim(),
+                                String::from_utf8_lossy(&out.stderr).trim()
+                            );
+                        }
+                    } else {
+                        let out = Command::new(pnputil)
+                            .args(["/add-driver", &inf.to_string_lossy(), "/install"])
+                            .output()?;
+                        let code = out.status.code();
+                        if !out.status.success()
+                            && !matches!(
+                                code,
+                                Some(PNP_EXIT_NO_MORE_ITEMS | PNP_EXIT_REBOOT_REQUIRED)
+                            )
+                        {
+                            bail!(
+                                "SetupAPI reinstall failed ({setup_err}) and pnputil /add-driver failed (exit {:?}): {} {}",
+                                code,
+                                String::from_utf8_lossy(&out.stdout).trim(),
+                                String::from_utf8_lossy(&out.stderr).trim()
+                            );
+                        }
+                    }
+                }
+            }
+
+            let _ = Command::new(pnputil).arg("/scan-devices").output();
+            Ok(())
+        },
+        || inspect_vdd(None).instance_id,
+        |target_id| {
+            if let Err(cm_err) = set_vdd_enabled_cfgmgr32(target_id, true) {
+                let out = Command::new(pnputil)
+                    .args(["/enable-device", target_id])
+                    .output()?;
+                let code = out.status.code();
+                if !out.status.success() && code != Some(PNP_EXIT_REBOOT_REQUIRED) {
+                    bail!(
+                        "cfgmgr32 failed ({cm_err}) and pnputil /enable-device retry failed for {target_id} (exit {:?}): {} {}",
+                        code,
+                        String::from_utf8_lossy(&out.stdout).trim(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
 /// Enables, disables, or restarts the installed MttVDD adapter via `cfgmgr32`
 /// (with `pnputil.exe` fallback) and polls `CM_Get_DevNode_Status` until the target state is confirmed.
 pub fn set_vdd_enabled(enabled: bool) -> Result<VddDeviceInfo> {
@@ -132,16 +401,9 @@ pub fn set_vdd_enabled(enabled: bool) -> Result<VddDeviceInfo> {
             return Ok(before);
         }
 
+        let mut target_instance_id = instance_id.clone();
         if let Err(cm_err) = set_vdd_enabled_cfgmgr32(&instance_id, enabled) {
-            let system32 = std::env::var("SystemRoot")
-                .map(|r| PathBuf::from(r).join("System32").join("pnputil.exe"))
-                .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\pnputil.exe"));
-            let pnputil = if system32.is_file() {
-                system32
-            } else {
-                PathBuf::from("pnputil.exe")
-            };
-
+            let pnputil = resolve_pnputil_path();
             let verb = if enabled {
                 "/enable-device"
             } else {
@@ -151,23 +413,27 @@ pub fn set_vdd_enabled(enabled: bool) -> Result<VddDeviceInfo> {
                 .args([verb, &instance_id])
                 .output()?;
             let code = out.status.code();
-            if !out.status.success() && code != Some(3010) {
-                bail!(
-                    "cfgmgr32 failed ({cm_err}) and pnputil {verb} failed for {instance_id} (exit {:?}): {} {}",
-                    code,
-                    String::from_utf8_lossy(&out.stdout).trim(),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
+            if !out.status.success() && code != Some(PNP_EXIT_REBOOT_REQUIRED) {
+                if should_attempt_1167_recovery(enabled, code) {
+                    target_instance_id = recover_vdd_1167_direct(&pnputil, &instance_id)?;
+                } else {
+                    bail!(
+                        "cfgmgr32 failed ({cm_err}) and pnputil {verb} failed for {instance_id} (exit {:?}): {} {}",
+                        code,
+                        String::from_utf8_lossy(&out.stdout).trim(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
             }
         }
 
-        let mut after = inspect_vdd(Some(&instance_id));
+        let mut after = inspect_vdd(Some(&target_instance_id));
         for _ in 0..10 {
             if after.state_known && after.enabled == enabled {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(350));
-            after = inspect_vdd(Some(&instance_id));
+            after = inspect_vdd(Some(&target_instance_id));
         }
         if !after.state_known || after.enabled != enabled {
             bail!("Windows accepted the request, but the virtual display state did not change.");
@@ -277,14 +543,7 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
             return Ok(before);
         }
 
-        let system32 = std::env::var("SystemRoot")
-            .map(|r| PathBuf::from(r).join("System32").join("pnputil.exe"))
-            .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\pnputil.exe"));
-        let pnputil = if system32.is_file() {
-            system32
-        } else {
-            PathBuf::from("pnputil.exe")
-        };
+        let pnputil = resolve_pnputil_path();
         let verb = if enabled {
             "/enable-device"
         } else {
@@ -292,22 +551,63 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
         };
         let params = format!("{verb} \"{instance_id}\"");
         let code = run_elevated_executable(&pnputil, &params, pnputil.parent(), true)?;
-        if code != 0 && code != 3010 {
-            if code == 1167 {
+        let mut target_instance_id = instance_id.clone();
+        if code != 0 && code != PNP_EXIT_REBOOT_REQUIRED as u32 {
+            if should_attempt_1167_recovery(enabled, Some(code as i32)) {
+                use base64::Engine;
+                let (inf_path, devcon_path, settings_path) = find_vdd_recovery_assets();
+                let vdd_dir = get_vdd_settings_dir();
+                let target_settings = vdd_dir.join("vdd_settings.xml");
+                if !target_settings.is_file() {
+                    if let Some(src_settings) = settings_path.filter(|p| p.is_file()) {
+                        let _ = fs::create_dir_all(&vdd_dir);
+                        let _ = fs::copy(src_settings, &target_settings);
+                    }
+                }
+                let script = build_1167_recovery_ps_script(
+                    &pnputil,
+                    &instance_id,
+                    inf_path.as_deref(),
+                    devcon_path.as_deref(),
+                );
+                let utf16: Vec<u8> = script
+                    .encode_utf16()
+                    .flat_map(|u| u.to_le_bytes())
+                    .collect();
+                let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+                let ps = PathBuf::from(
+                    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
+                )
+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+                let ps_params = format!("-NoProfile -NonInteractive -EncodedCommand {encoded}");
+                let rec_code = run_elevated_executable(&ps, &ps_params, ps.parent(), true)?;
+                if rec_code != 0 && rec_code != PNP_EXIT_REBOOT_REQUIRED as u32 {
+                    bail!(
+                        "Elevated pnputil {verb} failed for {instance_id} (exit 1167: device not connected or phantom), and automatic recovery failed (exit {rec_code}). Reinstall the virtual display driver or reboot Windows and retry."
+                    );
+                }
+                if let Some(resolved_id) = inspect_vdd(None)
+                    .instance_id
+                    .filter(|id| is_allowed_vdd_instance_id(id))
+                {
+                    target_instance_id = resolved_id;
+                }
+            } else if code == PNP_EXIT_DEVICE_NOT_CONNECTED as u32 {
                 bail!(
                     "Elevated pnputil {verb} failed for {instance_id} (exit 1167: device not connected or phantom). Reinstall the virtual display driver or reboot Windows and retry."
                 );
+            } else {
+                bail!("Elevated pnputil {verb} failed for {instance_id} (exit {code}).");
             }
-            bail!("Elevated pnputil {verb} failed for {instance_id} (exit {code}).");
         }
 
-        let mut after = inspect_vdd(Some(&instance_id));
+        let mut after = inspect_vdd(Some(&target_instance_id));
         for _ in 0..10 {
             if after.state_known && after.enabled == enabled {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(350));
-            after = inspect_vdd(Some(&instance_id));
+            after = inspect_vdd(Some(&target_instance_id));
         }
         if !after.state_known || after.enabled != enabled {
             bail!("Windows accepted the request, but the virtual display state did not change.");

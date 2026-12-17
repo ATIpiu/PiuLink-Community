@@ -133,6 +133,51 @@ public class ComputerManagerService extends Service {
         }
     }
 
+    public static void clearPairingForComputer(String uuid) {
+        if (uuid == null || uuid.isEmpty()) return;
+        ComputerManagerService service = activeService;
+        if (service == null) return;
+        service.clearPairingInternal(uuid);
+    }
+
+    private void clearPairingInternal(String uuid) {
+        ComputerDetails updated = null;
+        synchronized (pollingTuples) {
+            for (PollingTuple tuple : pollingTuples) {
+                if (uuid.equalsIgnoreCase(tuple.computer.uuid)) {
+                    synchronized (tuple.networkLock) {
+                        tuple.computer.pairState = PairingManager.PairState.NOT_PAIRED;
+                        tuple.computer.serverCert = null;
+                        updated = tuple.computer;
+                    }
+                    break;
+                }
+            }
+        }
+        clearWarmedDesktop();
+        if (getLocalDatabaseReference()) {
+            try {
+                if (updated == null) {
+                    ComputerDetails saved = dbManager.getComputerByUUID(uuid);
+                    if (saved != null) {
+                        saved.pairState = PairingManager.PairState.NOT_PAIRED;
+                        saved.serverCert = null;
+                        updated = saved;
+                    }
+                }
+                if (updated != null) {
+                    dbManager.updateComputer(updated);
+                }
+            } finally {
+                releaseLocalDatabaseReference();
+            }
+        }
+        ComputerManagerListener currentListener = listener;
+        if (updated != null && currentListener != null) {
+            currentListener.notifyComputerUpdated(updated);
+        }
+    }
+
     private void releaseBackgroundBinding() {
         lifecycleHandler.removeCallbacks(expireBackgroundPolling);
         homeInBackground = false;

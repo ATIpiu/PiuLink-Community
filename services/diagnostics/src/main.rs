@@ -1531,4 +1531,81 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn legacy_payload_without_detail_and_read_auth() {
+        let dir = temp_dir("legacy");
+        let token = "legacy-read-token-0123456789abcdef";
+        let c = Collector::new(dir.clone(), 2, vec![token.to_owned()]);
+
+        // Anonymous GET returns 401 when read auth is configured.
+        let (anon_status, _) = send(&c, "GET", ROUTE_PATH, "", "");
+        assert_eq!(anon_status, 401);
+
+        // Legacy schema=1 payload without detail or level.
+        let (status, id) = send(&c, "POST", ROUTE_PATH, "application/json", SAMPLE);
+        assert_eq!(status, 201, "legacy upload failed: {id}");
+
+        let mut headers = HashMap::new();
+        headers.insert("authorization".to_owned(), format!("Bearer {token}"));
+        let req = HttpRequest {
+            method: "GET".to_owned(),
+            target: format!("{ROUTE_PATH}/{id}"),
+            headers,
+            body: Vec::new(),
+            body_too_large: false,
+        };
+        let resp = c.handle_request(&req);
+        assert_eq!(resp.status, 200);
+        let qr: QueryReport = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(qr.schema, 1);
+        assert!(!qr.summary.has_detail);
+        assert!(qr.summary.has_crash);
+        assert_eq!(qr.summary.error_count, 1);
+        assert_eq!(qr.summary.highest_level, "error");
+        assert_eq!(qr.events.len(), 1);
+        assert!(qr.events[0].detail.is_none());
+        assert_eq!(qr.events[0].level.as_deref(), Some("error"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_budget_persistence_and_rollover() {
+        let dir = temp_dir("usage");
+        let c = Collector::new(dir.clone(), 2, vec![]);
+        let day1 = UNIX_EPOCH + Duration::from_secs(1_770_000_000); // 2026-02-02
+        let day2 = day1 + Duration::from_secs(86_400); // 2026-02-03 (same month)
+        let next_month = day1 + Duration::from_secs(30 * 86_400); // 2026-03-04
+
+        assert!(c.reserve(day1, 2048).unwrap());
+        assert!(c.reserve(day1, 512).unwrap()); // clamped to 1024
+
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(".upload-budget")).unwrap()).unwrap();
+        let (d1, m1) = utc_day_month(day1);
+        assert_eq!(raw["Day"], d1);
+        assert_eq!(raw["Month"], m1);
+        assert_eq!(raw["Today"], 3072);
+        assert_eq!(raw["ThisMonth"], 3072);
+
+        // Next day in same month resets Today but keeps ThisMonth.
+        assert!(c.reserve(day2, 2048).unwrap());
+        let raw2: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(".upload-budget")).unwrap()).unwrap();
+        let (d2, m2) = utc_day_month(day2);
+        assert_eq!(raw2["Day"], d2);
+        assert_eq!(raw2["Month"], m2);
+        assert_eq!(raw2["Today"], 2048);
+        assert_eq!(raw2["ThisMonth"], 5120);
+
+        // Next month resets both Today and ThisMonth.
+        assert!(c.reserve(next_month, 1024).unwrap());
+        let raw3: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(".upload-budget")).unwrap()).unwrap();
+        assert_eq!(raw3["Today"], 1024);
+        assert_eq!(raw3["ThisMonth"], 1024);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

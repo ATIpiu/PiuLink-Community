@@ -195,12 +195,13 @@ fn handle_connection(
     stream.read_exact(&mut marker)?;
     match marker[0] {
         1 => {
-            let Some(tls_config) = &ctx.tls_config else {
+            let (tls_config, _) = ctx.live_tls_and_fingerprint();
+            let Some(tls_config) = tls_config else {
                 return Ok(());
             };
             stream.set_read_timeout(Some(Duration::from_secs(10)))?;
             stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-            let conn = ServerConnection::new(tls_config.clone())
+            let conn = ServerConnection::new(tls_config)
                 .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
             let mut tls_stream = StreamOwned::new(conn, stream);
             while tls_stream.conn.is_handshaking() {
@@ -210,26 +211,29 @@ fn handle_connection(
         }
         2 => {
             // Exact 64-byte ASCII fingerprint expected by rust-client `advertised_pin`.
-            let bytes = ctx.host_fingerprint.as_bytes();
+            let (_, live_fp) = ctx.live_tls_and_fingerprint();
+            let bytes = live_fp.as_bytes();
             if bytes.len() == 64 {
                 stream.write_all(bytes)?;
                 stream.flush()?;
             }
         }
         3 => {
-            let inventory = build_inventory(&ctx.host_fingerprint, &[]);
+            let (_, live_fp) = ctx.live_tls_and_fingerprint();
+            let inventory = build_inventory(&live_fp, &[]);
             let payload = serde_json::to_vec(&inventory).unwrap_or_default();
             stream.write_all(&(payload.len() as u32).to_be_bytes())?;
             stream.write_all(&payload)?;
             stream.flush()?;
         }
         0x16 => {
-            let Some(tls_config) = &ctx.tls_config else {
+            let (tls_config, _) = ctx.live_tls_and_fingerprint();
+            let Some(tls_config) = tls_config else {
                 return Ok(());
             };
             stream.set_read_timeout(Some(Duration::from_secs(10)))?;
             stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-            let conn = ServerConnection::new(tls_config.clone())
+            let conn = ServerConnection::new(tls_config)
                 .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
             let prefixed = PrefixedStream {
                 prefix: Some(0x16),

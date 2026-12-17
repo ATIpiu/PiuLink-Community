@@ -82,6 +82,15 @@ impl AppleAppController {
                 self.state.host_settings.port = p;
                 self.state.host_settings.custom_port_enabled = p != 48989;
                 self.state.host_settings.custom_port = (p != 48989).then_some(p);
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    let local_ips = crate::mac_runtime::local_rfc1918_ipv4s();
+                    self.state.host_settings.addresses = if local_ips.is_empty() {
+                        vec![format!("127.0.0.1:{p}")]
+                    } else {
+                        local_ips.iter().map(|ip| format!("{ip}:{p}")).collect()
+                    };
+                }
                 DispatchResult::ok(action, format!("已应用主机端口 {p}。"))
             }
             "host-toggle-pwd" => {

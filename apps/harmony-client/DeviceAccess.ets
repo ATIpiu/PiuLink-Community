@@ -282,6 +282,21 @@ export class DeviceAccess {
   }
   static rememberInvite(invite: LocalAccessInvite): void { DeviceAccess.invites.set(invite.uuid, invite); }
 
+  static async forget(uuid: string): Promise<void> {
+    if (!uuid) return;
+    const lower = uuid.toLowerCase();
+    DeviceAccess.invites.delete(lower);
+    if (DeviceAccess.cachedTarget.startsWith(uuid + '/') || DeviceAccess.cachedTarget.startsWith(lower + '/')) {
+      DeviceAccess.cachedGrant = null;
+      DeviceAccess.cachedTarget = '';
+      DeviceAccess.cachedAt = 0;
+    }
+    await PreferencesUtil.put('PiuLink.AccessPin.' + lower, '').catch(() => {});
+    if (lower !== uuid) {
+      await PreferencesUtil.put('PiuLink.AccessPin.' + uuid, '').catch(() => {});
+    }
+  }
+
   static async enabled(uuid: string): Promise<boolean> {
     const lower = uuid.toLowerCase();
     if (DeviceAccess.invites.has(lower)) return true;

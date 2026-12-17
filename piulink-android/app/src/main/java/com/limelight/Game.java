@@ -293,9 +293,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private TextView hostScreenOffMenuButton;
     private boolean hostScreenOffEnabled;
     private int hostScreenOffPollGen;
+    private static final String PREF_HOST_SCREEN_OFF = "piulink_host_screen_off";
     private TextView lockOnDisconnectMenuButton;
     private boolean lockOnDisconnectEnabled;
     private int lockOnDisconnectPollGen;
+    private static final String PREF_LOCK_ON_DISCONNECT = "piulink_lock_on_disconnect";
     private TextView virtualKeysMenuButton;
     private TextView virtualKeysEditMenuButton;
     private com.limelight.piulink.virtualkeys.VirtualKeyOverlayController virtualKeyOverlay;
@@ -525,6 +527,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         // Read the stream preferences
         prefConfig = PreferenceConfiguration.readPreferences(this);
+        hostScreenOffEnabled = android.preference.PreferenceManager.getDefaultSharedPreferences(this)
+                .getBoolean(PREF_HOST_SCREEN_OFF, false);
+        lockOnDisconnectEnabled = android.preference.PreferenceManager.getDefaultSharedPreferences(this)
+                .getBoolean(PREF_LOCK_ON_DISCONNECT, false);
         initialPrefWidth = prefConfig.width;
         initialPrefHeight = prefConfig.height;
         initialPrefFps = prefConfig.fps;
@@ -4858,12 +4864,16 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         int ack = (connected && conn != null) ? conn.getHostScreenOffState() : -1;
         if (ack == 2) {
             hostScreenOffEnabled = true;
+            android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
+                    .putBoolean(PREF_HOST_SCREEN_OFF, true).apply();
             updateStreamMenuSettingStates();
             showStreamToast(getString(R.string.stream_toast_host_screen_off));
             return;
         }
         if (ack == 1) {
             hostScreenOffEnabled = false;
+            android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
+                    .putBoolean(PREF_HOST_SCREEN_OFF, false).apply();
             updateStreamMenuSettingStates();
             showStreamToast(getString(R.string.stream_toast_host_screen_on));
             return;
@@ -4895,12 +4905,16 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         int ack = (connected && conn != null) ? conn.getLockOnDisconnectState() : -1;
         if (ack == 2) {
             lockOnDisconnectEnabled = true;
+            android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
+                    .putBoolean(PREF_LOCK_ON_DISCONNECT, true).apply();
             updateStreamMenuSettingStates();
             showStreamToast(getString(R.string.stream_toast_lock_on_disconnect_on));
             return;
         }
         if (ack == 1) {
             lockOnDisconnectEnabled = false;
+            android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
+                    .putBoolean(PREF_LOCK_ON_DISCONNECT, false).apply();
             updateStreamMenuSettingStates();
             showStreamToast(getString(R.string.stream_toast_lock_on_disconnect_off));
             return;
@@ -6687,7 +6701,23 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         } else if (code != 403 && failure != null && failure.getMessage() != null && !failure.getMessage().trim().isEmpty()) {
             detailText = failure.getMessage().trim() + "\n\n" + detailText;
         }
-        showStageFailure(appName, 0, code, detailText);
+        if (code == 403 && mapped403Detail == R.string.stream_launch_rejected_403_unauthenticated) {
+            String pcUuid = getIntent().getStringExtra(EXTRA_PC_UUID);
+            com.limelight.computers.ComputerManagerService.clearPairingForComputer(pcUuid);
+        }
+        int actionLabelRes = 0;
+        Runnable onAction = null;
+        if (code == 403 && (mapped403Detail == R.string.stream_launch_rejected_403_unauthenticated || mapped403Detail == 0)) {
+            final String pcUuid = getIntent().getStringExtra(EXTRA_PC_UUID);
+            if (pcUuid != null && !pcUuid.trim().isEmpty()) {
+                actionLabelRes = R.string.re_pair_computer;
+                onAction = () -> {
+                    com.limelight.computers.ComputerManagerService.clearPairingForComputer(pcUuid);
+                    PcView.requestRepair(pcUuid);
+                };
+            }
+        }
+        showStageFailure(appName, 0, code, detailText, actionLabelRes, onAction);
     }
 
     private static int resolveHttp403DetailRes(String serverMessage) {
@@ -6720,6 +6750,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void showStageFailure(String stage, int portFlags, int errorCode, String detail) {
+        showStageFailure(stage, portFlags, errorCode, detail, 0, null);
+    }
+
+    private void showStageFailure(String stage, int portFlags, int errorCode, String detail,
+                                  int actionLabelRes, Runnable onAction) {
         // Perform a connection test if the failure could be due to a blocked port
         // This does network I/O, so don't do it on the main thread.
         final boolean privatePeerPath = NetHelper.isActiveNetworkVpn(this) ||
@@ -6781,7 +6816,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         dialogText += "\n\n" + getResources().getString(R.string.nettest_text_blocked);
                     }
 
-                    Dialog.displayDialog(Game.this, R.string.conn_error_title, dialogText, true);
+                    if (actionLabelRes != 0 && onAction != null) {
+                        Dialog.displayDialogWithAction(Game.this, R.string.conn_error_title, dialogText,
+                                actionLabelRes, onAction, true);
+                    } else {
+                        Dialog.displayDialog(Game.this, R.string.conn_error_title, dialogText, true);
+                    }
                 }
             }
         });
@@ -6981,6 +7021,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 contentAdaptiveControlTimedOut = false;
                 autoBitrateHandler.removeCallbacks(contentAdaptiveControlRetry);
                 autoBitrateHandler.post(contentAdaptiveControlRetry);
+                if (hostScreenOffEnabled && conn != null && conn.supportsPiuLinkControl()) {
+                    conn.setHostScreenOff(true);
+                }
+                if (lockOnDisconnectEnabled && conn != null && conn.supportsPiuLinkControl()) {
+                    conn.setLockOnDisconnect(true);
+                }
                 updatePipAutoEnter();
                 // A recovered stream that remains stable earns one future roaming retry.
                 reconnectHandler.postDelayed(() -> getIntent().putExtra(

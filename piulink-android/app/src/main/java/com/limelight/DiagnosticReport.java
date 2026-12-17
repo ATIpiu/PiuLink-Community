@@ -42,6 +42,7 @@ public final class DiagnosticReport {
     private static final long MAX_VALID_TIMESTAMP = 4102444800L;
     private static final int MAX_EVENTS = 96;
     private static final int MAX_PAYLOAD_BYTES = 32768;
+    private static final int LEGACY_MAX_PAYLOAD_BYTES = 16384;
     private static final int MAX_DETAIL_LENGTH = 240;
     private static final Pattern VERSION = Pattern.compile("[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,5}");
     private static final Pattern SYMBOL = Pattern.compile("[A-Za-z_$][A-Za-z0-9_.$]{0,158}");
@@ -627,9 +628,52 @@ public final class DiagnosticReport {
             rows.put(snap);
         }
         JSONObject report = buildReport(BuildConfig.VERSION_NAME, description, rows);
+        return uploadReport(URL, report);
+    }
+
+    private static final class LegacyFallbackRequiredException extends java.io.IOException {
+        LegacyFallbackRequiredException() {
+            super("服务器未确认接收（HTTP 400）");
+        }
+    }
+
+    static JSONObject toLegacyReport(JSONObject report) throws Exception {
+        JSONObject legacy = new JSONObject(report.toString());
+        JSONArray events = legacy.optJSONArray("events");
+        if (events != null) {
+            for (int i = 0; i < events.length(); i++) {
+                JSONObject ev = events.optJSONObject(i);
+                if (ev != null) ev.remove("detail");
+            }
+            while (events.length() > 1
+                    && legacy.toString().getBytes(StandardCharsets.UTF_8).length > LEGACY_MAX_PAYLOAD_BYTES) {
+                removeLowestPriority(events);
+            }
+        }
+        return legacy;
+    }
+
+    static String uploadReport(String endpoint, JSONObject report) throws Exception {
         byte[] payload = report.toString().getBytes(StandardCharsets.UTF_8);
         if (payload.length > MAX_PAYLOAD_BYTES) throw new java.io.IOException("诊断摘要超出大小限制");
-        Request request = new Request.Builder().url(URL).post(RequestBody.create(
+        try {
+            return executeUpload(endpoint, payload);
+        } catch (LegacyFallbackRequiredException ex) {
+            JSONObject legacyReport = toLegacyReport(report);
+            byte[] legacyPayload = legacyReport.toString().getBytes(StandardCharsets.UTF_8);
+            if (legacyPayload.length > LEGACY_MAX_PAYLOAD_BYTES) {
+                throw new java.io.IOException("诊断摘要超出大小限制");
+            }
+            try {
+                return executeUpload(endpoint, legacyPayload);
+            } catch (LegacyFallbackRequiredException legacyEx) {
+                throw new java.io.IOException("服务器未确认接收（HTTP 400）");
+            }
+        }
+    }
+
+    private static String executeUpload(String endpoint, byte[] payload) throws java.io.IOException {
+        Request request = new Request.Builder().url(endpoint).post(RequestBody.create(
                 MediaType.get("application/json"), payload)).build();
         java.io.IOException lastError = null;
         boolean[] attempts = { true, false };
@@ -641,6 +685,7 @@ public final class DiagnosticReport {
                     lastError = new java.io.IOException("服务器暂时不可用（HTTP " + code + "）");
                     continue;
                 }
+                if (code == 400) throw new LegacyFallbackRequiredException();
                 if (code == 429) throw new java.io.IOException("提交过于频繁，请稍后再试");
                 if (code != 201 || response.body() == null)
                     throw new java.io.IOException("服务器未确认接收（HTTP " + code + "）");
@@ -648,6 +693,7 @@ public final class DiagnosticReport {
                 if (!id.matches("[a-f0-9]{20}")) throw new java.io.IOException("报告编号无效");
                 return id;
             } catch (java.io.IOException ex) {
+                if (ex instanceof LegacyFallbackRequiredException) throw ex;
                 if (i + 1 < attempts.length) {
                     lastError = ex;
                     continue;

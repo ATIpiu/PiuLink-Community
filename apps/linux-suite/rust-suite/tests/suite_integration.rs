@@ -222,6 +222,8 @@ fn deb_staging_layout_and_pure_rust_archive() {
     assert!(control.contains("Version: 0.2.0"));
     assert!(control.contains("Architecture: amd64"));
     assert!(control.contains("Depends: libc6\n"));
+    assert!(control.contains("Recommends: "));
+    assert!(control.contains("pulseaudio-utils"));
     assert!(control.contains("Provides: piulink-client, piulink-host"));
     assert!(control.contains("\n Single integrated pure-Rust package"));
     assert!(control.contains("\n streaming player, host supervisor"));

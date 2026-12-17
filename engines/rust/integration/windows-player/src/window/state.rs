@@ -20,13 +20,99 @@ use piulink_windows_player::{
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
+    ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32},
         mpsc, Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT;
+use windows_sys::Win32::{
+    Foundation::ERROR_SUCCESS,
+    System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD, RRF_RT_REG_DWORD,
+    },
+    UI::WindowsAndMessaging::WINDOWPLACEMENT,
+};
+
+const CLIENT_SETTINGS_KEY: *const u16 =
+    windows_sys::core::w!(r"Software\ATIPiu Labs\PiuLink Client");
+const HOST_SCREEN_OFF_VALUE: *const u16 = windows_sys::core::w!("HostScreenOff");
+const LOCK_ON_DISCONNECT_VALUE: *const u16 = windows_sys::core::w!("LockOnDisconnect");
+
+pub(super) fn load_host_screen_off() -> bool {
+    load_bool_setting_at(CLIENT_SETTINGS_KEY, HOST_SCREEN_OFF_VALUE)
+}
+
+pub(super) fn save_host_screen_off(enabled: bool) {
+    save_bool_setting_at(CLIENT_SETTINGS_KEY, HOST_SCREEN_OFF_VALUE, enabled);
+}
+
+pub(super) fn load_lock_on_disconnect() -> bool {
+    load_bool_setting_at(CLIENT_SETTINGS_KEY, LOCK_ON_DISCONNECT_VALUE)
+}
+
+pub(super) fn save_lock_on_disconnect(enabled: bool) {
+    save_bool_setting_at(CLIENT_SETTINGS_KEY, LOCK_ON_DISCONNECT_VALUE, enabled);
+}
+
+fn load_bool_setting_at(subkey: *const u16, value_name: *const u16) -> bool {
+    let mut value = 0u32;
+    let mut size = std::mem::size_of_val(&value) as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            value_name,
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    result == ERROR_SUCCESS && value != 0
+}
+
+fn save_bool_setting_at(subkey: *const u16, value_name: *const u16, enabled: bool) {
+    struct Key(HKEY);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+    let mut key = null_mut();
+    let result = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey,
+            0,
+            null(),
+            0,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            null(),
+            &mut key,
+            null_mut(),
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return;
+    }
+    let key = Key(key);
+    let value = u32::from(enabled);
+    unsafe {
+        RegSetValueExW(
+            key.0,
+            value_name,
+            0,
+            REG_DWORD,
+            (&value as *const u32).cast(),
+            std::mem::size_of_val(&value) as u32,
+        );
+    }
+}
 
 pub(super) type FrameSlot = Arc<Mutex<Option<Arc<Picture>>>>;
 pub(super) type GpuSlot = Arc<Mutex<Option<VideoSurfaceHandle>>>;
@@ -177,8 +263,8 @@ pub(super) fn new_state(
         requested_bitrate: AtomicI32::new(0),
         applied_bitrate: AtomicI32::new(0),
         rate_supported: AtomicBool::new(false),
-        host_screen_off: AtomicBool::new(false),
-        lock_on_disconnect: AtomicBool::new(false),
+        host_screen_off: AtomicBool::new(load_host_screen_off()),
+        lock_on_disconnect: AtomicBool::new(load_lock_on_disconnect()),
         can_restore_auto: config.auto_bitrate,
         auto_active: AtomicBool::new(config.auto_bitrate),
         painting: AtomicBool::new(true),
@@ -253,4 +339,58 @@ pub(super) fn new_state(
             "fullscreen" | "borderless"
         )),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        load_bool_setting_at, save_bool_setting_at, HOST_SCREEN_OFF_VALUE,
+        LOCK_ON_DISCONNECT_VALUE,
+    };
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
+
+    #[test]
+    fn host_screen_off_round_trips_through_registry() {
+        let subkey = format!(
+            "Software\\ATIPiu Labs\\PiuLinkHostScreenOffTest-{}\0",
+            std::process::id()
+        );
+        let wide: Vec<u16> = subkey.encode_utf16().collect();
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide.as_ptr()) };
+
+        assert!(!load_bool_setting_at(wide.as_ptr(), HOST_SCREEN_OFF_VALUE));
+        save_bool_setting_at(wide.as_ptr(), HOST_SCREEN_OFF_VALUE, true);
+        assert!(load_bool_setting_at(wide.as_ptr(), HOST_SCREEN_OFF_VALUE));
+        save_bool_setting_at(wide.as_ptr(), HOST_SCREEN_OFF_VALUE, false);
+        assert!(!load_bool_setting_at(wide.as_ptr(), HOST_SCREEN_OFF_VALUE));
+
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide.as_ptr()) };
+    }
+
+    #[test]
+    fn lock_on_disconnect_round_trips_through_registry() {
+        let subkey = format!(
+            "Software\\ATIPiu Labs\\PiuLinkLockOnDisconnectTest-{}\0",
+            std::process::id()
+        );
+        let wide: Vec<u16> = subkey.encode_utf16().collect();
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide.as_ptr()) };
+
+        assert!(!load_bool_setting_at(
+            wide.as_ptr(),
+            LOCK_ON_DISCONNECT_VALUE
+        ));
+        save_bool_setting_at(wide.as_ptr(), LOCK_ON_DISCONNECT_VALUE, true);
+        assert!(load_bool_setting_at(
+            wide.as_ptr(),
+            LOCK_ON_DISCONNECT_VALUE
+        ));
+        save_bool_setting_at(wide.as_ptr(), LOCK_ON_DISCONNECT_VALUE, false);
+        assert!(!load_bool_setting_at(
+            wide.as_ptr(),
+            LOCK_ON_DISCONNECT_VALUE
+        ));
+
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide.as_ptr()) };
+    }
 }

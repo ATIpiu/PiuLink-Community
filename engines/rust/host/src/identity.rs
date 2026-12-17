@@ -373,20 +373,9 @@ impl Identity {
             }
         }
         if !paired {
-            let trimmed_name = name.trim();
-            let is_generic = trimmed_name.is_empty()
-                || trimmed_name.eq_ignore_ascii_case("remote device")
-                || trimmed_name.eq_ignore_ascii_case("piulink")
-                || trimmed_name.eq_ignore_ascii_case("unknown")
-                || trimmed_name == "未知设备";
-            if !is_generic {
-                list.retain(|d| {
-                    d["name"]
-                        .as_str()
-                        .map(|n| !n.trim().eq_ignore_ascii_case(trimmed_name))
-                        .unwrap_or(true)
-                });
-            }
+            // Never revoke an existing paired device merely because a new client
+            // advertises the same human-readable device name; two devices of the
+            // same model or different app installs must not silently evict each other.
             let mut device =
                 json!({"uuid":Uuid::new_v4().to_string(),"name":name,"cert":pem,"enabled":true});
             if access_only {
@@ -745,5 +734,24 @@ mod tests {
         let (cfg2, list2) = host.tls().unwrap();
         assert!(Arc::ptr_eq(&cfg1, &cfg2));
         assert_eq!(list1, list2);
+    }
+
+    #[test]
+    fn same_device_name_does_not_evict_existing_paired_certificate() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let host = Identity::open_or_create(dir_a.path()).unwrap();
+        let other = Identity::open_or_create(dir_b.path()).unwrap();
+        let pem_a = String::from_utf8(host.public_pem.clone()).unwrap();
+        let pem_b = String::from_utf8(other.public_pem.clone()).unwrap();
+        let der_a = certificate(pem_a.as_bytes()).unwrap();
+        let der_b = certificate(pem_b.as_bytes()).unwrap();
+        assert_ne!(der_a.as_ref(), der_b.as_ref());
+
+        host.authorize_named(&pem_a, "25113PN0EC").unwrap();
+        host.authorize_named(&pem_b, "25113PN0EC").unwrap();
+
+        assert!(host.authorized(der_a.as_ref()).unwrap());
+        assert!(host.authorized(der_b.as_ref()).unwrap());
     }
 }

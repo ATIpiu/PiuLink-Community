@@ -447,6 +447,7 @@ fn run() -> Result<()> {
         terminal::RemoteTerminalManager::new(terminal_history_dir, real_host_mode);
 
     let mut companion_ctx = CompanionContext::new(host_fingerprint.clone())
+        .with_identity_dir(config.root_dir.clone())
         .with_authority(shared_authority.clone())
         .with_approval_wait_timeout(std::time::Duration::from_secs(120))
         .with_paired_state_path(config.root_dir.join("state.json"))
@@ -781,6 +782,7 @@ fn run_prelogin_bridge(config: &HostConfig, args: &HostArgs) -> Result<()> {
     };
     let bind_addr: SocketAddr = (bind_ip, companion_port).into();
     let mut companion_ctx = CompanionContext::new(host_fingerprint)
+        .with_identity_dir(config.root_dir.clone())
         .with_authority(shared_authority.clone())
         .with_paired_state_path(config.root_dir.join("state.json"))
         .with_recovery(recovery)

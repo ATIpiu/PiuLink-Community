@@ -133,6 +133,12 @@ impl MacRuntime {
     pub fn refresh_on_wake(&mut self, state: &mut AppleAppState) {
         self.probe_helpers(state);
         self.sync_from_shared(state);
+        state.host_settings.auto_start = self.has_auto_start();
+        let local_ips = local_rfc1918_ipv4s();
+        if !local_ips.is_empty() {
+            let port = state.host_settings.port;
+            state.host_settings.addresses = local_ips.iter().map(|ip| format!("{ip}:{port}")).collect();
+        }
         if state.host_settings.running {
             let _ = self.refresh_device_access(state);
             let _ = self.refresh_invite_state(state);

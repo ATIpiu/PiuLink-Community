@@ -192,8 +192,9 @@ pub(super) fn handle_device_access_tls(
     };
 
     if status == "Authorized" {
+        let (_, live_fp) = ctx.live_tls_and_fingerprint();
         let _ = crate::stream_admin::enroll_stream_client(
-            Some(&ctx.host_fingerprint),
+            Some(&live_fp),
             device_name,
             peer_cert.as_ref(),
             &peer_fp,

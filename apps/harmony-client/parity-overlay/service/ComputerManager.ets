@@ -42,6 +42,7 @@ import { common } from '@kit.AbilityKit';
 import { buffer } from '@kit.ArkTS';
 import { Logger } from '../common/Logger';
 import { InviteService } from './InviteService';
+import { DeviceAccess } from './DeviceAccess';
 
 /**
  * 地址解析结果
@@ -957,6 +958,10 @@ export class ComputerManager {
     this.invalidateServerInfoCache(uuid);
     this.stopP2pTunnel(key);
     this.stopP2pTunnel(uuid);
+    await DeviceAccess.forget(key);
+    if (uuid !== key) {
+      await DeviceAccess.forget(uuid);
+    }
     await this.saveComputers();
     this.notifyListChanged();
   }

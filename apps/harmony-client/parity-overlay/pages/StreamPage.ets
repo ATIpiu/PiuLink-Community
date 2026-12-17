@@ -354,6 +354,7 @@ struct StreamPage {
   private autoPipEnabled: boolean = false;       // 切后台自动画中画
   private touchpadSensitivity: number = 1.5;     // 触控板灵敏度
   private hostScreenOff: boolean = false;        // 被控端息屏状态
+  private hostScreenOffPollGen: number = 0;      // 防止并发切换竞态
   private lockOnDisconnect: boolean = false;     // 断开后锁定主机状态
   private lockOnDisconnectPollGen: number = 0;   // 防止并发切换竞态
   private superScreenActive: boolean = false;    // 超级屏状态
@@ -395,6 +396,16 @@ struct StreamPage {
     }
     // 每次进入随机选一条小课堂提示
     this.connectingTip = pickRandomConnectingTip();
+    PreferencesUtil.get<boolean>('PiuLink.HostScreenOff', false).then((enabled: boolean) => {
+      if (!this.pageDisposed) {
+        this.hostScreenOff = enabled;
+      }
+    }).catch(() => {});
+    PreferencesUtil.get<boolean>('PiuLink.LockOnDisconnect', false).then((enabled: boolean) => {
+      if (!this.pageDisposed) {
+        this.lockOnDisconnect = enabled;
+      }
+    }).catch(() => {});
 
     // 自动加载游戏关联的自定义按键配置
     if (this.appId > 0) {
@@ -532,6 +543,20 @@ struct StreamPage {
     });
     // 帮助浮层跨重连留存且关闭时新会话未就绪：CONNECTED 翻转（首帧上屏）后补做恢复 + 锁屏自动解锁
     this.viewModel.onConnected = (): void => {
+      if (this.hostScreenOff && !this.pageDisposed && !this.streamExiting) {
+        try {
+          MoonBridge.sendPiuLinkControl(6, 1);
+        } catch {
+          // ignore if host or protocol does not support host-screen-off
+        }
+      }
+      if (this.lockOnDisconnect && !this.pageDisposed && !this.streamExiting) {
+        try {
+          MoonBridge.sendPiuLinkControl(7, 1);
+        } catch {
+          // ignore if host or protocol does not support lock-on-disconnect
+        }
+      }
       if (this.isDs5TouchMode(this.viewModel.touchMode)) {
         this.showDs5TouchpadZoneReveal();
       }
@@ -1087,17 +1112,45 @@ struct StreamPage {
   }
 
   /**
-   * 被控端息屏切换（op=6）
+   * 被控端息屏切换（op=6）：等待主机 0x55A1 ACK 确认后再更新开关状态
    */
-  private toggleHostScreenOff(off: boolean): void {
-    const rc = MoonBridge.sendPiuLinkControl(6, off ? 1 : 0);
+  private async toggleHostScreenOff(off: boolean): Promise<void> {
+    const gen = ++this.hostScreenOffPollGen;
+    const previous = this.hostScreenOff;
+    const requestValue = off ? 1 : 0;
+    const expectedAck = off ? 2 : 1;
+    const rc = MoonBridge.sendPiuLinkControl(6, requestValue);
     if (rc < 0) {
-      this.hostScreenOff = false;
-      ToastQueue.show({ message: '当前主机或协议版本暂不支持被控端息屏控制', duration: 2200 });
+      if (this.hostScreenOffPollGen === gen) {
+        this.hostScreenOff = previous;
+        ToastQueue.show({ message: '当前主机或协议版本暂不支持被控端息屏控制', duration: 2200 });
+      }
       return;
     }
-    this.hostScreenOff = off;
-    ToastQueue.show({ message: off ? '已请求关闭被控端屏幕' : '已请求恢复被控端屏幕', duration: 1800 });
+    ToastQueue.show({ message: off ? '已请求关闭被控端屏幕' : '已请求恢复被控端屏幕', duration: 1200 });
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline) {
+      if (this.hostScreenOffPollGen !== gen || this.pageDisposed) {
+        return;
+      }
+      const ack = MoonBridge.getPiuLinkControlAck(6);
+      if (ack === expectedAck) {
+        this.hostScreenOff = off;
+        PreferencesUtil.put('PiuLink.HostScreenOff', off).catch(() => {});
+        ToastQueue.show({ message: off ? '被控端息屏 · 已开启' : '被控端息屏 · 已关闭', duration: 1800 });
+        return;
+      }
+      if (ack === 0) {
+        this.hostScreenOff = previous;
+        ToastQueue.show({ message: '当前主机或协议版本暂不支持被控端息屏控制', duration: 2200 });
+        return;
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, 50));
+    }
+    if (this.hostScreenOffPollGen === gen && !this.pageDisposed) {
+      this.hostScreenOff = previous;
+      ToastQueue.show({ message: '主机未确认被控端息屏设置，已保留原状态', duration: 2200 });
+    }
   }
 
   /**
@@ -1125,6 +1178,7 @@ struct StreamPage {
       const ack = MoonBridge.getPiuLinkControlAck(7);
       if (ack === expectedAck) {
         this.lockOnDisconnect = enabled;
+        PreferencesUtil.put('PiuLink.LockOnDisconnect', enabled).catch(() => {});
         ToastQueue.show({ message: enabled ? '断开后锁定主机 · 已开启' : '断开后锁定主机 · 已关闭', duration: 1800 });
         return;
       }

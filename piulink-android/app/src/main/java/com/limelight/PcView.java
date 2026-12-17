@@ -145,6 +145,13 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     private volatile long directLaunchGeneration;
     private ReminderNotifications.Progress routeProgress;
     private String manualDesktopId;
+    private static volatile String pendingRepairUuid;
+
+    public static void requestRepair(String uuid) {
+        if (uuid != null && !uuid.trim().isEmpty()) {
+            pendingRepairUuid = uuid.trim();
+        }
+    }
     private String pendingSendFileUuid;
     private ComputerDetails pendingAccessPc;
     private String confirmedAccessPin;
@@ -167,6 +174,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             managerBinder = localBinder;
             startComputerUpdates();
             openSelectedDesktop();
+            processPendingRepair();
 
             // Wait in a separate thread to avoid stalling the UI
             new Thread() {
@@ -486,6 +494,21 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         else if (peer != null) openHost(peer);
     }
 
+    private void processPendingRepair() {
+        String uuid = pendingRepairUuid;
+        if (uuid == null || !inForeground || managerBinder == null) return;
+        ComputerDetails peer = managerBinder.getComputer(uuid);
+        if (peer == null) {
+            pendingRepairUuid = null;
+            return;
+        }
+        if (peer.state != ComputerDetails.State.ONLINE || peer.activeAddress == null) {
+            return;
+        }
+        pendingRepairUuid = null;
+        doPair(peer);
+    }
+
     private void openRoutePicker(ComputerDetails pc) {
         openRoutePicker(pc, false);
     }
@@ -694,6 +717,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
         inForeground = true;
         openSelectedDesktop();
+        processPendingRepair();
         startComputerUpdates();
         if (completeOnCreateCalled) {
             refreshTvContinue();

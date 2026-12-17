@@ -1,6 +1,7 @@
 use super::*;
+use std::cell::RefCell;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -152,4 +153,154 @@ fn provision_vdd_settings_copies_and_upgrades_from_driver_dir() {
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vdd_1167_recovery_trigger_only_on_enable_1167() {
+    assert!(vdd::should_attempt_1167_recovery(true, Some(1167)));
+    assert!(!vdd::should_attempt_1167_recovery(false, Some(1167)));
+    assert!(!vdd::should_attempt_1167_recovery(true, Some(5)));
+    assert!(!vdd::should_attempt_1167_recovery(true, Some(1)));
+    assert!(!vdd::should_attempt_1167_recovery(true, Some(3010)));
+    assert!(!vdd::should_attempt_1167_recovery(true, None));
+
+    assert!(vdd::is_remove_device_ignorable_exit(Some(0)));
+    assert!(vdd::is_remove_device_ignorable_exit(Some(3010)));
+    assert!(vdd::is_remove_device_ignorable_exit(Some(259)));
+    assert!(vdd::is_remove_device_ignorable_exit(Some(1168)));
+    assert!(!vdd::is_remove_device_ignorable_exit(Some(5)));
+    assert!(!vdd::is_remove_device_ignorable_exit(Some(1)));
+    assert!(!vdd::is_remove_device_ignorable_exit(None));
+}
+
+#[test]
+fn vdd_1167_recovery_orchestration_removes_reinstalls_and_retries_enable() {
+    let steps = RefCell::new(Vec::new());
+    let recovered = vdd::recover_vdd_1167_with_ops(
+        r"ROOT\DISPLAY\0000",
+        |inst| {
+            steps.borrow_mut().push(format!("remove:{inst}"));
+            Ok(())
+        },
+        || {
+            steps.borrow_mut().push("reinstall_and_scan".to_string());
+            Ok(())
+        },
+        || {
+            steps.borrow_mut().push("resolve".to_string());
+            Some(r"ROOT\DISPLAY\PIULINK".to_string())
+        },
+        |target| {
+            steps.borrow_mut().push(format!("enable:{target}"));
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(recovered, r"ROOT\DISPLAY\PIULINK");
+    assert_eq!(
+        *steps.borrow(),
+        vec![
+            r"remove:ROOT\DISPLAY\0000",
+            "reinstall_and_scan",
+            "resolve",
+            r"enable:ROOT\DISPLAY\PIULINK",
+        ]
+    );
+
+    // Fatal remove failure aborts before reinstall or enable retry.
+    let aborted_steps = RefCell::new(Vec::new());
+    let err = vdd::recover_vdd_1167_with_ops(
+        r"ROOT\DISPLAY\0000",
+        |_| anyhow::bail!("access denied"),
+        || {
+            aborted_steps.borrow_mut().push("reinstall");
+            Ok(())
+        },
+        || Some(r"ROOT\DISPLAY\PIULINK".to_string()),
+        |_| {
+            aborted_steps.borrow_mut().push("enable");
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("access denied"));
+    assert!(aborted_steps.borrow().is_empty());
+
+    // Missing device after reinstall/scan fails without calling enable.
+    let mut enable_called = false;
+    let err = vdd::recover_vdd_1167_with_ops(
+        r"ROOT\DISPLAY\0000",
+        |_| Ok(()),
+        || Ok(()),
+        || None,
+        |_| {
+            enable_called = true;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(!enable_called);
+    assert!(err.to_string().contains("no MttVDD device appeared"));
+
+    // Disallowed instance ID is rejected before calling enable.
+    let mut disallowed_enable = false;
+    let err = vdd::recover_vdd_1167_with_ops(
+        r"ROOT\DISPLAY\0000",
+        |_| Ok(()),
+        || Ok(()),
+        || Some(r"PCI\VEN_10DE\0000".to_string()),
+        |_| {
+            disallowed_enable = true;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(!disallowed_enable);
+    assert!(err.to_string().contains("safety allow-list"));
+}
+
+#[test]
+fn find_driver_store_vdd_inf_selects_matching_arch() {
+    let dir = temp_dir("vdd-driverstore");
+    let amd64_dir = dir.join("mttvdd.inf_amd64_deadbeef");
+    let arm64_dir = dir.join("mttvdd.inf_arm64_cafebabe");
+    fs::create_dir_all(&amd64_dir).unwrap();
+    fs::create_dir_all(&arm64_dir).unwrap();
+    let amd64_inf = amd64_dir.join("MttVDD.inf");
+    let arm64_inf = arm64_dir.join("MttVDD.inf");
+    fs::write(&amd64_inf, "; amd64").unwrap();
+    fs::write(&arm64_inf, "; arm64").unwrap();
+
+    assert_eq!(
+        vdd::find_driver_store_vdd_inf_in(&dir, false).as_deref(),
+        Some(amd64_inf.as_path())
+    );
+    assert_eq!(
+        vdd::find_driver_store_vdd_inf_in(&dir, true).as_deref(),
+        Some(arm64_inf.as_path())
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_1167_recovery_ps_script_handles_devcon_pnputil_and_scan() {
+    let pnputil = Path::new(r"C:\Windows\System32\pnputil.exe");
+    let inf = Path::new(r"C:\Drivers\MttVDD.inf");
+    let devcon = Path::new(r"C:\Drivers\devcon.exe");
+
+    let with_devcon =
+        vdd::build_1167_recovery_ps_script(pnputil, r"ROOT\DISPLAY\0000", Some(inf), Some(devcon));
+    assert!(with_devcon.contains(r"/remove-device 'ROOT\DISPLAY\0000'"));
+    assert!(with_devcon.contains(r"& 'C:\Drivers\devcon.exe' install 'C:\Drivers\MttVDD.inf' 'Root\MttVDD'"));
+    assert!(with_devcon.contains(r"/scan-devices"));
+    assert!(with_devcon.contains(r"/enable-device $targetId"));
+
+    let with_pnputil_only =
+        vdd::build_1167_recovery_ps_script(pnputil, r"ROOT\DISPLAY\0000", Some(inf), None);
+    assert!(with_pnputil_only.contains(r"/remove-device 'ROOT\DISPLAY\0000'"));
+    assert!(with_pnputil_only.contains(r"/add-driver 'C:\Drivers\MttVDD.inf' /install"));
+    assert!(with_pnputil_only.contains(r"/scan-devices"));
+    assert!(with_pnputil_only.contains(r"/enable-device $targetId"));
 }

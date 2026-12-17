@@ -312,14 +312,26 @@ fn build_state() -> State {
     } else {
         host_prefs.language.clone()
     };
+    let vdev = piulink_host_core::virtual_devices::VirtualDeviceManager::new(
+        cfg.root_dir.join("virtual-devices-state.json"),
+        vec![cfg.root_dir.join("drivers")],
+    )
+    .probe();
     let mut state = State {
         ready,
         host_port,
+        addresses: piulink_host_core::diagnostics::detect_lan_ipv4(),
         companion_listening: ready,
-        auto_start: is_registry_autostart_enabled(),
+        auto_start: host_prefs.auto_start || is_registry_autostart_enabled(),
         silent_start: load_tray_prefs().silent_start,
         recover_windows: host_prefs.recover_windows,
         session_guardian: host_prefs.session_guardian,
+        vdd_installed: vdev.vdd_installed,
+        vdd_enabled: vdev.vdd_enabled,
+        vdd_status: vdev.vdd_status,
+        mic_ready: vdev.mic_ready,
+        mic_has_package: vdev.mic_has_package,
+        mic_status: vdev.mic_status,
         file_inbox: host_prefs.file_inbox.clone(),
         languages: Some(Languages {
             selected: selected_lang,

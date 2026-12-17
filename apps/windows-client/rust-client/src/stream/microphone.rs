@@ -23,6 +23,7 @@ pub(super) enum Failure {
     VirtualInput,
     SecureConnection,
     LocalCapture,
+    SelectedLocalCapture,
     UnsupportedBackend,
     Disconnected,
 }
@@ -37,6 +38,9 @@ impl Failure {
             Self::SecureConnection => "无法验证麦克风连接，请确认主机在线并已配对。",
             Self::LocalCapture => {
                 "无法使用本机麦克风，请检查 Windows 权限、默认录音设备和静音设置。"
+            }
+            Self::SelectedLocalCapture => {
+                "无法使用所选麦克风，请改选其他麦克风或检查 Windows 权限、静音和音频格式设置。"
             }
             Self::UnsupportedBackend => "主机未确认所选麦克风接收方式。请检查主机驱动或改为由主机选择。",
             Self::Disconnected => "麦克风连接已断开，请重试。",

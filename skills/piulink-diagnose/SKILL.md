@@ -190,7 +190,7 @@ When troubleshooting connection, pairing, P2P/tunnel, or streaming failures:
 | No audio / virtual sound device missing | Audio output or virtual audio device not ready | Run `piulink-host audio --json` to inspect active sound devices |
 | P2P / direct tunnel connection fails | UDP socket bind blocked or STUN/ICE unreachable | Run `piulink tunnel --json` and `piulink-host tunnel --json` (or compare both receipts) |
 | Stuttering / frame drops / encode-decode errors | Hardware encoder/decoder fallback or bitrate/RTT spike | Run `piulink stream-stats --json` and `piulink-host stream-stats --json` |
-| Diagnostic log upload fails with `HTTP 400` (`invalid_payload: ...`) | Payload violates `POST /piulink/v1/diagnostics` schema: unknown top-level field, unsupported `platform` (e.g. older HarmonyOS/client build), non-whitelisted `events[].code`, `reason`/`symbol` on disallowed event codes in older builds, `description > 500` runes, or UTF-8 body `> 16384` bytes | Run `upload-logs --dry-run --json` to inspect the exact payload and read the server's `invalid_payload: ...` detail; ensure no unknown top-level fields, keep `description` concise (`<= 500` chars), and update older clients to a fixed release |
+| Diagnostic log upload fails with `HTTP 400` (`invalid_payload: ...`) | Payload violates `POST /piulink/v1/diagnostics` schema: unknown top-level field, unsupported `platform` (e.g. older HarmonyOS/client build), non-whitelisted `events[].code`, `reason`/`symbol` on disallowed event codes in older builds, `description > 500` runes, or UTF-8 body `> 32768` bytes (`> 16384` bytes on legacy collectors) | Run `upload-logs --dry-run --json` to inspect the exact payload and read the server's `invalid_payload: ...` detail; ensure no unknown top-level fields, keep `description` concise (`<= 500` chars), and update older clients/collectors to a fixed release |
 
 ## Step 4 — Mandatory Privacy-First Upload Protocol
 
@@ -208,7 +208,7 @@ Never trigger an upload silently. Always use the two-phase stateless protocol:
    ```
 2. **Verify Schema & Privacy, Then Present to User**:
    - Inspect the returned JSON `payload` against the `POST /piulink/v1/diagnostics` contract:
-     - `Content-Type: application/json`, UTF-8 body `<= 16384` bytes.
+     - `Content-Type: application/json`, UTF-8 body `<= 32768` bytes (`<= 16384` bytes for legacy collectors).
      - Allowed top-level fields only: `schema` (`1`), `platform` (`windows-host`, `windows-client`, `macos-client`, `macos-host`, `linux-host`, `linux-client`, `android`, `ios`, `harmony-client`, `web`, `piulink-support`), `version` (`X.Y.Z`), optional `description` (`<= 500` runes, no control chars), and `events` (`1..96` items, prioritizing `error`/`warning`/failure events when capped).
      - Allowed event fields: `time` (Unix seconds), `code` (allowlisted event code), `level` (`debug|info|warning|error`), plus optional allowlisted metadata (`reason`, `symbol`, `value`, `port`, `status`, `elapsedMs`, `build`).
    - Confirm no personal IPs, usernames, hostnames, keys, or invite links remain (strings matching those are automatically scrubbed to `[ip]`, `[path]`, `[url]`, `[redacted]`).

@@ -45,6 +45,30 @@ impl HostTlsIdentity {
         })
     }
 
+    /// Loads the shared `piulink-stream-host` certificate (`host.pem` / `host-key.pem`)
+    /// if present and valid in `dir`.
+    pub fn load_stream_cert(dir: &Path) -> Option<Self> {
+        Self::try_load_pair(dir, "host.pem", "host-key.pem")
+    }
+
+    fn try_load_pair(dir: &Path, cert_name: &str, key_name: &str) -> Option<Self> {
+        let cert_path = dir.join(cert_name);
+        let key_path = dir.join(key_name);
+        if !cert_path.is_file() || !key_path.is_file() {
+            return None;
+        }
+        let cert_pem = fs::read_to_string(&cert_path).ok()?;
+        let key_pem = fs::read_to_string(&key_path).ok()?;
+        let (fp, spki_fp) = compute_pem_cert_and_spki_sha256_upper(&cert_pem).ok()?;
+        build_tls_server_config(&cert_pem, &key_pem).ok()?;
+        Some(Self {
+            cert_pem,
+            key_pem,
+            fingerprint_sha256_upper: fp,
+            spki_fingerprint_sha256_upper: spki_fp,
+        })
+    }
+
     /// Loads or creates a persisted Host TLS identity inside `dir`.
     /// Prefers `host.pem` / `host-key.pem` (shared with `piulink-stream-host`)
     /// so port 48011 and port 48984 present the exact same TLS certificate.
@@ -53,23 +77,8 @@ impl HostTlsIdentity {
             ("host.pem", "host-key.pem"),
             ("host-tls-cert.pem", "host-tls-key.pem"),
         ] {
-            let cert_path = dir.join(cert_name);
-            let key_path = dir.join(key_name);
-            if cert_path.is_file() && key_path.is_file() {
-                if let (Ok(cert_pem), Ok(key_pem)) =
-                    (fs::read_to_string(&cert_path), fs::read_to_string(&key_path))
-                {
-                    if let Ok((fp, spki_fp)) = compute_pem_cert_and_spki_sha256_upper(&cert_pem) {
-                        if build_tls_server_config(&cert_pem, &key_pem).is_ok() {
-                            return Ok(Self {
-                                cert_pem,
-                                key_pem,
-                                fingerprint_sha256_upper: fp,
-                                spki_fingerprint_sha256_upper: spki_fp,
-                            });
-                        }
-                    }
-                }
+            if let Some(identity) = Self::try_load_pair(dir, cert_name, key_name) {
+                return Ok(identity);
             }
         }
         let cert_path = dir.join("host-tls-cert.pem");

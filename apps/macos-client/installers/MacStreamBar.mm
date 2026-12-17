@@ -63,6 +63,39 @@ NSColor* plColorDangerPill()  { return [NSColor colorWithSRGBRed:54 / 255.0 gree
 NSColor* plColorFg()          { return [NSColor colorWithSRGBRed:244 / 255.0 green:244 / 255.0 blue:246 / 255.0 alpha:1.0]; }
 NSColor* plColorMuted()       { return [NSColor colorWithSRGBRed:158 / 255.0 green:159 / 255.0 blue:167 / 255.0 alpha:1.0]; }
 
+static NSString* const kPiuLinkHostScreenOffDefaultsKey = @"PiuLinkHostScreenOff";
+static NSString* const kPiuLinkLockOnDisconnectDefaultsKey = @"PiuLinkLockOnDisconnect";
+
+static bool loadPersistedBool(NSString* key) {
+    @autoreleasepool {
+        return [[NSUserDefaults standardUserDefaults] boolForKey:key];
+    }
+}
+
+static void savePersistedBool(NSString* key, bool enabled) {
+    @autoreleasepool {
+        NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setBool:(enabled ? YES : NO) forKey:key];
+        [defaults synchronize];
+    }
+}
+
+static bool loadPersistedHostScreenOff() {
+    return loadPersistedBool(kPiuLinkHostScreenOffDefaultsKey);
+}
+
+static void savePersistedHostScreenOff(bool enabled) {
+    savePersistedBool(kPiuLinkHostScreenOffDefaultsKey, enabled);
+}
+
+static bool loadPersistedLockOnDisconnect() {
+    return loadPersistedBool(kPiuLinkLockOnDisconnectDefaultsKey);
+}
+
+static void savePersistedLockOnDisconnect(bool enabled) {
+    savePersistedBool(kPiuLinkLockOnDisconnectDefaultsKey, enabled);
+}
+
 struct MacDisplayItem {
     std::string key;
     std::string name;
@@ -1195,6 +1228,8 @@ void ipcLoop() {
         gUiState.currentFps = prefs ? prefs->fps : 60;
         gUiState.bitrateKbps = prefs ? prefs->bitrateKbps : 20000;
         gUiState.ceilingKbps = std::max(gUiState.bitrateKbps, 20000);
+        gUiState.hostScreenOff = loadPersistedHostScreenOff();
+        gUiState.lockOnDisconnect = loadPersistedLockOnDisconnect();
     }
 
     NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -2455,8 +2490,11 @@ void ipcLoop() {
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         nextOff = !gUiState.hostScreenOff;
+        gUiState.hostScreenOff = nextOff;
     }
+    savePersistedHostScreenOff(nextOff);
     piulinkSendPiuLinkControl(6, nextOff ? 1 : 0);
+    wakeCocoaEventLoop();
 }
 
 - (void)onToggleLockOnDisconnect:(id)sender {
@@ -2465,8 +2503,11 @@ void ipcLoop() {
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         nextLock = !gUiState.lockOnDisconnect;
+        gUiState.lockOnDisconnect = nextLock;
     }
+    savePersistedLockOnDisconnect(nextLock);
     piulinkSendPiuLinkControl(7, nextLock ? 1 : 0);
+    wakeCocoaEventLoop();
 }
 
 - (void)onSendCtrlAltDel:(id)sender {
@@ -2843,16 +2884,26 @@ static void plRevealCursorForChrome() {
 void piulinkMacNotifyFirstFrame(int width, int height, int fps, const char* codecName) {
     bool wasFirst = false;
     bool showLocal = false;
+    bool shouldHostScreenOff = false;
+    bool shouldLockOnDisconnect = false;
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         wasFirst = !gUiState.hasFirstFrame;
         gUiState.hasFirstFrame = true;
         showLocal = gUiState.localCursor;
+        shouldHostScreenOff = gUiState.hostScreenOff;
+        shouldLockOnDisconnect = gUiState.lockOnDisconnect;
         gUiState.failureDetail.clear();
         if (width > 0) gUiState.currentW = width;
         if (height > 0) gUiState.currentH = height;
         if (fps > 0) gUiState.currentFps = fps;
         if (codecName && codecName[0] != '\0') gUiState.codecName = codecName;
+    }
+    if (wasFirst && shouldHostScreenOff) {
+        piulinkSendPiuLinkControl(6, 1);
+    }
+    if (wasFirst && shouldLockOnDisconnect) {
+        piulinkSendPiuLinkControl(7, 1);
     }
     if (wasFirst && qgetenv("PIULINK_REPORT_LIVE_STREAM_MODE") == "1") {
         std::fputs("PIULINK_FIRST_FRAME\n", stdout);
@@ -2898,6 +2949,11 @@ void piulinkMacStreamBarStart() {
     pl_client_stream_display_reset();
     pl_client_stream_controls_reset();
     pl_client_stream_bitrate_reset(0, true, true, 0);
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        gUiState.hostScreenOff = loadPersistedHostScreenOff();
+        gUiState.lockOnDisconnect = loadPersistedLockOnDisconnect();
+    }
     if (!isHeadlessLoopbackMode()) {
         gIpcThread = std::thread(ipcLoop);
     }
@@ -2944,14 +3000,30 @@ void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double rec
         }
         const int ack6 = piulinkGetPiuLinkControlAck(6);
         if (ack6 == 2) {
+            if (!gUiState.hostScreenOff) {
+                savePersistedHostScreenOff(true);
+            }
             gUiState.hostScreenOff = true;
-        } else if (ack6 == 1 || ack6 == 0) {
+        } else if (ack6 == 1) {
+            if (gUiState.hostScreenOff) {
+                savePersistedHostScreenOff(false);
+            }
+            gUiState.hostScreenOff = false;
+        } else if (ack6 == 0) {
             gUiState.hostScreenOff = false;
         }
         const int ack7 = piulinkGetPiuLinkControlAck(7);
         if (ack7 == 2) {
+            if (!gUiState.lockOnDisconnect) {
+                savePersistedLockOnDisconnect(true);
+            }
             gUiState.lockOnDisconnect = true;
-        } else if (ack7 == 1 || ack7 == 0) {
+        } else if (ack7 == 1) {
+            if (gUiState.lockOnDisconnect) {
+                savePersistedLockOnDisconnect(false);
+            }
+            gUiState.lockOnDisconnect = false;
+        } else if (ack7 == 0) {
             gUiState.lockOnDisconnect = false;
         }
         gTelemetry = {

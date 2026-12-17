@@ -263,10 +263,17 @@ pub fn compute_invite_room(owner: &str, host_id: Uuid) -> String {
 }
 
 /// Loads an RSA-2048 identity for Direct Invite offer unwrapping:
-/// - First checks `paths.host_cert_file()` / `paths.host_key_file()` (if the host key is RSA).
+/// - First checks `paths.stream_host_cert_file()` / `paths.stream_host_key_file()` (`sunshine_dir/host.pem`).
+/// - Second checks `paths.host_cert_file()` / `paths.host_key_file()` (if the host key is RSA).
 /// - Otherwise loads or generates a dedicated `direct-rsa-cert.pem` / `direct-rsa-key.pem`
 ///   inside `paths.data_dir` with private permissions (`0600` on Unix).
 pub fn load_or_create_direct_rsa_identity(paths: &XdgPaths) -> Result<(String, RsaPrivateKey)> {
+    if let Ok(id) = try_load_rsa_pair(
+        &paths.stream_host_cert_file(),
+        &paths.stream_host_key_file(),
+    ) {
+        return Ok(id);
+    }
     if let Ok(id) = try_load_rsa_pair(&paths.host_cert_file(), &paths.host_key_file()) {
         return Ok(id);
     }
@@ -566,6 +573,17 @@ struct ServerWorkerHandle {
     _handle: Option<JoinHandle<()>>,
 }
 
+struct CachedDirectRsaIdentity {
+    stream_cert_mtime: Option<std::time::SystemTime>,
+    stream_key_mtime: Option<std::time::SystemTime>,
+    cert_b64: String,
+    private_key: RsaPrivateKey,
+}
+
+fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
 /// Supervisor loop that dynamically reconciles one concurrent worker thread per
 /// configured rendezvous server in `invite.service_urls`.
 fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
@@ -573,7 +591,7 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
     let shared_running: Arc<Mutex<Vec<ActivePunch>>> = Arc::new(Mutex::new(Vec::new()));
     let shared_seen: Arc<Mutex<HashMap<(String, String), i64>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let shared_identity: Arc<Mutex<Option<(String, RsaPrivateKey)>>> = Arc::new(Mutex::new(None));
+    let shared_identity: Arc<Mutex<Option<CachedDirectRsaIdentity>>> = Arc::new(Mutex::new(None));
     let mut workers: HashMap<String, ServerWorkerHandle> = HashMap::new();
 
     while !stop.load(Ordering::Relaxed) {
@@ -678,7 +696,7 @@ fn run_server_worker(
     worker_stop: Arc<AtomicBool>,
     shared_running: Arc<Mutex<Vec<ActivePunch>>>,
     shared_seen: Arc<Mutex<HashMap<(String, String), i64>>>,
-    shared_identity: Arc<Mutex<Option<(String, RsaPrivateKey)>>>,
+    shared_identity: Arc<Mutex<Option<CachedDirectRsaIdentity>>>,
 ) {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(35)))
@@ -729,15 +747,28 @@ fn run_server_worker(
             last_presence_publish = Some(Instant::now());
         }
 
+        let cur_cert_mtime = file_mtime(&paths.stream_host_cert_file());
+        let cur_key_mtime = file_mtime(&paths.stream_host_key_file());
         let identity_opt = {
             let mut guard = shared_identity.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((ref c, ref k)) = *guard {
-                Some((c.clone(), k.clone()))
+            let is_fresh = guard.as_ref().is_some_and(|cached| {
+                cached.stream_cert_mtime == cur_cert_mtime
+                    && cached.stream_key_mtime == cur_key_mtime
+            });
+            if is_fresh {
+                guard
+                    .as_ref()
+                    .map(|c| (c.cert_b64.clone(), c.private_key.clone()))
             } else {
                 match load_or_create_direct_rsa_identity(&paths) {
-                    Ok(id) => {
-                        *guard = Some(id.clone());
-                        Some(id)
+                    Ok((cert_b64, private_key)) => {
+                        *guard = Some(CachedDirectRsaIdentity {
+                            stream_cert_mtime: cur_cert_mtime,
+                            stream_key_mtime: cur_key_mtime,
+                            cert_b64: cert_b64.clone(),
+                            private_key: private_key.clone(),
+                        });
+                        Some((cert_b64, private_key))
                     }
                     Err(err) => {
                         eprintln!("Linux direct invite RSA identity unavailable: {err}");

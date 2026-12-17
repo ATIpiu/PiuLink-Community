@@ -235,8 +235,9 @@ impl MicrophoneManager {
     }
 
     /// Queries the live PulseAudio / PipeWire server via `pactl list short sources`
-    /// with a bounded 2-second timeout.
-    pub fn query_live_status(&self) -> MicrophoneStatus {
+    /// with a bounded 2-second timeout, returning an actionable error when `pactl` is
+    /// missing or the audio daemon is unreachable.
+    pub fn probe_live_status(&self) -> Result<MicrophoneStatus> {
         use std::io::Read;
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
@@ -245,44 +246,73 @@ impl MicrophoneManager {
         cmd.args(["list", "short", "sources"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if let Ok(mut child) = cmd.spawn() {
-            let mut stdout = child.stdout.take();
-            let reader = std::thread::spawn(move || {
-                let mut buf = String::new();
-                if let Some(ref mut pipe) = stdout {
-                    let _ = pipe.read_to_string(&mut buf);
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| classify_audio_tool_spawn_error("pactl", &e))?;
+
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let out_reader = std::thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(ref mut pipe) = stdout {
+                let _ = pipe.read_to_string(&mut buf);
+            }
+            buf
+        });
+        let err_reader = std::thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(ref mut pipe) = stderr {
+                let _ = pipe.read_to_string(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let out = out_reader.join().unwrap_or_default();
+                    let err_out = err_reader.join().unwrap_or_default();
+                    if status.success() {
+                        return Ok(self.status_from_pactl(&out));
+                    }
+                    return Err(classify_pactl_failure(
+                        "list short sources",
+                        status.code(),
+                        &err_out,
+                    ));
                 }
-                buf
-            });
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let out = reader.join().unwrap_or_default();
-                        if status.success() {
-                            return self.status_from_pactl(&out);
-                        }
-                        break;
-                    }
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = reader.join();
-                        break;
-                    }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
+                    bail!("PulseAudio/PipeWire daemon timed out while running 'pactl list short sources'.");
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
+                    bail!("Failed to wait for 'pactl list short sources': {e}");
                 }
             }
         }
-        MicrophoneStatus {
+    }
+
+    /// Queries the live PulseAudio / PipeWire server via `pactl list short sources`
+    /// with a bounded 2-second timeout.
+    pub fn query_live_status(&self) -> MicrophoneStatus {
+        self.probe_live_status().unwrap_or_else(|_| MicrophoneStatus {
             supported: false,
             in_use: false,
             sink: self.state.sink_name.clone(),
             source: self.state.source_name.clone(),
-        }
+        })
     }
 }
 
@@ -389,42 +419,155 @@ pub struct LinuxMicrophoneOutput {
     device_name: String,
 }
 
+fn classify_audio_tool_spawn_error(tool: &str, err: &std::io::Error) -> anyhow::Error {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        anyhow::anyhow!(
+            "Required audio utility '{tool}' was not found in PATH. Install the 'pulseaudio-utils' package (provides pactl and pacat) to enable Linux virtual microphone support."
+        )
+    } else {
+        anyhow::anyhow!("Failed to execute '{tool}': {err}")
+    }
+}
+
+fn is_daemon_unreachable_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("connection failure")
+        || lower.contains("connection refused")
+        || lower.contains("pa_context_connect")
+        || lower.contains("connection terminated")
+        || lower.contains("failed to connect")
+        || lower.contains("no pulseaudio")
+        || lower.contains("server not found")
+}
+
+fn classify_pactl_failure(action: &str, code: Option<i32>, stderr: &str) -> anyhow::Error {
+    let trimmed = stderr.trim();
+    let detail = if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(": {trimmed}")
+    };
+    if is_daemon_unreachable_stderr(trimmed) {
+        anyhow::anyhow!(
+            "PulseAudio/PipeWire daemon is unreachable while running 'pactl {action}'{detail}. Ensure pipewire-pulse or pulseaudio is running in the user session."
+        )
+    } else {
+        let code_str = code
+            .map(|c| format!(" (exit code {c})"))
+            .unwrap_or_default();
+        anyhow::anyhow!("'pactl {action}' failed{code_str}{detail}.")
+    }
+}
+
+fn spawn_and_verify_pacat(
+    program: &str,
+    args: &[String],
+    settle: std::time::Duration,
+) -> Result<(std::process::Child, std::process::ChildStdin)> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| classify_audio_tool_spawn_error(program, &e))?;
+
+    std::thread::sleep(settle);
+
+    match child.try_wait() {
+        Ok(Some(status)) => {
+            let mut err_buf = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err_buf);
+            }
+            let trimmed = err_buf.trim();
+            let detail = if trimmed.is_empty() {
+                String::new()
+            } else {
+                format!(": {trimmed}")
+            };
+            bail!("'{program}' exited immediately after launch ({status}){detail}.");
+        }
+        Ok(None) => {
+            // Drain stderr in the background so a long-lived pacat process never blocks on a full pipe.
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = std::thread::Builder::new()
+                    .name("piulink-pacat-stderr".to_string())
+                    .spawn(move || {
+                        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+                    });
+            }
+        }
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("Failed to verify '{program}' startup status: {e}");
+        }
+    }
+
+    let stdin = child
+        .stdin
+        .take()
+        .context("pacat process did not provide stdin pipe")?;
+    Ok((child, stdin))
+}
+
 impl LinuxMicrophoneOutput {
     pub fn open(manager: &MicrophoneManager) -> Result<Self> {
         use std::process::{Command, Stdio};
+        use std::time::Duration;
 
-        let status = manager.query_live_status();
+        let status = manager.probe_live_status()?;
         if !status.supported {
             for cmd in manager.plan_setup_commands() {
                 if cmd.program == "pactl" {
-                    let _ = Command::new(&cmd.program)
+                    let output = Command::new(&cmd.program)
                         .args(&cmd.args)
                         .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .output()
+                        .map_err(|e| classify_audio_tool_spawn_error(&cmd.program, &e))?;
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                        if is_daemon_unreachable_stderr(&stderr) {
+                            return Err(classify_pactl_failure(
+                                &cmd.args.join(" "),
+                                output.status.code(),
+                                &stderr,
+                            ));
+                        }
+                        let code_str = output
+                            .status
+                            .code()
+                            .map(|c| format!(" (exit code {c})"))
+                            .unwrap_or_default();
+                        let detail = if stderr.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {stderr}")
+                        };
+                        bail!(
+                            "Failed to create PulseAudio/PipeWire virtual microphone sink/source via 'pactl {}'{code_str}{detail}.",
+                            cmd.args.join(" ")
+                        );
+                    }
                 }
             }
-            if !manager.query_live_status().supported {
+            if !manager.probe_live_status()?.supported {
                 bail!(
-                    "PulseAudio/PipeWire virtual microphone source '{}' is unavailable.",
+                    "Failed to create PulseAudio/PipeWire virtual microphone source '{}': source is still unavailable after setup.",
                     manager.state().source_name
                 );
             }
         }
 
         let pacat = manager.plan_pacat_command();
-        let mut child = Command::new(&pacat.program)
-            .args(&pacat.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("failed to spawn {}", pacat.program))?;
-        let stdin = child
-            .stdin
-            .take()
-            .context("pacat process did not provide stdin pipe")?;
+        let (child, stdin) =
+            spawn_and_verify_pacat(&pacat.program, &pacat.args, Duration::from_millis(25))?;
         Ok(Self {
             child,
             stdin: Some(stdin),
@@ -454,5 +597,72 @@ impl Drop for LinuxMicrophoneOutput {
         self.stdin.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+    use std::time::Duration;
+
+    #[test]
+    fn spawn_not_found_error_mentions_pulseaudio_utils() {
+        let err = classify_audio_tool_spawn_error("pactl", &Error::new(ErrorKind::NotFound, "not found"));
+        let msg = err.to_string();
+        assert!(msg.contains("pactl"), "unexpected message: {msg}");
+        assert!(msg.contains("pulseaudio-utils"), "unexpected message: {msg}");
+
+        let err2 = classify_audio_tool_spawn_error("pacat", &Error::new(ErrorKind::NotFound, "not found"));
+        let msg2 = err2.to_string();
+        assert!(msg2.contains("pacat"), "unexpected message: {msg2}");
+        assert!(msg2.contains("pulseaudio-utils"), "unexpected message: {msg2}");
+    }
+
+    #[test]
+    fn pactl_failure_distinguishes_daemon_unreachable_vs_other_error() {
+        let daemon_err = classify_pactl_failure(
+            "list short sources",
+            Some(1),
+            "Connection failure: Connection refused\npa_context_connect() failed: Connection refused\n",
+        );
+        let daemon_msg = daemon_err.to_string();
+        assert!(daemon_msg.contains("daemon is unreachable"), "unexpected: {daemon_msg}");
+
+        let module_err = classify_pactl_failure(
+            "load-module module-null-sink",
+            Some(1),
+            "Failure: Module initialization failed\n",
+        );
+        let module_msg = module_err.to_string();
+        assert!(!module_msg.contains("daemon is unreachable"), "unexpected: {module_msg}");
+        assert!(module_msg.contains("Module initialization failed"), "unexpected: {module_msg}");
+    }
+
+    #[test]
+    fn spawn_and_verify_pacat_rejects_missing_binary_and_immediate_exit() {
+        let missing = spawn_and_verify_pacat(
+            "piulink-nonexistent-pacat-binary-xyz",
+            &[],
+            Duration::from_millis(5),
+        );
+        let missing_msg = missing.expect_err("missing binary must fail").to_string();
+        assert!(missing_msg.contains("pulseaudio-utils"), "unexpected: {missing_msg}");
+
+        #[cfg(windows)]
+        let (prog, args) = (
+            "cmd",
+            vec!["/C".to_string(), "echo pacat-boom 1>&2 & exit /B 2".to_string()],
+        );
+        #[cfg(not(windows))]
+        let (prog, args) = (
+            "sh",
+            vec!["-c".to_string(), "echo pacat-boom >&2; exit 2".to_string()],
+        );
+
+        let exited = spawn_and_verify_pacat(prog, &args, Duration::from_millis(25));
+        let exited_msg = exited.expect_err("immediate exit must fail").to_string();
+        assert!(exited_msg.contains("exited immediately"), "unexpected: {exited_msg}");
+        assert!(exited_msg.contains("pacat-boom"), "unexpected: {exited_msg}");
     }
 }

@@ -14,8 +14,8 @@ use piulink_linux_host::display::{
 };
 use piulink_linux_host::host_state::{
     append_host_log, is_valid_custom_port, load_paired_fingerprints_from_file,
-    open_host_log_append, write_atomic_private, HostStateStore, XdgPaths, COMPANION_PORT,
-    DEFAULT_HTTP_PORT, MAX_CUSTOM_PORT, MIN_CUSTOM_PORT,
+    open_host_log_append, try_load_host_tls_identity, write_atomic_private, HostStateStore,
+    XdgPaths, COMPANION_PORT, DEFAULT_HTTP_PORT, MAX_CUSTOM_PORT, MIN_CUSTOM_PORT,
 };
 use piulink_linux_host::internal_media;
 use piulink_linux_host::invite::{
@@ -396,9 +396,18 @@ fn serve_loop(
         );
     }
     let state_file = paths.host_state_file();
+    let stream_cert_file = paths.stream_host_cert_file();
+    let stream_key_file = paths.stream_host_key_file();
     let mut last_state_mtime = std::fs::metadata(&state_file)
         .ok()
         .and_then(|m| m.modified().ok());
+    let mut last_stream_cert_mtime = std::fs::metadata(&stream_cert_file)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let mut last_stream_key_mtime = std::fs::metadata(&stream_key_file)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let mut current_fingerprint = store.host_fingerprint().to_string();
     let mut last_reload_check = Instant::now();
     let deadline = opts
         .serve_duration_ms
@@ -441,6 +450,39 @@ fn serve_loop(
                 if let Ok(fps) = load_paired_fingerprints_from_file(&state_file) {
                     server.set_paired_fingerprints(fps);
                     last_state_mtime = current_mtime;
+                }
+            }
+            let cur_cert_mtime = std::fs::metadata(&stream_cert_file)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            let cur_key_mtime = std::fs::metadata(&stream_key_file)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            if cur_cert_mtime != last_stream_cert_mtime || cur_key_mtime != last_stream_key_mtime {
+                if let Ok(new_identity) =
+                    try_load_host_tls_identity(&stream_cert_file, &stream_key_file)
+                {
+                    if new_identity.fingerprint != current_fingerprint {
+                        if let Err(err) = server.set_tls_identity(&new_identity) {
+                            append_host_log(&format!(
+                                "failed to hot-reload Companion TLS identity from {}: {err}",
+                                stream_cert_file.display()
+                            ));
+                        } else {
+                            append_host_log(&format!(
+                                "hot-reloaded Companion TLS identity from {} (fp={})",
+                                stream_cert_file.display(),
+                                new_identity.fingerprint
+                            ));
+                            current_fingerprint = new_identity.fingerprint.clone();
+                            let _ = HostStateStore::open(paths.clone());
+                            last_state_mtime = std::fs::metadata(&state_file)
+                                .ok()
+                                .and_then(|m| m.modified().ok());
+                        }
+                    }
+                    last_stream_cert_mtime = cur_cert_mtime;
+                    last_stream_key_mtime = cur_key_mtime;
                 }
             }
         }

@@ -188,6 +188,7 @@ impl State {
             stream_bar::TOGGLE_VIEW_ONLY => self.toggle_view_only(window),
             stream_bar::TOGGLE_HOST_SCREEN_OFF => {
                 let next = !controls.host_screen_off.load(Ordering::Acquire);
+                super::state::save_host_screen_off(next);
                 self.enqueue(Input::Extension {
                     operation: 6,
                     value: u32::from(next),
@@ -220,6 +221,7 @@ impl State {
             }
             stream_bar::TOGGLE_LOCK_ON_DISCONNECT => {
                 let next = !controls.lock_on_disconnect.load(Ordering::Acquire);
+                super::state::save_lock_on_disconnect(next);
                 self.enqueue(Input::Extension {
                     operation: 7,
                     value: u32::from(next),
