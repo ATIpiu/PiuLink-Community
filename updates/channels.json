@@ -1,27 +1,27 @@
 {
   "win-suite": {
-    "version": "0.2.317",
-    "tag": "windows-0.2.317",
-    "name": "PiuLink-Windows-0.2.317-win-x64.exe",
-    "bytes": 19376281,
-    "sha256": "b49e33bda594af0d81c516ad0ce3c76d2811dd16d007907ce7a832fb3c12630c",
-    "mapSha256": "1146784750d89209eea4b3624a0f7959e189e99caa4614809909e7f68d2ad50e"
+    "version": "0.2.318",
+    "tag": "windows-0.2.318",
+    "name": "PiuLink-Windows-0.2.318-win-x64.exe",
+    "bytes": 19382761,
+    "sha256": "0d14e52b74e532901d3c560e4fafe62ba8286b8890c72c067acda5528f1da214",
+    "mapSha256": "b09546012c311e9c422664fe864613853dd30945e6bd928a7fbad71af256655c"
   },
   "win-client": {
-    "version": "0.2.317",
-    "tag": "windows-0.2.317",
-    "name": "PiuLink-Windows-0.2.317-win-x64.exe",
-    "bytes": 19376281,
-    "sha256": "b49e33bda594af0d81c516ad0ce3c76d2811dd16d007907ce7a832fb3c12630c",
-    "mapSha256": "1146784750d89209eea4b3624a0f7959e189e99caa4614809909e7f68d2ad50e"
+    "version": "0.2.318",
+    "tag": "windows-0.2.318",
+    "name": "PiuLink-Windows-0.2.318-win-x64.exe",
+    "bytes": 19382761,
+    "sha256": "0d14e52b74e532901d3c560e4fafe62ba8286b8890c72c067acda5528f1da214",
+    "mapSha256": "b09546012c311e9c422664fe864613853dd30945e6bd928a7fbad71af256655c"
   },
   "win-host": {
-    "version": "0.2.317",
-    "tag": "windows-0.2.317",
-    "name": "PiuLink-Windows-0.2.317-win-x64.exe",
-    "bytes": 19376281,
-    "sha256": "b49e33bda594af0d81c516ad0ce3c76d2811dd16d007907ce7a832fb3c12630c",
-    "mapSha256": "1146784750d89209eea4b3624a0f7959e189e99caa4614809909e7f68d2ad50e"
+    "version": "0.2.318",
+    "tag": "windows-0.2.318",
+    "name": "PiuLink-Windows-0.2.318-win-x64.exe",
+    "bytes": 19382761,
+    "sha256": "0d14e52b74e532901d3c560e4fafe62ba8286b8890c72c067acda5528f1da214",
+    "mapSha256": "b09546012c311e9c422664fe864613853dd30945e6bd928a7fbad71af256655c"
   },
   "android-client": {
     "version": "0.3.399",
