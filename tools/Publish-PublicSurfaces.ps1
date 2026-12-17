@@ -46,6 +46,9 @@ function Deploy-VpsDelta([string]$DistDir, [string]$HostName, [string]$Slug) {
         throw 'Refusing VPS deployment: dist/index.html does not use /piulink/assets/.'
     }
     $includeItems = @('index.html', 'assets')
+    if (Test-Path -LiteralPath (Join-Path $DistDir 'help') -PathType Container) {
+        $includeItems += 'help'
+    }
     if (Test-Path -LiteralPath (Join-Path $DistDir 'sitemap.xml') -PathType Leaf) {
         $includeItems += 'sitemap.xml'
     }
