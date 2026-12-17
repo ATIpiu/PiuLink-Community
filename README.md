@@ -27,7 +27,7 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 | Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.318](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.318) |
 | macOS | [Apple Silicon / Intel DMG](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.41](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.41) |
 | Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.2.3](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-suite-0.2.3) |
-| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.399](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.399) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.400](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.400) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.21](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.21) |
 
 1. **安装与首次使用**：Windows 直接安装单一整合版 `PiuLink-Windows-*-win-x64.exe`（缺失 WebView2 时自动引导安装，内置系统托盘与开机自启）；macOS 推荐打开 `.dmg` 拖入「应用程序」，首次授权支持置顶拖拽引导窗直接拖入系统设置；Linux 安装单包 `piulink-suite_*_amd64.deb`。
