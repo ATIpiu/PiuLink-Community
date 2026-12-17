@@ -37,6 +37,7 @@ public final class VirtualKeyItem {
     public float yPercent;
     public float sizeDp;
     public boolean toggle;
+    public boolean holdUntilRelease = true;
     public final VirtualKeySlot[] wheelSlots;
 
     public VirtualKeyItem(
@@ -124,8 +125,10 @@ public final class VirtualKeyItem {
     }
 
     public VirtualKeyItem copy() {
-        return new VirtualKeyItem(id, type, label, vk, modifiers, mouseButton, scrollDelta,
+        VirtualKeyItem copy = new VirtualKeyItem(id, type, label, vk, modifiers, mouseButton, scrollDelta,
                 xPercent, yPercent, sizeDp, toggle, wheelSlots);
+        copy.holdUntilRelease = holdUntilRelease;
+        return copy;
     }
 
     public void setPositionPercent(float x, float y) {
@@ -156,6 +159,7 @@ public final class VirtualKeyItem {
                 slotsArray.put(slot.toJson());
             }
             obj.put("wheelSlots", slotsArray);
+            obj.put("holdUntilRelease", holdUntilRelease);
         }
         return obj;
     }
@@ -188,8 +192,12 @@ public final class VirtualKeyItem {
                 }
             }
         }
-        return new VirtualKeyItem(id, type, label, vk, modifiers, mouseButton, scrollDelta,
+        VirtualKeyItem item = new VirtualKeyItem(id, type, label, vk, modifiers, mouseButton, scrollDelta,
                 xPercent, yPercent, sizeDp, toggle, slots);
+        if (TYPE_CUSTOM_WHEEL.equals(type)) {
+            item.holdUntilRelease = obj.optBoolean("holdUntilRelease", true);
+        }
+        return item;
     }
 
     public static float defaultSizeDp(String type) {

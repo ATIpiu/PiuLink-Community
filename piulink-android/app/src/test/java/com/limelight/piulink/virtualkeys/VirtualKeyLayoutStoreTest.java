@@ -53,6 +53,7 @@ public class VirtualKeyLayoutStoreTest {
         slots[VirtualKeyDirection.DIRECTION_UP_RIGHT] = new VirtualKeySlot(0x20, (byte) 1, "跳");
         VirtualKeyItem wheel = new VirtualKeyItem("wheel_custom", VirtualKeyItem.TYPE_CUSTOM_WHEEL, "我的轮盘",
                 0, (byte) 0, (byte) 0, (byte) 0, 0.2f, 0.7f, 92f, false, slots);
+        wheel.holdUntilRelease = false;
 
         String json = VirtualKeyLayoutStore.serialize(java.util.Collections.singletonList(wheel));
         List<VirtualKeyItem> restored = VirtualKeyLayoutStore.deserialize(json);
@@ -67,6 +68,7 @@ public class VirtualKeyLayoutStoreTest {
         assertEquals(1, item.getWheelSlot(VirtualKeyDirection.DIRECTION_UP_RIGHT).modifiers);
         assertEquals("跳", item.getWheelSlot(VirtualKeyDirection.DIRECTION_UP_RIGHT).label);
         assertTrue(item.getWheelSlot(VirtualKeyDirection.DIRECTION_DOWN_LEFT).isEmpty());
+        assertFalse(item.holdUntilRelease);
     }
 
     @Test

@@ -481,7 +481,36 @@ public final class VirtualKeyOverlayController {
         AlertDialog.Builder builder = new TouchDialog(activity).setTitle(R.string.vk_config_wheel_title);
         builder.setItems(titles, (d, idx) -> showWheelDirectionDialog(item, idx, dirNames[idx]));
         builder.setNegativeButton(android.R.string.cancel, null);
-        builder.show();
+        AlertDialog dialog = builder.show();
+        attachWheelModeSwitch(dialog, item);
+    }
+
+    private void attachWheelModeSwitch(AlertDialog dialog, VirtualKeyItem item) {
+        View cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+        if (cancel == null || !(cancel.getParent() instanceof ViewGroup)) return;
+        ViewGroup parent = (ViewGroup) cancel.getParent();
+        android.widget.Switch toggle = new android.widget.Switch(activity);
+        toggle.setText(R.string.vk_config_hold_release);
+        toggle.setTextSize(13f);
+        toggle.setChecked(item.holdUntilRelease);
+        int pad = dp(6);
+        toggle.setPadding(pad, dp(2), pad, dp(2));
+        toggle.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            item.holdUntilRelease = isChecked;
+            VirtualKeyLayoutStore.saveLayout(activity, items);
+        });
+        ViewGroup.LayoutParams lp;
+        if (parent instanceof LinearLayout) {
+            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            llp.gravity = Gravity.CENTER_VERTICAL;
+            llp.setMarginStart(dp(12));
+            lp = llp;
+        } else {
+            lp = new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        parent.addView(toggle, Math.max(0, parent.indexOfChild(cancel)), lp);
     }
 
     private void showWheelDirectionDialog(VirtualKeyItem item, int direction, String dirName) {

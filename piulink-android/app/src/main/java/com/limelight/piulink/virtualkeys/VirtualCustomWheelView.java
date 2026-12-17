@@ -411,11 +411,16 @@ public final class VirtualCustomWheelView extends View {
 
         int next = VirtualKeyDirection.computeSector(dx, dy, radius);
         if (next != activeDirection) {
-            if (activeDirection != VirtualKeyDirection.DIRECTION_NONE) {
-                releaseSlot(activeDirection);
-            }
-            if (next != VirtualKeyDirection.DIRECTION_NONE) {
-                pressSlot(next);
+            if (item.holdUntilRelease) {
+                if (activeDirection != VirtualKeyDirection.DIRECTION_NONE) {
+                    releaseSlot(activeDirection);
+                }
+                if (next != VirtualKeyDirection.DIRECTION_NONE) {
+                    pressSlot(next);
+                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                }
+            } else if (next != VirtualKeyDirection.DIRECTION_NONE) {
+                tapSlot(next);
                 performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             }
             activeDirection = next;
@@ -425,7 +430,9 @@ public final class VirtualCustomWheelView extends View {
 
     private void releaseDirection() {
         if (activeDirection != VirtualKeyDirection.DIRECTION_NONE) {
-            releaseSlot(activeDirection);
+            if (item.holdUntilRelease) {
+                releaseSlot(activeDirection);
+            }
             activeDirection = VirtualKeyDirection.DIRECTION_NONE;
         }
     }
@@ -434,6 +441,14 @@ public final class VirtualCustomWheelView extends View {
         VirtualKeySlot slot = item.getWheelSlot(direction);
         if (slot != null && !slot.isEmpty()) {
             dispatcher.setKeyComboPressed(slot.vk, slot.modifiers, true);
+        }
+    }
+
+    private void tapSlot(int direction) {
+        VirtualKeySlot slot = item.getWheelSlot(direction);
+        if (slot != null && !slot.isEmpty()) {
+            dispatcher.setKeyComboPressed(slot.vk, slot.modifiers, true);
+            dispatcher.setKeyComboPressed(slot.vk, slot.modifiers, false);
         }
     }
 
