@@ -355,6 +355,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         autoBitrateHandler.removeCallbacks(restoreInviteBitrate);
         autoBitrateHandler.postDelayed(restoreInviteBitrate, 250);
     }
+
+    private void updateAutoBitrateForVideoMode(int width, int height, int fps) {
+        if (autoBitrateSession == null || conn == null || !connected || !conn.supportsPiuLinkControl() ||
+                width <= 0 || height <= 0 || fps <= 0 || manualStreamBitrateKbps > 0) return;
+        int target = autoBitrateSession.reconfigureVideoMode(width, height, fps);
+        if (target > 0 && conn.setLiveBitrate(target)) {
+            lastRequestedNetworkBitrate = target;
+            LimeLog.info("Auto bitrate updated for video mode " + width + "x" + height + "@" + fps +
+                    ": target " + target + " Kbps");
+        }
+    }
     private long streamConnectedAtMs;
     private boolean videoStallReported;
     private final VideoReceiveWindow videoReceiveWindow = new VideoReceiveWindow();
@@ -3021,6 +3032,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 streamView.setDesiredAspectRatio(width / (double)height);
             }
             onLiveCaptureChanged(lastCaptureWidth, lastCaptureHeight);
+            updateAutoBitrateForVideoMode(width, height, prefConfig.fps);
             scheduleInviteBitrateRestore();
         });
     }
@@ -4781,11 +4793,19 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             public void applied(int fps) {
                 prefConfig.fps = fps;
                 decoderRenderer.setLiveFrameRate(fps);
+                updateAutoBitrateForVideoMode(prefConfig.width, prefConfig.height, fps);
                 scheduleInviteBitrateRestore();
                 Surface surface = streamView.getHolder().getSurface();
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface.isValid())
                     surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
                 showStreamToast(getString(R.string.stream_toast_fps_applied, fps));
+            }
+            @Override
+            public void resolutionApplied(int width, int height, int fps, boolean virtual, String revision) {
+                if (width <= 0 || height <= 0) return;
+                onVideoSizeRendered(width, height);
+                onLiveCaptureChanged(width, height);
+                updateAutoBitrateForVideoMode(width, height, prefConfig.fps);
             }
             @Override
             public void superScreenSwitched(boolean superScreen, int width, int height, int fps) {

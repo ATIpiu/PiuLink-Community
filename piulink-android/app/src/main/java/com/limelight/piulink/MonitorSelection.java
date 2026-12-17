@@ -512,7 +512,7 @@ public final class MonitorSelection {
     public interface StreamMode {
         boolean supports(int width, int height, int fps);
         void applied(int fps);
-        default void resolutionApplied(DisplayInventoryClient.Mode desktop, boolean virtual, String revision) {}
+        default void resolutionApplied(int width, int height, int fps, boolean virtual, String revision) {}
         default void superScreenSwitched(boolean superScreen, int width, int height, int fps) {}
     }
 
@@ -708,21 +708,23 @@ public final class MonitorSelection {
                         PreferenceConfiguration.displaySettingsRevision(activity));
                 selection.streamMode.applied(fps);
             }
-            @Override public void resolutionApplied(DisplayInventoryClient.Mode desktop, boolean virtual, String revision) {
+            @Override public void resolutionApplied(int width, int height, int fps, boolean virtual, String revision) {
                 if (!isCurrent(activity, selection)) return;
-                selection.captureChanged.move(desktop.width, desktop.height);
+                selection.captureChanged.move(width, height);
                 if (virtual) {
+                    String resolution = width + "x" + height;
                     SharedPreferences.Editor editor = preferences(activity).edit()
-                            .putString(key(superProfile) + RESOLUTION_SUFFIX, desktop.resolution())
-                            .putInt(key(superProfile) + REFRESH_RATE_SUFFIX, desktop.fps);
+                            .putString(key(superProfile) + RESOLUTION_SUFFIX, resolution)
+                            .putInt(key(superProfile) + REFRESH_RATE_SUFFIX, fps);
                     if (isSuperScreenProfile(host) && !superProfile.equals(host)) {
-                        editor.putString(key(host) + RESOLUTION_SUFFIX, desktop.resolution())
-                                .putInt(key(host) + REFRESH_RATE_SUFFIX, desktop.fps);
+                        editor.putString(key(host) + RESOLUTION_SUFFIX, resolution)
+                                .putInt(key(host) + REFRESH_RATE_SUFFIX, fps);
                     }
                     editor.apply();
                 } else {
-                    rememberPhysicalResolution(activity, physicalProfile, desktop.width, desktop.height, revision);
+                    rememberPhysicalResolution(activity, physicalProfile, width, height, revision);
                 }
+                selection.streamMode.resolutionApplied(width, height, fps, virtual, revision);
             }
             @Override public void superScreenSwitched(boolean superScreen, int width, int height, int fps) {
                 if (!isCurrent(activity, selection)) return;
