@@ -46,4 +46,50 @@ public class VirtualKeyLayoutStoreTest {
         List<VirtualKeyItem> fallback = VirtualKeyLayoutStore.deserialize("{broken");
         assertEquals(VirtualKeyLayoutStore.defaultGamingLayout().size(), fallback.size());
     }
+
+    @Test
+    public void customWheelSlotsRoundTripThroughJson() throws Exception {
+        VirtualKeySlot[] slots = VirtualKeyLayoutStore.defaultCustomWheelSlots();
+        slots[VirtualKeyDirection.DIRECTION_UP_RIGHT] = new VirtualKeySlot(0x20, (byte) 1, "跳");
+        VirtualKeyItem wheel = new VirtualKeyItem("wheel_custom", VirtualKeyItem.TYPE_CUSTOM_WHEEL, "我的轮盘",
+                0, (byte) 0, (byte) 0, (byte) 0, 0.2f, 0.7f, 92f, false, slots);
+
+        String json = VirtualKeyLayoutStore.serialize(java.util.Collections.singletonList(wheel));
+        List<VirtualKeyItem> restored = VirtualKeyLayoutStore.deserialize(json);
+        assertEquals(1, restored.size());
+        VirtualKeyItem item = restored.get(0);
+        assertEquals(VirtualKeyItem.TYPE_CUSTOM_WHEEL, item.type);
+        assertEquals("我的轮盘", item.label);
+        assertEquals(8, item.wheelSlots.length);
+        assertEquals(0x57, item.getWheelSlot(VirtualKeyDirection.DIRECTION_UP).vk);
+        assertEquals("W", item.getWheelSlot(VirtualKeyDirection.DIRECTION_UP).label);
+        assertEquals(0x20, item.getWheelSlot(VirtualKeyDirection.DIRECTION_UP_RIGHT).vk);
+        assertEquals(1, item.getWheelSlot(VirtualKeyDirection.DIRECTION_UP_RIGHT).modifiers);
+        assertEquals("跳", item.getWheelSlot(VirtualKeyDirection.DIRECTION_UP_RIGHT).label);
+        assertTrue(item.getWheelSlot(VirtualKeyDirection.DIRECTION_DOWN_LEFT).isEmpty());
+    }
+
+    @Test
+    public void catalogContainsCustomWheelAndGestureScrollPresets() {
+        boolean foundWheel = false;
+        boolean foundScrollPad = false;
+        for (VirtualKeyLayoutStore.PresetCategory category : VirtualKeyLayoutStore.catalogCategories()) {
+            for (VirtualKeyLayoutStore.PresetEntry entry : category.entries) {
+                if (VirtualKeyItem.TYPE_CUSTOM_WHEEL.equals(entry.type)) {
+                    foundWheel = true;
+                    VirtualKeyItem created = entry.instantiate(0.5f, 0.5f);
+                    assertEquals(VirtualKeyItem.TYPE_CUSTOM_WHEEL, created.type);
+                    assertEquals(VirtualKeyItem.WHEEL_SLOT_COUNT, created.wheelSlots.length);
+                    assertEquals(0x57, created.getWheelSlot(VirtualKeyDirection.DIRECTION_UP).vk);
+                }
+                if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(entry.type)) {
+                    foundScrollPad = true;
+                    VirtualKeyItem created = entry.instantiate(0.5f, 0.5f);
+                    assertEquals(VirtualKeyItem.TYPE_SCROLL_PAD, created.type);
+                }
+            }
+        }
+        assertTrue(foundWheel);
+        assertTrue(foundScrollPad);
+    }
 }

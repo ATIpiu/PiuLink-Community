@@ -49,4 +49,18 @@ public class VirtualKeyDirectionTest {
         assertFalse(sw.up);
         assertFalse(sw.right);
     }
+
+    @Test
+    public void sectorClassifierMapsEightDirectionsAndDeadzone() {
+        float r = 100f;
+        assertEquals(VirtualKeyDirection.DIRECTION_NONE, VirtualKeyDirection.computeSector(5f, -5f, r));
+        assertEquals(VirtualKeyDirection.DIRECTION_UP, VirtualKeyDirection.computeSector(0f, -60f, r));
+        assertEquals(VirtualKeyDirection.DIRECTION_UP_RIGHT, VirtualKeyDirection.computeSector(50f, -50f, r));
+        assertEquals(VirtualKeyDirection.DIRECTION_RIGHT, VirtualKeyDirection.computeSector(60f, 0f, r));
+        assertEquals(VirtualKeyDirection.DIRECTION_DOWN_RIGHT, VirtualKeyDirection.computeSector(50f, 50f, r));
+        assertEquals(VirtualKeyDirection.DIRECTION_DOWN, VirtualKeyDirection.computeSector(0f, 60f, r));
+        assertEquals(VirtualKeyDirection.DIRECTION_DOWN_LEFT, VirtualKeyDirection.computeSector(-50f, 50f, r));
+        assertEquals(VirtualKeyDirection.DIRECTION_LEFT, VirtualKeyDirection.computeSector(-60f, 0f, r));
+        assertEquals(VirtualKeyDirection.DIRECTION_UP_LEFT, VirtualKeyDirection.computeSector(-50f, -50f, r));
+    }
 }

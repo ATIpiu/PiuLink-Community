@@ -37,8 +37,14 @@ public final class VirtualKeyLayoutStore {
         public final byte scrollDelta;
         public final float sizeDp;
         public final boolean toggle;
+        public final VirtualKeySlot[] wheelSlots;
 
         PresetEntry(String title, String type, String label, int vk, byte mouseButton, byte scrollDelta, float sizeDp, boolean toggle) {
+            this(title, type, label, vk, mouseButton, scrollDelta, sizeDp, toggle, null);
+        }
+
+        PresetEntry(String title, String type, String label, int vk, byte mouseButton, byte scrollDelta,
+                    float sizeDp, boolean toggle, VirtualKeySlot[] wheelSlots) {
             this.title = title;
             this.type = type;
             this.label = label;
@@ -47,11 +53,13 @@ public final class VirtualKeyLayoutStore {
             this.scrollDelta = scrollDelta;
             this.sizeDp = sizeDp;
             this.toggle = toggle;
+            this.wheelSlots = wheelSlots;
         }
 
         public VirtualKeyItem instantiate(float xPercent, float yPercent) {
             String id = "vk_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
-            return new VirtualKeyItem(id, type, label, vk, mouseButton, scrollDelta, xPercent, yPercent, sizeDp, toggle);
+            return new VirtualKeyItem(id, type, label, vk, (byte) 0, mouseButton, scrollDelta,
+                    xPercent, yPercent, sizeDp, toggle, wheelSlots);
         }
     }
 
@@ -132,6 +140,15 @@ public final class VirtualKeyLayoutStore {
         return new VirtualKeyItem(id, VirtualKeyItem.TYPE_MOUSE_BUTTON, label, 0, button, (byte) 0, x, y, sizeDp, false);
     }
 
+    public static VirtualKeySlot[] defaultCustomWheelSlots() {
+        VirtualKeySlot[] slots = VirtualKeyItem.emptyWheelSlots();
+        slots[VirtualKeyDirection.DIRECTION_UP] = new VirtualKeySlot(0x57, (byte) 0, "W");
+        slots[VirtualKeyDirection.DIRECTION_RIGHT] = new VirtualKeySlot(0x44, (byte) 0, "D");
+        slots[VirtualKeyDirection.DIRECTION_DOWN] = new VirtualKeySlot(0x53, (byte) 0, "S");
+        slots[VirtualKeyDirection.DIRECTION_LEFT] = new VirtualKeySlot(0x41, (byte) 0, "A");
+        return slots;
+    }
+
     public static String serialize(List<VirtualKeyItem> items) {
         JSONArray array = new JSONArray();
         if (items != null) {
@@ -171,6 +188,8 @@ public final class VirtualKeyLayoutStore {
         List<PresetEntry> wheels = new ArrayList<>();
         wheels.add(new PresetEntry("WASD 轮盘 (8向移动)", VirtualKeyItem.TYPE_WASD_WHEEL, "WASD", 0, (byte) 0, (byte) 0, 156f, false));
         wheels.add(new PresetEntry("方向键轮盘 (↑↓←→)", VirtualKeyItem.TYPE_ARROW_WHEEL, "方向", 0, (byte) 0, (byte) 0, 156f, false));
+        wheels.add(new PresetEntry("自定义按键轮盘 (8向，按住展开)", VirtualKeyItem.TYPE_CUSTOM_WHEEL, "轮盘", 0,
+                (byte) 0, (byte) 0, 92f, false, defaultCustomWheelSlots()));
         categories.add(new PresetCategory("方向轮盘", wheels));
 
         List<PresetEntry> mouse = new ArrayList<>();
@@ -179,6 +198,7 @@ public final class VirtualKeyLayoutStore {
         mouse.add(new PresetEntry("鼠标中键", VirtualKeyItem.TYPE_MOUSE_BUTTON, "中键", 0, MouseButtonPacket.BUTTON_MIDDLE, (byte) 0, 54f, false));
         mouse.add(new PresetEntry("滚轮向上", VirtualKeyItem.TYPE_MOUSE_SCROLL, "滚轮↑", 0, (byte) 0, (byte) 1, 52f, false));
         mouse.add(new PresetEntry("滚轮向下", VirtualKeyItem.TYPE_MOUSE_SCROLL, "滚轮↓", 0, (byte) 0, (byte) -1, 52f, false));
+        mouse.add(new PresetEntry("手势滚轮 (按住上下滑动滚动)", VirtualKeyItem.TYPE_SCROLL_PAD, "滚轮", 0, (byte) 0, (byte) 0, 68f, false));
         categories.add(new PresetCategory("鼠标按键", mouse));
 
         List<PresetEntry> common = new ArrayList<>();

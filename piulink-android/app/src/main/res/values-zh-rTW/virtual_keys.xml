@@ -5,14 +5,36 @@
     <string name="vk_toolbar_add">+ 新增</string>
     <string name="vk_toolbar_bigger">放大</string>
     <string name="vk_toolbar_smaller">縮小</string>
+    <string name="vk_toolbar_rename">改名</string>
+    <string name="vk_toolbar_config">設定輪盤</string>
     <string name="vk_toolbar_opacity">透明 %d%%</string>
     <string name="vk_toolbar_delete">刪除</string>
     <string name="vk_toolbar_reset">重設</string>
     <string name="vk_toolbar_done">完成</string>
-    <string name="vk_edit_hint">拖曳可移動位置 · 點擊按鍵可調整大小或刪除</string>
+    <string name="vk_edit_hint">拖曳可移動位置 · 選取按鍵後可改名、縮放、設定或刪除</string>
     <string name="vk_add_category_title">新增虛擬按鍵</string>
     <string name="vk_reset_confirm_title">重設虛擬按鍵？</string>
     <string name="vk_reset_confirm_message">確定恢復預設的 WASD 輪盤與常用鍵位配置嗎？</string>
     <string name="vk_reset_confirm_positive">重設</string>
     <string name="vk_select_key_first">請先點擊選取一個虛擬按鍵</string>
+    <string name="vk_rename_title">重新命名虛擬按鍵</string>
+    <string name="vk_rename_hint">輸入自訂名稱</string>
+    <string name="vk_wheel_default_label">輪盤</string>
+    <string name="vk_config_wheel_title">設定自訂輪盤</string>
+    <string name="vk_config_choose_key">選擇按鍵</string>
+    <string name="vk_config_rename">修改名稱</string>
+    <string name="vk_config_clear">清空該方向</string>
+    <string name="vk_config_not_set">未設定</string>
+    <string name="vk_config_key_title">選擇按鍵</string>
+    <string name="vk_config_name_title">顯示名稱</string>
+    <string-array name="vk_direction_names">
+        <item>上</item>
+        <item>右上</item>
+        <item>右</item>
+        <item>右下</item>
+        <item>下</item>
+        <item>左下</item>
+        <item>左</item>
+        <item>左上</item>
+    </string-array>
 </resources>

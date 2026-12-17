@@ -1,12 +1,15 @@
 package com.limelight.piulink.virtualkeys;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.text.InputFilter;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -43,6 +46,8 @@ public final class VirtualKeyOverlayController {
     private TextView biggerButton;
     private TextView smallerButton;
     private TextView deleteButton;
+    private TextView renameButton;
+    private TextView configButton;
 
     public VirtualKeyOverlayController(Activity activity, FrameLayout container, VirtualKeyInputDispatcher.Sink sink) {
         this.activity = activity;
@@ -113,7 +118,11 @@ public final class VirtualKeyOverlayController {
             selectedId = items.get(0).id;
         }
         for (View view : controlViews) {
-            if (view instanceof VirtualWheelView) {
+            if (view instanceof VirtualCustomWheelView) {
+                VirtualCustomWheelView wheel = (VirtualCustomWheelView) view;
+                wheel.setEditMode(editMode);
+                wheel.setSelectedInEdit(editMode && wheel.getItem().id.equals(selectedId));
+            } else if (view instanceof VirtualWheelView) {
                 VirtualWheelView wheel = (VirtualWheelView) view;
                 wheel.setEditMode(editMode);
                 wheel.setSelectedInEdit(editMode && wheel.getItem().id.equals(selectedId));
@@ -136,7 +145,9 @@ public final class VirtualKeyOverlayController {
 
     public void releaseAllInputs() {
         for (View view : controlViews) {
-            if (view instanceof VirtualWheelView) {
+            if (view instanceof VirtualCustomWheelView) {
+                ((VirtualCustomWheelView) view).releaseActiveInput();
+            } else if (view instanceof VirtualWheelView) {
                 ((VirtualWheelView) view).releaseActiveDirections();
             } else if (view instanceof VirtualKeyButtonView) {
                 ((VirtualKeyButtonView) view).releaseActiveInput();
@@ -160,7 +171,16 @@ public final class VirtualKeyOverlayController {
         float alpha = opacity / 100f;
         for (VirtualKeyItem item : items) {
             View child;
-            if (item.isWheel()) {
+            if (item.isCustomWheel()) {
+                VirtualCustomWheelView wheel = new VirtualCustomWheelView(activity, item, dispatcher);
+                wheel.setEditMode(editMode);
+                wheel.setSelectedInEdit(editMode && item.id.equals(selectedId));
+                wheel.setEditListener(new VirtualCustomWheelView.EditListener() {
+                    @Override public void onSelected(VirtualKeyItem target) { selectItem(target); }
+                    @Override public void onDragged(VirtualKeyItem target, float nx, float ny) { moveItem(target, nx, ny); }
+                });
+                child = wheel;
+            } else if (item.isWheel()) {
                 VirtualWheelView wheel = new VirtualWheelView(activity, item, dispatcher);
                 wheel.setEditMode(editMode);
                 wheel.setSelectedInEdit(editMode && item.id.equals(selectedId));
@@ -220,7 +240,9 @@ public final class VirtualKeyOverlayController {
         for (View view : controlViews) {
             VirtualKeyItem vItem = itemOf(view);
             boolean isSelected = vItem != null && vItem.id.equals(selectedId);
-            if (view instanceof VirtualWheelView) {
+            if (view instanceof VirtualCustomWheelView) {
+                ((VirtualCustomWheelView) view).setSelectedInEdit(isSelected);
+            } else if (view instanceof VirtualWheelView) {
                 ((VirtualWheelView) view).setSelectedInEdit(isSelected);
             } else if (view instanceof VirtualKeyButtonView) {
                 ((VirtualKeyButtonView) view).setSelectedInEdit(isSelected);
@@ -268,6 +290,7 @@ public final class VirtualKeyOverlayController {
     }
 
     private static VirtualKeyItem itemOf(View view) {
+        if (view instanceof VirtualCustomWheelView) return ((VirtualCustomWheelView) view).getItem();
         if (view instanceof VirtualWheelView) return ((VirtualWheelView) view).getItem();
         if (view instanceof VirtualKeyButtonView) return ((VirtualKeyButtonView) view).getItem();
         return null;
@@ -296,6 +319,10 @@ public final class VirtualKeyOverlayController {
         bar.addView(biggerButton);
         smallerButton = toolbarBtn(activity.getString(R.string.vk_toolbar_smaller), false, v -> adjustSelectedSize(-8f));
         bar.addView(smallerButton);
+        renameButton = toolbarBtn(activity.getString(R.string.vk_toolbar_rename), false, v -> renameSelected());
+        bar.addView(renameButton);
+        configButton = toolbarBtn(activity.getString(R.string.vk_toolbar_config), false, v -> configureSelectedWheel());
+        bar.addView(configButton);
         opacityButton = toolbarBtn(activity.getString(R.string.vk_toolbar_opacity, opacity), false, v -> cycleOpacity());
         bar.addView(opacityButton);
         deleteButton = toolbarBtn(activity.getString(R.string.vk_toolbar_delete), false, v -> deleteSelected());
@@ -341,11 +368,16 @@ public final class VirtualKeyOverlayController {
     }
 
     private void updateToolbarButtons() {
-        boolean hasSelection = findSelectedItem() != null;
+        VirtualKeyItem selected = findSelectedItem();
+        boolean hasSelection = selected != null;
         float alpha = hasSelection ? 1.0f : 0.45f;
         if (biggerButton != null) biggerButton.setAlpha(alpha);
         if (smallerButton != null) smallerButton.setAlpha(alpha);
         if (deleteButton != null) deleteButton.setAlpha(alpha);
+        if (renameButton != null) renameButton.setAlpha(alpha);
+        if (configButton != null) {
+            configButton.setVisibility(selected != null && selected.isCustomWheel() ? View.VISIBLE : View.GONE);
+        }
         if (opacityButton != null) {
             opacityButton.setText(activity.getString(R.string.vk_toolbar_opacity, opacity));
         }
@@ -403,6 +435,171 @@ public final class VirtualKeyOverlayController {
                     rebuildViews();
                 })
                 .show();
+    }
+
+    private void renameSelected() {
+        VirtualKeyItem item = findSelectedItem();
+        if (item == null) {
+            Toast.makeText(activity, R.string.vk_select_key_first, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        EditText input = createNameInput(item.label);
+        AlertDialog.Builder builder = new TouchDialog(activity).setTitle(R.string.vk_rename_title);
+        builder.setView(wrapDialogInput(input));
+        builder.setNegativeButton(android.R.string.cancel, null);
+        builder.setPositiveButton(android.R.string.ok, (d, which) -> {
+            item.label = input.getText().toString().trim();
+            VirtualKeyLayoutStore.saveLayout(activity, items);
+            rebuildViews();
+        });
+        builder.show();
+    }
+
+    private void configureSelectedWheel() {
+        VirtualKeyItem item = findSelectedItem();
+        if (item == null) {
+            Toast.makeText(activity, R.string.vk_select_key_first, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!item.isCustomWheel()) {
+            return;
+        }
+        configureWheelDialog(item);
+    }
+
+    private void configureWheelDialog(VirtualKeyItem item) {
+        if (item == null || !item.isCustomWheel()) return;
+        String[] dirNames = activity.getResources().getStringArray(R.array.vk_direction_names);
+        String[] titles = new String[VirtualKeyItem.WHEEL_SLOT_COUNT];
+        String notSet = activity.getString(R.string.vk_config_not_set);
+        for (int i = 0; i < titles.length; i++) {
+            VirtualKeySlot slot = item.getWheelSlot(i);
+            String value = (slot != null && !slot.isEmpty() && slot.label != null && !slot.label.trim().isEmpty())
+                    ? slot.label : notSet;
+            titles[i] = dirNames[i] + "：" + value;
+        }
+        AlertDialog.Builder builder = new TouchDialog(activity).setTitle(R.string.vk_config_wheel_title);
+        builder.setItems(titles, (d, idx) -> showWheelDirectionDialog(item, idx, dirNames[idx]));
+        builder.setNegativeButton(android.R.string.cancel, null);
+        builder.show();
+    }
+
+    private void showWheelDirectionDialog(VirtualKeyItem item, int direction, String dirName) {
+        VirtualKeySlot slot = item.getWheelSlot(direction);
+        boolean configured = slot != null && !slot.isEmpty();
+        List<String> actions = new ArrayList<>();
+        actions.add(activity.getString(R.string.vk_config_choose_key));
+        if (configured) {
+            actions.add(activity.getString(R.string.vk_config_rename));
+            actions.add(activity.getString(R.string.vk_config_clear));
+        }
+        String[] actionLabels = actions.toArray(new String[0]);
+        AlertDialog.Builder builder = new TouchDialog(activity).setTitle(dirName);
+        builder.setItems(actionLabels, (d, idx) -> {
+            if (idx == 0) {
+                showWheelSlotKeyCategoryDialog(item, direction, dirName);
+            } else if (idx == 1) {
+                showWheelSlotNameDialog(item, direction, dirName, slot.copy(), slot.label);
+            } else {
+                item.wheelSlots[direction] = new VirtualKeySlot(0, (byte) 0, "");
+                VirtualKeyLayoutStore.saveLayout(activity, items);
+                rebuildViews();
+                configureWheelDialog(item);
+            }
+        });
+        builder.setNegativeButton(android.R.string.cancel, null);
+        builder.show();
+    }
+
+    private List<VirtualKeyLayoutStore.PresetCategory> keyOnlyCategories() {
+        List<VirtualKeyLayoutStore.PresetCategory> result = new ArrayList<>();
+        for (VirtualKeyLayoutStore.PresetCategory cat : VirtualKeyLayoutStore.catalogCategories()) {
+            boolean hasKey = false;
+            for (VirtualKeyLayoutStore.PresetEntry entry : cat.entries) {
+                if (VirtualKeyItem.TYPE_KEY.equals(entry.type)) {
+                    hasKey = true;
+                    break;
+                }
+            }
+            if (hasKey) {
+                result.add(cat);
+            }
+        }
+        return result;
+    }
+
+    private void showWheelSlotKeyCategoryDialog(VirtualKeyItem item, int direction, String dirName) {
+        List<VirtualKeyLayoutStore.PresetCategory> keyCategories = keyOnlyCategories();
+        String[] names = new String[keyCategories.size()];
+        for (int i = 0; i < keyCategories.size(); i++) {
+            names[i] = keyCategories.get(i).name;
+        }
+        AlertDialog.Builder builder = new TouchDialog(activity).setTitle(R.string.vk_config_key_title);
+        builder.setItems(names, (d, idx) -> showWheelSlotKeyEntryDialog(item, direction, dirName, keyCategories.get(idx)));
+        builder.setNegativeButton(android.R.string.cancel, null);
+        builder.show();
+    }
+
+    private void showWheelSlotKeyEntryDialog(VirtualKeyItem item, int direction, String dirName,
+                                             VirtualKeyLayoutStore.PresetCategory category) {
+        List<VirtualKeyLayoutStore.PresetEntry> entries = new ArrayList<>();
+        for (VirtualKeyLayoutStore.PresetEntry entry : category.entries) {
+            if (VirtualKeyItem.TYPE_KEY.equals(entry.type)) {
+                entries.add(entry);
+            }
+        }
+        String[] titles = new String[entries.size()];
+        for (int i = 0; i < entries.size(); i++) {
+            titles[i] = entries.get(i).title;
+        }
+        AlertDialog.Builder builder = new TouchDialog(activity).setTitle(category.name);
+        builder.setItems(titles, (d, idx) -> {
+            VirtualKeyLayoutStore.PresetEntry entry = entries.get(idx);
+            VirtualKeySlot slot = new VirtualKeySlot(entry.vk, (byte) 0, entry.label);
+            showWheelSlotNameDialog(item, direction, dirName, slot, entry.label);
+        });
+        builder.setNegativeButton(android.R.string.cancel, null);
+        builder.show();
+    }
+
+    private void showWheelSlotNameDialog(VirtualKeyItem item, int direction, String dirName,
+                                         VirtualKeySlot slot, String fallbackLabel) {
+        EditText input = createNameInput(slot.label);
+        AlertDialog.Builder builder = new TouchDialog(activity)
+                .setTitle(dirName + " · " + activity.getString(R.string.vk_config_name_title));
+        builder.setView(wrapDialogInput(input));
+        builder.setNegativeButton(android.R.string.cancel, null);
+        builder.setPositiveButton(android.R.string.ok, (d, which) -> {
+            String name = input.getText().toString().trim();
+            if (name.isEmpty()) {
+                name = fallbackLabel != null ? fallbackLabel : "";
+            }
+            slot.label = name;
+            item.wheelSlots[direction] = slot;
+            VirtualKeyLayoutStore.saveLayout(activity, items);
+            rebuildViews();
+            configureWheelDialog(item);
+        });
+        builder.show();
+    }
+
+    private EditText createNameInput(String initial) {
+        EditText input = new EditText(activity);
+        input.setSingleLine(true);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(12)});
+        input.setHint(R.string.vk_rename_hint);
+        input.setText(initial != null ? initial : "");
+        input.setSelection(input.getText().length());
+        return input;
+    }
+
+    private View wrapDialogInput(EditText input) {
+        FrameLayout wrapper = new FrameLayout(activity);
+        int padH = dp(20);
+        wrapper.setPadding(padH, dp(8), padH, 0);
+        wrapper.addView(input, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return wrapper;
     }
 
     private void showAddCategoryDialog() {
@@ -535,6 +732,9 @@ public final class VirtualKeyOverlayController {
                     selectedId = created.id;
                     VirtualKeyLayoutStore.saveLayout(activity, items);
                     rebuildViews();
+                    if (created.isCustomWheel()) {
+                        configureWheelDialog(created);
+                    }
                 })
                 .show();
     }

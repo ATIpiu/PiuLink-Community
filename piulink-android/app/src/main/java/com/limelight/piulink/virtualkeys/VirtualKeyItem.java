@@ -1,5 +1,6 @@
 package com.limelight.piulink.virtualkeys;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -12,9 +13,13 @@ import java.util.Objects;
 public final class VirtualKeyItem {
     public static final String TYPE_WASD_WHEEL = "wasd_wheel";
     public static final String TYPE_ARROW_WHEEL = "arrow_wheel";
+    public static final String TYPE_CUSTOM_WHEEL = "custom_wheel";
     public static final String TYPE_KEY = "key";
     public static final String TYPE_MOUSE_BUTTON = "mouse_button";
     public static final String TYPE_MOUSE_SCROLL = "mouse_scroll";
+    public static final String TYPE_SCROLL_PAD = "scroll_pad";
+
+    public static final int WHEEL_SLOT_COUNT = 8;
 
     public static final float MIN_PERCENT = 0.04f;
     public static final float MAX_PERCENT = 0.96f;
@@ -23,7 +28,7 @@ public final class VirtualKeyItem {
 
     public final String id;
     public final String type;
-    public final String label;
+    public String label;
     public final int vk;
     public final byte modifiers;
     public final byte mouseButton;
@@ -32,6 +37,7 @@ public final class VirtualKeyItem {
     public float yPercent;
     public float sizeDp;
     public boolean toggle;
+    public final VirtualKeySlot[] wheelSlots;
 
     public VirtualKeyItem(
             String id,
@@ -59,6 +65,22 @@ public final class VirtualKeyItem {
             float yPercent,
             float sizeDp,
             boolean toggle) {
+        this(id, type, label, vk, modifiers, mouseButton, scrollDelta, xPercent, yPercent, sizeDp, toggle, null);
+    }
+
+    public VirtualKeyItem(
+            String id,
+            String type,
+            String label,
+            int vk,
+            byte modifiers,
+            byte mouseButton,
+            byte scrollDelta,
+            float xPercent,
+            float yPercent,
+            float sizeDp,
+            boolean toggle,
+            VirtualKeySlot[] wheelSlots) {
         this.id = Objects.requireNonNull(id, "id");
         this.type = Objects.requireNonNull(type, "type");
         this.label = label != null ? label : "";
@@ -70,14 +92,40 @@ public final class VirtualKeyItem {
         this.yPercent = clamp(yPercent, MIN_PERCENT, MAX_PERCENT);
         this.sizeDp = clamp(sizeDp, MIN_SIZE_DP, MAX_SIZE_DP);
         this.toggle = toggle;
+        this.wheelSlots = normalizeSlots(wheelSlots);
+    }
+
+    public static VirtualKeySlot[] emptyWheelSlots() {
+        return normalizeSlots(null);
+    }
+
+    public static VirtualKeySlot[] normalizeSlots(VirtualKeySlot[] source) {
+        VirtualKeySlot[] slots = new VirtualKeySlot[WHEEL_SLOT_COUNT];
+        for (int i = 0; i < WHEEL_SLOT_COUNT; i++) {
+            VirtualKeySlot slot = source != null && i < source.length ? source[i] : null;
+            slots[i] = slot != null ? slot.copy() : new VirtualKeySlot(0, (byte) 0, "");
+        }
+        return slots;
     }
 
     public boolean isWheel() {
         return TYPE_WASD_WHEEL.equals(type) || TYPE_ARROW_WHEEL.equals(type);
     }
 
+    public boolean isCustomWheel() {
+        return TYPE_CUSTOM_WHEEL.equals(type);
+    }
+
+    public VirtualKeySlot getWheelSlot(int direction) {
+        if (direction < 0 || direction >= wheelSlots.length) {
+            return null;
+        }
+        return wheelSlots[direction];
+    }
+
     public VirtualKeyItem copy() {
-        return new VirtualKeyItem(id, type, label, vk, modifiers, mouseButton, scrollDelta, xPercent, yPercent, sizeDp, toggle);
+        return new VirtualKeyItem(id, type, label, vk, modifiers, mouseButton, scrollDelta,
+                xPercent, yPercent, sizeDp, toggle, wheelSlots);
     }
 
     public void setPositionPercent(float x, float y) {
@@ -102,6 +150,13 @@ public final class VirtualKeyItem {
         obj.put("yPercent", (double) yPercent);
         obj.put("sizeDp", (double) sizeDp);
         obj.put("toggle", toggle);
+        if (isCustomWheel()) {
+            JSONArray slotsArray = new JSONArray();
+            for (VirtualKeySlot slot : wheelSlots) {
+                slotsArray.put(slot.toJson());
+            }
+            obj.put("wheelSlots", slotsArray);
+        }
         return obj;
     }
 
@@ -121,17 +176,43 @@ public final class VirtualKeyItem {
         byte scrollDelta = (byte) obj.optInt("scrollDelta", 0);
         float xPercent = (float) obj.optDouble("xPercent", 0.5);
         float yPercent = (float) obj.optDouble("yPercent", 0.5);
-        float sizeDp = (float) obj.optDouble("sizeDp", TYPE_WASD_WHEEL.equals(type) || TYPE_ARROW_WHEEL.equals(type) ? 156.0 : 54.0);
+        float sizeDp = (float) obj.optDouble("sizeDp", defaultSizeDp(type));
         boolean toggle = obj.optBoolean("toggle", false);
-        return new VirtualKeyItem(id, type, label, vk, modifiers, mouseButton, scrollDelta, xPercent, yPercent, sizeDp, toggle);
+        VirtualKeySlot[] slots = null;
+        if (TYPE_CUSTOM_WHEEL.equals(type)) {
+            slots = emptyWheelSlots();
+            JSONArray slotsArray = obj.optJSONArray("wheelSlots");
+            if (slotsArray != null) {
+                for (int i = 0; i < Math.min(slotsArray.length(), WHEEL_SLOT_COUNT); i++) {
+                    slots[i] = VirtualKeySlot.fromJson(slotsArray.optJSONObject(i));
+                }
+            }
+        }
+        return new VirtualKeyItem(id, type, label, vk, modifiers, mouseButton, scrollDelta,
+                xPercent, yPercent, sizeDp, toggle, slots);
+    }
+
+    public static float defaultSizeDp(String type) {
+        if (TYPE_WASD_WHEEL.equals(type) || TYPE_ARROW_WHEEL.equals(type)) {
+            return 156.0f;
+        }
+        if (TYPE_CUSTOM_WHEEL.equals(type)) {
+            return 92.0f;
+        }
+        if (TYPE_SCROLL_PAD.equals(type)) {
+            return 68.0f;
+        }
+        return 54.0f;
     }
 
     public static boolean isKnownType(String type) {
         return TYPE_WASD_WHEEL.equals(type)
                 || TYPE_ARROW_WHEEL.equals(type)
+                || TYPE_CUSTOM_WHEEL.equals(type)
                 || TYPE_KEY.equals(type)
                 || TYPE_MOUSE_BUTTON.equals(type)
-                || TYPE_MOUSE_SCROLL.equals(type);
+                || TYPE_MOUSE_SCROLL.equals(type)
+                || TYPE_SCROLL_PAD.equals(type);
     }
 
     public static float clamp(float value, float min, float max) {

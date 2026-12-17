@@ -23,6 +23,7 @@ public final class VirtualKeyButtonView extends View {
 
     private final VirtualKeyItem item;
     private final VirtualKeyInputDispatcher dispatcher;
+    private final VirtualScrollGesture scrollGesture = new VirtualScrollGesture();
 
     private boolean editMode;
     private boolean selected;
@@ -31,6 +32,7 @@ public final class VirtualKeyButtonView extends View {
     private int activePointerId = MotionEvent.INVALID_POINTER_ID;
     private boolean pressed;
     private boolean latched;
+    private float lastScrollY;
 
     private int dragPointerId = MotionEvent.INVALID_POINTER_ID;
     private float dragStartRawX;
@@ -102,6 +104,7 @@ public final class VirtualKeyButtonView extends View {
         pressed = false;
         latched = false;
         activePointerId = MotionEvent.INVALID_POINTER_ID;
+        scrollGesture.reset();
         invalidate();
     }
 
@@ -137,7 +140,14 @@ public final class VirtualKeyButtonView extends View {
         float baseSize = text.length() <= 2 ? Math.min(w, h) * 0.34f
                 : text.length() <= 4 ? Math.min(w, h) * 0.24f
                 : Math.min(w, h) * 0.19f;
-        textPaint.setTextSize(Math.max(dp(10f), Math.min(dp(18f), baseSize)));
+        float textSize = Math.max(dp(10f), Math.min(dp(18f), baseSize));
+        textPaint.setTextSize(textSize);
+        float maxTextWidth = w * 0.82f;
+        float measured = textPaint.measureText(text);
+        if (measured > maxTextWidth && measured > 0f) {
+            textSize = Math.max(dp(7f), textSize * maxTextWidth / measured);
+            textPaint.setTextSize(textSize);
+        }
         textPaint.setColor(active ? Color.WHITE : 0xEEF0F4FA);
         Paint.FontMetrics fm = textPaint.getFontMetrics();
         float baseline = h * 0.5f - (fm.ascent + fm.descent) * 0.5f;
@@ -222,6 +232,10 @@ public final class VirtualKeyButtonView extends View {
                 if (VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
                     pressed = true;
                     dispatcher.sendMouseScroll(item.scrollDelta);
+                } else if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
+                    pressed = true;
+                    scrollGesture.reset();
+                    lastScrollY = event.getY(index);
                 } else if (item.toggle) {
                     latched = !latched;
                     pressed = true;
@@ -241,7 +255,9 @@ public final class VirtualKeyButtonView extends View {
                     return false;
                 }
                 activePointerId = MotionEvent.INVALID_POINTER_ID;
-                if (!item.toggle && pressed && !VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
+                if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
+                    scrollGesture.reset();
+                } else if (!item.toggle && pressed && !VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
                     sendAction(false);
                 }
                 pressed = false;
@@ -254,15 +270,34 @@ public final class VirtualKeyButtonView extends View {
                     return false;
                 }
                 activePointerId = MotionEvent.INVALID_POINTER_ID;
-                if (!item.toggle && pressed && !VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
+                if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
+                    scrollGesture.reset();
+                } else if (!item.toggle && pressed && !VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
                     sendAction(false);
                 }
                 pressed = false;
                 invalidate();
                 return true;
 
-            case MotionEvent.ACTION_MOVE:
-                return activePointerId != MotionEvent.INVALID_POINTER_ID;
+            case MotionEvent.ACTION_MOVE: {
+                if (activePointerId == MotionEvent.INVALID_POINTER_ID) {
+                    return false;
+                }
+                if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
+                    int index = event.findPointerIndex(activePointerId);
+                    if (index < 0) {
+                        return false;
+                    }
+                    float y = event.getY(index);
+                    float dy = y - lastScrollY;
+                    lastScrollY = y;
+                    byte clicks = scrollGesture.consume(dy, dp(VirtualScrollGesture.DEFAULT_STEP_DP));
+                    if (clicks != 0) {
+                        dispatcher.sendMouseScroll(clicks);
+                    }
+                }
+                return true;
+            }
 
             default:
                 return false;
