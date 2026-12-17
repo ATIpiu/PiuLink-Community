@@ -40,6 +40,7 @@
     <string name="stream_section_display_options">显示与桌面</string>
     <string name="stream_section_pointer_touch">指针与触控</string>
     <string name="stream_section_keyboard">键盘与剪贴板</string>
+    <string name="stream_keep_keyboard_zoom">打开键盘时保持当前缩放</string>
     <string name="stream_section_shortcuts">虚拟按键与快捷栏</string>
     <string name="stream_section_voice">语音输入</string>
     <string name="stream_section_network">网络与监控</string>

@@ -71,25 +71,25 @@ public class VirtualKeyLayoutStoreTest {
 
     @Test
     public void catalogContainsCustomWheelAndGestureScrollPresets() {
-        boolean foundWheel = false;
+        VirtualKeyLayoutStore.PresetEntry customWheel = VirtualKeyLayoutStore.customWheelPresetEntry();
+        assertEquals("自定义按键轮盘", customWheel.title);
+        VirtualKeyItem createdWheel = customWheel.instantiate(0.5f, 0.5f);
+        assertEquals(VirtualKeyItem.TYPE_CUSTOM_WHEEL, createdWheel.type);
+        assertEquals(VirtualKeyItem.WHEEL_SLOT_COUNT, createdWheel.wheelSlots.length);
+        assertEquals(0x57, createdWheel.getWheelSlot(VirtualKeyDirection.DIRECTION_UP).vk);
+
         boolean foundScrollPad = false;
         for (VirtualKeyLayoutStore.PresetCategory category : VirtualKeyLayoutStore.catalogCategories()) {
             for (VirtualKeyLayoutStore.PresetEntry entry : category.entries) {
-                if (VirtualKeyItem.TYPE_CUSTOM_WHEEL.equals(entry.type)) {
-                    foundWheel = true;
-                    VirtualKeyItem created = entry.instantiate(0.5f, 0.5f);
-                    assertEquals(VirtualKeyItem.TYPE_CUSTOM_WHEEL, created.type);
-                    assertEquals(VirtualKeyItem.WHEEL_SLOT_COUNT, created.wheelSlots.length);
-                    assertEquals(0x57, created.getWheelSlot(VirtualKeyDirection.DIRECTION_UP).vk);
-                }
+                assertFalse(VirtualKeyItem.TYPE_CUSTOM_WHEEL.equals(entry.type));
                 if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(entry.type)) {
                     foundScrollPad = true;
+                    assertEquals("手势滚轮", entry.title);
                     VirtualKeyItem created = entry.instantiate(0.5f, 0.5f);
                     assertEquals(VirtualKeyItem.TYPE_SCROLL_PAD, created.type);
                 }
             }
         }
-        assertTrue(foundWheel);
         assertTrue(foundScrollPad);
     }
 }

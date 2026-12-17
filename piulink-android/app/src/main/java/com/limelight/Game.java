@@ -563,6 +563,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         streamView = findViewById(R.id.surfaceView);
         touchCursor = findViewById(R.id.touchpadLocalCursor);
         layoutPrefs = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
+        viewport.setKeepKeyboardZoom(layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false));
         applyCursorSize(StreamLayout.CURSOR_SIZE.read(layoutPrefs));
         streamView.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,oright,ob) -> drawTouchPointer());
         streamView.setOnGenericMotionListener(this);
@@ -3848,6 +3849,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         prefConfig.autoTextKeyboard = enabled;
                         settings.edit().putBoolean("checkbox_auto_text_keyboard", enabled).apply();
                     });
+            android.widget.Switch keepKeyboardZoomSwitch = addStreamBentoSwitch(keyboardCard,
+                    R.string.stream_keep_keyboard_zoom,
+                    layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false));
+            keepKeyboardZoomSwitch.setOnCheckedChangeListener((button, enabled) -> {
+                layoutPrefs.edit().putBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, enabled).apply();
+                viewport.setKeepKeyboardZoom(enabled);
+                applyViewport();
+            });
             setupBottomShortcuts(keyboardCard);
         }
 

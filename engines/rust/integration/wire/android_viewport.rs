@@ -21,6 +21,7 @@ struct Viewport {
     pointer_y: f32,
     keyboard: bool,
     center_caret: bool,
+    keep_keyboard_zoom: bool,
 }
 
 impl Default for Viewport {
@@ -44,6 +45,7 @@ impl Default for Viewport {
             pointer_y: 0.0,
             keyboard: false,
             center_caret: false,
+            keep_keyboard_zoom: false,
         }
     }
 }
@@ -171,7 +173,14 @@ impl Viewport {
         if self.width <= 0.0 {
             return;
         }
-        if self.keyboard && !self.caret_x.is_finite() {
+        if self.keyboard && self.keep_keyboard_zoom {
+            // Keep the user's current zoom and pan while the keyboard is open.
+            self.scale = self.zoom;
+            let w = self.width * self.scale;
+            let h = self.height * self.scale;
+            self.x = bound(self.manual_x, w, self.left, self.right);
+            self.y = bound(self.manual_y, h, self.top, self.bottom);
+        } else if self.keyboard && !self.caret_x.is_finite() {
             // Keep the whole remote desktop visible until the host reports its caret.
             self.scale = 1.0_f32.min(
                 ((self.right - self.left) / self.width).min((self.bottom - self.top) / self.height),
@@ -291,6 +300,10 @@ pub unsafe extern "C" fn pl_android_viewport_update(
         3 => viewport.position(a, b, flag),
         4 => return viewport.move_pointer(a, b),
         5 => viewport.capture_changed(),
+        6 => {
+            viewport.keep_keyboard_zoom = flag;
+            viewport.update();
+        }
         _ => return false,
     }
     true
@@ -350,6 +363,21 @@ mod tests {
         assert!((0.0..300.).contains(&(0.1 * 800. * v.scale + v.y)));
         v.layout([1200., 800., 0., 0., 1200., 800.], false);
         assert_eq!((v.scale, v.x, v.y), (2., x, y));
+    }
+
+    #[test]
+    fn keep_keyboard_zoom_preserves_zoom_and_pan() {
+        let mut v = Viewport::default();
+        v.layout([1200., 800., 0., 0., 1200., 800.], false);
+        v.pinch(2., 300., 600.);
+        let (x, y) = (v.x, v.y);
+        v.keep_keyboard_zoom = true;
+        v.layout([1200., 800., 0., 0., 1200., 400.], true);
+        assert_eq!(2., v.scale);
+        v.position(0.5, 0.92, true);
+        assert_eq!(2., v.scale);
+        v.layout([1200., 800., 0., 0., 1200., 800.], false);
+        assert_eq!((2., x, y), (v.scale, v.x, v.y));
     }
 
     #[test]

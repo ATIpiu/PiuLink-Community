@@ -21,7 +21,9 @@
     <string name="vk_rename_hint">Custom name</string>
     <string name="vk_wheel_default_label">Wheel</string>
     <string name="vk_config_wheel_title">Configure custom wheel</string>
-    <string name="vk_config_choose_key">Choose key</string>
+    <string name="vk_config_choose_key">Set key / combo</string>
+    <string name="vk_config_single_key">Set single key</string>
+    <string name="vk_config_combo_key">Set key combo</string>
     <string name="vk_config_rename">Rename</string>
     <string name="vk_config_clear">Clear direction</string>
     <string name="vk_config_not_set">Not set</string>

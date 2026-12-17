@@ -149,6 +149,11 @@ public final class VirtualKeyLayoutStore {
         return slots;
     }
 
+    public static PresetEntry customWheelPresetEntry() {
+        return new PresetEntry("自定义按键轮盘", VirtualKeyItem.TYPE_CUSTOM_WHEEL, "轮盘", 0,
+                (byte) 0, (byte) 0, 92f, false, defaultCustomWheelSlots());
+    }
+
     public static String serialize(List<VirtualKeyItem> items) {
         JSONArray array = new JSONArray();
         if (items != null) {
@@ -188,8 +193,6 @@ public final class VirtualKeyLayoutStore {
         List<PresetEntry> wheels = new ArrayList<>();
         wheels.add(new PresetEntry("WASD 轮盘 (8向移动)", VirtualKeyItem.TYPE_WASD_WHEEL, "WASD", 0, (byte) 0, (byte) 0, 156f, false));
         wheels.add(new PresetEntry("方向键轮盘 (↑↓←→)", VirtualKeyItem.TYPE_ARROW_WHEEL, "方向", 0, (byte) 0, (byte) 0, 156f, false));
-        wheels.add(new PresetEntry("自定义按键轮盘 (8向，按住展开)", VirtualKeyItem.TYPE_CUSTOM_WHEEL, "轮盘", 0,
-                (byte) 0, (byte) 0, 92f, false, defaultCustomWheelSlots()));
         categories.add(new PresetCategory("方向轮盘", wheels));
 
         List<PresetEntry> mouse = new ArrayList<>();
@@ -198,7 +201,7 @@ public final class VirtualKeyLayoutStore {
         mouse.add(new PresetEntry("鼠标中键", VirtualKeyItem.TYPE_MOUSE_BUTTON, "中键", 0, MouseButtonPacket.BUTTON_MIDDLE, (byte) 0, 54f, false));
         mouse.add(new PresetEntry("滚轮向上", VirtualKeyItem.TYPE_MOUSE_SCROLL, "滚轮↑", 0, (byte) 0, (byte) 1, 52f, false));
         mouse.add(new PresetEntry("滚轮向下", VirtualKeyItem.TYPE_MOUSE_SCROLL, "滚轮↓", 0, (byte) 0, (byte) -1, 52f, false));
-        mouse.add(new PresetEntry("手势滚轮 (按住上下滑动滚动)", VirtualKeyItem.TYPE_SCROLL_PAD, "滚轮", 0, (byte) 0, (byte) 0, 68f, false));
+        mouse.add(new PresetEntry("手势滚轮", VirtualKeyItem.TYPE_SCROLL_PAD, "", 0, (byte) 0, (byte) 0, 68f, false));
         categories.add(new PresetCategory("鼠标按键", mouse));
 
         List<PresetEntry> common = new ArrayList<>();

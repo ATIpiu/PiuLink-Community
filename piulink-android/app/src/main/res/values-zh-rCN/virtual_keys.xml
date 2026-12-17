@@ -21,7 +21,9 @@
     <string name="vk_rename_hint">输入自定义名称</string>
     <string name="vk_wheel_default_label">轮盘</string>
     <string name="vk_config_wheel_title">配置自定义轮盘</string>
-    <string name="vk_config_choose_key">选择按键</string>
+    <string name="vk_config_choose_key">设置按键 / 组合键</string>
+    <string name="vk_config_single_key">设置单键</string>
+    <string name="vk_config_combo_key">设置组合键</string>
     <string name="vk_config_rename">修改名称</string>
     <string name="vk_config_clear">清空该方向</string>
     <string name="vk_config_not_set">未设置</string>

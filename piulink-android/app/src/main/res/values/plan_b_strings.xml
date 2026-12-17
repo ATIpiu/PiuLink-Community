@@ -40,6 +40,7 @@
     <string name="stream_section_display_options">Display &amp; Desktop</string>
     <string name="stream_section_pointer_touch">Pointer &amp; Touch</string>
     <string name="stream_section_keyboard">Keyboard &amp; Clipboard</string>
+    <string name="stream_keep_keyboard_zoom">Keep zoom when keyboard opens</string>
     <string name="stream_section_shortcuts">Shortcuts &amp; Overlays</string>
     <string name="stream_section_voice">Voice Input</string>
     <string name="stream_section_network">Network &amp; Diagnostics</string>

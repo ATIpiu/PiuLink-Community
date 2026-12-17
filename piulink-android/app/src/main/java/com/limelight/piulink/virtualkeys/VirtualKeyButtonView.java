@@ -7,9 +7,12 @@ import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
+
+import com.limelight.R;
 
 /**
  * Single virtual key / mouse button / mouse scroll view with multi-touch pointer isolation,
@@ -24,6 +27,7 @@ public final class VirtualKeyButtonView extends View {
     private final VirtualKeyItem item;
     private final VirtualKeyInputDispatcher dispatcher;
     private final VirtualScrollGesture scrollGesture = new VirtualScrollGesture();
+    private final Drawable scrollPadIcon;
 
     private boolean editMode;
     private boolean selected;
@@ -51,6 +55,8 @@ public final class VirtualKeyButtonView extends View {
         super(context);
         this.item = item;
         this.dispatcher = dispatcher;
+        this.scrollPadIcon = VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)
+                ? context.getDrawable(R.drawable.ic_vk_scroll_pad) : null;
         setFocusable(false);
         setClickable(false);
 
@@ -136,6 +142,11 @@ public final class VirtualKeyButtonView extends View {
             canvas.drawCircle(w * 0.5f, h - dp(8f), dp(2.2f), dotPaint);
         }
 
+        if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type) && scrollPadIcon != null) {
+            drawScrollPadContent(canvas, w, h, active);
+            return;
+        }
+
         String text = item.label;
         float baseSize = text.length() <= 2 ? Math.min(w, h) * 0.34f
                 : text.length() <= 4 ? Math.min(w, h) * 0.24f
@@ -152,6 +163,36 @@ public final class VirtualKeyButtonView extends View {
         Paint.FontMetrics fm = textPaint.getFontMetrics();
         float baseline = h * 0.5f - (fm.ascent + fm.descent) * 0.5f;
         canvas.drawText(text, w * 0.5f, baseline, textPaint);
+    }
+
+    private void drawScrollPadContent(Canvas canvas, float w, float h, boolean active) {
+        String label = item.label != null ? item.label.trim() : "";
+        boolean defaultWheelWord = label.equals("滚轮") || label.equals("滾輪")
+                || label.equalsIgnoreCase("Wheel");
+        boolean hasLabel = !label.isEmpty() && !defaultWheelWord;
+        float minDim = Math.min(w, h);
+        float iconSize = minDim * (hasLabel ? 0.50f : 0.62f);
+        float iconCenterY = h * (hasLabel ? 0.42f : 0.5f);
+        float left = (w - iconSize) * 0.5f;
+        float top = iconCenterY - iconSize * 0.5f;
+        scrollPadIcon.setBounds(Math.round(left), Math.round(top),
+                Math.round(left + iconSize), Math.round(top + iconSize));
+        scrollPadIcon.setAlpha(active ? 255 : 235);
+        scrollPadIcon.draw(canvas);
+
+        if (hasLabel) {
+            float textSize = Math.max(dp(8f), Math.min(dp(11f), minDim * 0.16f));
+            textPaint.setTextSize(textSize);
+            float maxWidth = w * 0.78f;
+            float measured = textPaint.measureText(label);
+            if (measured > maxWidth && measured > 0f) {
+                textPaint.setTextSize(Math.max(dp(6f), textSize * maxWidth / measured));
+            }
+            textPaint.setColor(active ? Color.WHITE : 0xEEF0F4FA);
+            Paint.FontMetrics fm = textPaint.getFontMetrics();
+            float baseline = h * 0.83f - (fm.ascent + fm.descent) * 0.5f;
+            canvas.drawText(label, w * 0.5f, baseline, textPaint);
+        }
     }
 
     @Override

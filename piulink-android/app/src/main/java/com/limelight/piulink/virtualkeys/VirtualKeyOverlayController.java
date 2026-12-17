@@ -488,7 +488,8 @@ public final class VirtualKeyOverlayController {
         VirtualKeySlot slot = item.getWheelSlot(direction);
         boolean configured = slot != null && !slot.isEmpty();
         List<String> actions = new ArrayList<>();
-        actions.add(activity.getString(R.string.vk_config_choose_key));
+        actions.add(activity.getString(R.string.vk_config_single_key));
+        actions.add(activity.getString(R.string.vk_config_combo_key));
         if (configured) {
             actions.add(activity.getString(R.string.vk_config_rename));
             actions.add(activity.getString(R.string.vk_config_clear));
@@ -497,8 +498,10 @@ public final class VirtualKeyOverlayController {
         AlertDialog.Builder builder = new TouchDialog(activity).setTitle(dirName);
         builder.setItems(actionLabels, (d, idx) -> {
             if (idx == 0) {
-                showWheelSlotKeyCategoryDialog(item, direction, dirName);
+                showWheelSlotKeyCategoryDialog(item, direction, dirName, (byte) 0);
             } else if (idx == 1) {
+                showWheelSlotModifiersDialog(item, direction, dirName, slot);
+            } else if (idx == 2) {
                 showWheelSlotNameDialog(item, direction, dirName, slot.copy(), slot.label);
             } else {
                 item.wheelSlots[direction] = new VirtualKeySlot(0, (byte) 0, "");
@@ -511,12 +514,41 @@ public final class VirtualKeyOverlayController {
         builder.show();
     }
 
-    private List<VirtualKeyLayoutStore.PresetCategory> keyOnlyCategories() {
+    private void showWheelSlotModifiersDialog(VirtualKeyItem item, int direction, String dirName,
+                                              VirtualKeySlot existingSlot) {
+        final String[] modNames = {"Ctrl", "Alt", "Shift", "Win"};
+        final byte[] modFlags = {
+                com.limelight.nvstream.input.KeyboardPacket.MODIFIER_CTRL,
+                com.limelight.nvstream.input.KeyboardPacket.MODIFIER_ALT,
+                com.limelight.nvstream.input.KeyboardPacket.MODIFIER_SHIFT,
+                com.limelight.nvstream.input.KeyboardPacket.MODIFIER_META
+        };
+        final boolean[] checked = new boolean[modNames.length];
+        byte existingMods = existingSlot != null ? existingSlot.modifiers : 0;
+        for (int i = 0; i < modFlags.length; i++) {
+            checked[i] = (existingMods & modFlags[i]) != 0;
+        }
+        new TouchDialog(activity)
+                .setTitle(dirName + " · 选择组合修饰键")
+                .setMultiChoiceItems(modNames, checked, (dialog, which, isChecked) -> checked[which] = isChecked)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton("下一步：选主按键", (dialog, which) -> {
+                    byte mods = 0;
+                    for (int i = 0; i < modFlags.length; i++) {
+                        if (checked[i]) mods |= modFlags[i];
+                    }
+                    showWheelSlotKeyCategoryDialog(item, direction, dirName, mods);
+                })
+                .show();
+    }
+
+    private List<VirtualKeyLayoutStore.PresetCategory> keyOnlyCategories(byte modifiers) {
         List<VirtualKeyLayoutStore.PresetCategory> result = new ArrayList<>();
         for (VirtualKeyLayoutStore.PresetCategory cat : VirtualKeyLayoutStore.catalogCategories()) {
             boolean hasKey = false;
             for (VirtualKeyLayoutStore.PresetEntry entry : cat.entries) {
-                if (VirtualKeyItem.TYPE_KEY.equals(entry.type)) {
+                if (VirtualKeyItem.TYPE_KEY.equals(entry.type)
+                        && !VirtualKeyInputDispatcher.isRedundantComboPrimaryKey(entry.vk, modifiers)) {
                     hasKey = true;
                     break;
                 }
@@ -528,23 +560,24 @@ public final class VirtualKeyOverlayController {
         return result;
     }
 
-    private void showWheelSlotKeyCategoryDialog(VirtualKeyItem item, int direction, String dirName) {
-        List<VirtualKeyLayoutStore.PresetCategory> keyCategories = keyOnlyCategories();
+    private void showWheelSlotKeyCategoryDialog(VirtualKeyItem item, int direction, String dirName, byte modifiers) {
+        List<VirtualKeyLayoutStore.PresetCategory> keyCategories = keyOnlyCategories(modifiers);
         String[] names = new String[keyCategories.size()];
         for (int i = 0; i < keyCategories.size(); i++) {
             names[i] = keyCategories.get(i).name;
         }
         AlertDialog.Builder builder = new TouchDialog(activity).setTitle(R.string.vk_config_key_title);
-        builder.setItems(names, (d, idx) -> showWheelSlotKeyEntryDialog(item, direction, dirName, keyCategories.get(idx)));
+        builder.setItems(names, (d, idx) -> showWheelSlotKeyEntryDialog(item, direction, dirName, modifiers, keyCategories.get(idx)));
         builder.setNegativeButton(android.R.string.cancel, null);
         builder.show();
     }
 
     private void showWheelSlotKeyEntryDialog(VirtualKeyItem item, int direction, String dirName,
-                                             VirtualKeyLayoutStore.PresetCategory category) {
+                                             byte modifiers, VirtualKeyLayoutStore.PresetCategory category) {
         List<VirtualKeyLayoutStore.PresetEntry> entries = new ArrayList<>();
         for (VirtualKeyLayoutStore.PresetEntry entry : category.entries) {
-            if (VirtualKeyItem.TYPE_KEY.equals(entry.type)) {
+            if (VirtualKeyItem.TYPE_KEY.equals(entry.type)
+                    && !VirtualKeyInputDispatcher.isRedundantComboPrimaryKey(entry.vk, modifiers)) {
                 entries.add(entry);
             }
         }
@@ -555,8 +588,9 @@ public final class VirtualKeyOverlayController {
         AlertDialog.Builder builder = new TouchDialog(activity).setTitle(category.name);
         builder.setItems(titles, (d, idx) -> {
             VirtualKeyLayoutStore.PresetEntry entry = entries.get(idx);
-            VirtualKeySlot slot = new VirtualKeySlot(entry.vk, (byte) 0, entry.label);
-            showWheelSlotNameDialog(item, direction, dirName, slot, entry.label);
+            String defaultLabel = formatComboLabel(modifiers, entry.label);
+            VirtualKeySlot slot = new VirtualKeySlot(entry.vk, modifiers, defaultLabel);
+            showWheelSlotNameDialog(item, direction, dirName, slot, defaultLabel);
         });
         builder.setNegativeButton(android.R.string.cancel, null);
         builder.show();
@@ -604,18 +638,21 @@ public final class VirtualKeyOverlayController {
 
     private void showAddCategoryDialog() {
         List<VirtualKeyLayoutStore.PresetCategory> categories = VirtualKeyLayoutStore.catalogCategories();
-        String[] names = new String[categories.size() + 1];
+        String[] names = new String[categories.size() + 2];
         names[0] = "自定义组合键…";
+        names[1] = "自定义按键轮盘";
         for (int i = 0; i < categories.size(); i++) {
-            names[i + 1] = categories.get(i).name;
+            names[i + 2] = categories.get(i).name;
         }
         new TouchDialog(activity)
                 .setTitle(R.string.vk_add_category_title)
                 .setItems(names, (d, idx) -> {
                     if (idx == 0) {
                         showCustomComboModifiersDialog();
+                    } else if (idx == 1) {
+                        addPresetEntry(VirtualKeyLayoutStore.customWheelPresetEntry());
                     } else {
-                        showAddPresetDialog(categories.get(idx - 1));
+                        showAddPresetDialog(categories.get(idx - 2));
                     }
                 })
                 .show();
@@ -724,19 +761,20 @@ public final class VirtualKeyOverlayController {
         }
         new TouchDialog(activity)
                 .setTitle(category.name)
-                .setItems(titles, (d, idx) -> {
-                    VirtualKeyLayoutStore.PresetEntry entry = category.entries.get(idx);
-                    float offset = (items.size() % 5 - 2) * 0.03f;
-                    VirtualKeyItem created = entry.instantiate(0.50f + offset, 0.50f + offset);
-                    items.add(created);
-                    selectedId = created.id;
-                    VirtualKeyLayoutStore.saveLayout(activity, items);
-                    rebuildViews();
-                    if (created.isCustomWheel()) {
-                        configureWheelDialog(created);
-                    }
-                })
+                .setItems(titles, (d, idx) -> addPresetEntry(category.entries.get(idx)))
                 .show();
+    }
+
+    private void addPresetEntry(VirtualKeyLayoutStore.PresetEntry entry) {
+        float offset = (items.size() % 5 - 2) * 0.03f;
+        VirtualKeyItem created = entry.instantiate(0.50f + offset, 0.50f + offset);
+        items.add(created);
+        selectedId = created.id;
+        VirtualKeyLayoutStore.saveLayout(activity, items);
+        rebuildViews();
+        if (created.isCustomWheel()) {
+            configureWheelDialog(created);
+        }
     }
 
     private int dp(float value) {
