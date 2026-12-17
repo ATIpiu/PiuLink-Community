@@ -3,6 +3,8 @@ use super::probe::{
 };
 use super::vdd::inspect_vdd;
 #[cfg(windows)]
+use super::mic_setup;
+#[cfg(windows)]
 use super::vdd_setup;
 use crate::config::atomic_write;
 use crate::shared_text::local_data_dir;
@@ -375,15 +377,14 @@ impl VirtualDeviceManager {
                         "microphone/PiuLinkMic.inf",
                         "PiuLinkMic/PiuLinkMic.inf",
                         "PiuLinkMic.inf",
-                        "vbaudio_cable.inf",
                     ]) {
+                        mic_setup::install_piulink_virtual_microphone(&inf)?;
+                    } else if let Some(inf) = self.find_inf(&["vbaudio_cable.inf"]) {
                         run_pnputil_install(inf, "microphone")?;
                     }
                 }
                 MsiDeviceAction::RollbackMicrophone => {
-                    let _ = Command::new(&pnputil)
-                        .args(["/remove-device", r"ROOT\PIULINKVIRTUALMICROPHONE\0000"])
-                        .output();
+                    mic_setup::rollback_piulink_virtual_microphone()?;
                 }
                 MsiDeviceAction::InstallSpeaker => {
                     if let Some(inf) = self.find_inf(&[

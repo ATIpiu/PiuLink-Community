@@ -37,10 +37,10 @@ const ERROR_NO_SUCH_DEVINST: i32 = 0xe000020bu32 as i32;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct SpDevinfoData {
-    cb_size: u32,
-    class_guid: GUID,
-    dev_inst: u32,
-    reserved: usize,
+    pub(super) cb_size: u32,
+    pub(super) class_guid: GUID,
+    pub(super) dev_inst: u32,
+    pub(super) reserved: usize,
 }
 
 #[repr(C)]

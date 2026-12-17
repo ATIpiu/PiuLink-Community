@@ -3,6 +3,8 @@
 //! and MSI / setup-audio custom action state handlers.
 
 mod manager;
+#[cfg(windows)]
+mod mic_setup;
 mod probe;
 mod vdd;
 mod vdd_settings;

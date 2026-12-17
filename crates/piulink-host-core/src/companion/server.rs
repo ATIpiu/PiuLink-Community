@@ -163,11 +163,22 @@ impl TerminalHttpStream for PrefixedStream {
         self.inner.set_write_timeout(Some(Duration::from_secs(10)))?;
         Ok(())
     }
+
+    fn set_microphone_streaming_mode(&mut self) -> std::io::Result<()> {
+        let _ = self.inner.set_nodelay(true);
+        self.inner.set_read_timeout(Some(Duration::from_secs(5)))?;
+        self.inner.set_write_timeout(Some(Duration::from_secs(5)))?;
+        Ok(())
+    }
 }
 
 impl TerminalHttpStream for StreamOwned<ServerConnection, PrefixedStream> {
     fn set_terminal_streaming_mode(&mut self) -> std::io::Result<()> {
         self.sock.set_terminal_streaming_mode()
+    }
+
+    fn set_microphone_streaming_mode(&mut self) -> std::io::Result<()> {
+        self.sock.set_microphone_streaming_mode()
     }
 }
 

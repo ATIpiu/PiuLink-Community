@@ -4,7 +4,7 @@ use super::inventory::utc_rfc3339_plus_secs;
 use super::types::*;
 use crate::clipboard::set_clipboard_text;
 use crate::file_transfer::FileTransferPairResponse;
-use crate::microphone::{MicrophoneSlotGuard, RemoteMicrophoneOutput, FRAME_BYTES};
+use crate::microphone::{MicrophoneOutput, MicrophoneSlotGuard, FRAME_BYTES};
 use crate::ssh::SshManager;
 use base64::Engine as _;
 use serde::Deserialize;
@@ -44,6 +44,10 @@ pub(super) fn handle_input_status_route<S: TerminalHttpStream>(
             .as_ref()
             .and_then(|v| v.get("action").and_then(|a| a.as_str()))
             == Some("virtualMicrophoneUse");
+        let capabilities_only = parsed_val
+            .as_ref()
+            .and_then(|v| v.get("capabilitiesOnly").and_then(|c| c.as_bool()))
+            .unwrap_or(false);
         if let Some(val) = parsed_val {
             *ctx.last_input_status
                 .lock()
@@ -51,7 +55,11 @@ pub(super) fn handle_input_status_route<S: TerminalHttpStream>(
         }
 
         if is_mic_probe {
-            write_json_response(reader.into_inner(), 200, &ctx.microphone_capability_json())
+            write_json_response(
+                reader.into_inner(),
+                200,
+                &ctx.microphone_input_status_json(capabilities_only),
+            )
         } else {
             write_json_response(
                 reader.into_inner(),
@@ -297,7 +305,11 @@ pub(super) fn handle_microphone_route<S: TerminalHttpStream>(
                 &serde_json::json!({"error": "invalid_microphone_request"}),
             );
         }
-        if let Some(backend) = headers.get("x-piulink-microphone-backend") {
+        let requested_backend = headers
+            .get("x-piulink-microphone-backend")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty());
+        if let Some(backend) = requested_backend {
             if backend != "usbip" && backend != "wasapi" {
                 return write_json_response(
                     reader.into_inner(),
@@ -313,22 +325,58 @@ pub(super) fn handle_microphone_route<S: TerminalHttpStream>(
                 &serde_json::json!({"error": "microphone_busy"}),
             );
         };
-        let output = match RemoteMicrophoneOutput::open() {
+        let preferred_backend = requested_backend.map(str::to_string).or_else(|| {
+            ctx.microphone_selected_backend
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        });
+        let mut output = match MicrophoneOutput::open(preferred_backend.as_deref()) {
             Ok(out) => out,
-            Err(_) => {
+            Err(err) => {
+                eprintln!("[piulink-host] virtual microphone open failed: {err}");
                 return write_json_response(
                     reader.into_inner(),
                     503,
-                    &serde_json::json!({"error": "virtual_microphone_unavailable"}),
+                    &serde_json::json!({
+                        "error": "virtual_microphone_unavailable",
+                        "detail": err.to_string(),
+                    }),
                 );
             }
         };
+        let active_backend = output.backend();
+        *ctx.microphone_active_backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(active_backend.to_string());
+        *ctx.microphone_active_usb_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = output.usb_in_use_probe();
+
+        struct ActiveMicCleanup<'a>(&'a CompanionContext);
+        impl Drop for ActiveMicCleanup<'_> {
+            fn drop(&mut self) {
+                *self
+                    .0
+                    .microphone_active_backend
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *self
+                    .0
+                    .microphone_active_usb_probe
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _cleanup = ActiveMicCleanup(ctx);
+
         let encoded_name = base64::engine::general_purpose::STANDARD
             .encode(output.recording_device_name().as_bytes());
         let upgrade_resp = format!(
             "HTTP/1.1 101 Switching Protocols\r\n\
              Connection: Upgrade\r\n\
              Upgrade: piulink-microphone-v1\r\n\
+             X-PiuLink-Microphone-Backend: {active_backend}\r\n\
              X-PiuLink-Input: {encoded_name}\r\n\r\n"
         );
         if reader.get_mut().write_all(upgrade_resp.as_bytes()).is_err()
@@ -336,10 +384,12 @@ pub(super) fn handle_microphone_route<S: TerminalHttpStream>(
         {
             return Ok(());
         }
+        let _ = reader.get_mut().set_microphone_streaming_mode();
         let mut frame = [0u8; FRAME_BYTES];
         let mut frames_until_ack: u8 = 1;
         while reader.read_exact(&mut frame).is_ok() {
-            if output.write_frame(&frame).is_err() {
+            if let Err(err) = output.write_frame(&frame) {
+                eprintln!("[piulink-host] virtual microphone write failed: {err}");
                 break;
             }
             frames_until_ack -= 1;

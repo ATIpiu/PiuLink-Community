@@ -43,6 +43,10 @@ pub struct CompanionContext {
     pub(super) microphone_active: Arc<AtomicBool>,
     pub(super) microphone_backends: Option<Vec<String>>,
     pub(super) microphone_selected_backend: Arc<Mutex<Option<String>>>,
+    pub(super) microphone_active_backend: Arc<Mutex<Option<String>>>,
+    pub(super) microphone_active_usb_probe:
+        Arc<Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
+    pub(super) microphone_in_use_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub(super) authorized_peers: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
@@ -80,6 +84,9 @@ impl CompanionContext {
             microphone_active: Arc::new(AtomicBool::new(false)),
             microphone_backends: None,
             microphone_selected_backend: Arc::new(Mutex::new(None)),
+            microphone_active_backend: Arc::new(Mutex::new(None)),
+            microphone_active_usb_probe: Arc::new(Mutex::new(None)),
+            microphone_in_use_probe: None,
             authorized_peers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -153,6 +160,14 @@ impl CompanionContext {
         self
     }
 
+    pub fn with_microphone_in_use_probe<F>(mut self, probe: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.microphone_in_use_probe = Some(Arc::new(probe));
+        self
+    }
+
     pub(super) fn resolved_microphone_backends(&self) -> Vec<String> {
         self.microphone_backends
             .clone()
@@ -176,6 +191,48 @@ impl CompanionContext {
             "backends": backends,
             "selectedBackend": selected,
             "backend": selected,
+            "accepted": true,
+            "status": "accepted",
+        })
+    }
+
+    pub(super) fn microphone_input_status_json(&self, capabilities_only: bool) -> serde_json::Value {
+        let backends = self.resolved_microphone_backends();
+        let supported = !backends.is_empty();
+        let active_backend = self
+            .microphone_active_backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let selected = self
+            .microphone_selected_backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|b| backends.iter().any(|item| item == b))
+            .or_else(|| backends.first().cloned());
+        let active = if capabilities_only || !supported {
+            false
+        } else if let Some(usb_probe) = self
+            .microphone_active_usb_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            usb_probe()
+        } else if let Some(probe) = &self.microphone_in_use_probe {
+            probe()
+        } else if backends.iter().any(|b| b == "wasapi") {
+            crate::microphone::is_wasapi_virtual_microphone_in_use()
+        } else {
+            false
+        };
+        serde_json::json!({
+            "supported": supported,
+            "active": active,
+            "backends": backends,
+            "selectedBackend": selected,
+            "backend": active_backend.or(selected),
             "accepted": true,
             "status": "accepted",
         })

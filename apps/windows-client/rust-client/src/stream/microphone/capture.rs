@@ -7,12 +7,12 @@ use windows::{
     core::Interface,
     Win32::{
         Media::Audio::{
-            eCapture, eCommunications, AudioCategory_Communications, AudioClientProperties,
-            Endpoints::IAudioEndpointVolume, IAudioCaptureClient, IAudioClient, IAudioClient2,
-            IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY,
-            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            WAVEFORMATEX,
+            eCapture, eCommunications, eConsole, AudioCategory_Communications,
+            AudioClientProperties, Endpoints::IAudioEndpointVolume, IAudioCaptureClient,
+            IAudioClient, IAudioClient2, IMMDeviceEnumerator, MMDeviceEnumerator,
+            AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
         },
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -58,7 +58,11 @@ impl Source {
         unsafe {
             let endpoints: IMMDeviceEnumerator =
                 local(CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL))?;
-            let endpoint = local(endpoints.GetDefaultAudioEndpoint(eCapture, eCommunications))?;
+            let endpoint = local(
+                endpoints
+                    .GetDefaultAudioEndpoint(eCapture, eCommunications)
+                    .or_else(|_| endpoints.GetDefaultAudioEndpoint(eCapture, eConsole)),
+            )?;
             let volume = endpoint
                 .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
                 .ok();

@@ -1,6 +1,8 @@
-//! Pure-Rust remote microphone WASAPI output and default recording-device routing
-//! (`RemoteMicrophoneOutput.cs` + `SessionMicrophoneRoute.cs` parity).
+//! Pure-Rust remote microphone output (WASAPI virtual audio + USB/IP UAC1)
+//! and default recording-device routing (`RemoteMicrophoneOutput.cs` +
+//! `UsbMicrophoneOutput.cs` + `SessionMicrophoneRoute.cs` + `SessionInputStatus.cs` parity).
 
+use anyhow::{bail, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -36,17 +38,66 @@ impl Drop for MicrophoneSlotGuard {
     }
 }
 
+/// Phase-continuous 16 kHz -> 48 kHz mono s16le linear upsampler for UAC1 USB/IP microphone.
+pub fn upsample_16k_to_48k_mono(
+    source: &[u8],
+    destination: &mut [i16],
+    previous: &mut Option<i16>,
+) -> Result<()> {
+    if source.is_empty() || (source.len() & 1) != 0 || destination.len() != (source.len() / 2) * 3 {
+        bail!("Expected signed 16-bit mono PCM and three output samples per input.");
+    }
+    let mut index = 0usize;
+    for chunk in source.chunks_exact(2) {
+        let current = i16::from_le_bytes([chunk[0], chunk[1]]);
+        let last = previous.unwrap_or(current);
+        let a = i32::from(last);
+        let b = i32::from(current);
+        destination[index] = ((2 * a + b) / 3) as i16;
+        destination[index + 1] = ((a + 2 * b) / 3) as i16;
+        destination[index + 2] = current;
+        index += 3;
+        *previous = Some(current);
+    }
+    Ok(())
+}
+
+pub(crate) fn is_vb_cable_render_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("cable output") {
+        return false;
+    }
+    lower.contains("cable input")
+        || lower.contains("vb-audio virtual cable")
+        || lower.contains("cable in ")
+}
+
+pub(crate) fn is_vb_cable_capture_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("cable output") || lower.contains("vb-audio virtual cable")
+}
+
+pub(crate) fn is_steam_mic_name(name: &str) -> bool {
+    name.to_ascii_lowercase()
+        .contains("steam streaming microphone")
+}
+
 #[cfg(windows)]
 mod win {
-    use super::{BITS_PER_SAMPLE, CHANNELS, FRAME_BYTES, SAMPLE_RATE};
+    use super::{
+        is_steam_mic_name, is_vb_cable_capture_name, is_vb_cable_render_name,
+        upsample_16k_to_48k_mono, BITS_PER_SAMPLE, CHANNELS, FRAME_BYTES, SAMPLE_RATE,
+    };
     use anyhow::{anyhow, bail, Result};
     use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, OnceLock};
     use windows::core::{Interface, GUID, HRESULT, PCWSTR, PWSTR};
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
-        eCapture, eCommunications, eConsole, eMultimedia, eRender, ERole, IAudioClient,
-        IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        eCapture, eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive, ERole,
+        IAudioClient, IAudioRenderClient, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
+        MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
         AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
         WAVE_FORMAT_PCM,
     };
@@ -55,9 +106,27 @@ mod win {
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
         COINIT_MULTITHREADED, STGM_READ,
     };
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
     const POLICY_CONFIG_CLSID: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
     const ROLES: [ERole; 3] = [eConsole, eMultimedia, eCommunications];
+    const PIULINK_MIC_INSTANCE_ID: &str = r"ROOT\PIULINKVIRTUALMICROPHONE\0000";
+
+    #[link(name = "cfgmgr32")]
+    extern "system" {
+        fn CM_Locate_DevNodeW(
+            pdn_dev_inst: *mut u32,
+            p_device_id: *const u16,
+            ul_flags: u32,
+        ) -> u32;
+        fn CM_Get_Parent(pdn_dev_inst: *mut u32, dn_dev_inst: u32, ul_flags: u32) -> u32;
+        fn CM_Get_Device_IDW(
+            dn_dev_inst: u32,
+            buffer: *mut u16,
+            buffer_len: u32,
+            ul_flags: u32,
+        ) -> u32;
+    }
 
     windows_core::imp::define_interface!(
         IPolicyConfig,
@@ -91,6 +160,10 @@ mod win {
         }
     }
 
+    fn wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
     fn take_pwstr(ptr: PWSTR) -> String {
         if ptr.is_null() {
             return String::new();
@@ -118,34 +191,43 @@ mod win {
         take_pwstr(pwstr)
     }
 
-    fn is_piulink_mic_name(name: &str, id: &str) -> bool {
-        let lower_name = name.to_ascii_lowercase();
-        let lower_id = id.to_ascii_lowercase();
-        lower_name.contains("piulink") || lower_id.contains("piulinkmic")
-    }
-
-    fn is_vb_cable_name(name: &str) -> bool {
-        let lower = name.to_ascii_lowercase();
-        lower.contains("vb-audio virtual cable")
-            || lower.contains("cable input")
-            || lower.contains("cable output")
+    /// Checks whether a WASAPI endpoint's parent PnP devnode is `ROOT\PIULINKVIRTUALMICROPHONE\0000`.
+    /// This prevents colliding with a PiuLink virtual speaker render endpoint.
+    pub(super) fn owns_piulink_mic_endpoint(endpoint_id: &str) -> bool {
+        let swd = wide_nul(&format!(r"SWD\MMDEVAPI\{endpoint_id}"));
+        let mut node: u32 = 0;
+        if unsafe { CM_Locate_DevNodeW(&mut node, swd.as_ptr(), 0) } != 0 {
+            return false;
+        }
+        let mut parent: u32 = 0;
+        if unsafe { CM_Get_Parent(&mut parent, node, 0) } != 0 {
+            return false;
+        }
+        let mut buf = [0u16; 256];
+        if unsafe { CM_Get_Device_IDW(parent, buf.as_mut_ptr(), buf.len() as u32, 0) } != 0 {
+            return false;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let parent_id = String::from_utf16_lossy(&buf[..len]);
+        parent_id.eq_ignore_ascii_case(PIULINK_MIC_INSTANCE_ID)
     }
 
     struct MatchedEndpoints {
         render: IMMDevice,
+        capture: IMMDevice,
         capture_id: String,
         recording_device_name: String,
     }
 
     fn find_virtual_mic_endpoints(enumerator: &IMMDeviceEnumerator) -> Result<MatchedEndpoints> {
-        let mut piulink_render: Option<IMMDevice> = None;
-        let mut piulink_capture: Option<(String, String)> = None;
-        let mut vb_renders: Vec<(IMMDevice, String)> = Vec::new();
-        let mut vb_capture: Option<(String, String)> = None;
+        let mut owned_renders: Vec<IMMDevice> = Vec::new();
+        let mut owned_captures: Vec<(IMMDevice, String, String)> = Vec::new();
+        let mut vb_renders: Vec<IMMDevice> = Vec::new();
+        let mut vb_capture: Option<(IMMDevice, String, String)> = None;
+        let mut steam_render: Option<IMMDevice> = None;
+        let mut steam_capture: Option<(IMMDevice, String, String)> = None;
 
-        let renders = unsafe {
-            enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?
-        };
+        let renders = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)? };
         let render_count = unsafe { renders.GetCount()? };
         for i in 0..render_count {
             let Ok(dev) = (unsafe { renders.Item(i) }) else {
@@ -153,20 +235,20 @@ mod win {
             };
             let Ok(id) = device_id(&dev) else { continue };
             let name = device_friendly_name(&dev);
-            if is_piulink_mic_name(&name, &id) && piulink_render.is_none() {
-                piulink_render = Some(dev);
-            } else if is_vb_cable_name(&name) {
+            if owns_piulink_mic_endpoint(&id) {
+                owned_renders.push(dev);
+            } else if is_vb_cable_render_name(&name) {
                 if !name.to_ascii_lowercase().contains("16 ch") {
-                    vb_renders.insert(0, (dev, name));
+                    vb_renders.insert(0, dev);
                 } else {
-                    vb_renders.push((dev, name));
+                    vb_renders.push(dev);
                 }
+            } else if is_steam_mic_name(&name) && steam_render.is_none() {
+                steam_render = Some(dev);
             }
         }
 
-        let captures = unsafe {
-            enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?
-        };
+        let captures = unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)? };
         let capture_count = unsafe { captures.GetCount()? };
         for i in 0..capture_count {
             let Ok(dev) = (unsafe { captures.Item(i) }) else {
@@ -174,34 +256,53 @@ mod win {
             };
             let Ok(id) = device_id(&dev) else { continue };
             let name = device_friendly_name(&dev);
-            if is_piulink_mic_name(&name, &id) && piulink_capture.is_none() {
-                piulink_capture = Some((id, name));
-            } else if is_vb_cable_name(&name) && vb_capture.is_none() {
-                vb_capture = Some((id, name));
+            if owns_piulink_mic_endpoint(&id) {
+                owned_captures.push((dev, id, name));
+            } else if is_vb_cable_capture_name(&name) && vb_capture.is_none() {
+                vb_capture = Some((dev, id, name));
+            } else if is_steam_mic_name(&name) && steam_capture.is_none() {
+                steam_capture = Some((dev, id, name));
             }
         }
 
-        if let (Some(render), Some((capture_id, capture_name))) = (piulink_render, piulink_capture) {
+        // 1. Prefer PiuLink's owned virtual microphone device.
+        if owned_renders.len() == 1 && owned_captures.len() == 1 {
+            let render = owned_renders.remove(0);
+            let (capture, capture_id, recording_device_name) = owned_captures.remove(0);
             return Ok(MatchedEndpoints {
                 render,
+                capture,
                 capture_id,
-                recording_device_name: capture_name,
+                recording_device_name,
             });
         }
-        if let (Some((render, _)), Some((capture_id, capture_name))) =
+        // 2. VB-Cable fallback.
+        if let (Some(render), Some((capture, capture_id, recording_device_name))) =
             (vb_renders.into_iter().next(), vb_capture)
         {
             return Ok(MatchedEndpoints {
                 render,
+                capture,
                 capture_id,
-                recording_device_name: capture_name,
+                recording_device_name,
             });
         }
-        bail!("No supported virtual microphone pair.");
+        // 3. Steam Streaming Microphone fallback.
+        if let (Some(render), Some((capture, capture_id, recording_device_name))) =
+            (steam_render, steam_capture)
+        {
+            return Ok(MatchedEndpoints {
+                render,
+                capture,
+                capture_id,
+                recording_device_name,
+            });
+        }
+        bail!("No supported virtual microphone pair (PiuLink, VB-Cable, or Steam Streaming Microphone).");
     }
 
     fn set_default_capture_endpoint(policy: &IPolicyConfig, id: &str, role: ERole) -> Result<()> {
-        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide = wide_nul(id);
         let hr = unsafe {
             (Interface::vtable(policy).set_default)(
                 Interface::as_raw(policy),
@@ -210,6 +311,47 @@ mod win {
             )
         };
         hr.ok().map_err(|e| anyhow!("SetDefaultEndpoint failed: {e}"))
+    }
+
+    pub fn has_wasapi_virtual_microphone() -> bool {
+        let _com = ComInit::enter();
+        let Ok(enumerator) = (unsafe {
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        }) else {
+            return false;
+        };
+        find_virtual_mic_endpoints(&enumerator).is_ok()
+    }
+
+    /// Checks whether any Windows application has an active capture audio session on
+    /// the host's virtual microphone (`SessionInputStatus.MicrophoneInUse` parity).
+    pub fn is_wasapi_virtual_microphone_in_use() -> bool {
+        let _com = ComInit::enter();
+        let Ok(enumerator) = (unsafe {
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        }) else {
+            return false;
+        };
+        let Ok(matched) = find_virtual_mic_endpoints(&enumerator) else {
+            return false;
+        };
+        let Ok(session_mgr) = (unsafe { matched.capture.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else {
+            return false;
+        };
+        let Ok(sessions) = (unsafe { session_mgr.GetSessionEnumerator() }) else {
+            return false;
+        };
+        let Ok(count) = (unsafe { sessions.GetCount() }) else {
+            return false;
+        };
+        for i in 0..count {
+            if let Ok(session) = unsafe { sessions.GetSession(i) } {
+                if unsafe { session.GetState() }.ok() == Some(AudioSessionStateActive) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub struct RemoteMicrophoneOutput {
@@ -262,13 +404,14 @@ mod win {
                 unsafe { CoCreateInstance::<_, IPolicyConfig>(&POLICY_CONFIG_CLSID, None, CLSCTX_ALL) }
             {
                 for role in ROLES {
-                    if let Ok(dev) = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, role) } {
-                        if let Ok(old_id) = device_id(&dev) {
-                            if old_id != matched.capture_id {
-                                original_defaults.push((role, old_id));
-                                let _ = set_default_capture_endpoint(&policy, &matched.capture_id, role);
-                            }
+                    let old_id = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, role) }
+                        .ok()
+                        .and_then(|dev| device_id(&dev).ok());
+                    if old_id.as_deref() != Some(matched.capture_id.as_str()) {
+                        if let Some(prev) = old_id {
+                            original_defaults.push((role, prev));
                         }
+                        let _ = set_default_capture_endpoint(&policy, &matched.capture_id, role);
                     }
                 }
             }
@@ -330,13 +473,10 @@ mod win {
                         if !current_is_ours {
                             continue;
                         }
-                        if let Ok(wide_old) = std::panic::catch_unwind(|| {
-                            old_id.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>()
-                        }) {
-                            if let Ok(dev) = unsafe { enumerator.GetDevice(PCWSTR(wide_old.as_ptr())) } {
-                                if unsafe { dev.GetState() }.ok() == Some(DEVICE_STATE_ACTIVE) {
-                                    let _ = set_default_capture_endpoint(&policy, old_id, *role);
-                                }
+                        let wide_old = wide_nul(old_id);
+                        if let Ok(dev) = unsafe { enumerator.GetDevice(PCWSTR(wide_old.as_ptr())) } {
+                            if unsafe { dev.GetState() }.ok() == Some(DEVICE_STATE_ACTIVE) {
+                                let _ = set_default_capture_endpoint(&policy, old_id, *role);
                             }
                         }
                     }
@@ -344,11 +484,225 @@ mod win {
             }
         }
     }
+
+    // --- USB/IP UAC1 Microphone (`piulink_usb_devices.dll`) ---
+
+    type ProbeFn = unsafe extern "C" fn() -> u32;
+    type OpenFn = unsafe extern "C" fn(u32, u32) -> *mut c_void;
+    type QueryFn = unsafe extern "C" fn(*mut c_void) -> i32;
+    type WritePcmFn = unsafe extern "C" fn(*mut c_void, *const i16, u32) -> i32;
+    type CloseFn = unsafe extern "C" fn(*mut c_void);
+
+    #[derive(Clone, Copy)]
+    struct UsbMicApi {
+        probe: ProbeFn,
+        open: OpenFn,
+        alive: QueryFn,
+        requested: QueryFn,
+        pcm: WritePcmFn,
+        close: CloseFn,
+    }
+
+    // Function pointers loaded from a permanently loaded DLL are thread-safe.
+    unsafe impl Send for UsbMicApi {}
+    unsafe impl Sync for UsbMicApi {}
+
+    fn usb_dll_candidates() -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                paths.push(parent.join("engine").join("piulink_usb_devices.dll"));
+                paths.push(parent.join("piulink_usb_devices.dll"));
+            }
+        }
+        paths
+    }
+
+    fn load_usb_api() -> Option<UsbMicApi> {
+        static CACHE: OnceLock<Option<UsbMicApi>> = OnceLock::new();
+        *CACHE.get_or_init(|| {
+            for candidate in usb_dll_candidates() {
+                if !candidate.is_file() {
+                    continue;
+                }
+                let wide = wide_nul(&candidate.to_string_lossy());
+                let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+                if module.is_null() {
+                    continue;
+                }
+                unsafe {
+                    let probe = GetProcAddress(module, b"piulink_usb_probe\0".as_ptr())?;
+                    let open = GetProcAddress(module, b"piulink_usb_open\0".as_ptr())?;
+                    let alive = GetProcAddress(module, b"piulink_usb_alive\0".as_ptr())?;
+                    let requested =
+                        GetProcAddress(module, b"piulink_usb_pcm_requested\0".as_ptr())?;
+                    let pcm = GetProcAddress(module, b"piulink_usb_pcm\0".as_ptr())?;
+                    let close = GetProcAddress(module, b"piulink_usb_close\0".as_ptr())?;
+                    return Some(UsbMicApi {
+                        probe: std::mem::transmute(probe),
+                        open: std::mem::transmute(open),
+                        alive: std::mem::transmute(alive),
+                        requested: std::mem::transmute(requested),
+                        pcm: std::mem::transmute(pcm),
+                        close: std::mem::transmute(close),
+                    });
+                }
+            }
+            None
+        })
+    }
+
+    pub fn usb_microphone_available() -> bool {
+        load_usb_api().is_some_and(|api| unsafe { (api.probe)() & 1 != 0 })
+    }
+
+    struct RawUsbHandle(*mut c_void);
+    unsafe impl Send for RawUsbHandle {}
+
+    pub struct UsbMicrophoneOutput {
+        api: UsbMicApi,
+        handle: Arc<Mutex<Option<RawUsbHandle>>>,
+        previous: Option<i16>,
+        samples_48k: Vec<i16>,
+    }
+
+    impl UsbMicrophoneOutput {
+        pub fn open() -> Result<Self> {
+            let Some(api) = load_usb_api() else {
+                bail!("USB/IP microphone runtime (piulink_usb_devices.dll) is unavailable.");
+            };
+            if unsafe { (api.probe)() & 1 } == 0 {
+                bail!("USB/IP microphone transport is unavailable.");
+            }
+            let handle = unsafe { (api.open)(1, 0) };
+            if handle.is_null() {
+                bail!("USB/IP microphone could not attach.");
+            }
+            Ok(Self {
+                api,
+                handle: Arc::new(Mutex::new(Some(RawUsbHandle(handle)))),
+                previous: None,
+                samples_48k: vec![0i16; (FRAME_BYTES / 2) * 3],
+            })
+        }
+
+        pub fn recording_device_name(&self) -> &str {
+            "PiuLink USB Microphone"
+        }
+
+        pub fn in_use_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+            let api = self.api;
+            let handle = self.handle.clone();
+            Arc::new(move || {
+                let guard = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(raw) = guard.as_ref() else {
+                    return false;
+                };
+                unsafe { (api.alive)(raw.0) == 1 && (api.requested)(raw.0) == 1 }
+            })
+        }
+
+        pub fn write_frame(&mut self, frame: &[u8]) -> Result<()> {
+            if frame.len() != FRAME_BYTES {
+                bail!("Invalid PCM frame size: {}", frame.len());
+            }
+            upsample_16k_to_48k_mono(frame, &mut self.samples_48k, &mut self.previous)?;
+            let guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(raw) = guard.as_ref() else {
+                bail!("USB/IP microphone is closed.");
+            };
+            let ok = unsafe {
+                (self.api.pcm)(
+                    raw.0,
+                    self.samples_48k.as_ptr(),
+                    self.samples_48k.len() as u32,
+                )
+            };
+            if ok != 1 {
+                bail!("USB/IP microphone stopped accepting audio.");
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for UsbMicrophoneOutput {
+        fn drop(&mut self) {
+            let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(raw) = guard.take() {
+                unsafe { (self.api.close)(raw.0) };
+            }
+        }
+    }
+
+    pub enum MicrophoneOutput {
+        Wasapi(RemoteMicrophoneOutput),
+        UsbIp(UsbMicrophoneOutput),
+    }
+
+    impl MicrophoneOutput {
+        pub fn open(requested_backend: Option<&str>) -> Result<Self> {
+            match requested_backend {
+                Some("usbip") => Ok(Self::UsbIp(UsbMicrophoneOutput::open()?)),
+                Some("wasapi") => Ok(Self::Wasapi(RemoteMicrophoneOutput::open()?)),
+                None => match RemoteMicrophoneOutput::open() {
+                    Ok(out) => Ok(Self::Wasapi(out)),
+                    Err(wasapi_err) => {
+                        if usb_microphone_available() {
+                            Ok(Self::UsbIp(UsbMicrophoneOutput::open()?))
+                        } else {
+                            Err(wasapi_err)
+                        }
+                    }
+                },
+                Some(other) => bail!("Unsupported microphone backend: {other}"),
+            }
+        }
+
+        pub fn backend(&self) -> &'static str {
+            match self {
+                Self::Wasapi(_) => "wasapi",
+                Self::UsbIp(_) => "usbip",
+            }
+        }
+
+        pub fn recording_device_name(&self) -> &str {
+            match self {
+                Self::Wasapi(out) => out.recording_device_name(),
+                Self::UsbIp(out) => out.recording_device_name(),
+            }
+        }
+
+        pub fn write_frame(&mut self, frame: &[u8]) -> Result<()> {
+            match self {
+                Self::Wasapi(out) => out.write_frame(frame),
+                Self::UsbIp(out) => out.write_frame(frame),
+            }
+        }
+
+        pub fn usb_in_use_probe(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+            match self {
+                Self::Wasapi(_) => None,
+                Self::UsbIp(out) => Some(out.in_use_probe()),
+            }
+        }
+    }
+
+    pub fn available_microphone_backends() -> Vec<String> {
+        let mut backends = Vec::with_capacity(2);
+        if has_wasapi_virtual_microphone() {
+            backends.push("wasapi".to_string());
+        }
+        if usb_microphone_available() {
+            backends.push("usbip".to_string());
+        }
+        backends
+    }
 }
 
 #[cfg(not(windows))]
 mod non_win {
     use anyhow::{bail, Result};
+    use std::sync::Arc;
 
     pub struct RemoteMicrophoneOutput;
 
@@ -365,9 +719,94 @@ mod non_win {
             bail!("Virtual microphone is only supported on Windows.");
         }
     }
+
+    pub struct MicrophoneOutput;
+
+    impl MicrophoneOutput {
+        pub fn open(_requested_backend: Option<&str>) -> Result<Self> {
+            bail!("Virtual microphone is only supported on Windows.");
+        }
+
+        pub fn backend(&self) -> &'static str {
+            ""
+        }
+
+        pub fn recording_device_name(&self) -> &str {
+            ""
+        }
+
+        pub fn write_frame(&mut self, _frame: &[u8]) -> Result<()> {
+            bail!("Virtual microphone is only supported on Windows.");
+        }
+
+        pub fn usb_in_use_probe(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+            None
+        }
+    }
+
+    pub fn has_wasapi_virtual_microphone() -> bool {
+        false
+    }
+
+    pub fn is_wasapi_virtual_microphone_in_use() -> bool {
+        false
+    }
+
+    pub fn usb_microphone_available() -> bool {
+        false
+    }
+
+    pub fn available_microphone_backends() -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[cfg(windows)]
-pub use win::RemoteMicrophoneOutput;
+pub use win::{
+    available_microphone_backends, has_wasapi_virtual_microphone,
+    is_wasapi_virtual_microphone_in_use, usb_microphone_available, MicrophoneOutput,
+    RemoteMicrophoneOutput,
+};
 #[cfg(not(windows))]
-pub use non_win::RemoteMicrophoneOutput;
+pub use non_win::{
+    available_microphone_backends, has_wasapi_virtual_microphone,
+    is_wasapi_virtual_microphone_in_use, usb_microphone_available, MicrophoneOutput,
+    RemoteMicrophoneOutput,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsample_16k_to_48k_preserves_phase_across_frames() {
+        let frame1: Vec<u8> = [0i16, 300, 600]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let frame2: Vec<u8> = [900i16, 600, 300]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let mut out1 = [0i16; 9];
+        let mut out2 = [0i16; 9];
+        let mut prev = None;
+        upsample_16k_to_48k_mono(&frame1, &mut out1, &mut prev).unwrap();
+        assert_eq!(out1, [0, 0, 0, 100, 200, 300, 400, 500, 600]);
+        assert_eq!(prev, Some(600));
+        upsample_16k_to_48k_mono(&frame2, &mut out2, &mut prev).unwrap();
+        assert_eq!(out2, [700, 800, 900, 800, 700, 600, 500, 400, 300]);
+        assert_eq!(prev, Some(300));
+    }
+
+    #[test]
+    fn endpoint_name_classifiers_avoid_speaker_collisions() {
+        assert!(is_vb_cable_render_name("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(is_vb_cable_render_name("扬声器 (VB-Audio Virtual Cable)"));
+        assert!(!is_vb_cable_render_name("CABLE Output (VB-Audio Virtual Cable)"));
+        assert!(is_vb_cable_capture_name("CABLE Output (VB-Audio Virtual Cable)"));
+        assert!(is_steam_mic_name("麦克风 (Steam Streaming Microphone)"));
+        assert!(is_steam_mic_name("扬声器 (Steam Streaming Microphone)"));
+        assert!(!is_steam_mic_name("扬声器 (Steam Streaming Speakers)"));
+    }
+}

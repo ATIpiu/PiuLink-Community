@@ -354,3 +354,105 @@ pub fn plan_sweep_orphaned_modules(pactl_modules_output: &str) -> Vec<AudioComma
         })
         .collect()
 }
+
+/// Process-wide RAII guard ensuring only one active Linux remote microphone stream at a time.
+pub struct LinuxMicrophoneSlotGuard;
+
+static LINUX_MIC_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+impl LinuxMicrophoneSlotGuard {
+    pub fn try_acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        if LINUX_MIC_ACTIVE
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            Some(Self)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for LinuxMicrophoneSlotGuard {
+    fn drop(&mut self) {
+        LINUX_MIC_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Live `pacat` playback bridge that feeds incoming 16 kHz mono s16le PCM frames into the
+/// PulseAudio / PipeWire virtual microphone sink.
+pub struct LinuxMicrophoneOutput {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    device_name: String,
+}
+
+impl LinuxMicrophoneOutput {
+    pub fn open(manager: &MicrophoneManager) -> Result<Self> {
+        use std::process::{Command, Stdio};
+
+        let status = manager.query_live_status();
+        if !status.supported {
+            for cmd in manager.plan_setup_commands() {
+                if cmd.program == "pactl" {
+                    let _ = Command::new(&cmd.program)
+                        .args(&cmd.args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+            if !manager.query_live_status().supported {
+                bail!(
+                    "PulseAudio/PipeWire virtual microphone source '{}' is unavailable.",
+                    manager.state().source_name
+                );
+            }
+        }
+
+        let pacat = manager.plan_pacat_command();
+        let mut child = Command::new(&pacat.program)
+            .args(&pacat.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to spawn {}", pacat.program))?;
+        let stdin = child
+            .stdin
+            .take()
+            .context("pacat process did not provide stdin pipe")?;
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            device_name: DEFAULT_MIC_DESCRIPTION.replace('_', " "),
+        })
+    }
+
+    pub fn recording_device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    pub fn write_frame(&mut self, frame: &[u8]) -> Result<()> {
+        use std::io::Write;
+        if frame.len() != MIC_PCM_FRAME_BYTES {
+            bail!("Invalid PCM frame size: {}", frame.len());
+        }
+        let Some(stdin) = self.stdin.as_mut() else {
+            bail!("Linux microphone pipe is closed.");
+        };
+        stdin.write_all(frame)?;
+        Ok(())
+    }
+}
+
+impl Drop for LinuxMicrophoneOutput {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

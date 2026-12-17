@@ -84,6 +84,7 @@ pub(super) fn authorize_http_route_with_transport(
         | ("POST", "/v1/displays/select")
         | ("POST", "/v1/displays/lease")
         | ("POST", "/v1/displays/input-status")
+        | ("GET", "/v1/microphone")
         | ("POST", "/v1/transfer/pair")
         | ("GET", "/v1/lock-state")
         | ("POST", "/piulink/auto-unlock")

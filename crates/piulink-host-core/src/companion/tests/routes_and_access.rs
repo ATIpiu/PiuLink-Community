@@ -528,7 +528,7 @@ fn microphone_capability_get_post_and_input_status_return_structured_json() {
         .register_device(&client_id.fingerprint_sha256_upper, "MicClient", true)
         .unwrap();
     let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
-        .with_authority(auth)
+        .with_authority(auth.clone())
         .with_tls_identity(&host_id)
         .with_microphone_backends(vec!["wasapi".to_string(), "usbip".to_string()]);
     let mut server =
@@ -580,10 +580,48 @@ fn microphone_capability_get_post_and_input_status_return_structured_json() {
     );
     assert_eq!(st, 200);
     assert_eq!(probe["supported"], true);
+    assert_eq!(probe["active"], false);
     assert_eq!(probe["backends"], serde_json::json!(["wasapi", "usbip"]));
     assert_eq!(probe["selectedBackend"], "usbip");
 
     server.stop();
+
+    // Verify capabilitiesOnly=false queries the live in-use probe instead of returning false.
+    let ctx_active = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+        .with_authority(auth)
+        .with_tls_identity(&host_id)
+        .with_microphone_backends(vec!["wasapi".to_string()])
+        .with_microphone_in_use_probe(|| true);
+    let mut server_active =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_active)
+            .unwrap();
+    let (st, live_probe) = send_mtls_http(
+        server_active.local_addr(),
+        &client_id,
+        "POST",
+        "/v1/displays/input-status",
+        Some(&serde_json::json!({
+            "sessionId": "66666666-6666-4666-8666-666666666666",
+            "action": "virtualMicrophoneUse"
+        })),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(live_probe["supported"], true);
+    assert_eq!(live_probe["active"], true);
+    let (st, caps_only) = send_mtls_http(
+        server_active.local_addr(),
+        &client_id,
+        "POST",
+        "/v1/displays/input-status",
+        Some(&serde_json::json!({
+            "sessionId": "66666666-6666-4666-8666-666666666666",
+            "action": "virtualMicrophoneUse",
+            "capabilitiesOnly": true
+        })),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(caps_only["active"], false);
+    server_active.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -605,7 +643,7 @@ fn file_transfer_pair_response_includes_transport_and_client_fields() {
         .unwrap();
     let ft = FileTransferManager::new(dir.join("file-transfer.json"), dir.join("staging"));
     let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
-        .with_authority(auth)
+        .with_authority(auth.clone())
         .with_tls_identity(&host_id)
         .with_file_transfer(ft);
     let mut server =
@@ -739,7 +777,7 @@ fn clipboard_privacy_blocked_reads_do_not_leak_sensitive_text() {
     let blocked = Arc::new(AtomicBool::new(true));
     let blocked_for_reader = blocked.clone();
     let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
-        .with_authority(auth)
+        .with_authority(auth.clone())
         .with_tls_identity(&host_id)
         .with_clipboard_reader(move || {
             if blocked_for_reader.load(Ordering::SeqCst) {
@@ -852,7 +890,7 @@ fn session_disable_physical_secondary_monitor_disables_only_target_and_refuses_l
     let dis_log = disabled_targets.clone();
 
     let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
-        .with_authority(auth)
+        .with_authority(auth.clone())
         .with_tls_identity(&host_id)
         .with_display_enumerator(move || enum_state.lock().unwrap().clone())
         .with_display_disabler(move |win_name| {
@@ -992,7 +1030,7 @@ fn session_three_monitor_disable_one_then_enable_exclusive_succeeds() {
     let act_log = activated_targets.clone();
 
     let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
-        .with_authority(auth)
+        .with_authority(auth.clone())
         .with_tls_identity(&host_id)
         .with_recovery(recovery.clone())
         .with_display_enumerator(move || enum_state.lock().unwrap().clone())
@@ -1095,7 +1133,7 @@ fn session_failed_disable_cleans_up_snapshot_and_does_not_mark_exclusive() {
     let act_state = displays_state.clone();
 
     let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
-        .with_authority(auth)
+        .with_authority(auth.clone())
         .with_tls_identity(&host_id)
         .with_recovery(recovery.clone())
         .with_display_enumerator(move || enum_state.lock().unwrap().clone())
@@ -1177,7 +1215,7 @@ fn session_enable_ok_false_returns_409_without_marking_exclusive() {
     let act_attempts = attempts.clone();
 
     let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
-        .with_authority(auth)
+        .with_authority(auth.clone())
         .with_tls_identity(&host_id)
         .with_recovery(recovery.clone())
         .with_display_enumerator(move || enum_state.lock().unwrap().clone())

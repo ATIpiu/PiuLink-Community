@@ -103,6 +103,7 @@ fn share(
     let mut notify = Some(ready);
     let mut frame = FrameBuilder::new();
     let mut last_capture = Instant::now();
+    let mut received_first_packet = false;
 
     while !stopped() {
         transport.pump()?;
@@ -128,8 +129,14 @@ fn share(
             }
         })? {
             last_capture = Instant::now();
+            received_first_packet = true;
         }
-        if last_capture.elapsed() >= Duration::from_secs(2) {
+        let capture_timeout = if received_first_packet {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(5)
+        };
+        if last_capture.elapsed() >= capture_timeout {
             return Err(Failure::LocalCapture);
         }
         thread::sleep(PACKET_POLL);

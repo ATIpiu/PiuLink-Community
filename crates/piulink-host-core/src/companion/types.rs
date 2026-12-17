@@ -225,14 +225,7 @@ impl Default for ClipboardSnapshotState {
 }
 
 pub(super) fn default_microphone_backends() -> Vec<String> {
-    #[cfg(windows)]
-    {
-        vec!["wasapi".to_string()]
-    }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
-    }
+    crate::microphone::available_microphone_backends()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +304,11 @@ pub enum ApprovalDecision {
 pub trait TerminalHttpStream: Read + Write {
     /// Configure the underlying socket for full-duplex low-latency binary framing.
     fn set_terminal_streaming_mode(&mut self) -> std::io::Result<()>;
+
+    /// Configure the underlying socket for low-latency microphone PCM framing.
+    fn set_microphone_streaming_mode(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Parsed HTTP request forwarded to the `/v1/terminal/*` handler.

@@ -15,7 +15,9 @@ use crate::display::{
     build_companion_inventory, validate_selection, DisplayRestoreJournal, LinuxDisplay,
 };
 use crate::host_state::{HostStateData, PairedDevice, FILE_TRANSFER_PORT};
-use crate::microphone::MicrophoneManager;
+use crate::microphone::{
+    LinuxMicrophoneOutput, LinuxMicrophoneSlotGuard, MicrophoneManager, MIC_PCM_FRAME_BYTES,
+};
 use crate::ssh_approval::{compute_openssh_fingerprint, SshApprovalManager};
 use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -151,6 +153,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
     let path = req_parts[1];
 
     let mut content_length: Option<usize> = None;
+    let mut headers = std::collections::HashMap::<String, String>::new();
     for line in lines {
         if line.is_empty() {
             continue;
@@ -166,6 +169,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
         };
         let key = k.trim();
         let val = v.trim();
+        headers.insert(key.to_ascii_lowercase(), val.to_string());
         if key.eq_ignore_ascii_case("Transfer-Encoding") {
             let resp = serde_json::json!({ "error": "transfer_encoding_not_supported" });
             return write_http_json(
@@ -655,6 +659,119 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                         "Bad Request",
                         &serde_json::to_vec(&resp).unwrap(),
                     )?;
+                }
+            }
+        }
+        ("GET", "/v1/microphone") => {
+            if !authenticated_tls && !snapshot.allow_insecure_loopback {
+                let resp = serde_json::json!({ "error": "paired_tls_required" });
+                return write_http_json(
+                    stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            }
+            let session_valid = headers
+                .get("x-piulink-session")
+                .and_then(|v| Uuid::parse_str(v).ok())
+                .is_some();
+            let upgrade_ok = headers
+                .get("upgrade")
+                .is_some_and(|v| v == "piulink-microphone-v1")
+                && headers
+                    .get("connection")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("Upgrade"))
+                && session_valid;
+            if !upgrade_ok {
+                let resp = serde_json::json!({ "error": "invalid_microphone_request" });
+                return write_http_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            }
+            if let Some(backend) = headers
+                .get("x-piulink-microphone-backend")
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+            {
+                let resp = serde_json::json!({
+                    "error": "unsupported_microphone_backend",
+                    "requested": backend,
+                });
+                return write_http_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            }
+            let Some(_slot) = LinuxMicrophoneSlotGuard::try_acquire() else {
+                let resp = serde_json::json!({ "error": "microphone_busy" });
+                return write_http_json(
+                    stream,
+                    409,
+                    "Conflict",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            };
+            let mgr = snapshot
+                .microphone_state_path
+                .as_ref()
+                .and_then(|p| MicrophoneManager::open(p.clone()).ok())
+                .or_else(|| MicrophoneManager::open(PathBuf::from("microphone-state.json")).ok());
+            let Some(mgr) = mgr else {
+                let resp = serde_json::json!({ "error": "virtual_microphone_unavailable" });
+                return write_http_json(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    &serde_json::to_vec(&resp).unwrap(),
+                );
+            };
+            let mut output = match LinuxMicrophoneOutput::open(&mgr) {
+                Ok(out) => out,
+                Err(err) => {
+                    eprintln!("[piulink-linux-host] virtual microphone open failed: {err}");
+                    let resp = serde_json::json!({
+                        "error": "virtual_microphone_unavailable",
+                        "detail": err.to_string(),
+                    });
+                    return write_http_json(
+                        stream,
+                        503,
+                        "Service Unavailable",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    );
+                }
+            };
+            let encoded_name =
+                BASE64_STANDARD.encode(output.recording_device_name().as_bytes());
+            let upgrade_resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: piulink-microphone-v1\r\n\
+                 X-PiuLink-Input: {encoded_name}\r\n\r\n"
+            );
+            if stream.write_all(upgrade_resp.as_bytes()).is_err() || stream.flush().is_err() {
+                return Ok(());
+            }
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut frame = [0u8; MIC_PCM_FRAME_BYTES];
+            let mut frames_until_ack: u8 = 1;
+            while stream.read_exact(&mut frame).is_ok() {
+                if let Err(err) = output.write_frame(&frame) {
+                    eprintln!("[piulink-linux-host] virtual microphone write failed: {err}");
+                    break;
+                }
+                frames_until_ack -= 1;
+                if frames_until_ack == 0 {
+                    if stream.write_all(&[1u8]).is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                    frames_until_ack = 5;
                 }
             }
         }
