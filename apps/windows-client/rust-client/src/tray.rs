@@ -23,7 +23,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, EnumWindows,
@@ -212,10 +213,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 CMD_EXIT_STOP_SERVICE => {
                     DestroyWindow(hwnd);
                     std::thread::spawn(|| {
-                        if let Ok(exe) = std::env::current_exe() {
-                            let stop = AtomicBool::new(false);
-                            let _ = crate::settings::run_local_host_action(&exe, "stop", None, &stop);
-                        }
+                        stop_host_and_service();
                         close_main_window();
                     });
                 }
@@ -630,6 +628,57 @@ unsafe fn show_context_menu(hwnd: HWND) {
     SetForegroundWindow(popup);
     ShowWindow(popup, SW_SHOWNOACTIVATE);
     SetForegroundWindow(popup);
+}
+
+fn stop_host_and_service() {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut stopped = false;
+    if let Ok(exe) = std::env::current_exe() {
+        let stop = AtomicBool::new(false);
+        if crate::settings::run_local_host_action(&exe, "stop", None, &stop).is_ok() {
+            stopped = true;
+        }
+    }
+    let _ = Command::new("taskkill")
+        .args(["/F", "/IM", "PiuLink.Host.exe", "/IM", "piulink-direct.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    if !stopped {
+        let verb = to_wide("runas");
+        let file = to_wide("powershell.exe");
+        let args = to_wide(
+            "-NoProfile -WindowStyle Hidden -Command \"Stop-Service -Name 'PiuLinkRustStream' -Force -ErrorAction SilentlyContinue; Stop-Process -Name 'PiuLink.Host','piulink-direct','piulink-stream-host','piulink-stream-service' -Force -ErrorAction SilentlyContinue\"",
+        );
+        unsafe {
+            let res = ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                args.as_ptr(),
+                null(),
+                0, // SW_HIDE
+            );
+            if (res as isize) > 32 {
+                for _ in 0..20 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let out = Command::new("sc.exe")
+                        .args(["query", "PiuLinkRustStream"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                    if let Ok(o) = out {
+                        let txt = String::from_utf8_lossy(&o.stdout);
+                        if txt.contains("STOPPED") {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 unsafe fn build_notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
