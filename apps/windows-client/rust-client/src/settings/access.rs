@@ -227,6 +227,7 @@ fn default_display_ready() -> bool {
 #[derive(Default)]
 pub(super) struct State {
     pub ready: bool,
+    pub service_stopped: bool,
     pub enabled: bool,
     pub link: Option<Zeroizing<String>>,
     pub approval: Option<Approval>,
@@ -301,6 +302,8 @@ struct WireReply {
 #[derive(Deserialize)]
 struct WireState {
     ready: bool,
+    #[serde(default, rename = "serviceStopped")]
+    service_stopped: bool,
     enabled: bool,
     link: Option<String>,
     approval: Option<Approval>,
@@ -432,6 +435,7 @@ fn decode(response: &[u8]) -> Result<State, String> {
     }
     Ok(State {
         ready: state.ready,
+        service_stopped: state.service_stopped,
         enabled: state.enabled,
         link: state.link.map(Zeroizing::new),
         approval,

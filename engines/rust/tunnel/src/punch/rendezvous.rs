@@ -320,6 +320,28 @@ pub async fn rendezvous_v3_with_deps(
                     Some(fail_reason.to_owned()),
                     Some(fail_detail),
                 );
+                if std::env::var_os("PIULINK_ICE_DEBUG")
+                    .is_some_and(|v| v != "0" && !v.is_empty())
+                {
+                    eprintln!(
+                        "[punch_v3] FAILED role={:?} stage={} dur={}ms local_nat={:?}(d={:?},v6={},upnp={}) remote_nat={:?}(d={:?},v6={:?},upnp={:?}) local_cands={} reason={:?} detail={:?} err={}",
+                        role,
+                        report.stage,
+                        report.duration_ms,
+                        report.local_nat,
+                        report.local_delta,
+                        report.local_v6,
+                        report.local_upnp,
+                        report.remote_nat,
+                        report.remote_delta,
+                        report.remote_v6,
+                        report.remote_upnp,
+                        local_cands.len(),
+                        report.fail_reason,
+                        report.fail_detail,
+                        err
+                    );
+                }
                 let _ = tokio::time::timeout(
                     Duration::from_millis(1500),
                     sig.send_punch_report(&report),

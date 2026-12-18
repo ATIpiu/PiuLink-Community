@@ -1,10 +1,11 @@
-//! Pure P2P UDP hole-punching module (no relay).
+//! Pure P2P UDP hole-punching + always-on TLV relay failover module.
 //!
 //! Implements:
-//! - Fixed-port-preferred UDP hole punching (default local `14711` -> peer `7654`,
-//!   with `(src, seq)` deduplication, tiered primary/backup pacing, and min-RTT selection)
-//! - Embedded candidate exchange inside punch packets (`0x03` header + `"6.2.0"` version)
+//! - Fixed-port-preferred UDP hole punching (default local `14711` with `+1` retry -> peer `7654`,
+//!   3s punch window, 50ms pacing, `(src, seq)` deduplication, 8 rotating punch variants, and min-RTT selection)
+//! - Embedded candidate exchange inside punch packets (`0x03` header + `"6.2.0"` version + optional 32B challenge nonce)
 //! - Dynamic-port P2P media socket allocation once punched
+//! - Always-on `7088` plaintext TLV relay (`0x2112A442` + 16B `stream_id`) with 5s no-media seamless failover
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -20,11 +21,98 @@ use tokio::{net::UdpSocket, sync::Notify};
 
 pub const DEFAULT_PUNCH_LOCAL_PORT: u16 = 14711;
 pub const DEFAULT_PUNCH_TARGET_PORT: u16 = 7654;
+pub const DEFAULT_RELAY_PORT: u16 = 7088;
+pub const DEFAULT_RELAY_MEDIA_PORT: u16 = 59053;
+pub const DEFAULT_RELAY_ALT_PORT: u16 = 443;
+pub const RELAY_FRAME_MAGIC: u32 = 0x2112_A442;
+pub const STREAM_ID_LEN: usize = 16;
 pub const PUNCH_PKT_TYPE: u8 = 0x03;
 pub const PUNCH_SUBTYPE_REQUEST: u8 = 0x05;
 pub const PUNCH_SUBTYPE_RESPONSE: u8 = 0x06;
 pub const PROTOCOL_VERSION: &str = "6.2.0";
-pub const DEFAULT_PUNCH_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_PUNCH_TIMEOUT: Duration = Duration::from_secs(3);
+pub const DEFAULT_PUNCH_INTERVAL: Duration = Duration::from_millis(50);
+pub const DEFAULT_P2P_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+pub const DEFAULT_RELAY_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+pub const DEFAULT_RELAY_FAILOVER_TIMEOUT: Duration = Duration::from_secs(5);
+const PREFERRED_PORT_RETRY_SPAN: u16 = 16;
+
+/// 8 observed punch payload variants rotated on primary candidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PunchVariant {
+    BasicProbe = 0x2a,
+    WithCandidates = 0x41,
+    Challenge = 0x43,
+    Short = 0x4b,
+    Subtype05 = 0x61,
+    LongCandidates = 0x45,
+    MultiCandidates = 0x67,
+    Mixed = 0x6a,
+}
+
+impl PunchVariant {
+    pub const ALL: [Self; 8] = [
+        Self::BasicProbe,
+        Self::WithCandidates,
+        Self::Challenge,
+        Self::Short,
+        Self::Subtype05,
+        Self::LongCandidates,
+        Self::MultiCandidates,
+        Self::Mixed,
+    ];
+
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL[idx % Self::ALL.len()]
+    }
+
+    pub fn subtype(self) -> u8 {
+        match self {
+            Self::Subtype05 => PUNCH_SUBTYPE_REQUEST,
+            _ => PUNCH_SUBTYPE_RESPONSE,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0x2a => Some(Self::BasicProbe),
+            0x41 => Some(Self::WithCandidates),
+            0x43 => Some(Self::Challenge),
+            0x4b => Some(Self::Short),
+            0x61 => Some(Self::Subtype05),
+            0x45 => Some(Self::LongCandidates),
+            0x67 => Some(Self::MultiCandidates),
+            0x6a => Some(Self::Mixed),
+            _ => None,
+        }
+    }
+}
+
+/// Converts an ASCII stream identifier into a fixed 16-byte `stream_id` (zero-padded).
+pub fn stream_id_from_ascii(s: &str) -> [u8; STREAM_ID_LEN] {
+    let mut out = [0u8; STREAM_ID_LEN];
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(STREAM_ID_LEN);
+    out[..n].copy_from_slice(&bytes[..n]);
+    out
+}
+
+fn generate_challenge_nonce(seq: u8) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut state = (nanos as u64) ^ ((nanos >> 64) as u64) ^ ((seq as u64) << 56) ^ 0x9E37_79B9_7F4A_7C15;
+    for chunk in out.chunks_exact_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    out
+}
 
 /// Converts an ASCII room identifier into a fixed 8-byte `room_id` (zero-padded).
 pub fn room_id_from_ascii(s: &str) -> [u8; 8] {
@@ -90,6 +178,9 @@ impl DirectPunchPacket {
             return None;
         }
         let subtype = buf[1];
+        if subtype != PUNCH_SUBTYPE_REQUEST && subtype != PUNCH_SUBTYPE_RESPONSE {
+            return None;
+        }
         let seq = buf[3];
         let mut room_id = [0u8; 8];
         room_id.copy_from_slice(&buf[4..12]);
@@ -103,6 +194,10 @@ impl DirectPunchPacket {
         off += ver_len;
         let cand_count = buf[off] as usize;
         off += 1;
+        let max_possible = buf.len().saturating_sub(off) / 7;
+        if cand_count > max_possible {
+            return None;
+        }
         let mut candidates = Vec::with_capacity(cand_count);
         for _ in 0..cand_count {
             if off >= buf.len() {
@@ -191,20 +286,25 @@ impl DirectPunchConfig {
             room_id: room_id_from_ascii(room_id),
             preferred_local_port: DEFAULT_PUNCH_LOCAL_PORT,
             punch_timeout: DEFAULT_PUNCH_TIMEOUT,
-            primary_interval: Duration::from_millis(60),
+            primary_interval: DEFAULT_PUNCH_INTERVAL,
             backup_burst_count: 10,
-            backup_fast_interval: Duration::from_millis(60),
+            backup_fast_interval: DEFAULT_PUNCH_INTERVAL,
             backup_slow_interval: Duration::from_millis(400),
             local_candidates: Vec::new(),
         }
     }
 }
 
-/// Bind preferred local UDP port (e.g., `14711`), falling back to `:0` if occupied.
+/// Bind preferred local UDP port (e.g., `14711`), retrying `+1`..`+15` if occupied, then `:0`.
 pub async fn bind_preferred_udp(ip: IpAddr, preferred_port: u16) -> io::Result<UdpSocket> {
     if preferred_port != 0 {
-        if let Ok(sock) = UdpSocket::bind(SocketAddr::new(ip, preferred_port)).await {
-            return Ok(sock);
+        for offset in 0..PREFERRED_PORT_RETRY_SPAN {
+            let Some(port) = preferred_port.checked_add(offset) else {
+                break;
+            };
+            if let Ok(sock) = UdpSocket::bind(SocketAddr::new(ip, port)).await {
+                return Ok(sock);
+            }
         }
     }
     UdpSocket::bind(SocketAddr::new(ip, 0)).await
@@ -341,13 +441,25 @@ pub async fn establish_direct_p2p(
             let mut sent_count = 0usize;
             while !tx_stop.load(Ordering::Acquire) {
                 let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
+                let variant = PunchVariant::from_index(sent_count);
+                let nonce = if variant == PunchVariant::Challenge {
+                    let c32 = generate_challenge_nonce(seq);
+                    u64::from_be_bytes(c32[..8].try_into().unwrap_or([0; 8]))
+                } else {
+                    seq as u64
+                };
+                let cands = if variant == PunchVariant::Short {
+                    Vec::new()
+                } else {
+                    local_cands.clone()
+                };
                 let pkt = DirectPunchPacket {
                     subtype: PUNCH_SUBTYPE_REQUEST,
                     seq,
                     room_id,
-                    nonce: seq as u64,
+                    nonce,
                     version: PROTOCOL_VERSION.to_owned(),
-                    candidates: local_cands.clone(),
+                    candidates: cands,
                 };
                 if let Ok(mut map) = tx_sent.lock() {
                     map.insert((cand, seq), Instant::now());
@@ -390,6 +502,206 @@ pub async fn establish_direct_p2p(
             io::ErrorKind::TimedOut,
             "direct P2P punch timed out",
         ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayDirection {
+    Outbound,
+    Inbound,
+}
+
+impl RelayDirection {
+    fn header(self) -> [u8; 2] {
+        match self {
+            Self::Outbound => [0x00, 0x01],
+            Self::Inbound => [0x01, 0x01],
+        }
+    }
+
+    fn from_bytes(b: [u8; 2]) -> Option<Self> {
+        match b {
+            [0x00, 0x01] => Some(Self::Outbound),
+            [0x01, 0x01] => Some(Self::Inbound),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayTlv {
+    pub tag: u16,
+    pub value: Vec<u8>,
+}
+
+/// Plaintext TLV relay frame (`7088`):
+/// `dir (2B: 00 01 out / 01 01 in) | len (u16 BE) | 0x2112A442 (4B BE) | stream_id (16B) | TLV*`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayFrame {
+    pub direction: RelayDirection,
+    pub stream_id: [u8; STREAM_ID_LEN],
+    pub tlvs: Vec<RelayTlv>,
+}
+
+impl RelayFrame {
+    pub const HEADER_LEN: usize = 2 + 2 + 4 + STREAM_ID_LEN;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let tlv_bytes: usize = self.tlvs.iter().map(|t| 4 + t.value.len()).sum();
+        let body_len = (4 + STREAM_ID_LEN + tlv_bytes).min(u16::MAX as usize) as u16;
+        let mut out = Vec::with_capacity(Self::HEADER_LEN + tlv_bytes);
+        out.extend_from_slice(&self.direction.header());
+        out.extend_from_slice(&body_len.to_be_bytes());
+        out.extend_from_slice(&RELAY_FRAME_MAGIC.to_be_bytes());
+        out.extend_from_slice(&self.stream_id);
+        for tlv in &self.tlvs {
+            out.extend_from_slice(&tlv.tag.to_be_bytes());
+            out.extend_from_slice(&(tlv.value.len().min(u16::MAX as usize) as u16).to_be_bytes());
+            out.extend_from_slice(&tlv.value);
+        }
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < Self::HEADER_LEN {
+            return None;
+        }
+        let direction = RelayDirection::from_bytes([buf[0], buf[1]])?;
+        let body_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+        if buf.len() < 4 + body_len || body_len < 4 + STREAM_ID_LEN {
+            return None;
+        }
+        let magic = u32::from_be_bytes(buf[4..8].try_into().ok()?);
+        if magic != RELAY_FRAME_MAGIC {
+            return None;
+        }
+        let mut stream_id = [0u8; STREAM_ID_LEN];
+        stream_id.copy_from_slice(&buf[8..8 + STREAM_ID_LEN]);
+        let mut off = 8 + STREAM_ID_LEN;
+        let end = 4 + body_len;
+        let mut tlvs = Vec::new();
+        while off + 4 <= end {
+            let tag = u16::from_be_bytes([buf[off], buf[off + 1]]);
+            let vlen = u16::from_be_bytes([buf[off + 2], buf[off + 3]]) as usize;
+            off += 4;
+            if off + vlen > end {
+                return None;
+            }
+            tlvs.push(RelayTlv {
+                tag,
+                value: buf[off..off + vlen].to_vec(),
+            });
+            off += vlen;
+        }
+        Some(Self {
+            direction,
+            stream_id,
+            tlvs,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportMode {
+    P2p,
+    Relay,
+}
+
+/// Active P2P session with an always-on relay socket and 5s no-media seamless failover.
+pub struct DirectOrRelaySession {
+    mode: TransportMode,
+    p2p: Option<DirectP2pLink>,
+    relay_sock: Arc<UdpSocket>,
+    relay_server: SocketAddr,
+    stream_id: [u8; STREAM_ID_LEN],
+    last_p2p_rx: Instant,
+    failover_timeout: Duration,
+}
+
+impl DirectOrRelaySession {
+    pub fn mode(&self) -> TransportMode {
+        self.mode
+    }
+
+    pub fn p2p_peer(&self) -> Option<SocketAddr> {
+        self.p2p.as_ref().map(DirectP2pLink::peer)
+    }
+
+    pub fn note_p2p_rx(&mut self) {
+        self.last_p2p_rx = Instant::now();
+    }
+
+    pub fn should_failover_to_relay(&self) -> bool {
+        self.mode == TransportMode::P2p && self.last_p2p_rx.elapsed() >= self.failover_timeout
+    }
+
+    pub fn switch_to_relay(&mut self) {
+        self.mode = TransportMode::Relay;
+    }
+
+    pub async fn send_tlvs(&self, tlvs: Vec<RelayTlv>) -> io::Result<usize> {
+        let frame = RelayFrame {
+            direction: RelayDirection::Outbound,
+            stream_id: self.stream_id,
+            tlvs,
+        }
+        .encode();
+        match (self.mode, &self.p2p) {
+            (TransportMode::P2p, Some(link)) => link.send(&frame).await,
+            _ => self.relay_sock.send_to(&frame, self.relay_server).await,
+        }
+    }
+
+    pub async fn send_keepalive(&self) -> io::Result<usize> {
+        let ka = RelayFrame {
+            direction: RelayDirection::Outbound,
+            stream_id: self.stream_id,
+            tlvs: vec![RelayTlv {
+                tag: 0x0008,
+                value: Vec::new(),
+            }],
+        }
+        .encode();
+        match (self.mode, &self.p2p) {
+            (TransportMode::P2p, Some(link)) => link.send(&ka).await,
+            _ => self.relay_sock.send_to(&ka, self.relay_server).await,
+        }
+    }
+}
+
+/// Attempts direct P2P hole punching while keeping the relay socket bound;
+/// falls back seamlessly to `TransportMode::Relay` if punching times out.
+pub async fn establish_direct_or_relay(
+    cfg: DirectPunchConfig,
+    peer_candidates: Vec<SocketAddr>,
+    relay_server: SocketAddr,
+    stream_id: &str,
+) -> io::Result<DirectOrRelaySession> {
+    let bind_ip = match relay_server {
+        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        SocketAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    };
+    let relay_sock = Arc::new(UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?);
+    let sid = stream_id_from_ascii(stream_id);
+    match establish_direct_p2p(cfg, peer_candidates).await {
+        Ok(link) => Ok(DirectOrRelaySession {
+            mode: TransportMode::P2p,
+            p2p: Some(link),
+            relay_sock,
+            relay_server,
+            stream_id: sid,
+            last_p2p_rx: Instant::now(),
+            failover_timeout: DEFAULT_RELAY_FAILOVER_TIMEOUT,
+        }),
+        Err(_) => Ok(DirectOrRelaySession {
+            mode: TransportMode::Relay,
+            p2p: None,
+            relay_sock,
+            relay_server,
+            stream_id: sid,
+            last_p2p_rx: Instant::now(),
+            failover_timeout: DEFAULT_RELAY_FAILOVER_TIMEOUT,
+        }),
     }
 }
 
@@ -479,5 +791,73 @@ mod tests {
             .err()
             .expect("must time out without relay");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn relay_frame_and_variants_roundtrip() {
+        for (i, v) in PunchVariant::ALL.iter().enumerate() {
+            assert_eq!(PunchVariant::from_index(i), *v);
+            assert_eq!(PunchVariant::from_u8(*v as u8), Some(*v));
+        }
+
+        let frame = RelayFrame {
+            direction: RelayDirection::Outbound,
+            stream_id: stream_id_from_ascii("stream_012345678"),
+            tlvs: vec![
+                RelayTlv {
+                    tag: 0x0008,
+                    value: vec![0x01, 0x02],
+                },
+                RelayTlv {
+                    tag: 0x0020,
+                    value: vec![0xaa, 0xbb, 0xcc],
+                },
+            ],
+        };
+        let encoded = frame.encode();
+        assert_eq!(&encoded[4..8], &RELAY_FRAME_MAGIC.to_be_bytes());
+        assert_eq!(RelayFrame::decode(&encoded).unwrap(), frame);
+    }
+
+    #[tokio::test]
+    async fn bind_preferred_udp_steps_port_and_relay_failover_works() {
+        let holder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let occupied = holder.local_addr().unwrap().port();
+        let stepped = bind_preferred_udp(IpAddr::V4(Ipv4Addr::LOCALHOST), occupied)
+            .await
+            .unwrap();
+        assert_ne!(stepped.local_addr().unwrap().port(), occupied);
+
+        let mut cfg = DirectPunchConfig::new("22890539");
+        cfg.preferred_local_port = 0;
+        cfg.punch_timeout = Duration::from_millis(80);
+        let relay_srv: SocketAddr = "127.0.0.1:7088".parse().unwrap();
+        let dead_peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let session = establish_direct_or_relay(cfg, vec![dead_peer], relay_srv, "stream_012345678")
+            .await
+            .unwrap();
+        assert_eq!(session.mode(), TransportMode::Relay);
+        assert!(session.p2p_peer().is_none());
+    }
+
+    #[test]
+    fn decode_rejects_invalid_subtype_and_inflated_cand_count() {
+        let valid = DirectPunchPacket {
+            subtype: PUNCH_SUBTYPE_REQUEST,
+            seq: 1,
+            room_id: room_id_from_ascii("room1234"),
+            nonce: 42,
+            version: PROTOCOL_VERSION.to_string(),
+            candidates: vec![],
+        };
+        let mut bytes = valid.encode();
+        // Corrupt subtype
+        bytes[1] = 0x7f;
+        assert!(DirectPunchPacket::decode(&bytes).is_none());
+        // Restore subtype, inflate cand_count with no trailing bytes
+        bytes[1] = PUNCH_SUBTYPE_REQUEST;
+        let last = bytes.len() - 1;
+        bytes[last] = 255;
+        assert!(DirectPunchPacket::decode(&bytes).is_none());
     }
 }

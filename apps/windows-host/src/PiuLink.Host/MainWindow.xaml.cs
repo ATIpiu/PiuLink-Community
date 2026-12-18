@@ -1277,7 +1277,24 @@ public partial class MainWindow : Window
             if (!OwnsRustService()) return;
             var output = RunScCommand("query PiuLinkRustStream", 2000);
             if (!output.Contains("STOPPED", StringComparison.OrdinalIgnoreCase)) return;
-            _ = RunScCommand("start PiuLinkRustStream", 3500);
+            using var start = Process.Start(new ProcessStartInfo("sc.exe", "start PiuLinkRustStream")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            start?.WaitForExit(3500);
+            if (start is not null && start.HasExited && start.ExitCode == 5)
+            {
+                using var elevated = Process.Start(new ProcessStartInfo("sc.exe", "start PiuLinkRustStream")
+                {
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                });
+                elevated?.WaitForExit(4500);
+            }
         }
         catch { }
     }

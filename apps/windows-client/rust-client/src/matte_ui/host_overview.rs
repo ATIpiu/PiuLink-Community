@@ -180,12 +180,27 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                 span { "未检测到本机被控组件 · :{port_now}" }
                             } else if !host.display_ready {
                                 span { "未就绪（无物理屏且未装虚拟屏幕） · :{port_now}" }
+                            } else if host.service_stopped {
+                                span { "被控服务已停止 · :{port_now}" }
                             } else {
                                 span { "正在启动被控服务 · :{port_now}" }
                             }
                         }
                     }
                     div { class: "p-host-status-right",
+                        if !host.ready && host.installed && host.service_stopped {
+                            button {
+                                r#type: "button",
+                                class: "p-host-pill-primary",
+                                "data-act": "bento-start-service",
+                                disabled: busy,
+                                onclick: move |_| {
+                                    spawn_host_action(state, "start", "已启动被控服务");
+                                },
+                                Icon { kind: IconKind::Power, size: 14 }
+                                span { "启动服务" }
+                            }
+                        }
                         button {
                             r#type: "button",
                             class: "p-host-pill-primary",
@@ -516,7 +531,11 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                         if auth_loading && auth_devices.is_empty() {
                             p { class: "p-note", style: "margin: 0;", "正在读取已配对设备…" }
                         } else if auth_devices.is_empty() {
-                            p { class: "p-note", style: "margin: 0;", "暂无已配对设备 · 扫码或输入连接密码配对后显示" }
+                            if host.installed && host.service_stopped && !host.ready {
+                                p { class: "p-note", style: "margin: 0;", "被控服务已停止 · 请先点击上方「启动服务」" }
+                            } else {
+                                p { class: "p-note", style: "margin: 0;", "暂无已配对设备 · 扫码或输入连接密码配对后显示" }
+                            }
                         } else {
                             for dev in auth_devices.iter().cloned() {
                                 {

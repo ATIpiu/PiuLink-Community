@@ -71,6 +71,7 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
         s.local_host = LocalHostSummary {
             installed: true,
             ready: true,
+            service_stopped: false,
             enabled: true,
             link: Some(Zeroizing::new("https://atipiu.org:8443/piulink/join#test-token".into())),
             approval_id: Some(Uuid::new_v4()),

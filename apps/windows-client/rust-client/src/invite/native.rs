@@ -54,6 +54,10 @@ impl Tunnel {
             if e == "cancelled" || cancelled.load(std::sync::atomic::Ordering::Acquire) {
                 Failure::Cancelled
             } else {
+                crate::settings::record_event_detail(
+                    "connect.tunnel",
+                    format!("tunnel start failed: {e}"),
+                );
                 Failure::Negotiation
             }
         })?;

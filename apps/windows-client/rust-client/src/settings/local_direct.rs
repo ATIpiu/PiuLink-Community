@@ -307,6 +307,11 @@ fn build_state() -> State {
     let host_port = cfg.get_configured_http_port();
     let host_prefs = cfg.load_preferences();
     let ready = is_stream_host_listening(host_port);
+    let service_stopped = !ready
+        && matches!(
+            piulink_host_core::service_control::query_service_status("PiuLinkRustStream").state,
+            piulink_host_core::service_control::ServiceRunState::Stopped
+        );
     let selected_lang = if host_prefs.language.trim().is_empty() {
         load_tray_prefs().language
     } else {
@@ -319,6 +324,7 @@ fn build_state() -> State {
     .probe();
     let mut state = State {
         ready,
+        service_stopped,
         host_port,
         addresses: piulink_host_core::diagnostics::detect_lan_ipv4(),
         companion_listening: ready,
@@ -610,6 +616,24 @@ fn run_sc(args: &[&str]) -> Result<(), String> {
         .output()
         .map_err(|e| format!("无法执行服务控制命令：{e}"))?;
     if !output.status.success() {
+        if output.status.code() == Some(5) {
+            let arg_list = args
+                .iter()
+                .map(|arg| format!("'{}'", arg.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(",");
+            let ps_cmd = format!(
+                "$p = Start-Process -FilePath 'sc.exe' -ArgumentList @({arg_list}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode"
+            );
+            let elevated = ProcessCommand::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("无法提权执行服务控制命令：{e}"))?;
+            if elevated.status.success() {
+                return Ok(());
+            }
+        }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         return Err(format!("服务操作失败：{} {}", stdout.trim(), stderr.trim()));

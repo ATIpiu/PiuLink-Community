@@ -8,6 +8,7 @@ use std::time::Duration;
 pub(crate) struct LocalHostSummary {
     pub installed: bool,
     pub ready: bool,
+    pub service_stopped: bool,
     pub enabled: bool,
     pub link: Option<zeroize::Zeroizing<String>>,
     pub approval_id: Option<uuid::Uuid>,
@@ -54,6 +55,7 @@ impl LocalHostSummary {
         Self {
             installed: true,
             ready: state.ready,
+            service_stopped: state.service_stopped,
             enabled: state.enabled,
             link: state.link,
             approval_id,
