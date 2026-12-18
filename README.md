@@ -25,7 +25,7 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
 | Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.325](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.325) |
-| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.45](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.45) |
+| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.46](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.46) |
 | Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.2.7](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-suite-0.2.7) |
 | Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.407](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.407) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.24](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.24) |

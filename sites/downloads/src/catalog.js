@@ -62,18 +62,18 @@ export const platforms = [
       {
         id: "mac-arm64", title: "Apple Silicon 控制端", role: "client",
         description: "100% 纯 Rust 架构，内置 VideoToolbox 原生硬解播放器与直连工具（仅 7.35 MiB）。",
-        version: "0.1.45", arch: "ARM64", format: "ZIP", bytes: 75647698,
-        url: published("macos-0.1.45", "PiuLink-Mac-0.1.45-osx-arm64-unsigned.zip"),
+        version: "0.1.46", arch: "ARM64", format: "ZIP", bytes: 7713261,
+        url: published("macos-0.1.46", "PiuLink-Mac-0.1.46-osx-arm64-unsigned.zip"),
       },
       {
         id: "mac-x64", title: "Intel 控制端", role: "client",
         description: "100% 纯 Rust 架构，内置 VideoToolbox 原生硬解播放器与直连工具（仅 8.84 MiB）。",
-        version: "0.1.45", arch: "x64", format: "ZIP", bytes: 83253547,
-        url: published("macos-0.1.45", "PiuLink-Mac-0.1.45-osx-x64-unsigned.zip"),
+        version: "0.1.46", arch: "x64", format: "ZIP", bytes: 9510293,
+        url: published("macos-0.1.46", "PiuLink-Mac-0.1.46-osx-x64-unsigned.zip"),
       },
     ],
     note: "应用未签名、未公证。已在 Apple Silicon 构建机验证 100% 纯 Rust 原生播放器与编解码探测通过。",
-    source: repository + "/tree/macos-0.1.45/apps/macos-client",
+    source: repository + "/tree/macos-0.1.46/apps/macos-client",
   },
   {
     id: "ios",
