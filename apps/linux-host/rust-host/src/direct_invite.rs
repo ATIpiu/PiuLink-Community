@@ -327,6 +327,53 @@ fn try_load_rsa_pair(cert_path: &Path, key_path: &Path) -> Result<(String, RsaPr
     Ok((cert_b64, private_key))
 }
 
+/// Parses an HTTP `Date` header (IMF-fixdate, e.g. `Fri, 18 Dec 2026 16:37:42 GMT`)
+/// into Unix epoch seconds so offer freshness checks stay accurate even if the Host's
+/// local clock has drifted.
+pub(crate) fn parse_http_date_unix(value: &str) -> Option<i64> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    if parts.len() != 6 || parts[5] != "GMT" {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let mut hms = parts[4].split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
 /// Validates offer ID (32 ASCII hex chars), timestamp window (`now - 65..=now + 45`),
 /// and deduplicates against `seen` keyed by `(service_base, offer.id)` (pruning entries older than `now - 120`).
 pub fn accept_offer_metadata(
@@ -829,6 +876,12 @@ fn run_server_worker(
                         .is_some_and(|v| v.contains("wait="))
                     && poll_started.elapsed() >= Duration::from_secs(2);
 
+                let server_now = response
+                    .headers()
+                    .get("Date")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_http_date_unix);
+
                 if status == 200 && !at_capacity {
                     if let Ok(pending) = response.body_mut().read_json::<PendingOffer>() {
                         if global_stop.load(Ordering::Relaxed)
@@ -836,7 +889,7 @@ fn run_server_worker(
                         {
                             break;
                         }
-                        let now = unix_now_secs();
+                        let now = server_now.unwrap_or_else(unix_now_secs);
                         let accepted = {
                             let mut seen = shared_seen.lock().unwrap_or_else(|e| e.into_inner());
                             accept_offer_metadata(&service_base, &pending.offer, now, &mut seen)

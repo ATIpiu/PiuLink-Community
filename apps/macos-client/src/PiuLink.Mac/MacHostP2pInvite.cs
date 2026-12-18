@@ -110,7 +110,7 @@ internal static class MacHostP2pInvite
                     if (roomAvailable && response.StatusCode == HttpStatusCode.OK)
                     {
                         var job = await response.Content.ReadFromJsonAsync<DirectoryJob>(Json, polling.Token).ConfigureAwait(false);
-                        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                        long now = response.Headers.Date?.ToUnixTimeSeconds() ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                         foreach (var expired in seen.Where(pair => pair.Value < now - 120).Select(pair => pair.Key).ToArray())
                             seen.Remove(expired);
                         if (job is { Ticket.Length: > 0 and <= 512, Offer.Id.Length: 32 } &&

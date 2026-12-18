@@ -253,6 +253,50 @@ fn resolve_ipv4_via_doh(iface: &str, host: &str) -> Option<String> {
     None
 }
 
+fn parse_http_date_unix(value: &str) -> Option<i64> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    if parts.len() != 6 || parts[5] != "GMT" {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let mut hms = parts[4].split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
 fn curl_post_json_once(
     url: &str,
     owner: &str,
@@ -260,7 +304,7 @@ fn curl_post_json_once(
     extra_headers: &[(&str, &str)],
     timeout_secs: u64,
     bypass: Option<(&str, Option<&str>)>,
-) -> Option<(u16, String)> {
+) -> Option<(u16, String, Option<i64>)> {
     let mut cmd = Command::new("/usr/bin/curl");
     cmd.arg("-sS")
         .arg("--http1.1")
@@ -284,7 +328,7 @@ fn curl_post_json_once(
         .arg("-H")
         .arg("Content-Type: application/json")
         .arg("-w")
-        .arg("\n__STATUS:%{http_code}");
+        .arg("\n__STATUS:%{http_code}\n__DATE:%header{date}");
     for (k, v) in extra_headers {
         cmd.arg("-H").arg(format!("{k}: {v}"));
     }
@@ -296,9 +340,13 @@ fn curl_post_json_once(
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let (body_part, status_part) = text.rsplit_once("\n__STATUS:")?;
+    let (body_and_status, date_part) = match text.rsplit_once("\n__DATE:") {
+        Some((prefix, date_str)) => (prefix, parse_http_date_unix(date_str.trim())),
+        None => (text.as_ref(), None),
+    };
+    let (body_part, status_part) = body_and_status.rsplit_once("\n__STATUS:")?;
     let code = status_part.trim().parse::<u16>().ok()?;
-    Some((code, body_part.to_owned()))
+    Some((code, body_part.to_owned(), date_part))
 }
 
 fn curl_post_json(
@@ -308,7 +356,7 @@ fn curl_post_json(
     extra_headers: &[(&str, &str)],
     timeout_secs: u64,
     bypass_cache: &mut DirectBypassCache,
-) -> Option<(u16, String)> {
+) -> Option<(u16, String, Option<i64>)> {
     let payload = serde_json::to_string(body).ok()?;
     if let Some((iface, resolve_entry)) = bypass_cache.resolve_override() {
         if let Some(res) = curl_post_json_once(
@@ -441,10 +489,10 @@ fn run_loop(
         if last_publish.elapsed() >= Duration::from_secs(60) {
             let body = json!({ "hostId": host_id, "addresses": [] });
             match curl_post_json(&publish_url, &owner, &body, &[], 12, &mut bypass_cache) {
-                Some((code, _)) if (200..300).contains(&code) => {
+                Some((code, _, _)) if (200..300).contains(&code) => {
                     last_publish = Instant::now();
                 }
-                Some((code, resp)) => {
+                Some((code, resp, _)) => {
                     p2p_log(&format!("publish failed server={base} HTTP {code}: {}", resp.trim()));
                 }
                 None => {
@@ -479,12 +527,14 @@ fn run_loop(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        if let Some((200, text)) = poll_reply {
+        if let Some((200, text, server_now)) = poll_reply {
             if let Ok(job) = serde_json::from_str::<DirectoryJob>(&text) {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
+                let now = server_now.unwrap_or_else(|| {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0)
+                });
                 if job.offer.id.len() == 32
                     && !job.offer.cert.is_empty()
                     && job.offer.time >= now - 65
