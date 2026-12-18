@@ -265,6 +265,7 @@ pub fn ensure_physical_display_not_undersized(
 #[cfg(windows)]
 pub(super) fn restore_saved_monitor_modes_impl(monitor_modes: &[SavedMonitorMode]) -> bool {
     let mut any_changed = false;
+    let mut all_ok = true;
     for saved in monitor_modes {
         if saved.width == 0 || saved.height == 0 {
             continue;
@@ -292,6 +293,7 @@ pub(super) fn restore_saved_monitor_modes_impl(monitor_modes: &[SavedMonitorMode
         };
 
         let Some(win_name) = current_win_name else {
+            all_ok = false;
             continue;
         };
 
@@ -304,12 +306,14 @@ pub(super) fn restore_saved_monitor_modes_impl(monitor_modes: &[SavedMonitorMode
         let desired_fps = (saved.refresh_rate > 0).then_some(saved.refresh_rate);
         if resize_display_mode(&win_name, saved.width, saved.height, desired_fps).is_ok() {
             any_changed = true;
+        } else {
+            all_ok = false;
         }
     }
     if any_changed {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    any_changed
+    all_ok
 }
 
 /// Collects deduplicated (case-insensitive) non-empty hardware monitor paths that should be
