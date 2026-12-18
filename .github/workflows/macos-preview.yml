@@ -11,16 +11,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Prepare universal Qt and Rust targets
+      - name: Prepare Rust targets
         run: |
           rustup target add x86_64-apple-darwin aarch64-apple-darwin
-          command -v zstd >/dev/null || brew install zstd
-          python3 -m venv "$RUNNER_TEMP/aqt"
-          "$RUNNER_TEMP/aqt/bin/pip" install --quiet aqtinstall==3.3.0
-          "$RUNNER_TEMP/aqt/bin/aqt" install-qt mac desktop 6.7.3 clang_64 -O "$RUNNER_TEMP/qt"
-          # This optional SQL plugin requires Mimer SQL, which the client does not use.
-          rm -f "$RUNNER_TEMP/qt/6.7.3/macos/plugins/sqldrivers/libqsqlmimer.dylib"
-          echo "$RUNNER_TEMP/qt/6.7.3/macos/bin" >> "$GITHUB_PATH"
       - name: Build both app bundles with the Rust Host and Client
         shell: pwsh
         run: ./apps/macos-client/installers/Build-Mac.ps1 -OutputDirectory "$env:RUNNER_TEMP/piulink-mac"
@@ -34,10 +27,9 @@ jobs:
             ditto -x -k "$RUNNER_TEMP"/piulink-mac/*-"$rid"-unsigned.zip "$root"
             app="$root/PiuLink.app"
             arch=arm64; if [ "$rid" = osx-x64 ]; then arch=x86_64; fi
-            lipo "$app/Contents/MacOS/PiuLink.Mac" -verify_arch "$arch"
-            matte="$app/Contents/Frameworks/PiuLinkMatteWebView.dylib"
-            lipo "$matte" -verify_arch "$arch"
-            codesign --verify --strict "$matte"
+            lipo "$app/Contents/MacOS/piulink-mac" -verify_arch "$arch"
+            codesign --verify --strict "$app/Contents/MacOS/piulink-mac"
+            test ! -e "$app/Contents/Resources/managed"
             engine="$app/Contents/Helpers/PiuLinkStream.app/Contents/MacOS/PiuLinkStream"
             lipo "$engine" -verify_arch "$arch"
             "$engine" --help > "$root/help.txt"
@@ -51,8 +43,8 @@ jobs:
             lipo "$host/Contents/MacOS/PiuLinkAudioCapture" -verify_arch "$arch"
             lipo "$host/Contents/MacOS/PiuLinkDirectoryTransfer" -verify_arch "$arch"
             codesign --verify --strict "$host/Contents/MacOS/PiuLinkDirectoryTransfer"
-            lipo "$app/Contents/Resources/managed/piulink-direct" -verify_arch "$arch"
-            codesign --verify --strict "$app/Contents/Resources/managed/piulink-direct"
+            lipo "$app/Contents/Helpers/piulink-direct" -verify_arch "$arch"
+            codesign --verify --strict "$app/Contents/Helpers/piulink-direct"
             codesign --verify --strict "$host"
             for dmg in "$RUNNER_TEMP"/piulink-mac/*-"$rid"-unsigned.dmg; do
               test -s "$dmg"

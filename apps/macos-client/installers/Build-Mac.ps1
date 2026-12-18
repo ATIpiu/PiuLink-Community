@@ -1,11 +1,15 @@
 param(
     [ValidateSet('osx-arm64', 'osx-x64')][string[]]$Runtime = @('osx-arm64', 'osx-x64'),
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot '../../../artifacts/macos-0.1.0')
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot '../../../artifacts/macos-0.1.0'),
+    [switch]$LegacyDotNet
 )
 $ErrorActionPreference = 'Stop'
 $outputRoot = [IO.Path]::GetFullPath($OutputDirectory)
 if ($IsMacOS) {
     $runtimeArguments = foreach ($rid in $Runtime) { '--runtime'; $rid }
+    if (-not $LegacyDotNet) {
+        $runtimeArguments += '--pure-rust'
+    }
     & python3 (Join-Path $PSScriptRoot 'build-bundle.py') $outputRoot @runtimeArguments
     if ($LASTEXITCODE) { throw 'Integrated macOS build failed.' }
     return
