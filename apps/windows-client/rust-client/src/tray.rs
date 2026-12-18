@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::thread;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
@@ -132,6 +132,7 @@ fn run_tray_loop() {
             return;
         }
         TRAY_HWND.store(hwnd as isize, Ordering::Release);
+        enable_dark_tray_menus();
         let tb_msg = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
         TASKBAR_CREATED_MSG.store(tb_msg, Ordering::Release);
 
@@ -243,6 +244,22 @@ unsafe fn show_context_menu(hwnd: HWND) {
     );
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+}
+
+unsafe fn enable_dark_tray_menus() {
+    let lib = LoadLibraryW(to_wide("uxtheme.dll").as_ptr());
+    if lib.is_null() {
+        return;
+    }
+    if let Some(proc) = GetProcAddress(lib, 135usize as *const u8) {
+        let set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32 =
+            std::mem::transmute(proc);
+        set_preferred_app_mode(1);
+    }
+    if let Some(proc) = GetProcAddress(lib, 136usize as *const u8) {
+        let flush_menu_themes: unsafe extern "system" fn() = std::mem::transmute(proc);
+        flush_menu_themes();
+    }
 }
 
 unsafe fn build_notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
