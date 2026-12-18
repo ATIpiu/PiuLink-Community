@@ -69,9 +69,12 @@ jobs:
             if [ "$arch" = "$(uname -m)" ]; then
               python3 apps/macos-client/tests/host-loopback.py "$app" --headless \
                 --ipv6 --verify-audio --verify-protected-access
-              python3 apps/macos-client/tests/host-loopback.py "$app" --headless --ipv6 --codec av1
-              python3 apps/macos-client/tests/host-loopback.py "$app" --headless --shared-rust-client --verify-audio
               codecs=" $("$host/Contents/MacOS/PiuLinkCapture" --encoder-capabilities) "
+              case "$codecs" in
+                *" av1 "*)
+                  python3 apps/macos-client/tests/host-loopback.py "$app" --headless --ipv6 --codec av1 ;;
+              esac
+              python3 apps/macos-client/tests/host-loopback.py "$app" --headless --shared-rust-client --verify-audio
               case "$codecs" in
                 *" hevc-444 "*)
                   python3 apps/macos-client/tests/host-loopback.py "$app" --headless --codec hevc --verify-yuv444 ;;
