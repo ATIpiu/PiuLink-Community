@@ -387,14 +387,24 @@ pub(crate) fn detect_active_virtual_display(displays: &[CompanionDisplay]) -> bo
 /// physical displays are online.
 /// Returns `(restored_window_count, primary_restored)`.
 pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usize, bool) {
+    let (restored_windows, primary_restored, _) =
+        restore_primary_scales_and_windows_verified(entry);
+    (restored_windows, primary_restored)
+}
+
+fn restore_primary_scales_and_windows_verified(entry: &DisplayRecoveryEntry) -> (usize, bool, bool) {
     #[cfg(windows)]
     {
         let preferred_primary = entry.primary_monitor_path.as_deref();
+        let expected_paths = expected_restore_monitor_paths(entry);
         let ensure_physical_online = || {
             if entry.virtual_was_preexisting {
                 let _ = activate_physical_displays_keeping_virtual();
             } else {
-                let _ = restore_available_physical_displays_with_primary(preferred_primary);
+                let _ = restore_expected_physical_displays_with_primary(
+                    preferred_primary,
+                    &expected_paths,
+                );
             }
         };
 
@@ -402,7 +412,6 @@ pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usiz
         // to reappear in QDC_ONLY_ACTIVE_PATHS after Super Screen / UMDF MttVDD teardown.
         // If a physical monitor wakes up in QDC_ALL_PATHS but Windows leaves it inactive,
         // re-activate physical displays so it actually joins QDC_ONLY_ACTIVE_PATHS.
-        let expected_paths = expected_restore_monitor_paths(entry);
         if !expected_paths.is_empty() {
             for attempt in 0..18 {
                 let all_online = expected_paths.iter().all(|p| {
@@ -423,11 +432,14 @@ pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usiz
         // Restore each saved physical monitor's original (width, height, refresh_rate) FIRST,
         // matching by immutable monitor_device_path before windows_name fallback, BEFORE
         // restoring primary monitor and DPI scales.
-        if !entry.monitor_modes.is_empty() {
-            let _ = restore_saved_monitor_modes_impl(&entry.monitor_modes);
-        }
+        let mut modes_restored = if entry.monitor_modes.is_empty() {
+            true
+        } else {
+            restore_saved_monitor_modes_impl(&entry.monitor_modes)
+        };
 
-        let apply_primary = || -> bool {
+        let mut primary_intentionally_skipped = false;
+        let apply_primary = || -> (bool, bool) {
             // If a physical monitor that was offline/asleep/KVM-switched when the stream
             // started has since reconnected, Windows has already loaded the user's saved
             // multi-monitor CCD topology. Never overwrite that primary monitor with a
@@ -435,7 +447,7 @@ pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usiz
             if !expected_paths.is_empty() {
                 let active_phys = win32_dc::active_physical_monitor_paths_impl();
                 if has_unexpected_new_physical_monitor(&active_phys, &expected_paths) {
-                    return false;
+                    return (false, true);
                 }
             }
             if let Some(ref primary_path) = entry.primary_monitor_path {
@@ -445,29 +457,35 @@ pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usiz
                     {
                         if set_primary_by_windows_name_impl(&current_win_name) {
                             std::thread::sleep(std::time::Duration::from_millis(250));
-                            return true;
+                            return (true, false);
                         }
                     }
                     if attempt < 5 {
                         std::thread::sleep(std::time::Duration::from_millis(250));
                     }
                 }
-                false
+                (false, false)
             } else if !entry.physical_displays.is_empty() {
-                restore_physical_primary_impl(&entry.physical_displays)
+                let ok = restore_physical_primary_impl(&entry.physical_displays);
+                // Legacy entries without monitor_paths/primary_monitor_path cannot be
+                // matched by immutable monitor path; treat as skipped if no name matched.
+                (ok, !ok && expected_paths.is_empty())
             } else {
-                false
+                (false, true)
             }
         };
 
-        let apply_scales = || {
+        let apply_scales = || -> bool {
+            let mut all_ok = true;
             if !entry.monitor_scales.is_empty() {
                 for (monitor_path, scale) in &entry.monitor_scales {
+                    let mut applied = false;
                     for attempt in 0..6 {
                         if let Some(current_win_name) =
                             win32_dc::windows_name_for_monitor_path_impl(monitor_path)
                         {
                             if set_display_scale(&current_win_name, *scale).unwrap_or(false) {
+                                applied = true;
                                 break;
                             }
                         }
@@ -475,23 +493,35 @@ pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usiz
                             std::thread::sleep(std::time::Duration::from_millis(250));
                         }
                     }
+                    if !applied {
+                        all_ok = false;
+                    }
                 }
             } else {
                 for (win_name, scale) in &entry.display_scales {
+                    let mut applied = false;
                     for attempt in 0..6 {
                         if set_display_scale(win_name, *scale).unwrap_or(false) {
+                            applied = true;
                             break;
                         }
                         if attempt < 5 {
                             std::thread::sleep(std::time::Duration::from_millis(250));
                         }
                     }
+                    if !applied {
+                        all_ok = false;
+                    }
                 }
             }
+            all_ok
         };
 
-        let mut primary_restored = apply_primary();
-        apply_scales();
+        let (mut primary_restored, skipped) = apply_primary();
+        if skipped {
+            primary_intentionally_skipped = true;
+        }
+        let mut scales_restored = apply_scales();
 
         // Late-settle verification pass: Windows PnP / UMDF VDD crash recovery often
         // finishes 1~2s after stream teardown and can revert resolution, primary, or DPI scale.
@@ -508,21 +538,33 @@ pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usiz
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
             if !entry.monitor_modes.is_empty() {
-                let _ = restore_saved_monitor_modes_impl(&entry.monitor_modes);
+                modes_restored = restore_saved_monitor_modes_impl(&entry.monitor_modes);
             }
-            if apply_primary() {
+            let (late_primary, late_skipped) = apply_primary();
+            if late_primary {
                 primary_restored = true;
             }
-            apply_scales();
+            if late_skipped {
+                primary_intentionally_skipped = true;
+            }
+            scales_restored = apply_scales();
         }
 
+        let all_expected_online = expected_paths.is_empty()
+            || expected_paths
+                .iter()
+                .all(|p| win32_dc::windows_name_for_monitor_path_impl(p).is_some());
         let restored_windows = restore_windows_impl(&entry.window_placements);
-        (restored_windows, primary_restored)
+        (
+            restored_windows,
+            primary_restored,
+            all_expected_online && modes_restored && scales_restored && (primary_restored || primary_intentionally_skipped),
+        )
     }
     #[cfg(not(windows))]
     {
         let _ = entry;
-        (0, false)
+        (0, false, false)
     }
 }
 
@@ -575,18 +617,22 @@ pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> JournalRestor
     #[cfg(windows)]
     {
         let preferred_primary = entry.primary_monitor_path.as_deref();
+        let expected_paths = expected_restore_monitor_paths(entry);
         let physical_needed = !entry.physical_displays.is_empty()
             || entry.primary_monitor_path.is_some()
             || !entry.monitor_modes.is_empty();
         let mut physical_restored =
-            restore_available_physical_displays_with_primary(preferred_primary);
+            restore_expected_physical_displays_with_primary(preferred_primary, &expected_paths);
         // Wait briefly for sleeping DisplayPort monitors to wake before checking whether a
         // physical display is online (avoids skipping VDD teardown when all physical monitors
         // are waking up from Super Screen).
         if !has_known_physical_display() {
             for _ in 0..12 {
                 std::thread::sleep(std::time::Duration::from_millis(250));
-                if restore_available_physical_displays_with_primary(preferred_primary) {
+                if restore_expected_physical_displays_with_primary(
+                    preferred_primary,
+                    &expected_paths,
+                ) {
                     physical_restored = true;
                 }
                 if has_known_physical_display() {
@@ -604,7 +650,10 @@ pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> JournalRestor
                 std::thread::sleep(std::time::Duration::from_millis(600));
                 // Ensure no virtual path remains attached to the active desktop if pnputil lacked elevation.
                 if enumerate_displays().iter().any(|d| d.is_virtual) {
-                    if restore_available_physical_displays_with_primary(preferred_primary) {
+                    if restore_expected_physical_displays_with_primary(
+                        preferred_primary,
+                        &expected_paths,
+                    ) {
                         physical_restored = true;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(250));
@@ -620,10 +669,11 @@ pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> JournalRestor
             false
         };
 
-        let (restored_windows, primary_restored) = restore_primary_scales_and_windows(entry);
+        let (restored_windows, primary_restored, all_targets_verified) =
+            restore_primary_scales_and_windows_verified(entry);
         let physical_online_after = has_known_physical_display();
         let actual_physical_restored = if physical_needed {
-            physical_online_after && (physical_restored || primary_restored || physical_online_before_vdd)
+            physical_online_after && all_targets_verified
         } else {
             physical_restored || primary_restored
         };

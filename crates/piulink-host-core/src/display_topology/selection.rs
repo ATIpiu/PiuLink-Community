@@ -308,13 +308,23 @@ pub fn restore_available_physical_displays() -> bool {
 pub fn restore_available_physical_displays_with_primary(
     preferred_primary_path: Option<&str>,
 ) -> bool {
+    restore_expected_physical_displays_with_primary(preferred_primary_path, &[])
+}
+
+pub fn restore_expected_physical_displays_with_primary(
+    preferred_primary_path: Option<&str>,
+    expected_paths: &[&str],
+) -> bool {
     #[cfg(windows)]
     {
-        win32_dc::restore_available_physical_displays_with_primary_impl(preferred_primary_path)
+        win32_dc::restore_expected_physical_displays_with_primary_impl(
+            preferred_primary_path,
+            expected_paths,
+        )
     }
     #[cfg(not(windows))]
     {
-        let _ = preferred_primary_path;
+        let _ = (preferred_primary_path, expected_paths);
         false
     }
 }

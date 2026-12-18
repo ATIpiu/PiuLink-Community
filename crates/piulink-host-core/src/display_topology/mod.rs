@@ -39,7 +39,8 @@ pub use selection::{
     active_session_output_keys, apply_display_selection, disable_display,
     has_available_mttvdd_target, has_available_virtual_target, has_known_physical_display,
     plan_disable_display, restore_available_physical_displays,
-    restore_available_physical_displays_with_primary, select_physical_target,
+    restore_available_physical_displays_with_primary,
+    restore_expected_physical_displays_with_primary, select_physical_target,
     validate_selection_request, windows_name_for_monitor_path,
 };
 pub use super_screen::{

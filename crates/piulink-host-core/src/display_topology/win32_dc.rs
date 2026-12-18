@@ -842,6 +842,13 @@ pub(super) fn prioritize_primary_paths<T, F>(
 pub fn restore_available_physical_displays_with_primary_impl(
     preferred_primary_path: Option<&str>,
 ) -> bool {
+    restore_expected_physical_displays_with_primary_impl(preferred_primary_path, &[])
+}
+
+pub fn restore_expected_physical_displays_with_primary_impl(
+    preferred_primary_path: Option<&str>,
+    expected_paths: &[&str],
+) -> bool {
     let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
         .map(|(paths, _)| paths)
         .unwrap_or_default();
@@ -856,9 +863,31 @@ pub fn restore_available_physical_displays_with_primary_impl(
         return false;
     }
 
-    // If no virtual display is active and every available physical display is
-    // already active in QDC_ONLY_ACTIVE_PATHS, return immediately without
-    // calling SetDisplayConfig (avoiding unnecessary topology resets/flashes).
+    let mut filtered_to_expected = false;
+    if !expected_paths.is_empty() {
+        let matched_expected: Vec<PathInfo> = physical
+            .iter()
+            .filter(|p| {
+                let (_, dev_path) = get_target_names(p);
+                expected_paths
+                    .iter()
+                    .any(|expected| expected.eq_ignore_ascii_case(&dev_path))
+            })
+            .cloned()
+            .collect();
+        if !matched_expected.is_empty() {
+            physical = matched_expected;
+            filtered_to_expected = true;
+        } else if let Some(first_dev) = physical.first().map(|p| get_target_names(p).1) {
+            // Expected monitor(s) are unavailable (e.g. unplugged); light up only one physical
+            // monitor so we do not force Extend mode across unrelated panels.
+            physical.retain(|p| get_target_names(p).1.eq_ignore_ascii_case(&first_dev));
+        }
+    }
+
+    // If no virtual display is active and the target physical display set is already
+    // active in QDC_ONLY_ACTIVE_PATHS (with no unexpected extra physical displays),
+    // return immediately without calling SetDisplayConfig.
     if !active_paths.is_empty() && active_paths.iter().all(|p| !is_virtual_path(p)) {
         let active_target_paths: Vec<String> = active_paths
             .iter()
@@ -871,7 +900,13 @@ pub fn restore_available_physical_displays_with_primary_impl(
                 .iter()
                 .any(|active| active.eq_ignore_ascii_case(&dev_path))
         });
-        if all_physical_active {
+        let no_extra_physical = !filtered_to_expected
+            || active_target_paths.iter().all(|active| {
+                expected_paths
+                    .iter()
+                    .any(|expected| expected.eq_ignore_ascii_case(active))
+            });
+        if all_physical_active && no_extra_physical {
             return true;
         }
     }
