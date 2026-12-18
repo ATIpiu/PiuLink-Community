@@ -83,6 +83,16 @@
             android:title="@string/title_checkbox_touchscreen_trackpad"
             android:summary="@string/summary_checkbox_touchscreen_trackpad"
             android:defaultValue="true" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_native_multi_touch"
+            android:title="原生多点触控"
+            android:summary="关闭触控板模式时启用 Windows 原生 10 点触控透传（开启后将交由远端处理双指手势）"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_osc_right_stick_mouse_look"
+            android:title="虚拟右摇杆控制鼠标视角"
+            android:summary="开启屏幕虚拟手柄时，右摇杆改为发送鼠标移动以控制游戏或桌面视角"
+            android:defaultValue="false" />
         <com.limelight.preferences.TvListPreference
             android:key="list_touchpad_pointer_speed"
             android:dependency="checkbox_touchscreen_trackpad"

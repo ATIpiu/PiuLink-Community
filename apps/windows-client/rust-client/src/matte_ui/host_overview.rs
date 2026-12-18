@@ -674,9 +674,8 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                                 onclick: move |_| {
                                     let mut st = state.write();
                                     st.host_pwd_error.clear();
-                                    st.host_pwd_confirm_disconnect = st.local_host.has_password
-                                        || st.local_host.active_stream_count > 0
-                                        || !st.local_host.ready;
+                                    st.host_pwd_confirm_disconnect =
+                                        st.local_host.active_stream_count > 0;
                                     st.navigate_to_modal(ModalKind::HostPassword);
                                 },
                                 "修改"

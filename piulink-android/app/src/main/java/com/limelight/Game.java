@@ -957,6 +957,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             virtualController = new VirtualController(controllerHandler,
                     (FrameLayout)streamView.getParent(),
                     this);
+            virtualController.setRightStickMouseLook(prefConfig.oscRightStickMouseLook);
+            virtualController.setMouseLookListener((dx, dy) -> {
+                if (conn != null) {
+                    conn.sendMouseMove(dx, dy);
+                }
+            });
             virtualController.refreshLayout();
             virtualController.show();
         }
@@ -3392,6 +3398,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private boolean handlePinch(View view, MotionEvent e) {
+        if (!prefConfig.touchscreenTrackpad && prefConfig.nativeMultiTouch) {
+            return false;
+        }
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) pendingPinch = pinching = false;
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -3456,7 +3465,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         pendingPinch = false;
                         return false;
                     }
-                    return true;
+                    if (!viewport.isZoomed()) {
+                        return true;
+                    }
                 }
                 if (prefConfig.touchscreenTrackpad) cancelActiveTouches();
                 pendingPinch = false;
@@ -3464,8 +3475,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             }
             if (pinchSpan > 0 && span > 0) {
                 viewport.pinch(span / pinchSpan, mx, my);
-                applyViewport();
             }
+            if (!prefConfig.touchscreenTrackpad && viewport.isZoomed()) {
+                viewport.pan(mx - pinchMidX, my - pinchMidY);
+            }
+            applyViewport();
             pinchSpan = span;
             pinchMidX = mx;
             pinchMidY = my;
@@ -6240,13 +6254,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 int eventX = (int)(event.getX(actionIndex) + xOffset);
                 int eventY = (int)(event.getY(actionIndex) + yOffset);
 
-                // TODO: Re-enable native touch when have a better solution for handling
-                // cancelled touches from Android system gestures.
-                /*if (!prefConfig.touchscreenTrackpad && trySendTouchEvent(view, event)) {
-                    // If this host supports touch events and absolute touch is enabled,
+                if (!prefConfig.touchscreenTrackpad && prefConfig.nativeMultiTouch && trySendTouchEvent(view, event)) {
+                    // If this host supports touch events and native multi-touch is enabled,
                     // send it directly as a touch event.
                     return true;
-                }*/
+                }
 
                 TouchContext context = getTouchContext(actionIndex);
                 if (context == null) {

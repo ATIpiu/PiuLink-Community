@@ -171,6 +171,8 @@ public class PreferenceConfiguration {
     public String requestedMicrophoneBackend;
     public boolean smallIconMode, multiController, usbDriver, flipFaceButtons;
     public boolean onscreenController;
+    public boolean oscRightStickMouseLook;
+    public boolean nativeMultiTouch;
     public boolean onlyL3R3;
     public boolean showGuideButton;
     public boolean enableHdr;
@@ -583,6 +585,8 @@ public class PreferenceConfiguration {
     public void reloadTouchPreferences(Context context) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
         touchscreenTrackpad = prefs.getBoolean(TOUCHSCREEN_TRACKPAD_PREF_STRING, DEFAULT_TOUCHSCREEN_TRACKPAD);
+        nativeMultiTouch = prefs.getBoolean("checkbox_native_multi_touch", false);
+        oscRightStickMouseLook = prefs.getBoolean("checkbox_osc_right_stick_mouse_look", false);
         String speed = prefs.getString(TOUCHPAD_SPEED_PREF, "100");
         String[] supportedSpeeds = context.getResources().getStringArray(R.array.touchpad_pointer_speed_values);
         touchpadSpeedPercent = java.util.Arrays.asList(supportedSpeeds).contains(speed)
@@ -766,6 +770,8 @@ public class PreferenceConfiguration {
         config.vibrateFallbackToDeviceStrength = prefs.getInt(VIBRATE_FALLBACK_STRENGTH_PREF_STRING, DEFAULT_VIBRATE_FALLBACK_STRENGTH);
         config.flipFaceButtons = prefs.getBoolean(FLIP_FACE_BUTTONS_PREF_STRING, DEFAULT_FLIP_FACE_BUTTONS);
         config.autoTextKeyboard = prefs.getBoolean("checkbox_auto_text_keyboard", true);
+        config.oscRightStickMouseLook = prefs.getBoolean("checkbox_osc_right_stick_mouse_look", false);
+        config.nativeMultiTouch = prefs.getBoolean("checkbox_native_multi_touch", false);
         config.reloadTouchPreferences(context);
         config.enableLatencyToast = prefs.getBoolean(LATENCY_TOAST_PREF_STRING, DEFAULT_LATENCY_TOAST);
         config.localCursor = prefs.getBoolean(LOCAL_CURSOR_PREF_STRING, DEFAULT_LOCAL_CURSOR);

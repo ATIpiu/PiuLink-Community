@@ -21,6 +21,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class VirtualController {
+    public interface MouseLookListener {
+        void onMouseLookMove(short dx, short dy);
+    }
+
     public static class ControllerInputContext {
         public short inputMap = 0x0000;
         public byte leftTrigger = 0x00;
@@ -42,6 +46,8 @@ public class VirtualController {
     private final ControllerHandler controllerHandler;
     private final Context context;
     private final Handler handler;
+    private MouseLookListener mouseLookListener;
+    private boolean rightStickMouseLook;
 
     private final Runnable delayedRetransmitRunnable = new Runnable() {
         @Override
@@ -176,6 +182,24 @@ public class VirtualController {
 
     public ControllerInputContext getControllerInputContext() {
         return inputContext;
+    }
+
+    public void setMouseLookListener(MouseLookListener listener) {
+        this.mouseLookListener = listener;
+    }
+
+    public void setRightStickMouseLook(boolean enabled) {
+        this.rightStickMouseLook = enabled;
+    }
+
+    public boolean isRightStickMouseLook() {
+        return rightStickMouseLook;
+    }
+
+    void sendMouseLookMove(short dx, short dy) {
+        if (mouseLookListener != null && (dx != 0 || dy != 0)) {
+            mouseLookListener.onMouseLookMove(dx, dy);
+        }
     }
 
     private void sendControllerInputContextInternal() {

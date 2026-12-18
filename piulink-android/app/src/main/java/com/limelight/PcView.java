@@ -1709,7 +1709,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
             @Override
             public void connectDesktop(ComputerDetails pc, boolean invitationOnly) {
-                if (pc.serverCert == null && pc.pairState != PairState.PAIRED) {
+                if (pc.pairState != PairState.PAIRED) {
                     if (pc.deviceAccessRequired && pc.state == ComputerDetails.State.ONLINE && pc.activeAddress != null) {
                         if (matteHome != null && matteHome.isPageLoaded()) {
                             startMatteDeviceAccess(pc);
@@ -1948,8 +1948,10 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                     approvalAuthThread = null;
                     approvalAuthCancellation = null;
                     if (matteHome != null) matteHome.setConnectingState(false, "", "");
-                    if (com.limelight.piulink.access.DeviceAccessFlow.isDeclined(auth.status)) {
+                    if ("ApprovalDenied".equals(auth.status)) {
                         abortMatteDeviceAccess(getString(R.string.device_owner_declined));
+                    } else if ("Declined".equals(auth.status)) {
+                        showMatteApprovalModal(pc, confirmedAccessPin, getString(R.string.device_owner_declined), passwordAuthThread != null, false);
                     } else if ("ApprovalTimedOut".equals(auth.status) || "ApprovalInterrupted".equals(auth.status)) {
                         // Keep the unified modal open so the user can still enter the password.
                         showMatteApprovalModal(pc, confirmedAccessPin, "", passwordAuthThread != null, false);

@@ -72,8 +72,14 @@ fn probe_amf(codec: u32, main10: bool) -> Result<()> {
         };
         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
             if desc.VendorId == 0x1002 {
-                amd_adapter = Some(adapter);
-                break;
+                let has_output = unsafe { adapter.EnumOutputs(0) }.is_ok();
+                if has_output {
+                    amd_adapter = Some(adapter);
+                    break;
+                }
+                if amd_adapter.is_none() {
+                    amd_adapter = Some(adapter);
+                }
             }
         }
     }

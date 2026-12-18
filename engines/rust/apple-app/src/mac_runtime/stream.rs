@@ -4,7 +4,7 @@ use super::paths::app_support_dir;
 use super::MacRuntime;
 use crate::client_companion::{
     self, fetch_applist_via_stream, request_companion_lease, resolve_p2p_invite_client,
-    LiveStreamIpc,
+    sync_companion_clipboard, LiveStreamIpc,
 };
 use crate::state::{DeviceEntry, StreamSettingsState};
 use serde_json::{json, Value};
@@ -161,6 +161,7 @@ impl MacRuntime {
     }
 
     pub fn stop_stream(&mut self) {
+        self.clipboard_cancel.store(true, Ordering::Release);
         if let Some(mut ipc) = self.live_ipc.take() {
             ipc.stop();
         }
@@ -548,6 +549,14 @@ impl MacRuntime {
             });
         }
         self.stream_child = Some(child);
+        if stream.share_clipboard && stream.mac_clipboard {
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.clipboard_cancel = Arc::clone(&cancel);
+            let clip_host = host_only.to_owned();
+            thread::spawn(move || {
+                sync_companion_clipboard(&clip_host, 48011, cancel);
+            });
+        }
         Ok(())
     }
 }

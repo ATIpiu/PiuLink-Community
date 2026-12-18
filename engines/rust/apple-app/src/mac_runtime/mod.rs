@@ -51,6 +51,7 @@ pub struct MacRuntime {
     pub(super) p2p_client_child: Option<Child>,
     pub(super) approval_child: Option<Child>,
     pub(super) approval_cancel: Arc<AtomicBool>,
+    pub(super) clipboard_cancel: Arc<AtomicBool>,
     pub stream_child: Option<Child>,
 }
 
@@ -68,6 +69,7 @@ impl MacRuntime {
             p2p_client_child: None,
             approval_child: None,
             approval_cancel: Arc::new(AtomicBool::new(false)),
+            clipboard_cancel: Arc::new(AtomicBool::new(false)),
             stream_child: None,
         }
     }

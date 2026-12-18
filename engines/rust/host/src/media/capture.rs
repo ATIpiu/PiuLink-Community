@@ -647,7 +647,7 @@ impl Capture {
                 .take_stderr()
                 .context("capture metadata unavailable")?,
         );
-        let queue_capacity = (m.fps as usize).div_ceil(8).clamp(6, 24);
+        let queue_capacity = (m.fps as usize).div_ceil(16).clamp(2, 12);
         let (tx, frames) = crate::capture_queue::channel(queue_capacity);
         thread::spawn(move || {
             let max = 4092 * (m.packet - 16) - 8;

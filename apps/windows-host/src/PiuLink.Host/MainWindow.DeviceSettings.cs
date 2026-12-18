@@ -176,11 +176,17 @@ public partial class MainWindow
                 fingerprint.Text = access.HostKey[..16];
                 if (!loaded)
                 {
-                    var credentialTarget = "PiuLink/ConnectionPassword/" + access.HostKey;
-                    var saved = new WindowsCredentialStore().Read(credentialTarget);
-                    if (saved is not null && access.Authority.MatchesConfiguredPassword(saved.Secret)) password.Password = saved.Secret;
-                    else if (access.Authority.HasPassword) passwordStatus.Text = "已有密码继续有效。重新输入并保存后可查看。";
-                    loaded = true;
+                    try
+                    {
+                        var credentialTarget = "PiuLink/ConnectionPassword/" + access.HostKey;
+                        var saved = new WindowsCredentialStore().Read(credentialTarget);
+                        if (saved is not null && access.Authority.MatchesConfiguredPassword(saved.Secret)) password.Password = saved.Secret;
+                        else if (access.Authority.HasPassword) passwordStatus.Text = "已有密码继续有效。重新输入并保存后可查看。";
+                    }
+                    finally
+                    {
+                        loaded = true;
+                    }
                 }
                 var rows = access.Authority.GetDevices();
                 devices.ItemsSource = rows;

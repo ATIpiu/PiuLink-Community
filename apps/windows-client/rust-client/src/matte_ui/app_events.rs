@@ -580,6 +580,11 @@ pub(super) fn handle_ui_event(
                                     if clear_passwords {
                                         clear_host_passwords(&mut s);
                                     }
+                                    if matches!(kind, HostUpdateKind::Password)
+                                        && s.modal == ModalKind::HostPassword
+                                    {
+                                        s.navigate_to_modal(ModalKind::Settings);
+                                    }
                                     drop(s);
                                     announce(state, notice);
                                 }

@@ -158,9 +158,7 @@ pub(super) fn prompt_set_host_password_first(mut state: Signal<MatteUiState>, fo
             st.auth_devices_error = msg.clone();
         }
         st.host_pwd_error.clear();
-        st.host_pwd_confirm_disconnect = st.local_host.has_password
-            || st.local_host.active_stream_count > 0
-            || !st.local_host.ready;
+        st.host_pwd_confirm_disconnect = st.local_host.active_stream_count > 0;
         st.public_toggle_rev = st.public_toggle_rev.saturating_add(1);
         st.navigate_to_modal(ModalKind::HostPassword);
         msg

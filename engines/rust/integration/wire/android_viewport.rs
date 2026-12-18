@@ -121,6 +121,15 @@ impl Viewport {
         self.update();
     }
 
+    fn pan(&mut self, dx: f32, dy: f32) {
+        if self.width <= 0.0 || self.zoom <= 1.0 || !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        self.manual_x += dx;
+        self.manual_y += dy;
+        self.update();
+    }
+
     fn position(&mut self, nx: f32, ny: f32, caret: bool) {
         if caret != self.keyboard || self.width <= 0.0 {
             return;
@@ -291,6 +300,7 @@ pub unsafe extern "C" fn pl_android_viewport_update(
         3 => viewport.position(a, b, flag),
         4 => return viewport.move_pointer(a, b),
         5 => viewport.capture_changed(),
+        6 => viewport.pan(a, b),
         _ => return false,
     }
     true

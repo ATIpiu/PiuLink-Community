@@ -606,6 +606,7 @@ impl Encoder {
                     let _ = set_prop(c, &wide("HevcUsage"), AmfVariant::int64(usage));
                     let _ = set_prop(c, &wide("LowLatencyInternal"), AmfVariant::bool(true));
                     let _ = set_prop(c, &wide("HevcQualityPreset"), AmfVariant::int64(quality));
+                    let _ = set_prop(c, &wide("HevcBPicturesPattern"), AmfVariant::int64(0));
                     let _ = set_prop(c, &wide("HevcEnablePreAnalysis"), AmfVariant::bool(false));
                     let _ = set_prop(
                         c,

@@ -218,6 +218,15 @@ public final class HostApprovalDialog {
         passwordSection.addView(passwordBox, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        TextView trustHintView = new TextView(activity);
+        trustHintView.setText("提示：控制端不保存密码；如需免密重连，请在被控端「安全与已配对设备」中将本设备设为信任。");
+        trustHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        trustHintView.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hintLp.topMargin = dp(density, 6);
+        passwordSection.addView(trustHintView, hintLp);
+
         // Inline error message
         errorView = new TextView(activity);
         errorView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);

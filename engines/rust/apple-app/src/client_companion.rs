@@ -462,3 +462,99 @@ pub fn request_companion_lease(
     let val: Value = serde_json::from_slice(&out.stdout).ok()?;
     val.get("lease").and_then(Value::as_str).map(ToOwned::to_owned)
 }
+
+pub fn sync_companion_clipboard(
+    host: &str,
+    companion_port: u16,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let url = format!("https://{host}:{companion_port}/v1/displays/clipboard");
+    let post_clipboard = |payload: &Value| -> Option<(u64, String)> {
+        let body = payload.to_string();
+        let out = Command::new("/usr/bin/curl")
+            .args([
+                "-sk",
+                "--max-time",
+                "3",
+                "-X",
+                "POST",
+                "-H",
+                "Content-Type: application/json",
+                "-d",
+                &body,
+                &url,
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let val: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let seq = val.get("sequence").and_then(Value::as_u64)?;
+        let text = val
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        Some((seq, text))
+    };
+
+    let read_local = || -> Option<String> {
+        let out = Command::new("/usr/bin/pbpaste").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(out.stdout).ok()?;
+        if text.len() > 256 * 1024 {
+            return None;
+        }
+        Some(text)
+    };
+
+    let write_local = |text: &str| {
+        if let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    };
+
+    let mut last_local = read_local();
+    let mut last_remote_seq = post_clipboard(&json!({})).map(|(seq, _)| seq);
+
+    while !cancel.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(450));
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        let current_local = read_local();
+        if let Some(ref local_text) = current_local {
+            if !local_text.is_empty() && last_local.as_ref() != Some(local_text) {
+                if let Some((seq, _)) = post_clipboard(&json!({ "text": local_text })) {
+                    last_local = Some(local_text.clone());
+                    last_remote_seq = Some(seq);
+                    continue;
+                }
+            }
+        }
+        if let Some((seq, remote_text)) = post_clipboard(&json!({})) {
+            let changed = last_remote_seq.map_or(true, |prev| seq != prev);
+            if changed && !remote_text.is_empty() && last_local.as_ref() != Some(&remote_text) {
+                write_local(&remote_text);
+                last_local = Some(remote_text);
+            }
+            last_remote_seq = Some(seq);
+        }
+    }
+}
