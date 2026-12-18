@@ -306,6 +306,7 @@ function Start-WindowsMsiJobs(
         $argsList = @(
             (Join-Path $repoRoot 'apps\windows-host\installers\PiuLink.Host.Setup\PiuLink.Host.Setup.wixproj'),
             '-c', 'Release',
+            '-m:1',
             '-o', $hostOut,
             '-p:PiuLinkPublicPreview=1',
             "-p:PiuLinkPureRust=$pureRust",
