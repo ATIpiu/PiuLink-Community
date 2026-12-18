@@ -1,24 +1,41 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 
-use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
+    MonitorFromPoint, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+    FF_SWISS, FW_MEDIUM, FW_NORMAL, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+};
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW, IsIconic, LoadIconW,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, EnumWindows,
+    GetClientRect, GetCursorPos, GetMessageW, IsIconic, IsWindow, LoadCursorW, LoadIconW,
     LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION,
-    IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    SetForegroundWindow, ShowWindow, TranslateMessage, CS_DROPSHADOW, HICON, IDC_ARROW,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MSG, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const WM_TRAY_ICON: u32 = WM_APP + 42;
 const CMD_OPEN: usize = 1001;
@@ -132,7 +149,6 @@ fn run_tray_loop() {
             return;
         }
         TRAY_HWND.store(hwnd as isize, Ordering::Release);
-        enable_dark_tray_menus();
         let tb_msg = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
         TASKBAR_CREATED_MSG.store(tb_msg, Ordering::Release);
 
@@ -215,51 +231,405 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
-unsafe fn show_context_menu(hwnd: HWND) {
-    let menu = CreatePopupMenu();
-    if menu.is_null() {
-        return;
-    }
-    let open_txt = to_wide("打开 PiuLink");
-    let host_txt = to_wide("本机被控中心");
-    let exit_txt = to_wide("退出界面（保持后台被控）");
-    let exit_stop_txt = to_wide("完全退出（停止被控服务）");
-    AppendMenuW(menu, MF_STRING, CMD_OPEN, open_txt.as_ptr());
-    AppendMenuW(menu, MF_STRING, CMD_OPEN_HOST, host_txt.as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(menu, MF_STRING, CMD_EXIT, exit_txt.as_ptr());
-    AppendMenuW(menu, MF_STRING, CMD_EXIT_STOP_SERVICE, exit_stop_txt.as_ptr());
-
-    let mut pt = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut pt);
-    SetForegroundWindow(hwnd);
-    TrackPopupMenu(
-        menu,
-        TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-        pt.x,
-        pt.y,
-        0,
-        hwnd,
-        null(),
-    );
-    PostMessageW(hwnd, WM_NULL, 0, 0);
-    DestroyMenu(menu);
+struct MenuItemSpec {
+    cmd: usize,
+    label: &'static str,
+    danger: bool,
+    separator_before: bool,
 }
 
-unsafe fn enable_dark_tray_menus() {
-    let lib = LoadLibraryW(to_wide("uxtheme.dll").as_ptr());
-    if lib.is_null() {
+const MENU_ITEMS: &[MenuItemSpec] = &[
+    MenuItemSpec {
+        cmd: CMD_OPEN,
+        label: "打开 PiuLink",
+        danger: false,
+        separator_before: false,
+    },
+    MenuItemSpec {
+        cmd: CMD_OPEN_HOST,
+        label: "本机被控中心",
+        danger: false,
+        separator_before: false,
+    },
+    MenuItemSpec {
+        cmd: CMD_EXIT,
+        label: "退出界面（保持后台被控）",
+        danger: false,
+        separator_before: true,
+    },
+    MenuItemSpec {
+        cmd: CMD_EXIT_STOP_SERVICE,
+        label: "完全退出（停止被控服务）",
+        danger: true,
+        separator_before: false,
+    },
+];
+
+static POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
+static POPUP_OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
+static POPUP_HOVER_IDX: AtomicI32 = AtomicI32::new(-1);
+static POPUP_CLASS_ONCE: OnceLock<()> = OnceLock::new();
+
+#[inline]
+fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+unsafe fn popup_scale() -> f32 {
+    let dpi = GetDpiForSystem();
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f32 / 96.0
+    }
+}
+
+unsafe fn px(base: i32, scale: f32) -> i32 {
+    ((base as f32) * scale).round() as i32
+}
+
+unsafe fn item_rect(idx: usize, width: i32, scale: f32) -> RECT {
+    let pad_x = px(6, scale);
+    let pad_y = px(6, scale);
+    let item_h = px(34, scale);
+    let sep_h = px(9, scale);
+    let mut y = pad_y;
+    for (i, item) in MENU_ITEMS.iter().enumerate() {
+        if item.separator_before {
+            y += sep_h;
+        }
+        if i == idx {
+            return RECT {
+                left: pad_x,
+                top: y,
+                right: width - pad_x,
+                bottom: y + item_h,
+            };
+        }
+        y += item_h;
+    }
+    RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    }
+}
+
+unsafe fn popup_size(scale: f32) -> (i32, i32) {
+    let width = px(236, scale);
+    let pad_y = px(6, scale);
+    let item_h = px(34, scale);
+    let sep_h = px(9, scale);
+    let mut height = pad_y * 2;
+    for item in MENU_ITEMS {
+        if item.separator_before {
+            height += sep_h;
+        }
+        height += item_h;
+    }
+    (width, height)
+}
+
+unsafe fn hit_test_item(y: i32, width: i32, scale: f32) -> i32 {
+    for i in 0..MENU_ITEMS.len() {
+        let r = item_rect(i, width, scale);
+        if y >= r.top && y < r.bottom && width > 0 {
+            return i as i32;
+        }
+    }
+    -1
+}
+
+unsafe fn paint_popup(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 0 || h <= 0 {
+        EndPaint(hwnd, &mut ps);
         return;
     }
-    if let Some(proc) = GetProcAddress(lib, 135usize as *const u8) {
-        let set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32 =
-            std::mem::transmute(proc);
-        set_preferred_app_mode(1);
+
+    let scale = popup_scale();
+    let mem_dc = CreateCompatibleDC(hdc);
+    let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+    let old_bmp = SelectObject(mem_dc, mem_bmp as _);
+
+    let bg_brush = CreateSolidBrush(rgb(255, 255, 255));
+    FillRect(mem_dc, &rc, bg_brush);
+    DeleteObject(bg_brush as _);
+
+    let font_h = -px(13, scale);
+    let font_name = to_wide("Microsoft YaHei UI");
+    let font = CreateFontW(
+        font_h,
+        0,
+        0,
+        0,
+        FW_MEDIUM as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        (DEFAULT_PITCH | FF_SWISS) as u32,
+        font_name.as_ptr(),
+    );
+    let font_regular = CreateFontW(
+        font_h,
+        0,
+        0,
+        0,
+        FW_NORMAL as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        (DEFAULT_PITCH | FF_SWISS) as u32,
+        font_name.as_ptr(),
+    );
+    let old_font = SelectObject(mem_dc, font as _);
+    SetBkMode(mem_dc, TRANSPARENT as i32);
+
+    let hovered = POPUP_HOVER_IDX.load(Ordering::Acquire);
+    let radius = px(8, scale);
+    let pad_text_x = px(12, scale);
+
+    for (i, item) in MENU_ITEMS.iter().enumerate() {
+        let ir = item_rect(i, w, scale);
+        if item.separator_before {
+            let sep_y = ir.top - px(5, scale);
+            let sep_rc = RECT {
+                left: px(12, scale),
+                top: sep_y,
+                right: w - px(12, scale),
+                bottom: sep_y + 1,
+            };
+            let sep_brush = CreateSolidBrush(rgb(229, 231, 235));
+            FillRect(mem_dc, &sep_rc, sep_brush);
+            DeleteObject(sep_brush as _);
+        }
+
+        let is_hover = hovered == i as i32;
+        if is_hover {
+            let fill_color = if item.danger {
+                rgb(254, 242, 242)
+            } else {
+                rgb(241, 245, 249)
+            };
+            let pen = CreatePen(PS_SOLID as i32, 1, fill_color);
+            let brush = CreateSolidBrush(fill_color);
+            let old_pen = SelectObject(mem_dc, pen as _);
+            let old_brush = SelectObject(mem_dc, brush as _);
+            RoundRect(mem_dc, ir.left, ir.top, ir.right, ir.bottom, radius, radius);
+            SelectObject(mem_dc, old_brush);
+            SelectObject(mem_dc, old_pen);
+            DeleteObject(brush as _);
+            DeleteObject(pen as _);
+        }
+
+        SelectObject(mem_dc, if item.danger { font as _ } else { font_regular as _ });
+        let text_color = if item.danger {
+            rgb(220, 38, 38)
+        } else if is_hover {
+            rgb(15, 23, 42)
+        } else {
+            rgb(30, 41, 59)
+        };
+        SetTextColor(mem_dc, text_color);
+
+        let mut text_rc = RECT {
+            left: ir.left + pad_text_x,
+            top: ir.top,
+            right: ir.right - pad_text_x,
+            bottom: ir.bottom,
+        };
+        let mut wide: Vec<u16> = OsStr::new(item.label).encode_wide().collect();
+        DrawTextW(
+            mem_dc,
+            wide.as_mut_ptr(),
+            wide.len() as i32,
+            &mut text_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
     }
-    if let Some(proc) = GetProcAddress(lib, 136usize as *const u8) {
-        let flush_menu_themes: unsafe extern "system" fn() = std::mem::transmute(proc);
-        flush_menu_themes();
+
+    BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+    SelectObject(mem_dc, old_font);
+    DeleteObject(font as _);
+    DeleteObject(font_regular as _);
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(mem_bmp as _);
+    DeleteDC(mem_dc);
+    EndPaint(hwnd, &mut ps);
+}
+
+unsafe extern "system" fn popup_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_popup(hwnd);
+            0
+        }
+        WM_MOUSEMOVE => {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut tme);
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let idx = hit_test_item(y, rc.right - rc.left, popup_scale());
+            if POPUP_HOVER_IDX.swap(idx, Ordering::AcqRel) != idx {
+                windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            if POPUP_HOVER_IDX.swap(-1, Ordering::AcqRel) != -1 {
+                windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let idx = hit_test_item(y, rc.right - rc.left, popup_scale());
+            let owner = POPUP_OWNER_HWND.load(Ordering::Acquire) as HWND;
+            DestroyWindow(hwnd);
+            if idx >= 0 && (idx as usize) < MENU_ITEMS.len() && !owner.is_null() {
+                PostMessageW(owner, WM_COMMAND, MENU_ITEMS[idx as usize].cmd, 0);
+            }
+            0
+        }
+        WM_KEYDOWN => {
+            if wparam as u16 == VK_ESCAPE {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_ACTIVATE => {
+            if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_DESTROY => {
+            POPUP_HWND.store(0, Ordering::Release);
+            POPUP_HOVER_IDX.store(-1, Ordering::Release);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+unsafe fn show_context_menu(hwnd: HWND) {
+    let prev = POPUP_HWND.load(Ordering::Acquire) as HWND;
+    if !prev.is_null() && IsWindow(prev) != 0 {
+        DestroyWindow(prev);
+    }
+
+    let hinstance = GetModuleHandleW(null());
+    let class_name = to_wide("PiuLinkTrayPopupWindow");
+    POPUP_CLASS_ONCE.get_or_init(|| {
+        let wc = WNDCLASSW {
+            style: CS_DROPSHADOW,
+            lpfnWndProc: Some(popup_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut() as HBRUSH,
+            lpszMenuName: null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+    });
+
+    let scale = popup_scale();
+    let (w, h) = popup_size(scale);
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+
+    let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let (mut x, mut y) = (pt.x, pt.y - h);
+    if GetMonitorInfoW(monitor, &mut mi) != 0 {
+        let work = mi.rcWork;
+        let margin = px(8, scale);
+        if x + w > work.right - margin {
+            x = work.right - w - margin;
+        }
+        if x < work.left + margin {
+            x = work.left + margin;
+        }
+        if y < work.top + margin {
+            y = pt.y + margin;
+        }
+        if y + h > work.bottom - margin {
+            y = work.bottom - h - margin;
+        }
+    }
+
+    POPUP_OWNER_HWND.store(hwnd as isize, Ordering::Release);
+    POPUP_HOVER_IDX.store(-1, Ordering::Release);
+
+    let popup = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        class_name.as_ptr(),
+        null(),
+        WS_POPUP,
+        x,
+        y,
+        w,
+        h,
+        hwnd,
+        null_mut(),
+        hinstance,
+        null(),
+    );
+    if popup.is_null() {
+        return;
+    }
+
+    let round: i32 = 2; // DWMWCP_ROUND
+    let _ = DwmSetWindowAttribute(
+        popup,
+        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+        &round as *const i32 as _,
+        std::mem::size_of::<i32>() as u32,
+    );
+    let border_color: u32 = rgb(226, 232, 240);
+    let _ = DwmSetWindowAttribute(
+        popup,
+        DWMWA_BORDER_COLOR as u32,
+        &border_color as *const u32 as _,
+        std::mem::size_of::<u32>() as u32,
+    );
+
+    POPUP_HWND.store(popup as isize, Ordering::Release);
+    SetForegroundWindow(popup);
+    ShowWindow(popup, SW_SHOWNOACTIVATE);
+    SetForegroundWindow(popup);
 }
 
 unsafe fn build_notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
