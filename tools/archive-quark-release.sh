@@ -1,0 +1,1 @@
+﻿#!/usr/bin/env bashset -euo pipefailscript_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"exec node "$script_dir/archive-quark-release.cjs" "$@"
