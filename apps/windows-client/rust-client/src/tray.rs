@@ -24,6 +24,7 @@ const WM_TRAY_ICON: u32 = WM_APP + 42;
 const CMD_OPEN: usize = 1001;
 const CMD_OPEN_HOST: usize = 1002;
 const CMD_EXIT: usize = 1003;
+const CMD_EXIT_STOP_SERVICE: usize = 1004;
 const TRAY_ICON_ID: u32 = 1;
 
 static STARTED: OnceLock<()> = OnceLock::new();
@@ -191,6 +192,16 @@ unsafe extern "system" fn tray_wnd_proc(
                     DestroyWindow(hwnd);
                     close_main_window();
                 }
+                CMD_EXIT_STOP_SERVICE => {
+                    DestroyWindow(hwnd);
+                    std::thread::spawn(|| {
+                        if let Ok(exe) = std::env::current_exe() {
+                            let stop = AtomicBool::new(false);
+                            let _ = crate::settings::run_local_host_action(&exe, "stop", None, &stop);
+                        }
+                        close_main_window();
+                    });
+                }
                 _ => {}
             }
             0
@@ -210,11 +221,13 @@ unsafe fn show_context_menu(hwnd: HWND) {
     }
     let open_txt = to_wide("打开 PiuLink");
     let host_txt = to_wide("本机被控中心");
-    let exit_txt = to_wide("退出 PiuLink");
+    let exit_txt = to_wide("退出界面（保持后台被控）");
+    let exit_stop_txt = to_wide("完全退出（停止被控服务）");
     AppendMenuW(menu, MF_STRING, CMD_OPEN, open_txt.as_ptr());
     AppendMenuW(menu, MF_STRING, CMD_OPEN_HOST, host_txt.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, CMD_EXIT, exit_txt.as_ptr());
+    AppendMenuW(menu, MF_STRING, CMD_EXIT_STOP_SERVICE, exit_stop_txt.as_ptr());
 
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
