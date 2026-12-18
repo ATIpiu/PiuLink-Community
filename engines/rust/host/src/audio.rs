@@ -370,9 +370,15 @@ fn transmit(
     let opus = unsafe { Opus::open(bitrate, layout, ms) }?;
     let samples = packet_duration_samples(ms)?;
     let continuous = route.continuous;
+    let preferred_sink = route.sinks.physical.clone();
     let mut output = route.acquire(layout.channels)?;
     let _pro_audio = ProAudio::attach();
-    let mut capture = crate::audio_capture::Loopback::new(layout.channels, samples, continuous);
+    let mut capture = crate::audio_capture::Loopback::new_with_sink(
+        layout.channels,
+        samples,
+        continuous,
+        preferred_sink,
+    );
     eprintln!("Audio: WASAPI rendering endpoint, 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP (continuous={continuous})", opus.bitrate);
     send_frames(socket, addr, key, key_id, ms, &opus, stop, |pcm| {
         capture.read(pcm, || output.restore_stream_output())

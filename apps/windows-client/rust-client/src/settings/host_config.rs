@@ -25,6 +25,7 @@ pub(crate) struct HostEngineConfig {
     pub sw_preset: String,
     // Audio & Network Engine
     pub stream_audio: bool,
+    pub audio_sink: String,
     pub upnp: bool,
     pub fec_percentage: u32,
     pub ping_timeout: i32,
@@ -49,6 +50,7 @@ impl Default for HostEngineConfig {
             qsv_preset: String::new(),
             sw_preset: String::new(),
             stream_audio: true,
+            audio_sink: String::new(),
             upnp: false,
             fec_percentage: 20,
             ping_timeout: -1,
@@ -261,6 +263,7 @@ pub(crate) fn parse_host_engine_config(content: &str) -> HostEngineConfig {
                 }
             }
             "stream_audio" => cfg.stream_audio = parse_conf_bool_default_true(value),
+            "audio_sink" => cfg.audio_sink = sanitize_conf_scalar(value),
             "upnp" => cfg.upnp = parse_conf_bool_strict(value),
             "fec_percentage" => {
                 if let Ok(v) = value.parse::<u32>() {
@@ -313,6 +316,7 @@ fn host_engine_managed_entries(cfg: &HostEngineConfig) -> Vec<(&'static str, Opt
             "stream_audio",
             Some(if cfg.stream_audio { "enabled" } else { "disabled" }.to_owned()),
         ),
+        ("audio_sink", opt_str(&cfg.audio_sink)),
         (
             "upnp",
             Some(if cfg.upnp { "enabled" } else { "disabled" }.to_owned()),

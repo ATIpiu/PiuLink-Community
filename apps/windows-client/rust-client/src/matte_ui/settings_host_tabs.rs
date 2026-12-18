@@ -200,6 +200,34 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                             },
                         }
                     }
+                    label { class: "p-form-field", "音频输出设备 (audio_sink)" }
+                    p { class: "p-note", style: "margin-top: 0;",
+                        "留空默认采集系统当前默认输出设备。如本机装有 FxSound 等虚拟音频增强驱动导致争抢卡顿，可在此指定设备完整名称或设备 ID。"
+                    }
+                    div { style: "display: flex; gap: 8px; align-items: center;",
+                        input {
+                            class: "p-field",
+                            style: "flex: 1;",
+                            r#type: "text",
+                            placeholder: "例如：FxSound Speakers (FxSound Audio Enhancer)",
+                            value: "{engine_cfg.audio_sink}",
+                            oninput: move |e| {
+                                state.write().host_engine_cfg.audio_sink = e.value();
+                            },
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            onclick: move |_| {
+                                let cfg = state.read().host_engine_cfg.clone();
+                                match settings::save_host_engine_config(&cfg) {
+                                    Ok(()) => announce(state, "已保存音频输出设备设置（下次串流生效）"),
+                                    Err(err) => announce(state, format!("保存失败：{err}")),
+                                }
+                            },
+                            "保存"
+                        }
+                    }
                     label { class: "p-form-field", "声音屏蔽（按进程排除语音回声）" }
                     p { class: "p-note", style: "margin-top: 0;",
                         "多个进程名用逗号分隔。只有一个目标进程树运行时，主机会从串流音频中排除它；多个独立目标同时运行或排除录音无法启动时暂时静音，条件恢复后自动继续。"

@@ -7,9 +7,10 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use windows::core::{implement, Owned, GUID, PCWSTR};
 use windows::Win32::{
+    Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
     Foundation::{HANDLE, PROPERTYKEY},
     Media::Audio::*,
-    System::{Com::*, Threading::CreateEventW},
+    System::{Com::StructuredStorage::PropVariantToStringAlloc, Com::*, Threading::CreateEventW},
 };
 
 const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
@@ -73,9 +74,10 @@ struct Monitor {
     devices: IMMDeviceEnumerator,
     callback: IMMNotificationClient,
     changed: Arc<AtomicBool>,
+    preferred_sink: Option<String>,
 }
 impl Monitor {
-    fn new() -> Result<Self> {
+    fn new(preferred_sink: Option<String>) -> Result<Self> {
         let devices: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
         let changed = Arc::new(AtomicBool::new(false));
@@ -87,16 +89,65 @@ impl Monitor {
             devices,
             callback,
             changed,
+            preferred_sink,
         })
     }
     fn current(&self) -> Result<(IMMDevice, Vec<u16>)> {
-        let endpoint = unsafe { self.devices.GetDefaultAudioEndpoint(eRender, eConsole)? };
+        let endpoint = if let Some(target) = self
+            .preferred_sink
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.find_by_name_or_id(target)?
+                .unwrap_or(unsafe { self.devices.GetDefaultAudioEndpoint(eRender, eConsole)? })
+        } else {
+            unsafe { self.devices.GetDefaultAudioEndpoint(eRender, eConsole)? }
+        };
         let id = unsafe { endpoint.GetId()? };
         let name = unsafe { id.as_wide().to_vec() };
         unsafe {
             CoTaskMemFree(Some(id.as_ptr().cast()));
         }
         Ok((endpoint, name))
+    }
+
+    fn find_by_name_or_id(&self, target: &str) -> Result<Option<IMMDevice>> {
+        let target_lower = target.to_ascii_lowercase();
+        let list = unsafe { self.devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)? };
+        let count = unsafe { list.GetCount()? };
+        let mut partial: Option<IMMDevice> = None;
+        for i in 0..count {
+            let Ok(dev) = (unsafe { list.Item(i) }) else {
+                continue;
+            };
+            if let Ok(id_pw) = unsafe { dev.GetId() } {
+                let id_str = unsafe { id_pw.to_string().unwrap_or_default() };
+                unsafe {
+                    CoTaskMemFree(Some(id_pw.as_ptr().cast()));
+                }
+                if id_str.eq_ignore_ascii_case(target) {
+                    return Ok(Some(dev));
+                }
+            }
+            if let Ok(store) = unsafe { dev.OpenPropertyStore(STGM_READ) } {
+                if let Ok(prop) = unsafe { store.GetValue(&PKEY_Device_FriendlyName) } {
+                    if let Ok(pw) = unsafe { PropVariantToStringAlloc(&prop) } {
+                        let friendly = unsafe { pw.to_string().unwrap_or_default() };
+                        unsafe {
+                            CoTaskMemFree(Some(pw.as_ptr().cast()));
+                        }
+                        if friendly.eq_ignore_ascii_case(target) {
+                            return Ok(Some(dev));
+                        }
+                        if partial.is_none() && friendly.to_ascii_lowercase().contains(&target_lower) {
+                            partial = Some(dev);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(partial)
     }
 }
 impl Drop for Monitor {
@@ -392,6 +443,7 @@ pub struct Loopback {
     channels: u8,
     samples: usize,
     continuous: bool,
+    preferred_sink: Option<String>,
     unavailable: bool,
     route_pending: bool,
 }
@@ -541,6 +593,15 @@ mod tests {
 }
 impl Loopback {
     pub fn new(channels: u8, samples: usize, continuous: bool) -> Self {
+        Self::new_with_sink(channels, samples, continuous, None)
+    }
+
+    pub fn new_with_sink(
+        channels: u8,
+        samples: usize,
+        continuous: bool,
+        preferred_sink: Option<String>,
+    ) -> Self {
         Self {
             capture: None,
             monitor: None,
@@ -549,6 +610,7 @@ impl Loopback {
             channels,
             samples,
             continuous,
+            preferred_sink,
             unavailable: false,
             route_pending: false,
         }
@@ -570,7 +632,7 @@ impl Loopback {
             return Ok(());
         }
         if self.monitor.is_none() {
-            self.monitor = Some(Monitor::new()?);
+            self.monitor = Some(Monitor::new(self.preferred_sink.clone())?);
         }
         let (endpoint, id) = self.monitor.as_ref().unwrap().current()?;
         if self
