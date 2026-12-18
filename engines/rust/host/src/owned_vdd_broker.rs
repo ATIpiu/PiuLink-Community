@@ -321,9 +321,12 @@ fn event() -> io::Result<OwnedHandle> {
 pub(crate) struct OwnedDisplayPipe(OwnedHandle);
 
 impl OwnedDisplayPipe {
-    pub(crate) fn bind(id: &str, token: &OwnedHandle) -> io::Result<Self> {
+    pub(crate) fn bind(id: &str, token: &OwnedHandle, explicit_sid: Option<&str>) -> io::Result<Self> {
         let name = wide(&format!(r"\\.\pipe\PiuLinkOwnedDisplay-{id}"));
-        let sid = logon_sid(token)?;
+        let sid = match explicit_sid {
+            Some(s) => s.to_string(),
+            None => logon_sid(token)?,
+        };
         // CreateFileW also needs read-attributes access to open the client
         // handle. Use individual rights so the logon cannot create an
         // additional pipe instance or change the security descriptor.
@@ -417,13 +420,20 @@ pub(crate) fn heal_failed_mttvdd_on_startup() {
     unsafe {
         if CM_Disable_DevNode(device, CM_DISABLE_UI_NOT_OK) == CR_SUCCESS {
             std::thread::sleep(std::time::Duration::from_millis(400));
-            let _ = CM_Enable_DevNode(device, 0);
+            if CM_Enable_DevNode(device, 0) != CR_SUCCESS {
+                let mut root = 0;
+                if CM_Locate_DevNodeW(&mut root, null_mut(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS {
+                    let _ = CM_Reenumerate_DevNode(root, CM_REENUMERATE_SYNCHRONOUS);
+                }
+                let _ = CM_Enable_DevNode(device, 0);
+            }
         }
     }
 }
 
 fn needs_startup_recovery(problem: u32) -> bool {
     problem == CM_PROB_FAILED_POST_START
+        || (problem == CM_PROB_DISABLED && lease_marker_path().is_file())
 }
 
 impl Server {

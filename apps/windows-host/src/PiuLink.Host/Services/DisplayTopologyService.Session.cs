@@ -52,7 +52,7 @@ internal static partial class DisplayTopologyService
         return snapshot.TargetNames.Any(availablePhysical.Contains);
     }
 
-    internal static bool RestoreAvailablePhysicalDisplays()
+    internal static bool RestoreAvailablePhysicalDisplays(Snapshot? preferredSnapshot = null)
     {
         var (allPaths, _) = ReadTopology(AllPaths);
         var physicalGroups = allPaths
@@ -62,9 +62,24 @@ internal static partial class DisplayTopologyService
             .ToArray();
         if (physicalGroups.Length == 0) return false;
 
-        var chosen = new List<DisplayPath>(physicalGroups.Length);
+        var preferredNames = preferredSnapshot?.TargetNames
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var matchedPreferredGroups = preferredNames is { Count: > 0 }
+            ? physicalGroups.Where(group => preferredNames.Contains(group.Key)).ToArray()
+            : [];
+        var targetGroups = matchedPreferredGroups.Length > 0
+            ? matchedPreferredGroups
+            : preferredNames is { Count: > 0 }
+                // Preferred monitor(s) are currently unavailable (e.g. unplugged); light up only one
+                // fallback physical display without overwriting the user's saved Windows CCD database.
+                ? [physicalGroups.OrderByDescending(group => group.Any(path => (path.Flags & PathActive) != 0)).First()]
+                : physicalGroups;
+        var saveToDatabase = preferredNames is null or { Count: 0 } || matchedPreferredGroups.Length > 0;
+
+        var chosen = new List<DisplayPath>(targetGroups.Length);
         var usedSources = new HashSet<(Luid Adapter, uint Id)>();
-        foreach (var group in physicalGroups)
+        foreach (var group in targetGroups)
         {
             var candidates = group
                 .OrderByDescending(path => (path.Flags & PathActive) != 0)
@@ -89,15 +104,18 @@ internal static partial class DisplayTopologyService
                 var actual = ReadActive();
                 if (actual.Paths.Length > 0 && actual.Paths.Any(IsKnownPhysicalPath) && actual.Paths.All(path => !IsVirtual(path)))
                 {
-                    SetDisplayConfig((uint)actual.Paths.Length, actual.Paths, (uint)actual.Modes.Length,
-                        actual.Modes, Supplied | Apply | SaveToDatabase);
+                    if (saveToDatabase)
+                    {
+                        SetDisplayConfig((uint)actual.Paths.Length, actual.Paths, (uint)actual.Modes.Length,
+                            actual.Modes, Supplied | Apply | SaveToDatabase);
+                    }
                     return true;
                 }
             }
         }
 
         // Fallback: light up at least one physical display so the local user is never left on a black screen.
-        foreach (var group in physicalGroups)
+        foreach (var group in targetGroups.Concat(physicalGroups).DistinctBy(group => group.Key, StringComparer.OrdinalIgnoreCase))
         {
             var candidate = group.OrderByDescending(path => (path.Flags & PathActive) != 0).First();
             candidate.Flags |= PathActive;

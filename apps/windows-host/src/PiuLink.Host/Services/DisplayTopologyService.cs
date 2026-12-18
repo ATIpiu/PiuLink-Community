@@ -379,8 +379,17 @@ internal static partial class DisplayTopologyService
 
     public static bool AllSnapshotTargetsActive(Snapshot snapshot)
     {
-        var names = ReadActive().Paths.Select(path => GetTargetName(path).DevicePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return snapshot.TargetNames.All(names.Contains);
+        var active = ReadActive().Paths;
+        var names = active.Select(path => GetTargetName(path).DevicePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (!snapshot.TargetNames.All(names.Contains))
+            return false;
+        if (snapshot.Paths.Length > 0 && snapshot.Paths.All(path => !IsVirtual(path)))
+        {
+            var expected = snapshot.TargetNames.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (names.Any(name => !expected.Contains(name)))
+                return false;
+        }
+        return true;
     }
 
     // Explicit repair for a desktop that was already broken before PiuLink started.

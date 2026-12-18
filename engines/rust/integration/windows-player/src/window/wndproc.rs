@@ -343,6 +343,23 @@ unsafe fn wndproc_inner(
             }
         }
         WM_SETCURSOR if lparam as u16 == HTCLIENT as u16 => {
+            let shape = state
+                .controls
+                .remote_cursor_shape
+                .load(Ordering::Acquire);
+            if state.absolute.get()
+                && !state.view_only()
+                && state.compact.get().is_none()
+                && state.controls.focused.load(Ordering::Relaxed)
+            {
+                if shape == 14 && !state.relative_mouse.active() {
+                    if let Some(video) = state.video_bounds(window) {
+                        state.relative_mouse.capture(window, video);
+                    }
+                } else if shape != 14 && state.relative_mouse.active() {
+                    state.relative_mouse.release();
+                }
+            }
             let mut point = POINT::default();
             if GetCursorPos(&mut point) != 0
                 && ScreenToClient(window, &mut point) != 0
@@ -354,11 +371,7 @@ unsafe fn wndproc_inner(
                     SetCursor(null_mut());
                     return 1;
                 }
-                let shape = state
-                    .controls
-                    .remote_cursor_shape
-                    .load(Ordering::Acquire);
-                if shape == 13 {
+                if shape == 13 || shape == 14 {
                     SetCursor(null_mut());
                     return 1;
                 }

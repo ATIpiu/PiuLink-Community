@@ -147,6 +147,8 @@ fn spawn_companion_host_watchdog() {
     std::thread::Builder::new()
         .name("companion-host-watchdog".to_string())
         .spawn(move || {
+            // Give the service-launched user tray (--sign-in / WaitForShellAsync) time to bind 48011.
+            std::thread::sleep(Duration::from_secs(15));
             let probe_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 48011));
             loop {
                 let alive = TcpStream::connect_timeout(&probe_addr, Duration::from_millis(400)).is_ok();
@@ -217,7 +219,11 @@ pub(crate) fn run() -> Result<()> {
         if env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_none() {
             bootstrap::ensure_managed_credential(&profile)?;
         }
-        spawn_companion_host_watchdog();
+        // Never spawn PiuLink.Host.exe --silent from a SYSTEM-owned pre-login host:
+        // it would steal the single-instance pipe and block the user-session tray after sign-in.
+        if !stop_event.as_ref().is_some_and(|stop| stop.system_owned) {
+            spawn_companion_host_watchdog();
+        }
         let port = configured_installed_port(&profile);
         (
             profile,

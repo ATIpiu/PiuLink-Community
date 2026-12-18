@@ -2382,7 +2382,7 @@ public partial class MainWindow : Window
                             DisplayTopologyService.SnapshotHasPhysicalTarget(saved) &&
                             DisplayTopologyService.RestoreDesktop(saved, forceRedrive: true);
                         if (!restoredPhysical && !DisplayTopologyService.HasKnownPhysicalDisplay())
-                            restoredPhysical = DisplayTopologyService.RestoreAvailablePhysicalDisplays();
+                            restoredPhysical = DisplayTopologyService.RestoreAvailablePhysicalDisplays(_physicalDesktopSnapshot);
                         if (restoredPhysical)
                         {
                             current = DisplayTopologyService.ReadDesktopState();

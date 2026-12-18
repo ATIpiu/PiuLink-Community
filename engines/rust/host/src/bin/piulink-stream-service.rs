@@ -567,6 +567,9 @@ struct Worker {
     secure_input_helper: Option<Child>,
     prelogin_bridge: Option<Child>,
     prelogin_handoff_event: Option<OwnedHandle>,
+    prelogin_token: Option<String>,
+    prelogin_handoff_event_name: Option<String>,
+    prelogin_bridge_retry_at: Option<std::time::Instant>,
 }
 
 #[cfg(windows)]
@@ -691,7 +694,7 @@ impl Worker {
         let id = uuid::Uuid::new_v4();
         let stop_event = Self::create_stop_event(&id)?;
         // Create the first pipe instance before revealing the worker generation ID.
-        let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token);
+        let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token, None);
         let ui_token = match token_with_ui_access(&token) {
             Ok(elevated_ui) => Some(elevated_ui),
             Err(error) => {
@@ -707,9 +710,13 @@ impl Worker {
             None => Child::start(&token, &format!("--installed --service-stop {id}"))?,
         };
         // A broker bind error disables device operations for this generation.
-        let display_broker = display_pipe
-            .and_then(|pipe| pipe.serve(&child.process))
-            .ok();
+        let display_broker = match display_pipe.and_then(|pipe| pipe.serve(&child.process)) {
+            Ok(broker) => Some(broker),
+            Err(error) => {
+                eprintln!("PiuLink service: owned display pipe unavailable for session {session}: {error}");
+                None
+            }
+        };
         let secure_input_helper = Self::start_secure_input_helper(session, &id, &token, &child.process, None);
         Ok(Self {
             session,
@@ -724,6 +731,9 @@ impl Worker {
             secure_input_helper,
             prelogin_bridge: None,
             prelogin_handoff_event: None,
+            prelogin_token: None,
+            prelogin_handoff_event_name: None,
+            prelogin_bridge_retry_at: None,
         })
     }
 
@@ -735,7 +745,7 @@ impl Worker {
         let stop_event = Self::create_stop_event(&id)?;
         let handoff_event_name = format!("Global\\PiuLinkPreloginHandoff-{id}");
         let prelogin_handoff_event = Self::create_named_event(&handoff_event_name).ok();
-        let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token);
+        let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token, Some("S-1-5-18"));
         let host_exe = std::env::current_exe()?.with_file_name("piulink-stream-host.exe");
         let prelogin_token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let extra_env = [
@@ -746,17 +756,27 @@ impl Worker {
         let args = format!("--installed --service-stop {id}");
         let child = Child::start_ex(&token, &host_exe, &args, "winsta0\\Winlogon", &extra_env)
             .or_else(|_| Child::start_ex(&token, &host_exe, &args, "winsta0\\default", &extra_env))?;
-        let display_broker = display_pipe
-            .and_then(|pipe| pipe.serve(&child.process))
-            .ok();
+        let display_broker = match display_pipe.and_then(|pipe| pipe.serve(&child.process)) {
+            Ok(broker) => Some(broker),
+            Err(error) => {
+                eprintln!("PiuLink service: pre-login owned display pipe unavailable for session {session}: {error}");
+                None
+            }
+        };
         let secure_input_helper =
             Self::start_secure_input_helper(session, &id, &token, &child.process, Some("S-1-5-18"));
+        let handoff_name_opt = prelogin_handoff_event.as_ref().map(|_| handoff_event_name.clone());
         let prelogin_bridge = Self::start_prelogin_bridge(
             &token,
             &local_app_data,
             &prelogin_token,
-            prelogin_handoff_event.as_ref().map(|_| handoff_event_name.as_str()),
+            handoff_name_opt.as_deref(),
         );
+        let prelogin_bridge_retry_at = if prelogin_bridge.is_none() {
+            Some(std::time::Instant::now() + Duration::from_secs(3))
+        } else {
+            None
+        };
         Ok(Self {
             session,
             token,
@@ -770,6 +790,9 @@ impl Worker {
             secure_input_helper,
             prelogin_bridge,
             prelogin_handoff_event,
+            prelogin_token: Some(prelogin_token),
+            prelogin_handoff_event_name: handoff_name_opt,
+            prelogin_bridge_retry_at,
         })
     }
 
@@ -893,17 +916,29 @@ impl Worker {
         // Signal the pre-login WAN invite bridge to release TCP 48011 and stop polling
         // rendezvous for new offers, while keeping any active P2P tunnel alive across
         // the Winlogon -> user desktop sign-in transition so live streams do not freeze.
-        if let Some(handoff) = self.prelogin_handoff_event.as_ref() {
-            unsafe { SetEvent(handoff.as_raw_handle()) };
-            if let Some(bridge) = self.prelogin_bridge.as_ref() {
-                if unsafe { WaitForSingleObject(bridge.process.as_raw_handle(), 1500) } == WAIT_OBJECT_0 {
-                    drop(self.prelogin_bridge.take());
+        if self.prelogin_bridge.is_some() {
+            if let Some(handoff) = self.prelogin_handoff_event.as_ref() {
+                unsafe { SetEvent(handoff.as_raw_handle()) };
+                if let Some(bridge) = self.prelogin_bridge.as_ref() {
+                    if unsafe { WaitForSingleObject(bridge.process.as_raw_handle(), 1500) }
+                        != WAIT_OBJECT_0
+                    {
+                        eprintln!(
+                            "PiuLink service: pre-login bridge did not exit within 1500ms on handoff; terminating"
+                        );
+                    }
                 }
             }
-        } else {
             drop(self.prelogin_bridge.take());
         }
-        let _ = Self::launch_tray_with_token(&user_token);
+        self.prelogin_bridge_retry_at = None;
+        if let Err(error) = Self::launch_tray_with_token(&user_token) {
+            eprintln!(
+                "PiuLink service: launch_tray_with_token(session={}) failed during prelogin adoption: {error:#}",
+                self.session
+            );
+            return SignIn::Unchanged;
+        }
         self.user_signed_in = true;
         SignIn::Adopted
     }
@@ -913,7 +948,35 @@ impl Worker {
             unsafe { WaitForSingleObject(bridge.process.as_raw_handle(), 0) != WAIT_TIMEOUT }
         });
         if exited {
+            eprintln!("PiuLink service: pre-login bridge exited unexpectedly; scheduling restart");
             drop(self.prelogin_bridge.take());
+            self.prelogin_bridge_retry_at =
+                Some(std::time::Instant::now() + Duration::from_secs(3));
+        }
+        if self.prelogin
+            && !self.user_signed_in
+            && self.prelogin_bridge.is_none()
+            && self
+                .prelogin_bridge_retry_at
+                .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            if let (Some(local_app_data), Some(prelogin_token)) = (
+                self.prelogin_local_app_data.as_deref(),
+                self.prelogin_token.as_deref(),
+            ) {
+                let restarted = Self::start_prelogin_bridge(
+                    &self.token,
+                    local_app_data,
+                    prelogin_token,
+                    self.prelogin_handoff_event_name.as_deref(),
+                );
+                self.prelogin_bridge_retry_at = if restarted.is_none() {
+                    Some(std::time::Instant::now() + Duration::from_secs(5))
+                } else {
+                    None
+                };
+                self.prelogin_bridge = restarted;
+            }
         }
     }
 }

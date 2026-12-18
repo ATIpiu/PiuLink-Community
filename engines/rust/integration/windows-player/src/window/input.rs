@@ -229,7 +229,7 @@ impl State {
     }
 
     pub(super) unsafe fn move_mouse(&self, window: HWND, (x, y): (i32, i32)) {
-        if self.absolute.get() {
+        if self.absolute.get() && !self.relative_mouse.active() {
             if let Some(ratio) = self.video_bounds(window) {
                 if x >= ratio.left && x < ratio.right && y >= ratio.top && y < ratio.bottom {
                     self.enqueue(Input::Position {

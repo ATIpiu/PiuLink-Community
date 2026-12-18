@@ -415,10 +415,16 @@ internal static class DisplayRecoveryJournal
                 entry = RestoreMicrophone(entry);
                 if (!desktopRecovered) {
                     Save(entry with { Phase = "Restoring" });
+                    if (entry.Desktop.TargetNames.Length > 0 && !DisplayTopologyService.SnapshotHasPhysicalTarget(entry.Desktop)) {
+                        for (var wakeAttempt = 0; wakeAttempt < 10; wakeAttempt++) {
+                            await Task.Delay(250);
+                            if (DisplayTopologyService.SnapshotHasPhysicalTarget(entry.Desktop)) break;
+                        }
+                    }
                     var needsPhysicalFallback = !DisplayTopologyService.SnapshotHasPhysicalTarget(entry.Desktop) &&
                         DisplayTopologyService.HasAvailablePhysicalDisplay();
                     if (needsPhysicalFallback) {
-                        topologyRestored = DisplayTopologyService.RestoreAvailablePhysicalDisplays();
+                        topologyRestored = DisplayTopologyService.RestoreAvailablePhysicalDisplays(entry.Desktop);
                         if (!topologyRestored) throw new IOException("Windows did not verify the recovered physical desktop.");
                     } else {
                         // Always reconcile the saved desktop snapshot (including non-exclusive sessions where
@@ -428,7 +434,7 @@ internal static class DisplayRecoveryJournal
                         if (!topologyRestored && !DisplayTopologyService.HasKnownPhysicalDisplay() &&
                             DisplayTopologyService.HasAvailablePhysicalDisplay())
                         {
-                            topologyRestored = DisplayTopologyService.RestoreAvailablePhysicalDisplays();
+                            topologyRestored = DisplayTopologyService.RestoreAvailablePhysicalDisplays(entry.Desktop);
                         }
                         if (!topologyRestored) throw new IOException("Windows did not verify the recovered desktop.");
                     }
@@ -518,10 +524,10 @@ internal static class DisplayRecoveryJournal
                         {
                             var emergencyRecovered = DisplayTopologyService.SnapshotHasPhysicalTarget(entry.Desktop)
                                 ? DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: needsPhysicalEmergency || entry.RequiresDesktopRedrive())
-                                : DisplayTopologyService.RestoreAvailablePhysicalDisplays();
+                                : DisplayTopologyService.RestoreAvailablePhysicalDisplays(entry.Desktop);
                             if (!emergencyRecovered && !DisplayTopologyService.HasKnownPhysicalDisplay() &&
                                 DisplayTopologyService.HasAvailablePhysicalDisplay())
-                                emergencyRecovered = DisplayTopologyService.RestoreAvailablePhysicalDisplays();
+                                emergencyRecovered = DisplayTopologyService.RestoreAvailablePhysicalDisplays(entry.Desktop);
                             if (emergencyRecovered)
                             {
                                 Save(entry with { Phase = "AwaitingEngine", Fault = $"Desktop recovered after error: {error.Message}" });
