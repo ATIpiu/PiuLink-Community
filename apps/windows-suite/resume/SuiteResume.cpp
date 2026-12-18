@@ -7,6 +7,7 @@
 #include <exdisp.h>
 #include <wrl/client.h>
 #include <comdef.h>
+#include <map>
 #include <string>
 #include <vector>
 #include <BootstrapperApplicationTypes.h>
@@ -125,6 +126,13 @@ void PlanInstallFolder(const Role& role, BOOL& cancel) {
     if (FAILED(engine->SetVariableString(L"InstallFolder", root.c_str(), FALSE))) CancelInvalidLocation(cancel);
 }
 UpgradePlan upgradePlan;
+std::map<std::wstring, int> cacheAcquireRetries;
+
+bool IsTransientCacheLockError(HRESULT hr) {
+    return hr == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) ||
+           hr == HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION) ||
+           hr == HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
+}
 
 void RemoveOwnedStartup() {
     HKEY key;
@@ -373,6 +381,33 @@ HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID
                 }
             } catch (const std::bad_alloc&) { plan.fCancel = TRUE; }
         }
+    } else if (message == BA_FUNCTIONS_MESSAGE_ONCACHEBEGIN) {
+        cacheAcquireRetries.clear();
+        return S_OK;
+    } else if (message == BA_FUNCTIONS_MESSAGE_ONCACHEACQUIRECOMPLETE) {
+        const auto& acquire = *static_cast<const BA_ONCACHEACQUIRECOMPLETE_ARGS*>(args);
+        auto& result = *static_cast<BA_ONCACHEACQUIRECOMPLETE_RESULTS*>(results);
+        std::wstring key = acquire.wzPackageOrContainerId ? acquire.wzPackageOrContainerId : L"";
+        key.push_back(L'|');
+        if (acquire.wzPayloadId) key.append(acquire.wzPayloadId);
+        if (SUCCEEDED(acquire.hrStatus)) {
+            cacheAcquireRetries.erase(key);
+            return S_OK;
+        }
+        if (IsTransientCacheLockError(acquire.hrStatus)) {
+            int& attempts = cacheAcquireRetries[key];
+            if (attempts < 15) {
+                ++attempts;
+                wchar_t msg[256];
+                swprintf_s(msg, L"PiuLink suite cache retry %d/15 for %s (0x%08lx; waiting for file lock/AV scan to clear).",
+                           attempts, key.c_str(), static_cast<unsigned long>(acquire.hrStatus));
+                engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, msg);
+                Sleep(2000);
+                result.action = BOOTSTRAPPER_CACHEACQUIRECOMPLETE_ACTION_RETRY;
+                return S_OK;
+            }
+        }
+        return E_NOTIMPL;
     } else if (message == BA_FUNCTIONS_MESSAGE_ONEXECUTEPACKAGEBEGIN) {
         const auto& pkg = *static_cast<const BA_ONEXECUTEPACKAGEBEGIN_ARGS*>(args);
         if (pkg.fExecute && !wcscmp(pkg.wzPackageId, L"Host"))
