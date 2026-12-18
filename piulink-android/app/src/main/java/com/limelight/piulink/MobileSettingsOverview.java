@@ -83,6 +83,7 @@ public final class MobileSettingsOverview extends LinearLayout {
     private final TextView bitrateSliderValue;
     private final Button[] quickResChips = new Button[QUICK_RES_VALUES.length];
     private final Button[] quickFpsChips = new Button[QUICK_FPS_VALUES.length];
+    private Button customFpsChip;
     private final LinearLayout resWrap;
     private final TextView resLabel;
     private final HorizontalScrollView resScroll;
@@ -249,6 +250,9 @@ public final class MobileSettingsOverview extends LinearLayout {
             quickFpsChips[i] = chip;
         }
         fpsWrap.addView(fpsTrack, new LayoutParams(-2, -2));
+        customFpsChip = createSegmentButton(activity.getString(R.string.settings_custom_fps));
+        customFpsChip.setOnClickListener(v -> showCustomFpsDialog());
+        fpsTrack.addView(customFpsChip, new LayoutParams(-2, -2));
         studioCard.addView(fpsWrap, new LayoutParams(-1, -2));
         addDivider(studioCard);
 
@@ -534,8 +538,15 @@ public final class MobileSettingsOverview extends LinearLayout {
             styleSegmentState(quickResChips[i], active);
         }
         String currentFps = Integer.toString(prefs.fps);
+        boolean presetFps = false;
         for (int i = 0; i < QUICK_FPS_VALUES.length; i++) {
-            styleSegmentState(quickFpsChips[i], QUICK_FPS_VALUES[i].equals(currentFps));
+            boolean active = QUICK_FPS_VALUES[i].equals(currentFps);
+            styleSegmentState(quickFpsChips[i], active);
+            if (active) presetFps = true;
+        }
+        if (customFpsChip != null) {
+            styleSegmentState(customFpsChip, !presetFps);
+            customFpsChip.setText(presetFps ? activity.getString(R.string.settings_custom_fps) : currentFps);
         }
 
         styleSegmentState(touchTrackpadBtn, prefs.touchscreenTrackpad);
@@ -944,6 +955,46 @@ public final class MobileSettingsOverview extends LinearLayout {
         LayoutParams trackLp = new LayoutParams(-2, -2);
         trackLp.topMargin = stacked ? dp(6) : 0;
         trackView.setLayoutParams(trackLp);
+    }
+
+    private void showCustomFpsDialog() {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
+        PreferenceConfiguration current = PreferenceConfiguration.readPreferences(activity);
+        android.widget.EditText input = new android.widget.EditText(activity);
+        input.setSingleLine(true);
+        input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        input.setFilters(new android.text.InputFilter[]{
+                new android.text.InputFilter.LengthFilter(3)});
+        input.setHint(R.string.settings_custom_fps_hint);
+        input.setText(Integer.toString(current.fps));
+        input.setSelection(input.getText().length());
+        android.widget.FrameLayout wrapper = new android.widget.FrameLayout(activity);
+        int padH = dp(20);
+        wrapper.setPadding(padH, dp(8), padH, 0);
+        wrapper.addView(input, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT));
+        com.limelight.utils.TouchDialog builder = new com.limelight.utils.TouchDialog(activity)
+                .setTitle(R.string.settings_custom_fps_title);
+        builder.setView(wrapper);
+        builder.setNegativeButton(android.R.string.cancel, null);
+        builder.setPositiveButton(android.R.string.ok, (dialog, which) -> {
+            int fps;
+            try {
+                fps = Integer.parseInt(input.getText().toString().trim());
+            } catch (NumberFormatException e) {
+                fps = -1;
+            }
+            if (fps < 15 || fps > 240) {
+                android.widget.Toast.makeText(activity, R.string.settings_custom_fps_invalid,
+                        android.widget.Toast.LENGTH_SHORT).show();
+                return;
+            }
+            prefs.edit().putString("list_fps", Integer.toString(fps)).apply();
+            PreferenceConfiguration.noteDisplaySettingsChanged(activity);
+            refresh(true);
+        });
+        builder.show();
     }
 
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }

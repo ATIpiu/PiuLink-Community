@@ -185,6 +185,21 @@ public final class VirtualWheelView extends View {
         knobStrokePaint.setColor(engaged ? Color.WHITE : 0xAAFFFFFF);
         canvas.drawCircle(cx + knobOffsetX, cy + knobOffsetY, knobRadius, knobFillPaint);
         canvas.drawCircle(cx + knobOffsetX, cy + knobOffsetY, knobRadius, knobStrokePaint);
+
+        String centerLabel = item.label;
+        if (centerLabel != null && !centerLabel.trim().isEmpty()) {
+            float nameSize = Math.max(dp(9f), Math.min(dp(14f), radius * 0.17f));
+            textPaint.setTextSize(nameSize);
+            float maxWidth = radius * 0.95f;
+            float measured = textPaint.measureText(centerLabel);
+            if (measured > maxWidth && measured > 0f) {
+                textPaint.setTextSize(Math.max(dp(7f), nameSize * maxWidth / measured));
+            }
+            textPaint.setColor(0xEEFFFFFF);
+            Paint.FontMetrics nameFm = textPaint.getFontMetrics();
+            float nameBaseline = cy - (nameFm.ascent + nameFm.descent) * 0.5f;
+            canvas.drawText(centerLabel, cx, nameBaseline, textPaint);
+        }
     }
 
     private void drawLabel(Canvas canvas, String text, float x, float y, boolean active) {

@@ -37,6 +37,22 @@ public class StreamViewportTest {
         assertEquals(2f,v.scale,0); assertEquals(x,v.x,0); assertEquals(y,v.y,0);
     }
 
+    @Test public void keepKeyboardZoomPreservesScaleAndPanWhileKeyboardOpen() {
+        StreamViewport v = new StreamViewport();
+        v.setKeepKeyboardZoom(true);
+        v.layout(1200,800,0,0,1200,800,false);
+        v.pinch(2f,300,600);
+        float x = v.x, y = v.y;
+        v.layout(1200,800,0,0,1200,400,true);
+        assertEquals(2f,v.scale,0.001f);
+        v.position(.5f,.92f,true);
+        assertEquals(2f,v.scale,0.001f);
+        v.layout(1200,800,0,0,1200,800,false);
+        assertEquals(2f,v.scale,0.001f);
+        assertEquals(x,v.x,0.001f);
+        assertEquals(y,v.y,0.001f);
+    }
+
     @Test public void zoomStaysAtFingersThenFollowsPointerAtEachEdge() {
         StreamViewport v = new StreamViewport();
         v.layout(1000,600,0,-100,1000,700,false);

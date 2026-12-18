@@ -5,14 +5,39 @@
     <string name="vk_toolbar_add">+ 添加</string>
     <string name="vk_toolbar_bigger">放大</string>
     <string name="vk_toolbar_smaller">缩小</string>
+    <string name="vk_toolbar_rename">改名</string>
+    <string name="vk_toolbar_config">配置轮盘</string>
     <string name="vk_toolbar_opacity">透明 %d%%</string>
     <string name="vk_toolbar_delete">删除</string>
     <string name="vk_toolbar_reset">重置</string>
     <string name="vk_toolbar_done">完成</string>
-    <string name="vk_edit_hint">拖动可移动位置 · 点击按键可调整大小或删除</string>
+    <string name="vk_edit_hint">拖动可移动位置 · 选中按键后可改名、缩放、配置或删除</string>
     <string name="vk_add_category_title">添加虚拟按键</string>
     <string name="vk_reset_confirm_title">重置虚拟按键？</string>
     <string name="vk_reset_confirm_message">确定恢复默认的 WASD 轮盘与常用键位布局吗？</string>
     <string name="vk_reset_confirm_positive">重置</string>
     <string name="vk_select_key_first">请先点击选中一个虚拟按键</string>
+    <string name="vk_rename_title">重命名虚拟按键</string>
+    <string name="vk_rename_hint">输入自定义名称</string>
+    <string name="vk_wheel_default_label">轮盘</string>
+    <string name="vk_config_wheel_title">配置自定义轮盘</string>
+    <string name="vk_config_choose_key">设置按键 / 组合键</string>
+    <string name="vk_config_single_key">设置单键</string>
+    <string name="vk_config_combo_key">设置组合键</string>
+    <string name="vk_config_rename">修改名称</string>
+    <string name="vk_config_clear">清空该方向</string>
+    <string name="vk_config_not_set">未设置</string>
+    <string name="vk_config_key_title">选择按键</string>
+    <string name="vk_config_name_title">显示名称</string>
+    <string name="vk_config_hold_release">松手后释放</string>
+    <string-array name="vk_direction_names">
+        <item>上</item>
+        <item>右上</item>
+        <item>右</item>
+        <item>右下</item>
+        <item>下</item>
+        <item>左下</item>
+        <item>左</item>
+        <item>左上</item>
+    </string-array>
 </resources>

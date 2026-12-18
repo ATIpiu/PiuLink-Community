@@ -9,6 +9,10 @@
     <string name="settings_quick_smart_display">智能超级屏</string>
     <string name="settings_quick_resolution">分辨率</string>
     <string name="settings_quick_fps">帧率</string>
+    <string name="settings_custom_fps">自定义</string>
+    <string name="settings_custom_fps_title">自定义帧率</string>
+    <string name="settings_custom_fps_hint">输入 15–240 之间的帧率</string>
+    <string name="settings_custom_fps_invalid">请输入 15 到 240 之间的帧率</string>
     <string name="settings_quick_theme_dark">深色</string>
     <string name="settings_quick_theme_light">浅色</string>
     <string name="settings_quick_host_audio">电脑同时发声</string>
@@ -40,6 +44,7 @@
     <string name="stream_section_display_options">显示与桌面</string>
     <string name="stream_section_pointer_touch">指针与触控</string>
     <string name="stream_section_keyboard">键盘与剪贴板</string>
+    <string name="stream_keep_keyboard_zoom">打开键盘时保持当前缩放</string>
     <string name="stream_section_shortcuts">虚拟按键与快捷栏</string>
     <string name="stream_section_voice">语音输入</string>
     <string name="stream_section_network">网络与监控</string>

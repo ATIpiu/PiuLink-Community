@@ -7,9 +7,12 @@ import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
+
+import com.limelight.R;
 
 /**
  * Single virtual key / mouse button / mouse scroll view with multi-touch pointer isolation,
@@ -23,6 +26,8 @@ public final class VirtualKeyButtonView extends View {
 
     private final VirtualKeyItem item;
     private final VirtualKeyInputDispatcher dispatcher;
+    private final VirtualScrollGesture scrollGesture = new VirtualScrollGesture();
+    private final Drawable scrollPadIcon;
 
     private boolean editMode;
     private boolean selected;
@@ -31,6 +36,7 @@ public final class VirtualKeyButtonView extends View {
     private int activePointerId = MotionEvent.INVALID_POINTER_ID;
     private boolean pressed;
     private boolean latched;
+    private float lastScrollY;
 
     private int dragPointerId = MotionEvent.INVALID_POINTER_ID;
     private float dragStartRawX;
@@ -49,6 +55,8 @@ public final class VirtualKeyButtonView extends View {
         super(context);
         this.item = item;
         this.dispatcher = dispatcher;
+        this.scrollPadIcon = VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)
+                ? context.getDrawable(R.drawable.ic_vk_scroll_pad) : null;
         setFocusable(false);
         setClickable(false);
 
@@ -102,6 +110,7 @@ public final class VirtualKeyButtonView extends View {
         pressed = false;
         latched = false;
         activePointerId = MotionEvent.INVALID_POINTER_ID;
+        scrollGesture.reset();
         invalidate();
     }
 
@@ -133,15 +142,57 @@ public final class VirtualKeyButtonView extends View {
             canvas.drawCircle(w * 0.5f, h - dp(8f), dp(2.2f), dotPaint);
         }
 
+        if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type) && scrollPadIcon != null) {
+            drawScrollPadContent(canvas, w, h, active);
+            return;
+        }
+
         String text = item.label;
         float baseSize = text.length() <= 2 ? Math.min(w, h) * 0.34f
                 : text.length() <= 4 ? Math.min(w, h) * 0.24f
                 : Math.min(w, h) * 0.19f;
-        textPaint.setTextSize(Math.max(dp(10f), Math.min(dp(18f), baseSize)));
+        float textSize = Math.max(dp(10f), Math.min(dp(18f), baseSize));
+        textPaint.setTextSize(textSize);
+        float maxTextWidth = w * 0.82f;
+        float measured = textPaint.measureText(text);
+        if (measured > maxTextWidth && measured > 0f) {
+            textSize = Math.max(dp(7f), textSize * maxTextWidth / measured);
+            textPaint.setTextSize(textSize);
+        }
         textPaint.setColor(active ? Color.WHITE : 0xEEF0F4FA);
         Paint.FontMetrics fm = textPaint.getFontMetrics();
         float baseline = h * 0.5f - (fm.ascent + fm.descent) * 0.5f;
         canvas.drawText(text, w * 0.5f, baseline, textPaint);
+    }
+
+    private void drawScrollPadContent(Canvas canvas, float w, float h, boolean active) {
+        String label = item.label != null ? item.label.trim() : "";
+        boolean defaultWheelWord = label.equals("滚轮") || label.equals("滾輪")
+                || label.equalsIgnoreCase("Wheel");
+        boolean hasLabel = !label.isEmpty() && !defaultWheelWord;
+        float minDim = Math.min(w, h);
+        float iconSize = minDim * (hasLabel ? 0.50f : 0.62f);
+        float iconCenterY = h * (hasLabel ? 0.42f : 0.5f);
+        float left = (w - iconSize) * 0.5f;
+        float top = iconCenterY - iconSize * 0.5f;
+        scrollPadIcon.setBounds(Math.round(left), Math.round(top),
+                Math.round(left + iconSize), Math.round(top + iconSize));
+        scrollPadIcon.setAlpha(active ? 255 : 235);
+        scrollPadIcon.draw(canvas);
+
+        if (hasLabel) {
+            float textSize = Math.max(dp(8f), Math.min(dp(11f), minDim * 0.16f));
+            textPaint.setTextSize(textSize);
+            float maxWidth = w * 0.78f;
+            float measured = textPaint.measureText(label);
+            if (measured > maxWidth && measured > 0f) {
+                textPaint.setTextSize(Math.max(dp(6f), textSize * maxWidth / measured));
+            }
+            textPaint.setColor(active ? Color.WHITE : 0xEEF0F4FA);
+            Paint.FontMetrics fm = textPaint.getFontMetrics();
+            float baseline = h * 0.83f - (fm.ascent + fm.descent) * 0.5f;
+            canvas.drawText(label, w * 0.5f, baseline, textPaint);
+        }
     }
 
     @Override
@@ -222,6 +273,10 @@ public final class VirtualKeyButtonView extends View {
                 if (VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
                     pressed = true;
                     dispatcher.sendMouseScroll(item.scrollDelta);
+                } else if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
+                    pressed = true;
+                    scrollGesture.reset();
+                    lastScrollY = event.getY(index);
                 } else if (item.toggle) {
                     latched = !latched;
                     pressed = true;
@@ -241,7 +296,9 @@ public final class VirtualKeyButtonView extends View {
                     return false;
                 }
                 activePointerId = MotionEvent.INVALID_POINTER_ID;
-                if (!item.toggle && pressed && !VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
+                if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
+                    scrollGesture.reset();
+                } else if (!item.toggle && pressed && !VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
                     sendAction(false);
                 }
                 pressed = false;
@@ -254,15 +311,34 @@ public final class VirtualKeyButtonView extends View {
                     return false;
                 }
                 activePointerId = MotionEvent.INVALID_POINTER_ID;
-                if (!item.toggle && pressed && !VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
+                if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
+                    scrollGesture.reset();
+                } else if (!item.toggle && pressed && !VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
                     sendAction(false);
                 }
                 pressed = false;
                 invalidate();
                 return true;
 
-            case MotionEvent.ACTION_MOVE:
-                return activePointerId != MotionEvent.INVALID_POINTER_ID;
+            case MotionEvent.ACTION_MOVE: {
+                if (activePointerId == MotionEvent.INVALID_POINTER_ID) {
+                    return false;
+                }
+                if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
+                    int index = event.findPointerIndex(activePointerId);
+                    if (index < 0) {
+                        return false;
+                    }
+                    float y = event.getY(index);
+                    float dy = y - lastScrollY;
+                    lastScrollY = y;
+                    byte clicks = scrollGesture.consume(dy, dp(VirtualScrollGesture.DEFAULT_STEP_DP));
+                    if (clicks != 0) {
+                        dispatcher.sendMouseScroll(clicks);
+                    }
+                }
+                return true;
+            }
 
             default:
                 return false;

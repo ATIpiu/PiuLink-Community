@@ -9,7 +9,35 @@ public final class VirtualKeyDirection {
     public static final float DEADZONE_RATIO = 0.22f;
     public static final float AXIS_THRESHOLD = 0.3827f;
 
+    public static final int DIRECTION_NONE = -1;
+    public static final int DIRECTION_UP = 0;
+    public static final int DIRECTION_UP_RIGHT = 1;
+    public static final int DIRECTION_RIGHT = 2;
+    public static final int DIRECTION_DOWN_RIGHT = 3;
+    public static final int DIRECTION_DOWN = 4;
+    public static final int DIRECTION_DOWN_LEFT = 5;
+    public static final int DIRECTION_LEFT = 6;
+    public static final int DIRECTION_UP_LEFT = 7;
+
     private VirtualKeyDirection() {}
+
+    /**
+     * Classifies a touch offset into one of 8 equal 45-degree sectors (clockwise from up),
+     * or {@link #DIRECTION_NONE} inside the center deadzone.
+     */
+    public static int computeSector(float dx, float dy, float radius) {
+        if (radius <= 0f) {
+            return DIRECTION_NONE;
+        }
+        double dist = Math.hypot(dx, dy);
+        if (dist < radius * DEADZONE_RATIO || dist == 0.0) {
+            return DIRECTION_NONE;
+        }
+        double angle = Math.toDegrees(Math.atan2(dy, dx));
+        int sector = (int) Math.round(angle / 45.0);
+        sector = ((sector % 8) + 8) % 8; // 0 = right, 1 = down-right, ... 6 = up, 7 = up-right
+        return (sector + 2) % 8; // 0 = up, 1 = up-right, ... 4 = down, ... 7 = up-left
+    }
 
     public static final class State {
         public static final State NONE = new State(false, false, false, false);

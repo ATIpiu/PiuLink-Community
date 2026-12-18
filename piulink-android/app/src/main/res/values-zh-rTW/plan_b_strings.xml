@@ -9,6 +9,10 @@
     <string name="settings_quick_smart_display">智慧超級螢幕</string>
     <string name="settings_quick_resolution">解析度</string>
     <string name="settings_quick_fps">幀率</string>
+    <string name="settings_custom_fps">自訂</string>
+    <string name="settings_custom_fps_title">自訂幀率</string>
+    <string name="settings_custom_fps_hint">輸入 15–240 之間的幀率</string>
+    <string name="settings_custom_fps_invalid">請輸入 15 到 240 之間的幀率</string>
     <string name="settings_quick_theme_dark">深色</string>
     <string name="settings_quick_theme_light">淺色</string>
     <string name="settings_quick_host_audio">電腦同時發聲</string>
@@ -40,6 +44,7 @@
     <string name="stream_section_display_options">顯示與桌面</string>
     <string name="stream_section_pointer_touch">指標與觸控</string>
     <string name="stream_section_keyboard">鍵盤與剪貼簿</string>
+    <string name="stream_keep_keyboard_zoom">開啟鍵盤時保持目前縮放</string>
     <string name="stream_section_shortcuts">虛擬按鍵與快捷列</string>
     <string name="stream_section_voice">語音輸入</string>
     <string name="stream_section_network">網路與監控</string>

@@ -183,7 +183,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private boolean cursorVisible = false;
     private boolean touchCursorAck, touchCursorActive, touchPointerKnown;
     private float touchPointerX = .5f, touchPointerY = .5f;
+    private static final int SHAPE_SCROLL = 14;
+    private static final int SHAPE_SCROLL_UP = 15;
+    private static final int SHAPE_SCROLL_DOWN = 16;
     private int hostCursorShape = 0;
+    private int touchCursorShape = -1;
+    private boolean scrollCursorActive;
+    private float scrollAnchorX = Float.NaN;
+    private float scrollAnchorY = Float.NaN;
     private android.widget.ImageView touchCursor;
     private final Handler cursorHandler = new Handler(Looper.getMainLooper());
     private int cursorUpdateGeneration;
@@ -349,6 +356,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         // A resolution change can arrive through both Host confirmation and first rendered frame.
         autoBitrateHandler.removeCallbacks(restoreInviteBitrate);
         autoBitrateHandler.postDelayed(restoreInviteBitrate, 250);
+    }
+
+    private void updateAutoBitrateForVideoMode(int width, int height, int fps) {
+        if (autoBitrateSession == null || conn == null || !connected || !conn.supportsPiuLinkControl() ||
+                width <= 0 || height <= 0 || fps <= 0 || manualStreamBitrateKbps > 0) return;
+        int target = autoBitrateSession.reconfigureVideoMode(width, height, fps);
+        if (target > 0 && conn.setLiveBitrate(target)) {
+            lastRequestedNetworkBitrate = target;
+            LimeLog.info("Auto bitrate updated for video mode " + width + "x" + height + "@" + fps +
+                    ": target " + target + " Kbps");
+        }
     }
     private long streamConnectedAtMs;
     private boolean videoStallReported;
@@ -569,6 +587,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         streamView = findViewById(R.id.surfaceView);
         touchCursor = findViewById(R.id.touchpadLocalCursor);
         layoutPrefs = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
+        viewport.setKeepKeyboardZoom(layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false));
         applyCursorSize(StreamLayout.CURSOR_SIZE.read(layoutPrefs));
         streamView.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,oright,ob) -> drawTouchPointer());
         streamView.setOnGenericMotionListener(this);
@@ -3019,6 +3038,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 streamView.setDesiredAspectRatio(width / (double)height);
             }
             onLiveCaptureChanged(lastCaptureWidth, lastCaptureHeight);
+            updateAutoBitrateForVideoMode(width, height, prefConfig.fps);
             scheduleInviteBitrateRestore();
         });
     }
@@ -3037,9 +3057,73 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 viewport.isZoomed() || (touchCursorAck && !touchPointerKnown));
     }
 
+    private void onLocalMouseButton(byte button) {
+        if (button == MouseButtonPacket.BUTTON_MIDDLE) {
+            setScrollCursorActive(!scrollCursorActive);
+        } else if (button == MouseButtonPacket.BUTTON_LEFT || button == MouseButtonPacket.BUTTON_RIGHT) {
+            setScrollCursorActive(false);
+        }
+    }
+
+    private void setScrollCursorActive(boolean active) {
+        if (scrollCursorActive == active) return;
+        scrollCursorActive = active;
+        if (active && touchPointerKnown) {
+            scrollAnchorX = touchPointerX;
+            scrollAnchorY = touchPointerY;
+        } else {
+            scrollAnchorX = Float.NaN;
+            scrollAnchorY = Float.NaN;
+        }
+        refreshTouchCursorImage();
+    }
+
+    private int displayedCursorShape() {
+        if (!scrollCursorActive) return hostCursorShape;
+        if (!touchPointerKnown || Float.isNaN(scrollAnchorX) || Float.isNaN(scrollAnchorY)) {
+            return SHAPE_SCROLL;
+        }
+        float dy = touchPointerY - scrollAnchorY;
+        float threshold = 0.015f;
+        if (dy < -threshold) return SHAPE_SCROLL_UP;
+        if (dy > threshold) return SHAPE_SCROLL_DOWN;
+        return SHAPE_SCROLL;
+    }
+
+    private void refreshTouchCursorImage() {
+        if (touchCursor == null) return;
+        int shape = displayedCursorShape();
+        if (shape != touchCursorShape) {
+            touchCursorShape = shape;
+            if (shape == 0) {
+                touchCursor.setImageResource(R.drawable.ic_touchpad_pointer);
+            } else if (shape == 13) {
+                touchCursor.setVisibility(View.GONE);
+                return;
+            } else {
+                touchCursor.setImageDrawable(createTouchCursorDrawable(shape));
+            }
+            touchCursor.invalidate();
+        }
+        if (shape == 13) {
+            touchCursor.setVisibility(View.GONE);
+            return;
+        }
+        if (touchCursorActive && touchPointerKnown) {
+            drawTouchPointer();
+        }
+    }
+
+    private void updateScrollCursorShape() {
+        if (scrollCursorActive && touchCursor != null && displayedCursorShape() != touchCursorShape) {
+            refreshTouchCursorImage();
+        }
+    }
+
     private void drawTouchPointer() {
         if (touchCursor == null || !touchCursorActive || !touchPointerKnown) return;
-        if (hostCursorShape == 13) {
+        int shape = displayedCursorShape();
+        if (shape == 13) {
             touchCursor.setVisibility(View.GONE);
             return;
         }
@@ -3047,11 +3131,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         float py = streamView.getY() + streamView.getHeight() * streamView.getScaleY() * touchPointerY;
         float sx = touchCursor.getScaleX();
         float sy = touchCursor.getScaleY();
-        if (hostCursorShape == 2) {
+        if (shape == 2) {
             // Align the pointing-hand fingertip (8.5, 2.0 on 24x24 canvas) with the pointer hotspot.
             px -= (touchCursor.getWidth() * sx) * (8.5f / 24f);
             py -= (touchCursor.getHeight() * sy) * (2.0f / 24f);
-        } else if (hostCursorShape != 0) {
+        } else if (shape != 0) {
             px -= (touchCursor.getWidth() * sx) * 0.5f;
             py -= (touchCursor.getHeight() * sy) * 0.5f;
         }
@@ -3068,20 +3152,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (inputCaptureProvider != null) {
             inputCaptureProvider.setCursorShape(shape);
         }
-        if (touchCursor != null) {
-            if (shape == 0) {
-                touchCursor.setImageResource(R.drawable.ic_touchpad_pointer);
-            } else if (shape == 13) {
-                touchCursor.setVisibility(View.GONE);
-                return;
-            } else {
-                touchCursor.setImageDrawable(createTouchCursorDrawable(shape));
-            }
-            touchCursor.invalidate();
-            if (touchCursorActive && touchPointerKnown) {
-                drawTouchPointer();
-            }
-        }
+        refreshTouchCursorImage();
     }
 
     private android.graphics.drawable.Drawable createTouchCursorDrawable(final int shape) {
@@ -3217,6 +3288,59 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 drawFilledAndStroked(c, path);
             }
 
+            private void drawScrollCursor(android.graphics.Canvas c) {
+                path.reset();
+                path.moveTo(12f, 2.4f);
+                path.lineTo(17.2f, 8.8f);
+                path.lineTo(14.0f, 8.8f);
+                path.lineTo(14.0f, 9.8f);
+                path.lineTo(10.0f, 9.8f);
+                path.lineTo(10.0f, 8.8f);
+                path.lineTo(6.8f, 8.8f);
+                path.close();
+                drawFilledAndStroked(c, path);
+
+                path.reset();
+                path.moveTo(12f, 21.6f);
+                path.lineTo(6.8f, 15.2f);
+                path.lineTo(10.0f, 15.2f);
+                path.lineTo(10.0f, 14.2f);
+                path.lineTo(14.0f, 14.2f);
+                path.lineTo(14.0f, 15.2f);
+                path.lineTo(17.2f, 15.2f);
+                path.close();
+                drawFilledAndStroked(c, path);
+
+                c.drawCircle(12f, 12f, 2.2f, fillPaint);
+                c.drawCircle(12f, 12f, 2.2f, strokePaint);
+            }
+
+            private void drawScrollUpCursor(android.graphics.Canvas c) {
+                path.reset();
+                path.moveTo(12f, 3.0f);
+                path.lineTo(17.6f, 10.2f);
+                path.lineTo(14.2f, 10.2f);
+                path.lineTo(14.2f, 20.5f);
+                path.lineTo(9.8f, 20.5f);
+                path.lineTo(9.8f, 10.2f);
+                path.lineTo(6.4f, 10.2f);
+                path.close();
+                drawFilledAndStroked(c, path);
+            }
+
+            private void drawScrollDownCursor(android.graphics.Canvas c) {
+                path.reset();
+                path.moveTo(12f, 21.0f);
+                path.lineTo(6.4f, 13.8f);
+                path.lineTo(9.8f, 13.8f);
+                path.lineTo(9.8f, 3.5f);
+                path.lineTo(14.2f, 3.5f);
+                path.lineTo(14.2f, 13.8f);
+                path.lineTo(17.6f, 13.8f);
+                path.close();
+                drawFilledAndStroked(c, path);
+            }
+
             @Override
             public void draw(android.graphics.Canvas canvas) {
                 android.graphics.Rect b = getBounds();
@@ -3294,6 +3418,15 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         canvas.drawPath(path, detailPaint);
                         canvas.drawCircle(12.0f, 16.3f, 0.95f, detailPaint);
                         break;
+                    case SHAPE_SCROLL: // Vertical scroll (middle-click autoscroll)
+                        drawScrollCursor(canvas);
+                        break;
+                    case SHAPE_SCROLL_UP:
+                        drawScrollUpCursor(canvas);
+                        break;
+                    case SHAPE_SCROLL_DOWN:
+                        drawScrollDownCursor(canvas);
+                        break;
                     default:
                         drawIBeam(canvas);
                         break;
@@ -3329,9 +3462,18 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             return;
         }
         if (!touchCursorActive) { touchCursorActive = true; inputCaptureProvider.hideCursor(); }
-        if (!touchPointerKnown) { touchPointerX = touchPointerY = .5f; touchPointerKnown = true; updatePointerTracking(); }
+        if (!touchPointerKnown) {
+            touchPointerX = touchPointerY = .5f;
+            touchPointerKnown = true;
+            if (scrollCursorActive && Float.isNaN(scrollAnchorY)) {
+                scrollAnchorX = touchPointerX;
+                scrollAnchorY = touchPointerY;
+            }
+            updatePointerTracking();
+        }
         touchPointerX = Math.max((1f-captureFractionX)/2, Math.min((1f+captureFractionX)/2, touchPointerX + dx/(float)REFERENCE_HORIZ_RES));
         touchPointerY = Math.max((1f-captureFractionY)/2, Math.min((1f+captureFractionY)/2, touchPointerY + dy/(float)REFERENCE_VERT_RES));
+        updateScrollCursorShape();
         drawTouchPointer();
         conn.sendMousePosition((short)Math.round(touchPointerX * 32766), (short)Math.round(touchPointerY * 32766), (short)32767, (short)32767);
         if (viewport.isZoomed() && !pinching && !softwareKeyboardVisible) {
@@ -3375,10 +3517,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     private void initializeTouchContexts() {
         for (int i = 0; i < touchContextMap.length; i++) {
+            RelativeTouchContext.ButtonListener buttonListener = button -> onLocalMouseButton(button);
             touchContextMap[i] = prefConfig.touchscreenTrackpad
                     ? new RelativeTouchContext(conn, i, REFERENCE_HORIZ_RES, REFERENCE_VERT_RES,
-                            streamView, prefConfig, this::onRemoteTap, this::moveTouchPointer)
-                    : new AbsoluteTouchContext(conn, i, streamView, this::onRemoteTap, this::viewportAbsolute);
+                            streamView, prefConfig, this::onRemoteTap, this::moveTouchPointer, buttonListener)
+                    : new AbsoluteTouchContext(conn, i, streamView, this::onRemoteTap, this::viewportAbsolute, buttonListener);
         }
     }
 
@@ -3854,6 +3997,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         prefConfig.autoTextKeyboard = enabled;
                         settings.edit().putBoolean("checkbox_auto_text_keyboard", enabled).apply();
                     });
+            android.widget.Switch keepKeyboardZoomSwitch = addStreamBentoSwitch(keyboardCard,
+                    R.string.stream_keep_keyboard_zoom,
+                    layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false));
+            keepKeyboardZoomSwitch.setOnCheckedChangeListener((button, enabled) -> {
+                layoutPrefs.edit().putBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, enabled).apply();
+                viewport.setKeepKeyboardZoom(enabled);
+                applyViewport();
+            });
             setupBottomShortcuts(keyboardCard);
         }
 
@@ -3965,6 +4116,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     public void sendMouseButton(byte button, boolean down) {
                         if (connected && conn != null) {
                             if (down) {
+                                onLocalMouseButton(button);
                                 conn.sendMouseButtonDown(button);
                             } else {
                                 conn.sendMouseButtonUp(button);
@@ -4647,11 +4799,19 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             public void applied(int fps) {
                 prefConfig.fps = fps;
                 decoderRenderer.setLiveFrameRate(fps);
+                updateAutoBitrateForVideoMode(prefConfig.width, prefConfig.height, fps);
                 scheduleInviteBitrateRestore();
                 Surface surface = streamView.getHolder().getSurface();
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface.isValid())
                     surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
                 showStreamToast(getString(R.string.stream_toast_fps_applied, fps));
+            }
+            @Override
+            public void resolutionApplied(int width, int height, int fps, boolean virtual, String revision) {
+                if (width <= 0 || height <= 0) return;
+                onVideoSizeRendered(width, height);
+                onLiveCaptureChanged(width, height);
+                updateAutoBitrateForVideoMode(width, height, prefConfig.fps);
             }
             @Override
             public void superScreenSwitched(boolean superScreen, int width, int height, int fps) {
@@ -5565,20 +5725,38 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         return true;
     }
 
+    private static final int CURSOR_SEND_MAX_RETRIES = 50;
+    private static final int CURSOR_HANDSHAKE_MAX_RETRIES = 20;
+
     private void updateLocalCursor(boolean enabled) {
         int generation = ++cursorUpdateGeneration;
         cursorHandler.removeCallbacksAndMessages(null);
+        scrollCursorActive = false;
+        scrollAnchorX = Float.NaN;
+        scrollAnchorY = Float.NaN;
+        touchCursorShape = -1;
         touchCursorAck = false;
         hideTouchPointer();
         updatePointerTracking();
         cursorVisible = false;
         applyHostCursorShape(0);
+        refreshTouchCursorImage();
         inputCaptureProvider.hideCursor();
         if (!connected || conn == null || !conn.supportsPiuLinkControl()) return;
-        if (conn.setHostCursorHidden(enabled)) requestCursorMode(conn, enabled, generation, 0);
+        sendHostCursorMode(conn, enabled, generation, 0, 0);
     }
 
-    private void requestCursorMode(NvConnection session, boolean enabled, int generation, int poll) {
+    private void sendHostCursorMode(NvConnection session, boolean enabled, int generation, int attempt, int handshakeAttempt) {
+        if (generation != cursorUpdateGeneration || !connected || session != conn) return;
+        if (session.setHostCursorHidden(enabled)) {
+            requestCursorMode(session, enabled, generation, 0, handshakeAttempt);
+        } else if (attempt < CURSOR_SEND_MAX_RETRIES) {
+            cursorHandler.postDelayed(
+                    () -> sendHostCursorMode(session, enabled, generation, attempt + 1, handshakeAttempt), 100);
+        }
+    }
+
+    private void requestCursorMode(NvConnection session, boolean enabled, int generation, int poll, int handshakeAttempt) {
         if (generation != cursorUpdateGeneration || !connected || session != conn) return;
         int ack = session.getHostCursorMode();
         if (ack == (enabled ? 1 : 2)) {
@@ -5597,12 +5775,21 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
         if (ack == 0 || poll >= 24) {
             DiagnosticReport.playbackEvent("stream.android.cursor_mode",
-                    "PiuLink local cursor did not receive confirmation", 0);
+                    "PiuLink local cursor did not receive confirmation", ack);
+            if (handshakeAttempt < CURSOR_HANDSHAKE_MAX_RETRIES) {
+                // The previous stream session or native control channel may still be settling;
+                // retry instead of silently leaving the saved local-cursor setting disabled.
+                long delay = ack == 0 ? 500 : 150;
+                cursorHandler.postDelayed(
+                        () -> sendHostCursorMode(session, enabled, generation, 0, handshakeAttempt + 1), delay);
+                return;
+            }
             // An unacknowledged hide may have taken effect. Restore the remote cursor explicitly.
             if (enabled) session.setHostCursorHidden(false);
             return;
         }
-        cursorHandler.postDelayed(() -> requestCursorMode(session, enabled, generation, poll + 1), 100);
+        cursorHandler.postDelayed(
+                () -> requestCursorMode(session, enabled, generation, poll + 1, handshakeAttempt), 100);
     }
 
     private void monitorHostCursor(NvConnection session, int generation) {
@@ -5626,6 +5813,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private void restoreHostCursorCapture() {
         ++cursorUpdateGeneration;
         cursorHandler.removeCallbacksAndMessages(null);
+        scrollCursorActive = false;
+        scrollAnchorX = Float.NaN;
+        scrollAnchorY = Float.NaN;
+        touchCursorShape = -1;
         touchCursorAck = false;
         hideTouchPointer();
         updatePointerTracking();
@@ -6124,6 +6315,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         if (inputHints != null) inputHints.cancelTap();
                         mousePressedAt = event.getEventTime();
                         mousePressedX = event.getRawX(); mousePressedY = event.getRawY();
+                        onLocalMouseButton(MouseButtonPacket.BUTTON_LEFT);
                         conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_LEFT);
                     }
                     else {
@@ -6136,6 +6328,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 // Mouse secondary or stylus primary is right click (stylus down is left click)
                 if ((changedButtons & (MotionEvent.BUTTON_SECONDARY | MotionEvent.BUTTON_STYLUS_PRIMARY)) != 0) {
                     if ((buttonState & (MotionEvent.BUTTON_SECONDARY | MotionEvent.BUTTON_STYLUS_PRIMARY)) != 0) {
+                        onLocalMouseButton(MouseButtonPacket.BUTTON_RIGHT);
                         conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
                     }
                     else {
@@ -6146,6 +6339,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 // Mouse tertiary or stylus secondary is middle click
                 if ((changedButtons & (MotionEvent.BUTTON_TERTIARY | MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0) {
                     if ((buttonState & (MotionEvent.BUTTON_TERTIARY | MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0) {
+                        onLocalMouseButton(MouseButtonPacket.BUTTON_MIDDLE);
                         conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_MIDDLE);
                     }
                     else {

@@ -12,6 +12,7 @@ public final class StreamViewport {
     private static final int POSITION = 3;
     private static final int MOVE_POINTER = 4;
     private static final int CAPTURE_CHANGED = 5;
+    private static final int SET_KEEP_KEYBOARD_ZOOM = 6;
 
     private static final int NATIVE_SIZE = probeNativeSize();
 
@@ -30,7 +31,7 @@ public final class StreamViewport {
     private float width, height, left, top, right, bottom;
     private float zoom = 1f, manualX, manualY;
     private float caretX = Float.NaN, caretY = Float.NaN, pointerX = Float.NaN, pointerY = Float.NaN;
-    private boolean keyboard, centerCaret = true;
+    private boolean keyboard, centerCaret = true, keepKeyboardZoom;
     public float scale = 1f, x, y;
 
     public StreamViewport() {
@@ -39,6 +40,16 @@ public final class StreamViewport {
     }
 
     public boolean isZoomed() { return zoom > 1f; }
+
+    public void setKeepKeyboardZoom(boolean keep) {
+        if (keepKeyboardZoom == keep) return;
+        keepKeyboardZoom = keep;
+        if (state != null) {
+            step(SET_KEEP_KEYBOARD_ZOOM, 0, 0, 0, 0, 0, 0, keep);
+        } else {
+            updateFallback();
+        }
+    }
 
     public void captureChanged() {
         if (state != null) {
@@ -135,7 +146,11 @@ public final class StreamViewport {
 
     private void updateFallback() {
         if (width <= 0) return;
-        if (keyboard && !Float.isFinite(caretX)) {
+        if (keyboard && keepKeyboardZoom) {
+            scale = zoom;
+            x = bound(manualX, width * scale, left, right);
+            y = bound(manualY, height * scale, top, bottom);
+        } else if (keyboard && !Float.isFinite(caretX)) {
             scale = Math.min(1f, Math.min((right - left) / width, (bottom - top) / height));
             x = (left + right - width * scale) / 2;
             y = (top + bottom - height * scale) / 2;
