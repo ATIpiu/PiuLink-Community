@@ -1,10 +1,10 @@
 {
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/android-0.3.408/PiuLink-Android-0.3.408-nonRoot-arm64-v8a-release.apk": "sha256-uTGebc8BYnI77ei89xA/wZcu8OACemwSspeW7NxVL7U=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/android-0.3.408/PiuLink-Android-0.3.408-nonRoot-universal-release.apk": "sha256-tPGFzJedOoqkWINyZ2o8noI9/v8FPIA8lcsFBXQoLTo=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/android-0.3.409/PiuLink-Android-0.3.409-nonRoot-arm64-v8a-release.apk": "sha256-xoemHuY0zgmOvsMP83R7SMBydTsH6cGh9aonlLz3pzI=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/android-0.3.409/PiuLink-Android-0.3.409-nonRoot-universal-release.apk": "sha256-hMwnK38ei0Ayzyw+k2AFhS4dAEtmlMSdyqhyRc58iTo=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/harmony-0.1.27/PiuLink-HarmonyOS-0.1.27-unsigned.hap": "sha256-ft90gY7fYCr8qtYlU4kaJ9mP4pkk/Y/VedA2CfTf3wM=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/ios-0.1.26/PiuLink-iOS-0.1.26-arm64-unsigned.ipa": "sha256-9fwpHbAETAcHVrZY/k3Lh5GtpEz41PI5E+JySElhEiA=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/linux-suite-0.2.8/piulink-suite_0.2.8_amd64.deb": "sha256-e2al1kaLbDFNX6sdn5gAYOlERmVxXoRa5g0A5fz/Xik=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/linux-suite-0.2.9/piulink-suite_0.2.9_amd64.deb": "sha256-zuE3Imtq8WxWuEHouiyLMEIqfE3S617rZ1oVC5umv3M=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/macos-0.1.47/PiuLink-Mac-0.1.47-osx-arm64-unsigned.zip": "sha256-PaF8WCggMZDrTdWpBrgHwQ9TjkeVhr2c5bZrQzflVBc=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/macos-0.1.47/PiuLink-Mac-0.1.47-osx-x64-unsigned.zip": "sha256-GkoxSRb7mGj9XuS01cRUGsSNvkc/a3r/b/mCB/k2mf8=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/windows-0.2.327/PiuLink-Windows-0.2.327-win-x64.exe": "sha256-lkyTbd3ogUFr8sHrWGs/Q1kCTPCMXmbIe47f6YsAC1k="
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/windows-0.2.328/PiuLink-Windows-0.2.328-win-x64.exe": "sha256-YMhimEbJJbwXUG5j99XqwyMrj4oY0bJY8NLMy46uWxQ="
 }
