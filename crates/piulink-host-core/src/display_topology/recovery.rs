@@ -575,12 +575,14 @@ pub(super) fn disable_mttvdd_cleanly(host_fp: Option<&str>) {
     //    mid-unload crashes UMDF WUDFHost (Event 10111) and triggers a 5-retry restart loop.
     let via_admin = crate::stream_admin::virtual_display_disable(host_fp).is_ok();
     if via_admin {
-        for _ in 0..12 {
+        for _ in 0..15 {
             if !has_available_mttvdd_target() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
+        // Admin PnP disable succeeded; never blast `SETDISPLAYCOUNT 0` into a dying UMDF pipe.
+        return;
     }
     // 2. Next prefer clean PnP device disable (`pnputil /disable-device`).
     if has_known_physical_display()
@@ -588,16 +590,19 @@ pub(super) fn disable_mttvdd_cleanly(host_fp: Option<&str>) {
         && has_available_mttvdd_target()
     {
         if set_vdd_enabled(false).is_ok() {
-            for _ in 0..8 {
+            for _ in 0..12 {
                 if !has_available_mttvdd_target() {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
+            // PnP disable succeeded; do not touch the named pipe mid-unload.
+            return;
         }
     }
-    // 3. Last-resort non-elevated fallback only if the virtual target is still alive.
-    if has_available_mttvdd_target() {
+    // 3. Last-resort non-elevated fallback only if PnP disable was unavailable AND the
+    //    device is still enabled with a live target.
+    if has_available_mttvdd_target() && inspect_vdd(None).enabled {
         let _ = set_vdd_monitor_count(0);
     }
 }

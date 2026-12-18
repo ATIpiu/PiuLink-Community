@@ -376,12 +376,21 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         );
                     }
                 }
+                // Wait for Windows UMDF/PnP to finish initializing the newly enabled MttVDD
+                // adapter BEFORE touching `MTTVirtualDisplayPipe`; sending `SETDISPLAYCOUNT`
+                // mid-IddCxAdapterInitAsync crashes WUDFHost.exe (Event 10111).
+                if !has_available_mttvdd_target() {
+                    for _ in 0..30 {
+                        std::thread::sleep(Duration::from_millis(50));
+                        if has_available_mttvdd_target() {
+                            break;
+                        }
+                    }
+                }
                 if !has_available_mttvdd_target() && inspect_vdd(None).enabled {
                     let _ = set_vdd_monitor_count(1);
-                }
-                if !has_available_mttvdd_target() {
-                    for _ in 0..15 {
-                        std::thread::sleep(Duration::from_millis(100));
+                    for _ in 0..16 {
+                        std::thread::sleep(Duration::from_millis(50));
                         if has_available_mttvdd_target() {
                             break;
                         }
@@ -545,12 +554,20 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         vdd_enable_attempted_ok = true;
                     }
                 }
+                // Wait for Windows UMDF/PnP to finish initializing the newly enabled MttVDD
+                // adapter BEFORE touching `MTTVirtualDisplayPipe`; sending `SETDISPLAYCOUNT`
+                // mid-IddCxAdapterInitAsync crashes WUDFHost.exe (Event 10111).
+                if vdd_enable_attempted_ok && !has_available_mttvdd_target() {
+                    for _ in 0..40 {
+                        std::thread::sleep(Duration::from_millis(40));
+                        if has_available_mttvdd_target() {
+                            break;
+                        }
+                    }
+                }
                 if vdd_enable_attempted_ok && !has_available_mttvdd_target() && inspect_vdd(None).enabled {
                     let _ = set_vdd_monitor_count(1);
-                }
-                // Wait briefly for Windows to attach the newly enabled MttVDD virtual display.
-                if vdd_enable_attempted_ok && !has_available_mttvdd_target() {
-                    for _ in 0..50 {
+                    for _ in 0..20 {
                         std::thread::sleep(Duration::from_millis(40));
                         if has_available_mttvdd_target() {
                             break;
