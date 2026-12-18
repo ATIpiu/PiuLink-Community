@@ -139,6 +139,10 @@ function Resolve-AndroidVersion {
 }
 
 function Resolve-LinuxSuiteVersion {
+    $verFile = Join-Path $RepoRoot 'apps\linux-suite\VERSION'
+    if (Test-Path -LiteralPath $verFile -PathType Leaf) {
+        return (Get-Content -LiteralPath $verFile -Raw).Trim()
+    }
     $cargoToml = Join-Path $RepoRoot 'apps\linux-suite\rust-suite\Cargo.toml'
     $raw = Get-Content -LiteralPath $cargoToml -Raw
     if ($raw -match '(?m)^version\s*=\s*"([^"]+)"') {
@@ -181,6 +185,11 @@ function Invoke-BumpSelectedVersions([switch]$BumpWin, [switch]$BumpAnd, [switch
         $updated = [regex]::Replace($raw, '(?m)^(version\s*=\s*")([^"]+)(")', "`${1}$nextLin`$3", 1)
         [IO.File]::WriteAllText($linCargo, $updated, [System.Text.UTF8Encoding]::new($false))
         $bumpedFiles += 'apps/linux-suite/rust-suite/Cargo.toml'
+        $linVerFile = Join-Path $RepoRoot 'apps\linux-suite\VERSION'
+        if (Test-Path -LiteralPath $linVerFile -PathType Leaf) {
+            [IO.File]::WriteAllText($linVerFile, "$nextLin`n", [System.Text.UTF8Encoding]::new($false))
+            $bumpedFiles += 'apps/linux-suite/VERSION'
+        }
     }
     return $bumpedFiles
 }
@@ -409,7 +418,7 @@ cargo build --release --manifest-path engines/rust/host/Cargo.toml --bin piulink
 cargo build --release --manifest-path engines/rust/integration/linux-player/Cargo.toml --bin piulink-linux-player
 mkdir -p target/suite-bin target/suite-dist
 cp -f target/release/piulink-suite target/release/piulink-linux-host target/release/piulink-linux-client target/release/piulink-stream-host target/release/piulink-linux-player target/suite-bin/
-./target/suite-bin/piulink-suite package-deb --bin-dir target/suite-bin --out target/suite-dist
+./target/suite-bin/piulink-suite package-deb --bin-dir target/suite-bin --out target/suite-dist --version $linuxVer
 ls -lh target/suite-dist/$debName
 "@
             & ssh $remoteHost ($remoteScript -replace "`r", '')
