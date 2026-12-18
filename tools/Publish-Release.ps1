@@ -402,11 +402,11 @@ mkdir -p $remoteDir
 tar -xzf $remoteTgz -C $remoteDir
 rm -f $remoteTgz
 cd $remoteDir
-cargo build --release --locked --manifest-path apps/linux-suite/rust-suite/Cargo.toml --bins
-cargo build --release --locked --manifest-path apps/linux-host/rust-host/Cargo.toml --bins
-cargo build --release --locked --manifest-path apps/linux-client/rust-client/Cargo.toml --bins
-cargo build --release --locked --manifest-path engines/rust/host/Cargo.toml --bin piulink-stream-host
-cargo build --release --locked --manifest-path engines/rust/integration/linux-player/Cargo.toml --bin piulink-linux-player
+cargo build --release --manifest-path apps/linux-suite/rust-suite/Cargo.toml --bins
+cargo build --release --manifest-path apps/linux-host/rust-host/Cargo.toml --bins
+cargo build --release --manifest-path apps/linux-client/rust-client/Cargo.toml --bins
+cargo build --release --manifest-path engines/rust/host/Cargo.toml --bin piulink-stream-host
+cargo build --release --manifest-path engines/rust/integration/linux-player/Cargo.toml --bin piulink-linux-player
 mkdir -p target/suite-bin target/suite-dist
 cp -f target/release/piulink-suite target/release/piulink-linux-host target/release/piulink-linux-client target/release/piulink-stream-host target/release/piulink-linux-player target/suite-bin/
 ./target/suite-bin/piulink-suite package-deb --bin-dir target/suite-bin --out target/suite-dist
