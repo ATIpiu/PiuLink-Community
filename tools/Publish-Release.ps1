@@ -232,6 +232,11 @@ function Find-LlvmNm([string]$AndroidRoot) {
 
 function Invoke-PreflightChecks([string[]]$Tags) {
     Write-Phase 'Running Preflight Checks'
+    if ($Windows -and -not $SkipBuild) {
+        if ([string]::IsNullOrWhiteSpace($RustEngineDir) -or -not (Test-Path -LiteralPath (Join-Path $RustEngineDir 'codecs\ffmpeg.exe') -PathType Leaf)) {
+            throw "RustEngineDir must contain codecs\\ffmpeg.exe (current: '$RustEngineDir')."
+        }
+    }
     if (-not $SkipGitHub) {
         & gh auth status 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) {
@@ -575,14 +580,12 @@ $StageDir = Join-Path $OutputDir 'stage'
 
 if (-not $RustEngineDir) {
     $engineCandidates = @(
+        (Join-Path $RepoRoot 'work\release-0.2.310-engine'),
+        (Join-Path $RepoRoot 'work\release-0308-engine'),
         (Join-Path $ParentWork 'release-0240-0358\engine'),
         (Join-Path $ParentWork 'release-windows-0235-srgb\engine')
     )
-    if ($PiuLinkPureRust -eq '1') {
-        $RustEngineDir = Resolve-OptionalDir $engineCandidates
-    } else {
-        $RustEngineDir = Resolve-DefaultInputDir $engineCandidates 'pre-staged Rust engine runtime (RustEngineDir)'
-    }
+    $RustEngineDir = Resolve-DefaultInputDir $engineCandidates 'pre-staged Rust engine runtime (RustEngineDir)'
 }
 if (-not $PrebuiltShareDir -and $PiuLinkPureRust -ne '1') {
     $PrebuiltShareDir = Resolve-DefaultInputDir @(

@@ -1,6 +1,6 @@
 [package]
 name = "piulink-windows-host"
-version = "0.2.322"
+version = "0.2.323"
 edition = "2021"
 license = "MIT"
 
