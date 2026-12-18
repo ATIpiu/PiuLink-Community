@@ -515,6 +515,21 @@ fn spawn_and_verify_pacat(
     Ok((child, stdin))
 }
 
+fn pactl_runtime_env_overrides() -> Vec<(&'static str, String)> {
+    let mut envs = Vec::new();
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        #[cfg(unix)]
+        {
+            let uid = unsafe { libc::geteuid() };
+            let candidate = format!("/run/user/{uid}");
+            if std::path::Path::new(&candidate).is_dir() {
+                envs.push(("XDG_RUNTIME_DIR", candidate));
+            }
+        }
+    }
+    envs
+}
+
 fn run_pactl_with_timeout(
     args: &[&str],
     timeout: std::time::Duration,
