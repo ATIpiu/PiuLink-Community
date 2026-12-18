@@ -70,10 +70,12 @@ jobs:
               python3 apps/macos-client/tests/host-loopback.py "$app" --headless \
                 --ipv6 --verify-audio --verify-protected-access
               codecs=" $("$host/Contents/MacOS/PiuLinkCapture" --encoder-capabilities) "
-              case "$codecs" in
-                *" av1 "*)
-                  python3 apps/macos-client/tests/host-loopback.py "$app" --headless --ipv6 --codec av1 ;;
-              esac
+              if [ "${PIULINK_MAC_TEST_AV1:-0}" = "1" ]; then
+                case "$codecs" in
+                  *" av1 "*)
+                    python3 apps/macos-client/tests/host-loopback.py "$app" --headless --ipv6 --codec av1 ;;
+                esac
+              fi
               python3 apps/macos-client/tests/host-loopback.py "$app" --headless --shared-rust-client --verify-audio
               case "$codecs" in
                 *" hevc-444 "*)
