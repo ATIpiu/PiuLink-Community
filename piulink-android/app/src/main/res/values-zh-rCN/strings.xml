@@ -163,10 +163,6 @@
     <string name="auto_bitrate_poor_network">网络丢帧 · 自动码率已开启</string>
     <string name="poor_connection_msg"> 与电脑连接不良 </string>
     <string name="perf_overlay_decoder">解码器： %1$s</string>
-    <string name="perf_overlay_network_path_ipv4">连接路径：IPv4 直连</string>
-    <string name="perf_overlay_network_path_ipv6">连接路径：IPv6 直连</string>
-    <string name="perf_overlay_network_path_tailscale">连接路径：Tailscale（底层直连/中继状态不可读取）</string>
-    <string name="perf_overlay_network_path_unknown">连接路径：主机名（无法确认 IP 版本）</string>
     <string name="perf_overlay_incomingfps">网络接收帧数： %1$.2f FPS</string>
     <string name="perf_overlay_renderingfps">渲染帧数： %1$.2f FPS</string>
     <string name="perf_overlay_netdrops">网络丢失帧： %1$.2f%%</string>

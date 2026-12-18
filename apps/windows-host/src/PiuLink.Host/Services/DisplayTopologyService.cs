@@ -58,13 +58,6 @@ internal static partial class DisplayTopologyService
             display.AdapterDeviceId))
         .ToArray();
 
-    public static Snapshot? CapturePhysicalDesktop()
-    {
-        var (paths, modes) = ReadActive();
-        if (paths.Length == 0 || paths.Any(IsVirtual)) return null;
-        return CaptureSnapshot(paths, modes);
-    }
-
     public static Snapshot CaptureDesktop() {
         var (paths, modes) = ReadActive();
         if (paths.Any(path => string.IsNullOrWhiteSpace(GetTargetName(path).DevicePath) ||
@@ -467,31 +460,6 @@ internal static partial class DisplayTopologyService
         Check(SetDisplayConfig((uint)remaining.Length, remaining, (uint)adjustedModes.Length,
             adjustedModes, Supplied | Apply | AllowChanges));
         // Deliberately do not disable the driver or overwrite the Windows persistence database.
-        return true;
-    }
-
-    /// <summary>
-    /// Makes the named virtual output the only active Windows desktop. This deliberately
-    /// disables every physical path without disabling its PnP device, so the saved physical
-    /// topology can be restored after the streaming session ends.
-    /// </summary>
-    public static bool UseVirtualDesktopOnly(string displayName, string? friendlyName = null)
-    {
-        var (paths, modes) = ReadActive();
-        var virtualPaths = paths.Select(IsVirtual).ToArray();
-        var selectedPaths = paths.Select(path => MatchesRequestedDisplay(
-                GetSourceName(path), GetTargetName(path).FriendlyName, displayName, friendlyName))
-            .ToArray();
-        // Sunshine can report its route before Windows has attached the selected VDD.
-        // Never substitute another vendor's sole active virtual display: doing so can make
-        // the encoder capture an output that disappears when that vendor changes topology.
-        if (!selectedPaths.Any(selected => selected)) return false;
-        var (retained, adjustedModes) = PrepareExclusiveVirtualTopology(paths, modes, virtualPaths, selectedPaths);
-        if (retained.Length == paths.Length) return false;
-        Check(SetDisplayConfig((uint)retained.Length, retained, (uint)adjustedModes.Length,
-            adjustedModes, Supplied | Validate | AllowChanges));
-        Check(SetDisplayConfig((uint)retained.Length, retained, (uint)adjustedModes.Length,
-            adjustedModes, Supplied | Apply | AllowChanges));
         return true;
     }
 

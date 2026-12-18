@@ -74,11 +74,6 @@ public sealed class LocalLog : IDisposable
         [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0, [CallerMemberName] string member = "") =>
         EnqueueAsync(DiagnosticLevel.Err, eventId, module, message, operationId, fields, exception, cancellationToken, sourceFile, sourceLine, member);
 
-    public Task DebugAsync(string eventId, string module, string message, string? operationId = null,
-        IReadOnlyDictionary<string, object?>? fields = null, CancellationToken cancellationToken = default,
-        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0, [CallerMemberName] string member = "") =>
-        EnqueueAsync(DiagnosticLevel.Debug, eventId, module, message, operationId, fields, null, cancellationToken, sourceFile, sourceLine, member);
-
     private Task EnqueueAsync(DiagnosticLevel level, string eventId, string module, string message, string? operationId,
         IReadOnlyDictionary<string, object?>? fields, Exception? exception, CancellationToken cancellationToken,
         string sourceFile, int sourceLine, string member)

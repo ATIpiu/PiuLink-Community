@@ -1344,6 +1344,16 @@ public partial class MainWindow : Window
                 RedirectStandardError = true,
             });
             stop?.WaitForExit(4500);
+            if (stop is not null && stop.HasExited && stop.ExitCode == 5)
+            {
+                using var elevated = Process.Start(new ProcessStartInfo("sc.exe", "stop PiuLinkRustStream")
+                {
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                });
+                elevated?.WaitForExit(4500);
+            }
         }
         catch { }
     }

@@ -15,15 +15,6 @@ public static class ExecutableLocator
         return FindFirst(Path.Combine(engine, "PiuLink.Engine.exe"), Path.Combine(engine, "sunshine.exe"));
     }
 
-    public static string? FindSunshine() => FindFirst(
-        Path.Combine(AppContext.BaseDirectory, "engine", "PiuLink.Engine.exe"),
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ATIPiu Labs", "PiuLink Host", "engine", "PiuLink.Engine.exe"),
-        Path.Combine(AppContext.BaseDirectory, "engine", "sunshine.exe"),
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ATIPiu Labs", "PiuLink Host", "engine", "sunshine.exe"),
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Sunshine", "sunshine.exe"),
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "LizardByte", "Sunshine", "sunshine.exe"),
-        FindOnPath("sunshine.exe"));
-
     public static bool IsSuiteClientOrTunnel(string? executable, string hostDirectory)
     {
         if (string.IsNullOrWhiteSpace(executable) || !Path.IsPathFullyQualified(executable)) return false;

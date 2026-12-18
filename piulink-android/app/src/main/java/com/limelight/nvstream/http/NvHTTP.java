@@ -116,10 +116,6 @@ public class NvHTTP {
         });
     }
 
-    public void setServerCert(X509Certificate serverCert) {
-        this.serverCert = serverCert;
-    }
-
     public void setSocketFactory(SocketFactory socketFactory) {
         httpClientLongConnectTimeout = httpClientLongConnectTimeout.newBuilder()
                 .socketFactory(socketFactory)
@@ -544,16 +540,6 @@ public class NvHTTP {
         }
     }
 
-    public long getMaxLumaPixelsH264(String serverInfo) throws XmlPullParserException, IOException {
-        // MaxLumaPixelsH264 wasn't present on old GFE versions
-        return parseLong(getXmlString(serverInfo, "MaxLumaPixelsH264", false), 0);
-    }
-    
-    public long getMaxLumaPixelsHEVC(String serverInfo) throws XmlPullParserException, IOException {
-        // MaxLumaPixelsHEVC wasn't present on old GFE versions
-        return parseLong(getXmlString(serverInfo, "MaxLumaPixelsHEVC", false), 0);
-    }
-
     // Possible meaning of bits
     // Bit 0: H.264 Baseline
     // Bit 1: H.264 High
@@ -567,11 +553,6 @@ public class NvHTTP {
         return parseLong(getXmlString(serverInfo, "ServerCodecModeSupport", false), 0);
     }
     
-    public String getGpuType(String serverInfo) throws XmlPullParserException, IOException {
-        // ServerCodecModeSupport wasn't present on old GFE versions
-        return getXmlString(serverInfo, "gputype", false);
-    }
-
     public String getGfeVersion(String serverInfo) throws XmlPullParserException, IOException {
         // ServerCodecModeSupport wasn't present on old GFE versions
         return getXmlString(serverInfo, "GfeVersion", false);
@@ -687,10 +668,6 @@ public class NvHTTP {
     public InputStream getBoxArt(NvApp app) throws IOException {
         ResponseBody resp = openHttpConnection(httpClientLongConnectTimeout, getHttpsUrl(true), "appasset", "appid=" + app.getAppId() + "&AssetType=2&AssetIdx=0");
         return resp.byteStream();
-    }
-    
-    public int getServerMajorVersion(String serverInfo) throws XmlPullParserException, IOException {
-        return getServerAppVersionQuad(serverInfo)[0];
     }
     
     public int[] getServerAppVersionQuad(String serverInfo) throws XmlPullParserException, IOException {

@@ -318,25 +318,6 @@ public class PreferenceConfiguration {
         config.height = resolution[1];
     }
 
-    private static void clampFreeResolution(PreferenceConfiguration config) {
-        int longEdge = Math.max(config.width, config.height);
-        int shortEdge = Math.min(config.width, config.height);
-        double scale = Math.min(
-                (double)FREE_MAX_LONG_EDGE / longEdge,
-                (double)FREE_MAX_SHORT_EDGE / shortEdge);
-
-        int cappedLongEdge = roundDownToEven((int)Math.floor(longEdge * scale));
-        int cappedShortEdge = roundDownToEven((int)Math.floor(shortEdge * scale));
-        if (config.width >= config.height) {
-            config.width = cappedLongEdge;
-            config.height = cappedShortEdge;
-        }
-        else {
-            config.width = cappedShortEdge;
-            config.height = cappedLongEdge;
-        }
-    }
-
     private static String getResolutionString(int width, int height) {
         switch (height) {
             case 360:
@@ -452,20 +433,6 @@ public class PreferenceConfiguration {
     public static void noteDisplaySettingsChanged(Context context) {
         PreferenceManager.getDefaultSharedPreferences(context).edit()
                 .putString(DISPLAY_SETTINGS_REVISION, java.util.UUID.randomUUID().toString()).apply();
-    }
-
-    public static void saveDisplayDefaults(Context context, int width, int height, int fps) {
-        if (width < 640 || height < 360 || fps < 30 || fps > 360) {
-            throw new IllegalArgumentException("Invalid stream display mode");
-        }
-        // Explicit mode selection must win over legacy migration and automatic phone-size matching.
-        PreferenceManager.getDefaultSharedPreferences(context).edit()
-                .remove(LEGACY_RES_FPS_PREF_STRING)
-                .putString(RESOLUTION_PREF_STRING, width + "x" + height)
-                .putString(FPS_PREF_STRING, Integer.toString(fps))
-                .putBoolean(SMART_DISPLAY_PREF_STRING, false)
-                .putString(DISPLAY_SETTINGS_REVISION, java.util.UUID.randomUUID().toString())
-                .apply();
     }
 
     private static FormatOption getVideoFormatValue(Context context) {

@@ -10,9 +10,9 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -182,21 +182,19 @@ pub async fn probe_nat_profile(
     let mut mapped_local = None;
     let mut upnp_rx: Option<oneshot::Receiver<Option<UpnpLease>>> = None;
     if let Some(first_iface) = v4_ifaces.first().cloned() {
-        if let Ok(s1) = factory.bind_v4(first_iface.ip, 0, first_iface.if_index) {
-            if let Ok(local) = s1.local_addr() {
-                if !first_iface.ip.is_unspecified() && local.port() != 0 {
-                    let (tx, rx) = oneshot::channel();
-                    let f_clone = factory.clone();
-                    let lip = first_iface.ip;
-                    let lport = local.port();
-                    tokio::spawn(async move {
-                        let _ = tx.send(try_map_port(f_clone.as_ref(), lip, lport).await);
-                    });
-                    mapped_local = Some(local);
-                    upnp_rx = Some(rx);
-                }
-                prebound_first_v4 = Some((s1, first_iface, local));
+        if let Some((s1, local)) = bind_v4_prefer_remembered(factory.as_ref(), &first_iface) {
+            if !first_iface.ip.is_unspecified() && local.port() != 0 {
+                let (tx, rx) = oneshot::channel();
+                let f_clone = factory.clone();
+                let lip = first_iface.ip;
+                let lport = local.port();
+                tokio::spawn(async move {
+                    let _ = tx.send(try_map_port(f_clone.as_ref(), lip, lport).await);
+                });
+                mapped_local = Some(local);
+                upnp_rx = Some(rx);
             }
+            prebound_first_v4 = Some((s1, first_iface, local));
         }
     }
 
@@ -216,10 +214,7 @@ pub async fn probe_nat_profile(
                     .take()
                     .map(|(s, _, l)| (s, l))
             } else {
-                factory
-                    .bind_v4(iface.ip, 0, iface.if_index)
-                    .ok()
-                    .and_then(|s| s.local_addr().ok().map(|l| (s, l)))
+                bind_v4_prefer_remembered(factory.as_ref(), iface)
             };
             let Some((s1, local)) = bound_pair else {
                 continue;
@@ -738,4 +733,89 @@ pub async fn refresh_anchor_port(
     stun_server: SocketAddr,
 ) -> Option<SocketAddr> {
     probe_binding(sock, stun_server, &[220, 350]).await
+}
+
+static BEST_V4_PORTS: OnceLock<Mutex<HashMap<Ipv4Addr, u16>>> = OnceLock::new();
+
+/// Remembers the last successful local IPv4 UDP port for an interface so subsequent
+/// punch/reconnect sessions can prefer reusing the same NAT mapping.
+pub fn remember_best_v4_port(ip: Ipv4Addr, port: u16) {
+    if ip.is_unspecified() || port == 0 {
+        return;
+    }
+    if let Ok(mut map) = BEST_V4_PORTS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if map.len() >= 64 && !map.contains_key(&ip) {
+            map.clear();
+        }
+        map.insert(ip, port);
+    }
+}
+
+pub fn recall_best_v4_port(ip: Ipv4Addr) -> Option<u16> {
+    if ip.is_unspecified() {
+        return None;
+    }
+    BEST_V4_PORTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&ip).copied())
+}
+
+fn bind_v4_prefer_remembered(
+    factory: &dyn UdpSocketFactory,
+    iface: &V4IfaceAddr,
+) -> Option<(Arc<dyn UdpSocketLike>, SocketAddr)> {
+    if !factory.is_simulated() {
+        if let Some(port) = recall_best_v4_port(iface.ip) {
+            if let Ok(sock) = factory.bind_v4(iface.ip, port, iface.if_index) {
+                if let Ok(local) = sock.local_addr() {
+                    return Some((sock, local));
+                }
+            }
+        }
+    }
+    let sock = factory.bind_v4(iface.ip, 0, iface.if_index).ok()?;
+    let local = sock.local_addr().ok()?;
+    Some((sock, local))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::OsSocketFactory;
+
+    #[tokio::test]
+    async fn best_v4_port_memory_reuses_free_port_and_falls_back_when_busy() {
+        let lo = Ipv4Addr::LOCALHOST;
+        remember_best_v4_port(lo, 0);
+        assert_ne!(recall_best_v4_port(lo), Some(0));
+
+        let factory = OsSocketFactory::new(None);
+        let iface = V4IfaceAddr {
+            name: "lo".to_owned(),
+            ip: lo,
+            if_index: 0,
+            netmask: None,
+        };
+        let (first_sock, first_local) =
+            bind_v4_prefer_remembered(&factory, &iface).expect("bind initial v4 socket");
+        let port = first_local.port();
+        assert_ne!(port, 0);
+        remember_best_v4_port(lo, port);
+        assert_eq!(recall_best_v4_port(lo), Some(port));
+
+        // While first_sock still holds the port, binding must fall back to an ephemeral port.
+        let (fallback_sock, fallback_local) =
+            bind_v4_prefer_remembered(&factory, &iface).expect("fallback to ephemeral port");
+        assert_ne!(fallback_local.port(), port);
+        drop(fallback_sock);
+
+        // Once released, bind_v4_prefer_remembered reuses the remembered port.
+        drop(first_sock);
+        let (reused_sock, reused_local) =
+            bind_v4_prefer_remembered(&factory, &iface).expect("rebind remembered port");
+        assert_eq!(reused_local.port(), port);
+        drop(reused_sock);
+    }
 }

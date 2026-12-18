@@ -137,7 +137,7 @@ impl Trackpad {
             self.moved = false;
             self.dragging = false;
             self.scrolling = false;
-            if self.action_index == 0 {
+            if self.action_index <= 1 {
                 self.effect.drag_delay = DRAG_DELAY_MS;
             }
         }
@@ -218,7 +218,9 @@ impl Trackpad {
             if steps != 0 {
                 self.y.last = y;
                 if self.scrolling {
-                    self.effect.scroll = steps.wrapping_mul(SCROLL_SPEED) as i16 as i32;
+                    self.effect.scroll = steps
+                        .saturating_mul(SCROLL_SPEED)
+                        .clamp(i16::MIN as i32, i16::MAX as i32);
                 }
             }
         } else {
@@ -404,6 +406,18 @@ mod tests {
         two.set_pointer_count(2);
         two.drag_deadline();
         assert_eq!(two.effect.press_button, 0);
+
+        let mut two_secondary = Trackpad::new(1, 1280, 720, 8);
+        two_secondary.set_pointer_count(2);
+        two_secondary.down(100, 100, 1000, 1280, 720, true);
+        assert_eq!(two_secondary.effect.drag_delay, DRAG_DELAY_MS);
+        two_secondary.effect = Effect::default();
+        two_secondary.drag_deadline();
+        assert_eq!(two_secondary.effect.press_button, RIGHT);
+        two_secondary.effect = Effect::default();
+        two_secondary.up(1800);
+        assert_eq!(two_secondary.effect.release_mask, 1 << RIGHT);
+        assert!(!two_secondary.dragging);
     }
 
     #[test]

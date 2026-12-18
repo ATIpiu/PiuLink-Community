@@ -200,8 +200,6 @@ pub struct Identity {
     pub public_pem: Vec<u8>,
     pub signature: Vec<u8>,
     pub signing_key: RsaPrivateKey,
-    #[allow(dead_code)]
-    key_pem: Zeroizing<Vec<u8>>,
     resolver: Arc<SingleCertAndKey>,
     path: PathBuf,
     pub id: String,
@@ -281,7 +279,6 @@ impl Identity {
             public_pem,
             signature: x509.signature_value.data.to_vec(),
             signing_key,
-            key_pem,
             resolver,
             path,
             id,

@@ -236,7 +236,4 @@ public final class LimeLog {
         }
         return b.append('"').toString();
     }
-
-    /** Kept for source compatibility with older diagnostics code. */
-    public static void setFileHandler(String ignored) throws IOException { throw new IOException("External log handlers are no longer supported"); }
 }

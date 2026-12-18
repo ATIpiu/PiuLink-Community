@@ -870,18 +870,6 @@ public class ComputerManagerService extends Service {
             ComputerManagerService.this.listener = listener;
         }
 
-        public boolean canAddNewComputer() {
-            synchronized (pollingTuples) {
-                return hasCapacityForNewHostLocked();
-            }
-        }
-
-        public int getSavedComputerCount() {
-            synchronized (pollingTuples) {
-                return pollingTuples.size();
-            }
-        }
-
         public void removeComputer(ComputerDetails computer) {
             ComputerManagerService.this.removeComputer(computer);
         }
@@ -944,25 +932,6 @@ public class ComputerManagerService extends Service {
             }
         }
 
-        public void persistPairedCertificate(String uuid) {
-            synchronized (pollingTuples) {
-                for (PollingTuple tuple : pollingTuples) {
-                    if (uuid.equalsIgnoreCase(tuple.computer.uuid)) {
-                        // Pairing updates the certificate on the shared ComputerDetails instance.
-                        // Persist it immediately instead of waiting for a later serverinfo poll,
-                        // which may be interrupted while Sunshine finishes the pairing exchange.
-                        if (getLocalDatabaseReference()) {
-                            try {
-                                dbManager.updateComputer(tuple.computer);
-                            } finally {
-                                releaseLocalDatabaseReference();
-                            }
-                        }
-                        return;
-                    }
-                }
-            }
-        }
     }
 
     @Override
@@ -1906,18 +1875,6 @@ public class ComputerManagerService extends Service {
             }
 
             return thread == Thread.currentThread() && !Thread.currentThread().isInterrupted();
-        }
-
-        private PollingTuple getPollingTuple(ComputerDetails details) {
-            synchronized (pollingTuples) {
-                for (PollingTuple tuple : pollingTuples) {
-                    if (details.uuid.equalsIgnoreCase(tuple.computer.uuid)) {
-                        return tuple;
-                    }
-                }
-            }
-
-            return null;
         }
 
         public synchronized void start() {

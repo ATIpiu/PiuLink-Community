@@ -28,38 +28,6 @@ internal static class WindowPlacementService
     private static string? _localRestoreLayout;
     private static long _localRestoreSince;
 
-    public static void PreserveLocalApplicationLayout(IntPtr handle)
-    {
-        var currentThread = GetWindowThreadProcessId(handle, out var currentPid);
-        if (currentThread == 0) return;
-        if (LocalApplications.TryGetValue(handle, out var existing)) {
-            if (currentThread == existing.Window.ThreadId && currentPid == existing.Window.ProcessId) {
-                // Reconnecting cancels a pending restore, but keeps the original local geometry.
-                LocalApplications[handle] = existing with { Pending = false };
-                return;
-            }
-            LocalApplications.Remove(handle);
-        }
-        var saved = _desktopWindows.FirstOrDefault(window => window.Handle == handle &&
-            window.ProcessId == currentPid && window.ThreadId == currentThread);
-        bool original = saved is not null;
-        if (saved is null) {
-            var placement = new WindowPlacement { Length = Marshal.SizeOf<WindowPlacement>() };
-            var thread = GetWindowThreadProcessId(handle, out var pid);
-            if (thread == 0 || !GetWindowPlacement(handle, ref placement)) return;
-            var screen = Forms.Screen.FromHandle(handle);
-            saved = new(handle, pid, thread, DescribeMonitor(screen, ReadMonitorTargets()), placement,
-                PlacementToScreen(handle, placement.NormalPosition, screen), GetDpiForWindow(handle));
-            original = DisplayTopologyService.ReadDesktopState().PhysicalOnly;
-        }
-        LocalApplications[handle] = new(saved, original);
-    }
-
-    public static void ScheduleLocalApplicationRestore(IntPtr handle, bool minimize)
-    {
-        if (LocalApplications.TryGetValue(handle, out var layout)) LocalApplications[handle] = layout with { Pending = true, Minimize = minimize };
-    }
-
     public static void RestoreLocalApplications(bool physicalOnly, string desktopLayout, long now)
     {
         // Closed applications may never receive a disconnect/restore request. Remove their

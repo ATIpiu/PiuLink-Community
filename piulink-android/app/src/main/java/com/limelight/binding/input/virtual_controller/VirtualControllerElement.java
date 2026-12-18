@@ -4,11 +4,7 @@
 
 package com.limelight.binding.input.virtual_controller;
 
-import com.limelight.utils.TouchDialog;
-
-import android.app.AlertDialog;
 import android.content.Context;
-import android.content.DialogInterface;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.util.DisplayMetrics;
@@ -173,57 +169,6 @@ public abstract class VirtualControllerElement extends View {
         return (int)(screen.heightPixels*0.004f);
     }
 
-    protected void showConfigurationDialog() {
-        AlertDialog.Builder alertBuilder = new TouchDialog(getContext());
-
-        alertBuilder.setTitle("Configuration");
-
-        CharSequence functions[] = new CharSequence[]{
-                "Move",
-                "Resize",
-            /*election
-            "Set n
-            Disable color sormal color",
-            "Set pressed color",
-            */
-                "Cancel"
-        };
-
-        alertBuilder.setItems(functions, new DialogInterface.OnClickListener() {
-
-            @Override
-            public void onClick(DialogInterface dialog, int which) {
-                switch (which) {
-                    case 0: { // move
-                        actionEnableMove();
-                        break;
-                    }
-                    case 1: { // resize
-                        actionEnableResize();
-                        break;
-                    }
-                /*
-                case 2: { // set default color
-                    actionShowNormalColorChooser();
-                    break;
-                }
-                case 3: { // set pressed color
-                    actionShowPressedColorChooser();
-                    break;
-                }
-                */
-                    default: { // cancel
-                        actionCancel();
-                        break;
-                    }
-                }
-            }
-        });
-        AlertDialog alert = alertBuilder.create();
-        // show menu
-        alert.show();
-    }
-
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         // Ignore secondary touches on controls
@@ -298,14 +243,6 @@ public abstract class VirtualControllerElement extends View {
             System.out.println(text);
         }
     }
-
-    public void setColors(int normalColor, int pressedColor) {
-        this.normalColor = normalColor;
-        this.pressedColor = pressedColor;
-
-        invalidate();
-    }
-
 
     public void setOpacity(int opacity) {
         int hexOpacity = opacity * 255 / 100;

@@ -10,6 +10,5 @@
     <!-- Retained only for the archived activation service's historical tests. -->
     <Compile Include="../../../../packages/rendezvous/DeviceProof.cs" Link="Access/DeviceProof.cs" />
     <Compile Include="../../../../packages/rendezvous/DeviceAccessProtocol.cs" Link="Access/DeviceAccessProtocol.cs" />
-    <Compile Remove="Activation\ActivationReceiptVerifier.cs" />
   </ItemGroup>
 </Project>

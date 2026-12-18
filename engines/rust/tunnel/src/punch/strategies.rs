@@ -416,7 +416,7 @@ pub(super) fn launch_birthday_side(
         let Some(ref iface) = probe.v4_iface else {
             return;
         };
-        let n_socks = spray_sockets.min(if is_sim { 64 } else { 48 });
+        let n_socks = spray_sockets.min(64);
         if n_socks == 0 {
             return;
         }

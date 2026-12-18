@@ -685,9 +685,10 @@ tokio::task::yield_now().await;
                             if !crate::net_iface::usable(c.addr.ip()) {
                                 continue;
                             }
-                            remote_cand_kinds.insert(c.addr, c.kind);
-                            remote_cands.push(c.clone());
-                            new_cands.push(c.clone());
+                            if remote_cand_kinds.insert(c.addr, c.kind).is_none() {
+                                remote_cands.push(c.clone());
+                                new_cands.push(c.clone());
+                            }
                         }
                         for c in &new_cands {
                             if c.kind != CandidateKind::LanV4
@@ -801,9 +802,10 @@ tokio::task::yield_now().await;
                             if !crate::net_iface::usable(c.addr.ip()) {
                                 continue;
                             }
-                            remote_cand_kinds.insert(c.addr, c.kind);
-                            remote_cands.push(c.clone());
-                            new_cands.push(c);
+                            if remote_cand_kinds.insert(c.addr, c.kind).is_none() {
+                                remote_cands.push(c.clone());
+                                new_cands.push(c);
+                            }
                         }
                         for c in &new_cands {
                             if c.kind != CandidateKind::LanV4
@@ -1217,10 +1219,12 @@ tokio::task::yield_now().await;
                             let encoded = ack.encode(crypto);
                             let _ = sock.send_to(&encoded, src).await;
                             let _ = sock.send_to(&encoded, src).await;
-                            tokio::time::sleep(Duration::from_millis(15)).await;
-                            let _ = sock.send_to(&encoded, src).await;
-                            tokio::time::sleep(Duration::from_millis(30)).await;
-                            let _ = sock.send_to(&encoded, src).await;
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                                let _ = sock.send_to(&encoded, src).await;
+                                tokio::time::sleep(Duration::from_millis(30)).await;
+                                let _ = sock.send_to(&encoded, src).await;
+                            });
                             host_acked = Some((sock_idx, src));
                         }
                     }

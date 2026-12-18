@@ -91,15 +91,6 @@ public static class TerminalProtocol
         return true;
     }
 
-    public static byte[] EncodeFrame(byte type, ReadOnlySpan<byte> payload)
-    {
-        var buffer = new byte[5 + payload.Length];
-        buffer[0] = type;
-        BinaryPrimitives.WriteUInt32BigEndian(buffer.AsSpan(1, 4), (uint)payload.Length);
-        payload.CopyTo(buffer.AsSpan(5));
-        return buffer;
-    }
-
     public static async Task WriteFrameAsync(
         Stream stream,
         byte type,

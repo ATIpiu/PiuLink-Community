@@ -1,0 +1,62 @@
+name: Sync Support Code Knowledge
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/**'
+      - 'engines/rust/**'
+      - 'crates/**'
+      - 'packages/**'
+      - 'piulink-android/app/src/main/**'
+      - 'services/diagnostics/**'
+      - 'services/rendezvous/**'
+      - 'services/piulink-support/knowledge/**'
+      - 'services/piulink-support/scripts/build_code_index.py'
+      - '.github/workflows/sync-code-knowledge.yml'
+  workflow_dispatch:
+
+jobs:
+  build-and-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Rebuild compact code knowledge index
+        run: python3 services/piulink-support/scripts/build_code_index.py
+
+      - name: Upload code_index.json artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: piulink-support-code-index
+          path: services/piulink-support/knowledge/code_index.json
+          retention-days: 14
+
+      - name: Push updated knowledge to support server (if SSH secrets configured)
+        if: ${{ secrets.SUPPORT_SYNC_SSH_KEY != '' && secrets.SUPPORT_SYNC_HOST != '' }}
+        env:
+          SSH_KEY: ${{ secrets.SUPPORT_SYNC_SSH_KEY }}
+          SSH_HOST: ${{ secrets.SUPPORT_SYNC_HOST }}
+          SSH_PORT: ${{ secrets.SUPPORT_SYNC_PORT || '2222' }}
+          SSH_USER: ${{ secrets.SUPPORT_SYNC_USER || 'atipiu-home' }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/support_sync_key
+          chmod 600 ~/.ssh/support_sync_key
+          tar -czf /tmp/piulink-support-knowledge-src.tar.gz -C services/piulink-support/knowledge/src .
+          scp -i ~/.ssh/support_sync_key -P "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+            services/piulink-support/knowledge/*.md \
+            services/piulink-support/knowledge/code_index.json \
+            services/piulink-support/knowledge/lookup.py \
+            /tmp/piulink-support-knowledge-src.tar.gz \
+            "${SSH_USER}@${SSH_HOST}:~/piulink-support/knowledge/"
+          ssh -i ~/.ssh/support_sync_key -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+            "${SSH_USER}@${SSH_HOST}" \
+            "mkdir -p ~/piulink-support/knowledge/src && tar -xzf ~/piulink-support/knowledge/piulink-support-knowledge-src.tar.gz -C ~/piulink-support/knowledge/src && rm -f ~/piulink-support/knowledge/piulink-support-knowledge-src.tar.gz"
+          rm -f ~/.ssh/support_sync_key /tmp/piulink-support-knowledge-src.tar.gz

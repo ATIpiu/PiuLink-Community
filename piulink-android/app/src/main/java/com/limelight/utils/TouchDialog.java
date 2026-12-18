@@ -54,15 +54,6 @@ public final class TouchDialog extends AlertDialog.Builder {
         return dialog;
     }
 
-    public static void prepareHeader(AlertDialog dialog, CharSequence title) {
-        Context context = dialog.getContext();
-        if (!UiHelper.isTouchscreenClient(context)) return;
-        ImageButton close = closeButton(context);
-        close.setOnClickListener(v -> dialog.cancel());
-        dialog.setCustomTitle(header(context, title, null, close));
-        fitOnShow(dialog);
-    }
-
     static void prepareProgressHeader(AlertDialog dialog, View content) {
         Context context = dialog.getContext();
         if (!UiHelper.isTouchscreenClient(context)) {

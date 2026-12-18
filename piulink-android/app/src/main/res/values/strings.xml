@@ -138,10 +138,6 @@
     <string name="auto_bitrate_poor_network">Network frame loss · automatic bitrate enabled</string>
     <string name="poor_connection_msg">Poor connection to PC</string>
     <string name="perf_overlay_streamdetails">Video stream: %1$s %2$.2f FPS</string>
-    <string name="perf_overlay_network_path_ipv4">Connection path: IPv4 direct</string>
-    <string name="perf_overlay_network_path_ipv6">Connection path: IPv6 direct</string>
-    <string name="perf_overlay_network_path_tailscale">Connection path: Tailscale (underlay direct/relay unavailable)</string>
-    <string name="perf_overlay_network_path_unknown">Connection path: hostname (IP version unavailable)</string>
     <string name="perf_overlay_decoder">Decoder: %1$s</string>
     <string name="perf_overlay_incomingfps">Incoming frame rate from network: %1$.2f FPS</string>
     <string name="perf_overlay_renderingfps">Rendering frame rate: %1$.2f FPS</string>

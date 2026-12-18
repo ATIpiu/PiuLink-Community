@@ -1095,7 +1095,12 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
             // PiuLink Rust Host uses its dedicated 48984-49010 port block and can run
             // side-by-side with an independent Sunshine installation on 47984-48010.
             worker = match Worker::start(session) {
-                Ok(started) => Some(started),
+                Ok(started) => {
+                    let _ = thread::Builder::new()
+                        .name("vdd-session-heal".into())
+                        .spawn(owned_vdd_broker::heal_failed_mttvdd_on_startup);
+                    Some(started)
+                }
                 Err(error) => {
                     eprintln!("Service: Worker::start(session={session}) failed: {error:#}");
                     None

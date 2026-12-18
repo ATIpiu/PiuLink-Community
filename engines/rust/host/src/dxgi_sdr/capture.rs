@@ -47,12 +47,10 @@ impl std::fmt::Display for GeometryChanged {
 }
 impl std::error::Error for GeometryChanged {}
 
-#[allow(dead_code)]
 pub(super) fn is_duplication_lost(error: &anyhow::Error) -> bool {
     error.is::<DuplicationLost>()
 }
 
-#[allow(dead_code)]
 pub(super) fn is_geometry_changed(error: &anyhow::Error) -> bool {
     error.is::<GeometryChanged>()
 }
@@ -253,7 +251,6 @@ impl Desktop {
         Self::open_with_device(device, output, scrgb, hdr, None)
     }
 
-    #[allow(dead_code)]
     pub fn reopen_on_device(
         device: &ID3D11Device,
         output: &IDXGIOutput,
@@ -271,12 +268,10 @@ impl Desktop {
         )
     }
 
-    #[allow(dead_code)]
     pub fn size(&self) -> (u32, u32) {
         self.size
     }
 
-    #[allow(dead_code)]
     pub fn rotation(&self) -> u32 {
         self.rotation
     }

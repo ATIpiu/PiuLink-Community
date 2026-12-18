@@ -155,7 +155,7 @@ try {
             if ($LASTEXITCODE -ne 0) { throw 'git rev-parse HEAD failed.' }
             $headSha = ($headShaRaw | Out-String).Trim()
             $runId = ''
-            for ($attempt = 0; $attempt -lt 12; $attempt++) {
+            for ($attempt = 0; $attempt -lt 20; $attempt++) {
                 Start-Sleep -Seconds 3
                 $runsRaw = & gh run list -R ATIpiu/PiuLink-Community --workflow=website.yml --branch $Branch --limit 5 --json databaseId,headSha
                 if ($LASTEXITCODE -ne 0) { throw 'gh run list failed.' }
@@ -163,10 +163,11 @@ try {
                 $matched = $runs | Where-Object { $_.headSha -eq $headSha } | Select-Object -First 1
                 if ($matched) { $runId = [string]$matched.databaseId; break }
             }
-            if ($runId) {
-                & gh run watch $runId -R ATIpiu/PiuLink-Community --exit-status
-                if ($LASTEXITCODE -ne 0) { throw 'website.yml workflow failed.' }
+            if (-not $runId) {
+                throw "Timed out waiting for website.yml workflow run for commit $headSha."
             }
+            & gh run watch $runId -R ATIpiu/PiuLink-Community --exit-status
+            if ($LASTEXITCODE -ne 0) { throw 'website.yml workflow failed.' }
             & node (Join-Path $SiteDir 'tools\check-live-seo.mjs')
             if ($LASTEXITCODE -ne 0) { throw 'check-live-seo.mjs failed.' }
         }

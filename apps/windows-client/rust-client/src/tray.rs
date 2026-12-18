@@ -29,12 +29,13 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, EnumWindows,
     GetClientRect, GetCursorPos, GetMessageW, IsIconic, IsWindow, LoadCursorW, LoadIconW,
-    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, ShowWindow, TranslateMessage, CS_DROPSHADOW, HICON, IDC_ARROW,
-    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MSG, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MB_ICONWARNING, MB_OK,
+    MB_SETFOREGROUND, MSG, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -211,10 +212,10 @@ unsafe extern "system" fn tray_wnd_proc(
                     close_main_window();
                 }
                 CMD_EXIT_STOP_SERVICE => {
-                    DestroyWindow(hwnd);
                     std::thread::spawn(|| {
-                        stop_host_and_service();
-                        close_main_window();
+                        if stop_host_and_service() {
+                            close_main_window();
+                        }
                     });
                 }
                 _ => {}
@@ -630,7 +631,41 @@ unsafe fn show_context_menu(hwnd: HWND) {
     SetForegroundWindow(popup);
 }
 
-fn stop_host_and_service() {
+#[derive(PartialEq, Eq)]
+enum ServiceQueryState {
+    NotInstalled,
+    Stopped,
+    RunningOrOther,
+}
+
+fn query_rust_stream_service() -> ServiceQueryState {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    match Command::new("sc.exe")
+        .args(["query", "PiuLinkRustStream"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(o) => {
+            if o.status.code() == Some(1060) {
+                return ServiceQueryState::NotInstalled;
+            }
+            let txt = String::from_utf8_lossy(&o.stdout);
+            if txt.contains("STOPPED") {
+                ServiceQueryState::Stopped
+            } else if txt.contains("1060") {
+                ServiceQueryState::NotInstalled
+            } else {
+                ServiceQueryState::RunningOrOther
+            }
+        }
+        Err(_) => ServiceQueryState::NotInstalled,
+    }
+}
+
+fn stop_host_and_service() -> bool {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -646,6 +681,15 @@ fn stop_host_and_service() {
         .args(["/F", "/IM", "PiuLink.Host.exe", "/IM", "piulink-direct.exe"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
+
+    if !stopped {
+        match query_rust_stream_service() {
+            ServiceQueryState::NotInstalled | ServiceQueryState::Stopped => {
+                stopped = true;
+            }
+            ServiceQueryState::RunningOrOther => {}
+        }
+    }
 
     if !stopped {
         let verb = to_wide("runas");
@@ -665,20 +709,33 @@ fn stop_host_and_service() {
             if (res as isize) > 32 {
                 for _ in 0..20 {
                     std::thread::sleep(std::time::Duration::from_millis(250));
-                    let out = Command::new("sc.exe")
-                        .args(["query", "PiuLinkRustStream"])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output();
-                    if let Ok(o) = out {
-                        let txt = String::from_utf8_lossy(&o.stdout);
-                        if txt.contains("STOPPED") {
+                    match query_rust_stream_service() {
+                        ServiceQueryState::NotInstalled | ServiceQueryState::Stopped => {
+                            stopped = true;
                             break;
                         }
+                        ServiceQueryState::RunningOrOther => {}
                     }
                 }
             }
         }
     }
+
+    if !stopped {
+        let title = to_wide("PiuLink");
+        let msg = to_wide(
+            "未能停止后台被控服务（可能已取消管理员权限授权），PiuLink 被控服务仍在后台运行。\n\n如需完全退出，请重新选择「完全退出」并允许管理员权限。",
+        );
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                msg.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+            );
+        }
+    }
+    stopped
 }
 
 unsafe fn build_notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {

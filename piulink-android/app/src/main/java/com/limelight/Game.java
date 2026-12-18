@@ -38,7 +38,6 @@ import com.limelight.piulink.AutoCodecPolicy;
 import com.limelight.piulink.MonitorSelection;
 import com.limelight.piulink.StreamViewport;
 import com.limelight.piulink.StreamLayout;
-import com.limelight.piulink.NetworkPathClassifier;
 import com.limelight.piulink.P2pReconnectPolicy;
 import com.limelight.computers.DirectInviteTunnel;
 import com.limelight.piulink.ShortcutRailConfiguration;
@@ -1573,6 +1572,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     @Override
     protected void onDestroy() {
         dismissTvReconnect();
+        cancelActiveTouches();
         if (streamView != null) streamView.removeCallbacks(panFrame);
         panFrameTime = 0;
         if (inputHints != null) { inputHints.close(); inputHints = null; }
@@ -1985,10 +1985,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 event == null ? keyOwners.modifiers() : getModifierState(event), flags);
     }
 
-    public boolean isInputGrabbed() {
-        return grabbedInput;
-    }
-
     public boolean isSessionActive() {
         return connected && conn != null && grabbedInput && activityResumed && hasWindowFocus()
                 && !streamMenuOpen && !shortcutRailOpen && !leavingStream
@@ -2063,27 +2059,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             return handleKeyUp(event);
         }
         return false;
-    }
-
-    private boolean isKeyboardKey(int keyCode) {
-        // Exclude gamepad buttons
-        if (KeyEvent.isGamepadButton(keyCode)) return false;
-        if (keyCode >= KeyEvent.KEYCODE_DPAD_UP && keyCode <= KeyEvent.KEYCODE_DPAD_CENTER) return false;
-        
-        // Exclude system keys that the service does not consume
-        if (keyCode == KeyEvent.KEYCODE_POWER ||
-            keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
-            keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
-            keyCode == KeyEvent.KEYCODE_VOLUME_MUTE ||
-            keyCode == KeyEvent.KEYCODE_HOME) {
-            return false;
-        }
-        if (keyCode == KeyEvent.KEYCODE_BACK &&
-            (prefConfig == null || !prefConfig.externalKeyboardEscPassThrough)) {
-            return false;
-        }
-        
-        return true;
     }
 
     private boolean isExternalHardwareKeyboardEvent(KeyEvent event) {
@@ -4178,16 +4153,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             syncBentoCardDividers(card);
             if (expanded) refreshStreamBitrateLabel();
         });
-    }
-
-    private void showTouchModeDialog() {
-        CharSequence[] choices = {getText(R.string.stream_touch_trackpad_choice), getText(R.string.stream_touch_direct_choice)};
-        TouchDialog.positionOnStreamLeft(new TouchDialog(this)
-                .setTitle(R.string.stream_touch_mode)
-                .setSingleChoiceItems(choices, prefConfig.touchscreenTrackpad ? 0 : 1, (dialog, which) -> {
-                    setTouchMode(which == 0);
-                    dialog.dismiss();
-                }).setNegativeButton(android.R.string.cancel, null).show(), this);
     }
 
     private void setTouchMode(boolean trackpad) {
@@ -7386,42 +7351,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 historyMbps, ceilingKbps / 1000f, hostTarget) +
                 "\n" + getString(R.string.perf_compact_ceiling,
                 networkMode, adaptive);
-    }
-
-    private String buildNetworkPathStatus() {
-        NetworkPathClassifier.Path path = NetworkPathClassifier.classify(
-                getIntent().getStringExtra(EXTRA_HOST));
-        switch (path) {
-            case IPV4_DIRECT:
-                return getString(R.string.perf_overlay_network_path_ipv4);
-            case IPV6_DIRECT:
-                return getString(R.string.perf_overlay_network_path_ipv6);
-            case TAILSCALE_MANAGED:
-                return getString(R.string.perf_overlay_network_path_tailscale);
-            default:
-                return getString(R.string.perf_overlay_network_path_unknown);
-        }
-    }
-
-    private String getActiveVideoCodecDescription() {
-        int format = decoderRenderer != null ? decoderRenderer.getActiveVideoFormat() : 0;
-        String codec;
-        if ((format & MoonBridge.VIDEO_FORMAT_MASK_AV1) != 0) {
-            codec = "AV1";
-        }
-        else if ((format & MoonBridge.VIDEO_FORMAT_MASK_H265) != 0) {
-            codec = "HEVC/H.265";
-        }
-        else if ((format & MoonBridge.VIDEO_FORMAT_MASK_H264) != 0) {
-            codec = "H.264/AVC";
-        }
-        else {
-            codec = "Unknown";
-        }
-        if ((format & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0) {
-            codec += " 10-bit HDR";
-        }
-        return codec;
     }
 
     @Override

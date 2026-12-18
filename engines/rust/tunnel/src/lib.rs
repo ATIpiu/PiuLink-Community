@@ -7,6 +7,7 @@ pub mod net_iface;
 pub mod punch;
 pub mod quic;
 pub mod raw;
+pub mod direct_punch;
 pub mod signal_v3;
 pub mod stun;
 pub mod transport;
@@ -751,18 +752,32 @@ async fn establish(
     let (video_send, video_out) = asynchronous::channel(VIDEO_OUT_QUEUE);
     let ice_overflow = Arc::new(AtomicU64::new(0));
 
-    let from_ice = tokio::spawn(read_ice(
+    struct AbortOnDrop(Option<tokio::task::JoinHandle<Option<String>>>);
+    impl AbortOnDrop {
+        fn disarm(mut self) -> tokio::task::JoinHandle<Option<String>> {
+            self.0.take().expect("task handle already taken")
+        }
+    }
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    let from_ice = AbortOnDrop(Some(tokio::spawn(read_ice(
         path.connection().clone(),
         quic_in,
         raw_in,
         ice_overflow.clone(),
-    ));
-    let to_ice = tokio::spawn(write_ice(
+    ))));
+    let to_ice = AbortOnDrop(Some(tokio::spawn(write_ice(
         path.connection().clone(),
         quic_out,
         priority_out,
         video_out,
-    ));
+    ))));
     let socket = quic::Socket::new(path.local(), path.peer(), quic_send, quic_recv);
 
     let setup = async {
@@ -775,22 +790,29 @@ async fn establish(
         .await
         .map_err(|_| "QUIC handshake timed out".to_string())??;
 
-        let reverse = match quic::authenticate(
-            &connection,
-            cfg.role,
-            &cfg.lease.lease_id,
-            &cfg.client_id,
-            cfg.peer_client_id(),
-            path.fingerprint(),
-            secret,
-            cfg.reverse_file_transfer,
+        let reverse = match tokio::time::timeout(
+            Duration::from_secs(8),
+            quic::authenticate(
+                &connection,
+                cfg.role,
+                &cfg.lease.lease_id,
+                &cfg.client_id,
+                cfg.peer_client_id(),
+                path.fingerprint(),
+                secret,
+                cfg.reverse_file_transfer,
+            ),
         )
         .await
         {
-            Ok(rev) => rev,
-            Err(err) => {
+            Ok(Ok(rev)) => rev,
+            Ok(Err(err)) => {
                 connection.close(quic::APPLICATION_ERROR.into(), b"authentication failed");
                 return Err(err);
+            }
+            Err(_) => {
+                connection.close(quic::APPLICATION_ERROR.into(), b"authentication timed out");
+                return Err("QUIC authentication timed out".to_string());
             }
         };
 
@@ -822,8 +844,8 @@ async fn establish(
     let (endpoint, connection, reverse, counters, fwd) = match setup {
         Ok(v) => v,
         Err(err) => {
-            from_ice.abort();
-            to_ice.abort();
+            drop(from_ice);
+            drop(to_ice);
             path.close().await;
             return Err(err);
         }
@@ -835,8 +857,8 @@ async fn establish(
             path,
             _endpoint: endpoint,
             connection,
-            from_ice,
-            to_ice,
+            from_ice: from_ice.disarm(),
+            to_ice: to_ice.disarm(),
         },
         ReadyInfo {
             peer: peer_str,
@@ -920,6 +942,7 @@ async fn write_ice(
                 if since.elapsed() >= MAX_NETWORK_UNREACHABLE_DURATION {
                     return Some(format!("tunnel network unreachable: {err}"));
                 }
+                tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             }
             Err(err) if is_transient_udp_send_error(&err) => {

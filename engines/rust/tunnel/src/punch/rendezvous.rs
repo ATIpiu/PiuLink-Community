@@ -188,6 +188,7 @@ pub async fn rendezvous_v3_with_deps(
         _ => None,
     };
 
+    let is_simulated = factory.is_simulated();
     let mut telemetry = PunchTelemetry::default();
     let outcome = run_punch_loop(
         role,
@@ -261,6 +262,11 @@ pub async fn rendezvous_v3_with_deps(
             // tasks have stopped, so subsequent traffic must use the data-plane TTL.
             if local.is_ipv4() {
                 sock.set_ttl_v4(64).map_err(|e| format!("restore data socket TTL: {e}"))?;
+            }
+            if !is_simulated {
+                if let SocketAddr::V4(v4) = local {
+                    crate::nat_probe::remember_best_v4_port(*v4.ip(), v4.port());
+                }
             }
             sock.tune_media_buffers();
             let conn = Arc::new(PunchedConn {

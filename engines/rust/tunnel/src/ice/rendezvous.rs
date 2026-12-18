@@ -686,7 +686,11 @@ async fn exchange(
             .timeout_global(Some(Duration::from_secs(5)))
             .build()
             .into();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !stopping.load(Ordering::Acquire) {
+            if std::time::Instant::now() >= deadline {
+                return Err("ICE signaling timed out".into());
+            }
             let res = client
                 .post(&endpoint)
                 .content_type("application/json")

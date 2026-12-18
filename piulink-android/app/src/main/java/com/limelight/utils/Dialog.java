@@ -5,8 +5,6 @@ import java.util.ArrayList;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
-import java.util.UUID;
-import java.nio.charset.StandardCharsets;
 import android.widget.CheckBox;
 
 import com.limelight.R;
@@ -14,9 +12,6 @@ import com.limelight.R;
 public class Dialog implements Runnable {
     private final int topic;
     private final boolean errorNotice;
-    private static String noticeKey(String title, String message) {
-        return "notice/" + UUID.nameUUIDFromBytes((title + "\n" + message).getBytes(StandardCharsets.UTF_8));
-    }
 
     private final String title;
     private final String message;

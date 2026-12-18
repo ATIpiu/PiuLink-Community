@@ -5,8 +5,10 @@ use crate::tls_identity::{compute_cert_sha256_upper, HostTlsIdentity};
 use anyhow::{bail, Result};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -139,11 +141,41 @@ fn sanitize_transfer_filename(raw: &str) -> String {
     }
 }
 
+const MAX_DIRECTORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+#[cfg(windows)]
+fn move_unique(old: &Path, new: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let old = wide(old);
+    let new = wide(new);
+    if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        let error = io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(80 | 183)) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, error));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn move_unique(old: &Path, new: &Path) -> io::Result<()> {
+    fs::hard_link(old, new)?;
+    fs::remove_file(old)
+}
+
 fn commit_unique_file(temp_path: &Path, inbox_dir: &Path, file_name: &str) -> Result<PathBuf> {
     let candidate = inbox_dir.join(file_name);
-    if !candidate.exists() {
-        fs::rename(temp_path, &candidate)?;
-        return Ok(candidate);
+    match move_unique(temp_path, &candidate) {
+        Ok(()) => return Ok(candidate),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err.into()),
     }
     let stem = Path::new(file_name)
         .file_stem()
@@ -160,9 +192,10 @@ fn commit_unique_file(temp_path: &Path, inbox_dir: &Path, file_name: &str) -> Re
             format!("{stem} ({idx}).{ext}")
         };
         let next = inbox_dir.join(name);
-        if !next.exists() {
-            fs::rename(temp_path, &next)?;
-            return Ok(next);
+        match move_unique(temp_path, &next) {
+            Ok(()) => return Ok(next),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
         }
     }
     bail!("Exhausted unique filename attempts in inbox.");
@@ -214,7 +247,12 @@ fn handle_tls_transfer(
     let size = i64::from_be_bytes(header[14..22].try_into()?);
 
     let cfg = manager.load_or_create()?;
-    let max_bytes = cfg.max_file_size_mb.saturating_mul(1024 * 1024);
+    let cfg_max_bytes = cfg.max_file_size_mb.saturating_mul(1024 * 1024);
+    let max_bytes = if is_dir {
+        cfg_max_bytes.max(MAX_DIRECTORY_BYTES)
+    } else {
+        cfg_max_bytes
+    };
     if !(8..=128).contains(&device_len)
         || !(32..=128).contains(&token_len)
         || !(1..=512).contains(&name_len)
@@ -311,8 +349,27 @@ fn validate_safe_rel_subpath(raw: &str) -> Result<PathBuf> {
     Ok(clean)
 }
 
+fn create_unique_dir(inbox_dir: &Path, dir_name: &str) -> Result<PathBuf> {
+    let first = inbox_dir.join(dir_name);
+    match fs::create_dir(&first) {
+        Ok(()) => return Ok(first),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err.into()),
+    }
+    for idx in 1..=9999u32 {
+        let candidate = inbox_dir.join(format!("{dir_name} ({idx})"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    bail!("Exhausted unique directory attempts in inbox.");
+}
+
 fn unpack_directory_stream(temp_path: &Path, inbox_dir: &Path, dir_name: &str) -> Result<PathBuf> {
     let mut f = File::open(temp_path)?;
+    let archive_len = f.metadata()?.len();
     let mut count_buf = [0u8; 4];
     f.read_exact(&mut count_buf)?;
     let count = u32::from_be_bytes(count_buf);
@@ -320,48 +377,50 @@ fn unpack_directory_stream(temp_path: &Path, inbox_dir: &Path, dir_name: &str) -
         bail!("Directory transfer exceeds maximum file count.");
     }
 
-    let mut target_root = inbox_dir.join(dir_name);
-    if target_root.exists() {
-        for idx in 1..=9999u32 {
-            let candidate = inbox_dir.join(format!("{dir_name} ({idx})"));
-            if !candidate.exists() {
-                target_root = candidate;
-                break;
+    let target_root = create_unique_dir(inbox_dir, dir_name)?;
+    let unpack_res: Result<()> = (|| {
+        let mut unpacked_bytes = 0u64;
+        for _ in 0..count {
+            let mut len_buf = [0u8; 2];
+            f.read_exact(&mut len_buf)?;
+            let path_len = u16::from_be_bytes(len_buf) as usize;
+            if path_len == 0 || path_len > 512 {
+                bail!("Invalid entry path length in directory transfer.");
             }
-        }
-    }
-    fs::create_dir_all(&target_root)?;
+            let mut path_bytes = vec![0u8; path_len];
+            f.read_exact(&mut path_bytes)?;
+            let rel_str = std::str::from_utf8(&path_bytes)?;
+            let rel = validate_safe_rel_subpath(rel_str)?;
 
-    for _ in 0..count {
-        let mut len_buf = [0u8; 2];
-        f.read_exact(&mut len_buf)?;
-        let path_len = u16::from_be_bytes(len_buf) as usize;
-        if path_len == 0 || path_len > 512 {
-            bail!("Invalid entry path length in directory transfer.");
-        }
-        let mut path_bytes = vec![0u8; path_len];
-        f.read_exact(&mut path_bytes)?;
-        let rel_str = std::str::from_utf8(&path_bytes)?;
-        let rel = validate_safe_rel_subpath(rel_str)?;
+            let mut size_buf = [0u8; 8];
+            f.read_exact(&mut size_buf)?;
+            let mut remaining = u64::from_be_bytes(size_buf);
+            unpacked_bytes = unpacked_bytes.saturating_add(remaining);
+            if unpacked_bytes > archive_len {
+                bail!("Directory archive entry size exceeds archive length.");
+            }
 
-        let mut size_buf = [0u8; 8];
-        f.read_exact(&mut size_buf)?;
-        let mut remaining = u64::from_be_bytes(size_buf);
+            let dest = target_root.join(&rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+                validate_no_reparse_components(parent)?;
+            }
+            let mut out = OpenOptions::new().write(true).create_new(true).open(&dest)?;
+            let mut buf = [0u8; 65536];
+            while remaining > 0 {
+                let chunk = (remaining as usize).min(buf.len());
+                f.read_exact(&mut buf[..chunk])?;
+                out.write_all(&buf[..chunk])?;
+                remaining -= chunk as u64;
+            }
+            out.flush()?;
+        }
+        Ok(())
+    })();
 
-        let dest = target_root.join(&rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-            validate_no_reparse_components(parent)?;
-        }
-        let mut out = OpenOptions::new().write(true).create_new(true).open(&dest)?;
-        let mut buf = [0u8; 65536];
-        while remaining > 0 {
-            let chunk = (remaining as usize).min(buf.len());
-            f.read_exact(&mut buf[..chunk])?;
-            out.write_all(&buf[..chunk])?;
-            remaining -= chunk as u64;
-        }
-        out.flush()?;
+    if let Err(err) = unpack_res {
+        let _ = fs::remove_dir_all(&target_root);
+        return Err(err);
     }
     Ok(target_root)
 }

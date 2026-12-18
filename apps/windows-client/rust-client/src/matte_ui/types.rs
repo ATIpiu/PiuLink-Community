@@ -225,6 +225,7 @@ pub(super) struct TransferItem {
     pub(super) detail: String,
     pub(super) progress: f64,
     pub(super) status: TransferStatus,
+    pub(super) cancel: Arc<AtomicBool>,
 }
 
 pub(super) struct PendingPrompt {

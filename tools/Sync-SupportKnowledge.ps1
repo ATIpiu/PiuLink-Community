@@ -1,0 +1,53 @@
+[CmdletBinding()]
+param(
+    [string]$RemoteHost = "atipiu-home@192.168.1.30",
+    [string]$RemoteKnowledgeDir = "~/piulink-support/knowledge",
+    [switch]$SkipUpload
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$Builder = Join-Path $RepoRoot "services\piulink-support\scripts\build_code_index.py"
+$KnowledgeDir = Join-Path $RepoRoot "services\piulink-support\knowledge"
+
+$Python = "C:\Users\15227\.hub\runtimes\python\python.exe"
+if (-not (Test-Path $Python)) {
+    $Python = "python"
+}
+
+Write-Host "[1/2] Rebuilding compact code knowledge index..."
+& $Python $Builder --repo-root $RepoRoot --output (Join-Path $KnowledgeDir "code_index.json")
+if ($LASTEXITCODE -ne 0) {
+    throw "build_code_index.py failed with exit code $LASTEXITCODE"
+}
+
+if ($SkipUpload) {
+    Write-Host "[2/2] -SkipUpload specified; local code_index.json updated."
+    exit 0
+}
+
+Write-Host "[2/2] Syncing knowledge (*.md + code_index.json + lookup.py + src/) to $RemoteHost`:$RemoteKnowledgeDir..."
+$SrcTar = Join-Path $env:TEMP "piulink-support-knowledge-src.tar.gz"
+if (Test-Path $SrcTar) { Remove-Item $SrcTar -Force }
+tar -czf $SrcTar -C (Join-Path $KnowledgeDir "src") .
+if ($LASTEXITCODE -ne 0) {
+    throw "tar knowledge/src failed with exit code $LASTEXITCODE"
+}
+
+$Files = @()
+$Files += Get-ChildItem -Path $KnowledgeDir -Filter "*.md" | Select-Object -ExpandProperty FullName
+$Files += (Join-Path $KnowledgeDir "code_index.json")
+$Files += (Join-Path $KnowledgeDir "lookup.py")
+$Files += $SrcTar
+
+& scp -o ConnectTimeout=8 @Files "${RemoteHost}:${RemoteKnowledgeDir}/"
+if ($LASTEXITCODE -ne 0) {
+    throw "scp sync failed with exit code $LASTEXITCODE"
+}
+
+ssh -o ConnectTimeout=8 $RemoteHost "mkdir -p $RemoteKnowledgeDir/src && tar -xzf $RemoteKnowledgeDir/piulink-support-knowledge-src.tar.gz -C $RemoteKnowledgeDir/src && rm -f $RemoteKnowledgeDir/piulink-support-knowledge-src.tar.gz"
+if ($LASTEXITCODE -ne 0) {
+    throw "remote extract failed with exit code $LASTEXITCODE"
+}
+
+Write-Host "Done! Support bot hot-reloads code_index.json & src/ automatically on next query."

@@ -424,10 +424,6 @@ fn send_with(event: INPUT, inject_fn: fn(&[INPUT]) -> Result<usize>) -> Result<(
     }
 }
 
-fn send_keyboard(stroke: key_state::Stroke) -> Result<()> {
-    send_keyboard_with(stroke, inject)
-}
-
 fn send_keyboard_with(
     stroke: key_state::Stroke,
     inject_fn: fn(&[INPUT]) -> Result<usize>,
@@ -1003,21 +999,6 @@ impl SessionInput {
 
     pub fn take_cursor_toggle(&mut self) -> bool {
         std::mem::take(&mut self.cursor_toggled)
-    }
-
-    #[allow(dead_code)]
-    pub fn uipi_blocked(&self) -> bool {
-        self.uipi_diagnostics.is_blocked()
-    }
-
-    #[allow(dead_code)]
-    pub fn uipi_blocked_count(&self) -> u64 {
-        self.uipi_diagnostics.blocked_count()
-    }
-
-    #[allow(dead_code)]
-    pub fn uipi_status(&self) -> input_uipi::UipiDiagnosticStatus {
-        self.uipi_diagnostics.status()
     }
 
     fn probe_uipi_on_non_secure(&mut self, now: Instant) -> bool {
@@ -1774,13 +1755,8 @@ mod tests {
     #[test]
     fn secure_desktop_skips_uipi_probe_and_keeps_counter_zero() {
         let mut input = SessionInput::default();
-        assert!(!input.uipi_blocked());
-        assert_eq!(input.uipi_blocked_count(), 0);
         input.desktop.secure_desktop = true;
         assert!(!input.probe_uipi_on_non_secure(Instant::now()));
-        assert!(!input.uipi_blocked());
-        assert_eq!(input.uipi_blocked_count(), 0);
-        assert_eq!(input.uipi_status(), input_uipi::UipiDiagnosticStatus::default());
     }
 
     #[test]

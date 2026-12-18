@@ -79,18 +79,14 @@ impl Drop for DisplayAwake {
     }
 }
 
-#[allow(dead_code)]
 const BLANKER_CLASS: &[u16] = &[
     b'P' as u16, b'i' as u16, b'u' as u16, b'L' as u16, b'i' as u16, b'n' as u16, b'k' as u16,
     b'S' as u16, b'c' as u16, b'r' as u16, b'e' as u16, b'e' as u16, b'n' as u16, b'B' as u16,
     b'l' as u16, b'a' as u16, b'n' as u16, b'k' as u16, b'e' as u16, b'r' as u16, 0,
 ];
-#[allow(dead_code)]
 const BLANKER_TIMER_ID: usize = 1;
-#[allow(dead_code)]
 const BLANKER_TIMER_MS: u32 = 1000;
 
-#[allow(dead_code)]
 unsafe fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
     let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
     let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -99,7 +95,6 @@ unsafe fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
     (x, y, w, h)
 }
 
-#[allow(dead_code)]
 unsafe extern "system" fn blanker_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -140,7 +135,6 @@ unsafe extern "system" fn blanker_wndproc(
     }
 }
 
-#[allow(dead_code)]
 fn is_overlay_window_live(hwnd: isize) -> bool {
     let hwnd = hwnd as HWND;
     !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 }
@@ -162,13 +156,11 @@ pub(crate) fn screen_off_ack(off: bool, applied: bool) -> u32 {
 /// Covers all physical displays on the host with a click-through solid black overlay
 /// marked `WDA_EXCLUDEFROMCAPTURE` so DXGI/WGC streaming continues uninterrupted while
 /// the physical screen remains blank. Automatically torn down on drop.
-#[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct HostScreenBlanker {
     active: Option<(isize, JoinHandle<()>)>,
 }
 
-#[allow(dead_code)]
 impl HostScreenBlanker {
     pub(crate) fn is_active(&self) -> bool {
         self.active

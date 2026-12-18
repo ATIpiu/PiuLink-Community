@@ -40,9 +40,6 @@ import android.view.SurfaceHolder;
 
 public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements Choreographer.FrameCallback {
 
-    private static final boolean USE_FRAME_RENDER_TIME = false;
-    private static final boolean FRAME_RENDER_TIME_ONLY = USE_FRAME_RENDER_TIME && false;
-
     // Used on versions < 5.0
     private ByteBuffer[] legacyInputBuffers;
 
@@ -76,10 +73,6 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private volatile int outputTransfer = -1;
     private volatile long firstSizePts = Long.MAX_VALUE;
     private android.util.Size nextOutputSize;
-
-    public boolean supportsLiveSize(int width, int height) {
-        return supportsLiveMode(width, height, refreshRate);
-    }
 
     public boolean supportsLiveMode(int width, int height, int fps) {
         MediaCodecInfo.VideoCapabilities caps = liveVideoCaps;
@@ -808,7 +801,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                         reported = true;
                         LimeLog.info("PiuLink desktop first frame monotonicMs=" + renderTimeNanos / 1000000L);
                         perfListener.onFirstVideoFrameRendered();
-                        if (!USE_FRAME_RENDER_TIME && liveVideoCaps == null) mediaCodec.setOnFrameRenderedListener(null, null);
+                        if (liveVideoCaps == null) mediaCodec.setOnFrameRenderedListener(null, null);
                     }
                     android.util.Size size = decodedSize;
                     if (size != null && !size.equals(renderedSize) && presentationTimeUs != Long.MAX_VALUE &&
@@ -816,12 +809,6 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                         renderedSize = size;
                         LimeLog.info("PiuLink rendered " + size + " monotonicMs=" + renderTimeNanos / 1000000L);
                         perfListener.onVideoSizeRendered(size.getWidth(), size.getHeight());
-                    }
-                    long delta = (renderTimeNanos / 1000000L) - (presentationTimeUs / 1000);
-                    if (delta >= 0 && delta < 1000) {
-                        if (USE_FRAME_RENDER_TIME) {
-                            activeWindowVideoStats.totalTimeMs += delta;
-                        }
                     }
                 }
             }, null);
@@ -1243,9 +1230,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                             long delta = SystemClock.uptimeMillis() - (presentationTimeUs / 1000);
                             if (delta >= 0 && delta < 1000) {
                                 activeWindowVideoStats.decoderTimeMs += delta;
-                                if (!USE_FRAME_RENDER_TIME) {
-                                    activeWindowVideoStats.totalTimeMs += delta;
-                                }
+                                activeWindowVideoStats.totalTimeMs += delta;
                             }
                         } else {
                             switch (outIndex) {
@@ -1815,12 +1800,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         activeWindowVideoStats.videoBytesReceived += decodeUnitLength;
         activeWindowVideoStats.totalFrames++;
 
-        if (!FRAME_RENDER_TIME_ONLY) {
-            // Count time from first packet received to enqueue time as receive time
-            // We will count DU queue time as part of decoding, because it is directly
-            // caused by a slow decoder.
-            activeWindowVideoStats.totalTimeMs += enqueueTimeMs - receiveTimeMs;
-        }
+        // Count time from first packet received to enqueue time as receive time
+        // We will count DU queue time as part of decoding, because it is directly
+        // caused by a slow decoder.
+        activeWindowVideoStats.totalTimeMs += enqueueTimeMs - receiveTimeMs;
 
         if (!fetchNextInputBuffer()) {
             return MoonBridge.DR_NEED_IDR;
@@ -1941,33 +1924,6 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         return (int)(globalVideoStats.decoderTimeMs / globalVideoStats.totalFramesReceived);
     }
 
-    public float getTotalFrameLossPercentage() {
-        int totalFrames = globalVideoStats.totalFrames + activeWindowVideoStats.totalFrames;
-        if (totalFrames <= 0) {
-            return 0;
-        }
-
-        int framesLost = globalVideoStats.framesLost + activeWindowVideoStats.framesLost;
-        return framesLost * 100f / totalFrames;
-    }
-
-    public float getRecentFrameLossPercentage() {
-        if (getLastDecodeUnitAgeMs() > 3_000) return 0;
-        int totalFrames = lastWindowVideoStats.totalFrames + activeWindowVideoStats.totalFrames;
-        if (totalFrames <= 0) {
-            return 0;
-        }
-
-        int framesLost = lastWindowVideoStats.framesLost + activeWindowVideoStats.framesLost;
-        return framesLost * 100f / totalFrames;
-    }
-
-    public int getRecentReceivedVideoKbps() {
-        long sampledAt = recentVideoSampleAtMs;
-        return sampledAt > 0 && SystemClock.elapsedRealtime() - sampledAt <= 3_000
-                ? recentReceivedVideoKbps : 0;
-    }
-
     public long getLastDecodeUnitAgeMs() {
         long last = lastDecodeUnitAtMs;
         return last == 0 ? -1 : Math.max(0, SystemClock.elapsedRealtime() - last);
@@ -1976,19 +1932,6 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     public long getLastRenderedFrameAgeMs() {
         long last = lastRenderedFrameAtMs;
         return last == 0 ? -1 : Math.max(0, SystemClock.elapsedRealtime() - last);
-    }
-
-    public int getRecentAverageDecoderLatency() {
-        if (getLastDecodeUnitAgeMs() > 3_000) return 0;
-        int framesReceived = lastWindowVideoStats.totalFramesReceived +
-                activeWindowVideoStats.totalFramesReceived;
-        if (framesReceived <= 0) {
-            return 0;
-        }
-
-        long decoderTimeMs = lastWindowVideoStats.decoderTimeMs +
-                activeWindowVideoStats.decoderTimeMs;
-        return (int)(decoderTimeMs / framesReceived);
     }
 
     static class DecoderHungException extends RuntimeException {

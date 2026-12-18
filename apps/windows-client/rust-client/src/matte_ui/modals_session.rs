@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 use std::collections::BTreeSet;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc as tokio_mpsc;
 use uuid::Uuid;
@@ -725,6 +725,7 @@ pub(super) fn start_send_paths(mut state: Signal<MatteUiState>, target: String, 
             return;
         }
     };
+    let cancel = Arc::new(AtomicBool::new(false));
     let (id, tx) = {
         let mut st = state.write();
         st.transfer_serial += 1;
@@ -735,11 +736,11 @@ pub(super) fn start_send_paths(mut state: Signal<MatteUiState>, target: String, 
             detail: "正在连接文件传输服务…".to_string(),
             progress: 0.0,
             status: TransferStatus::Sending,
+            cancel: Arc::clone(&cancel),
         });
         (id, st.tx.clone())
     };
     std::thread::spawn(move || {
-        let cancel = AtomicBool::new(false);
         let res = (|| -> Result<(), String> {
             let resolved = crate::devices::routes::resolve_for_stream(&target, &cancel)?;
             let route = resolved.tunnel;
@@ -854,6 +855,7 @@ pub(super) fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element 
                         {
                             let pct = item.progress.round() as i32;
                             let bar_style = format!("width: {:.0}%;", item.progress);
+                            let cancel_flag = Arc::clone(&item.cancel);
                             rsx! {
                                 div { class: "p-queue-item",
                                     Icon { kind: IconKind::File, size: 17 }
@@ -864,7 +866,17 @@ pub(super) fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element 
                                             span { style: "{bar_style}" }
                                         }
                                     }
-                                    if item.status == TransferStatus::Done {
+                                    if item.status == TransferStatus::Sending {
+                                        button {
+                                            r#type: "button",
+                                            class: "p-text-button",
+                                            onclick: move |_| {
+                                                cancel_flag.store(true, Ordering::Release);
+                                                announce(state, "正在取消文件传输…");
+                                            },
+                                            "取消"
+                                        }
+                                    } else if item.status == TransferStatus::Done {
                                         Icon { kind: IconKind::CircleCheck, size: 18 }
                                     } else if item.status == TransferStatus::Failed {
                                         Icon { kind: IconKind::CircleAlert, size: 18 }

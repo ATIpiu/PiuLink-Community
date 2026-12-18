@@ -28,18 +28,6 @@ public final class PiuLinkRustBridge {
 
     private PiuLinkRustBridge() { }
 
-    public static boolean isLibraryLoaded() {
-        return libraryLoaded;
-    }
-
-    public static String getLastProbeJson() {
-        return lastProbeJson;
-    }
-
-    public static String getLastSelfTestJson() {
-        return lastSelfTestJson;
-    }
-
     public static String initializeAndProbe(Context context) {
         if (!libraryLoaded) {
             Log.w(TAG, "Skipping Rust core probe: moonlight-core library not loaded");

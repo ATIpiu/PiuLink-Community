@@ -1,0 +1,105 @@
+diagnostics:
+  win_client_status:
+    title: "Windows 控制端状态检查"
+    platform: windows_client
+    read_only: true
+    command: '& "$env:ProgramFiles\ATIPiu Labs\PiuLink Client\piulink.exe" status --json'
+    description: "查看控制端版本、环境及最近状态"
+
+  win_client_diagnose:
+    title: "Windows 控制端一键诊断"
+    platform: windows_client
+    read_only: true
+    command: '& "$env:ProgramFiles\ATIPiu Labs\PiuLink Client\piulink.exe" diagnose --json'
+    description: "收集脱敏后的控制端诊断摘要（优先聚焦异常状态）"
+
+  win_client_tunnel:
+    title: "Windows 控制端 P2P 隧道检查"
+    platform: windows_client
+    read_only: true
+    command: '& "$env:ProgramFiles\ATIPiu Labs\PiuLink Client\piulink.exe" tunnel --json'
+    description: "检查 UDP/STUN/ICE 直连通道状态"
+
+  win_client_error_logs:
+    title: "Windows 控制端报错日志筛选（ERROR/WARN）"
+    platform: windows_client
+    read_only: true
+    command: '& "$env:ProgramFiles\ATIPiu Labs\PiuLink Client\piulink.exe" logs --lines 80 | Select-String -Pattern "ERROR|WARN|fail|timeout|refused" -CaseSensitive:$false | Select-Object -Last 15'
+    description: "仅提取最近 15 条控制端 ERROR/WARN 报错片段，避免粘贴全量日志"
+
+  win_client_logs:
+    title: "Windows 控制端精简日志"
+    platform: windows_client
+    read_only: true
+    command: '& "$env:ProgramFiles\ATIPiu Labs\PiuLink Client\piulink.exe" logs --lines 15 --json'
+    description: "仅查看最近 15 条脱敏控制端事件（建议优先使用客户端内「上传诊断日志」发送回执编号）"
+
+  win_client_upload_logs:
+    title: "Windows 控制端 CLI 上传脱敏诊断日志"
+    platform: windows_client
+    read_only: true
+    command: '& "$env:ProgramFiles\ATIPiu Labs\PiuLink Client\piulink.exe" upload-logs --yes --json'
+    description: "上传控制端脱敏诊断日志并返回 20 位回执编号（可先加 --dry-run 预览）"
+
+  win_host_check:
+    title: "Windows 被控端核心自检"
+    platform: windows_host
+    read_only: true
+    command: '& "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe" check --json'
+    description: "检查服务状态、端口监听、GPU、防火墙与本地 /serverinfo"
+
+  win_host_ps_inspect:
+    title: "Windows 被控端服务、端口与日志一键检查（全版本通用）"
+    platform: windows_host
+    read_only: true
+    command: 'Get-Service PiuLink* -ErrorAction SilentlyContinue | Format-Table Name,Status; Get-Process piulink* -ErrorAction SilentlyContinue | Format-Table ProcessName,Id; Get-NetTCPConnection -LocalPort 48989,48984,48990,48011 -State Listen -ErrorAction SilentlyContinue | Format-Table LocalPort,OwningProcess; Get-ChildItem "$env:LOCALAPPDATA\PiuLink\RustHost\*.log","$env:ProgramData\ATIPiu Labs\PiuLink Host\logs\*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2 | ForEach-Object { "=== $($_.Name) ==="; Get-Content $_.FullName -Tail 25 }'
+    description: "原生 PowerShell 一次查看服务、进程、端口监听及最新日志末尾（不依赖软件版本）"
+
+  win_host_doctor:
+    title: "Windows 被控端 Doctor 深度诊断"
+    platform: windows_host
+    read_only: true
+    command: '& "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe" doctor --json'
+    description: "深度检查被控端服务、显卡编码与驱动"
+
+  win_host_displays:
+    title: "Windows 被控端显示器状态"
+    platform: windows_host
+    read_only: true
+    command: '& "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe" displays --json'
+    description: "排查黑屏、虚拟显示器或分辨率异常"
+
+  win_host_audio:
+    title: "Windows 被控端音频设备"
+    platform: windows_host
+    read_only: true
+    command: '& "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe" audio --json'
+    description: "排查无声音或虚拟声卡问题"
+
+  win_host_tunnel:
+    title: "Windows 被控端 P2P 隧道检查"
+    platform: windows_host
+    read_only: true
+    command: '& "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe" tunnel --json'
+    description: "检查被控端直连打洞状态"
+
+  win_host_error_logs:
+    title: "Windows 被控端报错日志筛选（ERROR/WARN）"
+    platform: windows_host
+    read_only: true
+    command: 'Get-ChildItem "$env:ProgramData\ATIPiu Labs\PiuLink Host\logs\*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2 | Get-Content -Tail 120 | Select-String -Pattern "ERROR|WARN|fail|timeout|refused|stopped" -CaseSensitive:$false | Select-Object -Last 15'
+    description: "兼容全版本，仅提取最近 15 条被控端 ERROR/WARN 报错片段"
+
+  win_host_logs:
+    title: "Windows 被控端精简日志"
+    platform: windows_host
+    read_only: true
+    command: '& "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe" logs --lines 15 --json'
+    description: "仅查看最近 15 条脱敏被控端事件（建议优先使用客户端内「上传诊断日志」发送回执编号）"
+
+  win_host_upload_logs:
+    title: "Windows 被控端 CLI 上传脱敏诊断日志"
+    platform: windows_host
+    read_only: true
+    command: '& "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe" upload-logs --yes --json'
+    description: "上传被控端脱敏诊断日志并返回 20 位回执编号（可先加 --dry-run 预览）"

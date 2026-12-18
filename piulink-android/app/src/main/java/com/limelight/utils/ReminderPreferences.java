@@ -42,13 +42,6 @@ public final class ReminderPreferences {
                 && !legacy.getBoolean("dialog_" + Integer.toHexString(a.getString(topic).hashCode()), false));
     }
 
-    static void migrateNotice(Activity a, int topic, String oldKey) {
-        if (!prefs(a).contains(key(a, topic)) &&
-                a.getSharedPreferences("piulink_suppressed_dialogs", Activity.MODE_PRIVATE).getBoolean(oldKey, false)) {
-            prefs(a).edit().putBoolean(key(a, topic), false).apply();
-        }
-    }
-
     public static boolean shouldShow(Context a, int topic) {
         return prefs(a).getBoolean(MASTER, true) && enabled(a, topic);
     }

@@ -104,6 +104,8 @@ impl Player {
             AssignProcessToJobObject(session._job.as_raw_handle(), session.child.as_raw_handle())
         } == 0
         {
+            let _ = session.child.kill();
+            let _ = session.child.wait();
             return Err("无法将播放器加入可清理的串流会话。".into());
         }
         let mut pipe = session

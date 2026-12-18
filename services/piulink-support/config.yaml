@@ -1,0 +1,53 @@
+bot:
+  app_id_env: QQ_APP_ID
+  secret_env: QQ_APP_SECRET
+  sandbox: false
+  intents:
+    public_messages: true
+
+agy:
+  binary: /home/atipiu-home/.local/bin/agy
+  model: gemini-4-hydrogen
+  effort: low
+  timeout_seconds: 90
+  max_concurrent: 3
+  workspace: /home/atipiu-home/piulink-support/knowledge
+  schema_path: /home/atipiu-home/piulink-support/schema.json
+  diagnostics_path: /home/atipiu-home/piulink-support/diagnostics.yaml
+
+reply:
+  ack_delay_seconds: 4.5
+  ack_text: "🔍 正在为您分析排查中，请稍候..."
+  chunk_size: 1350
+
+session:
+  ttl_seconds: 21600
+  max_turns: 20
+  diag_cache_ttl_seconds: 86400
+
+security:
+  rate_limit_count: 8
+  rate_limit_window_seconds: 60
+  max_input_chars: 12000
+  max_warnings_before_block: 3
+  warning_decay_seconds: 86400
+  block_duration_seconds: 900
+  admin_openids: []
+  admin_bind_code_env: PIULINK_ADMIN_BIND_CODE
+  admin_label: "1522760512"
+
+database:
+  path: /home/atipiu-home/piulink-support/data/support.db
+
+log_server:
+  endpoint: https://47.93.41.226:8443/piulink/v1/diagnostics
+  timeout_seconds: 18
+  max_payload_bytes: 16384
+  read_token_env: PIULINK_DIAGNOSTICS_READ_TOKEN
+  verify_tls: true
+
+code_index:
+  path: /home/atipiu-home/piulink-support/knowledge/code_index.json
+  max_results: 3
+  max_chars: 950
+  min_score: 4.5
