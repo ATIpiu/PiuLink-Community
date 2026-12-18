@@ -134,6 +134,10 @@ pub struct WireState {
     pub vdd_installed: bool,
     pub vdd_enabled: bool,
     pub vdd_status: String,
+    #[serde(default = "default_true")]
+    pub has_physical_display: bool,
+    #[serde(default = "default_true")]
+    pub display_ready: bool,
     pub mic_ready: bool,
     pub mic_has_package: bool,
     pub mic_status: String,
@@ -208,4 +212,8 @@ impl WireReply {
             diagnostics: None,
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }

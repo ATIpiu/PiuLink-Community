@@ -281,6 +281,10 @@ fn find_driver_store_vdd_inf_selects_matching_arch() {
         Some(arm64_inf.as_path())
     );
 
+    // Cross-arch fallback must be rejected when only the opposite architecture exists.
+    let _ = fs::remove_dir_all(&amd64_dir);
+    assert_eq!(vdd::find_driver_store_vdd_inf_in(&dir, false), None);
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -290,11 +294,16 @@ fn build_1167_recovery_ps_script_handles_devcon_pnputil_and_scan() {
     let inf = Path::new(r"C:\Drivers\MttVDD.inf");
     let devcon = Path::new(r"C:\Drivers\devcon.exe");
 
+    let without_inf = vdd::build_1167_recovery_ps_script(pnputil, r"ROOT\DISPLAY\0000", None, None);
+    assert!(!without_inf.contains("/remove-device"));
+    assert!(without_inf.contains("No compatible MttVDD driver INF"));
+
     let with_devcon =
         vdd::build_1167_recovery_ps_script(pnputil, r"ROOT\DISPLAY\0000", Some(inf), Some(devcon));
     assert!(with_devcon.contains(r"/remove-device 'ROOT\DISPLAY\0000'"));
     assert!(with_devcon.contains(r"& 'C:\Drivers\devcon.exe' install 'C:\Drivers\MttVDD.inf' 'Root\MttVDD'"));
     assert!(with_devcon.contains(r"/scan-devices"));
+    assert!(with_devcon.contains(r"if (-not $targetId) { exit 1167 }"));
     assert!(with_devcon.contains(r"/enable-device $targetId"));
 
     let with_pnputil_only =

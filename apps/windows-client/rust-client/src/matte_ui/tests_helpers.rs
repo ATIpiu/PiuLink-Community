@@ -88,6 +88,8 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
             vdd_installed: true,
             vdd_enabled: true,
             vdd_status: "已启用".to_string(),
+            has_physical_display: true,
+            display_ready: true,
             mic_ready: false,
             mic_has_package: true,
             mic_status: "待安装".to_string(),

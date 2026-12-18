@@ -33,7 +33,7 @@ impl Default for PunchOptions {
             stun_override: None,
             stun_v6_override: None,
             disable_sym_birthday,
-            total_timeout: Duration::from_secs(16),
+            total_timeout: Duration::from_secs(12),
         }
     }
 }

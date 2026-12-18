@@ -6,6 +6,27 @@ use anyhow::Result;
 
 use std::time::Duration;
 
+/// Returns `true` when at least one active non-virtual (physical) display is attached on Windows.
+/// On non-Windows targets, returns `true` so cross-platform host-core checks stay unaffected.
+pub fn has_active_physical_display() -> bool {
+    #[cfg(windows)]
+    {
+        enumerate_windows_displays()
+            .into_iter()
+            .any(|d| !d.is_virtual)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// A Host is display-ready only when it has an active physical display OR PiuLink's
+/// designated virtual display driver (`PiuLink Virtual Display` / `MttVDD`) installed.
+pub fn is_host_display_ready(has_physical_display: bool, vdd_installed: bool) -> bool {
+    has_physical_display || vdd_installed
+}
+
 pub(super) fn fallback_headless_display() -> CompanionDisplay {
     CompanionDisplay {
         capture_index: 0,

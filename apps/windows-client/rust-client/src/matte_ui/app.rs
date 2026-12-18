@@ -209,7 +209,7 @@ pub(super) fn App() -> Element {
                                     PiuLinkMark { size: 17 }
                                 }
                                 span { "PiuLink" }
-                                span { class: "p-brand-tag", "开源 · 关于" }
+                                span { class: "p-brand-tag", "v{env!(\"CARGO_PKG_VERSION\")} · 开源 · 关于" }
                             }
                             if in_settings_cockpit {
                                 button {

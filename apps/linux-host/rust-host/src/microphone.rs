@@ -515,33 +515,100 @@ fn spawn_and_verify_pacat(
     Ok((child, stdin))
 }
 
+fn run_pactl_with_timeout(
+    args: &[&str],
+    timeout: std::time::Duration,
+    action_label: &str,
+) -> Result<(std::process::ExitStatus, String, String)> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new("pactl");
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in pactl_runtime_env_overrides() {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| classify_audio_tool_spawn_error("pactl", &e))?;
+
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut pipe) = stdout {
+            let _ = pipe.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut pipe) = stderr {
+            let _ = pipe.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = out_reader.join().unwrap_or_default();
+                let err_out = err_reader.join().unwrap_or_default();
+                return Ok((status, out, err_out));
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                bail!("PulseAudio/PipeWire daemon timed out while running 'pactl {action_label}'.");
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                bail!("Failed to wait for 'pactl {action_label}': {e}");
+            }
+        }
+    }
+}
+
 impl LinuxMicrophoneOutput {
     pub fn open(manager: &MicrophoneManager) -> Result<Self> {
-        use std::process::{Command, Stdio};
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
+        let init_deadline = Instant::now() + Duration::from_secs(5);
         let status = manager.probe_live_status()?;
         if !status.supported {
             for cmd in manager.plan_setup_commands() {
                 if cmd.program == "pactl" {
-                    let output = Command::new(&cmd.program)
-                        .args(&cmd.args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .output()
-                        .map_err(|e| classify_audio_tool_spawn_error(&cmd.program, &e))?;
-                    if !output.status.success() {
-                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    let remaining = init_deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(100));
+                    let arg_refs: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+                    let action = cmd.args.join(" ");
+                    let (status, _out, stderr) =
+                        run_pactl_with_timeout(&arg_refs, remaining, &action)?;
+                    if !status.success() {
+                        let stderr = stderr.trim().to_string();
                         if is_daemon_unreachable_stderr(&stderr) {
                             return Err(classify_pactl_failure(
-                                &cmd.args.join(" "),
-                                output.status.code(),
+                                &action,
+                                status.code(),
                                 &stderr,
                             ));
                         }
-                        let code_str = output
-                            .status
+                        let code_str = status
                             .code()
                             .map(|c| format!(" (exit code {c})"))
                             .unwrap_or_default();
@@ -551,8 +618,7 @@ impl LinuxMicrophoneOutput {
                             format!(": {stderr}")
                         };
                         bail!(
-                            "Failed to create PulseAudio/PipeWire virtual microphone sink/source via 'pactl {}'{code_str}{detail}.",
-                            cmd.args.join(" ")
+                            "Failed to create PulseAudio/PipeWire virtual microphone sink/source via 'pactl {action}'{code_str}{detail}."
                         );
                     }
                 }

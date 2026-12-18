@@ -178,6 +178,8 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                 span { "被控服务运行中 · {primary_ip}:{port_now}" }
                             } else if !host.installed {
                                 span { "未检测到本机被控组件 · :{port_now}" }
+                            } else if !host.display_ready {
+                                span { "未就绪（无物理屏且未装虚拟屏幕） · :{port_now}" }
                             } else {
                                 span { "正在启动被控服务 · :{port_now}" }
                             }

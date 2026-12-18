@@ -543,6 +543,9 @@ struct StreamPage {
     });
     // 帮助浮层跨重连留存且关闭时新会话未就绪：CONNECTED 翻转（首帧上屏）后补做恢复 + 锁屏自动解锁
     this.viewModel.onConnected = (): void => {
+      if (!this.pageDisposed && !this.streamExiting && !this.viewModel.isStopping) {
+        this.lifecycleManager.markStreamConnected();
+      }
       if (this.hostScreenOff && !this.pageDisposed && !this.streamExiting) {
         try {
           MoonBridge.sendPiuLinkControl(6, 1);
@@ -2490,7 +2493,6 @@ struct StreamPage {
       await this.launchStream();
       if (this.pageDisposed || this.streamExiting || this.viewModel.isStopping) return;
       this.streamStartedAtMs = Date.now();
-      this.lifecycleManager.markStreamConnected();
 
       // 串流就绪后再做 AI 服务可用性探测，避免与启动链路抢带宽
       this.probeAiAvailableDeferred();
@@ -3054,6 +3056,7 @@ struct StreamPage {
    */
   async reconnectStreaming(): Promise<void> {
     if (!await this.confirmStreamPeer()) return;
+    this.lifecycleManager.consumeReconnectAttempt();
     Logger.info('StreamPage', '[StreamPage] 开始重连串流...');
     try {
       this.stopClipboardSync();
@@ -3079,7 +3082,6 @@ struct StreamPage {
       await this.launchStream();
       if (this.pageDisposed || this.streamExiting || this.viewModel.isStopping) return;
       this.streamStartedAtMs = Date.now();
-      this.lifecycleManager.markStreamConnected();
 
       // 连接终止时已停用键盘转发，重连成功后恢复（条件判断在 startKeyInterceptor
       // 内部；复核逻辑同 startStreaming：不能用等首帧才翻转的 isConnected，
@@ -3098,9 +3100,9 @@ struct StreamPage {
 
       await this.startClipboardSync();
       if (this.pageDisposed || this.streamExiting || this.viewModel.isStopping) return;
-      Logger.info('StreamPage', '[StreamPage] 重连串流成功');
+      Logger.info('StreamPage', '[StreamPage] 重连串流已发起，等待首帧');
 
-      ToastQueue.show({ message: '已重新连接' });
+      ToastQueue.show({ message: '正在连接...' });
     } catch (err) {
       this.resetStreamFrameHints();
       Logger.error('StreamPage', '[StreamPage] 重连串流失败:', err);

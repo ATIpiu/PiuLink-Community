@@ -515,10 +515,11 @@ impl HostRuntimeState {
                         )
                     }
                     "repairDesktop" => match self.recovery.repair_desktop() {
-                        Ok(report) => WireReply::ok_with_message(
+                        Ok(report) if report.succeeded => WireReply::ok_with_message(
                             self.snapshot_state(false, false, None, false),
                             report.message,
                         ),
+                        Ok(report) => WireReply::err(report.message),
                         Err(err) => WireReply::err(err.to_string()),
                     },
                     "recoverWindows" => {
@@ -526,6 +527,9 @@ impl HostRuntimeState {
                             Ok(report) => report,
                             Err(err) => return WireReply::err(err.to_string()),
                         };
+                        if !report.succeeded {
+                            return WireReply::err(report.message);
+                        }
                         let msg = if self.allow_shell_launch && !report.had_pending_journal {
                             let moved = crate::display_topology::gather_windows_to_primary();
                             format!("Recovered {moved} window(s) onto the primary display.")
@@ -798,18 +802,31 @@ impl HostRuntimeState {
                         }
                     }
                     "openWebAccess" => {
-                        let url = format!(
-                            "http://127.0.0.1:{}",
-                            self.config.get_configured_http_port()
-                        );
+                        let host_ui = std::env::current_exe()
+                            .ok()
+                            .and_then(|exe| exe.parent().map(|d| d.join("PiuLink.Host.exe")))
+                            .filter(|p| p.is_file())
+                            .or_else(|| {
+                                std::env::var_os("ProgramFiles").map(|pf| {
+                                    PathBuf::from(pf)
+                                        .join("ATIPiu Labs")
+                                        .join("PiuLink Host")
+                                        .join("PiuLink.Host.exe")
+                                })
+                            })
+                            .filter(|p| p.is_file());
+                        let target = host_ui
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "https://blog.atipiu.org/piulink/web".to_string());
                         if self.allow_shell_launch {
-                            if let Err(err) = launch_shell_target(&url) {
+                            if let Err(err) = launch_shell_target(&target) {
                                 return WireReply::err(format!("Failed to open Web Access: {err}"));
                             }
                         }
                         WireReply::ok_with_message(
                             self.snapshot_state(false, false, None, false),
-                            url,
+                            target,
                         )
                     }
                     "openSendFiles" => {

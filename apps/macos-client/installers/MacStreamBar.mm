@@ -2490,9 +2490,7 @@ void ipcLoop() {
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         nextOff = !gUiState.hostScreenOff;
-        gUiState.hostScreenOff = nextOff;
     }
-    savePersistedHostScreenOff(nextOff);
     piulinkSendPiuLinkControl(6, nextOff ? 1 : 0);
     wakeCocoaEventLoop();
 }
@@ -2503,9 +2501,7 @@ void ipcLoop() {
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         nextLock = !gUiState.lockOnDisconnect;
-        gUiState.lockOnDisconnect = nextLock;
     }
-    savePersistedLockOnDisconnect(nextLock);
     piulinkSendPiuLinkControl(7, nextLock ? 1 : 0);
     wakeCocoaEventLoop();
 }

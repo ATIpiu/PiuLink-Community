@@ -22,6 +22,7 @@ pub struct HostRuntimeState {
     pub file_transfer: FileTransferManager,
     pub invite_bridge: Option<PreloginInviteBridge>,
     pub cached_vdev: VirtualDeviceStatus,
+    pub cached_has_physical_display: bool,
     pub cached_ssh: SshServerStatus,
     pub cached_tailscale_ready: bool,
     pub cached_tailscale_ip: Option<String>,
@@ -95,6 +96,7 @@ impl HostRuntimeState {
             file_transfer,
             invite_bridge: None,
             cached_vdev,
+            cached_has_physical_display: crate::companion::has_active_physical_display(),
             cached_ssh,
             cached_tailscale_ready,
             cached_tailscale_ip,
@@ -116,6 +118,7 @@ impl HostRuntimeState {
 
     pub fn refresh_probes(&mut self) {
         self.cached_vdev = self.virtual_devices.probe();
+        self.cached_has_physical_display = crate::companion::has_active_physical_display();
         self.cached_ssh = self.ssh.probe_status();
         let (ts_health, ts_ip) = probe_tailscale();
         self.cached_tailscale_ready = ts_health.state == ComponentState::Ready;
@@ -264,8 +267,13 @@ impl HostRuntimeState {
         let ssh_running = self.cached_ssh.running;
         let ssh_status = self.cached_ssh.status.clone();
 
+        let display_ready = crate::companion::is_host_display_ready(
+            self.cached_has_physical_display,
+            self.cached_vdev.vdd_installed,
+        );
+
         WireState {
-            ready: true,
+            ready: display_ready,
             enabled,
             link,
             approval,
@@ -287,6 +295,8 @@ impl HostRuntimeState {
             vdd_installed: self.cached_vdev.vdd_installed,
             vdd_enabled,
             vdd_status,
+            has_physical_display: self.cached_has_physical_display,
+            display_ready,
             mic_ready,
             mic_has_package: self.cached_vdev.mic_has_package,
             mic_status,

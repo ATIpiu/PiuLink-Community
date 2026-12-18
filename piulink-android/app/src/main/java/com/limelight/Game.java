@@ -4687,14 +4687,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         boolean shown = com.limelight.utils.ReminderPreferences.showProgress(this, dialog,
                 getText(R.string.tv_connection_lost), R.string.tv_connection_lost);
         if (shown) {
-            View retry = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-            retry.setVisibility(View.GONE);
-            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();
-            retry.setOnClickListener(v -> {
-                retry.setVisibility(View.GONE);
-                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();
-                waitForTvNetwork(dialog, SystemClock.elapsedRealtime(), 1);
-            });
+            wireTvRetryButton(dialog, false);
         }
         stopConnection(() -> {
             if (tvReconnectDialog != dialog || isFinishing() || isDestroyed()) return;
@@ -4728,16 +4721,40 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
     }
 
+    private void wireTvRetryButton(AlertDialog dialog, boolean visible) {
+        View retry = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        View negative = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+        if (retry != null) {
+            retry.setVisibility(visible ? View.VISIBLE : View.GONE);
+            retry.setOnClickListener(v -> {
+                retry.setVisibility(View.GONE);
+                if (negative != null) {
+                    negative.requestFocus();
+                }
+                if (!com.limelight.utils.ReminderPreferences.shouldShow(this, R.string.tv_connection_lost)) {
+                    dialog.hide();
+                }
+                waitForTvNetwork(dialog, SystemClock.elapsedRealtime(), 1);
+            });
+            if (visible) {
+                retry.requestFocus();
+            } else if (negative != null) {
+                negative.requestFocus();
+            }
+        } else if (negative != null) {
+            negative.requestFocus();
+        }
+    }
+
     private void offerTvRetry(AlertDialog dialog, int message) {
-        if (!dialog.isShowing()) {
-            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
-            cancelTvReconnect();
+        if (leavingStream || streamPageStopped || isFinishing() || isDestroyed() || tvReconnectDialog != dialog) {
             return;
         }
+        if (!dialog.isShowing()) {
+            dialog.show();
+        }
         dialog.setMessage(getString(message));
-        View retry = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-        retry.setVisibility(View.VISIBLE);
-        retry.requestFocus();
+        wireTvRetryButton(dialog, true);
     }
 
     private void dismissTvReconnect() {

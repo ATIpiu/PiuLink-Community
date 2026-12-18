@@ -1000,7 +1000,8 @@ fn upload_value(payload: &serde_json::Value, endpoint: &str) -> Result<String, S
         return Err("摘要超出上传大小限制。".into());
     }
     let mut response = send_payload(data.as_slice(), endpoint)?;
-    if response.status().as_u16() == 400 {
+    let status = response.status().as_u16();
+    if status == 400 || (status == 413 && data.len() > LEGACY_MAX_PAYLOAD_BYTES) {
         let legacy_data = legacy_compatible_payload(payload)?;
         response = send_payload(legacy_data.as_slice(), endpoint)?;
     }
@@ -1309,6 +1310,66 @@ mod tests {
             .unwrap()
             .iter()
             .all(|e| e.get("detail").is_none()));
+    }
+
+    #[test]
+    fn upload_retries_once_with_legacy_payload_on_413_for_large_report() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let mut events = Vec::new();
+        for i in 0..70 {
+            events.push(serde_json::json!({
+                "time": 1765850000 + i,
+                "code": "connect.p2p",
+                "level": "error",
+                "reason": "timeout",
+                "detail": format!("detail_{i}_{}", "d".repeat(200)),
+            }));
+        }
+        let payload = serde_json::json!({
+            "schema": 1,
+            "platform": "windows-client",
+            "version": "0.3.404",
+            "description": "connect [ip]",
+            "events": events,
+        });
+        let raw_len = serde_json::to_vec(&payload).unwrap().len();
+        assert!(raw_len > LEGACY_MAX_PAYLOAD_BYTES && raw_len <= MAX_PAYLOAD_BYTES);
+
+        let fixture = std::thread::spawn(move || {
+            let mut seen_bodies = Vec::new();
+            for attempt in 0..2 {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("Content-Length") {
+                            length = value.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                seen_bodies.push(bytes);
+                if attempt == 0 {
+                    stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n").unwrap();
+                } else {
+                    stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 20\r\n\r\n11223344556677889900").unwrap();
+                }
+            }
+            seen_bodies
+        });
+        assert_eq!(upload_value(&payload, &endpoint).unwrap(), "11223344556677889900");
+        let bodies = fixture.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].len() > LEGACY_MAX_PAYLOAD_BYTES);
+        assert!(bodies[1].len() <= LEGACY_MAX_PAYLOAD_BYTES);
     }
 
     #[test]

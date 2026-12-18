@@ -99,6 +99,13 @@ def main(
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,150}", tag):
             raise ValueError(f"Invalid release tag: {tag}")
 
+    resolved_key = resolve_signing_key(signing_key)
+    if require_signature and resolved_key is None:
+        raise RuntimeError(
+            "No update signing key available. Provide --signing-key, PIULINK_UPDATE_SIGNING_KEY, "
+            "or place the key at ~/.piulink-keys/update-signing-ed25519.pkcs8.b64."
+        )
+
     dist = ROOT / "updates"
     catalog = dist / "channels.json"
     channels = json.loads(catalog.read_text("utf-8"))
@@ -172,17 +179,11 @@ def main(
     new.replace(catalog)
 
     sig_path = dist / "channels.json.sig"
-    resolved_key = resolve_signing_key(signing_key)
     if resolved_key is not None:
         key_arg, env = resolved_key
         subprocess.run([str(builder), "sign", str(catalog), key_arg, str(sig_path)], check=True, env=env)
         subprocess.run([str(builder), "verify", str(catalog), str(sig_path)], check=True)
         print(f"Signed and verified {sig_path}")
-    elif require_signature:
-        raise RuntimeError(
-            "No update signing key available. Provide --signing-key, PIULINK_UPDATE_SIGNING_KEY, "
-            "or place the key at ~/.piulink-keys/update-signing-ed25519.pkcs8.b64."
-        )
     else:
         print(
             "WARNING: updates/channels.json was updated WITHOUT refreshing updates/channels.json.sig "

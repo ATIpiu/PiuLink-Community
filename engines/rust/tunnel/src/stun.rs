@@ -11,7 +11,7 @@ use std::{
 pub const STUN_PRIMARY_PORT: u16 = 3478;
 pub const STUN_ALT_PORT: u16 = 3479;
 pub const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
-pub const DEFAULT_STUN_DELAYS_MS: &[u64] = &[100, 200, 350];
+pub const DEFAULT_STUN_DELAYS_MS: &[u64] = &[50, 90, 130];
 
 const DOMESTIC_STUN_FALLBACKS: &[(&str, u16)] = &[
     ("stun.chat.bilibili.com", 3478),
@@ -182,19 +182,19 @@ pub async fn probe_stun_batch(
             }
             if has_diff_ip_target {
                 if has_diff_ip_reply(&results) {
-                    // Got primary + different-IP STUN; allow a brief 40ms window for any remaining same-IP alt port.
+                    // Got >=2 distinct-IP STUN replies; allow a brief 25ms window for any remaining alt port.
                     grace_deadline.get_or_insert_with(|| {
-                        tokio::time::Instant::now() + Duration::from_millis(40)
+                        tokio::time::Instant::now() + Duration::from_millis(25)
                     });
                 } else if has_same_ip_pair(&results) {
-                    // Primary + same-IP alt port replied; keep a 120ms window open for the different-IP sec STUN
+                    // Primary + same-IP alt port replied; keep a 90ms window open for the different-IP sec STUN
                     // so Address-Dependent Mapping NAT is not misclassified as Cone.
                     grace_deadline.get_or_insert_with(|| {
-                        tokio::time::Instant::now() + Duration::from_millis(120)
+                        tokio::time::Instant::now() + Duration::from_millis(90)
                     });
                 }
             }
-            let active_deadline = grace_deadline.unwrap_or(base_deadline);
+            let active_deadline = grace_deadline.map_or(base_deadline, |g| g.min(base_deadline));
             let remaining = active_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;

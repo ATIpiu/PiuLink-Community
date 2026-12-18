@@ -74,3 +74,13 @@ $hostCli = "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe"
 piulink-suite doctor --json
 piulink-linux-host doctor --json
 ```
+
+## PiuLink Assist 只读协助（内测）
+
+仅在与可信人工客服私聊时使用。双击 PiuLink-Assist.exe，把 8 位连接码私发给客服，切勿贴到群聊。连接码有效期 10 分钟，匹配一次即失效。程序需要出站访问 TCP 443，无需安装、管理员权限或开放入站端口。
+
+核对客服身份和本机预览，120 秒内输入 YES 并回车才会发送一次摘要。直接回车拒绝，关闭窗口取消等待。已发出的报告无法撤回。摘要包含 Windows 构建号、PiuLink Host 版本、串流服务状态及显示恢复和启动日志末尾各 32 KiB 的错误关键词行数。计数可能来自历史记录，不能单独判定当前故障。中继可以读取摘要，工具不上传日志正文、不执行远程命令、不控制桌面。再次诊断需重新运行并授权。
+
+### PiuLink Files 文件收发内测版
+
+PiuLink-Files.exe 是独立的 Windows 文件工具。阅读提示后勾选同意，主要用于通过可信客服提供的 HTTPS 直链下载补丁。链接不能跳转，需另存为新文件，工具不会自动执行。回传时仅复制手选文件至双方已有的共享目录，请先核对共享成员并单独确认同步结果。没有共享目录就无法通过此工具回传。它不连接 Assist 中继、不申请管理员权限、不提供远程终端。

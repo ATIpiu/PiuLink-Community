@@ -267,6 +267,9 @@ fn run() -> Result<()> {
         let journal = DisplayRecoveryJournal::new(config.root_dir.join("display-recovery.json"));
         let report = journal.repair_desktop()?;
         println!("{}", report.message);
+        if !report.succeeded {
+            bail!("{}", report.message);
+        }
         return Ok(());
     }
 
@@ -464,7 +467,28 @@ fn run() -> Result<()> {
     }
     let companion_ctx_watch = companion_ctx.clone();
     let companion_ctx_exit = companion_ctx.clone();
-    let companion = DisplayCompanionServer::start_with_context(bind_addr, companion_ctx).ok();
+    let companion = {
+        let mut bound = None;
+        for attempt in 0..6 {
+            match DisplayCompanionServer::start_with_context(bind_addr, companion_ctx.clone()) {
+                Ok(server) => {
+                    bound = Some(server);
+                    break;
+                }
+                Err(err) if attempt < 5 => {
+                    eprintln!(
+                        "[piulink-host] companion bind on {bind_addr} failed (attempt {}/6): {err}; retrying...",
+                        attempt + 1
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                Err(err) => {
+                    eprintln!("[piulink-host] companion bind on {bind_addr} failed: {err}");
+                }
+            }
+        }
+        bound
+    };
 
     let invite_bridge = PreloginInviteBridge::new(config.root_dir.join("prelogin-invite.json"));
     {
@@ -790,7 +814,31 @@ fn run_prelogin_bridge(config: &HostConfig, args: &HostArgs) -> Result<()> {
     if let Some(id) = &tls_identity {
         companion_ctx = companion_ctx.with_tls_identity(id);
     }
-    let companion = DisplayCompanionServer::start_with_context(bind_addr, companion_ctx).ok();
+    let companion = {
+        let mut bound = None;
+        for attempt in 0..6 {
+            match DisplayCompanionServer::start_with_context(bind_addr, companion_ctx.clone()) {
+                Ok(server) => {
+                    bound = Some(server);
+                    break;
+                }
+                Err(err) if attempt < 5 => {
+                    eprintln!(
+                        "[piulink-host] companion bind on {bind_addr} failed (attempt {}/6): {err}; retrying...",
+                        attempt + 1
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                Err(err) => {
+                    eprintln!("[piulink-host] companion bind on {bind_addr} failed: {err}");
+                }
+            }
+        }
+        bound
+    };
+    let companion = companion.ok_or_else(|| {
+        anyhow::anyhow!("prelogin companion listener failed to bind {bind_addr}")
+    })?;
 
     let direct_exe = std::env::current_exe()
         .ok()

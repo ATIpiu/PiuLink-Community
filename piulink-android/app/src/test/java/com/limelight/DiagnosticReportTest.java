@@ -242,6 +242,14 @@ public class DiagnosticReportTest {
     }
 
     @Test public void uploadReportRetriesOnceWithLegacyPayloadOnHttp400() throws Exception {
+        assertLegacyFallbackOnStatus("HTTP/1.1 400 Bad Request");
+    }
+
+    @Test public void uploadReportRetriesOnceWithLegacyPayloadOnHttp413() throws Exception {
+        assertLegacyFallbackOnStatus("HTTP/1.1 413 Payload Too Large");
+    }
+
+    private void assertLegacyFallbackOnStatus(String firstStatusLine) throws Exception {
         JSONArray rows = new JSONArray();
         for (int i = 0; i < 70; i++) {
             rows.put(new JSONObject().put("time", 1765850000L + i).put("code", "connect.p2p")
@@ -267,7 +275,7 @@ public class DiagnosticReportTest {
                             byte[] body = readHttpBody(in);
                             seenBodies.add(body);
                             String resp = attempt == 0
-                                    ? "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+                                    ? firstStatusLine + "\r\nContent-Length: 0\r\n\r\n"
                                     : "HTTP/1.1 201 Created\r\nContent-Length: 20\r\n\r\n0123456789abcdef0123";
                             s.getOutputStream().write(resp.getBytes(StandardCharsets.US_ASCII));
                             s.getOutputStream().flush();

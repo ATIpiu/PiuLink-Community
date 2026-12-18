@@ -261,7 +261,7 @@ pub(super) fn launch_cone_predict_sweep(
     let ip = anchor.ip();
     let crypto = crypto.clone();
     let batch_size = if is_sim { 8 } else { 4 };
-    let pacing_ms = if is_sim { 2 } else { 8 };
+    let pacing_ms = if is_sim { 2 } else { 3 };
     tasks.push(tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
         for (i, chunk) in ports.chunks(batch_size).enumerate() {
@@ -471,6 +471,11 @@ pub(super) fn launch_birthday_side(
                         tx += 1;
                         let _ = sock.send_to(&warm.encode(&crypto), dst).await;
                         let _ = sock.set_ttl_v4(64);
+                        sent_in_batch += 1;
+                        if sent_in_batch >= batch_size {
+                            sent_in_batch = 0;
+                            tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
+                        }
                     }
                     let real = PunchFrame {
                         kind: FrameKind::Ping,
@@ -702,17 +707,17 @@ pub(super) fn launch_birthday_side(
             }
         }
         let crypto = crypto.clone();
-        // Smooth pacing: 2 ports per 2ms (~1ms/port), 2 packets per port (<= 2000 pps)
-        // to survive 3%~10% campus packet loss without triggering ONT/campus PPS rate limiters.
+        // Smooth 2-pass pacing: Pass 1 sends 1 pkt/port at 2 ports/ms (2000 ports/sec <= 2000 pps)
+        // for 2x faster initial port discovery, followed by Pass 2 for loss tolerance.
         tasks.push(tokio::spawn(async move {
             if start_after_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
             }
-            let mut pace_start = tokio::time::Instant::now();
-            let mut wave_idx = 0usize;
             let mut tx = 60_000u64;
-            for &dst in &schedule {
-                for _ in 0..2 {
+            for _pass in 0..2 {
+                let mut pace_start = tokio::time::Instant::now();
+                let mut wave_idx = 0usize;
+                for &dst in &schedule {
                     let frame = PunchFrame {
                         kind: FrameKind::Ping,
                         stage: 2,
@@ -723,17 +728,18 @@ pub(super) fn launch_birthday_side(
                     };
                     tx += 1;
                     let _ = sock.send_to(&frame.encode(&crypto), dst).await;
-                }
-                wave_idx += 1;
-                if wave_idx % 2048 == 0 {
-                    tokio::time::sleep(Duration::from_millis(if is_sim { 30 } else { 120 })).await;
-                    pace_start = tokio::time::Instant::now();
-                    wave_idx = 0;
-                } else if wave_idx % 2 == 0 {
-                    let target_t = pace_start + Duration::from_millis(wave_idx as u64);
-                    let now = tokio::time::Instant::now();
-                    if target_t > now {
-                        tokio::time::sleep_until(target_t).await;
+                    wave_idx += 1;
+                    if wave_idx % 2048 == 0 {
+                        tokio::time::sleep(Duration::from_millis(if is_sim { 30 } else { 100 }))
+                            .await;
+                        pace_start = tokio::time::Instant::now();
+                        wave_idx = 0;
+                    } else if wave_idx % 2 == 0 {
+                        let target_t = pace_start + Duration::from_millis((wave_idx / 2) as u64);
+                        let now = tokio::time::Instant::now();
+                        if target_t > now {
+                            tokio::time::sleep_until(target_t).await;
+                        }
                     }
                 }
             }

@@ -244,6 +244,10 @@ impl State {
     pub(super) fn enqueue(&self, event: Input) {
         let _ = self.input.send(event);
     }
+
+    pub(super) fn try_enqueue(&self, event: Input) -> bool {
+        self.input.send(event).is_ok()
+    }
 }
 
 pub(super) fn new_state(

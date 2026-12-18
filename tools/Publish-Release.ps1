@@ -512,7 +512,7 @@ if (-not $SkipSite) {
     Push-Location $RepoRoot
     try {
         $pythonCmd = if ($env:PYTHON) { $env:PYTHON } else { 'python' }
-        & $pythonCmd (Join-Path $RepoRoot 'tools\update-release-catalog.py') @selectedTags --local-dir $StageDir
+        & $pythonCmd (Join-Path $RepoRoot 'tools\update-release-catalog.py') @selectedTags --local-dir $StageDir --require-signature
         if ($LASTEXITCODE -ne 0) { throw 'update-release-catalog.py failed.' }
 
         & $pythonCmd (Join-Path $RepoRoot 'tools\sync-public-surfaces.py')
@@ -575,6 +575,20 @@ if (-not $SkipPush) {
         )
         & git add -- @stagedPaths
         if ($LASTEXITCODE -ne 0) { throw 'git add failed.' }
+        $verifyScript = @"
+import pathlib, subprocess, sys, tempfile
+root = pathlib.Path(r'$RepoRoot')
+with tempfile.TemporaryDirectory() as td:
+    td_path = pathlib.Path(td)
+    cat = td_path / 'channels.json'
+    sig = td_path / 'channels.json.sig'
+    cat.write_bytes(subprocess.check_output(['git', 'show', ':updates/channels.json'], cwd=root))
+    sig.write_bytes(subprocess.check_output(['git', 'show', ':updates/channels.json.sig'], cwd=root))
+    subprocess.run(['cargo', 'run', '--quiet', '--locked', '--manifest-path', str(root / 'engines/rust/tunnel/Cargo.toml'), '--bin', 'piulink-update-map', '--', 'verify', str(cat), str(sig)], cwd=root, check=True)
+"@
+        $pythonCmd = if ($env:PYTHON) { $env:PYTHON } else { 'python' }
+        & $pythonCmd -c $verifyScript
+        if ($LASTEXITCODE -ne 0) { throw 'Staged updates/channels.json and updates/channels.json.sig failed Ed25519 verification.' }
         $pending = & git diff --cached --name-only -- @stagedPaths
         if ($pending) {
             & git commit -m "chore(release): publish $($selectedTags -join ' & ') catalog and website" -- @stagedPaths

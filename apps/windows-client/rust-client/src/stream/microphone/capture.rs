@@ -84,6 +84,7 @@ impl Source {
             open_with_candidates(
                 selected_device,
                 |candidate| open_candidate(&endpoints, candidate, &format),
+                |err| !matches!(err, OpenError::Muted),
                 |_| Failure::LocalCapture,
                 |_| Failure::SelectedLocalCapture,
             )
@@ -150,6 +151,7 @@ impl Drop for Source {
 fn open_with_candidates<T, E>(
     selected_device: Option<&str>,
     mut try_open: impl FnMut(EndpointCandidate<'_>) -> Result<T, E>,
+    should_fallback: impl Fn(&E) -> bool,
     map_default_err: impl FnOnce(E) -> Failure,
     map_selected_err: impl FnOnce(E) -> Failure,
 ) -> Result<T, Failure> {
@@ -160,11 +162,14 @@ fn open_with_candidates<T, E>(
 
     match try_open(EndpointCandidate::Communications) {
         Ok(source) => Ok(source),
-        Err(primary_err) => match try_open(EndpointCandidate::Console) {
-            Ok(source) => Ok(source),
-            // Preserve the primary eCommunications error when both default roles fail.
-            Err(_) => Err(map_default_err(primary_err)),
-        },
+        Err(primary_err) if should_fallback(&primary_err) => {
+            match try_open(EndpointCandidate::Console) {
+                Ok(source) => Ok(source),
+                // Preserve the primary eCommunications error when both default roles fail.
+                Err(_) => Err(map_default_err(primary_err)),
+            }
+        }
+        Err(primary_err) => Err(map_default_err(primary_err)),
     }
 }
 
@@ -247,6 +252,7 @@ mod tests {
                     _ => Err("unexpected"),
                 }
             },
+            |_| true,
             |_| Failure::LocalCapture,
             |_| Failure::SelectedLocalCapture,
         );
@@ -267,11 +273,33 @@ mod tests {
                     EndpointCandidate::Device(_) => Err("unexpected"),
                 }
             },
+            |_| true,
             |_| Failure::LocalCapture,
             |_| Failure::SelectedLocalCapture,
         );
         assert_eq!(result, Ok("console-client"));
         assert_eq!(tried, vec!["Communications", "Console"]);
+    }
+
+    #[test]
+    fn default_selection_does_not_fallback_when_communications_is_muted() {
+        let mut tried = Vec::new();
+        let result: Result<&str, Failure> = open_with_candidates(
+            None,
+            |candidate| {
+                tried.push(format!("{candidate:?}"));
+                match candidate {
+                    EndpointCandidate::Communications => Err(OpenError::Muted),
+                    EndpointCandidate::Console => Ok("console-client"),
+                    EndpointCandidate::Device(_) => Err(OpenError::Muted),
+                }
+            },
+            |err| !matches!(err, OpenError::Muted),
+            |_| Failure::LocalCapture,
+            |_| Failure::SelectedLocalCapture,
+        );
+        assert_eq!(result, Err(Failure::LocalCapture));
+        assert_eq!(tried, vec!["Communications"]);
     }
 
     #[test]
@@ -288,6 +316,7 @@ mod tests {
                     EndpointCandidate::Device(_) => Err("unexpected"),
                 }
             },
+            |_| true,
             |err| {
                 captured_primary = Some(err);
                 Failure::LocalCapture
@@ -308,6 +337,7 @@ mod tests {
                 tried.push(format!("{candidate:?}"));
                 Err("device-init-failed")
             },
+            |_| true,
             |_| Failure::LocalCapture,
             |_| Failure::SelectedLocalCapture,
         );
@@ -329,6 +359,7 @@ mod tests {
                     EndpointCandidate::Device(_) => Err("unexpected"),
                 }
             },
+            |_| true,
             |_| Failure::LocalCapture,
             |_| Failure::SelectedLocalCapture,
         );

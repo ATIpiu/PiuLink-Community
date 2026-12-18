@@ -685,7 +685,9 @@ public final class DiagnosticReport {
                     lastError = new java.io.IOException("服务器暂时不可用（HTTP " + code + "）");
                     continue;
                 }
-                if (code == 400) throw new LegacyFallbackRequiredException();
+                if (code == 400 || (code == 413 && payload.length > LEGACY_MAX_PAYLOAD_BYTES)) {
+                    throw new LegacyFallbackRequiredException();
+                }
                 if (code == 429) throw new java.io.IOException("提交过于频繁，请稍后再试");
                 if (code != 201 || response.body() == null)
                     throw new java.io.IOException("服务器未确认接收（HTTP " + code + "）");

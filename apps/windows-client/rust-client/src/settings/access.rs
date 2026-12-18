@@ -220,6 +220,10 @@ fn fingerprint_valid(fingerprint: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'A'..=b'F'))
 }
 
+fn default_display_ready() -> bool {
+    true
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub ready: bool,
@@ -244,6 +248,8 @@ pub(super) struct State {
     pub vdd_installed: bool,
     pub vdd_enabled: bool,
     pub vdd_status: String,
+    pub has_physical_display: bool,
+    pub display_ready: bool,
     pub mic_ready: bool,
     pub mic_has_package: bool,
     pub mic_status: String,
@@ -332,6 +338,10 @@ struct WireState {
     vdd_enabled: bool,
     #[serde(default, rename = "vddStatus")]
     vdd_status: String,
+    #[serde(default = "default_display_ready", rename = "hasPhysicalDisplay")]
+    has_physical_display: bool,
+    #[serde(default = "default_display_ready", rename = "displayReady")]
+    display_ready: bool,
     #[serde(default, rename = "micReady")]
     mic_ready: bool,
     #[serde(default, rename = "micHasPackage")]
@@ -446,6 +456,8 @@ fn decode(response: &[u8]) -> Result<State, String> {
         vdd_installed: state.vdd_installed,
         vdd_enabled: state.vdd_enabled,
         vdd_status: state.vdd_status,
+        has_physical_display: state.has_physical_display,
+        display_ready: state.display_ready,
         mic_ready: state.mic_ready,
         mic_has_package: state.mic_has_package,
         mic_status: state.mic_status,

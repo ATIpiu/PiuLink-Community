@@ -438,9 +438,9 @@ tokio::task::yield_now().await;
                             tokio::task::yield_now().await;
                         }
                         let stage1_wait_ms = if local_kind.is_easy_sym() && remote_kind.is_easy_sym() {
-                            if factory.is_simulated() { 950 } else { 1800 }
+                            if factory.is_simulated() { 950 } else { 1200 }
                         } else {
-                            1400
+                            450
                         };
                         stage_timer = tokio::time::Instant::now() + Duration::from_millis(stage1_wait_ms);
                     } else if (any_sym || any_multi_or_unknown)
@@ -542,7 +542,7 @@ tokio::task::yield_now().await;
                         };
                         enqueue_stage_sync(&mut sig_tasks, sync);
                         tokio::task::yield_now().await;
-                        let stage2_wait_ms = if factory.is_simulated() { 1100 } else { 2000 };
+                        let stage2_wait_ms = if factory.is_simulated() { 700 } else { 850 };
                         stage_timer = tokio::time::Instant::now() + Duration::from_millis(stage2_wait_ms);
                     } else {
                         let peer_start_after = if !probe.profile.v4_kind.is_easy_sym() && r_hello.nat.v4_kind.is_easy_sym() {
@@ -751,14 +751,14 @@ tokio::task::yield_now().await;
                             {
                                 400
                             } else if !has_fast_path && any_multi_or_unknown {
-                                800
+                                500
                             } else if !local_kind.is_symmetric()
                                 && !remote_kind.is_symmetric()
                                 && !any_multi_or_unknown
                             {
-                                3200
+                                1800
                             } else {
-                                1200
+                                850
                             };
                             stage_timer = tokio::time::Instant::now() + Duration::from_millis(stage0_ms);
                             if role == Role::Source && !h.fingerprint.is_empty() {

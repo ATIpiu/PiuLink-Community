@@ -92,6 +92,28 @@ impl HostDiagnosticsService {
         ));
 
         let firewall = Some(probe_firewall(ports.http));
+        let has_physical_display = crate::companion::has_active_physical_display();
+        let vdd_info = crate::virtual_devices::inspect_vdd(None);
+        let display = Some(
+            if crate::companion::is_host_display_ready(has_physical_display, vdd_info.installed) {
+                let summary = match (has_physical_display, vdd_info.installed) {
+                    (true, true) => "Physical display and PiuLink virtual display available",
+                    (true, false) => "Physical display available",
+                    (false, true) => "PiuLink virtual display installed",
+                    (false, false) => unreachable!(),
+                };
+                ComponentHealth::new("Display", ComponentState::Ready, summary, None)
+            } else {
+                let mut health = ComponentHealth::new(
+                    "Display",
+                    ComponentState::NeedsAttention,
+                    "No physical display and no PiuLink virtual display installed",
+                    Some("Install PiuLink Virtual Display (MttVDD) or connect a physical monitor.".to_string()),
+                );
+                health.code = Some("DISPLAY_NOT_READY".to_string());
+                health
+            },
+        );
 
         HostSnapshot {
             checked_at,
@@ -104,6 +126,7 @@ impl HostDiagnosticsService {
             tailscale_ip,
             sunshine_endpoint,
             firewall,
+            display,
             lan_addresses,
         }
     }

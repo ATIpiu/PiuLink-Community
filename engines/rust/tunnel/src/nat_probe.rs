@@ -123,6 +123,8 @@ pub async fn probe_nat_profile(
             let v6_fut = async {
                 if let Some(ov) = stun_v6_override {
                     Some(ov)
+                } else if v6_ifaces.is_empty() {
+                    None
                 } else if let Some(host) = stun_host {
                     resolve_stun_v6_target(host, extra_stun).await
                 } else {
@@ -140,8 +142,14 @@ pub async fn probe_nat_profile(
         } else if let Some(host) = stun_host {
             tokio::join!(
                 resolve_ipv4_addr(host, STUN_PRIMARY_PORT),
-                resolve_stun_v6_target(host, extra_stun),
-                resolve_secondary_stun_v4_many(extra_stun, no_primary, 3)
+                async {
+                    if v6_ifaces.is_empty() {
+                        None
+                    } else {
+                        resolve_stun_v6_target(host, extra_stun).await
+                    }
+                },
+                resolve_secondary_stun_v4_many(extra_stun, no_primary, 2)
             )
         } else {
             (None, None, Vec::new())
@@ -150,11 +158,13 @@ pub async fn probe_nat_profile(
     let mut stun_targets: Vec<SocketAddr> = Vec::new();
     if let Some(ov) = stun_override {
         stun_targets = ov;
-    } else if let Some(p1) = resolved_v4_p1 {
-        stun_targets.push(p1);
-        stun_targets.push(SocketAddr::new(p1.ip(), STUN_ALT_PORT));
+    } else {
         let mut seen_ips = HashSet::new();
-        seen_ips.insert(p1.ip());
+        if let Some(p1) = resolved_v4_p1 {
+            stun_targets.push(p1);
+            stun_targets.push(SocketAddr::new(p1.ip(), STUN_ALT_PORT));
+            seen_ips.insert(p1.ip());
+        }
         let mut added_sec = 0usize;
         for sec in resolved_v4_secs {
             if seen_ips.insert(sec.ip()) {
@@ -229,14 +239,16 @@ pub async fn probe_nat_profile(
             for (idx, (s1, iface, local)) in bound_ifaces.into_iter().enumerate() {
                 let s2 = factory.bind_v4(iface.ip, 0, iface.if_index).ok();
                 let targets = stun_targets.clone();
-                let primary_target = targets[0];
                 set.spawn(async move {
                     let (batch_res, s2_res) = tokio::join!(
                         probe_stun_batch(s1.as_ref(), &targets, DEFAULT_STUN_DELAYS_MS),
                         async {
                             if let Some(ref sock2) = s2 {
-                                probe_binding(sock2.as_ref(), primary_target, DEFAULT_STUN_DELAYS_MS)
+                                probe_stun_batch(sock2.as_ref(), &targets, DEFAULT_STUN_DELAYS_MS)
                                     .await
+                                    .into_iter()
+                                    .flatten()
+                                    .next()
                             } else {
                                 None
                             }
@@ -408,7 +420,7 @@ pub async fn probe_nat_profile(
         match rx.try_recv() {
             Ok(lease) => v4_upnp = lease,
             Err(oneshot::error::TryRecvError::Empty) => {
-                match tokio::time::timeout(Duration::from_millis(60), &mut rx).await {
+                match tokio::time::timeout(Duration::from_millis(15), &mut rx).await {
                     Ok(Ok(lease)) => v4_upnp = lease,
                     Ok(Err(_)) => {}
                     Err(_) => pending_upnp = Some(rx),
@@ -418,6 +430,7 @@ pub async fn probe_nat_profile(
         }
     }
 
+    let mut first_replied_stun: Option<SocketAddr> = None;
     let (v4_sock, v4_iface, v4_local, v4_srflx, v4_kind, v4_delta, v4_port_hint, v4_anchor) =
         if let Some((sock, iface, local, batch, s2_mapped)) = chosen_v4 {
             let mut observed: Vec<SocketAddr> = Vec::new();
@@ -426,6 +439,9 @@ pub async fn probe_nat_profile(
                 if let Some(mapped) = mapped_opt {
                     observed.push(mapped);
                     if let Some(target) = stun_targets.get(idx) {
+                        if first_replied_stun.is_none() {
+                            first_replied_stun = Some(*target);
+                        }
                         replied_stun_ips.insert(target.ip());
                     }
                 }
@@ -503,7 +519,7 @@ pub async fn probe_nat_profile(
         v6_srflx,
         lan_v4,
         extra_v4_socks,
-        primary_stun_v4: stun_targets.first().copied(),
+        primary_stun_v4: first_replied_stun.or_else(|| stun_targets.first().copied()),
     }
 }
 

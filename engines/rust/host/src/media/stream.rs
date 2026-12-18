@@ -77,6 +77,7 @@ pub fn stream(
     let video_socket = video.socket();
     let mut capture = None;
     let mut capture_generation = 0;
+    let mut topology_recovery_deadline: Option<(u64, Instant)> = None;
     let mut first_sent = false;
     let mut stall_idr_requested = false;
     let mut audio_socket = Some(audio);
@@ -120,7 +121,8 @@ pub fn stream(
         video_socket.try_clone().context("cloning video socket")?,
     )?;
     let feeds = desktop.map(crate::session::DesktopLease::feeds);
-    let spawn_prewarm = |gen: u64, prewarm_mode: Mode| {
+    let mut prewarm_deadline = Instant::now() + Duration::from_secs(9);
+    let spawn_prewarm = |gen: u64, prewarm_mode: Mode, deadline: Instant| {
         let (tx, rx) = mpsc::sync_channel(1);
         let prewarm_output = output.map(str::to_owned);
         let prewarm_method = capture_method.map(str::to_owned);
@@ -129,13 +131,12 @@ pub fn stream(
         thread::Builder::new()
             .name("piulink-capture-prewarm".into())
             .spawn(move || {
-                let prewarm_deadline = Instant::now() + Duration::from_secs(9);
                 let result = Capture::start_with_notice(
                     prewarm_mode,
                     prewarm_output.as_deref(),
                     prewarm_method.as_deref(),
                     prewarm_adapter.as_deref(),
-                    Some(prewarm_deadline),
+                    Some(deadline),
                     true,
                     prewarm_feeds.as_ref(),
                     |_| Ok(()),
@@ -150,7 +151,7 @@ pub fn stream(
             Some(f) => f.try_display_generation()?.map(|g| *g),
             None => Some(0),
         }
-        .and_then(|gen| spawn_prewarm(gen, mode));
+        .and_then(|gen| spawn_prewarm(gen, mode, prewarm_deadline));
     let mut cursor = cursor::Session::begin();
     while !stop.load(Ordering::Acquire) && !last.expired() {
         while !stop.load(Ordering::Acquire) {
@@ -266,13 +267,17 @@ pub fn stream(
                 if let Some((gen, rx)) = prewarm.take() {
                     if gen == display_generation {
                         match rx.try_recv() {
-                            Ok(result) => {
-                                let (started, target) = result?;
+                            Ok(Ok((started, target))) => {
                                 if mode.control_v13 {
                                     rates.hdr(started.hdr, &control, key)?;
                                     control.flush();
                                 }
                                 ready_capture = Some((started, target));
+                            }
+                            Ok(Err(err)) => {
+                                eprintln!(
+                                    "Capture prewarm failed ({err:#}); retrying live capture once"
+                                );
                             }
                             Err(mpsc::TryRecvError::Empty) => {
                                 prewarm = Some((gen, rx));
@@ -282,18 +287,25 @@ pub fn stream(
                             }
                             Err(mpsc::TryRecvError::Disconnected) => {}
                         }
-                    } else if let Some(respawned) = spawn_prewarm(display_generation, mode) {
+                    } else {
+                        prewarm_deadline = Instant::now() + Duration::from_secs(9);
+                        if let Some(respawned) = spawn_prewarm(display_generation, mode, prewarm_deadline) {
+                            prewarm = Some(respawned);
+                            drop(generation_guard);
+                            loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
+                            continue;
+                        }
+                    }
+                } else {
+                    prewarm_deadline = Instant::now() + Duration::from_secs(9);
+                    if let Some(respawned) = spawn_prewarm(display_generation, mode, prewarm_deadline) {
                         prewarm = Some(respawned);
                         drop(generation_guard);
                         loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
                         continue;
                     }
-                } else if let Some(respawned) = spawn_prewarm(display_generation, mode) {
-                    prewarm = Some(respawned);
-                    drop(generation_guard);
-                    loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
-                    continue;
                 }
+                let live_deadline = prewarm_deadline.max(Instant::now() + Duration::from_secs(2));
                 let (started, target) = match ready_capture {
                     Some(pair) => pair,
                     None => Capture::start_with_notice(
@@ -301,7 +313,7 @@ pub fn stream(
                         output,
                         capture_method,
                         capture_adapter,
-                        Some(Instant::now() + Duration::from_secs(9)),
+                        Some(live_deadline),
                         true,
                         feeds,
                         |hdr| {
@@ -376,6 +388,7 @@ pub fn stream(
                         eprintln!("Desktop capture replaced after display settings changed");
                         capture_generation = display_generation;
                     }
+                    topology_recovery_deadline = None;
                     Ok(())
                 })?,
                 Err(_) => {}
@@ -439,12 +452,24 @@ pub fn stream(
                 last_sent_cursor_shape = None;
             }
             if capture_generation != display_generation {
-                if !live.topology_hold_active() {
-                    capture_recovery.schedule(&live, Instant::now() + Duration::from_secs(8), true)?;
+                if live.topology_hold_active() {
+                    topology_recovery_deadline = None;
+                } else {
+                    let deadline = match topology_recovery_deadline {
+                        Some((gen, d)) if gen == display_generation => d,
+                        _ => {
+                            let d = Instant::now() + Duration::from_secs(12);
+                            topology_recovery_deadline = Some((display_generation, d));
+                            d
+                        }
+                    };
+                    capture_recovery.schedule(&live, deadline, true)?;
                 }
                 drop(generation_guard);
                 loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
                 continue;
+            } else {
+                topology_recovery_deadline = None;
             }
             if capture
                 .rate_request

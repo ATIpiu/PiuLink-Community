@@ -725,16 +725,25 @@ fn diagnose(options: &[&str], trailing_json: bool, cancel: &AtomicBool) -> Resul
             "installed": summary.installed,
             "ready": summary.ready,
             "enabled": summary.enabled,
+            "hasPhysicalDisplay": summary.has_physical_display,
+            "displayReady": summary.display_ready,
+            "vddInstalled": summary.vdd_installed,
         }),
         settings::LocalHostPoll::Offline(summary) => json!({
             "installed": summary.installed,
             "ready": false,
             "enabled": false,
+            "hasPhysicalDisplay": false,
+            "displayReady": false,
+            "vddInstalled": false,
         }),
         settings::LocalHostPoll::TransientBusy => json!({
             "installed": settings::local_host_installed(&exe),
             "ready": false,
             "enabled": false,
+            "hasPhysicalDisplay": false,
+            "displayReady": false,
+            "vddInstalled": false,
         }),
     };
     let report = json!({

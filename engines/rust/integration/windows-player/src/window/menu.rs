@@ -188,11 +188,12 @@ impl State {
             stream_bar::TOGGLE_VIEW_ONLY => self.toggle_view_only(window),
             stream_bar::TOGGLE_HOST_SCREEN_OFF => {
                 let next = !controls.host_screen_off.load(Ordering::Acquire);
-                super::state::save_host_screen_off(next);
-                self.enqueue(Input::Extension {
+                if !self.try_enqueue(Input::Extension {
                     operation: 6,
                     value: u32::from(next),
-                });
+                }) {
+                    stream_bar::push_hot_apply_toast("被控端息屏 · 发送失败");
+                }
             }
             stream_bar::SEND_CTRL_ALT_DEL => {
                 if !self.view_only() {
@@ -221,11 +222,12 @@ impl State {
             }
             stream_bar::TOGGLE_LOCK_ON_DISCONNECT => {
                 let next = !controls.lock_on_disconnect.load(Ordering::Acquire);
-                super::state::save_lock_on_disconnect(next);
-                self.enqueue(Input::Extension {
+                if !self.try_enqueue(Input::Extension {
                     operation: 7,
                     value: u32::from(next),
-                });
+                }) {
+                    stream_bar::push_hot_apply_toast("断开后锁定主机 · 发送失败");
+                }
             }
             stream_bar::TOGGLE_SYSTEM_KEYS => {
                 use crate::system_keys::Policy as SystemKeyPolicy;

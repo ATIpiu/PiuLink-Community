@@ -151,8 +151,6 @@ where
 
 pub(super) fn find_driver_store_vdd_inf_in(repo_dir: &Path, want_arm64: bool) -> Option<PathBuf> {
     let entries = fs::read_dir(repo_dir).ok()?;
-    let mut preferred = None;
-    let mut fallback = None;
     for entry in entries.flatten() {
         let p = entry.path();
         if !p.is_dir() {
@@ -160,6 +158,14 @@ pub(super) fn find_driver_store_vdd_inf_in(repo_dir: &Path, want_arm64: bool) ->
         }
         let dname = entry.file_name().to_string_lossy().to_ascii_lowercase();
         if !dname.starts_with("mttvdd.inf_") {
+            continue;
+        }
+        let arch_matches = if want_arm64 {
+            dname.contains("_arm64_")
+        } else {
+            dname.contains("_amd64_")
+        };
+        if !arch_matches {
             continue;
         }
         let inf_candidate = fs::read_dir(&p).ok().and_then(|files| {
@@ -176,20 +182,11 @@ pub(super) fn find_driver_store_vdd_inf_in(repo_dir: &Path, want_arm64: bool) ->
                 }
             })
         });
-        let Some(inf_path) = inf_candidate else {
-            continue;
-        };
-        let is_arm_dir = dname.contains("_arm64_");
-        let is_x64_dir = dname.contains("_amd64_") || dname.contains("_x86_");
-        if (want_arm64 && is_arm_dir) || (!want_arm64 && is_x64_dir) {
-            preferred = Some(inf_path);
-            break;
-        }
-        if fallback.is_none() {
-            fallback = Some(inf_path);
+        if let Some(inf_path) = inf_candidate {
+            return Some(inf_path);
         }
     }
-    preferred.or(fallback)
+    None
 }
 
 #[cfg(windows)]
@@ -236,8 +233,13 @@ pub(super) fn build_1167_recovery_ps_script(
     let pnputil_lit = pnputil.to_string_lossy().replace('\'', "''");
     let inst_lit = instance_id.replace('\'', "''");
 
-    let reinstall_block = match (devcon_path, inf_path) {
-        (Some(devcon), Some(inf)) => {
+    let Some(inf) = inf_path else {
+        return "$ErrorActionPreference = 'Stop'\nthrow 'No compatible MttVDD driver INF was found to rebuild the virtual display.'\n"
+            .to_string();
+    };
+
+    let reinstall_block = match devcon_path {
+        Some(devcon) => {
             let devcon_lit = devcon.to_string_lossy().replace('\'', "''");
             let inf_lit = inf.to_string_lossy().replace('\'', "''");
             format!(
@@ -246,7 +248,7 @@ pub(super) fn build_1167_recovery_ps_script(
                  if ($instRc -ne 0 -and $instRc -ne 3010) {{ exit $instRc }}\n"
             )
         }
-        (None, Some(inf)) => {
+        None => {
             let inf_lit = inf.to_string_lossy().replace('\'', "''");
             format!(
                 "& '{pnputil_lit}' /add-driver '{inf_lit}' /install | Out-Null\n\
@@ -254,7 +256,6 @@ pub(super) fn build_1167_recovery_ps_script(
                  if ($instRc -ne 0 -and $instRc -ne 259 -and $instRc -ne 3010) {{ exit $instRc }}\n"
             )
         }
-        _ => String::new(),
     };
 
     format!(
@@ -264,7 +265,7 @@ pub(super) fn build_1167_recovery_ps_script(
          if ($rmRc -ne 0 -and $rmRc -ne 3010 -and $rmRc -ne 259 -and $rmRc -ne 1168) {{ exit $rmRc }}\n\
          {reinstall_block}\
          & '{pnputil_lit}' /scan-devices | Out-Null\n\
-         $targetId = '{inst_lit}'\n\
+         $targetId = $null\n\
          $enumPath = 'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\ROOT\\DISPLAY'\n\
          if (Test-Path $enumPath) {{\n\
              foreach ($k in Get-ChildItem -Path $enumPath -ErrorAction SilentlyContinue) {{\n\
@@ -275,6 +276,7 @@ pub(super) fn build_1167_recovery_ps_script(
                  }}\n\
              }}\n\
          }}\n\
+         if (-not $targetId) {{ exit 1167 }}\n\
          & '{pnputil_lit}' /enable-device $targetId | Out-Null\n\
          $enRc = $LASTEXITCODE\n\
          if ($enRc -eq 3010) {{ exit 0 }}\n\
@@ -285,6 +287,13 @@ pub(super) fn build_1167_recovery_ps_script(
 #[cfg(windows)]
 fn recover_vdd_1167_direct(pnputil: &Path, stale_instance_id: &str) -> Result<String> {
     use std::process::Command;
+
+    let (inf_path, devcon_path, settings_path) = find_vdd_recovery_assets();
+    let Some(inf) = inf_path else {
+        bail!(
+            "Virtual display {stale_instance_id} failed with exit 1167, and no compatible MttVDD driver package was found to rebuild it. Reinstall the virtual display driver."
+        );
+    };
 
     recover_vdd_1167_with_ops(
         stale_instance_id,
@@ -304,54 +313,59 @@ fn recover_vdd_1167_direct(pnputil: &Path, stale_instance_id: &str) -> Result<St
             Ok(())
         },
         || {
-            let (inf_path, devcon_path, settings_path) = find_vdd_recovery_assets();
             let vdd_dir = get_vdd_settings_dir();
             let target_settings = vdd_dir.join("vdd_settings.xml");
             if !target_settings.is_file() {
-                if let Some(src_settings) = settings_path.filter(|p| p.is_file()) {
+                if let Some(src_settings) = settings_path.as_ref().filter(|p| p.is_file()) {
                     let _ = fs::create_dir_all(&vdd_dir);
                     let _ = fs::copy(src_settings, &target_settings);
                 }
             }
 
-            if let Some(inf) = inf_path {
-                if let Err(setup_err) = super::vdd_setup::install_piulink_virtual_display(&inf) {
-                    if let Some(devcon) = devcon_path {
-                        let out = Command::new(&devcon)
-                            .args(["install", &inf.to_string_lossy(), r"Root\MttVDD"])
-                            .output()?;
-                        let code = out.status.code();
-                        if !out.status.success() && code != Some(1) && code != Some(3010) {
-                            bail!(
-                                "SetupAPI reinstall failed ({setup_err}) and devcon install failed (exit {:?}): {} {}",
-                                code,
-                                String::from_utf8_lossy(&out.stdout).trim(),
-                                String::from_utf8_lossy(&out.stderr).trim()
-                            );
-                        }
-                    } else {
-                        let out = Command::new(pnputil)
-                            .args(["/add-driver", &inf.to_string_lossy(), "/install"])
-                            .output()?;
-                        let code = out.status.code();
-                        if !out.status.success()
-                            && !matches!(
-                                code,
-                                Some(PNP_EXIT_NO_MORE_ITEMS | PNP_EXIT_REBOOT_REQUIRED)
-                            )
-                        {
-                            bail!(
-                                "SetupAPI reinstall failed ({setup_err}) and pnputil /add-driver failed (exit {:?}): {} {}",
-                                code,
-                                String::from_utf8_lossy(&out.stdout).trim(),
-                                String::from_utf8_lossy(&out.stderr).trim()
-                            );
-                        }
+            if let Err(setup_err) = super::vdd_setup::install_piulink_virtual_display(&inf) {
+                if let Some(devcon) = devcon_path.as_ref() {
+                    let out = Command::new(devcon)
+                        .args(["install", &inf.to_string_lossy(), r"Root\MttVDD"])
+                        .output()?;
+                    let code = out.status.code();
+                    if !out.status.success() && code != Some(1) && code != Some(3010) {
+                        bail!(
+                            "SetupAPI reinstall failed ({setup_err}) and devcon install failed (exit {:?}): {} {}",
+                            code,
+                            String::from_utf8_lossy(&out.stdout).trim(),
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        );
+                    }
+                } else {
+                    let out = Command::new(pnputil)
+                        .args(["/add-driver", &inf.to_string_lossy(), "/install"])
+                        .output()?;
+                    let code = out.status.code();
+                    if !out.status.success()
+                        && !matches!(
+                            code,
+                            Some(PNP_EXIT_NO_MORE_ITEMS | PNP_EXIT_REBOOT_REQUIRED)
+                        )
+                    {
+                        bail!(
+                            "SetupAPI reinstall failed ({setup_err}) and pnputil /add-driver failed (exit {:?}): {} {}",
+                            code,
+                            String::from_utf8_lossy(&out.stdout).trim(),
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        );
                     }
                 }
             }
 
-            let _ = Command::new(pnputil).arg("/scan-devices").output();
+            let scan_out = Command::new(pnputil).arg("/scan-devices").output()?;
+            if !scan_out.status.success() {
+                bail!(
+                    "pnputil /scan-devices failed (exit {:?}): {} {}",
+                    scan_out.status.code(),
+                    String::from_utf8_lossy(&scan_out.stdout).trim(),
+                    String::from_utf8_lossy(&scan_out.stderr).trim()
+                );
+            }
             Ok(())
         },
         || inspect_vdd(None).instance_id,
@@ -556,6 +570,11 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
             if should_attempt_1167_recovery(enabled, Some(code as i32)) {
                 use base64::Engine;
                 let (inf_path, devcon_path, settings_path) = find_vdd_recovery_assets();
+                let Some(inf) = inf_path else {
+                    bail!(
+                        "Elevated pnputil {verb} failed for {instance_id} (exit 1167: device not connected or phantom), and no compatible MttVDD driver package was found to rebuild it. Reinstall the virtual display driver or reboot Windows and retry."
+                    );
+                };
                 let vdd_dir = get_vdd_settings_dir();
                 let target_settings = vdd_dir.join("vdd_settings.xml");
                 if !target_settings.is_file() {
@@ -567,7 +586,7 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
                 let script = build_1167_recovery_ps_script(
                     &pnputil,
                     &instance_id,
-                    inf_path.as_deref(),
+                    Some(inf.as_path()),
                     devcon_path.as_deref(),
                 );
                 let utf16: Vec<u8> = script
@@ -586,12 +605,15 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
                         "Elevated pnputil {verb} failed for {instance_id} (exit 1167: device not connected or phantom), and automatic recovery failed (exit {rec_code}). Reinstall the virtual display driver or reboot Windows and retry."
                     );
                 }
-                if let Some(resolved_id) = inspect_vdd(None)
+                let Some(resolved_id) = inspect_vdd(None)
                     .instance_id
                     .filter(|id| is_allowed_vdd_instance_id(id))
-                {
-                    target_instance_id = resolved_id;
-                }
+                else {
+                    bail!(
+                        "Automatic recovery completed, but no valid MttVDD instance appeared. Reinstall the virtual display driver or reboot Windows and retry."
+                    );
+                };
+                target_instance_id = resolved_id;
             } else if code == PNP_EXIT_DEVICE_NOT_CONNECTED as u32 {
                 bail!(
                     "Elevated pnputil {verb} failed for {instance_id} (exit 1167: device not connected or phantom). Reinstall the virtual display driver or reboot Windows and retry."
@@ -614,6 +636,51 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
         }
         Ok(after)
     }
+}
+
+#[cfg(windows)]
+fn download_latest_vdd_release() -> Result<(PathBuf, Option<PathBuf>)> {
+    use std::process::Command;
+    let base_dir = crate::shared_text::local_data_dir()
+        .join("PiuLink")
+        .join("RustHost")
+        .join("vdd-download");
+    let ext_dir = base_dir.join("ext");
+    let zip_path = base_dir.join("VirtualDisplayDriver-x64.Driver.Only.zip");
+    fs::create_dir_all(&base_dir)?;
+
+    let arch_asset = if cfg!(target_arch = "aarch64") {
+        "VirtualDisplayDriver-ARM64.Driver.Only.zip"
+    } else {
+        "VirtualDisplayDriver-x64.Driver.Only.zip"
+    };
+    let url = format!(
+        "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest/download/{arch_asset}"
+    );
+    let zip_lit = zip_path.to_string_lossy().replace('\'', "''");
+    let ext_lit = ext_dir.to_string_lossy().replace('\'', "''");
+    let ps = PathBuf::from(
+        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
+    )
+    .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let cmd = format!(
+        "$ErrorActionPreference = 'Stop'; Invoke-WebRequest -Uri '{url}' -OutFile '{zip_lit}' -UseBasicParsing; Expand-Archive -Path '{zip_lit}' -DestinationPath '{ext_lit}' -Force"
+    );
+    let out = Command::new(&ps)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+        .output()?;
+    if !out.status.success() {
+        bail!(
+            "Failed to download VDD release: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let inf = ext_dir.join("MttVDD.inf");
+    if !inf.is_file() {
+        bail!("Downloaded VDD archive did not contain MttVDD.inf.");
+    }
+    let settings = ext_dir.join("vdd_settings.xml");
+    Ok((inf, settings.is_file().then_some(settings)))
 }
 
 /// Installs MikeTheTech VirtualDisplayDriver via `winget` (`VirtualDrivers.Virtual-Display-Driver`
@@ -686,8 +753,17 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
             settings_path = found.2;
         }
 
+        if inf_path.is_none() {
+            if let Ok((dl_inf, dl_settings)) = download_latest_vdd_release() {
+                inf_path = Some(dl_inf);
+                if settings_path.is_none() {
+                    settings_path = dl_settings;
+                }
+            }
+        }
+
         let Some(inf) = inf_path else {
-            bail!("WinGet did not provide MttVDD.inf{winget_diag}; please install Virtual Display Driver from the releases page.");
+            bail!("WinGet and GitHub release download did not provide MttVDD.inf{winget_diag}; please install Virtual Display Driver manually.");
         };
 
         // Ensure C:\VirtualDisplayDriver\vdd_settings.xml exists before driver arrival.
