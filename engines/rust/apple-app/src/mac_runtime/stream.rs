@@ -462,9 +462,9 @@ impl MacRuntime {
             return Err("请选择有效的应用。".into());
         }
 
-        let host_only = extract_host_from_target(&target);
+        let host_only = extract_host_from_target(&target).to_owned();
         let req_disp = (!stream.display_id.is_empty()).then_some(stream.display_id.as_str());
-        let lease = request_companion_lease(host_only, 48011, req_disp);
+        let lease = request_companion_lease(&host_only, 48011, req_disp);
 
         let ipc = LiveStreamIpc::start(|_line| {});
         let ipc_path = ipc.as_ref().map(|i| i.socket_path().display().to_string());
@@ -552,7 +552,7 @@ impl MacRuntime {
         if stream.share_clipboard && stream.mac_clipboard {
             let cancel = Arc::new(AtomicBool::new(false));
             self.clipboard_cancel = Arc::clone(&cancel);
-            let clip_host = host_only.to_owned();
+            let clip_host = host_only;
             thread::spawn(move || {
                 sync_companion_clipboard(&clip_host, 48011, cancel);
             });
