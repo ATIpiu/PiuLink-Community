@@ -178,6 +178,11 @@ fn prelogin_admin_credentials() -> Option<(String, String)> {
 }
 
 fn auth_header_from_credentials() -> Result<String> {
+    // Loopback tests use explicit mock credentials via the *_at helpers. Never
+    // send a test session's display actions to the user's running Host.
+    if cfg!(test) {
+        anyhow::bail!("Live stream admin is unavailable in unit tests");
+    }
     let Some((user, pass)) = prelogin_admin_credentials().or_else(read_stream_admin_credentials) else {
         anyhow::bail!("Stream host admin credentials not found in Windows Credential Manager.");
     };

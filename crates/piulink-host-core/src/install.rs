@@ -54,6 +54,10 @@ pub fn verify_authenticode(
     }
 
     let script = r#"
+# The desktop app may inherit a PowerShell 7 module search path. This
+# Windows PowerShell process must use its own bundled Security module.
+$env:PSModulePath = [System.IO.Path]::Combine($PSHOME, 'Modules')
+$ErrorActionPreference = 'Stop'
 $p = $env:PIULINK_VERIFY_PATH
 $sig = Get-AuthenticodeSignature -LiteralPath $p
 $obj = [PSCustomObject]@{
@@ -77,7 +81,9 @@ $obj | ConvertTo-Json -Compress
         };
     };
 
-    let parsed: Option<Value> = serde_json::from_slice(&output.stdout).ok();
+    let parsed: Option<Value> = output.status.success()
+        .then(|| serde_json::from_slice(&output.stdout).ok())
+        .flatten();
     let status = parsed
         .as_ref()
         .and_then(|v| v.get("Status"))

@@ -365,7 +365,16 @@ mod tests {
         assert_eq!(entry.display_scales, vec![(r"\\.\DISPLAY1".to_string(), 150)]);
         assert!(entry.super_screen_active);
 
-        let report = journal.repair_desktop().unwrap();
+        let report = journal.repair_desktop_with(|entry| {
+            assert_eq!(entry.window_placements.len(), 1);
+            crate::display_topology::JournalRestoreOutcome {
+                restored_windows: 1,
+                physical_restored: true,
+                virtual_display_cleared: true,
+                succeeded: true,
+            }
+        }).unwrap();
+        assert_eq!(report.restored_windows, 1);
         assert!(report.had_pending_journal);
         assert!(report.virtual_display_cleared);
         assert_eq!(report.restored_displays, vec![r"\\.\DISPLAY1".to_string()]);

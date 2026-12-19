@@ -146,7 +146,16 @@ mod tests {
             .begin_session(vec!["DISPLAY1".into()], true, vec![])
             .unwrap();
         assert_eq!(journal.load_pending().unwrap().session_id, entry.session_id);
-        let report = journal.repair_desktop().unwrap();
+        // This is a serialization test. Never restore the user's live displays.
+        let report = journal.repair_desktop_with(|entry| {
+            assert_eq!(entry.physical_displays, ["DISPLAY1"]);
+            display_topology::JournalRestoreOutcome {
+                restored_windows: 0,
+                physical_restored: true,
+                virtual_display_cleared: true,
+                succeeded: true,
+            }
+        }).unwrap();
         assert!(report.had_pending_journal);
         assert!(report.virtual_display_cleared);
         assert!(journal.load_pending().is_none());
