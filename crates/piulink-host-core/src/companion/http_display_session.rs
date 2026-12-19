@@ -1,6 +1,7 @@
 use super::context::CompanionContext;
 use super::enumeration::{
     detect_preexisting_virtual_display, enumerate_displays, live_switch_capture_with_retry,
+    live_switch_super_screen_with_retry,
 };
 use super::http::write_json_response;
 use super::inventory::{build_inventory_with_context, capture_key_hex};
@@ -355,6 +356,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
             "extend-virtual" => {
                 snapshot_physical_recovery_if_missing(ctx.recovery.as_ref());
                 let vdd = inspect_vdd(None);
+                let _ = crate::virtual_devices::ensure_vdd_curated_settings();
                 let via_admin = peer_fp.is_some_and(|fp| {
                     crate::stream_admin::virtual_display_enable(host_fp, &cmd.session_id, fp)
                         .is_ok()
@@ -489,6 +491,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 );
             }
             "enter-super-screen" => {
+                let previous_baseline = ctx.recovery.as_ref().and_then(|r| r.load_pending());
                 let prev_exclusive = *ctx
                     .exclusive_display
                     .lock()
@@ -537,6 +540,21 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     crate::stream_admin::live_topology_hold(host_fp, &cmd.session_id, fp, 7000)
                         .is_ok()
                 });
+                let rollback = || {
+                    // Streaming continues after a failed switch. Consuming an existing
+                    // journal here lets the next attempt snapshot a transient primary.
+                    if let Some(entry) = previous_baseline.as_ref() {
+                        let _ = crate::display_topology::restore_from_journal_entry(entry);
+                    } else if let Some(r) = ctx.recovery.as_ref() {
+                        let _ = r.repair_desktop();
+                    } else {
+                        let _ = crate::display_topology::restore_available_physical_displays();
+                    }
+                    *ctx.super_screen_virtual_preexisting.lock()
+                        .unwrap_or_else(|e| e.into_inner()) = prev_virtual_preexisting;
+                };
+                // Prepare modes before either the admin or local path starts the driver.
+                let _ = crate::virtual_devices::ensure_vdd_curated_settings();
                 let admin_enabled = peer_fp.is_some_and(|fp| {
                     crate::stream_admin::virtual_display_enable(
                         host_fp,
@@ -642,10 +660,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         active_display = outcome
                             .displays
                             .iter()
-                            .find(|d| {
-                                d.device_id == outcome.active_display_id
-                                    || d.windows_name == outcome.windows_name
-                            })
+                            .find(|d| d.is_virtual && d.device_id == outcome.active_display_id)
                             .cloned();
                         active_override =
                             Some((outcome.width, outcome.height, outcome.fps));
@@ -660,14 +675,22 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                             && (cmd.fps.is_none() || ef == outcome.fps)
                                     });
                             if !already_matched {
-                                match live_switch_capture_with_retry(
-                                    host_fp,
-                                    &cmd.session_id,
-                                    fp,
-                                    &outcome.active_display_id,
-                                    Some((outcome.width, outcome.height, outcome.fps)),
-                                ) {
-                                    Ok(v) => encoded_video = Some(v),
+                                let switched = active_display.as_ref()
+                                    .ok_or_else(|| anyhow::anyhow!("exclusive virtual display unavailable"))
+                                    .and_then(|target| live_switch_super_screen_with_retry(
+                                        host_fp,
+                                        &cmd.session_id,
+                                        fp,
+                                        target,
+                                        (outcome.width, outcome.height, outcome.fps),
+                                    ));
+                                match switched {
+                                    Ok((video, confirmed)) => {
+                                        *ctx.selected_display_id.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some(confirmed.device_id.clone());
+                                        active_display = Some(confirmed);
+                                        encoded_video = Some(video);
+                                    }
                                     Err(err) => {
                                         if hold_active {
                                             let _ = crate::stream_admin::live_topology_hold(
@@ -677,21 +700,13 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                                 0,
                                             );
                                         }
-                                        if let Some(r) = ctx.recovery.as_ref() {
-                                            let _ = r.repair_desktop();
-                                        } else {
-                                            let _ = crate::display_topology::restore_available_physical_displays();
-                                        }
+                                        rollback();
                                         *ctx.exclusive_display
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner()) = prev_exclusive;
                                         *ctx.selected_display_id
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner()) = prev_selected;
-                                        *ctx.super_screen_virtual_preexisting
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner()) =
-                                            prev_virtual_preexisting;
                                         let detail = err.to_string();
                                         let status = if detail.contains("failed with HTTP") {
                                             409
@@ -727,6 +742,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                 );
                             }
                         }
+                        rollback();
                         return write_json_response(
                             reader.into_inner(),
                             409,

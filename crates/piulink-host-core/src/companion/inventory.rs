@@ -24,6 +24,7 @@ pub(super) fn curated_virtual_resolutions() -> Vec<CompanionResolution> {
         CompanionResolution { width: 2560, height: 1440 },
         CompanionResolution { width: 2560, height: 1600 },
         CompanionResolution { width: 3840, height: 2160 },
+        CompanionResolution { width: 1440, height: 2160 },
     ]
 }
 

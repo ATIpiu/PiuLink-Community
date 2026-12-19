@@ -349,6 +349,8 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                             }),
                         );
                     }
+                    // MttVDD reads the mode table during PnP arrival.
+                    let _ = crate::virtual_devices::ensure_vdd_curated_settings();
                     let _ = crate::stream_admin::virtual_display_enable(host_fp, &request_id, fp);
                     if !has_available_mttvdd_target() {
                         for _ in 0..30 {

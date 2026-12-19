@@ -125,6 +125,21 @@ fn vdd_instance_id_allowlist_and_xml_helpers_work() {
 }
 
 #[test]
+fn stale_package_directory_uses_existing_driver_settings_only() {
+    let root = temp_dir("stale-vdd-path");
+    let configured = root.join("removed-package");
+    let fallback = root.join("driver");
+    use super::vdd_settings::settings_location;
+    assert_eq!(settings_location(&configured, &fallback), configured);
+    fs::create_dir(&fallback).unwrap();
+    fs::write(fallback.join("vdd_settings.xml"), "<vdd_settings/>").unwrap();
+    assert_eq!(settings_location(&configured, &fallback), fallback);
+    fs::create_dir(&configured).unwrap();
+    assert_eq!(settings_location(&configured, &fallback), configured);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn provision_vdd_settings_copies_and_upgrades_from_driver_dir() {
     let dir = temp_dir("vdd-provision");
     let driver_dir = dir.join("drivers").join("display");
@@ -142,6 +157,10 @@ fn provision_vdd_settings_copies_and_upgrades_from_driver_dir() {
     let provisioned = fs::read_to_string(target_dir.join("vdd_settings.xml")).unwrap();
     assert!(provisioned.contains("<width>1920</width>"));
     assert!(provisioned.contains("<width>2560</width>"));
+    assert!(provisioned.split("</resolution>").any(|block| {
+        block.contains("<width>1440</width>") && block.contains("<height>2160</height>")
+    }));
+    assert!(!provision_vdd_settings_from_dir(&inf, &target_dir).unwrap());
     assert!(provisioned.contains("<g_refresh_rate>120</g_refresh_rate>"));
 
     #[cfg(all(windows, target_arch = "x86_64"))]

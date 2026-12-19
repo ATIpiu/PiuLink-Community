@@ -359,6 +359,35 @@ pub(crate) fn has_unexpected_new_physical_monitor(
     })
 }
 
+// "At least one physical output" is sufficient to tear down a virtual output,
+// but insufficient to discard a known multi-monitor baseline. If a different
+// monitor arrived, keep the existing KVM policy and defer to Windows.
+#[cfg(any(windows, test))]
+fn baseline_matches(
+    expected: &[&str],
+    active: &[String],
+    primary: Option<&str>,
+    actual_primary: Option<&str>,
+) -> bool {
+    if expected.is_empty() || has_unexpected_new_physical_monitor(active, expected) {
+        return true;
+    }
+    expected.iter().all(|p| active.iter().any(|a| a.eq_ignore_ascii_case(p)))
+        && primary.is_none_or(|p| actual_primary.is_some_and(|a| a.eq_ignore_ascii_case(p)))
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_rejects_partial_or_wrong_primary_and_respects_new_hardware() {
+    let both = vec!["a".to_string(), "b".to_string()];
+    let check = |active: &[String], primary| baseline_matches(&["A", "B"], active, Some("B"), primary);
+    assert!(!check(&both[..1], Some("a")));
+    assert!(!check(&both, Some("a")));
+    assert!(!check(&both, None));
+    assert!(check(&both, Some("b")));
+    assert!(check(&["c".into()], Some("c")));
+}
+
 /// Returns `true` when restoring from a `DisplayRecoveryEntry` should tear down / disable
 /// the managed virtual display (never tearing down a pre-existing virtual display).
 pub(crate) fn should_teardown_vdd_on_journal_restore(entry: &DisplayRecoveryEntry) -> bool {
@@ -686,6 +715,19 @@ pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> JournalRestor
         } else {
             physical_restored || primary_restored
         };
+        let expected = expected_restore_monitor_paths(entry);
+        let actual_physical_restored = actual_physical_restored && (entry.virtual_was_preexisting
+            || expected.is_empty() || {
+                let actual_primary = enumerate_displays().iter()
+                    .find(|d| d.is_primary && !d.is_virtual)
+                    .and_then(|d| win32_dc::monitor_path_for_windows_name_impl(&d.windows_name));
+                baseline_matches(
+                    &expected,
+                    &win32_dc::active_physical_monitor_paths_impl(),
+                    entry.primary_monitor_path.as_deref(),
+                    actual_primary.as_deref(),
+                )
+            });
         let succeeded = (!physical_needed || actual_physical_restored)
             && (!teardown_needed || virtual_display_cleared);
         JournalRestoreOutcome {

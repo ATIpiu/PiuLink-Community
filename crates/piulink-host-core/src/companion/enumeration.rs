@@ -87,13 +87,38 @@ pub(super) fn apply_stream_display_ids(
 /// `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)`. Falls back gracefully to a single
 /// headless placeholder display only if no active displays exist (e.g. headless / Session 0).
 pub fn enumerate_displays() -> Vec<CompanionDisplay> {
+    enumerate_displays_for_host(None, false)
+}
+
+fn enumerate_displays_for_host(host_fp: Option<&str>, exclusive_retry: bool) -> Vec<CompanionDisplay> {
     #[cfg(windows)]
     {
         let mut live = enumerate_windows_displays();
         if !live.is_empty() {
-            let stream_displays = crate::stream_admin::get_stream_state(None)
+            let stream_displays = crate::stream_admin::get_stream_state(host_fp)
                 .ok()
                 .map(|st| st.displays);
+            if exclusive_retry {
+                // Never send a locally generated placeholder UUID on retry.
+                // Check the CCD binding again after the admin round trip: a
+                // GDI source can be reassigned while PnP is still settling.
+                let [only] = live.as_slice() else { return Vec::new() };
+                let mut active = stream_displays.iter().flatten().filter(|d| !d.display_name.is_empty());
+                let Some(row) = active.next() else { return Vec::new() };
+                if active.next().is_some()
+                    || !row.display_name.eq_ignore_ascii_case(&only.windows_name)
+                    || uuid::Uuid::parse_str(&row.device_id).is_err()
+                {
+                    return Vec::new();
+                }
+                if let Some(key) = &only.session_output_key {
+                    let keys = active_session_output_keys();
+                    let [(name, current)] = keys.as_slice() else { return Vec::new() };
+                    if key != current || !name.eq_ignore_ascii_case(&only.windows_name) {
+                        return Vec::new();
+                    }
+                }
+            }
             apply_stream_display_ids(&mut live, stream_displays.as_deref());
             return live;
         }
@@ -107,6 +132,22 @@ fn wide_buf_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len]).trim().to_string()
 }
 
+impl CompanionDisplay {
+    // PnP can publish a new engine UUID after the first local inventory. Only
+    // the same CCD target can authorize an ID change, never a reused GDI name.
+    pub(crate) fn exclusive_virtual_target<'a>(&self, displays: &'a [Self]) -> Option<&'a Self> {
+        let [only] = displays else { return None };
+        if !self.is_virtual || !only.is_virtual || only.device_id.is_empty() {
+            return None;
+        }
+        let same = match self.session_output_key.as_deref().filter(|key| !key.is_empty()) {
+            Some(key) => only.session_output_key.as_deref() == Some(key),
+            None => self.device_id.eq_ignore_ascii_case(&only.device_id),
+        };
+        same.then_some(only)
+    }
+}
+
 pub(super) fn live_switch_capture_with_retry(
     host_fp: Option<&str>,
     session_id: &str,
@@ -114,19 +155,45 @@ pub(super) fn live_switch_capture_with_retry(
     output_id: &str,
     desired: Option<(u32, u32, u32)>,
 ) -> Result<(u32, u32, u32)> {
+    retry_live_capture(host_fp, |_| {
+        crate::stream_admin::live_switch_capture(host_fp, session_id, peer_fp, output_id, desired)
+    })
+}
+
+pub(super) fn live_switch_super_screen_with_retry(
+    host_fp: Option<&str>,
+    session_id: &str,
+    peer_fp: &str,
+    target: &CompanionDisplay,
+    desired: (u32, u32, u32),
+) -> Result<((u32, u32, u32), CompanionDisplay)> {
+    retry_live_capture(host_fp, |retry| {
+        let fresh;
+        let display = if retry {
+            fresh = enumerate_displays_for_host(host_fp, true);
+            target.exclusive_virtual_target(&fresh)
+                .ok_or_else(|| anyhow::anyhow!("exclusive virtual target not ready"))?
+        } else {
+            target
+        };
+        let video = crate::stream_admin::live_switch_capture(
+            host_fp, session_id, peer_fp, &display.device_id, Some(desired),
+        )?;
+        Ok((video, display.clone()))
+    })
+}
+
+fn retry_live_capture<T>(
+    host_fp: Option<&str>,
+    mut switch: impl FnMut(bool) -> Result<T>,
+) -> Result<T> {
     let mut last_err = anyhow::anyhow!("not_attempted");
     for attempt in 0..16 {
         if attempt > 0 {
             let delay_ms = if attempt < 8 { 60 } else { 120 };
             std::thread::sleep(Duration::from_millis(delay_ms));
         }
-        match crate::stream_admin::live_switch_capture(
-            host_fp,
-            session_id,
-            peer_fp,
-            output_id,
-            desired,
-        ) {
+        match switch(attempt > 0) {
             Ok(v) => return Ok(v),
             Err(err) => {
                 let retryable = err.to_string().contains("failed with HTTP")
@@ -139,6 +206,49 @@ pub(super) fn live_switch_capture_with_retry(
         }
     }
     Err(last_err)
+}
+
+#[cfg(test)]
+mod capture_retry_tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_retry_tracks_new_engine_id_for_same_ccd_target() {
+        let mut target = fallback_headless_display();
+        target.is_virtual = true;
+        target.session_output_key = Some("same-target".into());
+        let mut fresh = target.clone();
+        fresh.device_id = "engine-id".into();
+        fresh.windows_name = "new-source".into();
+        let mut attempts = 0;
+        let selected = retry_live_capture(None, |retry| {
+            attempts += 1;
+            if !retry {
+                anyhow::bail!("capture failed with HTTP 400");
+            }
+            let current = target.exclusive_virtual_target(std::slice::from_ref(&fresh)).unwrap();
+            Ok(current.device_id.clone())
+        }).unwrap();
+        assert_eq!(selected, "engine-id");
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn exclusive_retry_rejects_reused_gdi_names_and_ambiguous_targets() {
+        let mut target = fallback_headless_display();
+        target.is_virtual = true;
+        let mut replacement = target.clone();
+        replacement.device_id = "other".into();
+        assert!(target.exclusive_virtual_target(&[replacement.clone()]).is_none());
+        target.session_output_key = Some("a".into());
+        replacement.session_output_key = Some("b".into());
+        assert!(target.exclusive_virtual_target(&[replacement.clone()]).is_none());
+        replacement.session_output_key = Some("a".into());
+        assert!(target.exclusive_virtual_target(&[target.clone(), replacement.clone()]).is_none());
+        replacement.is_virtual = false;
+        assert!(target.exclusive_virtual_target(&[replacement]).is_none());
+        assert!(target.exclusive_virtual_target(&[]).is_none());
+    }
 }
 
 #[cfg(windows)]

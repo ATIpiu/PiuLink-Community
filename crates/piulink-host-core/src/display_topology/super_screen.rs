@@ -159,7 +159,7 @@ pub fn enter_super_screen_with_preexisting(
     }
 
     let displays_isolated = enumerate_displays();
-    let virt = displays_isolated
+    let mut virt = displays_isolated
         .iter()
         .find(|d| {
             d.is_virtual && {
@@ -209,13 +209,19 @@ pub fn enter_super_screen_with_preexisting(
     // saved in `journal` for restoration on exit).
     let _ = gather_windows_to_primary();
 
-    let mut updated = if resized {
-        enumerate_displays()
-    } else {
-        displays_isolated
-    };
+    // The engine can replace the provisional UUID when the monitor's EDID
+    // becomes available. Keep the original binding if this poll is transient
+    // so capture retries can still verify the original CCD target.
+    let mut updated = displays_isolated;
+    if resized {
+        let fresh = enumerate_displays();
+        if let Some(current) = virt.exclusive_virtual_target(&fresh) {
+            virt = current.clone();
+            updated = fresh;
+        }
+    }
     for d in &mut updated {
-        d.is_selected = d.device_id == virt.device_id || d.windows_name == virt.windows_name;
+        d.is_selected = d.is_virtual && d.device_id == virt.device_id;
     }
 
     Ok(SuperScreenOutcome {
