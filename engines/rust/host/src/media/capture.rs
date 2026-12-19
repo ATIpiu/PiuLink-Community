@@ -569,6 +569,10 @@ impl Capture {
             let format = crate::codec::pixel_format(m.main10, m.chroma444);
             command.args(["-pix_fmt", format]);
         }
+        // Non-native FFmpeg encoders cannot insert on-demand IDRs without a full
+        // process restart; use a 0.5s GOP (min 15 frames) to halve packet-loss
+        // recovery stalls while keeping keyframe overhead modest.
+        let ffmpeg_gop = (m.fps / 2).max(15);
         command.args([
             "-color_range",
             &metadata.range.to_string(),
@@ -579,7 +583,7 @@ impl Capture {
             "-color_trc",
             &metadata.transfer.to_string(),
             "-g",
-            &m.fps.to_string(),
+            &ffmpeg_gop.to_string(),
             "-b:v",
             &format!("{}k", m.bitrate_kbps),
             "-maxrate",
@@ -694,6 +698,8 @@ impl Capture {
 pub(super) struct Refresh {
     pub(super) pending: Option<Capture>,
     pub(super) attempted: Option<Instant>,
+    pub(super) last_restart: Option<Instant>,
+    pub(super) restart_attempts: u32,
     pub(super) range: Option<(i64, i64)>,
     pub(super) last_invalidation: Option<u32>,
 }
@@ -760,9 +766,21 @@ impl Refresh {
         self.pending.is_none()
             && self.attempted.is_none_or(|t| t.elapsed() >= Duration::from_millis(300))
     }
+    pub(super) fn process_restart_cooldown(&self) -> Duration {
+        match self.restart_attempts {
+            0 | 1 => Duration::from_secs(5),
+            2 => Duration::from_secs(10),
+            _ => Duration::from_secs(15),
+        }
+    }
+    pub(super) fn reset_restart_backoff(&mut self) {
+        self.restart_attempts = 0;
+    }
     pub(super) fn can_request_process_restart(&self) -> bool {
         self.pending.is_none()
-            && self.attempted.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            && self
+                .last_restart
+                .is_none_or(|t| t.elapsed() >= self.process_restart_cooldown())
     }
     pub(super) fn install_pending(&mut self, next: Capture) {
         next.frames.set_retain_keyframe(!next.native_rate());
@@ -770,10 +788,13 @@ impl Refresh {
     }
 
     pub(super) fn request(&mut self, mode: Mode, active: &Capture) {
-        if !self.can_request() {
+        if !self.can_request_process_restart() {
             return;
         }
-        self.attempted = Some(Instant::now());
+        let now = Instant::now();
+        self.attempted = Some(now);
+        self.last_restart = Some(now);
+        self.restart_attempts = self.restart_attempts.saturating_add(1);
         match encoder_path()
             .and_then(|exe| {
                 let input = active.shared.as_ref().map(|feed| EncoderInput::Shared(&feed.registry))
@@ -816,7 +837,8 @@ impl Refresh {
                     return;
                 }
                 if self
-                    .attempted
+                    .last_restart
+                    .or(self.attempted)
                     .is_some_and(|t| t.elapsed() < CAPTURE_START_TIMEOUT)
                 {
                     return;
@@ -864,5 +886,28 @@ mod tests {
         let filter = gdi_filter_chain(1920, 1080, "tv", swscale_color_matrix(9), "yuv420p");
         assert!(filter.contains("out_color_matrix=bt2020nc"));
         assert!(filter.contains("pad=1920:1080:trunc((ow-iw)/4)*2:trunc((oh-ih)/4)*2"));
+    }
+
+    #[test]
+    fn native_idr_does_not_collide_with_process_restart_cooldown() {
+        let mut refresh = Refresh::default();
+        let mut pipe = Vec::new();
+        refresh.request_native_idr(&mut pipe);
+        assert_eq!(pipe, b"idr\n");
+        assert!(!refresh.can_request());
+        assert!(refresh.can_request_process_restart());
+
+        refresh.last_restart = Some(Instant::now());
+        refresh.restart_attempts = 1;
+        assert!(!refresh.can_request_process_restart());
+        assert_eq!(refresh.process_restart_cooldown(), Duration::from_secs(5));
+        refresh.restart_attempts = 2;
+        assert_eq!(refresh.process_restart_cooldown(), Duration::from_secs(10));
+        refresh.restart_attempts = 5;
+        assert_eq!(refresh.process_restart_cooldown(), Duration::from_secs(15));
+        refresh.reset_restart_backoff();
+        assert_eq!(refresh.restart_attempts, 0);
+        // Backoff resets without erasing the active cooldown timestamp.
+        assert!(!refresh.can_request_process_restart());
     }
 }
