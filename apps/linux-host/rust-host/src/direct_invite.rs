@@ -617,7 +617,19 @@ fn load_invite_snapshot(state_path: &Path) -> Option<InviteSnapshot> {
 
 struct ServerWorkerHandle {
     stop: Arc<AtomicBool>,
-    _handle: Option<JoinHandle<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ServerWorkerHandle {
+    fn signal_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn join(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 struct CachedDirectRsaIdentity {
@@ -670,15 +682,22 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
 
         let desired_set: HashSet<String> = desired_urls.iter().cloned().collect();
 
-        // Stop and remove workers whose server URL is no longer configured/active.
-        workers.retain(|url, worker| {
-            if desired_set.contains(url) {
-                true
-            } else {
-                worker.stop.store(true, Ordering::SeqCst);
-                false
+        // Stop, remove, and cleanly join workers whose server URL is no longer configured/active.
+        let removed_urls: Vec<String> = workers
+            .keys()
+            .filter(|url| !desired_set.contains(*url))
+            .cloned()
+            .collect();
+        let mut stopped_workers = Vec::with_capacity(removed_urls.len());
+        for url in removed_urls {
+            if let Some(worker) = workers.remove(&url) {
+                worker.signal_stop();
+                stopped_workers.push(worker);
             }
-        });
+        }
+        for mut worker in stopped_workers {
+            worker.join();
+        }
 
         // Spawn one concurrent worker thread for each newly configured server URL.
         for service_base in desired_urls {
@@ -714,7 +733,7 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
                 service_base,
                 ServerWorkerHandle {
                     stop: worker_stop,
-                    _handle: handle,
+                    handle,
                 },
             );
         }
@@ -723,15 +742,17 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
     }
 
     for worker in workers.values() {
-        worker.stop.store(true, Ordering::SeqCst);
+        worker.signal_stop();
     }
-    workers.clear();
     if let Ok(mut running) = shared_running.lock() {
         for slot in running.iter() {
             slot.cancel_and_kill();
         }
         running.clear();
     };
+    for (_, mut worker) in workers.drain() {
+        worker.join();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -754,6 +775,8 @@ fn run_server_worker(
 
     let state_file = paths.host_state_file();
     let mut last_presence_publish: Option<Instant> = None;
+    let mut next_presence_retry: Option<Instant> = None;
+    let mut presence_fail_streak: u32 = 0;
     let mut last_owner: Option<String> = None;
 
     while !global_stop.load(Ordering::Relaxed) && !worker_stop.load(Ordering::Relaxed) {
@@ -779,19 +802,36 @@ fn run_server_worker(
         if last_owner.as_deref() != Some(owner.as_str()) {
             last_owner = Some(owner.clone());
             last_presence_publish = None;
+            next_presence_retry = None;
+            presence_fail_streak = 0;
         }
 
-        // Periodic v1/publish presence heartbeat (every 30s) for this server.
-        if last_presence_publish
-            .map(|t| t.elapsed() >= PRESENCE_RENEW_INTERVAL)
-            .unwrap_or(true)
-        {
+        // Periodic v1/publish presence heartbeat (every 60s on success; exponential backoff on failure).
+        let now = Instant::now();
+        let should_publish = match next_presence_retry {
+            Some(retry_at) => now >= retry_at,
+            None => last_presence_publish
+                .map(|t| t.elapsed() >= PRESENCE_RENEW_INTERVAL)
+                .unwrap_or(true),
+        };
+        if should_publish {
             let candidates = collect_local_candidate_ips();
-            if let Err(err) = publish_presence(&agent, &service_base, &owner, host_id, &candidates)
-            {
-                eprintln!("Linux invite presence publish failed ({service_base}): {err}");
+            match publish_presence(&agent, &service_base, &owner, host_id, &candidates) {
+                Ok(()) => {
+                    last_presence_publish = Some(Instant::now());
+                    next_presence_retry = None;
+                    presence_fail_streak = 0;
+                }
+                Err(err) => {
+                    presence_fail_streak = presence_fail_streak.saturating_add(1);
+                    let shift = presence_fail_streak.saturating_sub(1).min(4);
+                    let backoff_secs = (5u64 << shift).min(60);
+                    next_presence_retry = Some(Instant::now() + Duration::from_secs(backoff_secs));
+                    eprintln!(
+                        "Linux invite presence publish failed ({service_base}, retry in {backoff_secs}s): {err}"
+                    );
+                }
             }
-            last_presence_publish = Some(Instant::now());
         }
 
         let cur_cert_mtime = file_mtime(&paths.stream_host_cert_file());

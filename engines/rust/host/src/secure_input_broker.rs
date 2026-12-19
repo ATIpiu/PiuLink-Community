@@ -396,9 +396,11 @@ impl BrokerServer {
     fn run(mut self) {
         let mut buf = vec![0u8; MAX_REQUEST_BYTES];
         let mut last_reply = LastReply::default();
+        let mut err_backoff = std::time::Duration::from_millis(50);
         while self.worker_alive() {
             match self.connect() {
                 Ok(true) => {
+                    err_backoff = std::time::Duration::from_millis(50);
                     while self.worker_alive() {
                         match self.read_message(&mut buf) {
                             Ok(0) => break,
@@ -414,6 +416,7 @@ impl BrokerServer {
                     unsafe { DisconnectNamedPipe(self.pipe.as_raw_handle()) };
                 }
                 Ok(false) => {
+                    err_backoff = std::time::Duration::from_millis(50);
                     let _ = self.write_reply([STATUS_ERROR, 0]);
                     unsafe { DisconnectNamedPipe(self.pipe.as_raw_handle()) };
                 }
@@ -421,6 +424,8 @@ impl BrokerServer {
                     if !self.worker_alive() {
                         break;
                     }
+                    std::thread::sleep(err_backoff);
+                    err_backoff = (err_backoff * 2).min(std::time::Duration::from_millis(500));
                 }
             }
         }

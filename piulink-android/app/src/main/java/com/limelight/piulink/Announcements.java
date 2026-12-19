@@ -8,6 +8,7 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.utils.TouchDialog;
 import java.io.IOException;
@@ -64,15 +65,25 @@ public final class Announcements extends LinearLayout {
         lastAttempt = now;
         final Locale locale = currentLocale();
         HTTP.newCall(FEED).enqueue(new Callback() {
-            @Override public void onFailure(Call call, IOException error) { }
+            @Override public void onFailure(Call call, IOException error) {
+                LimeLog.warning("Announcements refresh failed: " + error.getMessage());
+            }
 
             @Override public void onResponse(Call call, Response response) {
                 try (Response closed = response) {
                     ResponseBody body = closed.body();
-                    if (!closed.isSuccessful() || body == null || body.source().request(BYTE_LIMIT + 1)) return;
+                    if (!closed.isSuccessful()) {
+                        LimeLog.warning("Announcements refresh returned HTTP " + closed.code());
+                        return;
+                    }
+                    if (body == null || body.source().request(BYTE_LIMIT + 1)) {
+                        LimeLog.warning("Announcements response empty or exceeded size limit");
+                        return;
+                    }
                     List<Item> items = readItems(new JSONObject(body.source().readUtf8()), locale);
                     if (items != null) post(() -> { if (isAttachedToWindow()) showItems(items); });
-                } catch (IOException | JSONException ignored) {
+                } catch (IOException | JSONException error) {
+                    LimeLog.warning("Announcements parse/read failed: " + error.getMessage());
                 }
             }
         });

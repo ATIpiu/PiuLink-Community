@@ -285,9 +285,16 @@ pub(super) fn build_1167_recovery_ps_script(
 }
 
 #[cfg(windows)]
-fn recover_vdd_1167_direct(pnputil: &Path, stale_instance_id: &str) -> Result<String> {
-    use std::process::Command;
+fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
 
+#[cfg(windows)]
+fn recover_vdd_1167_direct(pnputil: &Path, stale_instance_id: &str) -> Result<String> {
     let (inf_path, devcon_path, settings_path) = find_vdd_recovery_assets();
     let Some(inf) = inf_path else {
         bail!(
@@ -298,7 +305,7 @@ fn recover_vdd_1167_direct(pnputil: &Path, stale_instance_id: &str) -> Result<St
     recover_vdd_1167_with_ops(
         stale_instance_id,
         |inst| {
-            let out = Command::new(pnputil)
+            let out = hidden_command(pnputil)
                 .args(["/remove-device", inst])
                 .output()?;
             let code = out.status.code();
@@ -324,7 +331,7 @@ fn recover_vdd_1167_direct(pnputil: &Path, stale_instance_id: &str) -> Result<St
 
             if let Err(setup_err) = super::vdd_setup::install_piulink_virtual_display(&inf) {
                 if let Some(devcon) = devcon_path.as_ref() {
-                    let out = Command::new(devcon)
+                    let out = hidden_command(devcon)
                         .args(["install", &inf.to_string_lossy(), r"Root\MttVDD"])
                         .output()?;
                     let code = out.status.code();
@@ -337,7 +344,7 @@ fn recover_vdd_1167_direct(pnputil: &Path, stale_instance_id: &str) -> Result<St
                         );
                     }
                 } else {
-                    let out = Command::new(pnputil)
+                    let out = hidden_command(pnputil)
                         .args(["/add-driver", &inf.to_string_lossy(), "/install"])
                         .output()?;
                     let code = out.status.code();
@@ -357,7 +364,7 @@ fn recover_vdd_1167_direct(pnputil: &Path, stale_instance_id: &str) -> Result<St
                 }
             }
 
-            let scan_out = Command::new(pnputil).arg("/scan-devices").output()?;
+            let scan_out = hidden_command(pnputil).arg("/scan-devices").output()?;
             if !scan_out.status.success() {
                 bail!(
                     "pnputil /scan-devices failed (exit {:?}): {} {}",
@@ -371,7 +378,7 @@ fn recover_vdd_1167_direct(pnputil: &Path, stale_instance_id: &str) -> Result<St
         || inspect_vdd(None).instance_id,
         |target_id| {
             if let Err(cm_err) = set_vdd_enabled_cfgmgr32(target_id, true) {
-                let out = Command::new(pnputil)
+                let out = hidden_command(pnputil)
                     .args(["/enable-device", target_id])
                     .output()?;
                 let code = out.status.code();
@@ -399,8 +406,6 @@ pub fn set_vdd_enabled(enabled: bool) -> Result<VddDeviceInfo> {
     }
     #[cfg(windows)]
     {
-        use std::process::Command;
-
         let before = inspect_vdd(None);
         if !before.installed || !before.state_known {
             bail!("Install the supported virtual display driver first.");
@@ -423,7 +428,7 @@ pub fn set_vdd_enabled(enabled: bool) -> Result<VddDeviceInfo> {
             } else {
                 "/disable-device"
             };
-            let out = Command::new(&pnputil)
+            let out = hidden_command(&pnputil)
                 .args([verb, &instance_id])
                 .output()?;
             let code = out.status.code();
@@ -640,7 +645,6 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
 
 #[cfg(windows)]
 fn download_latest_vdd_release() -> Result<(PathBuf, Option<PathBuf>)> {
-    use std::process::Command;
     let base_dir = crate::shared_text::local_data_dir()
         .join("PiuLink")
         .join("RustHost")
@@ -666,7 +670,7 @@ fn download_latest_vdd_release() -> Result<(PathBuf, Option<PathBuf>)> {
     let cmd = format!(
         "$ErrorActionPreference = 'Stop'; Invoke-WebRequest -Uri '{url}' -OutFile '{zip_lit}' -UseBasicParsing; Expand-Archive -Path '{zip_lit}' -DestinationPath '{ext_lit}' -Force"
     );
-    let out = Command::new(&ps)
+    let out = hidden_command(&ps)
         .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
         .output()?;
     if !out.status.success() {
@@ -694,7 +698,6 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
     #[cfg(windows)]
     {
         use base64::Engine;
-        use std::process::Command;
 
         let before = inspect_vdd(None);
         if before.installed {
@@ -733,7 +736,7 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
                 "--accept-package-agreements",
                 "--accept-source-agreements",
             ];
-            let out = Command::new("winget.exe").args(args).output();
+            let out = hidden_command("winget.exe").args(args).output();
             match out {
                 Err(err) => bail!("Failed to launch winget: {err}{bundled_diag}"),
                 Ok(output) => {

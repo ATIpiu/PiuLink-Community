@@ -961,7 +961,7 @@ fn send_payload(
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
     // Prefer direct connection to the Alibaba Cloud IP endpoint (bypassing stale local proxies),
     // and fall back to environment proxy if direct access fails.
-    let mut last_err = None;
+    let mut errors = Vec::new();
     let mut response = None;
     for direct in [true, false] {
         let http = build_upload_agent(direct);
@@ -974,23 +974,16 @@ fn send_payload(
                 response = Some(resp);
                 continue;
             }
-            Ok(resp) => {
-                response = Some(resp);
-                last_err = None;
-                break;
-            }
+            Ok(resp) => return Ok(resp),
             Err(err) => {
-                last_err = Some(err);
+                let label = if direct { "direct" } else { "proxy" };
+                errors.push(format!("{label}: {err}"));
             }
         }
     }
     match response {
-        Some(resp) if last_err.is_none() => Ok(resp),
         Some(resp) => Ok(resp),
-        None => {
-            let err = last_err.expect("attempt failed without error");
-            Err(format!("无法连接诊断服务器（{err}）。"))
-        }
+        None => Err(format!("无法连接诊断服务器（{}）。", errors.join("; "))),
     }
 }
 
@@ -1008,6 +1001,19 @@ fn upload_value(payload: &serde_json::Value, endpoint: &str) -> Result<String, S
     match response.status().as_u16() {
         429 => return Err("提交过于频繁，请稍后重试。".into()),
         201 => {}
+        400 => {
+            let mut body = String::new();
+            let _ = response
+                .body_mut()
+                .as_reader()
+                .take(256)
+                .read_to_string(&mut body);
+            let detail = body.trim().replace(['\r', '\n'], " ");
+            if detail.is_empty() {
+                return Err("诊断服务器返回 HTTP 400，请稍后重试。".into());
+            }
+            return Err(format!("诊断服务器返回 HTTP 400（{detail}），请稍后重试。"));
+        }
         status => return Err(format!("诊断服务器返回 HTTP {status}，请稍后重试。")),
     }
     let mut receipt = String::new();

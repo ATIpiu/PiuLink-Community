@@ -89,7 +89,7 @@ pub fn apply_display_selection(
             let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
                 (None, Vec::new());
             let monitor_modes = capture_physical_monitor_modes(&displays);
-            j.begin_session_with_hardware_details(
+            j.begin_session_if_missing_with_hardware_details(
                 physical,
                 wants_managed_vdd || req.enable_virtual_display.unwrap_or(false),
                 placements,

@@ -29,6 +29,8 @@ use zeroize::Zeroizing;
 
 const MAX_CONCURRENT_PUNCHES: usize = 4;
 const PRESENCE_RENEW_INTERVAL: Duration = Duration::from_secs(60);
+const PUBLISH_BACKOFF_SECS: &[u64] = &[5, 15, 30, 60];
+const ERROR_LOG_THROTTLE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -407,10 +409,10 @@ struct ServerWorker {
     handle: Option<JoinHandle<()>>,
 }
 
-fn reconcile_server_list(
+fn reconcile_server_list_named(
     current: &mut HashMap<String, ServerWorker>,
     desired: &[String],
-) -> (Vec<String>, Vec<ServerWorker>) {
+) -> (Vec<String>, Vec<(String, ServerWorker)>) {
     let desired_set: HashSet<&str> = desired.iter().map(String::as_str).collect();
     let removed_keys: Vec<String> = current
         .keys()
@@ -421,7 +423,7 @@ fn reconcile_server_list(
     for key in removed_keys {
         if let Some(worker) = current.remove(&key) {
             worker.stop.store(true, Ordering::SeqCst);
-            stopped.push(worker);
+            stopped.push((key, worker));
         }
     }
     let to_spawn: Vec<String> = desired
@@ -430,6 +432,32 @@ fn reconcile_server_list(
         .cloned()
         .collect();
     (to_spawn, stopped)
+}
+
+#[cfg(test)]
+fn reconcile_server_list(
+    current: &mut HashMap<String, ServerWorker>,
+    desired: &[String],
+) -> (Vec<String>, Vec<ServerWorker>) {
+    let (to_spawn, stopped) = reconcile_server_list_named(current, desired);
+    (to_spawn, stopped.into_iter().map(|(_, w)| w).collect())
+}
+
+fn reap_finished_workers(stopping: &mut Vec<(String, ServerWorker)>) {
+    let mut remaining = Vec::with_capacity(stopping.len());
+    for (base, mut worker) in stopping.drain(..) {
+        match worker.handle.take() {
+            Some(handle) if handle.is_finished() => {
+                let _ = handle.join();
+            }
+            Some(handle) => {
+                worker.handle = Some(handle);
+                remaining.push((base, worker));
+            }
+            None => {}
+        }
+    }
+    *stopping = remaining;
 }
 
 fn run_supervisor_loop(
@@ -441,6 +469,7 @@ fn run_supervisor_loop(
     let running: Arc<Mutex<Vec<ActivePunch>>> = Arc::new(Mutex::new(Vec::new()));
     let seen: Arc<Mutex<HashMap<(String, String), i64>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut workers: HashMap<String, ServerWorker> = HashMap::new();
+    let mut stopping_workers: Vec<(String, ServerWorker)> = Vec::new();
 
     while !global_stop.load(Ordering::Relaxed) {
         let (desired_servers, invite_active) = {
@@ -463,8 +492,23 @@ fn run_supervisor_loop(
             slots.retain(|slot| !slot.is_done());
         }
 
-        let (to_spawn, _stopped) = reconcile_server_list(&mut workers, &desired_servers);
+        reap_finished_workers(&mut stopping_workers);
+        let (to_spawn, stopped) = reconcile_server_list_named(&mut workers, &desired_servers);
+        stopping_workers.extend(stopped);
         for service_base in to_spawn {
+            // Join any previously stopped worker for the same URL before spawning its replacement.
+            let mut still_stopping = Vec::with_capacity(stopping_workers.len());
+            for (stopped_base, mut stopped_worker) in stopping_workers.drain(..) {
+                if stopped_base == service_base {
+                    if let Some(handle) = stopped_worker.handle.take() {
+                        let _ = handle.join();
+                    }
+                } else {
+                    still_stopping.push((stopped_base, stopped_worker));
+                }
+            }
+            stopping_workers = still_stopping;
+
             let worker_stop = Arc::new(AtomicBool::new(false));
             let worker_stop_bg = worker_stop.clone();
             let global_stop_bg = global_stop.clone();
@@ -517,6 +561,11 @@ fn run_supervisor_loop(
             let _ = handle.join();
         }
     }
+    for (_, mut worker) in stopping_workers {
+        if let Some(handle) = worker.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -539,6 +588,11 @@ fn run_server_worker(
 
     let host_config = HostConfig::new(root_dir.clone());
     let mut last_publish: Option<(Instant, String, uuid::Uuid, Vec<String>)> = None;
+    let mut publish_failures: u32 = 0;
+    let mut next_publish_retry: Option<Instant> = None;
+    let mut last_publish_log: Option<Instant> = None;
+    let mut poll_failures: u32 = 0;
+    let mut last_poll_log: Option<Instant> = None;
 
     while !global_stop.load(Ordering::Relaxed) && !worker_stop.load(Ordering::Relaxed) {
         let (invite_enabled, has_password, owner_opt, host_id) = {
@@ -553,6 +607,8 @@ fn run_server_worker(
 
         let Some(owner) = owner_opt.filter(|_| invite_enabled && has_password) else {
             last_publish = None;
+            publish_failures = 0;
+            next_publish_retry = None;
             sleep_interruptible_dual(Duration::from_secs(1), &global_stop, &worker_stop);
             continue;
         };
@@ -568,10 +624,29 @@ fn run_server_worker(
                     || prev_addrs != &addresses
             }
         };
-        if need_publish
-            && publish_presence(&agent, &service_base, &owner, host_id, &addresses).is_ok()
-        {
-            last_publish = Some((Instant::now(), owner.clone(), host_id, addresses));
+        if need_publish && next_publish_retry.is_none_or(|deadline| Instant::now() >= deadline) {
+            match publish_presence(&agent, &service_base, &owner, host_id, &addresses) {
+                Ok(()) => {
+                    last_publish = Some((Instant::now(), owner.clone(), host_id, addresses));
+                    publish_failures = 0;
+                    next_publish_retry = None;
+                    last_publish_log = None;
+                }
+                Err(err) => {
+                    let idx = (publish_failures as usize).min(PUBLISH_BACKOFF_SECS.len() - 1);
+                    let delay = Duration::from_secs(PUBLISH_BACKOFF_SECS[idx]);
+                    publish_failures = publish_failures.saturating_add(1);
+                    let now = Instant::now();
+                    next_publish_retry = Some(now + delay);
+                    if last_publish_log.is_none_or(|prev| now.duration_since(prev) >= ERROR_LOG_THROTTLE) {
+                        last_publish_log = Some(now);
+                        eprintln!(
+                            "[piulink-host] direct invite publish_presence failed for {service_base} (streak={publish_failures}, retry in {}s): {err}",
+                            delay.as_secs()
+                        );
+                    }
+                }
+            }
         }
 
         let public_enabled = host_config.load_preferences().public_enabled;
@@ -632,6 +707,10 @@ fn run_server_worker(
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_http_date_unix);
 
+                if is_success {
+                    poll_failures = 0;
+                    last_poll_log = None;
+                }
                 if status == 200 && !at_capacity {
                     if let Ok(pending) = response.body_mut().read_json::<PendingOffer>() {
                         if global_stop.load(Ordering::Relaxed)
@@ -703,6 +782,14 @@ fn run_server_worker(
                         }
                     }
                 } else if !is_success {
+                    poll_failures = poll_failures.saturating_add(1);
+                    let now = Instant::now();
+                    if last_poll_log.is_none_or(|prev| now.duration_since(prev) >= ERROR_LOG_THROTTLE) {
+                        last_poll_log = Some(now);
+                        eprintln!(
+                            "[piulink-host] direct invite poll {url} returned HTTP {status} (streak={poll_failures})"
+                        );
+                    }
                     sleep_interruptible_dual(
                         Duration::from_millis(2500),
                         &global_stop,
@@ -710,7 +797,15 @@ fn run_server_worker(
                     );
                 }
             }
-            Err(_) => {
+            Err(err) => {
+                poll_failures = poll_failures.saturating_add(1);
+                let now = Instant::now();
+                if last_poll_log.is_none_or(|prev| now.duration_since(prev) >= ERROR_LOG_THROTTLE) {
+                    last_poll_log = Some(now);
+                    eprintln!(
+                        "[piulink-host] direct invite poll {url} failed (streak={poll_failures}): {err}"
+                    );
+                }
                 sleep_interruptible_dual(Duration::from_millis(2500), &global_stop, &worker_stop);
             }
         }

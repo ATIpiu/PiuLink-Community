@@ -58,7 +58,7 @@ struct UpdatePage {
       try { await fs.copyFile(result.path, target.fd); }
       finally { fs.closeSync(target); }
       this.status = 'HAP 已保存。请使用原签名工具覆盖安装以保留配对。';
-    } catch (e) { this.status = '保存未完成，可再次选择保存位置。'; }
+    } catch (e) { this.status = '保存未完成：' + ((e as Error).message || '未知错误') + '，可再次选择保存位置。'; }
     finally { this.busy = false; }
   }
 

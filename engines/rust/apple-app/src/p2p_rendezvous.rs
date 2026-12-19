@@ -23,7 +23,6 @@ struct PunchOffer {
     time: i64,
     wrapped: String,
     cert: String,
-    #[allow(dead_code)]
     signature: String,
 }
 
@@ -117,7 +116,7 @@ struct DirectBypassCache {
 
 impl DirectBypassCache {
     fn from_base_url(url: &str) -> Self {
-        let (host, port) = parse_https_host_port(url).unwrap_or(("atipiu.org".into(), 8443));
+        let (host, port) = parse_https_host_port(url).unwrap_or(("47.93.41.226".into(), 8443));
         Self {
             phys_iface: detect_physical_default_interface(),
             host,
@@ -329,6 +328,21 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
     }
 }
 
+fn escape_curl_config_value(value: &str) -> Option<String> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return None;
+    }
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    Some(out)
+}
+
 fn curl_post_json_once(
     url: &str,
     owner: &str,
@@ -337,6 +351,7 @@ fn curl_post_json_once(
     timeout_secs: u64,
     bypass: Option<(&str, Option<&str>)>,
 ) -> Option<(u16, String, Option<i64>)> {
+    let escaped_owner = escape_curl_config_value(owner)?;
     let mut cmd = Command::new("/usr/bin/curl");
     cmd.arg("-sS")
         .arg("--http1.1")
@@ -355,8 +370,8 @@ fn curl_post_json_once(
     }
     cmd.arg("-X")
         .arg("POST")
-        .arg("-H")
-        .arg(format!("Authorization: Bearer {owner}"))
+        .arg("--config")
+        .arg("-")
         .arg("-H")
         .arg("Content-Type: application/json")
         .arg("-w")
@@ -364,8 +379,22 @@ fn curl_post_json_once(
     for (k, v) in extra_headers {
         cmd.arg("-H").arg(format!("{k}: {v}"));
     }
-    cmd.arg("-d").arg(payload).arg(url);
-    let out = cmd.output().ok()?;
+    cmd.arg("-d")
+        .arg(payload)
+        .arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let cfg = format!("header = \"Authorization: Bearer {escaped_owner}\"\n");
+        if stdin.write_all(cfg.as_bytes()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    }
+    let out = child.wait_with_output().ok()?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         p2p_log(&format!("curl failed ({url}): {}", summarize_curl_stderr(&err)));
@@ -451,6 +480,184 @@ fn b64url_nopad(bytes: &[u8]) -> String {
     out
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn is_candidate_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() {
+                return false;
+            }
+            let b = v4.octets();
+            // Reject Clash/TUN fake-IP 198.18.0.0/15 and 0.0.0.0/8 / multicast+reserved.
+            !(b[0] == 198 && (b[1] == 18 || b[1] == 19)) && b[0] > 0 && b[0] < 224
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_candidate_ip(std::net::IpAddr::V4(v4));
+            }
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let first = v6.segments()[0];
+            // Accept global unicast (2000::/3) or unique local (fc00::/7); reject fe80::/10.
+            (first & 0xe000) == 0x2000 || (first & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn parse_ifconfig_candidate_ips(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_loopback = false;
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) && line.contains(':') {
+            in_loopback = line.contains("LOOPBACK");
+            continue;
+        }
+        if in_loopback {
+            continue;
+        }
+        let trimmed = line.trim();
+        let addr_token = if let Some(rest) = trimmed.strip_prefix("inet ") {
+            rest.split_whitespace().next()
+        } else if let Some(rest) = trimmed.strip_prefix("inet6 ") {
+            rest.split_whitespace().next()
+        } else {
+            None
+        };
+        let Some(token) = addr_token else {
+            continue;
+        };
+        if token.contains('%') {
+            continue;
+        }
+        if let Ok(ip) = token.parse::<std::net::IpAddr>() {
+            if is_candidate_ip(ip) {
+                let s = ip.to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                    if out.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_local_candidate_ips() -> Vec<String> {
+    if let Ok(out) = Command::new("/sbin/ifconfig").output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return parse_ifconfig_candidate_ips(&text);
+        }
+    }
+    Vec::new()
+}
+
+fn compute_invite_room(owner: &str, host_id: &str) -> Option<String> {
+    let parsed_id = uuid::Uuid::parse_str(host_id.trim()).ok()?;
+    let input = format!("{owner}\n{}", parsed_id.hyphenated());
+    let mut child = Command::new("/usr/bin/openssl")
+        .args(["dgst", "-sha256", "-binary"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(input.as_bytes()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() || out.stdout.len() != 32 {
+        return None;
+    }
+    let mut hex = String::with_capacity(64);
+    for b in out.stdout {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+fn verify_offer_signature(offer: &PunchOffer, room: &str) -> bool {
+    if offer.id.len() != 32 || !offer.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if offer.cert.is_empty() || offer.signature.is_empty() || room.len() != 64 {
+        return false;
+    }
+    let Some(cert_der) = b64_decode_bytes(&offer.cert) else {
+        return false;
+    };
+    let Some(sig_bytes) = b64_decode_bytes(&offer.signature) else {
+        return false;
+    };
+    let nonce = uuid::Uuid::new_v4().simple();
+    let dir_path = std::env::temp_dir().join(format!("piulink-offer-verify-{nonce}"));
+    #[cfg(unix)]
+    let created = {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&dir_path)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(&dir_path);
+    if created.is_err() {
+        return false;
+    }
+    let _guard = TempDirGuard(dir_path.clone());
+
+    let cert_path = dir_path.join("cert.der");
+    let pub_path = dir_path.join("pub.pem");
+    let sig_path = dir_path.join("sig.bin");
+    let msg_path = dir_path.join("msg.txt");
+    let signed_payload = format!(
+        "piulink-punch-v2\n{room}\n{}\n{}\n{}",
+        offer.id, offer.time, offer.wrapped
+    );
+    if fs::write(&cert_path, &cert_der).is_err()
+        || fs::write(&sig_path, &sig_bytes).is_err()
+        || fs::write(&msg_path, signed_payload.as_bytes()).is_err()
+    {
+        return false;
+    }
+    let extract_ok = Command::new("/usr/bin/openssl")
+        .args(["x509", "-inform", "DER", "-in"])
+        .arg(&cert_path)
+        .args(["-pubkey", "-noout", "-out"])
+        .arg(&pub_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !extract_ok {
+        return false;
+    }
+    Command::new("/usr/bin/openssl")
+        .args(["dgst", "-sha256", "-verify"])
+        .arg(&pub_path)
+        .arg("-signature")
+        .arg(&sig_path)
+        .arg(&msg_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn decrypt_offer_secret(profile_dir: &PathBuf, wrapped_b64: &str) -> Option<Vec<u8>> {
     let key_path = profile_dir.join("host-key.pem");
     if !key_path.is_file() {
@@ -520,7 +727,8 @@ fn run_loop(
         active_children.retain_mut(|(child, _)| matches!(child.try_wait(), Ok(None)));
 
         if last_publish.elapsed() >= Duration::from_secs(60) {
-            let body = json!({ "hostId": host_id, "addresses": [] });
+            let addresses = collect_local_candidate_ips();
+            let body = json!({ "hostId": host_id, "addresses": addresses });
             match curl_post_json(&publish_url, &owner, &body, &[], 12, &mut bypass_cache) {
                 Some((code, _, _)) if (200..300).contains(&code) => {
                     last_publish = Instant::now();
@@ -570,7 +778,9 @@ fn run_loop(
                         .unwrap_or(0)
                 });
                 if job.offer.id.len() == 32
+                    && job.offer.id.bytes().all(|b| b.is_ascii_hexdigit())
                     && !job.offer.cert.is_empty()
+                    && !job.offer.signature.is_empty()
                     && job.offer.time >= now - 65
                     && job.offer.time <= now + 45
                     && !seen_offers.contains(&job.offer.id)
@@ -580,7 +790,15 @@ fn run_loop(
                         seen_offers.remove(0);
                     }
                     seen_offers.push(job.offer.id.clone());
-                    p2p_log(&format!("received punch offer id={} server={base}", job.offer.id));
+                    let Some(room) = compute_invite_room(&owner, &host_id) else {
+                        p2p_log(&format!("rejected offer {}: could not compute invite room", job.offer.id));
+                        continue;
+                    };
+                    if !verify_offer_signature(&job.offer, &room) {
+                        p2p_log(&format!("rejected offer {}: signature verification failed", job.offer.id));
+                        continue;
+                    }
+                    p2p_log(&format!("received verified punch offer id={} server={base}", job.offer.id));
                     match (direct_bin.as_ref(), decrypt_offer_secret(&profile_dir, &job.offer.wrapped)) {
                         (Some(bin), Some(secret)) => {
                             if stop.load(Ordering::Relaxed) {
@@ -728,5 +946,35 @@ mod tests {
         assert_eq!(failure_backoff_duration(4), Duration::from_secs(40));
         assert_eq!(failure_backoff_duration(5), Duration::from_secs(60));
         assert_eq!(failure_backoff_duration(9), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn parse_ifconfig_filters_loopback_link_local_and_fake_ip() {
+        let sample = "\
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+\tinet6 ::1 prefixlen 128
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet6 fe80::1%en0 prefixlen 64 scopeid 0x4
+\tinet 192.168.1.50 netmask 0xffffff00 broadcast 192.168.1.255
+\tinet 169.254.10.2 netmask 0xffff0000
+\tinet6 2001:db8::42 prefixlen 64 autoconf
+utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+\tinet 198.18.0.1 --> 198.18.0.2 netmask 0xffff0000
+";
+        assert_eq!(
+            parse_ifconfig_candidate_ips(sample),
+            vec!["192.168.1.50".to_string(), "2001:db8::42".to_string()]
+        );
+    }
+
+    #[test]
+    fn escape_curl_config_value_rejects_newlines_and_escapes_quotes() {
+        assert_eq!(
+            escape_curl_config_value(r#"tok"en\1"#),
+            Some(r#"tok\"en\\1"#.to_string())
+        );
+        assert_eq!(escape_curl_config_value("bad\ntoken"), None);
+        assert_eq!(escape_curl_config_value("bad\rtoken"), None);
     }
 }

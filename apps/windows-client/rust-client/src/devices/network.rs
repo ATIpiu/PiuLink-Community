@@ -551,15 +551,34 @@ impl<'a> Invite<'a> {
                         let _ = tx.send(ResolveOutcome::Unavailable);
                         return;
                     }
-                    Err(error) if !matches!(error, ureq::Error::StatusCode(_)) => {
+                    Err(ureq::Error::StatusCode(code @ (401 | 403))) => {
+                        let _ = tx.send(ResolveOutcome::Invalid(format!(
+                            "邀请凭据被拒绝（HTTP {code}）。请重新复制被控端邀请。"
+                        )));
+                        return;
+                    }
+                    Err(ureq::Error::StatusCode(429)) => {
+                        let _ = tx.send(ResolveOutcome::Invalid(
+                            "邀请服务请求过于频繁（HTTP 429），请稍后重试。".into(),
+                        ));
+                        return;
+                    }
+                    Err(ureq::Error::StatusCode(code)) => {
+                        let _ = tx.send(ResolveOutcome::Invalid(format!(
+                            "暂时无法访问邀请服务（HTTP {code}）。请检查网络连接。"
+                        )));
+                        return;
+                    }
+                    Err(_) => {
                         let _ = tx.send(ResolveOutcome::Unavailable);
                         return;
                     }
                     Ok(response) if response.status().is_success() => response,
-                    _ => {
-                        let _ = tx.send(ResolveOutcome::Invalid(
-                            "暂时无法访问邀请服务。请检查网络连接。".into(),
-                        ));
+                    Ok(response) => {
+                        let _ = tx.send(ResolveOutcome::Invalid(format!(
+                            "暂时无法访问邀请服务（HTTP {}）。请检查网络连接。",
+                            response.status().as_u16()
+                        )));
                         return;
                     }
                 };
@@ -570,18 +589,26 @@ impl<'a> Invite<'a> {
                     .read_json()
                 {
                     Ok(p) => p,
-                    Err(_) => {
-                        let _ = tx.send(ResolveOutcome::Invalid(
-                            "邀请服务返回了无效的主机信息。".into(),
-                        ));
+                    Err(error) => {
+                        let _ = tx.send(ResolveOutcome::Invalid(format!(
+                            "邀请服务返回了无效的主机信息（{error}）。"
+                        )));
                         return;
                     }
                 };
-                if presence.host_id.parse::<Uuid>().ok() != Some(expected_host_id)
-                    || !(1..=13).contains(&presence.addresses.len())
-                {
+                if presence.host_id.parse::<Uuid>().ok() != Some(expected_host_id) {
                     let _ = tx.send(ResolveOutcome::Invalid(
                         "邀请与服务返回的主机信息不符。".into(),
+                    ));
+                    return;
+                }
+                if presence.addresses.is_empty() {
+                    let _ = tx.send(ResolveOutcome::NotFound);
+                    return;
+                }
+                if presence.addresses.len() > 13 {
+                    let _ = tx.send(ResolveOutcome::Invalid(
+                        "邀请服务返回了无效的主机地址数量。".into(),
                     ));
                     return;
                 }
@@ -597,12 +624,12 @@ impl<'a> Invite<'a> {
         let resolved_addresses = loop {
             check_cancelled(cancelled).map_err(Invalid)?;
             if remaining == 0 {
-                if not_found_count == total && total > 0 {
+                if not_found_count > 0 {
                     return Err(Invalid(
                         "邀请已关闭或主机离线。请在被控端检查邀请状态。".into(),
                     ));
                 }
-                if saw_unavailable || not_found_count > 0 {
+                if saw_unavailable {
                     return Err(Unavailable);
                 }
                 return Err(Invalid(

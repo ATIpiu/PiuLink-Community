@@ -548,7 +548,21 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     // Streaming continues after a failed switch. Consuming an existing
                     // journal here lets the next attempt snapshot a transient primary.
                     if let Some(entry) = previous_baseline.as_ref() {
-                        let _ = crate::display_topology::restore_from_journal_entry(entry);
+                        if let Some(r) = ctx.recovery.as_ref() {
+                            match r.acquire_lock() {
+                                Ok(_journal_lock) => {
+                                    let _ = crate::display_topology::restore_from_journal_entry(entry);
+                                }
+                                Err(err) => {
+                                    r.append_diag_line(&format!(
+                                        "ROLLBACK_LOCK_ERROR session={} error={err}",
+                                        entry.session_id
+                                    ));
+                                }
+                            }
+                        } else {
+                            let _ = crate::display_topology::restore_from_journal_entry(entry);
+                        }
                     } else if let Some(r) = ctx.recovery.as_ref() {
                         let _ = r.repair_desktop();
                     } else {
@@ -895,6 +909,21 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
                             if still_physical {
+                                if let Some(expected_entry) = bg_pending.as_ref() {
+                                    let matches_current = bg_recovery.as_ref().is_none_or(|r| {
+                                        r.load_pending()
+                                            .is_some_and(|cur| cur.session_id == expected_entry.session_id)
+                                    });
+                                    if !matches_current {
+                                        if let Some(r) = bg_recovery.as_ref() {
+                                            r.append_diag_line(&format!(
+                                                "EXIT_SUPER_BG_SKIP_STALE session={}",
+                                                expected_entry.session_id
+                                            ));
+                                        }
+                                        return;
+                                    }
+                                }
                                 if detach_now {
                                     // `restore_available_physical_displays()` has already detached the
                                     // virtual display from the active Windows CCD desktop. Keep the

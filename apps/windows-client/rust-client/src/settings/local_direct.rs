@@ -149,6 +149,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                 }
                 "openVddReleases" => {
                     let _ = std::process::Command::new("cmd")
+                        .creation_flags(CREATE_NO_WINDOW)
                         .args([
                             "/C",
                             "start",
@@ -160,6 +161,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                 }
                 "openSoundSettings" => {
                     let _ = std::process::Command::new("cmd")
+                        .creation_flags(CREATE_NO_WINDOW)
                         .args(["/C", "start", "", "ms-settings:sound"])
                         .spawn()
                         .map_err(|e| format!("打开 Windows 声音设置失败：{e}"))?;

@@ -592,14 +592,17 @@ pub(crate) fn run_broker(id: &str, worker_pid: u32, logon_sid: &str) -> io::Resu
     let io_event = create_event()?;
     let id_str = parsed_id.to_string();
     let mut pipe = bind_pipe(&id_str, logon_sid, true)?;
+    let mut err_backoff = std::time::Duration::from_millis(50);
     while worker_alive(&worker) {
         match accept_client(&pipe, &io_event, &worker, worker_pid) {
             Ok(true) => {
+                err_backoff = std::time::Duration::from_millis(50);
                 let connected = pipe;
                 pipe = bind_pipe(&id_str, logon_sid, false)?;
                 thread::spawn(move || handle_client(connected, worker_pid));
             }
             Ok(false) => {
+                err_backoff = std::time::Duration::from_millis(50);
                 let _ = write_reply(&pipe, &io_event, &worker, [CAPTURE_STATUS_ERROR, 0]);
                 unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) };
             }
@@ -607,6 +610,8 @@ pub(crate) fn run_broker(id: &str, worker_pid: u32, logon_sid: &str) -> io::Resu
                 if !worker_alive(&worker) {
                     break;
                 }
+                thread::sleep(err_backoff);
+                err_backoff = (err_backoff * 2).min(std::time::Duration::from_millis(500));
             }
         }
     }

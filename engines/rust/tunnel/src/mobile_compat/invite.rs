@@ -168,6 +168,57 @@ pub fn parse_access_invite(link: &str) -> Result<AccessInvite, String> {
     })
 }
 
+fn candidate_bases(primary: &str) -> Vec<String> {
+    let mut bases = vec![primary.to_owned()];
+    for fallback in [
+        "https://47.93.41.226:8443/piulink/",
+        "https://atipiu.org:8443/piulink/",
+    ] {
+        if !bases
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(fallback))
+        {
+            bases.push(fallback.to_owned());
+        }
+    }
+    bases
+}
+
+fn map_invite_error(err: ureq::Error) -> (u8, String) {
+    match err {
+        ureq::Error::StatusCode(401) => (
+            3,
+            "邀请凭据被拒绝（HTTP 401）。请在被控电脑重新复制邀请链接".to_string(),
+        ),
+        ureq::Error::StatusCode(403) => (
+            3,
+            "主机的公网入口未开启（HTTP 403）。请在被控电脑开启「允许公网直连」，也可以连接到同一局域网后重试".to_string(),
+        ),
+        ureq::Error::StatusCode(404) => (
+            2,
+            "邀请已关闭、已过期或主机离线（HTTP 404）。请在被控电脑检查邀请状态".to_string(),
+        ),
+        ureq::Error::StatusCode(429) => (
+            2,
+            "主机正在建立其他直连（HTTP 429），请稍后重试".to_string(),
+        ),
+        ureq::Error::StatusCode(code) => (
+            1,
+            format!("invitation service returned HTTP {code}"),
+        ),
+        other => (
+            0,
+            format!("could not contact the invitation service ({other})"),
+        ),
+    }
+}
+
+fn record_invite_error(best: &mut Option<(u8, String)>, next: (u8, String)) {
+    if best.as_ref().is_none_or(|(prio, _)| next.0 > *prio) {
+        *best = Some(next);
+    }
+}
+
 pub fn start_invite(
     link: &str,
     cert_pem: &[u8],
@@ -199,6 +250,7 @@ pub fn start_invite(
         .build()
         .into();
     let auth_hdr = format!("Bearer {room}");
+    let candidates = candidate_bases(&base);
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -208,25 +260,26 @@ pub fn start_invite(
         #[serde(default)]
         public_direct: Option<String>,
     }
-    let map_invite_error = |err: ureq::Error| -> String {
-        match err {
-            ureq::Error::StatusCode(403) => {
-                "主机的公网入口未开启。请在被控电脑开启「允许公网直连」，也可以连接到同一局域网后重试".to_string()
+    let mut best_identity_err: Option<(u8, String)> = None;
+    let mut identity_hit = None;
+    for candidate in &candidates {
+        match client
+            .post(&format!("{candidate}v2/identity"))
+            .header("Authorization", &auth_hdr)
+            .send_empty()
+        {
+            Ok(resp) => {
+                identity_hit = Some((candidate.clone(), resp));
+                break;
             }
-            ureq::Error::StatusCode(404) => {
-                "邀请已关闭、已过期或主机离线。请在被控电脑检查邀请状态".to_string()
-            }
-            ureq::Error::StatusCode(429) => {
-                "主机正在建立其他直连，请稍后重试".to_string()
-            }
-            _ => "could not contact the invitation service".to_string(),
+            Err(err) => record_invite_error(&mut best_identity_err, map_invite_error(err)),
         }
-    };
-    let identity_resp = client
-        .post(&format!("{base}v2/identity"))
-        .header("Authorization", &auth_hdr)
-        .send_empty()
-        .map_err(&map_invite_error)?;
+    }
+    let (identity_base, identity_resp) = identity_hit.ok_or_else(|| {
+        best_identity_err
+            .map(|(_, msg)| msg)
+            .unwrap_or_else(|| "could not contact the invitation service".to_string())
+    })?;
     let server_clock = identity_resp
         .headers()
         .get("Date")
@@ -238,7 +291,7 @@ pub fn start_invite(
         .into_with_config()
         .limit(8192)
         .read_json()
-        .map_err(|_| "invalid invitation response".to_string())?;
+        .map_err(|e| format!("invalid invitation response: {e}"))?;
 
     if pinned_der.is_empty() && details.host_key.is_empty() {
         return Err("Host invitation is missing a verified Host certificate pin".into());
@@ -295,22 +348,45 @@ pub fn start_invite(
     struct OpenReply {
         ticket: String,
     }
-    let reply: OpenReply = client
-        .post(&format!("{base}v2/open"))
-        .header("Authorization", &auth_hdr)
-        .content_type("application/json")
-        .send(offer.as_slice())
-        .map_err(&map_invite_error)?
+    let mut ordered = Vec::with_capacity(candidates.len());
+    ordered.push(identity_base.clone());
+    for candidate in candidates {
+        if candidate != identity_base {
+            ordered.push(candidate);
+        }
+    }
+    let mut best_open_err: Option<(u8, String)> = None;
+    let mut open_hit = None;
+    for candidate in ordered {
+        match client
+            .post(&format!("{candidate}v2/open"))
+            .header("Authorization", &auth_hdr)
+            .content_type("application/json")
+            .send(offer.as_slice())
+        {
+            Ok(resp) => {
+                open_hit = Some((candidate, resp));
+                break;
+            }
+            Err(err) => record_invite_error(&mut best_open_err, map_invite_error(err)),
+        }
+    }
+    let (open_base, open_resp) = open_hit.ok_or_else(|| {
+        best_open_err
+            .map(|(_, msg)| msg)
+            .unwrap_or_else(|| "could not contact the invitation service".to_string())
+    })?;
+    let reply: OpenReply = open_resp
         .into_body()
         .into_with_config()
         .limit(8192)
         .read_json()
-        .map_err(|_| "invalid invitation response".to_string())?;
+        .map_err(|e| format!("invalid invitation response: {e}"))?;
 
     let cfg = Config::from_input(
         InputConfig {
             lease: Lease {
-                service_base: base,
+                service_base: open_base,
                 lease_id: request_id,
                 ticket: reply.ticket,
                 transport_key: URL_SAFE_NO_PAD.encode(key.as_ref()),
@@ -334,11 +410,11 @@ pub fn start_invite(
         0,
     );
 
-    TunnelSession::start(cfg, None).map_err(|_| {
+    TunnelSession::start(cfg, None).map_err(|err| {
         if !details.host_key.is_empty() && peer.public_direct.as_deref() == Some("enabled") {
-            "主机报告公网入口已开启，但本次 P2P 打洞未成功。请尝试切换网络，并检查当前网络是否允许 UDP".into()
+            format!("主机报告公网入口已开启，但本次 P2P 打洞未成功（{err}）。请尝试切换网络，并检查当前网络是否允许 UDP")
         } else {
-            "本次 P2P 打洞未成功，暂时无法确认主机公网入口状态。请在被控电脑检查「允许公网直连」".into()
+            format!("本次 P2P 打洞未成功（{err}），暂时无法确认主机公网入口状态。请在被控电脑检查「允许公网直连」")
         }
     })
 }
@@ -403,7 +479,7 @@ fn anchored_unix_secs(server_clock: Option<(i64, Instant)>) -> Result<u64, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{anchored_unix_secs, parse_http_date_unix};
+    use super::{anchored_unix_secs, candidate_bases, parse_http_date_unix, record_invite_error};
     use std::time::Instant;
 
     #[test]
@@ -428,5 +504,36 @@ mod tests {
     fn anchored_unix_secs_prefers_server_clock() {
         let now = anchored_unix_secs(Some((1_797_611_862, Instant::now()))).unwrap();
         assert!((1_797_611_862..=1_797_611_865).contains(&now));
+    }
+
+    #[test]
+    fn candidate_bases_deduplicates_and_preserves_primary_order() {
+        let bases = candidate_bases("https://47.93.41.226:8443/piulink/");
+        assert_eq!(
+            bases,
+            vec![
+                "https://47.93.41.226:8443/piulink/".to_string(),
+                "https://atipiu.org:8443/piulink/".to_string(),
+            ]
+        );
+        let custom = candidate_bases("https://example.org:8443/piulink/");
+        assert_eq!(
+            custom,
+            vec![
+                "https://example.org:8443/piulink/".to_string(),
+                "https://47.93.41.226:8443/piulink/".to_string(),
+                "https://atipiu.org:8443/piulink/".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn invite_error_priority_keeps_disabled_and_404_over_tls_error() {
+        let mut best = None;
+        record_invite_error(&mut best, (2, "offline".into()));
+        record_invite_error(&mut best, (0, "tls error".into()));
+        assert_eq!(best, Some((2, "offline".into())));
+        record_invite_error(&mut best, (3, "disabled".into()));
+        assert_eq!(best, Some((3, "disabled".into())));
     }
 }

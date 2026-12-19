@@ -632,8 +632,10 @@ public final class DiagnosticReport {
     }
 
     private static final class LegacyFallbackRequiredException extends java.io.IOException {
-        LegacyFallbackRequiredException() {
-            super("服务器未确认接收（HTTP 400）");
+        LegacyFallbackRequiredException(String detail) {
+            super(detail != null && !detail.isEmpty()
+                    ? "服务器未确认接收（HTTP 400：" + detail + "）"
+                    : "服务器未确认接收（HTTP 400）");
         }
     }
 
@@ -667,7 +669,7 @@ public final class DiagnosticReport {
             try {
                 return executeUpload(endpoint, legacyPayload);
             } catch (LegacyFallbackRequiredException legacyEx) {
-                throw new java.io.IOException("服务器未确认接收（HTTP 400）");
+                throw new java.io.IOException(legacyEx.getMessage(), legacyEx);
             }
         }
     }
@@ -686,7 +688,17 @@ public final class DiagnosticReport {
                     continue;
                 }
                 if (code == 400 || (code == 413 && payload.length > LEGACY_MAX_PAYLOAD_BYTES)) {
-                    throw new LegacyFallbackRequiredException();
+                    String detail = "";
+                    if (code == 400 && response.body() != null) {
+                        try {
+                            String raw = response.body().string();
+                            if (raw != null) {
+                                detail = raw.trim();
+                                if (detail.length() > 200) detail = detail.substring(0, 200);
+                            }
+                        } catch (java.io.IOException ignored) { }
+                    }
+                    throw new LegacyFallbackRequiredException(detail);
                 }
                 if (code == 429) throw new java.io.IOException("提交过于频繁，请稍后再试");
                 if (code != 201 || response.body() == null)

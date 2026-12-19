@@ -517,7 +517,34 @@ public final class DirectInviteTunnel {
             int status = result.code();
             if (status == 404) throw new FileNotFoundException("P2P host offline");
             if (status == 403 && "open".equals(route)) throw new PublicDirectDisabled();
-            if (status == 400 && "open".equals(route) && anchor != null) throw new OfferClockSkew();
+            if (status == 400 && "open".equals(route)) {
+                String detail = "";
+                if (result.body() != null) {
+                    try (InputStream errIn = result.body().byteStream()) {
+                        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+                        byte[] chunk = new byte[512];
+                        int count;
+                        while (errBuf.size() < 512 && (count = errIn.read(chunk, 0, Math.min(chunk.length, 512 - errBuf.size()))) != -1) {
+                            errBuf.write(chunk, 0, count);
+                        }
+                        detail = errBuf.toString("UTF-8").trim();
+                    } catch (IOException ignored) { }
+                }
+                String lowerDetail = detail.toLowerCase(java.util.Locale.ROOT);
+                boolean bodyIndicatesSkew = lowerDetail.contains("clock")
+                        || lowerDetail.contains("skew")
+                        || lowerDetail.contains("timestamp")
+                        || lowerDetail.contains("time")
+                        || lowerDetail.contains("expired");
+                boolean localClockDrifted = detail.isEmpty() && anchor != null
+                        && Math.abs((System.currentTimeMillis() / 1000L) - anchor.serverUnixSec) > 30L;
+                if (anchor != null && (bodyIndicatesSkew || localClockDrifted)) {
+                    throw new OfferClockSkew();
+                }
+                throw new IOException(detail.isEmpty()
+                        ? "P2P " + route + " HTTP 400"
+                        : "P2P " + route + " HTTP 400: " + detail);
+            }
             if (status >= 502 && status <= 504) throw new HostInvite.ServiceUnavailable(status);
             if (status != 200) throw new IOException("P2P " + route + " HTTP " + status);
             if (result.body() == null) throw new IOException("P2P " + route + " returned an empty reply");

@@ -645,6 +645,8 @@ pub fn fallback_virtual_display() -> LinuxDisplay {
 }
 
 /// Persistent display restore journal for `repair-desktop` crash recovery.
+pub const MAX_FAULT_ATTEMPTS: u32 = 3;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DisplayJournalEntry {
@@ -653,6 +655,8 @@ pub struct DisplayJournalEntry {
     pub backend: DisplayBackend,
     pub previous_displays: Vec<LinuxDisplay>,
     pub restore_commands: Vec<DisplayCommandPlan>,
+    #[serde(default)]
+    pub fault_attempts: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -669,6 +673,35 @@ pub struct DisplayRestoreJournal {
     path: PathBuf,
 }
 
+struct JournalLockGuard {
+    lock_path: PathBuf,
+}
+
+impl Drop for JournalLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn is_pid_dead(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return true;
+        }
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return false;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 impl DisplayRestoreJournal {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
@@ -678,11 +711,113 @@ impl DisplayRestoreJournal {
         &self.path
     }
 
-    pub fn begin_session(
+    fn lock_path(&self) -> PathBuf {
+        let mut p = self.path.as_os_str().to_os_string();
+        p.push(".lock");
+        PathBuf::from(p)
+    }
+
+    fn acquire_lock(&self) -> Result<JournalLockGuard> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("create display journal dir {}", parent.display()))?;
+            }
+        }
+        let lock_path = self.lock_path();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    let _ = write!(file, "{}", std::process::id());
+                    return Ok(JournalLockGuard { lock_path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = match fs::read_to_string(&lock_path) {
+                        Ok(contents) => match contents.trim().parse::<u32>() {
+                            Ok(pid) => is_pid_dead(pid),
+                            Err(_) => fs::metadata(&lock_path)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|t| t.elapsed().ok())
+                                .is_some_and(|age| age > Duration::from_secs(60)),
+                        },
+                        Err(_) => false,
+                    };
+                    if stale {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        bail!(
+                            "timed out waiting for display journal lock {}",
+                            lock_path.display()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("acquire display journal lock {}", lock_path.display())
+                    });
+                }
+            }
+        }
+    }
+
+    fn save_unlocked(&self, entry: &DisplayJournalEntry) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(entry).context("serialize display journal")?;
+        write_atomic_private(&self.path, &bytes)
+    }
+
+    fn clear_unlocked(&self) -> Result<()> {
+        if self.path.exists() {
+            fs::remove_file(&self.path)
+                .with_context(|| format!("remove display journal {}", self.path.display()))?;
+        }
+        Ok(())
+    }
+
+    fn archive_fault_unlocked(&self, entry: &DisplayJournalEntry) -> Result<PathBuf> {
+        let safe_id: String = entry
+            .session_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let file_name = format!(
+            "display-recovery-fault-{}.json",
+            if safe_id.is_empty() {
+                "unknown"
+            } else {
+                &safe_id
+            }
+        );
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let archive_path = parent.join(file_name);
+        let bytes = serde_json::to_vec_pretty(entry).context("serialize fault display journal")?;
+        write_atomic_private(&archive_path, &bytes)?;
+        self.clear_unlocked()?;
+        Ok(archive_path)
+    }
+
+    pub fn begin_session_if_missing(
         &self,
         backend: DisplayBackend,
         previous_displays: Vec<LinuxDisplay>,
     ) -> Result<DisplayJournalEntry> {
+        let _lock = self.acquire_lock()?;
+        if let Some(existing) = self.load_pending() {
+            return Ok(existing);
+        }
         let restore_commands = plan_restore_commands(backend, &previous_displays);
         let entry = DisplayJournalEntry {
             session_id: Uuid::new_v4().to_string(),
@@ -690,10 +825,18 @@ impl DisplayRestoreJournal {
             backend,
             previous_displays,
             restore_commands,
+            fault_attempts: 0,
         };
-        let bytes = serde_json::to_vec_pretty(&entry).context("serialize display journal")?;
-        write_atomic_private(&self.path, &bytes)?;
+        self.save_unlocked(&entry)?;
         Ok(entry)
+    }
+
+    pub fn begin_session(
+        &self,
+        backend: DisplayBackend,
+        previous_displays: Vec<LinuxDisplay>,
+    ) -> Result<DisplayJournalEntry> {
+        self.begin_session_if_missing(backend, previous_displays)
     }
 
     pub fn load_pending(&self) -> Option<DisplayJournalEntry> {
@@ -702,18 +845,16 @@ impl DisplayRestoreJournal {
     }
 
     pub fn clear(&self) -> Result<()> {
-        if self.path.exists() {
-            fs::remove_file(&self.path)
-                .with_context(|| format!("remove display journal {}", self.path.display()))?;
-        }
-        Ok(())
+        let _lock = self.acquire_lock()?;
+        self.clear_unlocked()
     }
 
     pub fn repair_desktop_with<F>(&self, mut runner: F) -> Result<RepairDesktopReport>
     where
         F: FnMut(&DisplayCommandPlan) -> Result<()>,
     {
-        let Some(entry) = self.load_pending() else {
+        let _lock = self.acquire_lock()?;
+        let Some(mut entry) = self.load_pending() else {
             return Ok(RepairDesktopReport {
                 had_pending_journal: false,
                 restored_session_id: None,
@@ -725,16 +866,40 @@ impl DisplayRestoreJournal {
         let session_id = entry.session_id.clone();
         let commands = entry.restore_commands.clone();
         for cmd in &commands {
-            runner(cmd).with_context(|| {
-                format!(
-                    "display restore command failed (journal retained at {}): {} {}",
-                    self.path.display(),
-                    cmd.program,
-                    cmd.args.join(" ")
-                )
-            })?;
+            if let Err(err) = runner(cmd) {
+                entry.fault_attempts = entry.fault_attempts.saturating_add(1);
+                if entry.fault_attempts >= MAX_FAULT_ATTEMPTS {
+                    let archive_note = match self.archive_fault_unlocked(&entry) {
+                        Ok(path) => format!("journal archived to {}", path.display()),
+                        Err(archive_err) => {
+                            let _ = self.save_unlocked(&entry);
+                            format!("failed to archive journal: {archive_err}")
+                        }
+                    };
+                    return Err(err).with_context(|| {
+                        format!(
+                            "display restore command failed after {} attempts ({archive_note}): {} {}",
+                            entry.fault_attempts,
+                            cmd.program,
+                            cmd.args.join(" ")
+                        )
+                    });
+                } else {
+                    let _ = self.save_unlocked(&entry);
+                    return Err(err).with_context(|| {
+                        format!(
+                            "display restore command failed (attempt {}/{}, journal retained at {}): {} {}",
+                            entry.fault_attempts,
+                            MAX_FAULT_ATTEMPTS,
+                            self.path.display(),
+                            cmd.program,
+                            cmd.args.join(" ")
+                        )
+                    });
+                }
+            }
         }
-        self.clear()?;
+        self.clear_unlocked()?;
         Ok(RepairDesktopReport {
             had_pending_journal: true,
             restored_session_id: Some(session_id.clone()),

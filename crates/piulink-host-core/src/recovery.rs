@@ -261,6 +261,64 @@ impl DisplayRecoveryJournal {
         monitor_scales: Vec<(String, u32)>,
         monitor_modes: Vec<SavedMonitorMode>,
     ) -> Result<DisplayRecoveryEntry> {
+        let _lock = self.acquire_lock()?;
+        self.begin_session_with_hardware_details_unlocked(
+            physical_displays,
+            virtual_display_active,
+            window_placements,
+            vdd_initially_enabled,
+            display_scales,
+            super_screen_active,
+            primary_monitor_path,
+            monitor_scales,
+            monitor_modes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_session_if_missing_with_hardware_details(
+        &self,
+        physical_displays: Vec<String>,
+        virtual_display_active: bool,
+        window_placements: Vec<WindowPlacementRecord>,
+        vdd_initially_enabled: Option<bool>,
+        display_scales: Vec<(String, u32)>,
+        super_screen_active: bool,
+        primary_monitor_path: Option<String>,
+        monitor_scales: Vec<(String, u32)>,
+        monitor_modes: Vec<SavedMonitorMode>,
+    ) -> Result<Option<DisplayRecoveryEntry>> {
+        let _lock = self.acquire_lock()?;
+        if self.load_pending_unlocked().is_some() {
+            return Ok(None);
+        }
+        let entry = self.begin_session_with_hardware_details_unlocked(
+            physical_displays,
+            virtual_display_active,
+            window_placements,
+            vdd_initially_enabled,
+            display_scales,
+            super_screen_active,
+            primary_monitor_path,
+            monitor_scales,
+            monitor_modes,
+        )?;
+        Ok(Some(entry))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_session_with_hardware_details_unlocked(
+        &self,
+        physical_displays: Vec<String>,
+        virtual_display_active: bool,
+        window_placements: Vec<WindowPlacementRecord>,
+        vdd_initially_enabled: Option<bool>,
+        display_scales: Vec<(String, u32)>,
+        super_screen_active: bool,
+        primary_monitor_path: Option<String>,
+        monitor_scales: Vec<(String, u32)>,
+        monitor_modes: Vec<SavedMonitorMode>,
+    ) -> Result<DisplayRecoveryEntry> {
         let entry = DisplayRecoveryEntry {
             session_id: Uuid::new_v4(),
             started_at: OffsetDateTime::now_utc()
@@ -278,7 +336,6 @@ impl DisplayRecoveryJournal {
             monitor_modes,
             fault_attempts: 0,
         };
-        let _lock = self.acquire_lock()?;
         self.save_unlocked(&entry)?;
         self.append_diag_line(&format!(
             "BEGIN session={} super_screen={} virtual={} vdd_init={:?} primary={:?} scales={:?} phys={:?}",
@@ -300,6 +357,19 @@ impl DisplayRecoveryJournal {
     pub fn clear(&self) -> Result<()> {
         let _lock = self.acquire_lock()?;
         self.clear_unlocked()
+    }
+
+    /// Clears the pending journal under cross-process lock only when its `session_id` matches.
+    pub fn clear_if_session_matches(&self, expected_session_id: Uuid) -> Result<bool> {
+        let _lock = self.acquire_lock()?;
+        let Some(entry) = self.load_pending_unlocked() else {
+            return Ok(false);
+        };
+        if entry.session_id != expected_session_id {
+            return Ok(false);
+        }
+        self.clear_unlocked()?;
+        Ok(true)
     }
 
     pub fn repair_desktop(&self) -> Result<DisplayRepairReport> {
@@ -365,11 +435,21 @@ impl DisplayRecoveryJournal {
                             "FAULT_ARCHIVE_ERROR session={} error={err}",
                             entry.session_id
                         ));
-                        let _ = self.save_unlocked(&entry);
+                        if let Err(save_err) = self.save_unlocked(&entry) {
+                            self.append_diag_line(&format!(
+                                "SAVE_ERROR session={} attempts={} error={save_err}",
+                                entry.session_id, entry.fault_attempts
+                            ));
+                            return Err(save_err);
+                        }
                     }
                 }
-            } else {
-                let _ = self.save_unlocked(&entry);
+            } else if let Err(save_err) = self.save_unlocked(&entry) {
+                self.append_diag_line(&format!(
+                    "SAVE_ERROR session={} attempts={} error={save_err}",
+                    entry.session_id, entry.fault_attempts
+                ));
+                return Err(save_err);
             }
         }
         self.append_diag_line(&format!(
@@ -460,7 +540,10 @@ fn acquire_journal_lock(
         fs::create_dir_all(parent)?;
     }
     let attempts = max_attempts.max(1);
-    for attempt in 0..attempts {
+    #[cfg(not(windows))]
+    let mut reclaimed_stale = false;
+    let mut attempt = 0usize;
+    while attempt < attempts {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
@@ -483,6 +566,7 @@ fn acquire_journal_lock(
                     if !retry_delay.is_zero() {
                         std::thread::sleep(retry_delay);
                     }
+                    attempt += 1;
                 }
                 Err(err) => return Err(err),
             }
@@ -494,12 +578,19 @@ fn acquire_journal_lock(
                 .create_new(true)
                 .open(lock_path)
             {
-                Ok(_) => {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    let _ = write!(file, "{}", std::process::id());
                     return Ok(JournalLockGuard {
                         path: lock_path.to_path_buf(),
-                    })
+                    });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !reclaimed_stale && is_stale_lock_file(lock_path) {
+                        reclaimed_stale = true;
+                        let _ = fs::remove_file(lock_path);
+                        continue;
+                    }
                     if attempt + 1 >= attempts {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::WouldBlock,
@@ -509,6 +600,7 @@ fn acquire_journal_lock(
                     if !retry_delay.is_zero() {
                         std::thread::sleep(retry_delay);
                     }
+                    attempt += 1;
                 }
                 Err(err) => return Err(err),
             }
@@ -518,6 +610,54 @@ fn acquire_journal_lock(
         std::io::ErrorKind::WouldBlock,
         "display-recovery.lock is held by another process",
     ))
+}
+
+#[cfg(not(windows))]
+fn is_stale_lock_file(lock_path: &std::path::Path) -> bool {
+    const STALE_UNPARSEABLE_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    if let Ok(content) = fs::read_to_string(lock_path) {
+        let trimmed = content.trim();
+        if let Ok(pid) = trimmed.parse::<u32>() {
+            if pid > 0 {
+                if pid == std::process::id() {
+                    return false;
+                }
+                return !is_process_alive(pid);
+            }
+        }
+    }
+
+    fs::metadata(lock_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age > STALE_UNPARSEABLE_AGE)
+}
+
+#[cfg(not(windows))]
+fn is_process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        return std::path::Path::new(&format!("/proc/{pid}")).exists();
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const ESRCH: i32 = 3;
+        let rc = unsafe { kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        return std::io::Error::last_os_error().raw_os_error() != Some(ESRCH);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 #[cfg(test)]

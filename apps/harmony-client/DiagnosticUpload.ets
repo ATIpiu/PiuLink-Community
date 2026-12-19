@@ -315,6 +315,7 @@ export class DiagnosticUpload {
 
   private static async postToEndpoints(body: string): Promise<DiagnosticUploadResult> {
     let lastError = '诊断上传失败';
+    let lastHttpError = '';
     // Direct connection first (bypass broken system proxies), then retry via system proxy on transport/5xx errors.
     const proxyModes: boolean[] = [false, true];
     for (let i = 0; i < proxyModes.length; i++) {
@@ -330,6 +331,7 @@ export class DiagnosticUpload {
           expectDataType: http.HttpDataType.STRING,
           usingCache: false,
           usingProxy: useProxy,
+          maxRedirects: 0,
           connectTimeout: 8000,
           readTimeout: 15000
         });
@@ -344,14 +346,23 @@ export class DiagnosticUpload {
           lastError = '服务器回执格式无效';
           return { ok: false, error: lastError };
         }
+        if (response.responseCode === 400) {
+          const detail = ((response.result as string) || '').trim().substring(0, 200);
+          const msg = detail
+            ? `服务器拒绝了报告 (HTTP 400: ${detail})`
+            : '服务器未确认接收 (HTTP 400)';
+          return { ok: false, error: msg };
+        }
         lastError = `服务器未确认接收 (HTTP ${response.responseCode})`;
-        if (response.responseCode !== 502 && response.responseCode !== 503 && response.responseCode !== 504) {
+        if (response.responseCode === 502 || response.responseCode === 503 || response.responseCode === 504) {
+          lastHttpError = lastError;
+        } else {
           return { ok: false, error: lastError };
         }
       } catch (err) {
         const msg = (err as Error).message || '网络请求异常';
         Logger.warn(TAG, `Upload failed on ${PRIMARY_ENDPOINT} (proxy=${useProxy}): ${msg}`);
-        lastError = msg;
+        lastError = lastHttpError ? `${lastHttpError}；${msg}` : msg;
       } finally {
         client.destroy();
       }
@@ -391,7 +402,7 @@ export class DiagnosticUpload {
 
     const body = DiagnosticUpload.buildBoundedBody('harmony-client', appVersion || '1.0.0', structured);
     if (DiagnosticUpload.utf8ByteLength(body) > MAX_PAYLOAD_BYTES) {
-      return { ok: false, error: '诊断摘要超出 16 KiB 上传限制' };
+      return { ok: false, error: '诊断摘要超出 32 KiB 上传限制' };
     }
     return DiagnosticUpload.postToEndpoints(body);
   }
@@ -408,7 +419,7 @@ export class DiagnosticUpload {
     }
     const body = DiagnosticUpload.buildBoundedBody('harmony-client', version, events);
     if (DiagnosticUpload.utf8ByteLength(body) > MAX_PAYLOAD_BYTES) {
-      throw new Error('诊断摘要超出 16 KiB 上传限制');
+      throw new Error('诊断摘要超出 32 KiB 上传限制');
     }
     const res = await DiagnosticUpload.postToEndpoints(body);
     if (!res.ok || !res.receiptId) {

@@ -6,12 +6,24 @@ import { util } from '@kit.ArkTS';
 import { zlib } from '@kit.BasicServicesKit';
 
 const official = 'https://piulink.atipiu.org:8443/updates/';
+const officialIp = 'https://47.93.41.226:8443/updates/';
 const raw = 'https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/';
 const assets = 'https://github.com/ATIpiu/PiuLink-Community/releases/download/';
 const cdn = 'https://gh-proxy.org/';
 const maxBlock = 256 * 1024;
+const maxHapBytes = 1024 * 1024 * 1024;
+const maxRedirects = 5;
 const hashPattern = /^[a-f0-9]{64}$/;
 const sigPattern = /^[a-f0-9]{128}$/;
+const allowedRedirectHosts: string[] = [
+  'piulink.atipiu.org',
+  '47.93.41.226',
+  'raw.githubusercontent.com',
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'gh-proxy.org'
+];
 // Offline Ed25519 public key (must match engines/rust/tunnel/src/updates.rs).
 const catalogPublicKeyHex = '28efaf4b602229c16a1396184a14a0dbfd0c4913301260020cf6d3796bb987c1';
 // ASN.1 SPKI prefix for Ed25519 (OID 1.3.101.112) + 32-byte public key.
@@ -45,15 +57,65 @@ interface Block { n: number; h: string }
 interface Span { start: number; end: number }
 export interface HapResult { path: string; downloaded: number; reused: number }
 
-async function get(url: string, limit: number, range: string = ''): Promise<http.HttpResponse> {
-  const client = http.createHttp();
-  const headers: Record<string, string> = { 'Accept-Encoding': 'identity' };
-  if (range) headers['Range'] = range;
-  try {
-    return await client.request(url, { expectDataType: http.HttpDataType.ARRAY_BUFFER,
-      header: headers,
-      usingCache: false, maxLimit: limit, connectTimeout: 20000, readTimeout: 60000 });
-  } finally { client.destroy(); }
+function isAllowedHttpsUrl(target: string): boolean {
+  const match = /^https:\/\/([^\/?#@\\:]+)(?::\d{1,5})?(?:[\/?#]|$)/i.exec(target);
+  if (!match) return false;
+  const host = match[1].toLowerCase();
+  return allowedRedirectHosts.includes(host);
+}
+
+function resolveRedirectUrl(baseUrl: string, location: string): string {
+  const trimmed = (location || '').trim();
+  if (!trimmed) throw new Error('更新源重定向缺少目标地址');
+  if (trimmed.startsWith('https://')) return trimmed;
+  if (trimmed.startsWith('/')) {
+    const originMatch = /^(https:\/\/[^\/?#@\\]+)\//.exec(baseUrl);
+    if (!originMatch) throw new Error('无法解析更新源重定向地址');
+    return originMatch[1] + trimmed;
+  }
+  throw new Error('更新源返回了非 HTTPS 重定向地址');
+}
+
+async function get(
+  url: string,
+  limit: number,
+  range: string = '',
+  connectTimeout: number = 20000,
+  readTimeout: number = 60000
+): Promise<http.HttpResponse> {
+  let currentUrl = url;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (!isAllowedHttpsUrl(currentUrl)) {
+      throw new Error('更新源跳转至不允许的地址');
+    }
+    const client = http.createHttp();
+    const headers: Record<string, string> = { 'Accept-Encoding': 'identity' };
+    if (range) headers['Range'] = range;
+    let res: http.HttpResponse;
+    try {
+      res = await client.request(currentUrl, {
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        header: headers,
+        usingCache: false,
+        maxLimit: limit,
+        maxRedirects: 0,
+        connectTimeout: connectTimeout,
+        readTimeout: readTimeout
+      });
+    } finally { client.destroy(); }
+    if (res.responseCode === 301 || res.responseCode === 302 || res.responseCode === 303 ||
+        res.responseCode === 307 || res.responseCode === 308) {
+      if (hop >= maxRedirects) throw new Error('更新源重定向次数过多');
+      const nextUrl = resolveRedirectUrl(currentUrl, header(res.header, 'location'));
+      if (!isAllowedHttpsUrl(nextUrl)) {
+        throw new Error('更新源重定向地址不受信任');
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    return res;
+  }
+  throw new Error('更新源重定向次数过多');
 }
 
 function decode(data: ArrayBuffer): string {
@@ -61,15 +123,23 @@ function decode(data: ArrayBuffer): string {
 }
 
 export async function checkRelease(installed: string): Promise<HapRelease | undefined> {
-  try { return await checkCatalog(official, installed); }
-  catch { return await checkCatalog(raw, installed); }
+  const origins = [official, officialIp, raw];
+  const errors: string[] = [];
+  for (const origin of origins) {
+    try {
+      return await checkCatalog(origin, installed);
+    } catch (err) {
+      errors.push(origin + ': ' + ((err as Error).message || String(err)));
+    }
+  }
+  throw new Error(errors.join('；'));
 }
 
 async function checkCatalog(origin: string, installed: string): Promise<HapRelease | undefined> {
-  const res = await get(origin + 'channels.json', 256 * 1024);
-  if (res.responseCode !== 200) throw new Error('无法读取更新目录');
-  const sigRes = await get(origin + 'channels.json.sig', 256);
-  if (sigRes.responseCode !== 200) throw new Error('无法读取更新目录签名');
+  const res = await get(origin + 'channels.json', 256 * 1024, '', 10000, 10000);
+  if (res.responseCode !== 200) throw new Error('无法读取更新目录 (HTTP ' + res.responseCode + ')');
+  const sigRes = await get(origin + 'channels.json.sig', 256, '', 10000, 10000);
+  if (sigRes.responseCode !== 200) throw new Error('无法读取更新目录签名 (HTTP ' + sigRes.responseCode + ')');
   const catalogBuf = res.result as ArrayBuffer;
   const sigBuf = sigRes.result as ArrayBuffer;
   await verifyCatalogSignature(new Uint8Array(catalogBuf), new Uint8Array(sigBuf));
@@ -78,9 +148,9 @@ async function checkCatalog(origin: string, installed: string): Promise<HapRelea
   const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
   if (!r || !version.test(r.version) || !version.test(installed) ||
       r.name !== 'PiuLink-HarmonyOS-' + r.version + '-unsigned.hap' ||
-      !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,150}$/.test(r.tag) ||
+      (r.tag !== 'harmony-' + r.version && r.tag !== 'v' + r.version) ||
       !hashPattern.test(r.sha256) || !hashPattern.test(r.mapSha256) ||
-      !Number.isSafeInteger(r.bytes) || r.bytes < 1 || r.bytes > 1024 * 1024 * 1024 ||
+      !Number.isSafeInteger(r.bytes) || r.bytes < 1 || r.bytes > maxHapBytes ||
       (r.cdnUrl !== undefined && r.cdnUrl !== cdn + assets + r.tag + '/' + r.name)) {
     throw new Error('鸿蒙更新目录数据有误');
   }
@@ -102,12 +172,20 @@ async function sha(bytes: Uint8Array): Promise<string> {
 }
 
 async function blocks(r: HapRelease): Promise<Block[]> {
-  try { return await readBlocks(official, r); }
-  catch { return await readBlocks(raw, r); }
+  const origins = [official, officialIp, raw];
+  const errors: string[] = [];
+  for (const origin of origins) {
+    try {
+      return await readBlocks(origin, r);
+    } catch (err) {
+      errors.push(origin + ': ' + ((err as Error).message || String(err)));
+    }
+  }
+  throw new Error(errors.join('；'));
 }
 
 async function readBlocks(origin: string, r: HapRelease): Promise<Block[]> {
-  const response = await get(origin + 'maps/' + r.mapSha256 + '.gz', 2 * 1024 * 1024);
+  const response = await get(origin + 'maps/' + r.mapSha256 + '.gz', 2 * 1024 * 1024, '', 10000, 10000);
   const packed = response.result as ArrayBuffer;
   if (response.responseCode !== 200 || await sha(new Uint8Array(packed)) !== r.mapSha256) {
     throw new Error('分块索引校验失败');
@@ -257,12 +335,16 @@ async function reconstruct(r: HapRelease, dir: string, baseCandidates: string[],
       for (let start = span.start; start < span.end; ) {
         const end = Math.min(start + 4 * 1024 * 1024, span.end);
         progress('正在下载 ' + mib(network) + ' / ' + mib(needed) + ' MiB');
-        const resp = await get(url, Math.min(100 * 1024 * 1024, r.bytes), 'bytes=' + start + '-' + (end - 1));
+        const resp = await get(url, Math.min(maxHapBytes, r.bytes), 'bytes=' + start + '-' + (end - 1));
         const bytes = resp.result as ArrayBuffer;
+        const encoding = header(resp.header, 'content-encoding').trim().toLowerCase();
+        if (encoding && encoding !== 'identity') {
+          throw new Error('更新源返回了意外的内容编码 (' + encoding + ')，请重试');
+        }
         if (resp.responseCode === 200 && bytes.byteLength === r.bytes) {
           fs.lseek(output.fd, 0);
           write(output.fd, bytes);
-          network += bytes.byteLength;
+          network = bytes.byteLength;
           replacedByFull = true;
           break;
         }
@@ -313,9 +395,15 @@ async function prepare(r: HapRelease, cache: string, installed: string, bundleDi
   const tmp = dir + '/.part-' + util.generateRandomUUID();
   try {
     try { return await reconstruct(r, dir, baseCandidates, tmp, progress, cdn + assets); }
-    catch {
-      progress('CDN 下载失败，正在尝试 GitHub 备用源完整下载');
-      return await reconstruct(r, dir, [], tmp, progress, assets);
+    catch (cdnErr) {
+      progress('CDN 下载失败，正在尝试 GitHub 备用源');
+      try {
+        return await reconstruct(r, dir, baseCandidates, tmp, progress, assets);
+      } catch (ghErr) {
+        const cdnMsg = (cdnErr as Error).message || String(cdnErr);
+        const ghMsg = (ghErr as Error).message || String(ghErr);
+        throw new Error('CDN: ' + cdnMsg + '；GitHub: ' + ghMsg);
+      }
     }
   } finally { if (canAccess(tmp)) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } } }
 }

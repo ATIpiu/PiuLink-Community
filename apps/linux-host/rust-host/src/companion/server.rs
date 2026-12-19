@@ -362,9 +362,18 @@ impl CompanionServer {
 
         let thread = thread::spawn(move || {
             let _alive_guard = AliveGuard { alive: alive_flag };
+            const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
+            const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+            const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(5);
+            let mut accept_backoff = ACCEPT_BACKOFF_MIN;
+            let mut last_accept_log: Option<Instant> = None;
+            let mut suppressed_accept_errors: u64 = 0;
+
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer)) => {
+                        accept_backoff = ACCEPT_BACKOFF_MIN;
+                        suppressed_accept_errors = 0;
                         let Some(peer_guard) = peer_limiter.try_acquire(peer.ip()) else {
                             drop(stream);
                             continue;
@@ -414,8 +423,25 @@ impl CompanionServer {
                         thread::sleep(Duration::from_millis(20));
                     }
                     Err(err) if is_transient_accept_error(&err) => {
-                        eprintln!("Companion accept transient error (retrying): {err}");
-                        thread::sleep(Duration::from_millis(50));
+                        if last_accept_log.is_none_or(|t| t.elapsed() >= ACCEPT_LOG_INTERVAL) {
+                            if suppressed_accept_errors > 0 {
+                                eprintln!(
+                                    "Companion accept transient error (retrying in {:?}, suppressed {}): {err}",
+                                    accept_backoff, suppressed_accept_errors
+                                );
+                            } else {
+                                eprintln!(
+                                    "Companion accept transient error (retrying in {:?}): {err}",
+                                    accept_backoff
+                                );
+                            }
+                            last_accept_log = Some(Instant::now());
+                            suppressed_accept_errors = 0;
+                        } else {
+                            suppressed_accept_errors = suppressed_accept_errors.saturating_add(1);
+                        }
+                        thread::sleep(accept_backoff);
+                        accept_backoff = (accept_backoff * 2).min(ACCEPT_BACKOFF_MAX);
                     }
                     Err(err) => {
                         eprintln!("Companion accept fatal error: {err}");

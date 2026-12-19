@@ -16,6 +16,7 @@ use std::{
 };
 use ureq::{config::RedirectAuthHeaders, Agent};
 
+const OFFICIAL_IP: &str = "https://47.93.41.226:8443/updates/";
 const OFFICIAL: &str = "https://piulink.atipiu.org:8443/updates/";
 const RAW: &str = "https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/";
 const RELEASE: &str = "https://github.com/ATIpiu/PiuLink-Community/releases/download/";
@@ -232,6 +233,7 @@ pub fn safe_name(name: &str) -> bool {
     !bytes.is_empty()
         && bytes.len() <= 151
         && bytes[0].is_ascii_alphanumeric()
+        && !name.ends_with('.')
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
@@ -265,7 +267,7 @@ enum UpdateOrigin {
 }
 
 fn origin_for_url(address: &str) -> UpdateOrigin {
-    if address.starts_with(OFFICIAL) {
+    if address.starts_with(OFFICIAL_IP) || address.starts_with(OFFICIAL) {
         UpdateOrigin::Official
     } else if address.starts_with(CDN) {
         UpdateOrigin::Cdn
@@ -293,7 +295,9 @@ fn allowed_update_uri(uri: &ureq::http::Uri, origin: UpdateOrigin) -> bool {
         return false;
     }
     match origin {
-        UpdateOrigin::Official => auth == "piulink.atipiu.org:8443",
+        UpdateOrigin::Official => {
+            auth == "piulink.atipiu.org:8443" || auth == "47.93.41.226:8443"
+        }
         UpdateOrigin::Cdn => auth == "gh-proxy.org" || github_authority(auth),
         UpdateOrigin::Github => github_authority(auth),
     }
@@ -303,6 +307,8 @@ fn http_agent(timeout: Duration) -> Agent {
     let config = Agent::config_builder()
         .https_only(true)
         .timeout_global(Some(timeout))
+        .timeout_recv_response(Some(Duration::from_secs(15).min(timeout)))
+        .timeout_recv_body(Some(Duration::from_secs(30).min(timeout)))
         .max_redirects(0)
         .max_redirects_will_error(false)
         .http_status_as_error(false)
@@ -324,11 +330,9 @@ fn get_with_allowed_redirects(
         if !allowed_update_uri(&uri, origin) {
             return Err("update redirect target outside allowed origin".into());
         }
-        let mut req = agent.get(uri.clone());
+        let mut req = agent.get(uri.clone()).header("Accept-Encoding", "identity");
         if let Some(range_hdr) = range {
-            req = req
-                .header("Range", range_hdr)
-                .header("Accept-Encoding", "identity");
+            req = req.header("Range", range_hdr);
         }
         let resp = req
             .call()
@@ -495,7 +499,7 @@ fn try_metadata_origins<T>(mut fetch: impl FnMut(&str) -> Result<T, String>) -> 
     // Never fetch update metadata (`channels.json` / `.sig` / block maps) through
     // third-party proxies such as `gh-proxy.org`. Only official and GitHub raw origins
     // are allowed for metadata; third-party CDN is restricted to hash-verified binaries.
-    let origins = [OFFICIAL, RAW];
+    let origins = [OFFICIAL_IP, OFFICIAL, RAW];
     let mut errors = Vec::with_capacity(origins.len());
     for origin in origins {
         match fetch(origin) {
@@ -612,34 +616,12 @@ fn prepare_inner(
             return Err("the available release changed; check for updates again".into());
         }
     }
-    let primary_url = if r.cdn_url.is_empty() {
-        format!("{CDN}{}", release_path(RELEASE, &r))
-    } else {
-        r.cdn_url.clone()
-    };
-    match prepare_from(&r, channel, Path::new(cache), seed, &primary_url) {
-        Ok(res) => Ok(res),
-        Err((true, e1)) => {
-            let backup_url = release_path(RELEASE, &r);
-            prepare_from(&r, channel, Path::new(cache), seed, &backup_url)
-                .map_err(|(_, e2)| format!("{e1}; {e2}"))
-        }
-        Err((false, e1)) => Err(e1),
+    let cache_path = Path::new(cache);
+    if !safe_name(channel) || !cache_path.is_absolute() {
+        return Err("invalid update directory".into());
     }
-}
-
-fn prepare_from(
-    r: &Release,
-    channel: &str,
-    cache: &Path,
-    seed: &str,
-    address: &str,
-) -> Result<UpdateResult, (bool, String)> {
-    if !safe_name(channel) || !cache.is_absolute() {
-        return Err((false, "invalid update directory".into()));
-    }
-    let dir = cache.join(channel);
-    fs::create_dir_all(&dir).map_err(|e| (false, e.to_string()))?;
+    let dir = cache_path.join(channel);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let target = dir.join(&r.name);
     if digest_file(&target).as_deref() == Some(r.sha256.as_str()) {
         return Ok(UpdateResult {
@@ -648,7 +630,7 @@ fn prepare_from(
             reused: r.bytes,
         });
     }
-    let blocks = load_map(r).map_err(|e| (false, e))?;
+    let blocks = load_map(&r)?;
     let chosen_seed = if !seed.is_empty() {
         Some(PathBuf::from(seed))
     } else {
@@ -684,6 +666,47 @@ fn prepare_from(
         }
         Some(file)
     });
+    let primary_url = if r.cdn_url.is_empty() {
+        format!("{CDN}{}", release_path(RELEASE, &r))
+    } else {
+        r.cdn_url.clone()
+    };
+    match prepare_from(
+        &r,
+        &dir,
+        &target,
+        &blocks,
+        &mut local,
+        base_file.as_mut(),
+        &primary_url,
+    ) {
+        Ok(res) => Ok(res),
+        Err((true, e1)) => {
+            let backup_url = release_path(RELEASE, &r);
+            prepare_from(
+                &r,
+                &dir,
+                &target,
+                &blocks,
+                &mut local,
+                base_file.as_mut(),
+                &backup_url,
+            )
+            .map_err(|(_, e2)| format!("{e1}; {e2}"))
+        }
+        Err((false, e1)) => Err(e1),
+    }
+}
+
+fn prepare_from(
+    r: &Release,
+    dir: &Path,
+    target: &Path,
+    blocks: &[Block],
+    local: &mut HashMap<Block, u64>,
+    mut base_file: Option<&mut File>,
+    address: &str,
+) -> Result<UpdateResult, (bool, String)> {
     let tmp_path = dir.join(format!(".part-{}.tmp", uuid::Uuid::new_v4().simple()));
     let result = (|| -> Result<UpdateResult, (bool, String)> {
         let mut tmp = OpenOptions::new()
@@ -693,9 +716,9 @@ fn prepare_from(
             .open(&tmp_path)
             .map_err(|e| (false, e.to_string()))?;
         let mut pos = 0u64;
-        if let Some(base) = base_file.as_mut() {
+        if let Some(base) = base_file.as_deref_mut() {
             let mut copy_buf = vec![0u8; 64 << 10];
-            for b in &blocks {
+            for b in blocks {
                 if let Some(&off) = local.get(b) {
                     tmp.seek(SeekFrom::Start(pos)).map_err(|e| (false, e.to_string()))?;
                     if base.seek(SeekFrom::Start(off)).is_err() {
@@ -720,11 +743,11 @@ fn prepare_from(
         let mut network = 0u64;
         let mut reused = r.bytes;
         let agent = Arc::new(http_agent(Duration::from_secs(600)));
-        for span in missing_spans(&blocks, &local) {
+        for span in missing_spans(blocks, local) {
             let full = fetch_range(&agent, address, &mut tmp, span, r.bytes)
                 .map_err(|e| (true, e))?;
             if full {
-                network += r.bytes;
+                network = r.bytes;
                 reused = 0;
                 break;
             }
@@ -739,8 +762,8 @@ fn prepare_from(
         }
         #[cfg(target_os = "macos")]
         apply_macos_quarantine(&tmp_path);
-        if let Err(e) = fs::rename(&tmp_path, &target) {
-            if digest_file(&target).as_deref() != Some(r.sha256.as_str()) {
+        if let Err(e) = fs::rename(&tmp_path, target) {
+            if digest_file(target).as_deref() != Some(r.sha256.as_str()) {
                 return Err((false, e.to_string()));
             }
         }
@@ -781,6 +804,13 @@ fn fetch_range(
     } else {
         return Err(format!("invalid update range response ({status})"));
     };
+    if resp.headers().get("content-encoding").is_some_and(|value| {
+        !value
+            .to_str()
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("identity"))
+    }) {
+        return Err("update response was not returned as raw bytes".into());
+    }
     out.seek(SeekFrom::Start(target.start))
         .map_err(|e| e.to_string())?;
     let expected_len = target.end - target.start;
@@ -820,19 +850,26 @@ mod tests {
     #[test]
     fn metadata_origins_fall_back_official_then_raw_without_third_party_proxy() {
         let mut tried = Vec::new();
-        let err = try_metadata_origins::<()> (|origin| {
+        let err = try_metadata_origins::<()>(|origin| {
             tried.push(origin.to_string());
             Err(format!("fail:{origin}"))
         })
         .unwrap_err();
-        assert_eq!(tried, vec![OFFICIAL.to_string(), RAW.to_string()]);
-        assert!(err.contains(OFFICIAL) && err.contains(RAW));
+        assert_eq!(
+            tried,
+            vec![
+                OFFICIAL_IP.to_string(),
+                OFFICIAL.to_string(),
+                RAW.to_string()
+            ]
+        );
+        assert!(err.contains(OFFICIAL_IP) && err.contains(OFFICIAL) && err.contains(RAW));
         assert!(!err.contains(CDN));
 
         let mut tried_ok = Vec::new();
         let hit = try_metadata_origins(|origin| {
             tried_ok.push(origin.to_string());
-            if origin == OFFICIAL {
+            if origin == OFFICIAL_IP {
                 Ok("from-official")
             } else {
                 Err("unexpected".into())
@@ -840,7 +877,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(hit, "from-official");
-        assert_eq!(tried_ok, vec![OFFICIAL.to_string()]);
+        assert_eq!(tried_ok, vec![OFFICIAL_IP.to_string()]);
     }
 
     #[test]

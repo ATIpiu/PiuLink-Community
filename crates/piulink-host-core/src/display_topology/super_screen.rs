@@ -87,7 +87,7 @@ pub fn snapshot_super_screen_recovery_if_missing(
     let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
         (None, Vec::new());
     let monitor_modes = capture_physical_monitor_modes(&displays_before);
-    j.begin_session_with_hardware_details(
+    j.begin_session_if_missing_with_hardware_details(
         physical,
         true,
         placements,
@@ -435,22 +435,24 @@ pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJou
     let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
         (None, Vec::new());
     let monitor_modes = capture_physical_monitor_modes(&displays_before);
-    j.begin_session_with_hardware_details(
-        physical,
-        false,
-        placements,
-        if vdd_before.installed || virtual_was_preexisting {
-            Some(virtual_was_preexisting)
-        } else {
-            None
-        },
-        scales,
-        false,
-        primary_monitor_path,
-        monitor_scales,
-        monitor_modes,
+    matches!(
+        j.begin_session_if_missing_with_hardware_details(
+            physical,
+            false,
+            placements,
+            if vdd_before.installed || virtual_was_preexisting {
+                Some(virtual_was_preexisting)
+            } else {
+                None
+            },
+            scales,
+            false,
+            primary_monitor_path,
+            monitor_scales,
+            monitor_modes,
+        ),
+        Ok(Some(_))
     )
-    .is_ok()
 }
 
 /// Step 3 of zero-disconnect physical return (called ONLY AFTER `live_switch_capture` succeeds):
@@ -497,11 +499,20 @@ pub fn finalize_physical_return(
                 restored_windows,
             ));
             if succeeded {
-                if let Err(err) = j.clear() {
-                    j.append_diag_line(&format!(
-                        "FINALIZE_CLEAR_ERROR session={} error={err}",
-                        entry.session_id
-                    ));
+                match j.clear_if_session_matches(entry.session_id) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        j.append_diag_line(&format!(
+                            "FINALIZE_CLEAR_SKIPPED_STALE session={}",
+                            entry.session_id
+                        ));
+                    }
+                    Err(err) => {
+                        j.append_diag_line(&format!(
+                            "FINALIZE_CLEAR_ERROR session={} error={err}",
+                            entry.session_id
+                        ));
+                    }
                 }
             }
         }
@@ -526,7 +537,7 @@ pub fn exit_super_screen(
         let outcome = restore_from_journal_entry(entry);
         if outcome.succeeded {
             if let Some(j) = journal {
-                let _ = j.clear();
+                let _ = j.clear_if_session_matches(entry.session_id);
             }
         }
     } else {

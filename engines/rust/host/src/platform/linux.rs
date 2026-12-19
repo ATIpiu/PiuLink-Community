@@ -237,6 +237,8 @@ struct LinuxXdotoolInput {
     desktop: Option<[u32; 2]>,
     worker: Option<Child>,
     stdin: Option<ChildStdin>,
+    retry_at: Option<std::time::Instant>,
+    spawn_failures: u32,
 }
 
 impl LinuxXdotoolInput {
@@ -247,9 +249,20 @@ impl LinuxXdotoolInput {
             video,
             worker: None,
             stdin: None,
+            retry_at: None,
+            spawn_failures: 0,
         };
         this.ensure_worker();
         this
+    }
+
+    fn respawn_backoff(&self) -> std::time::Duration {
+        match self.spawn_failures {
+            0 | 1 => std::time::Duration::from_millis(500),
+            2 => std::time::Duration::from_secs(1),
+            3 => std::time::Duration::from_secs(2),
+            _ => std::time::Duration::from_secs(5),
+        }
     }
 
     fn desktop_size(&mut self) -> Option<[u32; 2]> {
@@ -273,7 +286,13 @@ impl LinuxXdotoolInput {
         if self.stdin.is_some() {
             return;
         }
-        if let Ok(mut child) = Command::new("xdotool")
+        if self
+            .retry_at
+            .is_some_and(|at| std::time::Instant::now() < at)
+        {
+            return;
+        }
+        match Command::new("xdotool")
             .env("DISPLAY", &self.display)
             .arg("-")
             .stdin(Stdio::piped())
@@ -281,13 +300,21 @@ impl LinuxXdotoolInput {
             .stderr(Stdio::null())
             .spawn()
         {
-            self.stdin = child.stdin.take();
-            self.worker = Some(child);
+            Ok(mut child) => {
+                self.stdin = child.stdin.take();
+                self.worker = Some(child);
+                self.retry_at = None;
+            }
+            Err(_) => {
+                self.spawn_failures = self.spawn_failures.saturating_add(1);
+                self.retry_at = Some(std::time::Instant::now() + self.respawn_backoff());
+            }
         }
     }
 
     fn send_cmd(&mut self, line: &str, fallback_args: &[&str]) {
         self.ensure_worker();
+        let had_stdin = self.stdin.is_some();
         if let Some(stdin) = &mut self.stdin {
             if stdin
                 .write_all(line.as_bytes())
@@ -295,20 +322,26 @@ impl LinuxXdotoolInput {
                 .and_then(|()| stdin.flush())
                 .is_ok()
             {
+                self.spawn_failures = 0;
+                self.retry_at = None;
                 return;
             }
         }
-        self.stdin = None;
-        if let Some(mut old) = self.worker.take() {
-            let _ = old.kill();
-            let _ = old.wait();
+        if had_stdin {
+            self.stdin = None;
+            if let Some(mut old) = self.worker.take() {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+            self.spawn_failures = self.spawn_failures.saturating_add(1);
+            self.retry_at = Some(std::time::Instant::now() + self.respawn_backoff());
+            let _ = Command::new("xdotool")
+                .env("DISPLAY", &self.display)
+                .args(fallback_args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
-        let _ = Command::new("xdotool")
-            .env("DISPLAY", &self.display)
-            .args(fallback_args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
 }
 

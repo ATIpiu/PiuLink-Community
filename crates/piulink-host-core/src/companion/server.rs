@@ -34,9 +34,13 @@ impl DisplayCompanionServer {
         let peer_limiter = PeerConnectionLimiter::new(MAX_CONNECTIONS_PER_PEER);
 
         let thread = thread::spawn(move || {
+            let mut accept_backoff = Duration::from_millis(50);
+            let mut accept_error_streak: u32 = 0;
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer)) => {
+                        accept_backoff = Duration::from_millis(50);
+                        accept_error_streak = 0;
                         let Some(peer_guard) = peer_limiter.try_acquire(peer.ip()) else {
                             drop(stream);
                             continue;
@@ -68,9 +72,20 @@ impl DisplayCompanionServer {
                         thread::sleep(Duration::from_millis(25));
                     }
                     Err(err) if is_transient_accept_error(&err) => {
-                        thread::sleep(Duration::from_millis(50));
+                        accept_error_streak = accept_error_streak.saturating_add(1);
+                        if accept_error_streak == 1 || accept_error_streak % 20 == 0 {
+                            eprintln!(
+                                "[piulink-host] companion accept error (streak={accept_error_streak}, backoff={}ms): {err}",
+                                accept_backoff.as_millis()
+                            );
+                        }
+                        thread::sleep(accept_backoff);
+                        accept_backoff = (accept_backoff * 2).min(Duration::from_secs(1));
                     }
-                    Err(_) => break,
+                    Err(err) => {
+                        eprintln!("[piulink-host] companion listener fatal accept error: {err}");
+                        break;
+                    }
                 }
             }
         });

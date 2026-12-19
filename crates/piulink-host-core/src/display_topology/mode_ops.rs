@@ -374,6 +374,10 @@ const SW_SHOWNORMAL_CMD: u32 = 1;
 const SW_SHOWMINIMIZED_CMD: u32 = 2;
 #[cfg(windows)]
 const SW_SHOWMAXIMIZED_CMD: u32 = 3;
+#[cfg(windows)]
+const SW_SHOWNOACTIVATE_CMD: u32 = 4;
+#[cfg(windows)]
+const SW_SHOWMINNOACTIVE_CMD: u32 = 7;
 
 /// Returns `true` if a window's style and screen rect represent a borderless fullscreen window
 /// covering `monitor_bounds` (within 2px tolerance).
@@ -863,9 +867,9 @@ pub(super) fn restore_windows_impl(records: &[WindowPlacementRecord]) -> usize {
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-        IsWindow, IsWindowVisible, IsZoomed, SetWindowPlacement, SetWindowPos, GWL_STYLE,
-        SWP_NOACTIVATE, SWP_NOZORDER, WINDOWPLACEMENT,
+        GetForegroundWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+        SetWindowPlacement, SetWindowPos, GWL_STYLE, SWP_NOACTIVATE, SWP_NOZORDER, WINDOWPLACEMENT,
     };
 
     let monitor_infos = active_monitor_infos();
@@ -876,6 +880,31 @@ pub(super) fn restore_windows_impl(records: &[WindowPlacementRecord]) -> usize {
     if active_for_resolve.is_empty() {
         return 0;
     }
+
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let fg_is_fullscreen = !fg_hwnd.is_null()
+        && unsafe {
+            let mut fg_rect: RECT = std::mem::zeroed();
+            if GetWindowRect(fg_hwnd, &mut fg_rect) != 0 {
+                let style = GetWindowLongW(fg_hwnd, GWL_STYLE) as u32;
+                let hmon = MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST);
+                if !hmon.is_null() {
+                    if let Some((_, bounds, _)) = monitor_info_for_handle(hmon) {
+                        is_borderless_fullscreen(
+                            style,
+                            (fg_rect.left, fg_rect.top, fg_rect.right, fg_rect.bottom),
+                            bounds,
+                        )
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
 
     let mut applied_handles: HashSet<u64> = HashSet::new();
     let mut pending: Vec<(&WindowPlacementRecord, (i32, i32, i32, i32))> = Vec::new();
@@ -937,15 +966,49 @@ pub(super) fn restore_windows_impl(records: &[WindowPlacementRecord]) -> usize {
                     continue;
                 }
                 if rec.show_cmd != 0 {
+                    let is_fg = !fg_hwnd.is_null() && hwnd == fg_hwnd;
+                    // Never un-minimize a window the user intentionally put away (e.g. QQ in tray/background).
+                    if !is_fg && IsIconic(hwnd) != 0 {
+                        continue;
+                    }
                     let mut current_wp: WINDOWPLACEMENT = std::mem::zeroed();
                     current_wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-                    if attempt > 0 && GetWindowPlacement(hwnd, &mut current_wp) != 0 {
+                    let has_current_wp = GetWindowPlacement(hwnd, &mut current_wp) != 0;
+                    if has_current_wp {
                         let np = current_wp.rcNormalPosition;
                         if rects_match((np.left, np.top, np.right, np.bottom), target_rect, 3)
                             && current_wp.showCmd == rec.show_cmd
                         {
                             continue;
                         }
+                    }
+                    // When a fullscreen game/player is in the foreground, never run
+                    // SetWindowPlacement(SW_SHOWNORMAL / SW_SHOWMAXIMIZED) on background windows,
+                    // which can raise QQ/chat windows and steal focus.
+                    if fg_is_fullscreen && !is_fg {
+                        if rec.show_cmd == SW_SHOWNORMAL_CMD
+                            && IsIconic(hwnd) == 0
+                            && IsZoomed(hwnd) == 0
+                        {
+                            let w = target_rect.2 - target_rect.0;
+                            let h = target_rect.3 - target_rect.1;
+                            if SetWindowPos(
+                                hwnd,
+                                std::ptr::null_mut(),
+                                target_rect.0,
+                                target_rect.1,
+                                w,
+                                h,
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS_FLAG,
+                            ) != 0
+                            {
+                                applied_handles.insert(rec.hwnd);
+                                if attempt < 2 {
+                                    next_pending.push((rec, target_rect));
+                                }
+                            }
+                        }
+                        continue;
                     }
                     let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
                     wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
@@ -957,16 +1020,56 @@ pub(super) fn restore_windows_impl(records: &[WindowPlacementRecord]) -> usize {
                         bottom: target_rect.3,
                     };
                     let ok = if rec.show_cmd == SW_SHOWMAXIMIZED_CMD {
-                        wp.showCmd = SW_SHOWNORMAL_CMD;
+                        if !is_fg && IsZoomed(hwnd) != 0 {
+                            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                            let on_target_monitor = !hmon.is_null()
+                                && monitor_info_for_handle(hmon).is_some_and(|(path, _, wa)| {
+                                    let cx = (target_rect.0 + target_rect.2) / 2;
+                                    let cy = (target_rect.1 + target_rect.3) / 2;
+                                    (rec.monitor_device_path.is_some()
+                                        && rec.monitor_device_path == path)
+                                        || (cx >= wa.0 && cx <= wa.2 && cy >= wa.1 && cy <= wa.3)
+                                });
+                            if on_target_monitor {
+                                // Avoid the unmaximize+maximize flash on already-maximized background windows
+                                // that are already on the intended monitor.
+                                continue;
+                            }
+                        }
+                        wp.showCmd = if is_fg {
+                            SW_SHOWNORMAL_CMD
+                        } else {
+                            SW_SHOWNOACTIVATE_CMD
+                        };
                         let s1 = SetWindowPlacement(hwnd, &wp) != 0;
                         wp.showCmd = SW_SHOWMAXIMIZED_CMD;
                         let s2 = SetWindowPlacement(hwnd, &wp) != 0;
                         s1 && s2
                     } else if rec.show_cmd == SW_SHOWMINIMIZED_CMD {
-                        wp.showCmd = SW_SHOWMINIMIZED_CMD;
+                        wp.showCmd = SW_SHOWMINNOACTIVE_CMD;
                         SetWindowPlacement(hwnd, &wp) != 0
+                    } else if rec.show_cmd == SW_SHOWNORMAL_CMD
+                        && !is_fg
+                        && IsIconic(hwnd) == 0
+                        && IsZoomed(hwnd) == 0
+                    {
+                        let w = target_rect.2 - target_rect.0;
+                        let h = target_rect.3 - target_rect.1;
+                        SetWindowPos(
+                            hwnd,
+                            std::ptr::null_mut(),
+                            target_rect.0,
+                            target_rect.1,
+                            w,
+                            h,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS_FLAG,
+                        ) != 0
                     } else {
-                        wp.showCmd = rec.show_cmd;
+                        wp.showCmd = if is_fg {
+                            rec.show_cmd
+                        } else {
+                            SW_SHOWNOACTIVATE_CMD
+                        };
                         SetWindowPlacement(hwnd, &wp) != 0
                     };
                     if ok {

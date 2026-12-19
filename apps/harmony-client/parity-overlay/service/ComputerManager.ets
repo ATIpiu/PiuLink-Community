@@ -1194,12 +1194,14 @@ export class ComputerManager {
             keyPem,
             pinnedDer
           );
-          if (pinnedSession) {
-            return pinnedSession;
+          if (!pinnedSession) {
+            Logger.warn('ComputerManager', 'startInviteTunnelWithIdentity returned null; refusing unpinned fallback');
           }
+          return pinnedSession;
         }
       } catch (err) {
-        Logger.warn('ComputerManager', `startInviteTunnel with identity failed, falling back: ${(err as Error).message}`);
+        Logger.warn('ComputerManager', `startInviteTunnel with identity failed; refusing unpinned fallback: ${(err as Error).message}`);
+        return null;
       }
     }
     return InviteService.startP2pTunnel(inviteLink);

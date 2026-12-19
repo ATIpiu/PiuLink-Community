@@ -678,14 +678,15 @@ struct AddPcPageV2 {
             if (!probePorts.includes(LEGACY_HTTP_PORT)) probePorts.push(LEGACY_HTTP_PORT);
 
             const candidateHints: string[] = hints.slice();
+            let resolveError = '';
             if (candidateHints.length === 0 && parsedInvite && !parsedInvite.isPresentation) {
               try {
                 const resolved = await InviteService.resolveV1(parsedInvite);
                 for (const addr of resolved) {
                   candidateHints.push(addr);
                 }
-              } catch (_e) {
-                // 忽略解析异常，下方自动回退 P2P 隧道
+              } catch (e) {
+                resolveError = (e as Error).message || String(e);
               }
             }
 
@@ -718,7 +719,8 @@ struct AddPcPageV2 {
             }
 
             if (!address) {
-              throw new Error('当前网络无法通过局域网或 P2P 直连找到主机，可改输可达 IP 地址直连。');
+              const detail = resolveError ? `（邀请解析失败：${resolveError}）` : '';
+              throw new Error(`当前网络无法通过局域网或 P2P 直连找到主机${detail}，可改输可达 IP 地址直连。`);
             }
           }
         }

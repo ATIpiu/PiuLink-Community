@@ -402,7 +402,7 @@ static NSMutableArray *sanitizeEventsForUpload(NSArray *rawEvents) {
 }
 
 static void sendUploadRequest(NSURLRequest *req, NSUInteger attemptsLeft,
-                              void (^completion)(BOOL accepted, NSString *idText, NSInteger statusCode)) {
+                              void (^completion)(BOOL accepted, NSString *idText, NSInteger statusCode, NSString *detail)) {
     NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     cfg.HTTPShouldSetCookies = NO;
     cfg.URLCredentialStorage = nil;
@@ -418,7 +418,22 @@ static void sendUploadRequest(NSURLRequest *req, NSUInteger attemptsLeft,
         NSString *idText = data.length == 20 ? [[NSString alloc] initWithData:data encoding:NSASCIIStringEncoding] : nil;
         BOOL accepted = !error && status == 201 &&
             idText.length == 20 && [idText rangeOfString:@"^[a-f0-9]{20}$" options:NSRegularExpressionSearch].location != NSNotFound;
-        completion(accepted, idText, status);
+        NSString *detail = nil;
+        if (!accepted) {
+            if (status == 0 && error.localizedDescription.length > 0) {
+                detail = error.localizedDescription;
+            } else if (status == 400 && data.length > 0) {
+                NSString *bodyText = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                bodyText = [bodyText stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (bodyText.length > 200) {
+                    bodyText = [bodyText substringToIndex:200];
+                }
+                if (bodyText.length > 0) {
+                    detail = bodyText;
+                }
+            }
+        }
+        completion(accepted, idText, status, detail);
     }] resume];
     [session finishTasksAndInvalidate];
 }
@@ -491,14 +506,18 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
         }
         diagnosticUploadInFlight = YES;
         [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        sendUploadRequest(req, 2, ^(BOOL accepted, NSString *idText, NSInteger statusCode) {
+        sendUploadRequest(req, 2, ^(BOOL accepted, NSString *idText, NSInteger statusCode, NSString *detail) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 diagnosticUploadInFlight = NO;
                 NSString *failureMessage = statusCode == 429
                     ? @"提交过于频繁，请稍后重试，本机记录已保留。"
-                    : (statusCode > 0
-                        ? [NSString stringWithFormat:@"服务器返回 HTTP %ld，请稍后重试，本机记录已保留。", (long)statusCode]
-                        : @"请稍后重试，本机记录已保留。");
+                    : (statusCode == 400 && detail.length > 0
+                        ? [NSString stringWithFormat:@"服务器拒绝了报告（HTTP 400：%@），请稍后重试，本机记录已保留。", detail]
+                        : (statusCode > 0
+                            ? [NSString stringWithFormat:@"服务器返回 HTTP %ld，请稍后重试，本机记录已保留。", (long)statusCode]
+                            : (detail.length > 0
+                                ? [NSString stringWithFormat:@"%@，请稍后重试，本机记录已保留。", detail]
+                                : @"请稍后重试，本机记录已保留。")));
                 UIAlertController *result = [UIAlertController alertControllerWithTitle:accepted ? @"上传成功" : @"上传失败"
                     message:accepted ? [@"报告编号  " stringByAppendingString:idText] : failureMessage
                     preferredStyle:UIAlertControllerStyleAlert];

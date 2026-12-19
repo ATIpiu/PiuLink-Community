@@ -67,10 +67,16 @@ $obj = [PSCustomObject]@{
 }
 $obj | ConvertTo-Json -Compress
 "#;
-    let output = std::process::Command::new(system_powershell_exe())
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("PIULINK_VERIFY_PATH", file_path)
-        .output();
+    let mut cmd = std::process::Command::new(system_powershell_exe());
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("PIULINK_VERIFY_PATH", file_path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd.output();
 
     let Ok(output) = output else {
         return AuthenticodeVerificationResult {

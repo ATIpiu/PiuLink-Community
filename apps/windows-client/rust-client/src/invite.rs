@@ -294,29 +294,47 @@ fn request_single<T: DeserializeOwned>(
     };
     let reply = match response {
         Ok(reply) if reply.status().is_success() => reply,
+        Err(ureq::Error::StatusCode(401)) => {
+            return Err((
+                3,
+                "邀请凭据被拒绝（HTTP 401）。请在被控电脑重新复制邀请链接。".into(),
+            ));
+        }
         Err(ureq::Error::StatusCode(403)) => {
             return Err((
                 3,
-                "主机的公网入口未开启。请在对方电脑上开启「允许公网直连」，或在同一局域网重试。"
+                "主机的公网入口未开启（HTTP 403）。请在对方电脑上开启「允许公网直连」，或在同一局域网重试。"
                     .into(),
             ));
         }
         Err(ureq::Error::StatusCode(404)) => {
             return Err((
                 2,
-                "邀请已关闭、已过期或主机离线。请在被控电脑检查邀请状态。".into(),
+                "邀请已关闭、已过期或主机离线（HTTP 404）。请在被控电脑检查邀请状态。".into(),
             ));
         }
         Err(ureq::Error::StatusCode(429)) => {
-            return Err((2, "主机正在建立其他直连，请稍后重试。".into()));
+            return Err((2, "主机正在建立其他直连（HTTP 429），请稍后重试。".into()));
         }
-        Err(ureq::Error::StatusCode(_)) | Ok(_) => {
-            return Err((1, "邀请服务暂时无法处理这次跨网连接。请稍后再试。".into()));
+        Err(ureq::Error::StatusCode(code)) => {
+            return Err((
+                1,
+                format!("邀请服务暂时无法处理这次跨网连接（HTTP {code}）。请稍后再试。"),
+            ));
         }
-        Err(_) => {
+        Ok(reply) => {
+            return Err((
+                1,
+                format!(
+                    "邀请服务暂时无法处理这次跨网连接（HTTP {}）。请稍后再试。",
+                    reply.status().as_u16()
+                ),
+            ));
+        }
+        Err(err) => {
             return Err((
                 0,
-                "暂时无法访问邀请服务。请检查本机网络，然后重试。".into(),
+                format!("暂时无法访问邀请服务（{err}）。请检查本机网络，然后重试。"),
             ))
         }
     };
@@ -330,7 +348,7 @@ fn request_single<T: DeserializeOwned>(
         .into_with_config()
         .limit(DIRECTORY_LIMIT)
         .read_json()
-        .map_err(|_| (1, "邀请服务返回了无效的直连信息。".into()))?;
+        .map_err(|err| (1, format!("邀请服务返回了无效的直连信息（{err}）。")))?;
     Ok((parsed, server_now))
 }
 

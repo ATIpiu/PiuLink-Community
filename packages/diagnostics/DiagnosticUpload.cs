@@ -468,6 +468,12 @@ internal static class DiagnosticUpload
         using var response = await PostWithFallbackAsync(payload, http).ConfigureAwait(false);
         int status = (int)response.StatusCode;
         if (status == 429) throw new IOException("提交过于频繁，请稍后重试。");
+        if (status == 400)
+        {
+            var detail = (await response.Content.ReadAsStringAsync().ConfigureAwait(false))?.Trim();
+            if (!string.IsNullOrEmpty(detail))
+                throw new IOException($"服务器拒绝了报告（HTTP 400：{SafeTruncate(detail, 200)}），请稍后重试。");
+        }
         if (status != 201) throw new IOException($"服务器未确认接收（HTTP {status}），请稍后重试。");
         var id = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
         if (!Regex.IsMatch(id, "^[a-f0-9]{20}\\z")) throw new IOException("服务器回执无效。");

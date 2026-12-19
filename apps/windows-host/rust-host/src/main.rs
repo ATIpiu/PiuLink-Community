@@ -589,8 +589,8 @@ fn run() -> Result<()> {
             while !stop_approve.load(std::sync::atomic::Ordering::Relaxed) {
                 let pending = auth_approve
                     .lock()
-                    .ok()
-                    .and_then(|a| a.pending_approval());
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending_approval();
                 if let Some(req) = pending {
                     if last_prompted != Some(req.id) {
                         last_prompted = Some(req.id);
@@ -613,21 +613,20 @@ fn run() -> Result<()> {
                                 }
                                 auth_check
                                     .lock()
-                                    .ok()
-                                    .and_then(|a| a.pending_approval())
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .pending_approval()
                                     .map(|p| p.id)
                                     != Some(req_id)
                             },
                         ) {
-                            if let Ok(mut auth) = auth_approve.lock() {
-                                match decision {
-                                    piulink_host_core::companion::ApprovalDecision::Deny => {
-                                        let _ = auth.reject_approval(req_id);
-                                    }
-                                    piulink_host_core::companion::ApprovalDecision::AllowOnce
-                                    | piulink_host_core::companion::ApprovalDecision::Trust => {
-                                        let _ = auth.approve(req_id);
-                                    }
+                            let mut auth = auth_approve.lock().unwrap_or_else(|e| e.into_inner());
+                            match decision {
+                                piulink_host_core::companion::ApprovalDecision::Deny => {
+                                    let _ = auth.reject_approval(req_id);
+                                }
+                                piulink_host_core::companion::ApprovalDecision::AllowOnce
+                                | piulink_host_core::companion::ApprovalDecision::Trust => {
+                                    let _ = auth.approve(req_id);
                                 }
                             }
                         }
@@ -654,19 +653,14 @@ fn run() -> Result<()> {
                 )
             };
 
-            // Recover any orphaned display-recovery.json left over from a prior crash/restart
-            // only when admin explicitly confirms idle and no companion lease is active.
+            // Do not repair orphaned journals immediately on startup with zero grace polls;
+            // seed runtime state and let the watcher loop enforce ORPHAN_IDLE_POLLS grace.
             if recovery_watch.load_pending().is_some() {
                 if let Ok(st) = poll_streams() {
                     if let Ok(mut rt) = state_watch.lock() {
                         rt.active_stream_count = st.active_streams;
                     }
-                    if !st.is_busy() && !companion_ctx_watch.has_active_lease() {
-                        if let Err(err) = recovery_watch.repair_desktop() {
-                            recovery_watch.append_diag_line(&format!("STARTUP_REPAIR_ERROR error={err}"));
-                            eprintln!("[piulink-host] startup display repair failed: {err}");
-                        }
-                    } else if st.active_streams > 0 {
+                    if st.active_streams > 0 {
                         watcher.saw_active = true;
                     }
                 }
@@ -682,13 +676,51 @@ fn run() -> Result<()> {
                 let has_pending = recovery_watch.load_pending().is_some();
                 let has_lease = companion_ctx_watch.has_active_lease();
                 if watcher.step(poll.as_ref().ok(), has_lease, has_pending) {
-                    // Final confirmation poll before repairing; defer on any poll error or activity.
-                    let confirmed_idle = !companion_ctx_watch.has_active_lease()
-                        && matches!(poll_streams(), Ok(s) if !s.is_busy());
-                    if confirmed_idle && recovery_watch.load_pending().is_some() {
-                        if let Err(err) = recovery_watch.repair_desktop() {
-                            recovery_watch.append_diag_line(&format!("WATCHER_REPAIR_ERROR error={err}"));
-                            eprintln!("[piulink-host] watcher display repair failed: {err}");
+                    let now = std::time::Instant::now();
+                    if !watcher.in_backoff(now) {
+                        if let Some(_display_guard) =
+                            companion_ctx_watch.try_lock_session_displays()
+                        {
+                            // Final confirmation poll before repairing; defer on any poll error or activity.
+                            // Do NOT block on exclusive_display / virtual_extension_active here because
+                            // an abrupt client disconnect without lease release can leave those flags stale;
+                            // session_displays_lock + has_active_lease + poll_streams() guard active work.
+                            let confirmed_idle = !companion_ctx_watch.has_active_lease()
+                                && matches!(poll_streams(), Ok(s) if !s.is_busy());
+                            if confirmed_idle && recovery_watch.load_pending().is_some() {
+                                match recovery_watch.repair_desktop() {
+                                    Ok(report) if report.succeeded => {
+                                        companion_ctx_watch.clear_stale_display_mode_flags();
+                                        watcher.record_repair_success();
+                                    }
+                                    Ok(report) => {
+                                        let delay = watcher
+                                            .record_repair_failure(std::time::Instant::now());
+                                        recovery_watch.append_diag_line(&format!(
+                                            "REPAIR_FAILED backoff_secs={} message={}",
+                                            delay.as_secs(),
+                                            report.message
+                                        ));
+                                        eprintln!(
+                                            "[piulink-host] watcher display repair failed (retry in {}s): {}",
+                                            delay.as_secs(),
+                                            report.message
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let delay = watcher
+                                            .record_repair_failure(std::time::Instant::now());
+                                        recovery_watch.append_diag_line(&format!(
+                                            "WATCHER_REPAIR_ERROR backoff_secs={} error={err}",
+                                            delay.as_secs()
+                                        ));
+                                        eprintln!(
+                                            "[piulink-host] watcher display repair failed (retry in {}s): {err}",
+                                            delay.as_secs()
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -735,15 +767,35 @@ fn run() -> Result<()> {
 
 const POST_STREAM_GRACE_POLLS: u32 = 3; // >= 4.5s across 1500ms polls after active_streams drops to 0
 const ORPHAN_IDLE_POLLS: u32 = 10; // ~15s idle grace for pre-stream prepare
+const REPAIR_BACKOFF_SECS: &[u64] = &[15, 30, 60, 120, 300];
 
 #[derive(Debug, Default)]
 struct RecoveryWatcherState {
     saw_active: bool,
     post_stream_idle_polls: u32,
     orphan_idle_polls: u32,
+    consecutive_repair_failures: u32,
+    next_repair_after: Option<std::time::Instant>,
 }
 
 impl RecoveryWatcherState {
+    fn in_backoff(&self, now: std::time::Instant) -> bool {
+        self.next_repair_after.is_some_and(|deadline| now < deadline)
+    }
+
+    fn record_repair_success(&mut self) {
+        self.consecutive_repair_failures = 0;
+        self.next_repair_after = None;
+    }
+
+    fn record_repair_failure(&mut self, now: std::time::Instant) -> std::time::Duration {
+        let idx = (self.consecutive_repair_failures as usize).min(REPAIR_BACKOFF_SECS.len() - 1);
+        let delay = std::time::Duration::from_secs(REPAIR_BACKOFF_SECS[idx]);
+        self.consecutive_repair_failures = self.consecutive_repair_failures.saturating_add(1);
+        self.next_repair_after = Some(now + delay);
+        delay
+    }
+
     /// Advances one 1.5s poll tick and returns `true` when desktop recovery should be attempted.
     /// Admin poll errors (`state.is_none()`), active/pending stream state (`state.is_busy()`),
     /// and unexpired companion display leases all defer recovery.
@@ -761,6 +813,8 @@ impl RecoveryWatcherState {
             self.saw_active = true;
             self.post_stream_idle_polls = 0;
             self.orphan_idle_polls = 0;
+            self.consecutive_repair_failures = 0;
+            self.next_repair_after = None;
             return false;
         }
         if st.is_busy() || has_active_lease {
@@ -872,6 +926,7 @@ fn wait_for_prelogin_handoff_event() {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{OpenEventW, WaitForSingleObject, INFINITE};
     const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 
     let Ok(event_name) = std::env::var("PIULINK_PRELOGIN_HANDOFF_EVENT") else {
         loop {
@@ -894,6 +949,12 @@ fn wait_for_prelogin_handoff_event() {
     loop {
         let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
         if wait == WAIT_OBJECT_0 {
+            break;
+        }
+        if wait == WAIT_FAILED {
+            let err = std::io::Error::last_os_error();
+            eprintln!("[piulink-host] WaitForSingleObject on prelogin handoff event failed: {err}");
+            std::thread::sleep(std::time::Duration::from_secs(1));
             break;
         }
     }

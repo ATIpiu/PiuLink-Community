@@ -325,7 +325,9 @@ impl VirtualDeviceManager {
         }
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             use std::process::Command;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let system32 = std::env::var("SystemRoot")
                 .map(|r| PathBuf::from(r).join("System32").join("pnputil.exe"))
                 .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\pnputil.exe"));
@@ -341,6 +343,7 @@ impl VirtualDeviceManager {
                     bail!("The virtual {kind} driver path exceeds 259 characters.");
                 }
                 let out = Command::new(&pnputil)
+                    .creation_flags(CREATE_NO_WINDOW)
                     .args(["/add-driver", &inf_str, "/install"])
                     .output()?;
                 // 0 = OK, 259 (ERROR_NO_MORE_ITEMS) = already up-to-date, 3010 = reboot required.
@@ -397,6 +400,7 @@ impl VirtualDeviceManager {
                 }
                 MsiDeviceAction::RollbackSpeaker => {
                     let _ = Command::new(&pnputil)
+                        .creation_flags(CREATE_NO_WINDOW)
                         .args(["/remove-device", r"ROOT\PIULINKVIRTUALSPEAKER\0000"])
                         .output();
                 }

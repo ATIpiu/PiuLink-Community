@@ -72,8 +72,15 @@ pub fn inspect_wake_armed_devices() -> Result<Vec<String>, String> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
     let powercfg = root.join("System32").join("powercfg.exe");
-    let output = Command::new(&powercfg)
-        .args(["/devicequery", "wake_armed"])
+    let mut cmd = Command::new(&powercfg);
+    cmd.args(["/devicequery", "wake_armed"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
         .output()
         .map_err(|e| format!("Failed to run {}: {e}", powercfg.display()))?;
     if !output.status.success() {

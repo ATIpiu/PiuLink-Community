@@ -39,9 +39,13 @@ impl FileTransferTlsServer {
         let stop_flag = stop.clone();
 
         let thread = thread::spawn(move || {
+            let mut accept_backoff = Duration::from_millis(50);
+            let mut accept_error_streak: u32 = 0;
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
+                        accept_backoff = Duration::from_millis(50);
+                        accept_error_streak = 0;
                         let mgr = manager.clone();
                         let auth = authority.clone();
                         let cfg = tls_config.clone();
@@ -55,9 +59,20 @@ impl FileTransferTlsServer {
                         thread::sleep(Duration::from_millis(25));
                     }
                     Err(e) if is_transient_accept_error(&e) => {
-                        thread::sleep(Duration::from_millis(50));
+                        accept_error_streak = accept_error_streak.saturating_add(1);
+                        if accept_error_streak == 1 || accept_error_streak % 20 == 0 {
+                            eprintln!(
+                                "[piulink-host] file transfer accept error (streak={accept_error_streak}, backoff={}ms): {e}",
+                                accept_backoff.as_millis()
+                            );
+                        }
+                        thread::sleep(accept_backoff);
+                        accept_backoff = (accept_backoff * 2).min(Duration::from_secs(1));
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        eprintln!("[piulink-host] file transfer listener fatal accept error: {e}");
+                        break;
+                    }
                 }
             }
         });

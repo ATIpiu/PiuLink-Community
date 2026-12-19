@@ -555,6 +555,7 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                         *guard = None;
                     }
                     let has_active_lease = guard.as_ref().is_some_and(|l| l.expires_at > now);
+                    drop(guard);
                     if let Some(fp) = peer_fp {
                         let _ = crate::stream_admin::abort_stream_prepared(
                             Some(&ctx.host_fingerprint),
@@ -567,17 +568,21 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     let confirmed_idle = !has_active_lease
                         && matches!(ctx.get_stream_state(), Ok(s) if !s.is_busy());
                     if confirmed_idle {
-                        *ctx.selected_display_id
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = None;
-                        *ctx.exclusive_display
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = false;
-                        *ctx.virtual_extension_active
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = false;
-                        if let Some(r) = ctx.recovery.as_ref() {
-                            let _ = r.repair_desktop();
+                        if let Some(_display_guard) = ctx.try_lock_session_displays() {
+                            if !ctx.has_active_lease() {
+                                *ctx.selected_display_id
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = None;
+                                *ctx.exclusive_display
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = false;
+                                *ctx.virtual_extension_active
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = false;
+                                if let Some(r) = ctx.recovery.as_ref() {
+                                    let _ = r.repair_desktop();
+                                }
+                            }
                         }
                     }
                     true
@@ -622,5 +627,46 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
             404,
             &serde_json::json!({"error": "not_found"}),
         ),
+    }
+}
+
+impl CompanionContext {
+    /// Non-blocking guard for `session_displays_lock`, used by background recovery loops
+    /// to defer repairs while an HTTP display topology operation is in flight.
+    pub fn try_lock_session_displays(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.session_displays_lock.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    pub fn is_exclusive_display(&self) -> bool {
+        *self
+            .exclusive_display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn is_virtual_extension_active(&self) -> bool {
+        *self
+            .virtual_extension_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn clear_stale_display_mode_flags(&self) {
+        *self
+            .selected_display_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .exclusive_display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = false;
+        *self
+            .virtual_extension_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = false;
     }
 }
