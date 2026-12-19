@@ -61,7 +61,10 @@ impl State {
         if !repeated {
             match code {
                 b'M' => self.toggle_mouse_mode(window),
-                b'X' => self.toggle_fullscreen(window),
+                b'X' => {
+                    self.toggle_fullscreen(window);
+                    super::state::save_display_mode_preference(self.windowed.get().is_some());
+                }
                 b'P' => self.toggle_compact(window),
                 b'W' => self.toggle_view_only(window),
                 b'S' => {

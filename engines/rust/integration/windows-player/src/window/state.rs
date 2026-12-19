@@ -57,6 +57,31 @@ pub(super) fn save_lock_on_disconnect(enabled: bool) {
     save_bool_setting_at(CLIENT_SETTINGS_KEY, LOCK_ON_DISCONNECT_VALUE, enabled);
 }
 
+pub(super) fn save_display_mode_preference(fullscreen: bool) {
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(local_app_data)
+        .join("PiuLink")
+        .join("Client")
+        .join("default-stream-settings.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return;
+    };
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "displayMode".to_string(),
+            serde_json::Value::String(if fullscreen { "fullscreen" } else { "windowed" }.to_string()),
+        );
+        if let Ok(updated) = serde_json::to_string_pretty(&value) {
+            let _ = std::fs::write(&path, updated);
+        }
+    }
+}
+
 fn load_bool_setting_at(subkey: *const u16, value_name: *const u16) -> bool {
     let mut value = 0u32;
     let mut size = std::mem::size_of_val(&value) as u32;

@@ -147,7 +147,10 @@ impl State {
         }
         self.update_system_keys(window);
         match action.kind {
-            1 => self.toggle_fullscreen(window),
+            1 => {
+                self.toggle_fullscreen(window);
+                super::state::save_display_mode_preference(self.windowed.get().is_some());
+            }
             2 => {
                 controls.stats.fetch_xor(true, Ordering::Relaxed);
             }

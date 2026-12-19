@@ -94,36 +94,7 @@ impl ConsentPopupState {
 
     fn respond(&self, allow: bool) {
         if let Some(dlg) = self.target_dlg {
-            unsafe {
-                if IsWindow(Some(dlg)).as_bool() {
-                    if let Some(btn) = find_dialog_button(dlg, allow) {
-                        let _ = PostMessageW(Some(btn), BM_CLICK, WPARAM(0), LPARAM(0));
-                    } else {
-                        let cmd_id = if allow { IDYES.0 } else { IDNO.0 };
-                        if let Ok(btn) = GetDlgItem(Some(dlg), cmd_id) {
-                            let _ = PostMessageW(Some(btn), BM_CLICK, WPARAM(0), LPARAM(0));
-                        } else if allow {
-                            if let Ok(ok_btn) = GetDlgItem(Some(dlg), IDOK.0) {
-                                let _ = PostMessageW(Some(ok_btn), BM_CLICK, WPARAM(0), LPARAM(0));
-                            } else {
-                                let _ = PostMessageW(
-                                    Some(dlg),
-                                    WM_COMMAND,
-                                    WPARAM(IDYES.0 as usize),
-                                    LPARAM(0),
-                                );
-                            }
-                        } else {
-                            let _ = PostMessageW(
-                                Some(dlg),
-                                WM_COMMAND,
-                                WPARAM(IDNO.0 as usize),
-                                LPARAM(0),
-                            );
-                        }
-                    }
-                }
-            }
+            respond_legacy_dialog(dlg, allow);
         }
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -307,7 +278,7 @@ impl ConsentWatcher {
         }
     }
 
-    pub fn poll(&mut self, agent_root_pid: Option<u32>) {
+    pub fn poll(&mut self, agent_root_pid: Option<u32>, auto_allow: bool) {
         if let Some(p) = self.active_popup {
             if !unsafe { IsWindow(Some(p)).as_bool() } {
                 self.active_popup = None;
@@ -324,8 +295,12 @@ impl ConsentWatcher {
                 continue;
             }
             self.tracked_dialogs.insert(raw);
-            let prompt = read_dialog_prompt(dlg);
             hide_legacy_dialog(dlg);
+            if auto_allow {
+                respond_legacy_dialog(dlg, true);
+                continue;
+            }
+            let prompt = read_dialog_prompt(dlg);
             let popup = spawn_consent_window(self.hinstance, self.dpi, Some(dlg), prompt, false);
             if let Some(hwnd) = popup {
                 self.active_popup = Some(hwnd);
@@ -585,6 +560,39 @@ fn read_dialog_prompt(dlg: HWND) -> String {
         let _ = EnumChildWindows(Some(dlg), Some(child_cb), LPARAM(&mut texts as *mut _ as isize));
     }
     texts.join("\n")
+}
+
+fn respond_legacy_dialog(dlg: HWND, allow: bool) {
+    unsafe {
+        if IsWindow(Some(dlg)).as_bool() {
+            if let Some(btn) = find_dialog_button(dlg, allow) {
+                let _ = PostMessageW(Some(btn), BM_CLICK, WPARAM(0), LPARAM(0));
+            } else {
+                let cmd_id = if allow { IDYES.0 } else { IDNO.0 };
+                if let Ok(btn) = GetDlgItem(Some(dlg), cmd_id) {
+                    let _ = PostMessageW(Some(btn), BM_CLICK, WPARAM(0), LPARAM(0));
+                } else if allow {
+                    if let Ok(ok_btn) = GetDlgItem(Some(dlg), IDOK.0) {
+                        let _ = PostMessageW(Some(ok_btn), BM_CLICK, WPARAM(0), LPARAM(0));
+                    } else {
+                        let _ = PostMessageW(
+                            Some(dlg),
+                            WM_COMMAND,
+                            WPARAM(IDYES.0 as usize),
+                            LPARAM(0),
+                        );
+                    }
+                } else {
+                    let _ = PostMessageW(
+                        Some(dlg),
+                        WM_COMMAND,
+                        WPARAM(IDNO.0 as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn hide_legacy_dialog(dlg: HWND) {

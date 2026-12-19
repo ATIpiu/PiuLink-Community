@@ -128,6 +128,7 @@ impl Capture {
     pub(super) fn presentation_time(&mut self, pts: Option<Duration>) -> Option<Instant> {
         let pts = pts?;
         let now = Instant::now();
+        let native = self.native_rate();
         let (first, origin) = self.clock.get_or_insert((pts, now));
         if pts < *first {
             *first = pts;
@@ -135,10 +136,18 @@ impl Capture {
             return Some(now);
         }
         let delta = pts - *first;
+        // Native NVENC/AMF timestamps track real capture time (150 ms tolerance),
+        // whereas FFmpeg raw-pipe inputs synthesize fixed-rate PTS that drifts
+        // whenever WGC runs slightly below target FPS (e.g. 58 vs 60 FPS).
+        let max_drift = if native {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_millis(35)
+        };
         if let Some(candidate_origin) = now.checked_sub(delta) {
             if candidate_origin < *origin {
                 *origin = candidate_origin;
-            } else if now.saturating_duration_since(*origin + delta) > Duration::from_millis(150) {
+            } else if now.saturating_duration_since(*origin + delta) > max_drift {
                 // Re-anchor when the upstream source produces fewer frames per second than requested.
                 *origin = candidate_origin;
             }

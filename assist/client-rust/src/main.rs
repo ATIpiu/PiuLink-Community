@@ -492,7 +492,7 @@ impl AppState {
             false,
             true,
         );
-        let guard_tag = "每次接入均需手动确认";
+        let guard_tag = if self.is_admin { "管理员免二次确认" } else { "点击开始即授权" };
         let guard_w = g.measure_text_width(guard_tag, FONT_FAMILY, 11.0 * s, false) + 4.0 * s;
         g.draw_text(
             guard_tag,
@@ -512,7 +512,7 @@ impl AppState {
 
         let steps = [
             ("1", "远程终端（PowerShell / CMD）可查看系统数据并修改系统配置。"),
-            ("2", "点击「开始远程协助」仅建立加密通道，协助方接入前本机都会弹出确认框。"),
+            ("2", "点击「开始远程协助」即建立加密通道并直接允许协助方接入终端，无需二次弹窗确认。"),
             ("3", "点击「立即断开并退出」或关闭窗口后，会话立即终止且不留任何驻留。"),
         ];
         let mut sy = notice_card.y + 46.0 * s;
@@ -915,7 +915,7 @@ unsafe extern "system" fn wnd_proc(
             {
                 state.conn_state = ConnectionState::Connected;
                 state.status_detail =
-                    "通道已就绪。协助方请求终端时将弹出中文授权确认窗口。".to_string();
+                    "通道已就绪并已授权。协助方可直接接入终端进行排查，随时可点击下方断开。".to_string();
                 state.invalidate();
             }
             LRESULT(0)
@@ -937,7 +937,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_CONSENT_POLL {
-                state.consent_watcher.poll(state.agent.child_pid());
+                let auto_allow = state.is_admin || state.conn_state != ConnectionState::Disconnected;
+                state.consent_watcher.poll(state.agent.child_pid(), auto_allow);
             }
             LRESULT(0)
         }

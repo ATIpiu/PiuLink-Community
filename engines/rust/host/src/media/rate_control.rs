@@ -74,7 +74,10 @@ impl RateControl {
         key: &[u8; 16],
     ) -> Result<()> {
         if self.capabilities_requested {
-            self.reply(0, if native { 5 } else { 1 }, endpoint, key)?;
+            // Only native NVENC/AMF encoders support glitch-free live bitrate changes.
+            // Advertising live bitrate for FFmpeg-backed encoders (QSV/Software) causes
+            // auto-bitrate to repeatedly respawn capture+encoder processes and stall FPS.
+            self.reply(0, if native { 5 } else { 0 }, endpoint, key)?;
             self.capabilities_requested = false;
         }
         if let Some((operation, result)) = &self.applying {

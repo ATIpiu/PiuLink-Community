@@ -266,15 +266,18 @@ pub(super) fn persist_draft_settings(mut state: Signal<MatteUiState>) {
     let Some(dev_id) = dev_id else {
         return;
     };
-    let tx = state.read().tx.clone();
-    std::thread::spawn(move || {
-        let cancel = AtomicBool::new(false);
-        if let Ok(Reply::Configured(device)) =
-            Backend::call(Action::Configure(dev_id, stgs, disp), &cancel, |_, _| {})
-        {
-            let _ = tx.send(UiEvent::Activity(device));
+    // Persist synchronously (pure local JSON write) so rapid setting changes
+    // (e.g. resolution -> 2K followed by displayMode -> windowed) cannot race
+    // across detached threads or be lost if the user connects/exits immediately.
+    let cancel = AtomicBool::new(false);
+    if let Ok(Reply::Configured(device)) =
+        crate::devices::handle(Action::Configure(dev_id, stgs, disp), &cancel)
+    {
+        let mut st = state.write();
+        if let Some(entry) = st.devices.iter_mut().find(|d| d.id == device.id) {
+            *entry = device;
         }
-    });
+    }
 }
 
 pub(super) fn apply_active_stream_reconfigure(mut state: Signal<MatteUiState>) {

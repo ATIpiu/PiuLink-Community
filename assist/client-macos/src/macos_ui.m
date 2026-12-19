@@ -283,14 +283,14 @@ static PiuLinkCanvasView *g_canvas = nil;
     [COL_WARN setFill]; [warnDot fill];
     [@"安全与授权说明" drawAtPoint:NSMakePoint(noticeCard.origin.x + 32.0, noticeCard.origin.y + 14.0)
                    withAttributes:@{NSFontAttributeName: PiuFont(13.5, YES), NSForegroundColorAttributeName: COL_TEXT_PRI}];
-    NSString *guardTag = @"每次接入均需手动确认";
+    NSString *guardTag = @"点击开始即授权";
     NSDictionary *guardAttrs = @{NSFontAttributeName: PiuFont(11.0, NO), NSForegroundColorAttributeName: COL_WARN};
     NSSize gSz = [guardTag sizeWithAttributes:guardAttrs];
     [guardTag drawAtPoint:NSMakePoint(noticeCard.origin.x + noticeCard.size.width - 18.0 - gSz.width, noticeCard.origin.y + 16.0) withAttributes:guardAttrs];
 
     NSArray<NSString *> *steps = @[
         @"远程终端（zsh / bash）可查看系统数据并修改系统配置。",
-        @"点击「开始远程协助」仅建立加密通道，协助方接入前本机都会弹出确认框。",
+        @"点击「开始远程协助」即建立加密通道并直接允许协助方接入终端，无需二次弹窗确认。",
         @"点击「立即断开并退出」或关闭窗口后，会话立即终止且不留任何驻留。"
     ];
     CGFloat sy = noticeCard.origin.y + 46.0;
@@ -477,7 +477,7 @@ void piulink_ui_on_connected(uint64_t gen) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_canvas && g_canvas.currentGen == gen && g_canvas.connState == PiuConnConnecting) {
             g_canvas.connState = PiuConnConnected;
-            g_canvas.statusDetail = @"通道已就绪。协助方请求终端时将弹出确认窗口。";
+            g_canvas.statusDetail = @"通道已就绪并已授权。协助方可直接接入终端进行排查，随时可点击下方断开。";
             [g_canvas setNeedsDisplay:YES];
         }
     });
