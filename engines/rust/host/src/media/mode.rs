@@ -80,7 +80,7 @@ impl Mode {
                             let fps_matches = self.fps > 0
                                 && self.fps <= f
                                 && f.saturating_sub(self.fps) <= 1;
-                            w == self.width && (h & !1) == self.height && fps_matches
+                            (w & !1) == self.width && (h & !1) == self.height && fps_matches
                         }
                         _ => false,
                     },
@@ -231,4 +231,20 @@ pub fn encoder_path() -> Result<PathBuf> {
         "missing Windows FFmpeg executable in codecs"
     );
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_launch_accepts_odd_width_and_height_aligned_to_even_announce() {
+        let mode = Mode::from_sdp(super::super::TEST_STEREO_SDP, None, None).unwrap();
+        assert!(mode.check_launch(Some("1280x720x30")).is_ok());
+        assert!(mode.check_launch(Some("1281x720x30")).is_ok());
+        assert!(mode.check_launch(Some("1280x721x30")).is_ok());
+        assert!(mode.check_launch(Some("1281x721x30")).is_ok());
+        assert!(mode.check_launch(Some("1282x720x30")).is_err());
+        assert!(mode.check_launch(Some("1279x720x30")).is_err());
+    }
 }

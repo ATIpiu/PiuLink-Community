@@ -1,9 +1,8 @@
 use std::ffi::c_void;
 
 const RECOVERY_INTERVAL: u32 = 200;
-const MAX_PENDING_MS: i32 = 30;
-const MAX_QUEUED_PACKETS: u32 = 10;
-const MAX_WAIT_POLLS: usize = 100;
+const MAX_PENDING_MS: i32 = 80;
+const MAX_QUEUED_PACKETS: u32 = 16;
 
 // The audio callbacks own recovery state. The window thread supplies its mute
 // setting through a separate atomic without changing the playback state.
@@ -88,15 +87,12 @@ pub unsafe extern "C" fn pl_client_audio_sdl_submit(
     if packet_bytes == 0 {
         return false;
     }
-
-    for _ in 0..MAX_WAIT_POLLS {
-        if (ops.stopped)(device) {
-            return false;
-        }
-        if (ops.queued_bytes)(device) / packet_bytes <= MAX_QUEUED_PACKETS {
-            break;
-        }
-        (ops.delay_ms)(1);
+    if (ops.stopped)(device) {
+        return false;
+    }
+    // Shed excess packets without blocking the receive/decode thread in a spin-wait loop.
+    if (ops.queued_bytes)(device) / packet_bytes > MAX_QUEUED_PACKETS {
+        return true;
     }
     (ops.enqueue)(device, written_bytes);
     true
@@ -115,5 +111,64 @@ mod tests {
         assert!(!pl_client_audio_begin(&mut state, u32::MAX, false).play);
         let sample = pl_client_audio_begin(&mut state, 0, false);
         assert!(sample.play && sample.drop_ended);
+    }
+
+    #[test]
+    fn sdl_submit_tolerates_jitter_and_sheds_without_spin_wait() {
+        use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+
+        static PENDING_MS: AtomicI32 = AtomicI32::new(0);
+        static QUEUED_BYTES: AtomicU32 = AtomicU32::new(0);
+        static DELAY_CALLS: AtomicU32 = AtomicU32::new(0);
+        static ENQUEUE_CALLS: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "C" fn pending_ms() -> i32 {
+            PENDING_MS.load(Ordering::SeqCst)
+        }
+        unsafe extern "C" fn stopped(dev: *mut c_void) -> bool {
+            !dev.is_null()
+        }
+        unsafe extern "C" fn queued_bytes(_: *mut c_void) -> u32 {
+            QUEUED_BYTES.load(Ordering::SeqCst)
+        }
+        unsafe extern "C" fn delay_ms(_: u32) {
+            DELAY_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn enqueue(_: *mut c_void, _: u32) {
+            ENQUEUE_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let ops = SdlAudioOps {
+            pending_ms,
+            stopped,
+            queued_bytes,
+            delay_ms,
+            enqueue,
+        };
+
+        // 50ms pending is within the 80ms jitter-tolerant ceiling -> enqueued.
+        PENDING_MS.store(50, Ordering::SeqCst);
+        QUEUED_BYTES.store(480 * 4, Ordering::SeqCst);
+        DELAY_CALLS.store(0, Ordering::SeqCst);
+        ENQUEUE_CALLS.store(0, Ordering::SeqCst);
+        assert!(unsafe { pl_client_audio_sdl_submit(&ops, std::ptr::null_mut(), 480, 480) });
+        assert_eq!(ENQUEUE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(DELAY_CALLS.load(Ordering::SeqCst), 0);
+
+        // Over-queued SDL buffer sheds immediately without calling delay_ms.
+        QUEUED_BYTES.store(480 * (MAX_QUEUED_PACKETS + 1), Ordering::SeqCst);
+        assert!(unsafe { pl_client_audio_sdl_submit(&ops, std::ptr::null_mut(), 480, 480) });
+        assert_eq!(ENQUEUE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(DELAY_CALLS.load(Ordering::SeqCst), 0);
+
+        // Above 80ms pending drops cleanly.
+        PENDING_MS.store(81, Ordering::SeqCst);
+        QUEUED_BYTES.store(0, Ordering::SeqCst);
+        assert!(unsafe { pl_client_audio_sdl_submit(&ops, std::ptr::null_mut(), 480, 480) });
+        assert_eq!(ENQUEUE_CALLS.load(Ordering::SeqCst), 1);
+
+        // Stopped device returns false.
+        PENDING_MS.store(0, Ordering::SeqCst);
+        assert!(!unsafe { pl_client_audio_sdl_submit(&ops, 1usize as *mut c_void, 480, 480) });
     }
 }

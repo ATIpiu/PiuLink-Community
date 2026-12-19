@@ -7,8 +7,9 @@ const DATA: usize = 4;
 const TOTAL: usize = 6;
 // Limit active and cached shard storage before reserving memory.
 const MAX_SHARD: usize = 4096;
-const MAX_BLOCKS: usize = 32;
+const MAX_BLOCKS: usize = 64;
 const RESYNC_MS: u64 = 1000;
+const OUT_OF_WINDOW_RESYNC: u32 = DATA as u32;
 const READY: i32 = 2;
 const DIRECT: i32 = 4;
 
@@ -24,6 +25,7 @@ struct Block {
     len: usize,
     storage: Vec<u8>,
     missing: [u8; TOTAL],
+    lengths: [u16; DATA],
     headers: [[u8; RTP]; DATA],
     cursor: usize,
     queued_at: u64,
@@ -31,7 +33,36 @@ struct Block {
 }
 impl Block {
     fn shard(&self, i: usize) -> &[u8] {
-        &self.storage[i * self.len..(i + 1) * self.len]
+        let n = usize::from(self.lengths[i]).min(self.len);
+        &self.storage[i * self.len..i * self.len + n]
+    }
+    fn grow(&mut self, new_len: usize) -> bool {
+        if new_len <= self.len {
+            return true;
+        }
+        let new_size = TOTAL * new_len;
+        if self
+            .storage
+            .try_reserve_exact(new_size.saturating_sub(self.storage.len()))
+            .is_err()
+        {
+            return false;
+        }
+        let old_len = self.len;
+        self.storage.resize(new_size, 0);
+        for i in (0..TOTAL).rev() {
+            let old_start = i * old_len;
+            let new_start = i * new_len;
+            if self.missing[i] == 0 {
+                self.storage
+                    .copy_within(old_start..old_start + old_len, new_start);
+                self.storage[new_start + old_len..new_start + new_len].fill(0);
+            } else {
+                self.storage[new_start..new_start + new_len].fill(0);
+            }
+        }
+        self.len = new_len;
+        true
     }
     fn complete(&mut self) -> u32 {
         if self.missing[..DATA].iter().all(|&v| v == 0)
@@ -49,6 +80,11 @@ impl Block {
         let recovered =
             unsafe { pl_audio_recover(shards.as_ptr(), self.missing.as_ptr(), self.len as u32) };
         if recovered > 0 {
+            for i in 0..DATA {
+                if self.missing[i] != 0 {
+                    self.lengths[i] = self.len as u16;
+                }
+            }
             self.missing[..DATA].fill(0);
             recovered as u32
         } else {
@@ -70,6 +106,7 @@ pub struct Queue {
     bypass: bool,
     duration: u32,
     last_admitted: u64,
+    out_of_window: u32,
     direct: u64,
     delivered: u64,
     recovered: u64,
@@ -87,11 +124,19 @@ impl Queue {
             bypass,
             duration: 0,
             last_admitted: 0,
+            out_of_window: 0,
             direct: 0,
             delivered: 0,
             recovered: 0,
             concealed: 0,
         }
+    }
+    fn resync(&mut self) {
+        self.blocks.clear();
+        self.first = None;
+        self.synchronized = false;
+        self.last_late = None;
+        self.out_of_window = 0;
     }
     fn ready(&self) -> bool {
         self.blocks.front().is_some_and(|b| {
@@ -128,11 +173,14 @@ impl Queue {
         let head = self.blocks.front().unwrap();
         let ready = head.h.base.wrapping_add(head.cursor as u16) == self.next
             && (head.discontinuity || head.missing[head.cursor] == 0);
-        if !ready
-            && count > 1
-            && (self.last_late.is_none()
-                || now.saturating_sub(head.queued_at) > u64::from(self.duration) * 4 + 10)
-        {
+        // Always enforce a bounded reorder grace window before abandoning RS(6,4) FEC,
+        // even when no late packet has been observed yet.
+        let grace = if self.last_late.is_none() {
+            (u64::from(self.duration) * 3).clamp(10, 20)
+        } else {
+            u64::from(self.duration) * 4 + 10
+        };
+        if !ready && count > 1 && (now.saturating_sub(head.queued_at) >= grace || count > 4) {
             self.blocks.front_mut().unwrap().discontinuity = true;
         }
     }
@@ -191,16 +239,23 @@ impl Queue {
             return 0;
         }
         if now.saturating_sub(self.last_admitted) >= RESYNC_MS {
-            self.blocks.clear();
-            self.first = None;
-            self.synchronized = false;
-            self.last_late = None;
+            self.resync();
+        }
+        if let Some(first) = self.first {
+            if h.base.wrapping_sub(first) as usize >= DATA * MAX_BLOCKS {
+                self.out_of_window = self.out_of_window.saturating_add(1);
+                if self.out_of_window < OUT_OF_WINDOW_RESYNC {
+                    return 0;
+                }
+                self.resync();
+            }
         }
         let first = match self.first {
             Some(first) => first,
             None => {
                 // A data packet at index zero is already a complete block boundary.
                 self.last_admitted = now;
+                self.out_of_window = 0;
                 if index != 0 {
                     self.next = h.base.wrapping_add(DATA as u16);
                     self.first = Some(self.next);
@@ -240,6 +295,7 @@ impl Queue {
                     len: data.len(),
                     storage,
                     missing: [1; TOTAL],
+                    lengths: [0; DATA],
                     headers: [[0; RTP]; DATA],
                     cursor: 0,
                     queued_at: now,
@@ -248,17 +304,22 @@ impl Queue {
             );
         }
         let block = &mut self.blocks[pos];
-        if block.len != data.len() {
-            return 0;
-        }
         if block.missing[index] == 0 {
             return 0;
         }
+        if data.len() > block.len && !block.grow(data.len()) {
+            return 0;
+        }
         self.last_admitted = now;
+        self.out_of_window = 0;
         let start = index * block.len;
-        block.storage[start..start + block.len].copy_from_slice(data);
+        block.storage[start..start + data.len()].copy_from_slice(data);
+        if data.len() < block.len {
+            block.storage[start + data.len()..start + block.len].fill(0);
+        }
         block.missing[index] = 0;
         if index < DATA {
+            block.lengths[index] = data.len() as u16;
             block.headers[index].copy_from_slice(&packet[..RTP]);
         }
         self.recovered += u64::from(block.complete());
@@ -296,7 +357,11 @@ impl Queue {
         }
         let b = self.blocks.front().unwrap();
         let i = b.cursor;
-        let n = if b.missing[i] == 0 { RTP + b.len } else { 0 };
+        let n = if b.missing[i] == 0 {
+            RTP + usize::from(b.lengths[i]).min(b.len)
+        } else {
+            0
+        };
         let out = alloc((prefix + n).max(1));
         if out.is_null() {
             return out;
@@ -473,7 +538,7 @@ mod tests {
     fn admission_window_wraps_and_resynchronizes_after_silence() {
         let mut q = Queue::new(false);
         q.add(&packets(65528, 0)[1], 5, 0);
-        let beyond_window = packets(124, 1);
+        let beyond_window = packets(252, 1);
         assert_eq!(q.add(&beyond_window[0], 5, 1), 0);
         assert!(q.blocks.is_empty());
 
@@ -545,5 +610,98 @@ mod tests {
         assert_eq!(drained2[1], b12[1]);
         assert_eq!(drained2[4], b16[0]);
         assert_eq!(q.next, 17);
+    }
+
+    #[test]
+    fn cross_block_reordering_preserves_fec_within_grace_window() {
+        let mut q = Queue::new(false);
+        let b0 = packets(0, 0);
+        let b4 = packets(4, 20);
+        assert_eq!(q.add(&b0[0], 5, 0), DIRECT);
+        assert_eq!(q.add(&b0[1], 5, 5), DIRECT);
+        assert_eq!(q.add(&b0[2], 5, 10), DIRECT);
+        // Next block arrives slightly before b0's RS parity shard (within grace window).
+        assert_eq!(q.add(&b4[0], 5, 12), 0);
+        assert_eq!(q.concealed, 0);
+        // Parity shard arrives 2ms later and recovers b0[3] via RS(6,4).
+        assert_eq!(q.add(&b0[4], 5, 14), READY);
+        let drained = drain(&mut q);
+        assert_eq!(drained, vec![b0[3].clone(), b4[0].clone()]);
+        assert_eq!(q.recovered, 1);
+        assert_eq!(q.concealed, 0);
+    }
+
+    #[test]
+    fn gap_between_640ms_and_999ms_does_not_blackout() {
+        let mut q = Queue::new(false);
+        assert_eq!(q.add(&packets(0, 0)[0], 5, 0), DIRECT);
+        // 700ms gap (140 packets at 5ms): previously > 128 packets and < 1000ms RESYNC_MS.
+        let after_gap = packets(140, 700);
+        assert_eq!(q.add(&after_gap[0], 5, 700), READY);
+        let drained = drain(&mut q);
+        assert_eq!(drained.last().unwrap(), &after_gap[0]);
+
+        // Even a jump beyond DATA * MAX_BLOCKS resyncs cleanly after consecutive out-of-window packets.
+        let far = packets(800, 4000);
+        assert_eq!(q.add(&far[0], 5, 720), 0);
+        assert_eq!(q.add(&far[1], 5, 725), 0);
+        assert_eq!(q.add(&far[2], 5, 730), 0);
+        let far_next = packets(804, 4020);
+        assert_eq!(q.add(&far_next[0], 5, 735), DIRECT);
+        assert_eq!(q.next, 805);
+    }
+
+    #[test]
+    fn variable_length_shards_recover_with_zero_padding() {
+        let lengths = [6usize, 10, 8, 12];
+        let max_len = 12usize;
+        let mut padded = [[0u8; 12]; 6];
+        let mut ptrs = [ptr::null_mut(); 6];
+        for i in 0..4 {
+            for j in 0..lengths[i] {
+                padded[i][j] = (0x20 + i * 17 + j) as u8;
+            }
+            ptrs[i] = padded[i].as_mut_ptr();
+        }
+        for i in 4..6 {
+            ptrs[i] = padded[i].as_mut_ptr();
+        }
+        assert_eq!(unsafe { pl_audio_encode(ptrs.as_ptr(), max_len as u32) }, 0);
+
+        let build = |i: usize, payload: &[u8]| -> Vec<u8> {
+            let mut p = vec![0u8; if i < 4 { 12 } else { 24 }];
+            p[0] = 0x80;
+            p[1] = if i < 4 { 97 } else { 127 };
+            p[2..4].copy_from_slice(&(i as u16).to_ne_bytes());
+            if i < 4 {
+                p[4..8].copy_from_slice(&((i as u32) * 5).to_ne_bytes());
+            } else {
+                p[12] = (i - 4) as u8;
+                p[13] = 97;
+                p[14..16].copy_from_slice(&0u16.to_be_bytes());
+                p[16..20].copy_from_slice(&0u32.to_be_bytes());
+            }
+            p.extend_from_slice(payload);
+            p
+        };
+
+        let p0 = build(0, &padded[0][..lengths[0]]);
+        let p1 = build(1, &padded[1][..lengths[1]]);
+        let p3 = build(3, &padded[3][..lengths[3]]);
+        let p4 = build(4, &padded[4][..max_len]);
+
+        let mut q = Queue::new(false);
+        // Feed shorter shards before longer shards and drop shard 2.
+        assert_eq!(q.add(&p0, 5, 0), DIRECT);
+        assert_eq!(q.add(&p1, 5, 5), DIRECT);
+        assert_eq!(q.add(&p3, 5, 10), 0);
+        assert_eq!(q.add(&p4, 5, 15), READY);
+        let drained = drain(&mut q);
+        assert_eq!(drained.len(), 2);
+        // Recovered shard 2 matches zero-padded original bytes; shard 3 keeps exact length.
+        assert_eq!(&drained[0][RTP..RTP + lengths[2]], &padded[2][..lengths[2]]);
+        assert_eq!(&drained[0][RTP + lengths[2]..], &[0u8; 4]);
+        assert_eq!(drained[1], p3);
+        assert_eq!(q.recovered, 1);
     }
 }

@@ -270,7 +270,13 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
     int tuning = (int)PLBitrateMode(NSUserDefaults.standardUserDefaults) - 1;
     int status = pl_client_engine_register_callbacks(&callbacks)
         ? pl_client_engine_start_with_bitrate(&params, tuning) : -1;
-    if (status) PLStopRustSession();
+    if (status) {
+        CONNECTION_LISTENER_CALLBACKS saved = connectionCallbacks;
+        PLStopRustSession();
+        if (saved.connectionTerminated) {
+            saved.connectionTerminated(status);
+        }
+    }
     return status;
 }
 

@@ -76,10 +76,54 @@ fn owned_vdd_lease_active() -> bool {
     base.join("PiuLink").join("owned-vdd-lease.marker").is_file()
 }
 
+fn managed_companion_active_from(
+    exe: Option<&std::path::Path>,
+    profile_local_appdata: Option<&std::ffi::OsStr>,
+    local_appdata: Option<&std::ffi::OsStr>,
+) -> bool {
+    if let Some(exe) = exe {
+        if exe.with_file_name("piulink-device-access.required").is_file() {
+            return true;
+        }
+        // Installed managed suite layout: <install>\engine\piulink-stream-host.exe + <install>\PiuLink.Host.exe
+        if exe
+            .parent()
+            .and_then(|p| p.parent())
+            .is_some_and(|p| p.join("PiuLink.Host.exe").is_file())
+        {
+            return true;
+        }
+    }
+    for root in [profile_local_appdata, local_appdata].into_iter().flatten() {
+        if !root.is_empty()
+            && std::path::PathBuf::from(root)
+                .join("PiuLink")
+                .join("RustHost")
+                .join("display-recovery.json")
+                .is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn managed_companion_active() -> bool {
+    let exe = env::current_exe().ok();
+    managed_companion_active_from(
+        exe.as_deref(),
+        env::var_os("PIULINK_PROFILE_LOCALAPPDATA").as_deref(),
+        env::var_os("LOCALAPPDATA").as_deref(),
+    )
+}
+
 pub(crate) fn release_leased_owned_vdd(owned_vdd: Option<&owned_vdd_client::Client>) {
     let Some(client) = owned_vdd else {
         return;
     };
+    if managed_companion_active() {
+        return;
+    }
     if owned_vdd_lease_active() && display::safe_owned_monitor_detach().unwrap_or(false) {
         let _ = client.request(owned_vdd_client::Action::Disable);
     }
@@ -177,7 +221,11 @@ pub(crate) fn run() -> Result<()> {
     if args.len() == 2 && args[1] == "--recover-worker-state" {
         let graphics = nvprefs::restore_legacy_undo();
         let mouse_keys = stream_mouse_keys::recover();
-        let display_mode = display_modes::recover_pending();
+        let display_mode = if managed_companion_active() {
+            Ok(())
+        } else {
+            display_modes::recover_pending()
+        };
         let audio = audio_route::recover_on_start()
             .and(audio_route::recover_display_context());
         if let Err(ref error) = audio {
@@ -290,8 +338,10 @@ pub(crate) fn run() -> Result<()> {
     if stop_event.as_ref().is_some_and(|stop| stop.system_owned) {
         sessions.enable_teardown_watchdog()?;
     }
-    sessions.recover_display_on_start();
-    if installed {
+    if !gated {
+        sessions.recover_display_on_start();
+    }
+    if installed && !gated {
         release_leased_owned_vdd(owned_vdd.as_ref());
     }
     let audio_recovery = audio_route::recover_while_running()

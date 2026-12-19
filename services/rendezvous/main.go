@@ -214,6 +214,24 @@ func (d *directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		d.rooms[key] = entry{p, now.Add(lease), peer}
 		w.WriteHeader(204)
+	case prefix + "v1/revoke":
+		var req struct {
+			HostID string `json:"hostId"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&req) != nil || !errors.Is(decoder.Decode(new(any)), io.EOF) ||
+			!uuid.MatchString(req.HostID) {
+			w.WriteHeader(400)
+			return
+		}
+		key := roomKey(bearer, req.HostID)
+		now := d.now()
+		d.Lock()
+		delete(d.rooms, key)
+		d.Unlock()
+		punches.revokeRoom(key, now)
+		w.WriteHeader(204)
 	case prefix + "v1/resolve":
 		if r.ContentLength != 0 {
 			w.WriteHeader(400)

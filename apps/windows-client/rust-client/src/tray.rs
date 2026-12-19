@@ -636,6 +636,7 @@ enum ServiceQueryState {
     NotInstalled,
     Stopped,
     RunningOrOther,
+    Unknown,
 }
 
 fn query_rust_stream_service() -> ServiceQueryState {
@@ -657,11 +658,13 @@ fn query_rust_stream_service() -> ServiceQueryState {
                 ServiceQueryState::Stopped
             } else if txt.contains("1060") {
                 ServiceQueryState::NotInstalled
-            } else {
+            } else if o.status.success() {
                 ServiceQueryState::RunningOrOther
+            } else {
+                ServiceQueryState::Unknown
             }
         }
-        Err(_) => ServiceQueryState::NotInstalled,
+        Err(_) => ServiceQueryState::Unknown,
     }
 }
 
@@ -687,7 +690,7 @@ fn stop_host_and_service() -> bool {
             ServiceQueryState::NotInstalled | ServiceQueryState::Stopped => {
                 stopped = true;
             }
-            ServiceQueryState::RunningOrOther => {}
+            ServiceQueryState::RunningOrOther | ServiceQueryState::Unknown => {}
         }
     }
 
@@ -714,7 +717,7 @@ fn stop_host_and_service() -> bool {
                             stopped = true;
                             break;
                         }
-                        ServiceQueryState::RunningOrOther => {}
+                        ServiceQueryState::RunningOrOther | ServiceQueryState::Unknown => {}
                     }
                 }
             }

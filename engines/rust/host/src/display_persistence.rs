@@ -1,18 +1,104 @@
+use anyhow::{Context, Result};
+use serde::Serialize;
 use std::{
-    fs::{File, OpenOptions},
-    io,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfo,
-    GetFileInformationByHandle, SetFileInformationByHandle,
+    GetFileInformationByHandle, MoveFileExW, SetFileInformationByHandle,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 
 const STATE: &str = "display_device.state";
+pub(crate) const MAX_SUPERSEDED_FILES: usize = 10;
+
+pub(crate) fn recovery_dir() -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("missing LocalAppData")?)
+            .join("PiuLink")
+            .join("DisplayRecovery"),
+    )
+}
+
+pub(crate) fn legacy_recovery_dir() -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("missing LocalAppData")?)
+            .join("PiuLink")
+            .join("RustDisplayModeRecovery"),
+    )
+}
+
+pub(crate) fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let dir = path.parent().context("missing recovery directory")?;
+    fs::create_dir_all(dir)?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut staged, value)?;
+    staged.flush()?;
+    staged.as_file().sync_all()?;
+    let staged = staged.into_temp_path();
+    replace_file_write_through(&staged, path)
+}
+
+fn replace_file_write_through(source: &Path, destination: &Path) -> Result<()> {
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let source = wide(source);
+    let destination = wide(destination);
+    if unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error()).context("publishing recovery record");
+    }
+    Ok(())
+}
+
+pub(crate) fn archive_superseded(path: &Path, prefix: &str, max_keep: usize) -> io::Result<()> {
+    let name = format!("{prefix}{}.json", uuid::Uuid::new_v4().simple());
+    fs::rename(path, path.with_file_name(name))?;
+    if let Some(dir) = path.parent() {
+        prune_superseded(dir, prefix, max_keep);
+    }
+    Ok(())
+}
+
+fn prune_superseded(dir: &Path, prefix: &str, max_keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<_> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(prefix) && name.ends_with(".json"))
+        })
+        .map(|entry| {
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            (modified, entry.path())
+        })
+        .collect();
+    if files.len() <= max_keep {
+        return;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in files.into_iter().skip(max_keep) {
+        let _ = fs::remove_file(path);
+    }
+}
 
 // The legacy persistence leaf is a recovery artifact. Move it out of the active
 // location atomically while retaining its bytes for recovery.

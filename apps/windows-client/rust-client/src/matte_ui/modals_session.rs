@@ -741,6 +741,7 @@ pub(super) fn start_send_paths(mut state: Signal<MatteUiState>, target: String, 
         (id, st.tx.clone())
     };
     std::thread::spawn(move || {
+        let mut last_progress = 0.0_f64;
         let res = (|| -> Result<(), String> {
             let resolved = crate::devices::routes::resolve_for_stream(&target, &cancel)?;
             let route = resolved.tunnel;
@@ -750,15 +751,26 @@ pub(super) fn start_send_paths(mut state: Signal<MatteUiState>, target: String, 
                 None => FileSession::open(&resolved.address, tunnel, &cancel)?,
             };
             session.send(&paths, &cancel, |p| {
-                let pct = if p.size == 0 {
-                    100.0
+                let item_ratio = if p.saved {
+                    1.0
+                } else if p.size == 0 {
+                    if p.is_directory { 0.0 } else { 1.0 }
                 } else {
-                    (p.bytes_sent as f64 / p.size as f64) * 100.0
+                    (p.bytes_sent as f64 / p.size as f64).clamp(0.0, 1.0)
                 };
+                let pct = if p.total_files <= 1 {
+                    item_ratio * 100.0
+                } else {
+                    (((p.number.saturating_sub(1)) as f64 + item_ratio) / p.total_files as f64)
+                        * 100.0
+                };
+                last_progress = pct;
                 let phase = if p.saved {
                     "远端已保存"
                 } else if p.is_directory && p.size == 0 {
                     "正在打包目录"
+                } else if p.size > 0 && p.bytes_sent >= p.size {
+                    "等待远端确认"
                 } else {
                     "正在发送"
                 };
@@ -782,7 +794,7 @@ pub(super) fn start_send_paths(mut state: Signal<MatteUiState>, target: String, 
             Err(err) => {
                 let _ = tx.send(UiEvent::FileProgress {
                     id,
-                    progress: 0.0,
+                    progress: last_progress,
                     detail: err,
                     status: TransferStatus::Failed,
                 });

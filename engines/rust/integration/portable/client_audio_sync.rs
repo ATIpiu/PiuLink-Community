@@ -1,3 +1,5 @@
+const MAX_STARTUP_DROP_MS: u64 = 500;
+
 /// Owns AudioStream's startup discard and first-packet resynchronization policy.
 /// Values and event ordering mirror the pinned Moonlight receive loop.
 pub struct AudioStartupSync {
@@ -13,7 +15,7 @@ impl AudioStartupSync {
         let duration = packet_duration_ms.max(1);
         Self {
             packet_duration_ms: duration,
-            packets_to_drop: 500 / u64::from(duration),
+            packets_to_drop: MAX_STARTUP_DROP_MS / u64::from(duration),
             waiting_audio_ms: 0,
             first_receive_time_ms,
             received_peer: false,
@@ -39,9 +41,11 @@ impl AudioStartupSync {
         self.received_peer = true;
         if self.first_receive_time_ms != 0 {
             let elapsed = now_ms.saturating_sub(self.first_receive_time_ms);
+            let max_packets = MAX_STARTUP_DROP_MS / u64::from(self.packet_duration_ms);
             self.packets_to_drop = self
                 .packets_to_drop
-                .saturating_add(elapsed / u64::from(self.packet_duration_ms));
+                .saturating_add(elapsed / u64::from(self.packet_duration_ms))
+                .min(max_packets);
         }
         Some(self.waiting_audio_ms.min(u64::from(u32::MAX)) as u32)
     }
@@ -132,13 +136,24 @@ mod tests {
     }
 
     #[test]
-    fn first_packet_adds_startup_elapsed_to_resync_budget_once() {
+    fn first_packet_adds_startup_elapsed_up_to_500ms_cap_once() {
         let mut sync = AudioStartupSync::new(10, 1_000);
+        for _ in 0..30 {
+            assert!(sync.should_drop(97));
+        }
+        assert_eq!(sync.packets_to_drop, 20);
         sync.timeout(100);
         sync.timeout(100);
         assert_eq!(sync.first_packet(1_250), Some(200));
-        assert_eq!(sync.packets_to_drop, 75);
+        assert_eq!(sync.packets_to_drop, 45);
         assert_eq!(sync.first_packet(1_260), None);
+    }
+
+    #[test]
+    fn first_packet_caps_large_startup_elapsed_at_500ms() {
+        let mut sync = AudioStartupSync::new(5, 1_000);
+        assert_eq!(sync.first_packet(11_000), Some(0));
+        assert_eq!(sync.packets_to_drop, 100);
     }
 
     #[test]

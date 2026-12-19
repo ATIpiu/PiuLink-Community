@@ -10,7 +10,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowPlacementRecord {
     pub hwnd: u64,
@@ -19,6 +19,36 @@ pub struct WindowPlacementRecord {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub tid: u32,
+    #[serde(default)]
+    pub class_name: String,
+    #[serde(default)]
+    pub show_cmd: u32,
+    #[serde(default)]
+    pub flags: u32,
+    #[serde(default)]
+    pub normal_left: i32,
+    #[serde(default)]
+    pub normal_top: i32,
+    #[serde(default)]
+    pub normal_right: i32,
+    #[serde(default)]
+    pub normal_bottom: i32,
+    #[serde(default)]
+    pub monitor_device_path: Option<String>,
+    #[serde(default)]
+    pub monitor_work_left: i32,
+    #[serde(default)]
+    pub monitor_work_top: i32,
+    #[serde(default)]
+    pub monitor_work_right: i32,
+    #[serde(default)]
+    pub monitor_work_bottom: i32,
+    #[serde(default)]
+    pub dpi: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +91,14 @@ pub struct DisplayRecoveryEntry {
     /// hardware `monitor_device_path` (with `windows_name` fallback) before topology mutations.
     #[serde(default)]
     pub monitor_modes: Vec<SavedMonitorMode>,
+    /// Number of consecutive failed `repair_desktop` attempts for this entry.
+    /// After `MAX_FAULT_ATTEMPTS`, the entry is archived to `display-recovery-fault-<session>.json`.
+    #[serde(default)]
+    pub fault_attempts: u32,
 }
+
+pub const MAX_FAULT_ATTEMPTS: u32 = 3;
+pub const MAX_DIAG_LOG_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,6 +139,75 @@ impl DisplayRecoveryJournal {
 
     pub fn path(&self) -> &PathBuf {
         &self.path
+    }
+
+    pub fn lock_path(&self) -> PathBuf {
+        self.path.with_file_name("display-recovery.lock")
+    }
+
+    pub fn acquire_lock(&self) -> std::io::Result<JournalLockGuard> {
+        acquire_journal_lock(&self.lock_path(), 40, std::time::Duration::from_millis(50))
+    }
+
+    pub fn try_acquire_lock(&self) -> std::io::Result<Option<JournalLockGuard>> {
+        match acquire_journal_lock(&self.lock_path(), 1, std::time::Duration::from_millis(0)) {
+            Ok(guard) => Ok(Some(guard)),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn load_pending_unlocked(&self) -> Option<DisplayRecoveryEntry> {
+        let bytes = fs::read(&self.path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn save_unlocked(&self, entry: &DisplayRecoveryEntry) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec_pretty(entry)?;
+        atomic_write(&self.path, &bytes)?;
+        Ok(())
+    }
+
+    fn clear_unlocked(&self) -> Result<()> {
+        if self.path.exists() {
+            fs::remove_file(&self.path)?;
+        }
+        Ok(())
+    }
+
+    /// Updates `super_screen_active` on the current pending journal entry under cross-process lock.
+    pub fn set_super_screen_active(&self, active: bool) -> Result<bool> {
+        let _lock = self.acquire_lock()?;
+        let Some(mut entry) = self.load_pending_unlocked() else {
+            return Ok(false);
+        };
+        if entry.super_screen_active == active {
+            return Ok(true);
+        }
+        entry.super_screen_active = active;
+        self.save_unlocked(&entry)?;
+        self.append_diag_line(&format!(
+            "SET_SUPER_SCREEN_ACTIVE session={} active={active}",
+            entry.session_id
+        ));
+        Ok(true)
+    }
+
+    /// Archives a pending entry to `display-recovery-fault-<session_id>.json` and removes the active file.
+    fn archive_fault_unlocked(&self, entry: &DisplayRecoveryEntry) -> Result<PathBuf> {
+        let archive_path = self
+            .path
+            .with_file_name(format!("display-recovery-fault-{}.json", entry.session_id));
+        if let Some(parent) = archive_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec_pretty(entry)?;
+        atomic_write(&archive_path, &bytes)?;
+        self.clear_unlocked()?;
+        Ok(archive_path)
     }
 
     pub fn begin_session(
@@ -170,14 +276,13 @@ impl DisplayRecoveryJournal {
             primary_monitor_path,
             monitor_scales,
             monitor_modes,
+            fault_attempts: 0,
         };
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let bytes = serde_json::to_vec_pretty(&entry)?;
-        atomic_write(&self.path, &bytes)?;
+        let _lock = self.acquire_lock()?;
+        self.save_unlocked(&entry)?;
         self.append_diag_line(&format!(
-            "BEGIN super_screen={} virtual={} vdd_init={:?} primary={:?} scales={:?} phys={:?}",
+            "BEGIN session={} super_screen={} virtual={} vdd_init={:?} primary={:?} scales={:?} phys={:?}",
+            entry.session_id,
             entry.super_screen_active,
             entry.virtual_display_active,
             entry.vdd_initially_enabled,
@@ -189,15 +294,12 @@ impl DisplayRecoveryJournal {
     }
 
     pub fn load_pending(&self) -> Option<DisplayRecoveryEntry> {
-        let bytes = fs::read(&self.path).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        self.load_pending_unlocked()
     }
 
     pub fn clear(&self) -> Result<()> {
-        if self.path.exists() {
-            fs::remove_file(&self.path)?;
-        }
-        Ok(())
+        let _lock = self.acquire_lock()?;
+        self.clear_unlocked()
     }
 
     pub fn repair_desktop(&self) -> Result<DisplayRepairReport> {
@@ -213,7 +315,8 @@ impl DisplayRecoveryJournal {
             .get_or_init(|| std::sync::Mutex::new(()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = self.load_pending() else {
+        let _file_lock = self.acquire_lock()?;
+        let Some(mut entry) = self.load_pending_unlocked() else {
             return Ok(DisplayRepairReport {
                 had_pending_journal: false,
                 restored_displays: Vec::new(),
@@ -226,8 +329,12 @@ impl DisplayRecoveryJournal {
         };
 
         self.append_diag_line(&format!(
-            "REPAIR_START primary={:?} scales={:?} phys={:?}",
-            entry.primary_monitor_path, entry.monitor_scales, entry.physical_displays,
+            "REPAIR_START session={} attempt={} primary={:?} scales={:?} phys={:?}",
+            entry.session_id,
+            entry.fault_attempts + 1,
+            entry.primary_monitor_path,
+            entry.monitor_scales,
+            entry.physical_displays,
         ));
         let outcome = restore(&entry);
         let restored_windows = outcome.restored_windows;
@@ -237,16 +344,44 @@ impl DisplayRecoveryJournal {
             Vec::new()
         };
         let virtual_display_cleared = outcome.virtual_display_cleared;
+        let mut archived_path: Option<PathBuf> = None;
         if outcome.succeeded {
-            self.clear()?;
+            self.clear_unlocked()?;
+        } else {
+            entry.fault_attempts = entry.fault_attempts.saturating_add(1);
+            if entry.fault_attempts >= MAX_FAULT_ATTEMPTS {
+                match self.archive_fault_unlocked(&entry) {
+                    Ok(path) => {
+                        self.append_diag_line(&format!(
+                            "FAULT_ARCHIVE session={} attempts={} path={}",
+                            entry.session_id,
+                            entry.fault_attempts,
+                            path.display()
+                        ));
+                        archived_path = Some(path);
+                    }
+                    Err(err) => {
+                        self.append_diag_line(&format!(
+                            "FAULT_ARCHIVE_ERROR session={} error={err}",
+                            entry.session_id
+                        ));
+                        let _ = self.save_unlocked(&entry);
+                    }
+                }
+            } else {
+                let _ = self.save_unlocked(&entry);
+            }
         }
         self.append_diag_line(&format!(
-            "REPAIR_DONE succeeded={} physical_restored={} virtual_cleared={} restored_windows={} journal_kept={}",
+            "REPAIR_DONE session={} succeeded={} physical_restored={} virtual_cleared={} restored_windows={} attempts={} journal_kept={} archived={}",
+            entry.session_id,
             outcome.succeeded,
             outcome.physical_restored,
             virtual_display_cleared,
             restored_windows,
-            !outcome.succeeded,
+            entry.fault_attempts,
+            !outcome.succeeded && archived_path.is_none(),
+            archived_path.is_some(),
         ));
 
         let msg = if outcome.succeeded {
@@ -255,6 +390,8 @@ impl DisplayRecoveryJournal {
             } else {
                 "Desktop recovery complete."
             }
+        } else if archived_path.is_some() {
+            "Desktop recovery failed after maximum retries; journal archived for diagnostics."
         } else if outcome.physical_restored || virtual_display_cleared {
             "Desktop recovery partially succeeded; recovery journal retained for retry."
         } else {
@@ -270,11 +407,20 @@ impl DisplayRecoveryJournal {
         })
     }
 
-    fn append_diag_line(&self, line: &str) {
+    pub fn append_diag_line(&self, line: &str) {
         let log_path = self.path.with_file_name("display-recovery.log");
+        if let Some(parent) = log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         if let Ok(meta) = fs::metadata(&log_path) {
-            if meta.len() > 64 * 1024 {
-                let _ = fs::remove_file(&log_path);
+            if meta.len() >= MAX_DIAG_LOG_BYTES {
+                let rotated = self.path.with_file_name("display-recovery.log.1");
+                if fs::rename(&log_path, &rotated).is_err() {
+                    let _ = fs::remove_file(&rotated);
+                    if fs::rename(&log_path, &rotated).is_err() {
+                        let _ = fs::remove_file(&log_path);
+                    }
+                }
             }
         }
         let ts = OffsetDateTime::now_utc()
@@ -289,6 +435,89 @@ impl DisplayRecoveryJournal {
             let _ = writeln!(f, "[{ts}] {line}");
         }
     }
+}
+
+pub struct JournalLockGuard {
+    #[cfg(windows)]
+    _file: fs::File,
+    #[cfg(not(windows))]
+    path: PathBuf,
+}
+
+#[cfg(not(windows))]
+impl Drop for JournalLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_journal_lock(
+    lock_path: &std::path::Path,
+    max_attempts: usize,
+    retry_delay: std::time::Duration,
+) -> std::io::Result<JournalLockGuard> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(lock_path)
+            {
+                Ok(file) => return Ok(JournalLockGuard { _file: file }),
+                Err(err) if matches!(err.raw_os_error(), Some(32) | Some(33)) => {
+                    if attempt + 1 >= attempts {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "display-recovery.lock is held by another process",
+                        ));
+                    }
+                    if !retry_delay.is_zero() {
+                        std::thread::sleep(retry_delay);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(lock_path)
+            {
+                Ok(_) => {
+                    return Ok(JournalLockGuard {
+                        path: lock_path.to_path_buf(),
+                    })
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if attempt + 1 >= attempts {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "display-recovery.lock is held by another process",
+                        ));
+                    }
+                    if !retry_delay.is_zero() {
+                        std::thread::sleep(retry_delay);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "display-recovery.lock is held by another process",
+    ))
 }
 
 #[cfg(test)]
@@ -355,6 +584,7 @@ mod tests {
                     top: 20,
                     right: 810,
                     bottom: 620,
+                    ..Default::default()
                 }],
                 Some(false),
                 vec![(r"\\.\DISPLAY1".to_string(), 150)],
@@ -483,6 +713,7 @@ mod tests {
                 top: 0,
                 right: 800,
                 bottom: 600,
+                ..Default::default()
             },
             WindowPlacementRecord {
                 hwnd: 2,
@@ -491,6 +722,7 @@ mod tests {
                 top: 100,
                 right: 900,
                 bottom: 700,
+                ..Default::default()
             },
         ];
         journal
@@ -551,6 +783,113 @@ mod tests {
         assert_eq!(ok.restored_windows, 0);
         assert!(ok.virtual_display_cleared);
         assert!(journal.load_pending().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_process_lock_blocks_concurrent_acquire_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-lock-recovery-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = DisplayRecoveryJournal::new(dir.join("display-recovery.json"));
+
+        {
+            let guard = journal.try_acquire_lock().unwrap();
+            assert!(guard.is_some(), "initial lock acquire should succeed");
+            let second = journal.try_acquire_lock().unwrap();
+            assert!(second.is_none(), "second lock acquire while held must return None");
+        }
+
+        let after_drop = journal.try_acquire_lock().unwrap();
+        assert!(after_drop.is_some(), "lock must be acquirable again after drop");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_desktop_archives_fault_journal_after_max_attempts() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-fault-archive-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("display-recovery.json");
+        let journal = DisplayRecoveryJournal::new(path);
+
+        let entry = journal
+            .begin_session_with_details(
+                vec![r"\\.\DISPLAY1".to_string()],
+                true,
+                vec![],
+                Some(false),
+                vec![],
+                true,
+            )
+            .unwrap();
+
+        let fail_outcome = crate::display_topology::JournalRestoreOutcome {
+            restored_windows: 0,
+            physical_restored: false,
+            virtual_display_cleared: false,
+            succeeded: false,
+        };
+
+        for expected_attempt in 1..MAX_FAULT_ATTEMPTS {
+            let report = journal.repair_desktop_with(|_| fail_outcome).unwrap();
+            assert!(!report.succeeded);
+            let pending = journal
+                .load_pending()
+                .expect("journal should remain pending before max attempts");
+            assert_eq!(pending.fault_attempts, expected_attempt);
+        }
+
+        let final_report = journal.repair_desktop_with(|_| fail_outcome).unwrap();
+        assert!(!final_report.succeeded);
+        assert!(journal.load_pending().is_none(), "journal must be archived after max attempts");
+        let archive_path = dir.join(format!("display-recovery-fault-{}.json", entry.session_id));
+        assert!(archive_path.exists(), "fault archive file must exist");
+        let archived: DisplayRecoveryEntry =
+            serde_json::from_slice(&fs::read(&archive_path).unwrap()).unwrap();
+        assert_eq!(archived.fault_attempts, MAX_FAULT_ATTEMPTS);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diag_log_rotates_to_dot_one_and_set_super_screen_active_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-diag-rotate-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("display-recovery.json");
+        let journal = DisplayRecoveryJournal::new(path);
+
+        let log_path = dir.join("display-recovery.log");
+        fs::write(&log_path, vec![b'x'; (MAX_DIAG_LOG_BYTES as usize) + 16]).unwrap();
+        journal.append_diag_line("ROTATED_MARKER");
+        let rotated = dir.join("display-recovery.log.1");
+        assert!(rotated.exists(), "oversized log must rotate to .1");
+        assert!(fs::read_to_string(&log_path)
+            .unwrap()
+            .contains("ROTATED_MARKER"));
+
+        journal
+            .begin_session_with_details(
+                vec![r"\\.\DISPLAY1".to_string()],
+                true,
+                vec![],
+                Some(false),
+                vec![],
+                true,
+            )
+            .unwrap();
+        assert!(journal.load_pending().unwrap().super_screen_active);
+        assert!(journal.set_super_screen_active(false).unwrap());
+        assert!(!journal.load_pending().unwrap().super_screen_active);
 
         let _ = fs::remove_dir_all(&dir);
     }

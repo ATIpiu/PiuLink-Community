@@ -1,11 +1,22 @@
 use std::ffi::c_void;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 const BAD_ARG: i32 = -1;
 const INTERNAL_ERROR: i32 = -3;
+const OPUS_SET_BITRATE: i32 = 4002;
+const OPUS_SET_VBR: i32 = 4006;
+const OPUS_SET_INBAND_FEC: i32 = 4012;
+const OPUS_SET_PACKET_LOSS_PERC: i32 = 4014;
+const DEFAULT_PACKET_LOSS_PERC: i32 = 10;
 // Moonlight reads at most 1400 bytes per audio datagram; reserve 24 bytes for
 // the FEC repair header and mandatory PKCS#7 block padding on encrypted shards.
 const MAX_OPUS_BYTES: usize = (1400 - 24) / 16 * 16 - 1;
+
+fn pace_delay(elapsed: Duration, frame_dur: Duration) -> Duration {
+    let min_gap = (frame_dur / 4).clamp(Duration::from_micros(500), Duration::from_millis(2));
+    min_gap.saturating_sub(elapsed)
+}
 #[repr(C)]
 pub struct Format {
     pub rate: i32,
@@ -82,12 +93,22 @@ pub extern "C" fn pl_opus_encode_stream(
         handle,
         release: ops.destroy,
     };
-    for (request, value) in [(4002, bitrate), (4006, 0)] {
+    for (request, value) in [(OPUS_SET_BITRATE, bitrate), (OPUS_SET_VBR, 0)] {
         let status = (ops.configure)(codec.handle, request, value);
         if status != 0 {
             return status;
         }
     }
+    // Best-effort Opus in-band FEC: ignore unsupported backends/modes.
+    if (ops.configure)(codec.handle, OPUS_SET_INBAND_FEC, 1) == 0 {
+        let _ = (ops.configure)(codec.handle, OPUS_SET_PACKET_LOSS_PERC, DEFAULT_PACKET_LOSS_PERC);
+    }
+    let frame_dur = Duration::from_nanos(
+        (fmt.samples as u64)
+            .saturating_mul(1_000_000_000)
+            / (fmt.rate as u64).max(1),
+    );
+    let mut last_send: Option<Instant> = None;
     let mut packet = [0u8; MAX_OPUS_BYTES];
     loop {
         let mut data = ptr::null();
@@ -112,10 +133,17 @@ pub extern "C" fn pl_opus_encode_stream(
         if n as usize > packet.len() {
             return INTERNAL_ERROR;
         }
+        if let Some(prev) = last_send {
+            let delay = pace_delay(prev.elapsed(), frame_dur);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+        }
         let status = (ops.send)(ctx, packet.as_ptr(), n);
         if status != 0 {
             return status;
         }
+        last_send = Some(Instant::now());
     }
 }
 
@@ -279,5 +307,66 @@ mod tests {
         let mut cap = Capture { configured_bitrate: 0, max_packet_cap: 0, calls: 0 };
         assert_eq!(pl_opus_encode_stream(&fmt, 4_096_000, &ops, (&mut cap as *mut Capture).cast()), 0);
         assert_eq!(cap.max_packet_cap as usize, MAX_OPUS_BYTES);
+    }
+
+    #[test]
+    fn enables_inband_fec_best_effort_and_computes_burst_pace_delay() {
+        assert_eq!(
+            pace_delay(Duration::ZERO, Duration::from_millis(5)),
+            Duration::from_micros(1250)
+        );
+        assert_eq!(
+            pace_delay(Duration::from_millis(5), Duration::from_millis(5)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            pace_delay(Duration::ZERO, Duration::from_millis(20)),
+            Duration::from_millis(2)
+        );
+
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SAW_INBAND_FEC: AtomicBool = AtomicBool::new(false);
+
+        extern "C" fn create(_: &Format, _: i32, err: &mut i32) -> *mut c_void {
+            *err = 0;
+            1usize as *mut c_void
+        }
+        extern "C" fn configure(_: *mut c_void, req: i32, val: i32) -> i32 {
+            if req == OPUS_SET_INBAND_FEC {
+                assert_eq!(val, 1);
+                SAW_INBAND_FEC.store(true, Ordering::SeqCst);
+                return -5; // OPUS_UNIMPLEMENTED: must not fail stream setup
+            }
+            0
+        }
+        extern "C" fn destroy(_: *mut c_void) {}
+        extern "C" fn read(_: *mut c_void, _: &mut *const f32, _: &mut usize) -> i32 {
+            0
+        }
+        extern "C" fn encode(_: *mut c_void, _: *const f32, _: i32, _: *mut u8, _: i32) -> i32 {
+            0
+        }
+        extern "C" fn send(_: *mut c_void, _: *const u8, _: i32) -> i32 {
+            0
+        }
+        let fmt = Format {
+            rate: 48000,
+            channels: 2,
+            streams: 1,
+            coupled: 1,
+            samples: 240,
+            mapping: [0, 1, 0, 0, 0, 0, 0, 0],
+        };
+        let ops = EncoderOps {
+            create,
+            configure,
+            destroy,
+            read,
+            encode,
+            send,
+        };
+        SAW_INBAND_FEC.store(false, Ordering::SeqCst);
+        assert_eq!(pl_opus_encode_stream(&fmt, 128_000, &ops, ptr::null_mut()), 0);
+        assert!(SAW_INBAND_FEC.load(Ordering::SeqCst));
     }
 }

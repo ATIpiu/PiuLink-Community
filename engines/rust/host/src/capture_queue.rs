@@ -34,6 +34,8 @@ impl Dropped {
 
 struct Queue {
     frames: VecDeque<EncodedFrame>,
+    retained_key: Option<EncodedFrame>,
+    retain_key: bool,
     dropped: Dropped,
     waiting_for_key: bool,
     request_key: bool,
@@ -66,6 +68,8 @@ pub(crate) fn channel(capacity: usize) -> (Producer, Receiver) {
         capacity,
         queue: Mutex::new(Queue {
             frames: VecDeque::with_capacity(capacity),
+            retained_key: None,
+            retain_key: false,
             dropped: Dropped::default(),
             waiting_for_key: true,
             request_key: false,
@@ -86,7 +90,19 @@ impl Producer {
         if queue.frames.len() == self.0.capacity || frame.skipped_before != 0 {
             // A discarded access unit may be referenced by any later interframe.
             while let Some(stale) = queue.frames.pop_front() {
-                queue.dropped.add(stale);
+                if queue.retain_key && stale.key {
+                    queue.dropped.frames = queue
+                        .dropped
+                        .frames
+                        .saturating_add(stale.skipped_before)
+                        .saturating_add(1);
+                    queue.dropped.rate_ack = stale.rate_ack.or(queue.dropped.rate_ack);
+                    queue.dropped.target_update =
+                        stale.target_update.or(queue.dropped.target_update);
+                    queue.retained_key = Some(stale);
+                } else {
+                    queue.dropped.add(stale);
+                }
             }
             if !queue.waiting_for_key || frame.skipped_before != 0 {
                 queue.request_key = true;
@@ -101,6 +117,9 @@ impl Producer {
             return true;
         }
         std::mem::take(&mut queue.dropped).apply(&mut frame);
+        if frame.key {
+            queue.retained_key = None;
+        }
         queue.waiting_for_key = false;
         queue.request_key = false;
         queue.frames.push_back(frame);
@@ -136,6 +155,21 @@ impl Receiver {
 
     pub(crate) fn take_keyframe_request(&self) -> bool {
         std::mem::take(&mut self.0.queue.lock().unwrap().request_key)
+    }
+
+    pub(crate) fn set_retain_keyframe(&self, retain: bool) {
+        let mut queue = self.0.queue.lock().unwrap();
+        queue.retain_key = retain;
+        if !retain {
+            queue.retained_key = None;
+        }
+    }
+
+    pub(crate) fn take_retained_keyframe(&self) -> Option<EncodedFrame> {
+        let mut queue = self.0.queue.lock().unwrap();
+        let key = queue.retained_key.take()?;
+        queue.request_key = false;
+        Some(key)
     }
 }
 
@@ -249,5 +283,20 @@ mod tests {
         let (producer, consumer) = channel(3);
         drop(consumer);
         assert!(!producer.push(frame(0, true)));
+    }
+
+    #[test]
+    fn retain_keyframe_preserves_latest_unread_keyframe_across_overflow() {
+        let (producer, consumer) = channel(2);
+        consumer.set_retain_keyframe(true);
+        producer.push(frame(0, true));
+        producer.push(frame(1, false));
+        producer.push(frame(2, false));
+        assert!(matches!(consumer.try_recv(), Err(TryRecvError::Empty)));
+        let retained = consumer.take_retained_keyframe().expect("retained keyframe");
+        assert!(retained.key);
+        assert_eq!(retained.native_index, Some(0));
+        assert!(!consumer.take_keyframe_request());
+        assert!(consumer.take_retained_keyframe().is_none());
     }
 }

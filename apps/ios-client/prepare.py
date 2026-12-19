@@ -130,7 +130,7 @@ def main():
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m", "PLHostDevices.h", "PLHostDevices.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m",
                      "PLPictureInPicture.h", "PLPreparedResume.h", "PLSendFile.h", "PLMatteWebHome.h", "PLMatteWebActions.inc",
-                     "PrivacyInfo.xcprivacy"):
+                     "PLRightDock.h", "PLRightDock.m", "PLVirtualWasd.h", "PLVirtualWasd.m", "PrivacyInfo.xcprivacy"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
         for asset in ("PLHostCover.imageset", "PLRailMark.imageset"):
             shutil.copytree(sources / asset, checkout / "Limelight/Images.xcassets" / asset)
@@ -155,7 +155,9 @@ def main():
                    line.replace("PLUpdate.m", "PLMobileBridge.m").replace("504C55504454", "504C4D4F424C"),
                    line.replace("PLUpdate.m", "PLStreamEngine.m").replace("504C55504454", "504C5354524D"),
                    line.replace("PLUpdate.m", "PLHostDevices.m").replace("504C55504454", "504C48444556"),
-                   line.replace("PLUpdate.m", "PLInviteScanner.m").replace("504C55504454", "504C51525343")]
+                   line.replace("PLUpdate.m", "PLInviteScanner.m").replace("504C55504454", "504C51525343"),
+                   line.replace("PLUpdate.m", "PLRightDock.m").replace("504C55504454", "504C5244434B"),
+                   line.replace("PLUpdate.m", "PLVirtualWasd.m").replace("504C55504454", "504C56574153")]
                   if "PLUpdate.m" in line else [line])]
         # Set the iOS build number in the editable project as well as CI.
         project_text = "".join(lines)
@@ -259,6 +261,230 @@ def main():
         apply_patch("apple-audit-fixes")
         apply_patch("stream-connecting-matte")
         apply_patch("plan1-landscape-screen-off")
+        stream_vc = checkout / "Limelight/ViewControllers/StreamFrameViewController.m"
+        vc_text = stream_vc.read_text(encoding="utf-8")
+        if "PLRightDock.h" not in vc_text:
+            imports = '#import "PLRightDock.h"\n#import "PLVirtualWasd.h"\n'
+            if "PLStreamEngine.h" not in vc_text:
+                imports += '#import "PLStreamEngine.h"\n'
+            vc_text = imports + vc_text
+            ivar_anchor = "    UIButton *_streamMenuHandle;"
+            if ivar_anchor not in vc_text:
+                raise ValueError("Missing _streamMenuHandle ivar anchor for PLRightDockView")
+            vc_text = vc_text.replace(
+                ivar_anchor,
+                ivar_anchor + """
+    PLRightDockView *_rightDockView;
+    PLVirtualWasdView *_virtualWasdView;
+    UIView *_gameLookOverlay;
+    UIPanGestureRecognizer *_gameLookPan;
+    BOOL _gameLookActive;
+    CGFloat _gameLookAccumX;
+    CGFloat _gameLookAccumY;""",
+                1,
+            )
+            install_anchor = "    [self.view addSubview:_streamMenuHandle];"
+            if install_anchor not in vc_text:
+                raise ValueError("Missing _streamMenuHandle subview anchor for PLRightDockView")
+            vc_text = vc_text.replace(
+                install_anchor,
+                install_anchor + """
+
+    _gameLookOverlay = [[UIView alloc] initWithFrame:self.view.bounds];
+    _gameLookOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _gameLookOverlay.backgroundColor = UIColor.clearColor;
+    _gameLookOverlay.multipleTouchEnabled = YES;
+    _gameLookOverlay.hidden = YES;
+    _gameLookOverlay.accessibilityLabel = @"Game Look Area";
+    _gameLookPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleGameLookPan:)];
+    _gameLookPan.minimumNumberOfTouches = 1;
+    _gameLookPan.maximumNumberOfTouches = 1;
+    [_gameLookOverlay addGestureRecognizer:_gameLookPan];
+    [self.view insertSubview:_gameLookOverlay belowSubview:_streamMenuHandle];
+
+    _virtualWasdView = [[PLVirtualWasdView alloc] initWithFrame:self.view.bounds];
+    _virtualWasdView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _virtualWasdView.hidden = YES;
+    _virtualWasdView.onKeyEvent = ^(short vkCode, BOOL pressed) {
+        PLSendKeyboardEvent(vkCode, pressed ? KEY_ACTION_DOWN : KEY_ACTION_UP, 0);
+    };
+    __weak typeof(self) weakWasdSelf = self;
+    _virtualWasdView.onEditFinished = ^{
+        [weakWasdSelf->_rightDockView setAction:@"edit_wasd" active:NO];
+        [weakWasdSelf->_rightDockView setAction:@"virtual_wasd" active:weakWasdSelf->_virtualWasdView.config.visible];
+    };
+    [self.view insertSubview:_virtualWasdView belowSubview:_streamMenuHandle];
+
+    _rightDockView = [[PLRightDockView alloc] initWithFrame:CGRectZero];
+    _rightDockView.hidden = YES;
+    __weak typeof(self) weakDockSelf = self;
+    _rightDockView.onAction = ^(PLRightDockItem *item) {
+        [weakDockSelf executeRightDockItem:item];
+    };
+    _rightDockView.onEditRequested = ^{
+        [weakDockSelf openRightDockEditor];
+    };
+    [self.view addSubview:_rightDockView];
+    [_rightDockView setAction:@"virtual_wasd" active:_virtualWasdView.config.visible];""",
+                1,
+            )
+            constraint_anchor = "        [_streamMenuHandle.heightAnchor constraintEqualToConstant:80],"
+            if constraint_anchor not in vc_text:
+                raise ValueError("Missing _streamMenuHandle constraint anchor for PLRightDockView")
+            vc_text = vc_text.replace(
+                constraint_anchor,
+                constraint_anchor + """
+        [_rightDockView.rightAnchor constraintEqualToAnchor:safe.rightAnchor constant:-4],
+        [_rightDockView.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],""",
+                1,
+            )
+            # Keep visibility synced with _streamMenuHandle
+            vc_text = vc_text.replace(
+                "    _streamMenuHandle.hidden = YES;\n",
+                "    _streamMenuHandle.hidden = YES;\n    _rightDockView.hidden = YES;\n    _gameLookOverlay.hidden = YES;\n    [_virtualWasdView releaseAllKeys];\n    _virtualWasdView.hidden = YES;\n",
+            )
+            vc_text = vc_text.replace(
+                "    _streamMenuHandle.hidden = !_streamMenuReady;",
+                "    _streamMenuHandle.hidden = !_streamMenuReady;\n    _rightDockView.hidden = !_streamMenuReady;\n    _gameLookOverlay.hidden = !_streamMenuReady || !_gameLookActive;\n    _virtualWasdView.hidden = !_streamMenuReady || (!_virtualWasdView.config.visible && !_virtualWasdView.editing);",
+            )
+            vc_text = vc_text.replace(
+                "        strongSelf->_streamMenuHandle.hidden = NO;",
+                "        strongSelf->_streamMenuHandle.hidden = NO;\n        strongSelf->_rightDockView.hidden = NO;\n        strongSelf->_gameLookOverlay.hidden = !strongSelf->_gameLookActive;\n        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);",
+            )
+            helper_anchor = "- (void)openStreamMenu {"
+            if helper_anchor not in vc_text:
+                raise ValueError("Missing openStreamMenu anchor for PLRightDockView")
+            dock_methods = """- (void)sendRightDockChordWithKeyCode:(short)vk modifiers:(char)mods {
+    LiSendKeyboardEvent(vk, KEY_ACTION_DOWN, mods);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LiSendKeyboardEvent(vk, KEY_ACTION_UP, mods);
+    });
+}
+
+- (void)toggleGameLookMode {
+    _gameLookActive = !_gameLookActive;
+    _gameLookAccumX = 0;
+    _gameLookAccumY = 0;
+    _gameLookOverlay.hidden = !_streamMenuReady || !_gameLookActive;
+    [_rightDockView setAction:@"game_look" active:_gameLookActive];
+}
+
+- (void)handleGameLookPan:(UIPanGestureRecognizer *)pan {
+    if (!_gameLookActive) return;
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        _gameLookAccumX = 0;
+        _gameLookAccumY = 0;
+        return;
+    }
+    if (pan.state == UIGestureRecognizerStateChanged) {
+        CGPoint delta = [pan translationInView:_gameLookOverlay];
+        [pan setTranslation:CGPointZero inView:_gameLookOverlay];
+        const CGFloat sensitivity = 1.8;
+        _gameLookAccumX += delta.x * sensitivity;
+        _gameLookAccumY += delta.y * sensitivity;
+        short wholeX = (short)MAX(-32767.0, MIN(32767.0, trunc(_gameLookAccumX)));
+        short wholeY = (short)MAX(-32767.0, MIN(32767.0, trunc(_gameLookAccumY)));
+        if (wholeX != 0 || wholeY != 0) {
+            _gameLookAccumX -= wholeX;
+            _gameLookAccumY -= wholeY;
+            PLSendMouseMoveEvent(wholeX, wholeY);
+        }
+        return;
+    }
+    if (pan.state == UIGestureRecognizerStateEnded ||
+        pan.state == UIGestureRecognizerStateCancelled ||
+        pan.state == UIGestureRecognizerStateFailed) {
+        _gameLookAccumX = 0;
+        _gameLookAccumY = 0;
+    }
+}
+
+- (void)toggleVirtualWasd {
+    if (_virtualWasdView.editing) {
+        [_virtualWasdView setEditing:NO animated:YES];
+        [_rightDockView setAction:@"edit_wasd" active:NO];
+    }
+    BOOL nextVisible = !_virtualWasdView.config.visible;
+    _virtualWasdView.config.visible = nextVisible;
+    [_virtualWasdView.config save];
+    if (!nextVisible) {
+        [_virtualWasdView releaseAllKeys];
+    }
+    [_virtualWasdView applyConfig];
+    _virtualWasdView.hidden = !_streamMenuReady || !nextVisible;
+    [_rightDockView setAction:@"virtual_wasd" active:nextVisible];
+}
+
+- (void)toggleEditVirtualWasd {
+    BOOL nextEditing = !_virtualWasdView.editing;
+    if (nextEditing) {
+        _virtualWasdView.hidden = NO;
+    }
+    [_virtualWasdView setEditing:nextEditing animated:YES];
+    [_rightDockView setAction:@"edit_wasd" active:nextEditing];
+    [_rightDockView setAction:@"virtual_wasd" active:_virtualWasdView.config.visible];
+}
+
+- (void)executeRightDockItem:(PLRightDockItem *)item {
+    if (!item) return;
+    if (item.type == PLRightDockItemTypeShortcut) {
+        char mods = (char)((item.modifiers & 1 ? MODIFIER_SHIFT : 0) |
+                           (item.modifiers & 2 ? MODIFIER_CTRL : 0) |
+                           (item.modifiers & 4 ? MODIFIER_ALT : 0) |
+                           (item.modifiers & 8 ? MODIFIER_META : 0));
+        [self sendRightDockChordWithKeyCode:(short)item.keyCode modifiers:mods];
+        return;
+    }
+    NSString *action = item.action;
+    if ([action isEqualToString:@"keyboard"]) {
+        [_streamView toggleStreamKeyboard];
+    } else if ([action isEqualToString:@"show_desktop"]) {
+        [self sendRightDockChordWithKeyCode:0x44 modifiers:MODIFIER_META];
+    } else if ([action isEqualToString:@"screenshot"]) {
+        [self sendRightDockChordWithKeyCode:0x53 modifiers:(char)(MODIFIER_META | MODIFIER_SHIFT)];
+    } else if ([action isEqualToString:@"print_screen"]) {
+        [self sendRightDockChordWithKeyCode:0x2C modifiers:0];
+    } else if ([action isEqualToString:@"task_view"]) {
+        [self sendRightDockChordWithKeyCode:0x09 modifiers:MODIFIER_META];
+    } else if ([action isEqualToString:@"window_next"]) {
+        [self sendRightDockChordWithKeyCode:0x09 modifiers:MODIFIER_ALT];
+    } else if ([action isEqualToString:@"window_previous"]) {
+        [self sendRightDockChordWithKeyCode:0x09 modifiers:(char)(MODIFIER_ALT | MODIFIER_SHIFT)];
+    } else if ([action isEqualToString:@"close_window"]) {
+        [self sendRightDockChordWithKeyCode:0x73 modifiers:MODIFIER_ALT];
+    } else if ([action isEqualToString:@"task_manager"]) {
+        [self sendRightDockChordWithKeyCode:0x1B modifiers:(char)(MODIFIER_CTRL | MODIFIER_SHIFT)];
+    } else if ([action isEqualToString:@"stats"]) {
+        UISwitch *toggle = [UISwitch new];
+        toggle.on = (_statsUpdateTimer == nil);
+        [self changeStreamMenuStats:toggle];
+    } else if ([action isEqualToString:@"game_look"]) {
+        [self toggleGameLookMode];
+    } else if ([action isEqualToString:@"virtual_wasd"]) {
+        [self toggleVirtualWasd];
+    } else if ([action isEqualToString:@"edit_wasd"]) {
+        [self toggleEditVirtualWasd];
+    } else if ([action isEqualToString:@"menu"]) {
+        [self openStreamMenu];
+    }
+}
+
+- (void)openRightDockEditor {
+    PLRightDockEditorViewController *editor = [[PLRightDockEditorViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    __weak typeof(self) weakSelf = self;
+    editor.onSaved = ^{
+        [weakSelf->_rightDockView reloadButtons];
+        [weakSelf->_rightDockView setAction:@"game_look" active:weakSelf->_gameLookActive];
+        [weakSelf->_rightDockView setAction:@"virtual_wasd" active:weakSelf->_virtualWasdView.config.visible];
+        [weakSelf->_rightDockView setAction:@"edit_wasd" active:weakSelf->_virtualWasdView.editing];
+    };
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:editor];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+"""
+            vc_text = vc_text.replace(helper_anchor, dock_methods + helper_anchor, 1)
+            stream_vc.write_bytes(vc_text.encode("utf-8"))
         if not args.sources_only:
             if sys.platform != "darwin":
                 parser.error("Building the iOS transport requires Xcode. Use --sources-only to inspect the sources.")

@@ -495,7 +495,7 @@ fn playback(
     let foundation = lease.id.is_empty().then(|| microphone::foundation::Session::new(parameters.ri_key, parameters.ri_key_id as u32));
     drop(parameters);
     let startup = session
-        .startup(&mut pipe, cancel)
+        .startup(&mut pipe, cancel, request.on_progress)
         .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.frame", format!("startup_frame: {err}")))?;
     if matches!(startup, StartOutcome::Interrupted) {
         return if request.auto_reconnect {

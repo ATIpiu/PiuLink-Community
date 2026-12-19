@@ -611,6 +611,7 @@ struct UnicodePacer {
 struct UnicodeWorker {
     shared: std::sync::Arc<(std::sync::Mutex<UnicodeQueueState>, std::sync::Condvar)>,
     pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    injection_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -625,8 +626,10 @@ impl UnicodeWorker {
             std::sync::Condvar::new(),
         ));
         let pending = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let injection_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_shared = std::sync::Arc::clone(&shared);
         let worker_pending = std::sync::Arc::clone(&pending);
+        let worker_failed = std::sync::Arc::clone(&injection_failed);
         let handle = std::thread::Builder::new()
             .name("unicode-input".into())
             .spawn(move || {
@@ -670,6 +673,7 @@ impl UnicodeWorker {
                                     send_unicode_single(ch, prefer_scancode, inject)
                                 });
                                 if res.is_err() {
+                                    worker_failed.store(true, std::sync::atomic::Ordering::Release);
                                     break;
                                 }
                                 if chars.peek().is_some() {
@@ -701,26 +705,38 @@ impl UnicodeWorker {
                             }
                         }
                         WorkerTaskKind::Keyboard(stroke) => {
-                            let _ = with_broker_preference(task.prefer_broker, || {
+                            if with_broker_preference(task.prefer_broker, || {
                                 send_keyboard_with(stroke, inject)
-                            });
+                            })
+                            .is_err()
+                            {
+                                worker_failed.store(true, std::sync::atomic::Ordering::Release);
+                            }
                         }
                         WorkerTaskKind::MouseButton { code, released } => {
-                            let _ = with_broker_preference(task.prefer_broker, || {
+                            if with_broker_preference(task.prefer_broker, || {
                                 send_button_with(code, released, inject)
-                            });
+                            })
+                            .is_err()
+                            {
+                                worker_failed.store(true, std::sync::atomic::Ordering::Release);
+                            }
                         }
                         WorkerTaskKind::MouseEvent {
                             event,
                             per_monitor_dpi,
                         } => {
-                            let _ = with_broker_preference(task.prefer_broker, || {
+                            if with_broker_preference(task.prefer_broker, || {
                                 if per_monitor_dpi {
                                     with_per_monitor_dpi(|| send_with(event, inject))
                                 } else {
                                     send_with(event, inject)
                                 }
-                            });
+                            })
+                            .is_err()
+                            {
+                                worker_failed.store(true, std::sync::atomic::Ordering::Release);
+                            }
                         }
                     }
                     worker_pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
@@ -730,6 +746,7 @@ impl UnicodeWorker {
         Some(Self {
             shared,
             pending,
+            injection_failed,
             handle: Some(handle),
         })
     }
@@ -785,6 +802,14 @@ impl UnicodePacer {
         }
     }
 
+    fn take_injection_failed(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| {
+            worker
+                .injection_failed
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        })
+    }
+
     fn enqueue_task(
         &mut self,
         task: WorkerTask,
@@ -827,6 +852,9 @@ impl UnicodePacer {
         ) {
             return Ok(());
         }
+        if self.worker.is_some() {
+            return Err(InputRejected.into());
+        }
         send_keyboard_with(stroke, inject)
     }
 
@@ -846,6 +874,9 @@ impl UnicodePacer {
             inject,
         ) {
             return Ok(());
+        }
+        if self.worker.is_some() {
+            return Err(InputRejected.into());
         }
         send_button_with(code, released, inject)
     }
@@ -869,6 +900,9 @@ impl UnicodePacer {
             inject,
         ) {
             return Ok(());
+        }
+        if self.worker.is_some() {
+            return Err(InputRejected.into());
         }
         if per_monitor_dpi {
             with_per_monitor_dpi(|| send_with(event, inject))
@@ -1041,6 +1075,7 @@ impl SessionInput {
         }
     }
     pub fn poll_keyboard(&mut self) -> Result<()> {
+        self.sync_worker_failures();
         let prefer_broker = self.desktop.is_secure();
         let inject_fn = self.injector();
         let result = with_broker_preference(prefer_broker, || {
@@ -1057,6 +1092,7 @@ impl SessionInput {
         self.input_result(result).map(|_| ())
     }
     pub fn poll_mouse(&mut self) -> Result<bool> {
+        self.sync_worker_failures();
         let prefer_broker = self.desktop.is_secure();
         let inject_fn = self.injector();
         let result = with_broker_preference(prefer_broker, || {
@@ -1163,6 +1199,7 @@ impl SessionInput {
 
     fn deliver_input(&mut self, body: &[u8]) -> Result<bool> {
         self.desktop.probe_if_due();
+        self.sync_worker_failures();
         if self.needs_recovery {
             self.desktop.follow_input();
             let prefer_broker = self.desktop.is_secure();
@@ -1193,8 +1230,31 @@ impl SessionInput {
         self.input_result(result)
     }
 
+    fn enter_recovery(&mut self) {
+        if !self.needs_recovery {
+            self.unicode_pacer.cancel_pending();
+            self.keys.cancel_repeat();
+            self.buttons.cancel_pending();
+            if !self.absolute_position_pending {
+                self.absolute = None;
+            }
+            self.policy.clear_wheel_remainders();
+            if let Some(pointers) = &mut self.pointers {
+                pointers.cancel();
+            }
+            self.needs_recovery = true;
+        }
+    }
+
+    fn sync_worker_failures(&mut self) {
+        if self.unicode_pacer.take_injection_failed() {
+            self.enter_recovery();
+        }
+    }
+
     fn release_held_input(&mut self) -> Result<()> {
         self.unicode_pacer.cancel_pending();
+        let _ = self.unicode_pacer.take_injection_failed();
         self.release_secure_touch()?;
         let inject_fn = self.injector();
         self.keys
@@ -1207,19 +1267,7 @@ impl SessionInput {
         match result {
             Ok(()) => Ok(true),
             Err(error) if error.is::<InputRejected>() => {
-                if !self.needs_recovery {
-                    self.unicode_pacer.cancel_pending();
-                    self.keys.cancel_repeat();
-                    self.buttons.cancel_pending();
-                    if !self.absolute_position_pending {
-                        self.absolute = None;
-                    }
-                    self.policy.clear_wheel_remainders();
-                    if let Some(pointers) = &mut self.pointers {
-                        pointers.cancel();
-                    }
-                    self.needs_recovery = true;
-                }
+                self.enter_recovery();
                 let now = Instant::now();
                 let uipi_blocked = self.probe_uipi_on_non_secure(now);
                 if !uipi_blocked
@@ -1281,7 +1329,17 @@ impl SessionInput {
                 }
             }
             7 => {
-                send_with(mouse(MOUSEEVENTF_MOVE, short(8), short(10), 0), inject_fn)?;
+                let event = mouse(MOUSEEVENTF_MOVE, short(8), short(10), 0);
+                if self.unicode_pacer.has_pending() {
+                    self.unicode_pacer.enqueue_mouse_event(
+                        event,
+                        false,
+                        prefer_broker,
+                        inject_fn,
+                    )?;
+                } else {
+                    send_with(event, inject_fn)?;
+                }
                 self.absolute = None;
                 self.absolute_position_pending = false;
                 self.relative_pointer = true;
@@ -2004,5 +2062,138 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!input.unicode_pacer.has_pending());
+    }
+
+    #[test]
+    fn unicode_worker_injection_error_marks_session_for_recovery() {
+        fn failing_inject(_events: &[INPUT]) -> Result<usize> {
+            Ok(0)
+        }
+
+        let mut input = SessionInput::default();
+        input.policy = policy::Policy::new(policy::Settings {
+            keyboard: true,
+            mouse: true,
+            high_resolution_scrolling: true,
+        });
+        input.test_inject = Some(failing_inject);
+
+        input.input(&unicode_packet("ab")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while input.unicode_pacer.has_pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!input.unicode_pacer.has_pending());
+        input.sync_worker_failures();
+        assert!(input.needs_recovery);
+    }
+
+    #[test]
+    fn unicode_pacer_queue_full_rejects_without_reordering() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SYNC_FALLBACK_HIT: AtomicBool = AtomicBool::new(false);
+        fn stub_inject(events: &[INPUT]) -> Result<usize> {
+            // Only keyboard non-unicode strokes would indicate a synchronous out-of-order fallback.
+            for ev in events {
+                unsafe {
+                    if ev.r#type == INPUT_KEYBOARD
+                        && (ev.Anonymous.ki.dwFlags & KEYEVENTF_UNICODE) == KEYBD_EVENT_FLAGS(0)
+                    {
+                        SYNC_FALLBACK_HIT.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            Ok(events.len())
+        }
+
+        SYNC_FALLBACK_HIT.store(false, Ordering::SeqCst);
+        let mut pacer = UnicodePacer::default();
+        pacer
+            .dispatch("abcdefghijklmnopqrstuvwxyz".as_bytes(), false, false, stub_inject)
+            .unwrap();
+        // Fill the follow-up queue up to MAX_QUEUED_FOLLOWUP_EVENTS.
+        let stroke = key_state::Stroke {
+            code: 0x0D,
+            release: false,
+            synthetic: 0,
+            packet_flags: 0,
+            always_send_scancodes: true,
+        };
+        let mut rejected = false;
+        for _ in 0..=(UnicodePacer::MAX_QUEUED_FOLLOWUP_EVENTS + 4) {
+            if let Err(err) = pacer.enqueue_keyboard(stroke, false, stub_inject) {
+                assert!(err.is::<InputRejected>());
+                rejected = true;
+                break;
+            }
+        }
+        assert!(rejected, "expected InputRejected when worker queue is full");
+        assert!(
+            !SYNC_FALLBACK_HIT.load(Ordering::SeqCst),
+            "queue overflow must not inject synchronously ahead of queued tasks"
+        );
+        pacer.cancel_pending();
+    }
+
+    #[test]
+    fn relative_mouse_move_preserves_order_behind_pending_unicode() {
+        use std::sync::Mutex;
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            Unicode(u16),
+            RelMove(i32, i32),
+        }
+        static CAPTURED: Mutex<Vec<Ev>> = Mutex::new(Vec::new());
+        fn stub_inject(events: &[INPUT]) -> Result<usize> {
+            let mut guard = CAPTURED.lock().unwrap();
+            for ev in events {
+                unsafe {
+                    if ev.r#type == INPUT_KEYBOARD {
+                        let ki = ev.Anonymous.ki;
+                        let release = (ki.dwFlags & KEYEVENTF_KEYUP) != KEYBD_EVENT_FLAGS(0);
+                        if (ki.dwFlags & KEYEVENTF_UNICODE) != KEYBD_EVENT_FLAGS(0) && !release {
+                            guard.push(Ev::Unicode(ki.wScan));
+                        }
+                    } else if ev.r#type == INPUT_MOUSE {
+                        let mi = ev.Anonymous.mi;
+                        guard.push(Ev::RelMove(mi.dx, mi.dy));
+                    }
+                }
+            }
+            Ok(events.len())
+        }
+
+        CAPTURED.lock().unwrap().clear();
+        let mut input = SessionInput::default();
+        input.policy = policy::Policy::new(policy::Settings {
+            keyboard: true,
+            mouse: true,
+            high_resolution_scrolling: true,
+        });
+        input.test_inject = Some(stub_inject);
+
+        input.input(&unicode_packet("abc")).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let mut relative = [0u8; 12];
+        relative[..4].copy_from_slice(&8u32.to_be_bytes());
+        relative[4..8].copy_from_slice(&7u32.to_le_bytes());
+        relative[8..10].copy_from_slice(&12i16.to_be_bytes());
+        relative[10..12].copy_from_slice(&(-7i16).to_be_bytes());
+        input.input(&relative).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while input.unicode_pacer.has_pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!input.unicode_pacer.has_pending());
+        assert_eq!(
+            *CAPTURED.lock().unwrap(),
+            vec![
+                Ev::Unicode('a' as u16),
+                Ev::Unicode('b' as u16),
+                Ev::Unicode('c' as u16),
+                Ev::RelMove(12, -7),
+            ]
+        );
     }
 }

@@ -21,6 +21,10 @@ pub struct DisplayModes(Arc<Reversion>);
 
 #[derive(Default)]
 struct Reversion {
+    // Lock ordering rule: never acquire `ops` while holding `state`.
+    // `state` guards in-memory transitions only; `ops` serializes Win32 CCD /
+    // journal I/O / `feeds.reconfigure` so callers never block on slow OS calls.
+    ops: Mutex<()>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -30,17 +34,48 @@ struct State {
     closed: bool,
     worker_running: bool,
     pending: Option<Pending>,
-    retry: Option<(Instant, ModeRetry)>,
+    retry: Option<PendingRetry>,
     apply: Option<PendingApply>,
 }
 
-#[derive(PartialEq, Eq)]
+struct PendingRetry {
+    deadline: Instant,
+    retry: ModeRetry,
+    hdr: Option<HdrLease>,
+    mode: Option<ModeLease>,
+    topology: Option<TopologyLease>,
+}
+
+impl PendingRetry {
+    fn from_applied(applied: Option<Applied>) -> Self {
+        let (hdr, mode, topology) = applied.map_or((None, None, None), |applied| {
+            (applied.hdr, applied.mode, applied.topology)
+        });
+        Self {
+            deadline: Instant::now(),
+            retry: ModeRetry::default(),
+            hdr,
+            mode,
+            topology,
+        }
+    }
+}
+
+const MAX_APPLY_ATTEMPTS: u32 = 3;
+
+#[derive(Clone, PartialEq, Eq)]
 struct Target {
     output: Option<String>,
     adapter: Option<String>,
     change: Option<ModeChange>,
     hdr: Option<bool>,
     preparation: Option<Preparation>,
+}
+
+impl Target {
+    fn clone_for_retry(&self) -> Self {
+        self.clone()
+    }
 }
 
 struct Applied {
@@ -55,6 +90,7 @@ type AppliedLease = Mutex<Option<Applied>>;
 struct PendingApply {
     target: Target,
     deadline: Instant,
+    attempts: u32,
     owner: ApplyOwner,
 }
 
@@ -242,8 +278,15 @@ impl DisplayModes {
     }
 
     pub fn recover_on_start(&self) {
-        let mut state = self.0.state.lock().unwrap();
-        self.0.restore(&mut state, None);
+        let _ops = self.0.ops.lock().unwrap();
+        if let Err(error) = recover_pending() {
+            eprintln!("Display restoration pending on start: {error:#}");
+            let mut state = self.0.state.lock().unwrap();
+            let mut retry = PendingRetry::from_applied(None);
+            retry.deadline = Instant::now() + RETRY_INTERVAL;
+            state.retry = Some(retry);
+            self.0.start_worker(&mut state);
+        }
     }
 
     pub fn begin(
@@ -257,15 +300,19 @@ impl DisplayModes {
         application: Option<&Arc<ApplicationSession>>,
         stop: &Arc<SessionStop>,
     ) -> Result<Option<StreamDisplayMode>> {
-        let mut state = self.0.state.lock().unwrap();
-        ensure!(!state.closed, "display mode coordinator is closed");
-        state.apply = None;
+        let _ops = self.0.ops.lock().unwrap();
         let application = application.map(Arc::downgrade);
-        let mut pending = state.pending.take();
-        self.0.changed.notify_one();
-        if change.is_none() && hdr.is_none() && preparation.is_none() {
+        let (pending, is_empty_target) = {
+            let mut state = self.0.state.lock().unwrap();
+            ensure!(!state.closed, "display mode coordinator is closed");
+            state.apply = None;
+            let pending = state.pending.take();
+            self.0.changed.notify_one();
+            (pending, change.is_none() && hdr.is_none() && preparation.is_none())
+        };
+        if is_empty_target {
             if let Some(pending) = pending {
-                self.0.restore(&mut state, Some(pending.applied));
+                self.0.restore_locked(Some(pending.applied));
             }
             return Ok(None);
         }
@@ -276,6 +323,7 @@ impl DisplayModes {
             hdr,
             preparation,
         };
+        let mut pending = pending;
         let matching = |pending: &mut Pending| {
             let same_app = match (pending.application.as_ref(), application.as_ref()) {
                 (None, None) => true,
@@ -293,18 +341,26 @@ impl DisplayModes {
         } else {
             // Complete the previous restoration before taking a new baseline.
             if let Some(pending) = pending {
-                self.0.restore(&mut state, Some(pending.applied));
+                self.0.restore_locked(Some(pending.applied));
             }
-            ensure!(state.retry.is_none(), "a previous display restoration is pending");
+            {
+                let state = self.0.state.lock().unwrap();
+                if state.retry.is_some() {
+                    eprintln!("Display preparation deferred: a previous display restoration is still pending");
+                    anyhow::bail!("a previous display restoration is pending");
+                }
+            }
             if let Err(error) = display::validate_current_database() {
                 eprintln!(
                     "Display apply retry scheduled in {} ms: {error:#}",
                     RETRY_INTERVAL.as_millis()
                 );
                 let lease = Arc::new(Mutex::new(None));
+                let mut state = self.0.state.lock().unwrap();
                 state.apply = Some(PendingApply {
                     target,
                     deadline: Instant::now() + RETRY_INTERVAL,
+                    attempts: 0,
                     owner: ApplyOwner::Viewers {
                         lease: Arc::downgrade(&lease),
                         stops: vec![Arc::downgrade(stop)],
@@ -314,7 +370,7 @@ impl DisplayModes {
                 self.0.start_worker(&mut state);
                 lease
             } else {
-                let Some(applied) = self.0.apply(&mut state, target)? else {
+                let Some(applied) = self.0.apply_locked(target)? else {
                     return Ok(None);
                 };
                 Arc::new(Mutex::new(Some(applied)))
@@ -330,14 +386,22 @@ impl DisplayModes {
     }
 
     pub fn close(&self) {
-        let mut state = self.0.state.lock().unwrap();
-        state.closed = true;
-        if let Some(pending) = state.pending.take() {
+        let _ops = self.0.ops.lock().unwrap();
+        let (pending, retry) = {
+            let mut state = self.0.state.lock().unwrap();
+            state.closed = true;
+            state.apply = None;
+            let pending = state.pending.take();
+            let retry = state.retry.take();
+            self.0.changed.notify_one();
+            (pending, retry)
+        };
+        if let Some(pending) = pending {
             restore_once(pending.applied);
         }
-        state.retry = None;
-        state.apply = None;
-        self.0.changed.notify_one();
+        if let Some(mut retry) = retry {
+            let _ = Reversion::attempt(&mut retry);
+        }
     }
 }
 
@@ -349,83 +413,75 @@ impl Drop for DisplayModes {
 
 impl Drop for StreamDisplayMode {
     fn drop(&mut self) {
-        let mut state = self.reversion.state.lock().unwrap();
-        if state.finish_apply_lease(&self.applied, self.application.as_ref(), self.release) {
-            self.reversion.changed.notify_one();
-        }
-        let Some(applied) = self.applied.lock().unwrap().take() else {
-            return;
+        let (closed, applied, hold) = {
+            let mut state = self.reversion.state.lock().unwrap();
+            if state.finish_apply_lease(&self.applied, self.application.as_ref(), self.release) {
+                self.reversion.changed.notify_one();
+            }
+            let Some(applied) = self.applied.lock().unwrap().take() else {
+                return;
+            };
+            let hold = self
+                .release
+                .wait_for_application(application_running(self.application.as_ref()));
+            if state.closed {
+                (true, Some(applied), hold)
+            } else {
+                let unplayed_display = !self.first_frame.load(Ordering::Acquire);
+                if unplayed_display || (!hold && self.release.delay.is_zero()) {
+                    (false, Some(applied), hold)
+                } else {
+                    if hold {
+                        eprintln!("Display mode retained for the running application");
+                    } else {
+                        eprintln!(
+                            "Display mode restoration scheduled in {} ms",
+                            self.release.delay.as_millis(),
+                        );
+                    }
+                    state.pending = Some(Pending {
+                        applied,
+                        application: self.application.take(),
+                        delay: self.release.delay,
+                        deadline: (!hold).then(|| Instant::now() + self.release.delay),
+                    });
+                    self.reversion.start_worker(&mut state);
+                    return;
+                }
+            }
         };
-        let hold = self
-            .release
-            .wait_for_application(application_running(self.application.as_ref()));
-        if state.closed {
-            restore_once(applied);
-            return;
+        let _ = hold;
+        if let Some(applied) = applied {
+            let _ops = self.reversion.ops.lock().unwrap();
+            if closed {
+                restore_once(applied);
+            } else {
+                self.reversion.restore_locked(Some(applied));
+            }
         }
-        let unplayed_display = (applied.hdr.is_some() || applied.topology.is_some())
-            && !self.first_frame.load(Ordering::Acquire);
-        if unplayed_display || (!hold && self.release.delay.is_zero()) {
-            self.reversion.restore(&mut state, Some(applied));
-            return;
-        }
-        if hold {
-            eprintln!("Display mode retained for the running application");
-        } else {
-            eprintln!(
-                "Display mode restoration scheduled in {} ms",
-                self.release.delay.as_millis(),
-            );
-        }
-        state.pending = Some(Pending {
-            applied,
-            application: self.application.take(),
-            delay: self.release.delay,
-            deadline: (!hold).then(|| Instant::now() + self.release.delay),
-        });
-        self.reversion.start_worker(&mut state);
     }
-}
-
-fn restore_applied(applied: Option<Applied>) -> Result<(Option<ModeLease>, Option<TopologyLease>)> {
-    let (hdr, mode, topology) = applied.map_or((None, None, None), |applied| {
-        (applied.hdr, applied.mode, applied.topology)
-    });
-    match hdr {
-        Some(hdr) => hdr.restore()?,
-        None => HdrLease::recover_pending()?,
-    }
-    Ok((mode, topology))
 }
 
 pub(crate) fn recover_pending() -> Result<()> {
-    restore_applied(None)?;
+    HdrLease::recover_pending()?;
     ModeLease::recover_pending()?;
     TopologyLease::recover_pending()
 }
 
 fn restore_once(applied: Applied) {
-    if let Err(error) = restore_applied(Some(applied)).and_then(|(mode, topology)| {
-        mode.map_or_else(ModeLease::recover_pending, ModeLease::restore)?;
-        topology.map_or_else(TopologyLease::recover_pending, TopologyLease::restore)
-    }) {
+    let mut retry = PendingRetry::from_applied(Some(applied));
+    if let Err(error) = Reversion::attempt(&mut retry) {
         eprintln!("Display restoration failed: {error:#}");
     }
 }
 
 impl Reversion {
-    fn apply(self: &Arc<Self>, state: &mut State, target: Target) -> Result<Option<Applied>> {
+    fn apply_locked(self: &Arc<Self>, target: Target) -> Result<Option<Applied>> {
         let topology = match target.preparation {
             Some(choice) => TopologyLease::apply(choice, target.output.as_deref()),
             None => Ok(None),
         };
-        let topology = match topology {
-            Ok(topology) => topology,
-            Err(error) => {
-                self.restore(state, None);
-                return Err(error);
-            }
-        };
+        let topology = topology?;
         let mut applied = Applied { target, topology, mode: None, hdr: None };
         let target = &applied.target;
         let primary = target.preparation == Some(Preparation::Primary);
@@ -439,7 +495,7 @@ impl Reversion {
         applied.mode = match mode {
             Ok(mode) => mode,
             Err(error) => {
-                self.restore(state, Some(applied));
+                self.restore_locked(Some(applied));
                 return Err(error);
             }
         };
@@ -451,29 +507,40 @@ impl Reversion {
         match hdr {
             Ok(hdr) => applied.hdr = hdr,
             Err(error) => {
-                self.restore(state, Some(applied));
+                self.restore_locked(Some(applied));
                 return Err(error);
             }
         }
         Ok((applied.topology.is_some() || applied.mode.is_some() || applied.hdr.is_some()).then_some(applied))
     }
 
-    fn retry_apply(self: &Arc<Self>, state: &mut State, mut pending: PendingApply) {
+    fn retry_apply_locked(self: &Arc<Self>, mut pending: PendingApply) {
         if !pending.owner.permits_write() {
             return;
         }
         if let Err(error) = display::validate_current_database() {
-            eprintln!("Display apply still unavailable: {error:#}");
-            pending.deadline = Instant::now() + RETRY_INTERVAL;
-            state.apply = Some(pending);
+            pending.attempts += 1;
+            if pending.attempts < MAX_APPLY_ATTEMPTS {
+                eprintln!(
+                    "Display apply still unavailable (attempt {}/{MAX_APPLY_ATTEMPTS}): {error:#}",
+                    pending.attempts
+                );
+                pending.deadline = Instant::now() + RETRY_INTERVAL;
+                let mut state = self.state.lock().unwrap();
+                if state.apply.is_none() && !state.closed {
+                    state.apply = Some(pending);
+                }
+            } else {
+                eprintln!("Display apply retry exhausted after {MAX_APPLY_ATTEMPTS} attempts: {error:#}");
+            }
             return;
         }
-        let PendingApply { target, owner, .. } = pending;
+        let PendingApply { target, owner, attempts, .. } = pending;
         let apply = || {
             if !owner.permits_write() {
                 return (Ok(None), false);
             }
-            let result = self.apply(state, target);
+            let result = self.apply_locked(target.clone_for_retry());
             // A failed transaction may briefly have changed Windows before rollback.
             let changed = !matches!(&result, Ok(None));
             (result, changed)
@@ -496,21 +563,45 @@ impl Reversion {
                             eprintln!("Display apply retry completed before capture binding");
                         }
                     } else {
-                        self.restore(state, Some(applied));
+                        self.restore_locked(Some(applied));
                     }
                 }
                 ApplyOwner::Application { application, release_delay } => {
-                    state.pending = Some(Pending {
-                        applied,
-                        application: Some(application),
-                        delay: release_delay,
-                        deadline: None,
-                    });
+                    let mut state = self.state.lock().unwrap();
+                    if !state.closed {
+                        state.pending = Some(Pending {
+                            applied,
+                            application: Some(application),
+                            delay: release_delay,
+                            deadline: None,
+                        });
+                    } else {
+                        drop(state);
+                        restore_once(applied);
+                    }
                     eprintln!("Display apply retry completed for the retained application");
                 }
             },
             Ok(None) => {}
-            Err(error) => eprintln!("Display apply retry failed: {error:#}"),
+            Err(error) => {
+                let next_attempts = attempts + 1;
+                if next_attempts < MAX_APPLY_ATTEMPTS && owner.permits_write() {
+                    eprintln!(
+                        "Display apply retry failed (attempt {next_attempts}/{MAX_APPLY_ATTEMPTS}), rescheduling: {error:#}"
+                    );
+                    let mut state = self.state.lock().unwrap();
+                    if state.apply.is_none() && !state.closed {
+                        state.apply = Some(PendingApply {
+                            target,
+                            deadline: Instant::now() + RETRY_INTERVAL,
+                            attempts: next_attempts,
+                            owner,
+                        });
+                    }
+                } else {
+                    eprintln!("Display apply retry failed after {next_attempts} attempts: {error:#}");
+                }
+            }
         }
     }
 
@@ -535,54 +626,119 @@ impl Reversion {
         self.changed.notify_one();
     }
 
-    fn attempt(mut retry: ModeRetry, applied: Option<Applied>) -> Option<(Instant, ModeRetry)> {
-        match restore_applied(applied).and_then(|(mode, topology)| {
-            if !retry.attempt(mode)? {
+    fn attempt(pending: &mut PendingRetry) -> Result<bool> {
+        if let Some(hdr) = pending.hdr.as_ref() {
+            hdr.restore()?;
+            pending.hdr = None;
+        }
+        if pending.mode.is_some() {
+            if !pending.retry.attempt(&mut pending.mode)? {
                 return Ok(false);
             }
-            topology.map_or_else(TopologyLease::recover_pending, TopologyLease::restore)?;
-            Ok(true)
-        }) {
-            Ok(true) => return None,
-            Ok(false) => {}
-            Err(error) => eprintln!("Display restoration pending: {error:#}"),
         }
-        Some((Instant::now() + RETRY_INTERVAL, retry))
+        if let Some(topology) = pending.topology.as_mut() {
+            topology.restore()?;
+            pending.topology = None;
+        }
+        Ok(true)
     }
 
-    fn restore(self: &Arc<Self>, state: &mut State, applied: Option<Applied>) {
-        state.retry = Self::attempt(ModeRetry::default(), applied);
-        if state.retry.is_some() {
-            self.start_worker(state);
+    fn restore_locked(self: &Arc<Self>, applied: Option<Applied>) {
+        let mut retry = PendingRetry::from_applied(applied);
+        match Self::attempt(&mut retry) {
+            Ok(true) => {}
+            Ok(false) => {
+                retry.deadline = Instant::now() + RETRY_INTERVAL;
+                let mut state = self.state.lock().unwrap();
+                state.retry = Some(retry);
+                self.start_worker(&mut state);
+            }
+            Err(error) => {
+                eprintln!("Display restoration pending: {error:#}");
+                retry.deadline = Instant::now() + RETRY_INTERVAL;
+                let mut state = self.state.lock().unwrap();
+                state.retry = Some(retry);
+                self.start_worker(&mut state);
+            }
         }
     }
 
     fn run(self: Arc<Self>) {
-        let mut state = self.state.lock().unwrap();
         loop {
-            let now = Instant::now();
-            let remaining = if let Some(pending) = state.pending.as_mut() {
-                pending.remaining(now)
-            } else if let Some((deadline, _)) = state.retry.as_ref() {
-                deadline.saturating_duration_since(now)
-            } else if let Some(pending) = state.apply.as_ref() {
-                pending.deadline.saturating_duration_since(now)
-            } else {
-                break;
-            };
-            if remaining.is_zero() {
-                if let Some(pending) = state.pending.take() {
-                    self.restore(&mut state, Some(pending.applied));
-                } else if let Some((_, retry)) = state.retry.take() {
-                    state.retry = Self::attempt(retry, None);
-                } else if let Some(pending) = state.apply.take() {
-                    self.retry_apply(&mut state, pending);
+            enum Work {
+                Restore(Applied),
+                Retry(PendingRetry),
+                Apply(PendingApply),
+                Exit,
+            }
+            let work = {
+                let mut state = self.state.lock().unwrap();
+                loop {
+                    let now = Instant::now();
+                    let remaining = if let Some(pending) = state.pending.as_mut() {
+                        pending.remaining(now)
+                    } else if let Some(retry) = state.retry.as_ref() {
+                        retry.deadline.saturating_duration_since(now)
+                    } else if let Some(pending) = state.apply.as_ref() {
+                        pending.deadline.saturating_duration_since(now)
+                    } else {
+                        state.worker_running = false;
+                        break Work::Exit;
+                    };
+                    if remaining.is_zero() {
+                        if let Some(pending) = state.pending.take() {
+                            break Work::Restore(pending.applied);
+                        } else if let Some(retry) = state.retry.take() {
+                            break Work::Retry(retry);
+                        } else if let Some(pending) = state.apply.take() {
+                            break Work::Apply(pending);
+                        }
+                    } else {
+                        state = self.changed.wait_timeout(state, remaining).unwrap().0;
+                    }
                 }
-            } else {
-                state = self.changed.wait_timeout(state, remaining).unwrap().0;
+            };
+            match work {
+                Work::Exit => break,
+                Work::Restore(applied) => {
+                    let _ops = self.ops.lock().unwrap();
+                    self.restore_locked(Some(applied));
+                }
+                Work::Retry(mut retry) => {
+                    let _ops = self.ops.lock().unwrap();
+                    let pending_result = if retry.hdr.is_none()
+                        && retry.mode.is_none()
+                        && retry.topology.is_none()
+                    {
+                        recover_pending().map(|()| true)
+                    } else {
+                        Self::attempt(&mut retry)
+                    };
+                    match pending_result {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            retry.deadline = Instant::now() + RETRY_INTERVAL;
+                            let mut state = self.state.lock().unwrap();
+                            if !state.closed {
+                                state.retry = Some(retry);
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("Display restoration pending: {error:#}");
+                            retry.deadline = Instant::now() + RETRY_INTERVAL;
+                            let mut state = self.state.lock().unwrap();
+                            if !state.closed {
+                                state.retry = Some(retry);
+                            }
+                        }
+                    }
+                }
+                Work::Apply(pending) => {
+                    let _ops = self.ops.lock().unwrap();
+                    self.retry_apply_locked(pending);
+                }
             }
         }
-        state.worker_running = false;
     }
 }
 
@@ -606,7 +762,7 @@ mod tests {
                 application: Some(owner.clone()), delay, deadline: None,
             }),
             apply: Some(PendingApply {
-                target: target(), deadline: now,
+                target: target(), deadline: now, attempts: 0,
                 owner: ApplyOwner::Application { application: owner.clone(), release_delay: delay },
             }),
             ..Default::default()
@@ -634,6 +790,7 @@ mod tests {
             apply: Some(PendingApply {
                 target: Target { output: None, adapter: None, change: None, hdr: Some(true), preparation: None },
                 deadline: Instant::now(),
+                attempts: 0,
                 owner: ApplyOwner::Viewers {
                     lease: Arc::downgrade(&current),
                     stops: vec![Arc::downgrade(&stop)],
@@ -660,6 +817,7 @@ mod tests {
             apply: Some(PendingApply {
                 target: Target { output: None, adapter: None, change: None, hdr: Some(true), preparation: None },
                 deadline,
+                attempts: 0,
                 owner: ApplyOwner::Viewers {
                     lease: Arc::downgrade(&lease),
                     stops: vec![Arc::downgrade(&stop)],

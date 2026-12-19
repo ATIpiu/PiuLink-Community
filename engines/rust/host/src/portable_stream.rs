@@ -283,7 +283,7 @@ impl PortableStream {
                         && (64..=8192).contains(&o.height)
                         && o.width % 2 == 0
                         && o.height % 2 == 0
-                        && (1..=240).contains(&o.fps)
+                        && (1..=360).contains(&o.fps)
                         && (1..=500_000).contains(&o.bitrate)
                 });
                 if self.offer.is_some() {

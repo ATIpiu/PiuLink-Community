@@ -90,7 +90,9 @@ float3 sample_desktop_sharp(float2 uv) {
         result += desktop.SampleLevel(bilinear, float2(tex_pos12.x, tex_pos3.y), 0).rgb * (w12.x * w3.y);
 
         float total_weight = w12.x + w12.y - w12.x * w12.y;
-        return max(0.0, result / total_weight);
+        float3 sampled = result / total_weight;
+        // Preserve negative scRGB wide-gamut values until encode_rgb converts to BT.2020.
+        return use_pq ? sampled : max(0.0, sampled);
     }
 }
 float luma(Vertex v) : SV_Target {

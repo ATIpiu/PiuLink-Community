@@ -462,6 +462,9 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
         }
         "hosts/remove" => {
             let uuid = body["uuid"].as_str().unwrap_or("");
+            if let Ok(mut tunnels) = state.active_p2p_tunnels.lock() {
+                tunnels.remove(&uuid.to_ascii_lowercase());
+            }
             let mut reg = load_registry(&state.paths)?;
             let removed = reg.remove(uuid).is_some();
             if removed {

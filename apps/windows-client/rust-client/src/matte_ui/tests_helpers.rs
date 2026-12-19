@@ -137,6 +137,7 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
                 detail: "正在发送 1/1".to_string(),
                 progress: 45.0,
                 status: TransferStatus::Sending,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
             TransferItem {
                 id: 2,
@@ -144,6 +145,7 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
                 detail: "远端已确认保存".to_string(),
                 progress: 100.0,
                 status: TransferStatus::Done,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
             TransferItem {
                 id: 3,
@@ -151,6 +153,7 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
                 detail: "连接中断".to_string(),
                 progress: 0.0,
                 status: TransferStatus::Failed,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
         ];
         (s, rx)

@@ -103,6 +103,7 @@ public class NsdManagerDiscoveryAgent extends MdnsDiscoveryAgent {
 
                     LimeLog.info("NSD: Machine appeared: " + nsdServiceInfo.getServiceName());
 
+                    final NsdManager.DiscoveryListener owner = this;
                     NsdManager.ServiceInfoCallback serviceInfoCallback = new NsdManager.ServiceInfoCallback() {
                         @Override
                         public void onServiceInfoCallbackRegistrationFailed(int errorCode) {
@@ -112,6 +113,11 @@ public class NsdManagerDiscoveryAgent extends MdnsDiscoveryAgent {
 
                         @Override
                         public void onServiceUpdated(NsdServiceInfo nsdServiceInfo) {
+                            synchronized (listenerLock) {
+                                if (activeListener != owner) {
+                                    return;
+                                }
+                            }
                             LimeLog.info("NSD: Machine resolved: " + nsdServiceInfo.getServiceName());
                             reportNewComputer(nsdServiceInfo.getServiceName(), nsdServiceInfo.getPort(),
                                     getV4Addrs(nsdServiceInfo.getHostAddresses()),
@@ -127,8 +133,14 @@ public class NsdManagerDiscoveryAgent extends MdnsDiscoveryAgent {
                         }
                     };
 
+                    String serviceName = nsdServiceInfo.getServiceName();
+                    NsdManager.ServiceInfoCallback previousCallback = serviceCallbacks.put(serviceName, serviceInfoCallback);
+                    if (previousCallback != null && nsdManager != null) {
+                        try {
+                            nsdManager.unregisterServiceInfoCallback(previousCallback);
+                        } catch (IllegalArgumentException ignored) {}
+                    }
                     nsdManager.registerServiceInfoCallback(nsdServiceInfo, executor, serviceInfoCallback);
-                    serviceCallbacks.put(nsdServiceInfo.getServiceName(), serviceInfoCallback);
                 }
             }
 
@@ -141,9 +153,12 @@ public class NsdManagerDiscoveryAgent extends MdnsDiscoveryAgent {
                         return;
                     }
 
-                    LimeLog.info("NSD: Machine lost: " + nsdServiceInfo.getServiceName());
+                    String serviceName = nsdServiceInfo.getServiceName();
+                    LimeLog.info("NSD: Machine lost: " + serviceName);
 
-                    NsdManager.ServiceInfoCallback serviceInfoCallback = serviceCallbacks.remove(nsdServiceInfo.getServiceName());
+                    removeComputersByName(serviceName);
+
+                    NsdManager.ServiceInfoCallback serviceInfoCallback = serviceCallbacks.remove(serviceName);
                     if (serviceInfoCallback != null && nsdManager != null) {
                         try {
                             nsdManager.unregisterServiceInfoCallback(serviceInfoCallback);

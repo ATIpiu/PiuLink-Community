@@ -13,24 +13,10 @@ function Invoke-DotNet([string[]]$Arguments) {
 }
 Push-Location $repo
 try {
-    $solution = Join-Path $repo 'PiuLink.sln'
-    $projects = [regex]::Matches([IO.File]::ReadAllText($solution), '"([^"\r\n]+\.csproj)"') |
-        ForEach-Object { [IO.Path]::GetFullPath((Join-Path $repo $_.Groups[1].Value)) }
-    if ($projects.Count -eq 0) { throw 'No maintained projects found in the root solution.' }
-    foreach ($project in $projects) {
-        if (!(Test-Path -LiteralPath $project -PathType Leaf)) { throw "Missing solution project: $project" }
-        if ($project.StartsWith((Join-Path $repo 'archive') + [IO.Path]::DirectorySeparatorChar)) { throw "Archived project in active solution: $project" }
-        $xml = [xml][IO.File]::ReadAllText($project)
-        foreach ($reference in $xml.SelectNodes('//ProjectReference')) {
-            $resolved = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $project) $reference.Include))
-            if (!(Test-Path -LiteralPath $resolved -PathType Leaf)) { throw "Broken project reference in ${project}: $($reference.Include)" }
-            if ($resolved.StartsWith((Join-Path $repo 'archive') + [IO.Path]::DirectorySeparatorChar)) { throw "Active project references archive: $resolved" }
-        }
-    }
-    foreach ($path in @('apps/macos-client/installers/Build-Mac.ps1', 'packages/client-core/tests/PiuLink.Client.Core.Tests', 'docs/README.md')) {
+    foreach ($path in @('apps/macos-client/installers/Build-Mac.ps1', 'apps/windows-host/rust-host/Cargo.toml', 'crates/piulink-host-core/Cargo.toml', 'docs/README.md')) {
         if (!(Test-Path -LiteralPath $path)) { throw "Missing maintained entry: $path" }
     }
-    Write-Output "PASS structure: $($projects.Count) active projects and their project references."
+    Write-Output "PASS structure: pure-Rust workspace entries verified."
     $documents = @(Get-Item -LiteralPath (Join-Path $repo 'README.md')) +
         @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs') -Filter '*.md' -File -Recurse)
     foreach ($document in $documents) {
@@ -47,21 +33,13 @@ try {
     Write-Output "PASS documentation: $($documents.Count) entry/index documents and relative link targets."
     & (Join-Path $PSScriptRoot 'Check-Architecture.ps1') -RepoRoot $repo
     if ($LASTEXITCODE) { throw "Check-Architecture.ps1 failed with exit code $LASTEXITCODE." }
-    if ($Build) { Invoke-DotNet @('build', $solution, '-c', $Configuration) }
+    if ($Build) {
+        & cargo check --manifest-path (Join-Path $repo 'apps/windows-host/rust-host/Cargo.toml')
+        if ($LASTEXITCODE -ne 0) { throw "cargo check failed ($LASTEXITCODE)" }
+    }
     if ($Tests) {
-        $testProjects = @(
-            'packages/client-core/tests/PiuLink.Client.Core.Tests',
-            'apps/windows-host/tests/PiuLink.Host.Core.Tests'
-        )
-        if ($IsWindows) {
-            $testProjects += 'apps/windows-host/tests/PiuLink.Host.Display.Tests'
-            $testProjects += 'apps/windows-host/tests/PiuLink.Host.Instance.Tests'
-        }
-        foreach ($testProject in $testProjects) {
-            $arguments = @('run', '--project', $testProject, '-c', $Configuration)
-            if ($Build) { $arguments += '--no-build' }
-            Invoke-DotNet $arguments
-        }
+        & cargo test --manifest-path (Join-Path $repo 'crates/piulink-host-core/Cargo.toml')
+        if ($LASTEXITCODE -ne 0) { throw "cargo test failed ($LASTEXITCODE)" }
     }
     if ($Android) {
         $androidRoot = Join-Path $repo 'piulink-android'

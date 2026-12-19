@@ -231,12 +231,13 @@ impl Window {
                     }))
                 }
             })();
-            let result =
-                if cancel.load(Ordering::Relaxed) && !matches!(&result, Ok(FileOutcome::Sent)) {
-                    Ok(FileOutcome::Cancelled)
-                } else {
-                    result
-                };
+            let result = if cancel.load(Ordering::Relaxed)
+                && matches!(&result, Err(err) if err == "文件传输已取消。")
+            {
+                Ok(FileOutcome::Cancelled)
+            } else {
+                result
+            };
             post(WorkerMessage::FileFinished(result));
         });
     }

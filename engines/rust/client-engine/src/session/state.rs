@@ -133,7 +133,9 @@ impl AbsolutePointer {
         }
         let span = reference.map(|dimension| i32::from(dimension) - 1);
         let position = match input {
-            AbsolutePointerInput::Position(position) => position.map(i32::from),
+            AbsolutePointerInput::Position(position) => {
+                [0, 1].map(|axis| i32::from(position[axis]).clamp(0, span[axis]))
+            }
             AbsolutePointerInput::Delta(delta) => [0, 1].map(|axis| {
                 let previous = (self.0[axis] * f64::from(span[axis])).round() as i32;
                 (previous + i32::from(delta[axis])).clamp(0, span[axis])

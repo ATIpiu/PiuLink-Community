@@ -297,6 +297,38 @@ fn parse_http_date_unix(value: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
+fn summarize_curl_stderr(stderr: &str) -> String {
+    let preferred = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("curl:"))
+        .or_else(|| stderr.lines().map(str::trim).find(|line| !line.is_empty()));
+    let mut out = preferred.unwrap_or("unknown curl error").to_owned();
+    if out.len() > 240 {
+        out.truncate(237);
+        out.push_str("...");
+    }
+    out
+}
+
+fn failure_backoff_duration(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    let secs = (5u64 << shift).min(60);
+    Duration::from_secs(secs)
+}
+
+fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
+    let deadline = Instant::now() + total;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step = (deadline - now).min(Duration::from_millis(250));
+        thread::sleep(step);
+    }
+}
+
 fn curl_post_json_once(
     url: &str,
     owner: &str,
@@ -336,7 +368,7 @@ fn curl_post_json_once(
     let out = cmd.output().ok()?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        p2p_log(&format!("curl failed ({url}): {}", err.trim()));
+        p2p_log(&format!("curl failed ({url}): {}", summarize_curl_stderr(&err)));
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
@@ -476,6 +508,7 @@ fn run_loop(
     let poll_url = format!("{base}v2/host");
     let mut bypass_cache = DirectBypassCache::from_base_url(&base);
     let mut last_publish = Instant::now() - Duration::from_secs(60);
+    let mut consecutive_failures: u32 = 0;
     let mut active_children: Vec<(Child, Option<ChildStdin>)> = Vec::new();
     let mut seen_offers: Vec<String> = Vec::new();
     p2p_log(&format!(
@@ -528,6 +561,7 @@ fn run_loop(
             break;
         }
         if let Some((200, text, server_now)) = poll_reply {
+            consecutive_failures = 0;
             if let Ok(job) = serde_json::from_str::<DirectoryJob>(&text) {
                 let now = server_now.unwrap_or_else(|| {
                     SystemTime::now()
@@ -606,9 +640,16 @@ fn run_loop(
                 }
             }
         } else if at_capacity {
-            thread::sleep(Duration::from_secs(10));
-        } else if poll_started.elapsed() < Duration::from_secs(2) {
-            thread::sleep(Duration::from_millis(2500));
+            consecutive_failures = 0;
+            sleep_interruptible(&stop, Duration::from_secs(10));
+        } else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            let delay = if poll_started.elapsed() < Duration::from_secs(2) {
+                failure_backoff_duration(consecutive_failures)
+            } else {
+                Duration::from_millis(2500)
+            };
+            sleep_interruptible(&stop, delay);
         }
     }
 
@@ -668,5 +709,24 @@ mod tests {
             consecutive_failures: 0,
         };
         assert_eq!(v6.resolve_override(), Some(("en0".into(), None)));
+    }
+
+    #[test]
+    fn summarizes_multiline_curl_ssl_stderr_to_single_line() {
+        let stderr = "curl: (60) SSL: no alternative certificate subject name matches target hostname 'atipiu.org'\nMore details here: https://curl.se/docs/sslcerts.html\n\ncurl failed to verify the legitimacy of the server";
+        assert_eq!(
+            summarize_curl_stderr(stderr),
+            "curl: (60) SSL: no alternative certificate subject name matches target hostname 'atipiu.org'"
+        );
+    }
+
+    #[test]
+    fn failure_backoff_caps_at_sixty_seconds() {
+        assert_eq!(failure_backoff_duration(1), Duration::from_secs(5));
+        assert_eq!(failure_backoff_duration(2), Duration::from_secs(10));
+        assert_eq!(failure_backoff_duration(3), Duration::from_secs(20));
+        assert_eq!(failure_backoff_duration(4), Duration::from_secs(40));
+        assert_eq!(failure_backoff_duration(5), Duration::from_secs(60));
+        assert_eq!(failure_backoff_duration(9), Duration::from_secs(60));
     }
 }

@@ -112,13 +112,29 @@ pub struct Cursor {
     surface: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
 }
 
+const DEFAULT_HDR_CURSOR_WHITE_SCALE: f32 = 300.0 / 80.0;
+
+fn resolve_white_scale(hdr: bool, sdr_white_scale: Option<f32>) -> f32 {
+    if !hdr {
+        return 1.0;
+    }
+    sdr_white_scale
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .unwrap_or(DEFAULT_HDR_CURSOR_WHITE_SCALE)
+}
+
 impl Cursor {
-    pub fn new(device: &ID3D11Device, rotation: u32, hdr: bool) -> Result<Self> {
+    pub fn new(
+        device: &ID3D11Device,
+        rotation: u32,
+        hdr: bool,
+        sdr_white_scale: Option<f32>,
+    ) -> Result<Self> {
         let mut vertex = None;
         let mut pixel = None;
         let mut constants = None;
         let mut sampler = None;
-        let scale = if hdr { 300f32 / 80. } else { 1. };
+        let scale = resolve_white_scale(hdr, sdr_white_scale);
         let data = [rotation, scale.to_bits(), 0, 0];
         unsafe {
             device.CreateVertexShader(
@@ -362,5 +378,14 @@ mod tests {
             ..Default::default()
         };
         assert!(Shape::decode(&[0, 0, 0, 0x80], &desc).is_err());
+    }
+
+    #[test]
+    fn cursor_white_scale_uses_queried_hdr_level_or_defaults() {
+        assert_eq!(resolve_white_scale(false, Some(2.5)), 1.0);
+        assert_eq!(resolve_white_scale(true, Some(2.5)), 2.5);
+        assert_eq!(resolve_white_scale(true, None), DEFAULT_HDR_CURSOR_WHITE_SCALE);
+        assert_eq!(resolve_white_scale(true, Some(0.0)), DEFAULT_HDR_CURSOR_WHITE_SCALE);
+        assert_eq!(resolve_white_scale(true, Some(f32::NAN)), DEFAULT_HDR_CURSOR_WHITE_SCALE);
     }
 }

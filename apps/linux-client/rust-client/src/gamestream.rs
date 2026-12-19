@@ -431,7 +431,7 @@ pub fn negotiate_stream_launch(
     let surround = (mask << 16) | u32::from(channels);
     let hdr_q = if prefs.hdr_enabled { "&hdrMode=1" } else { "" };
     let prepared_q = prepared_request_id
-        .map(|id| format!("&piulinkprepared={id}"))
+        .map(|id| format!("&piulinkPrepared={id}"))
         .unwrap_or_default();
 
     let path = format!(

@@ -237,3 +237,100 @@ fn file_transfer_tls_server_receives_and_verifies_token() {
     server.stop();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn directory_piudir01_piutree1_roundtrip_and_collision_suffix() {
+    let dir = temp_dir("dir-piutree1");
+    let inbox = dir.join("inbox");
+    fs::create_dir_all(&inbox).unwrap();
+    let mgr = FileTransferManager::new(dir.join("ft.json"), dir.join("staging"));
+    let cfg = mgr.set_inbox_dir(&inbox).unwrap();
+
+    let host_id = HostTlsIdentity::load_or_create(&dir).unwrap();
+    let client_id = HostTlsIdentity::generate().unwrap();
+    let mut auth = DeviceAccessAuthority::open(dir.join("device-access.json")).unwrap();
+    auth.register_device(&client_id.fingerprint_sha256_upper, "Client", true)
+        .unwrap();
+    let authority = Arc::new(Mutex::new(auth));
+
+    let mut server = FileTransferTlsServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        mgr.clone(),
+        authority,
+        &host_id,
+    )
+    .unwrap();
+    let addr = server.local_addr();
+
+    let build_archive = |content: &[u8]| {
+        let mut out = Vec::new();
+        out.extend_from_slice(TRANSFER_ARCHIVE_MAGIC_DIR);
+        // Dir tag = 1
+        let d = b"sub";
+        out.push(1);
+        out.extend_from_slice(&(d.len() as u16).to_be_bytes());
+        out.extend_from_slice(d);
+        // File tag = 2
+        let f = b"sub/hello.txt";
+        out.push(2);
+        out.extend_from_slice(&(f.len() as u16).to_be_bytes());
+        out.extend_from_slice(f);
+        out.extend_from_slice(&(content.len() as u64).to_be_bytes());
+        out.extend_from_slice(content);
+        // End tag = 0
+        out.push(0);
+        out
+    };
+
+    let send_dir = |payload: &[u8], dir_name: &str| {
+        let mut cert_reader = std::io::Cursor::new(client_id.cert_pem.as_bytes());
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let mut key_reader = std::io::Cursor::new(client_id.key_pem.as_bytes());
+        let key = rustls_pemfile::private_key(&mut key_reader).unwrap().unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+                .with_client_auth_cert(certs, key)
+                .unwrap(),
+        );
+        let dev_id = "device-12345678";
+        let server_name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+        let conn = rustls::ClientConnection::new(client_cfg, server_name).unwrap();
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        tls.write_all(TRANSFER_MAGIC_DIR).unwrap();
+        tls.write_all(&(dev_id.len() as u16).to_be_bytes()).unwrap();
+        tls.write_all(&(cfg.token.len() as u16).to_be_bytes()).unwrap();
+        tls.write_all(&(dir_name.len() as u16).to_be_bytes()).unwrap();
+        tls.write_all(&(payload.len() as i64).to_be_bytes()).unwrap();
+        tls.write_all(dev_id.as_bytes()).unwrap();
+        tls.write_all(cfg.token.as_bytes()).unwrap();
+        tls.write_all(dir_name.as_bytes()).unwrap();
+        tls.write_all(payload).unwrap();
+        tls.flush().unwrap();
+        let mut ack = [0u8; 1];
+        tls.read_exact(&mut ack).unwrap();
+        ack[0]
+    };
+
+    let archive1 = build_archive(b"first");
+    assert_eq!(send_dir(&archive1, "folder"), 1);
+    assert_eq!(fs::read(inbox.join("folder").join("sub").join("hello.txt")).unwrap(), b"first");
+
+    let archive2 = build_archive(b"second");
+    assert_eq!(send_dir(&archive2, "folder"), 1);
+    assert_eq!(
+        fs::read(inbox.join("folder (2)").join("sub").join("hello.txt")).unwrap(),
+        b"second"
+    );
+
+    server.stop();
+    let _ = fs::remove_dir_all(&dir);
+}

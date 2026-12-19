@@ -40,8 +40,9 @@ import {
 import { connection } from '@kit.NetworkKit';
 import { common } from '@kit.AbilityKit';
 import { buffer } from '@kit.ArkTS';
+import { fileIo } from '@kit.CoreFileKit';
 import { Logger } from '../common/Logger';
-import { InviteService } from './InviteService';
+import { InviteService, P2pTunnelSession } from './InviteService';
 import { DeviceAccess } from './DeviceAccess';
 
 /**
@@ -314,7 +315,7 @@ export class ComputerManager {
 
       if (existing) {
         this.mergeDiscoveredInfo(existing, discovered);
-        await this.verifyOrPollComputer(existing, discovered.address);
+        await this.verifyOrPollComputer(existing, discovered);
       } else {
         try {
           await this.addComputerInternal(discovered.address, {
@@ -372,13 +373,28 @@ export class ComputerManager {
   /**
    * 尝试通过 mDNS 地址验证电脑在线，失败则回退到全地址轮询
    */
-  private async verifyOrPollComputer(computer: ComputerInfo, address: string): Promise<void> {
+  private async verifyOrPollComputer(computer: ComputerInfo, discovered: DiscoveredComputer): Promise<void> {
+    const address = discovered.address;
     try {
       const nvHttp = NvHttp.fromAddress(address, computer, this.context || undefined);
       const serverInfo = await nvHttp.getServerInfo();
 
       // 网络请求返回时条目可能已被用户删除；成功路径不能把它重新插入。
       if (this.computers.get(computer.uuid) !== computer) {
+        return;
+      }
+      const disposition = classifyServerIdentity(computer.uuid, serverInfo.uniqueId);
+      if (disposition === ServerIdentityDisposition.MISMATCH) {
+        Logger.warn('ComputerManager', `ComputerManager: mDNS 验证发现不同主机 expected=${computer.uuid}, actual=${serverInfo.uniqueId}，改走独立添加`);
+        try {
+          await this.addComputerInternal(address, {
+            discoveredName: discovered.name,
+            httpPort: discovered.port ?? NvHttp.DEFAULT_HTTP_PORT,
+            discoveredIpv6: discovered.ipv6Address
+          });
+        } catch (addErr) {
+          Logger.error('ComputerManager', `ComputerManager: 无法添加不同身份的新主机 ${discovered.name}: ${addErr}`);
+        }
         return;
       }
       const target = this.resolveComputerIdentity(computer, serverInfo.uniqueId, 'mDNS 验证');
@@ -1148,6 +1164,47 @@ export class ComputerManager {
     }
   }
 
+  private startInviteTunnel(inviteLink: string, computer: ComputerInfo): P2pTunnelSession | null {
+    const filesDir = this.context?.filesDir;
+    if (filesDir) {
+      const certPath = `${filesDir}/client_cert.pem`;
+      const keyPath = `${filesDir}/client_key.pem`;
+      try {
+        if (fileIo.accessSync(certPath) && fileIo.accessSync(keyPath)) {
+          const readAll = (path: string): Uint8Array => {
+            const st = fileIo.statSync(path);
+            const buf = new ArrayBuffer(st.size);
+            const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+            try {
+              fileIo.readSync(file.fd, buf);
+            } finally {
+              fileIo.closeSync(file);
+            }
+            return new Uint8Array(buf);
+          };
+          const certPem = readAll(certPath);
+          const keyPem = readAll(keyPath);
+          let pinnedDer: Uint8Array | undefined = undefined;
+          if (computer.serverCert && computer.serverCert.trim().length > 0) {
+            pinnedDer = new Uint8Array(buffer.from(computer.serverCert.trim(), 'base64').buffer);
+          }
+          const pinnedSession = InviteService.startP2pTunnelWithIdentity(
+            inviteLink,
+            certPem,
+            keyPem,
+            pinnedDer
+          );
+          if (pinnedSession) {
+            return pinnedSession;
+          }
+        }
+      } catch (err) {
+        Logger.warn('ComputerManager', `startInviteTunnel with identity failed, falling back: ${(err as Error).message}`);
+      }
+    }
+    return InviteService.startP2pTunnel(inviteLink);
+  }
+
   private async ensureP2pTunnelAddress(computer: ComputerInfo): Promise<string | null> {
     const inviteLink = computer.inviteLink?.trim();
     if (!inviteLink) {
@@ -1164,11 +1221,11 @@ export class ComputerManager {
       InviteService.stopP2pTunnel(existing);
     }
 
-    const session = InviteService.startP2pTunnel(inviteLink);
+    const session = this.startInviteTunnel(inviteLink, computer);
     if (!session || !session.localAddress) {
       return null;
     }
-    this.p2pTunnels.set(computer.uuid, session.handle);
+    this.registerP2pTunnel(computer.uuid, session.handle);
     return session.localAddress;
   }
 
@@ -1499,6 +1556,19 @@ export class ComputerManager {
   }
 
   /**
+   * 重启后台 mDNS 扫描（供用户手动刷新/发现附近电脑使用）。
+   */
+  restartBackgroundScan(): void {
+    if (!this.mdnsDiscovery) {
+      return;
+    }
+    this.mdnsDiscovery.stopDiscovery();
+    this.mdnsDiscovery.startDiscovery().catch((err: Error) => {
+      Logger.error('ComputerManager', 'ComputerManager: 后台扫描重启失败', err);
+    });
+  }
+
+  /**
    * 与电脑配对（使用完整的 PairingManager，匹配 Android 配对流程）
    */
   async pairComputer(uuid: string): Promise<string> {
@@ -1558,8 +1628,10 @@ export class ComputerManager {
     const nvHttp = NvHttp.fromComputer(computer, this.context || undefined);
     await nvHttp.unpair();
     
+    this.stopP2pTunnel(uuid);
     computer.pairState = PairState.NOT_PAIRED;
     computer.serverCert = '';
+    computer.inviteLink = '';
     await this.saveComputers();
   }
 

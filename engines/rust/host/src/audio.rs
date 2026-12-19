@@ -115,11 +115,16 @@ pub(super) fn packet_duration_samples(ms: u32) -> Result<usize> {
 struct AudioPacer {
     next: Instant,
     period: Duration,
+    timer: Option<crate::windows_timer::Timer>,
 }
 
 impl AudioPacer {
     fn new(start: Instant, period: Duration) -> Self {
-        Self { next: start, period }
+        Self {
+            next: start,
+            period,
+            timer: crate::windows_timer::Timer::open().ok(),
+        }
     }
 
     fn delay(&self, now: Instant) -> Duration {
@@ -127,13 +132,23 @@ impl AudioPacer {
     }
 
     fn wait_until_due(&self, stop: &AtomicBool) -> bool {
+        const HIGH_RES_WINDOW: Duration = Duration::from_millis(20);
         while !stop.load(Ordering::Acquire) {
             let delay = self.delay(Instant::now());
             if delay.is_zero() {
                 return true;
             }
-            // Unparking cancels packet pacing without changing the normal deadline.
-            thread::park_timeout(delay);
+            if let Some(timer) = self.timer.as_ref() {
+                if delay > HIGH_RES_WINDOW {
+                    // Use park_timeout for the coarse part so Worker::drop unpark() wakes immediately.
+                    thread::park_timeout(delay - HIGH_RES_WINDOW);
+                } else if timer.wait_until(self.next).is_err() {
+                    thread::park_timeout(delay);
+                }
+            } else {
+                // Unparking cancels packet pacing without changing the normal deadline.
+                thread::park_timeout(delay);
+            }
         }
         false
     }
@@ -225,6 +240,14 @@ mod timeout_tests {
         let sent = completed.recv_timeout(Duration::from_secs(1)).unwrap();
         worker.join().unwrap();
         assert!(!sent);
+    }
+
+    #[test]
+    fn fec_shard_len_requires_four_matching_nonzero_shards() {
+        assert_eq!(fec_shard_len(&[160, 160, 160, 160]), Some(160));
+        assert_eq!(fec_shard_len(&[0, 0, 0, 0]), None);
+        assert_eq!(fec_shard_len(&[160, 160, 144, 160]), None);
+        assert_eq!(fec_shard_len(&[160, 0, 160, 160]), None);
     }
 }
 impl Drop for Worker {
@@ -373,16 +396,22 @@ fn transmit(
     let preferred_sink = route.sinks.physical.clone();
     let mut output = route.acquire(layout.channels)?;
     let _pro_audio = ProAudio::attach();
-    let mut capture = crate::audio_capture::Loopback::new_with_sink(
+    let mut capture = crate::audio_capture::Loopback::new_with_route_restorer(
         layout.channels,
         samples,
         continuous,
         preferred_sink,
+        move || output.restore_stream_output(),
     );
     eprintln!("Audio: WASAPI rendering endpoint, 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP (continuous={continuous})", opus.bitrate);
     send_frames(socket, addr, key, key_id, ms, &opus, stop, |pcm| {
-        capture.read(pcm, || output.restore_stream_output())
+        capture.read(pcm, || Ok(false))
     })
+}
+
+fn fec_shard_len(lens: &[usize; 4]) -> Option<usize> {
+    let first = lens[0];
+    (first > 0 && lens.iter().all(|&len| len == first)).then_some(first)
 }
 
 fn send_frames(
@@ -402,6 +431,8 @@ fn send_frames(
     let mut seq = 0u16;
     let mut pts = 0u32;
     let mut shards = [[0u8; 1440]; 6];
+    let mut shard_lens = [0usize; 4];
+    let mut fec_mismatch_logged = false;
     let period = Duration::from_millis(ms.into());
     let mut pacer = AudioPacer::new(Instant::now(), period);
 
@@ -444,24 +475,33 @@ fn send_frames(
         };
         ensure!(bytes > 0, "audio encryption failed");
         let bytes = bytes as usize;
+        shard_lens[index] = bytes;
         let repair = audio_sender::pl_audio_data(&mut rtp, &mut seq, &mut pts, ms);
         let mut packet = [0; 1464];
         packet[..12].copy_from_slice(&rtp);
         packet[12..12 + bytes].copy_from_slice(&data[..bytes]);
         socket.send_to(&packet[..12 + bytes], addr)?;
         if repair {
-            let ptrs = shards.each_mut().map(|s| s.as_mut_ptr());
-            ensure!(
-                unsafe { recovery::pl_audio_encode(ptrs.as_ptr(), bytes as u32) } == 0,
-                "audio FEC failed"
-            );
-            for i in 0..2 {
-                let mut header = [0; 24];
-                audio_sender::pl_audio_parity(&mut header, last, timestamp, ms, i as u8);
-                packet[..24].copy_from_slice(&header);
-                packet[24..24 + bytes].copy_from_slice(&shards[4 + i][..bytes]);
-                socket.send_to(&packet[..24 + bytes], addr)?;
+            if let Some(fec_bytes) = fec_shard_len(&shard_lens) {
+                let ptrs = shards.each_mut().map(|s| s.as_mut_ptr());
+                ensure!(
+                    unsafe { recovery::pl_audio_encode(ptrs.as_ptr(), fec_bytes as u32) } == 0,
+                    "audio FEC failed"
+                );
+                for i in 0..2 {
+                    let mut header = [0; 24];
+                    audio_sender::pl_audio_parity(&mut header, last, timestamp, ms, i as u8);
+                    packet[..24].copy_from_slice(&header);
+                    packet[24..24 + fec_bytes].copy_from_slice(&shards[4 + i][..fec_bytes]);
+                    socket.send_to(&packet[..24 + fec_bytes], addr)?;
+                }
+            } else if !fec_mismatch_logged {
+                fec_mismatch_logged = true;
+                eprintln!(
+                    "Audio: skipping RS FEC parity for mismatched shard lengths {shard_lens:?}"
+                );
             }
+            shard_lens = [0; 4];
         }
     }
 

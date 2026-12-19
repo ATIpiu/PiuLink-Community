@@ -839,6 +839,61 @@ pub(super) fn prioritize_primary_paths<T, F>(
     });
 }
 
+fn is_path_active_in(path: &PathInfo, active_paths: &[PathInfo]) -> bool {
+    (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0
+        || active_paths.iter().any(|a| {
+            a.source.adapter_id == path.source.adapter_id
+                && a.source.id == path.source.id
+                && a.target.adapter_id == path.target.adapter_id
+                && a.target.id == path.target.id
+        })
+}
+
+fn select_unique_source_routes<F>(
+    mut candidates: Vec<PathInfo>,
+    active_paths: &[PathInfo],
+    preferred_primary_path: Option<&str>,
+    mut get_dev_path: F,
+) -> (Vec<PathInfo>, Vec<String>)
+where
+    F: FnMut(&PathInfo) -> String,
+{
+    // Prefer already-active (source, target) bindings before arbitrary inactive QDC_ALL_PATHS
+    // entries so inactive monitors cannot steal a source currently driving an active monitor
+    // in 3+ monitor / hybrid-GPU topologies. Within each tier, keep preferred_primary_path first.
+    prioritize_primary_paths(&mut candidates, preferred_primary_path, &mut get_dev_path);
+    candidates.sort_by_key(|p| !is_path_active_in(p, active_paths));
+
+    // Group by target device path, assigning unique sources.
+    let mut route: Vec<PathInfo> = Vec::new();
+    let mut seen_targets: Vec<String> = Vec::new();
+    let mut used_sources: Vec<(u32, i32, u32)> = Vec::new();
+    for mut p in candidates {
+        let dev_path = get_dev_path(&p);
+        if seen_targets.iter().any(|t| t.eq_ignore_ascii_case(&dev_path)) {
+            continue;
+        }
+        let src_key = (
+            p.source.adapter_id.low_part,
+            p.source.adapter_id.high_part,
+            p.source.id,
+        );
+        if used_sources.contains(&src_key) {
+            continue;
+        }
+        seen_targets.push(dev_path);
+        used_sources.push(src_key);
+        p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        route.push(p);
+    }
+
+    // Place the saved primary physical monitor at route[0] even when it was previously inactive.
+    prioritize_primary_paths(&mut route, preferred_primary_path, &mut get_dev_path);
+    (route, seen_targets)
+}
+
 pub fn restore_available_physical_displays_with_primary_impl(
     preferred_primary_path: Option<&str>,
 ) -> bool {
@@ -911,32 +966,10 @@ pub fn restore_expected_physical_displays_with_primary_impl(
         }
     }
 
-    // Place the saved primary physical monitor first so route[0] is never blindly
-    // GPU source 0 (which may be a secondary monitor).
-    prioritize_primary_paths(&mut physical, preferred_primary_path, |p| {
-        get_target_names(p).1
-    });
-
-    // Group by target device path, assigning unique sources.
-    let mut route: Vec<PathInfo> = Vec::new();
-    let mut seen_targets: Vec<String> = Vec::new();
-    let mut used_sources: Vec<(u32, i32, u32)> = Vec::new();
-    for mut p in physical {
-        let (_, dev_path) = get_target_names(&p);
-        if seen_targets.iter().any(|t| t.eq_ignore_ascii_case(&dev_path)) {
-            continue;
-        }
-        let src_key = (p.source.adapter_id.low_part, p.source.adapter_id.high_part, p.source.id);
-        if used_sources.contains(&src_key) {
-            continue;
-        }
-        seen_targets.push(dev_path);
-        used_sources.push(src_key);
-        p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-        p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        route.push(p);
-    }
+    let (route, seen_targets) =
+        select_unique_source_routes(physical, &active_paths, preferred_primary_path, |p| {
+            get_target_names(p).1
+        });
 
     if route.is_empty() {
         return false;
@@ -948,6 +981,13 @@ pub fn restore_expected_physical_displays_with_primary_impl(
                 !actual_paths.is_empty()
                     && actual_paths.iter().any(is_known_physical_path)
                     && actual_paths.iter().all(|p| !is_virtual_path(p))
+                    && (!filtered_to_expected
+                        || actual_paths.iter().all(|p| {
+                            let (_, dev_path) = get_target_names(p);
+                            seen_targets
+                                .iter()
+                                .any(|target_path| target_path.eq_ignore_ascii_case(&dev_path))
+                        }))
             })
             .unwrap_or(false)
     };
@@ -969,7 +1009,15 @@ pub fn restore_expected_physical_displays_with_primary_impl(
         let db_is_physical_only = !db_paths.is_empty()
             && db_paths.iter().any(is_known_physical_path)
             && db_paths.iter().all(|p| !is_virtual_path(p));
+        let db_no_extra = !filtered_to_expected
+            || db_paths.iter().all(|p| {
+                let (_, dev_path) = get_target_names(p);
+                seen_targets
+                    .iter()
+                    .any(|target_path| target_path.eq_ignore_ascii_case(&dev_path))
+            });
         let db_covers_targets = db_is_physical_only
+            && db_no_extra
             && seen_targets.iter().all(|target_path| {
                 db_paths.iter().any(|p| {
                     let (_, dev_path) = get_target_names(p);
@@ -1296,4 +1344,75 @@ pub(super) fn make_test_mode(info_type: u32, x: i32, y: i32) -> ModeInfo {
 #[cfg(test)]
 pub(super) fn database_restore_flags() -> u32 {
     SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_path(adapter_low: u32, source_id: u32, target_id: u32, active: bool) -> PathInfo {
+        let adapter = Luid {
+            low_part: adapter_low,
+            high_part: 0,
+        };
+        PathInfo {
+            source: PathSourceInfo {
+                adapter_id: adapter,
+                id: source_id,
+                mode_info_idx: 0,
+                status_flags: 0,
+            },
+            target: PathTargetInfo {
+                adapter_id: adapter,
+                id: target_id,
+                mode_info_idx: 0,
+                output_technology: 0,
+                rotation: 0,
+                scaling: 0,
+                refresh_num: 60,
+                refresh_den: 1,
+                scan_line_ordering: 0,
+                target_available: 1,
+                status_flags: 0,
+            },
+            flags: if active { DISPLAYCONFIG_PATH_ACTIVE } else { 0 },
+        }
+    }
+
+    #[test]
+    fn select_unique_source_routes_prefers_active_bindings_and_keeps_primary_first() {
+        // Monitor B (target 2) is currently active on source 0 and has only source 0 available.
+        // Monitor A (target 1, preferred primary) is inactive and can use source 0 or source 1.
+        // Monitor C (target 3) is inactive and can use source 1 or source 2.
+        let active_paths = vec![make_path(1, 0, 2, true)];
+        let candidates = vec![
+            make_path(1, 0, 1, false),
+            make_path(1, 1, 1, false),
+            make_path(1, 0, 2, false), // active via active_paths match
+            make_path(1, 1, 3, false),
+            make_path(1, 2, 3, false),
+        ];
+
+        let (route, seen) =
+            select_unique_source_routes(candidates, &active_paths, Some("mon-a"), |p| {
+                match p.target.id {
+                    1 => "mon-a".to_string(),
+                    2 => "mon-b".to_string(),
+                    3 => "mon-c".to_string(),
+                    _ => String::new(),
+                }
+            });
+
+        assert_eq!(route.len(), 3);
+        assert_eq!(seen.len(), 3);
+        // Preferred primary monitor A must be route[0] using source 1 (not stealing source 0).
+        assert_eq!(route[0].target.id, 1);
+        assert_eq!(route[0].source.id, 1);
+        // Active monitor B retains its active source 0.
+        let mon_b = route.iter().find(|p| p.target.id == 2).unwrap();
+        assert_eq!(mon_b.source.id, 0);
+        // Monitor C gets source 2.
+        let mon_c = route.iter().find(|p| p.target.id == 3).unwrap();
+        assert_eq!(mon_c.source.id, 2);
+    }
 }

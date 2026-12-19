@@ -19,6 +19,8 @@ public final class VirtualWheelView extends View {
     public interface EditListener {
         void onSelected(VirtualKeyItem item);
         void onDragged(VirtualKeyItem item, float newXPercent, float newYPercent);
+        void onResized(VirtualKeyItem item, float newSizeDp);
+        void onEditGestureFinished(VirtualKeyItem item);
     }
 
     private final VirtualKeyItem item;
@@ -41,12 +43,14 @@ public final class VirtualWheelView extends View {
     private float knobOffsetX;
     private float knobOffsetY;
 
-    // Edit drag tracking
+    // Edit drag / resize tracking
     private int dragPointerId = MotionEvent.INVALID_POINTER_ID;
+    private boolean resizingInEdit;
     private float dragStartRawX;
     private float dragStartRawY;
     private float dragStartXPercent;
     private float dragStartYPercent;
+    private float resizeStartSizeDp;
 
     private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -185,6 +189,34 @@ public final class VirtualWheelView extends View {
         knobStrokePaint.setColor(engaged ? Color.WHITE : 0xAAFFFFFF);
         canvas.drawCircle(cx + knobOffsetX, cy + knobOffsetY, knobRadius, knobFillPaint);
         canvas.drawCircle(cx + knobOffsetX, cy + knobOffsetY, knobRadius, knobStrokePaint);
+
+        if (editMode && selected) {
+            drawResizeHandle(canvas, w, h);
+        }
+    }
+
+    private void drawResizeHandle(Canvas canvas, float w, float h) {
+        float hr = dp(10f);
+        float hx = w - hr - dp(1f);
+        float hy = h - hr - dp(1f);
+        knobFillPaint.setColor(0xFFF4C77B);
+        knobStrokePaint.setColor(0xFF14161B);
+        canvas.drawCircle(hx, hy, hr, knobFillPaint);
+        canvas.drawCircle(hx, hy, hr, knobStrokePaint);
+        float g = dp(3.8f);
+        canvas.drawLine(hx - g, hy - g, hx + g, hy + g, knobStrokePaint);
+        canvas.drawLine(hx + g * 0.1f, hy + g, hx + g, hy + g, knobStrokePaint);
+        canvas.drawLine(hx + g, hy + g * 0.1f, hx + g, hy + g, knobStrokePaint);
+    }
+
+    private boolean isInResizeHandle(float x, float y) {
+        if (!selected) return false;
+        float w = getWidth();
+        float h = getHeight();
+        float hr = dp(18f);
+        float hx = w - dp(11f);
+        float hy = h - dp(11f);
+        return Math.hypot(x - hx, y - hy) <= hr;
     }
 
     private void drawLabel(Canvas canvas, String text, float x, float y, boolean active) {
@@ -221,6 +253,8 @@ public final class VirtualWheelView extends View {
                 dragStartRawY = pointerCoordY(event, 0);
                 dragStartXPercent = item.xPercent;
                 dragStartYPercent = item.yPercent;
+                resizeStartSizeDp = item.sizeDp;
+                resizingInEdit = isInResizeHandle(event.getX(0), event.getY(0));
                 if (editListener != null) {
                     editListener.onSelected(item);
                 }
@@ -229,6 +263,17 @@ public final class VirtualWheelView extends View {
             case MotionEvent.ACTION_MOVE: {
                 int idx = event.findPointerIndex(dragPointerId);
                 if (idx < 0) return false;
+                if (resizingInEdit) {
+                    float density = getResources().getDisplayMetrics().density;
+                    if (density <= 0f) density = 1f;
+                    float dx = pointerCoordX(event, idx) - dragStartRawX;
+                    float dy = pointerCoordY(event, idx) - dragStartRawY;
+                    float deltaDp = Math.max(dx, dy) / density;
+                    if (editListener != null) {
+                        editListener.onResized(item, resizeStartSizeDp + deltaDp);
+                    }
+                    return true;
+                }
                 View parent = (View) getParent();
                 int parentW = parent != null ? parent.getWidth() : 0;
                 int parentH = parent != null ? parent.getHeight() : 0;
@@ -245,12 +290,20 @@ public final class VirtualWheelView extends View {
 
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
+                if (dragPointerId != MotionEvent.INVALID_POINTER_ID && editListener != null) {
+                    editListener.onEditGestureFinished(item);
+                }
                 dragPointerId = MotionEvent.INVALID_POINTER_ID;
+                resizingInEdit = false;
                 return true;
 
             case MotionEvent.ACTION_POINTER_UP:
                 if (event.getPointerId(event.getActionIndex()) == dragPointerId) {
+                    if (editListener != null) {
+                        editListener.onEditGestureFinished(item);
+                    }
                     dragPointerId = MotionEvent.INVALID_POINTER_ID;
+                    resizingInEdit = false;
                 }
                 return true;
 

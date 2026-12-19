@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     env,
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
@@ -105,6 +105,29 @@ struct PortableSession {
 const PORTABLE_MAX_CONNECTIONS: usize = 32;
 const PORTABLE_MAX_CONNECTIONS_PER_PEER: usize = 8;
 
+const MAX_RECENT_SESSION_KEYS: usize = 4096;
+
+#[derive(Default)]
+struct BoundedKeySet {
+    set: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl BoundedKeySet {
+    fn insert(&mut self, fingerprint: [u8; 32]) -> bool {
+        if !self.set.insert(fingerprint) {
+            return false;
+        }
+        self.order.push_back(fingerprint);
+        while self.order.len() > MAX_RECENT_SESSION_KEYS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        true
+    }
+}
+
 struct PortableHost {
     identity: Identity,
     platform: Box<dyn HostPlatformBackend>,
@@ -113,7 +136,7 @@ struct PortableHost {
     connections: Arc<AtomicUsize>,
     peers: PeerLimiter,
     network: MediaUdp,
-    used_keys: Mutex<HashSet<[u8; 32]>>,
+    used_keys: Mutex<BoundedKeySet>,
     pending_session: Mutex<Option<PortableSession>>,
 }
 
@@ -156,7 +179,7 @@ impl PortableHost {
         use sha2::{Digest, Sha256};
         let fingerprint: [u8; 32] = Sha256::digest(key).into();
         let mut used = self.used_keys.lock().unwrap();
-        used.len() < 65_536 && used.insert(fingerprint)
+        used.insert(fingerprint)
     }
 
     fn desktop_id() -> i32 {

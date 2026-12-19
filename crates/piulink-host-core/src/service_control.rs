@@ -120,11 +120,17 @@ fn query_windows_service_status(service_name: &str) -> ServiceStatusSnapshot {
         }
         let svc = OpenServiceW(scm, svc_wide.as_ptr(), SERVICE_QUERY_STATUS);
         if svc.is_null() {
+            let err = std::io::Error::last_os_error();
             CloseServiceHandle(scm);
+            let not_installed = err.raw_os_error() == Some(1060);
             return ServiceStatusSnapshot {
                 service_name: service_name.to_string(),
                 installed: false,
-                state: ServiceRunState::NotInstalled,
+                state: if not_installed {
+                    ServiceRunState::NotInstalled
+                } else {
+                    ServiceRunState::Unknown
+                },
                 pid: None,
             };
         }

@@ -94,11 +94,7 @@ pub fn apply_display_selection(
                 wants_managed_vdd || req.enable_virtual_display.unwrap_or(false),
                 placements,
                 if vdd_before.installed {
-                    Some(if wants_managed_vdd {
-                        false
-                    } else {
-                        detect_active_virtual_display(&displays)
-                    })
+                    Some(detect_active_virtual_display(&displays))
                 } else {
                     None
                 },

@@ -75,13 +75,23 @@ impl Mode {
             _ => return Err(461),
         };
         let audio = AudioLayout::negotiate(offer.channels, offer.mask, 8).ok_or(461u16)?;
-        if offer.width != i64::from(self.width)
-            || offer.height != i64::from(self.height)
+        let offer_width = if offer.width > 1 {
+            offer.width & !1
+        } else {
+            offer.width
+        };
+        let offer_height = if offer.height > 1 {
+            offer.height & !1
+        } else {
+            offer.height
+        };
+        if offer_width != i64::from(self.width)
+            || offer_height != i64::from(self.height)
             || offer.fps != i64::from(self.fps)
             || !(256..=1472).contains(&offer.packet_size)
             || !(0..=255).contains(&offer.fec_min)
             || offer.control != 13
-            || !matches!(offer.packet_duration, 5 | 10 | 20)
+            || !matches!(offer.packet_duration, 5 | 10 | 20 | 40 | 60)
             || (audio != AudioLayout::Stereo && offer.quality != 0)
         {
             return Err(461);

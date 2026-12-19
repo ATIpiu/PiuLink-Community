@@ -7,6 +7,9 @@ use piulink_wire::android_auto_bitrate::{
 const SET: i32 = 1;
 const READ: i32 = 2;
 const ACK_TIMEOUT_MS: i64 = 8_000;
+const MAX_CONSECUTIVE_FAILURES: u8 = 4;
+const INITIAL_RETRY_BACKOFF_MS: i64 = 2_000;
+const MAX_RETRY_BACKOFF_MS: i64 = 16_000;
 
 #[derive(Clone, Copy)]
 pub(crate) struct VideoRateSample {
@@ -21,6 +24,9 @@ pub(crate) struct LiveBitrate {
     initial: i32,
     applied: i32,
     pending: Option<(i32, i64)>,
+    last_poll_ms: i64,
+    consecutive_failures: u8,
+    retry_after_ms: Option<i64>,
     unavailable: bool,
 }
 
@@ -86,6 +92,9 @@ impl LiveBitrate {
             initial,
             applied: 0,
             pending: None,
+            last_poll_ms: 0,
+            consecutive_failures: 0,
+            retry_after_ms: None,
             unavailable: false,
         })
     }
@@ -94,22 +103,48 @@ impl LiveBitrate {
         self.initial
     }
 
+    fn record_failure(&mut self, now_ms: i64, reason: &str) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+            self.unavailable = true;
+            self.retry_after_ms = None;
+            eprintln!(
+                "PiuLink live bitrate control unavailable after {} consecutive failures: {reason}",
+                self.consecutive_failures
+            );
+        } else {
+            let shift = u32::from(self.consecutive_failures.saturating_sub(1)).min(4);
+            let backoff_ms = (INITIAL_RETRY_BACKOFF_MS << shift).min(MAX_RETRY_BACKOFF_MS);
+            self.retry_after_ms = Some(now_ms.saturating_add(backoff_ms));
+            eprintln!(
+                "PiuLink live bitrate control attempt {}/{} failed ({reason}); retrying in {} ms",
+                self.consecutive_failures, MAX_CONSECUTIVE_FAILURES, backoff_ms
+            );
+        }
+    }
+
     pub fn poll(
         &mut self,
         now_ms: i64,
         sample: Option<VideoRateSample>,
         rtt_ms: i32,
     ) -> Option<(i32, i32)> {
+        self.last_poll_ms = now_ms;
         if let Some((_, sent)) = self.pending {
             if now_ms - sent >= ACK_TIMEOUT_MS {
-                self.unavailable = true;
                 self.pending = None;
-                eprintln!("PiuLink live bitrate control unavailable: host did not acknowledge");
+                self.record_failure(now_ms, "host did not acknowledge");
             }
             return None;
         }
         if self.unavailable {
             return None;
+        }
+        if let Some(retry_after) = self.retry_after_ms {
+            if now_ms < retry_after {
+                return None;
+            }
+            self.retry_after_ms = None;
         }
         let command = if self.applied == 0 {
             (READ, READ)
@@ -155,22 +190,27 @@ impl LiveBitrate {
             }
             self.applied = kbps;
             self.pending = None;
+            self.consecutive_failures = 0;
+            self.retry_after_ms = None;
             self.unavailable = false;
         }
     }
 
     pub fn acknowledge(&mut self, op: i32, kbps: i32) {
-        if !self.pending.is_some_and(|(expected, _)| expected == op) {
+        let Some((expected, sent)) = self.pending else {
+            return;
+        };
+        if expected != op {
             return;
         }
         self.pending = None;
         if !(500..=500_000).contains(&kbps) {
-            if self.applied == 0 {
-                self.unavailable = true;
-                eprintln!("PiuLink live bitrate control unavailable: host returned no encoder rate");
-            }
+            let now_ms = self.last_poll_ms.max(sent);
+            self.record_failure(now_ms, "host returned no encoder rate");
             return;
         }
+        self.consecutive_failures = 0;
+        self.retry_after_ms = None;
         self.applied = kbps.min(self.cap);
         eprintln!("PiuLink live bitrate host confirmed {kbps} kbps (operation {op})");
     }
@@ -194,13 +234,52 @@ mod tests {
     }
 
     #[test]
-    fn missing_confirmation_disables_live_changes() {
+    fn transient_timeout_and_bad_readback_retry_with_backoff_before_disabling() {
         let mut rate = LiveBitrate::new(1920, 1080, 60, 45_000, 2).unwrap();
         assert_eq!(rate.initial(), 22_500);
+
+        // First READ times out at ACK_TIMEOUT_MS -> enters 2s backoff, not unavailable.
         assert_eq!(rate.poll(0, None, 0), Some((READ, READ)));
         assert_eq!(rate.poll(ACK_TIMEOUT_MS, None, 0), None);
+        assert!(!rate.unavailable);
+        // Late ACK for timed-out attempt is ignored.
         rate.acknowledge(READ, 20_000);
-        assert_eq!(rate.poll(ACK_TIMEOUT_MS + 1, None, 0), None);
+        assert_eq!(rate.applied, 0);
+        // Still inside 2s backoff window.
+        assert_eq!(rate.poll(ACK_TIMEOUT_MS + 1_999, None, 0), None);
+        // Retries once backoff elapses.
+        let t1 = ACK_TIMEOUT_MS + INITIAL_RETRY_BACKOFF_MS;
+        assert_eq!(rate.poll(t1, None, 0), Some((READ, READ)));
+
+        // Bad initial readback (0 kbps) enters 4s backoff rather than disabling immediately.
+        rate.acknowledge(READ, 0);
+        assert!(!rate.unavailable);
+        assert_eq!(rate.poll(t1 + 3_999, None, 0), None);
+        let t2 = t1 + INITIAL_RETRY_BACKOFF_MS * 2;
+        assert_eq!(rate.poll(t2, None, 0), Some((READ, READ)));
+
+        // Valid ACK succeeds and resets consecutive failure counter.
+        rate.acknowledge(READ, 20_000);
+        assert_eq!(rate.applied, 20_000);
+        assert_eq!(rate.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn repeated_missing_confirmations_disable_live_changes() {
+        let mut rate = LiveBitrate::new(1920, 1080, 60, 45_000, 2).unwrap();
+        let mut now = 0i64;
+        for attempt in 0..MAX_CONSECUTIVE_FAILURES {
+            assert_eq!(rate.poll(now, None, 0), Some((READ, READ)));
+            now += ACK_TIMEOUT_MS;
+            assert_eq!(rate.poll(now, None, 0), None);
+            if attempt + 1 < MAX_CONSECUTIVE_FAILURES {
+                assert!(!rate.unavailable);
+                let backoff = (INITIAL_RETRY_BACKOFF_MS << u32::from(attempt)).min(MAX_RETRY_BACKOFF_MS);
+                now += backoff;
+            }
+        }
+        assert!(rate.unavailable);
+        assert_eq!(rate.poll(now + 60_000, None, 0), None);
         assert_eq!(rate.applied, 0);
     }
 

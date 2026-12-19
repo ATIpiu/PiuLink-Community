@@ -122,7 +122,7 @@ pub fn enter_super_screen_with_preexisting(
         }
     }
     if let Some(hz) = fps {
-        if !(15..=240).contains(&hz) {
+        if !(10..=480).contains(&hz) {
             bail!("Invalid Super Screen refresh rate: {hz}");
         }
     }
@@ -147,7 +147,7 @@ pub fn enter_super_screen_with_preexisting(
             let _ = set_vdd_monitor_count(1);
         }
         for _ in 0..60 {
-            if has_available_virtual_target() {
+            if has_available_mttvdd_target() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -192,9 +192,16 @@ pub fn enter_super_screen_with_preexisting(
         if already_same {
             (virt.width, virt.height, virt.refresh_rate, false)
         } else {
-            let (aw, ah, af) = resize_display_mode(&virt.windows_name, w, h, fps)
-                .unwrap_or((virt.width, virt.height, virt.refresh_rate));
-            (aw, ah, af, true)
+            match resize_display_mode(&virt.windows_name, w, h, fps) {
+                Ok((aw, ah, af)) => (aw, ah, af, true),
+                Err(err) => {
+                    eprintln!(
+                        "Super Screen resize to {w}x{h}@{fps:?} failed on {}: {err:#}; keeping {}x{}@{}",
+                        virt.windows_name, virt.width, virt.height, virt.refresh_rate
+                    );
+                    (virt.width, virt.height, virt.refresh_rate, false)
+                }
+            }
         }
     } else {
         (virt.width, virt.height, virt.refresh_rate, false)
@@ -395,6 +402,7 @@ pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJou
     }
     let displays_before = enumerate_displays();
     let vdd_before = inspect_vdd(None);
+    let virtual_was_preexisting = detect_active_virtual_display(&displays_before);
     let mut physical_displays_sorted: Vec<_> = displays_before
         .iter()
         .filter(|d| !d.is_virtual)
@@ -431,8 +439,8 @@ pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJou
         physical,
         false,
         placements,
-        if vdd_before.installed {
-            Some(false)
+        if vdd_before.installed || virtual_was_preexisting {
+            Some(virtual_was_preexisting)
         } else {
             None
         },
@@ -464,16 +472,38 @@ pub fn finalize_physical_return(
         std::thread::sleep(std::time::Duration::from_millis(350));
     }
     if let Some(entry) = pending {
-        let _ = restore_primary_scales_and_windows(entry);
+        let (restored_windows, primary_restored, all_targets_verified) =
+            super::recovery::restore_primary_scales_and_windows_verified(entry);
         // Re-verify saved physical monitor modes once after PnP settle in case Windows
         // applied a cached lower-resolution CCD mode (e.g. 1920x1080 on a 4K display) late.
         #[cfg(windows)]
-        if teardown_virtual && !entry.monitor_modes.is_empty() {
+        let late_modes_ok = if teardown_virtual && !entry.monitor_modes.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(400));
-            let _ = restore_saved_monitor_modes_impl(&entry.monitor_modes);
-        }
+            restore_saved_monitor_modes_impl(&entry.monitor_modes)
+        } else {
+            true
+        };
+        #[cfg(not(windows))]
+        let late_modes_ok = true;
+        let succeeded = all_targets_verified && late_modes_ok;
         if let Some(j) = journal {
-            let _ = j.clear();
+            j.append_diag_line(&format!(
+                "FINALIZE_PHYSICAL_RETURN session={} succeeded={} verified={} late_modes_ok={} primary_restored={} restored_windows={} teardown_virtual={teardown_virtual}",
+                entry.session_id,
+                succeeded,
+                all_targets_verified,
+                late_modes_ok,
+                primary_restored,
+                restored_windows,
+            ));
+            if succeeded {
+                if let Err(err) = j.clear() {
+                    j.append_diag_line(&format!(
+                        "FINALIZE_CLEAR_ERROR session={} error={err}",
+                        entry.session_id
+                    ));
+                }
+            }
         }
     }
 }

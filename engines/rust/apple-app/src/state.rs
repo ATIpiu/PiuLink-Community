@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 
 pub const DEFAULT_RENDEZVOUS_SERVERS: &[&str] = &[
     "https://47.93.41.226:8443/piulink/",
-    "https://atipiu.org:8443/piulink/",
 ];
 
 pub fn default_rendezvous_servers() -> Vec<String> {

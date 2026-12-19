@@ -2,8 +2,8 @@ use super::directory::{Kind, TemporaryArchive};
 use super::protocol::{encode_payload_header, Authorization, BindRequest};
 use super::receiver::{FileReceiver, ReceiverWorker};
 use super::transport::{
-    check_cancelled, configure_socket, listen_receiver, open_selected_file, send_file,
-    TransferTiming,
+    check_cancelled, configure_socket, listen_receiver, open_selected_file, send_file_detailed,
+    SendItemError, TransferTiming, ACK_CANCELLED_MESSAGE, CANCELLED_MESSAGE,
 };
 use super::{
     AUTHORIZATION_TIMEOUT, DESKTOP_PORT, GAMESTREAM_PORT, HANDSHAKE_TIMEOUT, STANDARD_PORT,
@@ -169,8 +169,12 @@ impl FileSession {
         if !peer.directory_v1 && kinds.contains(&Kind::Directory) {
             return Err("此主机尚不支持整目录传输。可更新主机，或将文件夹压缩后再发送。".into());
         }
+        let total = paths.len();
+        let mut confirmed: Vec<String> = Vec::new();
         for (index, (path, kind)) in paths.iter().zip(kinds).enumerate() {
-            check_cancelled(cancelled)?;
+            if check_cancelled(cancelled).is_err() {
+                return Err(format_batch_cancel(&confirmed, total, None));
+            }
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -179,14 +183,23 @@ impl FileSession {
             let archive = if is_directory {
                 progress(FileSendProgress {
                     number: index + 1,
-                    total_files: paths.len(),
+                    total_files: total,
                     name: name.to_owned(),
                     is_directory,
                     bytes_sent: 0,
                     size: 0,
                     saved: false,
                 });
-                Some(TemporaryArchive::pack(path, cancelled)?)
+                match TemporaryArchive::pack(path, cancelled) {
+                    Ok(archive) => Some(archive),
+                    Err(err) => {
+                        return Err(if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                            format_batch_cancel(&confirmed, total, Some(name))
+                        } else {
+                            format_batch_error(&confirmed, total, name, err)
+                        });
+                    }
+                }
             } else {
                 None
             };
@@ -194,18 +207,24 @@ impl FileSession {
                 .as_ref()
                 .map_or(path.as_path(), |archive| &archive.path);
             let (mut input, size) = open_selected_file(payload)
-                .map_err(|error| format!("无法读取 {name}（{error}）。"))?;
-            let header = encode_payload_header(&self.device_id, &peer.token, name, size, kind)?;
+                .map_err(|error| {
+                    format_batch_error(&confirmed, total, name, format!("无法读取 {name}（{error}）。"))
+                })?;
+            let header = encode_payload_header(&self.device_id, &peer.token, name, size, kind)
+                .map_err(|error| format_batch_error(&confirmed, total, name, error))?;
             let tls =
                 self.host
                     .connect_tls(port, Instant::now() + HANDSHAKE_TIMEOUT, Some(cancelled));
-            check_cancelled(cancelled)?;
-            let tls = tls?;
+            if check_cancelled(cancelled).is_err() {
+                return Err(format_batch_cancel(&confirmed, total, Some(name)));
+            }
+            let tls = tls.map_err(|error| format_batch_error(&confirmed, total, name, error))?;
             let socket = tls.sock.into_inner();
-            configure_socket(&socket).map_err(|error| error.to_string())?;
+            configure_socket(&socket)
+                .map_err(|error| format_batch_error(&confirmed, total, name, error.to_string()))?;
             let timing = TransferTiming::new(cancelled, TRANSFER_IDLE, None);
             let tls = StreamOwned::new(tls.conn, timing.wrap(socket));
-            send_file(
+            match send_file_detailed(
                 tls,
                 &mut input,
                 &header,
@@ -214,7 +233,7 @@ impl FileSession {
                 |bytes_sent, saved| {
                     progress(FileSendProgress {
                         number: index + 1,
-                        total_files: paths.len(),
+                        total_files: total,
                         name: name.to_owned(),
                         is_directory,
                         bytes_sent,
@@ -222,7 +241,18 @@ impl FileSession {
                         saved,
                     });
                 },
-            )?;
+            ) {
+                Ok(()) => confirmed.push(name.to_owned()),
+                Err(SendItemError::CancelledBeforeComplete) => {
+                    return Err(format_batch_cancel(&confirmed, total, Some(name)));
+                }
+                Err(SendItemError::CancelledAwaitingAck) => {
+                    return Err(format_batch_ack_cancel(&confirmed, total, name));
+                }
+                Err(SendItemError::Other(err)) => {
+                    return Err(format_batch_error(&confirmed, total, name, err));
+                }
+            }
         }
         Ok(())
     }
@@ -288,4 +318,59 @@ impl FileSession {
         }
         Ok(peer.token)
     }
+}
+
+fn summarize_confirmed_names(confirmed: &[String]) -> String {
+    if confirmed.len() <= 3 {
+        confirmed.join("、")
+    } else {
+        format!("{} 等", confirmed[..3].join("、"))
+    }
+}
+
+fn format_batch_cancel(confirmed: &[String], total: usize, current: Option<&str>) -> String {
+    if confirmed.is_empty() {
+        return CANCELLED_MESSAGE.into();
+    }
+    let saved_names = summarize_confirmed_names(confirmed);
+    match current {
+        Some(name) => format!(
+            "已确认保存 {}/{} 项（{saved_names}）；“{name}”及后续传输已取消。",
+            confirmed.len(),
+            total
+        ),
+        None => format!(
+            "已确认保存 {}/{} 项（{saved_names}）；剩余传输已取消。",
+            confirmed.len(),
+            total
+        ),
+    }
+}
+
+fn format_batch_ack_cancel(confirmed: &[String], total: usize, current: &str) -> String {
+    if total <= 1 {
+        return ACK_CANCELLED_MESSAGE.into();
+    }
+    if confirmed.is_empty() {
+        format!(
+            "已确认保存 0/{total} 项；“{current}”数据已发送，但在等待远端确认时已取消，保存结果未知，请检查远端下载目录。"
+        )
+    } else {
+        let saved_names = summarize_confirmed_names(confirmed);
+        format!(
+            "已确认保存 {}/{total} 项（{saved_names}）；“{current}”数据已发送，但在等待远端确认时已取消，保存结果未知，请检查远端下载目录。",
+            confirmed.len()
+        )
+    }
+}
+
+fn format_batch_error(confirmed: &[String], total: usize, current: &str, err: String) -> String {
+    if confirmed.is_empty() {
+        return err;
+    }
+    let saved_names = summarize_confirmed_names(confirmed);
+    format!(
+        "已确认保存 {}/{total} 项（{saved_names}）；“{current}”失败：{err}",
+        confirmed.len()
+    )
 }

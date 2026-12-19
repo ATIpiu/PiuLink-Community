@@ -57,8 +57,20 @@ pub fn load_rendezvous_servers() -> Vec<String> {
     let Ok(raw) = fs::read_to_string(&path) else {
         return crate::state::default_rendezvous_servers();
     };
+    let migrate = |list: Vec<String>| -> Vec<String> {
+        let normalized = crate::state::normalize_rendezvous_server_list(&list);
+        if normalized.as_slice()
+            == [
+                "https://47.93.41.226:8443/piulink/",
+                "https://atipiu.org:8443/piulink/",
+            ]
+        {
+            return crate::state::default_rendezvous_servers();
+        }
+        normalized
+    };
     if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
-        return crate::state::normalize_rendezvous_server_list(&list);
+        return migrate(list);
     }
     if let Ok(val) = serde_json::from_str::<Value>(&raw) {
         if let Some(arr) = val.get("servers").and_then(Value::as_array) {
@@ -67,7 +79,7 @@ pub fn load_rendezvous_servers() -> Vec<String> {
                 .filter_map(Value::as_str)
                 .map(ToOwned::to_owned)
                 .collect();
-            return crate::state::normalize_rendezvous_server_list(&list);
+            return migrate(list);
         }
     }
     crate::state::default_rendezvous_servers()

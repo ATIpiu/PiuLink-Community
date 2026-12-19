@@ -2,13 +2,17 @@
 param(
     [string]$RemoteHost = "atipiu-home@192.168.1.30",
     [string]$RemoteKnowledgeDir = "~/piulink-support/knowledge",
+    [string]$SupportRoot = "",
     [switch]$SkipUpload
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$Builder = Join-Path $RepoRoot "services\piulink-support\scripts\build_code_index.py"
-$KnowledgeDir = Join-Path $RepoRoot "services\piulink-support\knowledge"
+if ([string]::IsNullOrWhiteSpace($SupportRoot)) {
+    $SupportRoot = Join-Path (Split-Path $RepoRoot -Parent) "piulink-support"
+}
+$Builder = Join-Path $SupportRoot "scripts\build_code_index.py"
+$KnowledgeDir = Join-Path $SupportRoot "knowledge"
 
 $Python = "C:\Users\15227\.hub\runtimes\python\python.exe"
 if (-not (Test-Path $Python)) {

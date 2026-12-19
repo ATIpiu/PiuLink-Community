@@ -49,9 +49,11 @@ import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.security.spec.MGF1ParameterSpec;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import javax.crypto.Cipher;
@@ -298,6 +300,40 @@ public final class DirectInviteTunnel {
         }
     }
 
+    private static final class ServerClockAnchor {
+        final long serverUnixSec;
+        final long capturedElapsedMs;
+        ServerClockAnchor(long serverUnixSec, long capturedElapsedMs) {
+            this.serverUnixSec = serverUnixSec;
+            this.capturedElapsedMs = capturedElapsedMs;
+        }
+        long currentUnixSec() {
+            long elapsedSec = Math.max(0L, (SystemClock.elapsedRealtime() - capturedElapsedMs) / 1000L);
+            return serverUnixSec + elapsedSec;
+        }
+    }
+
+    private static final class OfferClockSkew extends IOException {
+        OfferClockSkew() { super("P2P open HTTP 400 (clock skew)"); }
+    }
+
+    private static final AtomicReference<ServerClockAnchor> lastServerClock = new AtomicReference<>();
+
+    private static ServerClockAnchor recordServerDate(Response response) {
+        Date serverDate = response.headers().getDate("Date");
+        if (serverDate == null) return null;
+        long unixSec = serverDate.getTime() / 1000L;
+        if (unixSec <= 0L) return null;
+        ServerClockAnchor anchor = new ServerClockAnchor(unixSec, SystemClock.elapsedRealtime());
+        lastServerClock.set(anchor);
+        return anchor;
+    }
+
+    private static long anchoredOfferTimeSec() {
+        ServerClockAnchor anchor = lastServerClock.get();
+        return anchor != null ? anchor.currentUnixSec() : (System.currentTimeMillis() / 1000L);
+    }
+
     private static SignalingResult postConcurrent(Context ctx, String route, HostInvite invite, JSONObject body)
             throws IOException, JSONException, InterruptedException {
         List<String> servers = invite.candidateServers(HostInvite.getConfiguredServers(ctx));
@@ -403,6 +439,8 @@ public final class DirectInviteTunnel {
                 JSONObject reply = postSingleServer(server, "open", invite, offer, null);
                 LimeLog.info("PiuLink P2P v2/open succeeded on " + server);
                 return new SignalingResult(server, reply);
+            } catch (OfferClockSkew skew) {
+                throw skew;
             } catch (PublicDirectDisabled disabled) {
                 if (firstFailure == null) firstFailure = disabled;
                 disabledFailure = disabled;
@@ -452,6 +490,8 @@ public final class DirectInviteTunnel {
                 if (attempt == 3 || invite.hostKey == null) throw offline;
                 invite.resolveFromServer(serverBase, NvHTTP.DEFAULT_HTTP_PORT);
                 Thread.sleep(750L * attempt);
+            } catch (OfferClockSkew skew) {
+                throw skew;
             } catch (IOException failure) {
                 if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
                 if (!HostInvite.isTransient(failure)) throw failure;
@@ -473,9 +513,11 @@ public final class DirectInviteTunnel {
         Call call = client.newCall(request);
         if (activeCalls != null) activeCalls.add(call);
         try (Response result = call.execute()) {
+            ServerClockAnchor anchor = recordServerDate(result);
             int status = result.code();
             if (status == 404) throw new FileNotFoundException("P2P host offline");
             if (status == 403 && "open".equals(route)) throw new PublicDirectDisabled();
+            if (status == 400 && "open".equals(route) && anchor != null) throw new OfferClockSkew();
             if (status >= 502 && status <= 504) throw new HostInvite.ServiceUnavailable(status);
             if (status != 200) throw new IOException("P2P " + route + " HTTP " + status);
             if (result.body() == null) throw new IOException("P2P " + route + " returned an empty reply");
@@ -667,17 +709,27 @@ public final class DirectInviteTunnel {
         cipher.init(Cipher.ENCRYPT_MODE, cert.getPublicKey(),
                 new OAEPParameterSpec("SHA-256","MGF1",MGF1ParameterSpec.SHA256,PSource.PSpecified.DEFAULT));
         String wrapped = encode(cipher.doFinal(key));
-        String id = UUID.randomUUID().toString().replace("-", "");
-        long time = System.currentTimeMillis() / 1000;
         LimelightCryptoProvider local = PlatformBinding.getCryptoProvider(ctx);
-        Signature signature = Signature.getInstance("SHA256withRSA");
-        signature.initSign(local.getClientPrivateKey());
-        signature.update(("piulink-punch-v2\n" + invite.room + "\n" + id + "\n" + time + "\n" + wrapped)
-                .getBytes(StandardCharsets.US_ASCII));
-        JSONObject offer = new JSONObject().put("id", id).put("time", time)
-                .put("cert", encode(local.getClientCertificate().getEncoded()))
-                .put("wrapped", wrapped).put("signature", encode(signature.sign()));
-        SignalingResult openReply = postOpenSequential(ctx, invite, offer, preferredServer);
+        String id = null;
+        SignalingResult openReply = null;
+        for (int clockAttempt = 0; clockAttempt < 2; clockAttempt++) {
+            id = UUID.randomUUID().toString().replace("-", "");
+            long time = anchoredOfferTimeSec();
+            Signature signature = Signature.getInstance("SHA256withRSA");
+            signature.initSign(local.getClientPrivateKey());
+            signature.update(("piulink-punch-v2\n" + invite.room + "\n" + id + "\n" + time + "\n" + wrapped)
+                    .getBytes(StandardCharsets.US_ASCII));
+            JSONObject offer = new JSONObject().put("id", id).put("time", time)
+                    .put("cert", encode(local.getClientCertificate().getEncoded()))
+                    .put("wrapped", wrapped).put("signature", encode(signature.sign()));
+            try {
+                openReply = postOpenSequential(ctx, invite, offer, preferredServer);
+                break;
+            } catch (OfferClockSkew skew) {
+                if (clockAttempt > 0) throw new IOException("P2P open HTTP 400", skew);
+                LimeLog.info("PiuLink P2P open rejected with HTTP 400; retrying once with server Date clock anchor");
+            }
+        }
         String ticket = openReply.body.getString("ticket");
         JSONObject lease = new JSONObject().put("serviceBase", openReply.serviceBase).put("leaseId", id).put("ticket", ticket)
                 .put("transportKey", Base64.encodeToString(key, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP))

@@ -652,10 +652,10 @@ fn serve(
                                         .map_err(io::Error::other)?;
                                     host.flush();
                                 }
-                                (6, 0 | 1) => {
+                                (6 | 7, 0 | 1) => {
                                     let seq = server_sequence;
                                     server_sequence = server_sequence.wrapping_add(1);
-                                    let ack = piulink_ack_record(key, seq, 6, 0)?;
+                                    let ack = piulink_ack_record(key, seq, op, 0)?;
                                     host.peer_mut(peer)
                                         .send(0, &Packet::reliable(ack.as_slice()))
                                         .map_err(io::Error::other)?;

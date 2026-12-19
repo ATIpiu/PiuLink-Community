@@ -1744,8 +1744,8 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
             @Override
             public void refreshDiscovery() {
-                if (managerBinder != null) managerBinder.clearDismissedMdnsHosts();
                 startComputerUpdates();
+                if (managerBinder != null) managerBinder.clearDismissedMdnsHosts();
                 syncMatteComputers();
             }
 

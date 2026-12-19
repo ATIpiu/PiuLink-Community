@@ -423,6 +423,8 @@ impl Encoder {
         let res = unsafe { query_ver(&mut version) };
         ensure!(res == AMF_OK, "AMFQueryVersion failed: {res}");
 
+        // AMFFactory is a non-refcounted runtime singleton owned by amfrt64.dll
+        // (vtable slot 0 = CreateContext, slot 1 = CreateComponent; no AMFInterface::Release).
         let mut factory: *mut AmfObject = null_mut();
         let res = unsafe { init_fn(version, &mut factory) };
         ensure!(

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     net::{IpAddr, SocketAddr},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 use x509_parser::parse_x509_certificate;
@@ -222,11 +222,18 @@ pub fn start_invite(
             _ => "could not contact the invitation service".to_string(),
         }
     };
-    let peer: PeerIdentity = client
+    let identity_resp = client
         .post(&format!("{base}v2/identity"))
         .header("Authorization", &auth_hdr)
         .send_empty()
-        .map_err(&map_invite_error)?
+        .map_err(&map_invite_error)?;
+    let server_clock = identity_resp
+        .headers()
+        .get("Date")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_http_date_unix)
+        .map(|unix| (unix, Instant::now()));
+    let peer: PeerIdentity = identity_resp
         .into_body()
         .into_with_config()
         .limit(8192)
@@ -266,10 +273,7 @@ pub fn start_invite(
         .encrypt(&mut OsRng, Oaep::new::<Sha256>(), key.as_ref())
         .map_err(|_| "encrypt session key failed".to_string())?;
     let request_id = hex_lower(&id_bytes);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "system clock error".to_string())?
-        .as_secs();
+    let now = anchored_unix_secs(server_clock)?;
     let wrapped_b64 = STANDARD.encode(&wrapped);
     let digest = Sha256::digest(
         format!("piulink-punch-v2\n{room}\n{request_id}\n{now}\n{wrapped_b64}").as_bytes(),
@@ -337,4 +341,92 @@ pub fn start_invite(
             "本次 P2P 打洞未成功，暂时无法确认主机公网入口状态。请在被控电脑检查「允许公网直连」".into()
         }
     })
+}
+
+/// Parses an HTTP `Date` header (IMF-fixdate, e.g. `Fri, 18 Dec 2026 16:37:42 GMT`)
+/// into Unix epoch seconds so client offer timestamps stay anchored to the server clock.
+fn parse_http_date_unix(value: &str) -> Option<i64> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    if parts.len() != 6 || parts[5] != "GMT" {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let mut hms = parts[4].split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn anchored_unix_secs(server_clock: Option<(i64, Instant)>) -> Result<u64, String> {
+    if let Some((server_unix, captured_at)) = server_clock {
+        if let Ok(ts) = u64::try_from(server_unix.saturating_add(captured_at.elapsed().as_secs() as i64)) {
+            return Ok(ts);
+        }
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock error".to_string())
+        .map(|d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{anchored_unix_secs, parse_http_date_unix};
+    use std::time::Instant;
+
+    #[test]
+    fn parse_http_date_unix_valid_and_invalid() {
+        assert_eq!(
+            parse_http_date_unix("Thu, 01 Jan 1970 00:00:00 GMT"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_http_date_unix("Fri, 18 Dec 2026 16:37:42 GMT"),
+            Some(1_797_611_862)
+        );
+        assert_eq!(
+            parse_http_date_unix("Thu, 29 Feb 2024 12:00:00 GMT"),
+            Some(1_709_208_000)
+        );
+        assert_eq!(parse_http_date_unix("Fri, 18 Dec 2026 16:37:42 UTC"), None);
+        assert_eq!(parse_http_date_unix("invalid"), None);
+    }
+
+    #[test]
+    fn anchored_unix_secs_prefers_server_clock() {
+        let now = anchored_unix_secs(Some((1_797_611_862, Instant::now()))).unwrap();
+        assert!((1_797_611_862..=1_797_611_865).contains(&now));
+    }
 }

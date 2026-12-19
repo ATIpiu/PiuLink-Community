@@ -124,8 +124,15 @@ final class StreamLayoutPreview extends LinearLayout {
             box(c,w*.24f,h*.18f,w*.52f,h*.045f,0xff383B43);
             int leftH=value(LEFT_HEIGHT), rightH=value(RIGHT_HEIGHT), rightW=value(RIGHT_WIDTH);
             key(c,"›",value(LEFT_INSET),(h-leftH)*value(LEFT_Y)/100,value(LEFT_WIDTH),leftH,22);
-            float rightY = (h - rightH) * value(RIGHT_Y) / 100;
-            key(c, "\u2328", w - rightW - value(RIGHT_INSET), rightY, rightW, rightH, 16);
+            List<StreamRightDockConfig.Item> rightItems = StreamRightDockConfig.load(prefs);
+            int rightCount = Math.max(1, rightItems.size());
+            int totalRightH = rightH * rightCount;
+            float rightY = Math.max(0, h - totalRightH) * value(RIGHT_Y) / 100;
+            float rightX = w - rightW - value(RIGHT_INSET);
+            for (int i = 0; i < rightItems.size(); i++) {
+                String glyph = StreamRightDockConfig.iconLabel(rightItems.get(i).icon);
+                key(c, glyph, rightX, rightY + i * rightH, rightW, rightH, Math.min(16, rightW * 0.42f));
+            }
             float cursor=value(CURSOR_SIZE)*0.19f;
             Path tip=new Path();
             tip.moveTo(w*.56f,h*.38f); tip.rLineTo(0,cursor); tip.rLineTo(cursor*.65f,-cursor*.35f); tip.close();

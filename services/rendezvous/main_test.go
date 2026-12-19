@@ -44,3 +44,129 @@ func TestHostInvite(t *testing.T) {
 	call("publish", owner, doc, 204)
 	call("resolve", room, "", 200)
 }
+
+func TestRevokeRoomRequiresOwnerAndClearsPunchState(t *testing.T) {
+	now := time.Now()
+	d := directory{rooms: map[string]entry{}, now: func() time.Time { return now }}
+	owner := strings.Repeat("a", 64)
+	otherOwner := strings.Repeat("b", 64)
+	id := "12345678-1234-1234-1234-123456789abc"
+	otherID := "12345678-1234-1234-1234-123456789abd"
+	room := roomKey(owner, id)
+	otherRoom := roomKey(otherOwner, otherID)
+
+	// Isolate package-level punch state for this test.
+	savedCalls := punches.calls
+	savedHosts := punches.hosts
+	savedHostWake := punches.hostWake
+	punches.Lock()
+	punches.calls = map[string]*call{}
+	punches.hosts = map[string]hostPoll{}
+	punches.hostWake = map[string]chan struct{}{}
+	punches.Unlock()
+	t.Cleanup(func() {
+		punches.Lock()
+		punches.calls = savedCalls
+		punches.hosts = savedHosts
+		punches.hostWake = savedHostWake
+		punches.Unlock()
+	})
+
+	callAPI := func(method, path, key, body string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(method, prefix+path, strings.NewReader(body))
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		w := httptest.NewRecorder()
+		d.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("%s %s: got %d, want %d", method, path, w.Code, want)
+		}
+	}
+
+	// Publish both rooms and seed host poll + pending call state.
+	callAPI("POST", "v1/publish", owner, `{"hostId":"`+id+`","addresses":["192.168.1.2"]}`, 204)
+	callAPI("POST", "v1/publish", otherOwner, `{"hostId":"`+otherID+`","addresses":["192.168.1.3"]}`, 204)
+
+	hostWake := make(chan struct{})
+	v3Wake0 := make(chan struct{})
+	v3Wake1 := make(chan struct{})
+	punches.Lock()
+	punches.hosts[room] = hostPoll{cert: "dummy", until: now.Add(time.Minute)}
+	punches.hosts[otherRoom] = hostPoll{cert: "dummy2", until: now.Add(time.Minute)}
+	punches.hostWake[room] = hostWake
+	punches.calls[strings.Repeat("1", 32)] = &call{
+		room:    room,
+		expires: now.Add(time.Minute),
+		v3Wake:  [2]chan struct{}{v3Wake0, v3Wake1},
+	}
+	punches.calls[strings.Repeat("2", 32)] = &call{
+		room:    otherRoom,
+		expires: now.Add(time.Minute),
+	}
+	punches.Unlock()
+
+	// Auth and input validation failures.
+	callAPI("DELETE", "v1/revoke", owner, `{"hostId":"`+id+`"}`, 404)
+	callAPI("POST", "v1/revoke", "", `{"hostId":"`+id+`"}`, 401)
+	callAPI("POST", "v1/revoke", "not-a-valid-token", `{"hostId":"`+id+`"}`, 401)
+	callAPI("POST", "v1/revoke", owner, `{"hostId":"bad-uuid"}`, 400)
+	callAPI("POST", "v1/revoke", owner, `{"hostId":"`+id+`","extra":true}`, 400)
+	callAPI("POST", "v1/revoke", owner, `{"hostId":"`+id+`"}{}`, 400)
+
+	// Unauthorized callers (holding only the public room key, or another owner) cannot revoke the room.
+	callAPI("POST", "v1/revoke", room, `{"hostId":"`+id+`"}`, 204)
+	callAPI("POST", "v1/revoke", otherOwner, `{"hostId":"`+id+`"}`, 204)
+	callAPI("POST", "v1/resolve", room, "", 200)
+	punches.Lock()
+	if _, ok := punches.hosts[room]; !ok {
+		punches.Unlock()
+		t.Fatal("unauthorized revoke removed host poll state")
+	}
+	punches.Unlock()
+
+	// Authorized owner revokes the room.
+	callAPI("POST", "v1/revoke", owner, `{"hostId":"`+id+`"}`, 204)
+	// Idempotent second revoke also returns 204.
+	callAPI("POST", "v1/revoke", owner, `{"hostId":"`+id+`"}`, 204)
+
+	// Target room, host poll, and pending call are all cleared immediately.
+	callAPI("POST", "v1/resolve", room, "", 404)
+	callAPI("POST", "v2/identity", room, "", 404)
+	select {
+	case <-hostWake:
+	default:
+		t.Fatal("revoke did not wake long-polling host")
+	}
+	select {
+	case <-v3Wake0:
+	default:
+		t.Fatal("revoke did not wake v3 role 0 waiter")
+	}
+	select {
+	case <-v3Wake1:
+	default:
+		t.Fatal("revoke did not wake v3 role 1 waiter")
+	}
+	punches.Lock()
+	if _, ok := punches.hosts[room]; ok {
+		punches.Unlock()
+		t.Fatal("revoke did not delete host poll state")
+	}
+	if _, ok := punches.calls[strings.Repeat("1", 32)]; ok {
+		punches.Unlock()
+		t.Fatal("revoke did not delete pending call for room")
+	}
+	// Unrelated room remains intact.
+	if _, ok := punches.hosts[otherRoom]; !ok {
+		punches.Unlock()
+		t.Fatal("revoke affected unrelated room host poll state")
+	}
+	if _, ok := punches.calls[strings.Repeat("2", 32)]; !ok {
+		punches.Unlock()
+		t.Fatal("revoke affected unrelated room call")
+	}
+	punches.Unlock()
+	callAPI("POST", "v1/resolve", otherRoom, "", 200)
+}

@@ -919,17 +919,17 @@ impl Worker {
         if self.prelogin_bridge.is_some() {
             if let Some(handoff) = self.prelogin_handoff_event.as_ref() {
                 unsafe { SetEvent(handoff.as_raw_handle()) };
-                if let Some(bridge) = self.prelogin_bridge.as_ref() {
-                    if unsafe { WaitForSingleObject(bridge.process.as_raw_handle(), 1500) }
-                        != WAIT_OBJECT_0
-                    {
-                        eprintln!(
-                            "PiuLink service: pre-login bridge did not exit within 1500ms on handoff; terminating"
-                        );
-                    }
+                let exited = self.prelogin_bridge.as_ref().is_some_and(|bridge| unsafe {
+                    WaitForSingleObject(bridge.process.as_raw_handle(), 1500) == WAIT_OBJECT_0
+                });
+                if exited {
+                    drop(self.prelogin_bridge.take());
+                } else {
+                    eprintln!(
+                        "PiuLink service: pre-login bridge still draining active session on handoff; deferring reap"
+                    );
                 }
             }
-            drop(self.prelogin_bridge.take());
         }
         self.prelogin_bridge_retry_at = None;
         if let Err(error) = Self::launch_tray_with_token(&user_token) {

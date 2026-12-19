@@ -133,6 +133,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private int codecRecoveryAttempts = 0;
     private static final int MAX_STALL_RECOVERIES_PER_EPISODE = 3;
     private int stallRecoveryCount = 0;
+    private final DecoderOperatingRatePolicy operatingRatePolicy = new DecoderOperatingRatePolicy();
+    private volatile boolean pendingHdrRestart = false;
+    private MediaCodecInfo activeDecoderInfo;
+    private String activeMimeType;
 
     private MediaFormat inputFormat;
     private MediaFormat outputFormat;
@@ -151,7 +155,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private volatile int recentReceivedVideoKbps;
     private volatile long recentVideoSampleAtMs;
     private volatile long lastDecodeUnitAtMs;
-    private volatile long lastRenderedFrameAtMs;
+    private final VideoRenderWatchdog renderWatchdog =
+            new VideoRenderWatchdog(Build.VERSION.SDK_INT >= Build.VERSION_CODES.M);
+    private boolean firstFrameSubmitted;
 
     private long lastTimestampUs;
     private int lastFrameNumber;
@@ -684,18 +690,24 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             liveVideoCaps = caps;
         }
 
-        return MoonBridge.rustCodec(0, 0, false, (operation, attempt) -> {
+        int result = MoonBridge.rustCodec(0, 0, false, (operation, attempt) -> {
             if (operation == 1) {
                 maxDecodeWidth = initialWidth;
                 maxDecodeHeight = initialHeight;
                 return 0;
             }
             MediaFormat format = createBaseMediaFormat(mimeType);
-            boolean more = MediaCodecHelper.setDecoderLowLatencyOptions(format, decoderInfo, attempt);
+            boolean more = MediaCodecHelper.setDecoderLowLatencyOptions(
+                    format, decoderInfo, attempt, operatingRatePolicy.isAllowed());
             boolean expanded = maxDecodeWidth != initialWidth || maxDecodeHeight != initialHeight;
             if (tryConfigureDecoder(decoderInfo, format, !expanded && !more && throwOnCodecError)) return 1;
             return more ? 2 : expanded ? 3 : 0;
         });
+        if (result == 0) {
+            activeDecoderInfo = decoderInfo;
+            activeMimeType = mimeType;
+        }
+        return result;
     }
 
     public int initializeDecoder(boolean throwOnCodecError) {
@@ -797,11 +809,14 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 private android.util.Size renderedSize;
                 @Override
                 public void onFrameRendered(MediaCodec mediaCodec, long presentationTimeUs, long renderTimeNanos) {
+                    if (presentationTimeUs != Long.MAX_VALUE) {
+                        renderWatchdog.noteFrameRendered(SystemClock.elapsedRealtime());
+                        stallRecoveryCount = 0;
+                    }
                     if (!reported && presentationTimeUs != Long.MAX_VALUE) {
                         reported = true;
                         LimeLog.info("PiuLink desktop first frame monotonicMs=" + renderTimeNanos / 1000000L);
                         perfListener.onFirstVideoFrameRendered();
-                        if (liveVideoCaps == null) mediaCodec.setOnFrameRenderedListener(null, null);
                     }
                     android.util.Size size = decodedSize;
                     if (size != null && !size.equals(renderedSize) && presentationTimeUs != Long.MAX_VALUE &&
@@ -827,6 +842,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         this.hasLastMinLatencyPresent = false;
         this.cachedVsyncPeriodNs = 0L;
         this.stallRecoveryCount = 0;
+        this.firstFrameSubmitted = false;
+        this.renderWatchdog.reset();
+        this.operatingRatePolicy.reset();
+        this.pendingHdrRestart = false;
 
         DiagnosticReport.playbackEvent("stream.android.video_format",
                 "PiuLink negotiated video format=0x" + Integer.toHexString(format) +
@@ -862,6 +881,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 hasLastMinLatencyPresent = false;
                 cachedVsyncPeriodNs = 0L;
 
+                boolean expectedHdrRestart = pendingHdrRestart;
+                pendingHdrRestart = false;
+
                 try {
                     int result = MoonBridge.rustCodec(1, codecRecoveryType.get(),
                             Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP, (stage, ignored) -> {
@@ -873,6 +895,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                         try {
                             DiagnosticReport.playbackEvent("stream.android.decoder_recovery",
                                     "Decoder recovery step " + stage, stage);
+                            if (stage >= 2 && operatingRatePolicy.onRuntimeRecovery(expectedHdrRestart)) {
+                                LimeLog.warning("Disabling max operating rate for remainder of session after runtime decoder recovery (stage=" + stage + ")");
+                                stripAggressiveOperatingRateFromConfiguredFormat();
+                            }
                             switch (stage) {
                                 case 1: videoDecoder.flush(); break;
                                 case 2: videoDecoder.stop(); configureAndStartDecoder(configuredFormat); break;
@@ -1043,10 +1069,26 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         return false;
     }
 
+    private void stripAggressiveOperatingRateFromConfiguredFormat() {
+        if (configuredFormat == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                !configuredFormat.containsKey(MediaFormat.KEY_OPERATING_RATE)) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            configuredFormat.removeKey(MediaFormat.KEY_OPERATING_RATE);
+        } else if (activeMimeType != null && activeDecoderInfo != null) {
+            MediaFormat fallback = createBaseMediaFormat(activeMimeType);
+            MediaCodecHelper.setDecoderLowLatencyOptions(fallback, activeDecoderInfo, 0, false);
+            configuredFormat = fallback;
+        }
+    }
+
     private void noteFrameSubmitted() {
-        boolean first = lastRenderedFrameAtMs == 0;
-        lastRenderedFrameAtMs = SystemClock.elapsedRealtime();
-        stallRecoveryCount = 0;
+        boolean first = !firstFrameSubmitted;
+        firstFrameSubmitted = true;
+        if (renderWatchdog.noteFrameSubmitted(SystemClock.elapsedRealtime())) {
+            stallRecoveryCount = 0;
+        }
         activeWindowVideoStats.totalFramesRendered++;
         // Lollipop has no MediaCodec.OnFrameRenderedListener. A successful
         // release to the Surface is the earliest available confirmation.
@@ -1417,6 +1459,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
             // HACK: Reset codec recovery attempt counter, since this is an expected "recovery"
             codecRecoveryAttempts = 0;
+            pendingHdrRestart = true;
 
             // Promote None/Flush to Restart and leave Reset alone
             if (!codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_NONE, CR_RECOVERY_TYPE_RESTART)) {
@@ -1930,8 +1973,15 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     }
 
     public long getLastRenderedFrameAgeMs() {
-        long last = lastRenderedFrameAtMs;
-        return last == 0 ? -1 : Math.max(0, SystemClock.elapsedRealtime() - last);
+        return renderWatchdog.getEffectiveRenderAgeMs(SystemClock.elapsedRealtime());
+    }
+
+    public long getLastSubmittedFrameAgeMs() {
+        return renderWatchdog.getLastSubmittedFrameAgeMs(SystemClock.elapsedRealtime());
+    }
+
+    public boolean isRenderCallbackObserved() {
+        return renderWatchdog.isRenderCallbackObserved();
     }
 
     static class DecoderHungException extends RuntimeException {

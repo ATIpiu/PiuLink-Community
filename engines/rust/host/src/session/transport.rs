@@ -270,9 +270,15 @@ impl Transport {
                 rtsp_record::seal(key, true, outgoing, &mut record),
                 "RTSP reply encryption failed"
             );
-            if play && !stop.load(Ordering::Acquire) {
+            if play {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 termination.start_media();
                 self.control.activate()?;
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
             }
             socket.write_all(&record)?;
             socket.flush()?;

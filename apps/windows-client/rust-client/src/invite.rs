@@ -223,12 +223,58 @@ struct Opened {
     ticket: String,
 }
 
+/// Parses an HTTP `Date` header (IMF-fixdate, e.g. `Fri, 18 Dec 2026 16:37:42 GMT`)
+/// into Unix epoch seconds so client offer timestamps stay anchored to the server clock.
+fn parse_http_date_unix(value: &str) -> Option<i64> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    if parts.len() != 6 || parts[5] != "GMT" {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let mut hms = parts[4].split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
 fn request_single<T: DeserializeOwned>(
     service_base: &str,
     room: &str,
     action: &str,
     body: Option<&serde_json::Value>,
-) -> Result<T, (u8, String)> {
+) -> Result<(T, Option<i64>), (u8, String)> {
     let client: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_global(Some(DIRECTORY_TIMEOUT))
@@ -274,21 +320,28 @@ fn request_single<T: DeserializeOwned>(
             ))
         }
     };
-    reply
+    let server_now = reply
+        .headers()
+        .get("Date")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_http_date_unix);
+    let parsed = reply
         .into_body()
         .into_with_config()
         .limit(DIRECTORY_LIMIT)
         .read_json()
-        .map_err(|_| (1, "邀请服务返回了无效的直连信息。".into()))
+        .map_err(|_| (1, "邀请服务返回了无效的直连信息。".into()))?;
+    Ok((parsed, server_now))
 }
 
 fn race_identity(
     candidates: &[String],
     room: &str,
     cancelled: &AtomicBool,
-) -> Result<(String, PeerInfo), String> {
+) -> Result<(String, PeerInfo, Option<(i64, Instant)>), String> {
     check(cancelled)?;
-    let (tx, rx) = mpsc::channel::<Result<(String, PeerInfo), (u8, String)>>();
+    let (tx, rx) =
+        mpsc::channel::<Result<(String, PeerInfo, Option<(i64, Instant)>), (u8, String)>>();
     let room_owned = Zeroizing::new(room.to_owned());
     let total = candidates.len();
     for base in candidates {
@@ -297,7 +350,9 @@ fn race_identity(
         let room_owned = room_owned.clone();
         thread::spawn(move || {
             let res = request_single::<PeerInfo>(&base, room_owned.as_str(), "identity", None)
-                .map(|peer| (base, peer));
+                .map(|(peer, server_now)| {
+                    (base, peer, server_now.map(|unix| (unix, Instant::now())))
+                });
             let _ = tx.send(res);
         });
     }
@@ -342,7 +397,7 @@ fn open_single_cancellable(
     let room_owned = Zeroizing::new(room.to_owned());
     thread::spawn(move || {
         let res = request_single::<Opened>(&base_owned, room_owned.as_str(), "open", Some(&body))
-            .and_then(|reply| {
+            .and_then(|(reply, _)| {
                 let ticket = Zeroizing::new(reply.ticket);
                 if ticket.len() != 64 || !ticket.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                     Err((1, "邀请服务返回了无效的直连票据。".into()))
@@ -370,7 +425,7 @@ fn open_single_cancellable(
 fn open_sequential(
     ordered_servers: &[String],
     room: &str,
-    timestamp: i64,
+    server_clock: Option<(i64, Instant)>,
     peer_key: &RsaPublicKey,
     identity: &InviteCredentials,
     secret: &[u8; 32],
@@ -380,6 +435,15 @@ fn open_sequential(
     for base in ordered_servers {
         check(cancelled)?;
         let id = Uuid::new_v4().simple().to_string();
+        let timestamp = match server_clock {
+            Some((server_unix, captured_at)) => {
+                server_unix.saturating_add(captured_at.elapsed().as_secs() as i64)
+            }
+            None => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "本机时间无效，无法建立邀请连接。".to_owned())?
+                .as_secs() as i64,
+        };
         let offer = create_offer(room, &id, timestamp, peer_key, identity, secret)?;
         let body = serde_json::to_value(&offer)
             .map_err(|_| "无法构造直连邀请请求。".to_owned())?;
@@ -402,7 +466,8 @@ fn open_sequential(
 
 fn connect(invite: &Invite<'_>, cancelled: &AtomicBool) -> Result<native::Tunnel, String> {
     let candidates = crate::devices::candidate_rendezvous_servers(&invite.service_base());
-    let (winning_identity_base, peer) = race_identity(&candidates, invite.room, cancelled)?;
+    let (winning_identity_base, peer, server_clock) =
+        race_identity(&candidates, invite.room, cancelled)?;
     let public_direct = invite.host_key.and(peer.public_direct.as_deref());
     if public_direct == Some("disabled") {
         return Err(
@@ -416,10 +481,6 @@ fn connect(invite: &Invite<'_>, cancelled: &AtomicBool) -> Result<native::Tunnel
         invite.host_key,
         identity.pin.as_ref().map(AsRef::as_ref),
     )?;
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "本机时间无效，无法建立邀请连接。".to_owned())?
-        .as_secs() as i64;
     let mut secret = Zeroizing::new([0u8; 32]);
     OsRng
         .try_fill_bytes(secret.as_mut())
@@ -434,7 +495,7 @@ fn connect(invite: &Invite<'_>, cancelled: &AtomicBool) -> Result<native::Tunnel
     let (winning_base, winning_id, ticket) = open_sequential(
         &ordered_servers,
         invite.room,
-        timestamp,
+        server_clock,
         &peer_key,
         &identity,
         &secret,

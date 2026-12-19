@@ -55,7 +55,9 @@ impl DisplayCompanionServer {
                             .spawn(move || {
                                 let _peer_guard = peer_guard;
                                 let _guard = guard;
-                                let _ = handle_connection(stream, peer_ip, &conn_ctx);
+                                if let Err(err) = handle_connection(stream, peer_ip, &conn_ctx) {
+                                    eprintln!("[piulink-host] companion connection error from {peer_ip}: {err}");
+                                }
                             })
                             .is_err()
                         {

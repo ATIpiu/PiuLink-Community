@@ -356,6 +356,7 @@ pub(super) fn handle_ui_event(
                                     }
                                     Ok(Reply::Removed) => {
                                         let sel = s.selected_id.clone();
+                                        crate::invite::invalidate_idle_tunnels();
                                         s.devices.retain(|d| d.target() != sel);
                                         s.selected_id = s
                                             .devices

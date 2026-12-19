@@ -112,17 +112,12 @@ function Step-PatchVersion([string]$Version) {
 }
 
 function Resolve-HostVersion {
-    if ($PiuLinkPureRust -eq '1') {
-        $cargoToml = Join-Path $RepoRoot 'apps\windows-host\rust-host\Cargo.toml'
-        $raw = Get-Content -LiteralPath $cargoToml -Raw
-        if ($raw -match '(?m)^version\s*=\s*"([^"]+)"') {
-            return $Matches[1].Trim()
-        }
-        throw "Cannot parse version from $cargoToml."
+    $cargoToml = Join-Path $RepoRoot 'apps\windows-host\rust-host\Cargo.toml'
+    $raw = Get-Content -LiteralPath $cargoToml -Raw
+    if ($raw -match '(?m)^version\s*=\s*"([^"]+)"') {
+        return $Matches[1].Trim()
     }
-    $csproj = Join-Path $RepoRoot 'apps\windows-host\src\PiuLink.Host\PiuLink.Host.csproj'
-    [xml]$xml = Get-Content -LiteralPath $csproj -Raw
-    return $xml.SelectSingleNode('/Project/PropertyGroup/Version').InnerText.Trim()
+    throw "Cannot parse version from $cargoToml."
 }
 
 function Resolve-ClientVersion {

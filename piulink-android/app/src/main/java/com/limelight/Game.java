@@ -300,6 +300,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private TextView virtualKeysMenuButton;
     private TextView virtualKeysEditMenuButton;
     private com.limelight.piulink.virtualkeys.VirtualKeyOverlayController virtualKeyOverlay;
+    private boolean gameLookMode;
+    private int gameLookPointerId = MotionEvent.INVALID_POINTER_ID;
+    private float gameLookLastX;
+    private float gameLookLastY;
+    private float gameLookAccumX;
+    private float gameLookAccumY;
+    private static final float GAME_LOOK_SENSITIVITY = 1.6f;
     private TextView performanceMenuButton;
     private TextView pipMenuButton;
     private TextView backgroundDurationMenuButton;
@@ -416,6 +423,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                                         "render_stalled", renderStalled,
                                         "decode_unit_age_ms", decodeAgeMs,
                                         "render_age_ms", renderAgeMs,
+                                        "submitted_age_ms", decoderRenderer.getLastSubmittedFrameAgeMs(),
+                                        "render_callback_observed", decoderRenderer.isRenderCallbackObserved(),
                                         "connected_for_ms", connectedForMs));
                     }
                     if (!receiveStalled && renderStalled) {
@@ -2773,12 +2782,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (dock == null) return;
         int buttonHeight = StreamLayout.RIGHT_HEIGHT.read(layoutPrefs);
         int buttonWidth = StreamLayout.RIGHT_WIDTH.read(layoutPrefs);
-        sizeEdgeControl(dock, buttonWidth, buttonHeight, StreamLayout.RIGHT_Y.read(layoutPrefs),
+        int itemCount = Math.max(1, dock.getChildCount());
+        int totalHeight = buttonHeight * itemCount;
+        int maxHeightDp = Math.max(buttonHeight, Math.round(height / getResources().getDisplayMetrics().density));
+        sizeEdgeControl(dock, buttonWidth, Math.min(totalHeight, maxHeightDp), StreamLayout.RIGHT_Y.read(layoutPrefs),
                 StreamLayout.RIGHT_INSET.read(layoutPrefs), true, height);
-        View keyboard = findViewById(R.id.quickStreamKeyboard);
-        keyboard.setLayoutParams(new LinearLayout.LayoutParams(-1, dpToPixels(buttonHeight)));
-        int padding = dpToPixels(Math.min(buttonHeight, buttonWidth) / 4);
-        keyboard.setPadding(padding, padding, padding, padding);
+        int padding = dpToPixels(Math.max(6, Math.min(buttonHeight, buttonWidth) / 4));
+        for (int i = 0; i < dock.getChildCount(); i++) {
+            View child = dock.getChildAt(i);
+            child.setLayoutParams(new LinearLayout.LayoutParams(-1, dpToPixels(buttonHeight)));
+            child.setPadding(padding, padding, padding, padding);
+        }
     }
 
     private void applyResponsiveStreamOverlayLayout() {
@@ -3026,6 +3040,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void drawTouchPointer() {
+        if (gameLookMode) {
+            if (touchCursor != null) touchCursor.setVisibility(View.GONE);
+            return;
+        }
         if (touchCursor == null || !touchCursorActive || !touchPointerKnown) return;
         if (hostCursorShape == 13) {
             touchCursor.setVisibility(View.GONE);
@@ -3371,12 +3389,109 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void cancelActiveTouches() {
+        resetGameLookTouch();
         for (TouchContext context : touchContextMap) {
             if (context == null) continue;
             context.cancelTouch();
             context.setPointerCount(0);
         }
         if (inputHints != null) inputHints.cancelTap();
+    }
+
+    private void resetGameLookTouch() {
+        gameLookPointerId = MotionEvent.INVALID_POINTER_ID;
+        gameLookAccumX = 0f;
+        gameLookAccumY = 0f;
+    }
+
+    private void setGameLookMode(boolean enabled) {
+        if (this.gameLookMode == enabled) return;
+        this.gameLookMode = enabled;
+        cancelActiveTouches();
+        if (touchCursor != null) {
+            if (enabled) {
+                touchCursor.setVisibility(View.GONE);
+            } else {
+                drawTouchPointer();
+            }
+        }
+        showStreamToast(getString(enabled ? R.string.stream_toast_game_look_on : R.string.stream_toast_game_look_off));
+        refreshRightDock();
+    }
+
+    private boolean handleGameLookTouch(MotionEvent event) {
+        int action = event.getActionMasked();
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                if (gameLookPointerId == MotionEvent.INVALID_POINTER_ID) {
+                    int idx = event.getActionIndex();
+                    gameLookPointerId = event.getPointerId(idx);
+                    gameLookLastX = event.getX(idx);
+                    gameLookLastY = event.getY(idx);
+                    gameLookAccumX = 0f;
+                    gameLookAccumY = 0f;
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (gameLookPointerId == MotionEvent.INVALID_POINTER_ID) return true;
+                int idx = event.findPointerIndex(gameLookPointerId);
+                if (idx < 0) {
+                    resetGameLookTouch();
+                    return true;
+                }
+                float totalDx = 0f;
+                float totalDy = 0f;
+                for (int i = 0; i < event.getHistorySize(); i++) {
+                    float hx = event.getHistoricalX(idx, i);
+                    float hy = event.getHistoricalY(idx, i);
+                    totalDx += hx - gameLookLastX;
+                    totalDy += hy - gameLookLastY;
+                    gameLookLastX = hx;
+                    gameLookLastY = hy;
+                }
+                float curX = event.getX(idx);
+                float curY = event.getY(idx);
+                totalDx += curX - gameLookLastX;
+                totalDy += curY - gameLookLastY;
+                gameLookLastX = curX;
+                gameLookLastY = curY;
+
+                gameLookAccumX += totalDx * GAME_LOOK_SENSITIVITY;
+                gameLookAccumY += totalDy * GAME_LOOK_SENSITIVITY;
+                int sendX = Math.round(gameLookAccumX);
+                int sendY = Math.round(gameLookAccumY);
+                if ((sendX != 0 || sendY != 0) && conn != null) {
+                    gameLookAccumX -= sendX;
+                    gameLookAccumY -= sendY;
+                    sendX = Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, sendX));
+                    sendY = Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, sendY));
+                    conn.sendMouseMove((short) sendX, (short) sendY);
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_POINTER_UP: {
+                int idx = event.getActionIndex();
+                if (event.getPointerId(idx) == gameLookPointerId) {
+                    resetGameLookTouch();
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                resetGameLookTouch();
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    private void refreshRightDock() {
+        LinearLayout dock = findViewById(R.id.streamQuickDock);
+        if (dock != null) {
+            populateRightDock(dock);
+        }
     }
 
     private boolean handlePinch(View view, MotionEvent e) {
@@ -3474,21 +3589,169 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         return Math.round(dp * getResources().getDisplayMetrics().density);
     }
 
+    private void populateRightDock(LinearLayout dock) {
+        dock.removeAllViews();
+        List<com.limelight.piulink.StreamRightDockConfig.Item> items =
+                com.limelight.piulink.StreamRightDockConfig.load(layoutPrefs);
+        int tint = androidx.core.content.ContextCompat.getColor(this, R.color.piulink_text_primary);
+        int activeTint = androidx.core.content.ContextCompat.getColor(this, R.color.piulink_blue);
+        int buttonHeight = StreamLayout.RIGHT_HEIGHT.read(layoutPrefs);
+        int buttonWidth = StreamLayout.RIGHT_WIDTH.read(layoutPrefs);
+        int pad = dpToPixels(Math.max(6, Math.min(buttonHeight, buttonWidth) / 4));
+        for (com.limelight.piulink.StreamRightDockConfig.Item item : items) {
+            android.widget.ImageButton btn = new android.widget.ImageButton(this);
+            btn.setBackgroundResource(android.R.color.transparent);
+            android.util.TypedValue outValue = new android.util.TypedValue();
+            if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground, outValue, true)) {
+                btn.setBackgroundResource(outValue.resourceId);
+            }
+            btn.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+            btn.setPadding(pad, pad, pad, pad);
+            btn.setFocusable(true);
+            boolean isActive = !item.isShortcut() && (
+                    (com.limelight.piulink.StreamRightDockConfig.FN_GAME_LOOK.equals(item.action) && gameLookMode)
+                    || (com.limelight.piulink.StreamRightDockConfig.FN_VIRTUAL_WASD.equals(item.action)
+                            && virtualKeyOverlay != null && virtualKeyOverlay.isEnabled())
+                    || (com.limelight.piulink.StreamRightDockConfig.FN_EDIT_CONTROLS.equals(item.action)
+                            && virtualKeyOverlay != null && virtualKeyOverlay.isEditMode())
+            );
+            btn.setImageDrawable(com.limelight.piulink.StreamRightDockConfig.createIconDrawable(
+                    this, item.icon, isActive ? activeTint : tint));
+            String desc = item.displayLabel(this);
+            btn.setContentDescription(desc);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                btn.setTooltipText(desc);
+            }
+            if (com.limelight.piulink.StreamRightDockConfig.FN_KEYBOARD.equals(item.action) && !item.isShortcut()) {
+                btn.setId(R.id.quickStreamKeyboard);
+            }
+            btn.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                executeRightDockItem(item);
+            });
+            dock.addView(btn, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dpToPixels(buttonHeight)));
+        }
+        if (!usesBottomShortcuts() && shortcutRailTrigger != null) {
+            dock.addView(shortcutRailTrigger, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dpToPixels(buttonHeight)));
+        }
+    }
+
+    private void executeRightDockItem(com.limelight.piulink.StreamRightDockConfig.Item item) {
+        if (!connected || leavingStream || item == null) return;
+        if (item.isShortcut()) {
+            sendRightDockChord(item.keyCode, item.modifiers);
+            return;
+        }
+        switch (item.action) {
+            case com.limelight.piulink.StreamRightDockConfig.FN_KEYBOARD:
+                toggleKeyboard();
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_SHOW_DESKTOP:
+                sendRightDockChord(KeyEvent.KEYCODE_D, KeyboardPacket.MODIFIER_META);
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_SCREENSHOT:
+                sendRightDockChord(KeyEvent.KEYCODE_S,
+                        (byte) (KeyboardPacket.MODIFIER_META | KeyboardPacket.MODIFIER_SHIFT));
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_PRINT_SCREEN:
+                sendRightDockChord(KeyEvent.KEYCODE_SYSRQ, (byte) 0);
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_TASK_VIEW:
+                sendRightDockChord(KeyEvent.KEYCODE_TAB, KeyboardPacket.MODIFIER_META);
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_WINDOW_NEXT:
+                sendRightDockChord(KeyEvent.KEYCODE_TAB, KeyboardPacket.MODIFIER_ALT);
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_WINDOW_PREV:
+                sendRightDockChord(KeyEvent.KEYCODE_TAB,
+                        (byte) (KeyboardPacket.MODIFIER_ALT | KeyboardPacket.MODIFIER_SHIFT));
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_CLOSE_WINDOW:
+                sendRightDockChord(KeyEvent.KEYCODE_F4, KeyboardPacket.MODIFIER_ALT);
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_TASK_MANAGER:
+                sendRightDockChord(KeyEvent.KEYCODE_ESCAPE,
+                        (byte) (KeyboardPacket.MODIFIER_CTRL | KeyboardPacket.MODIFIER_SHIFT));
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_STATS:
+                setPerformanceOverlayEnabled(!prefConfig.enablePerfOverlay);
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_MIC:
+                clickMicrophone();
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_MOUSE_MODE:
+                setTouchMode(!prefConfig.touchscreenTrackpad);
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_GAME_LOOK:
+                setGameLookMode(!gameLookMode);
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_VIRTUAL_WASD:
+                if (virtualKeyOverlay != null) {
+                    boolean next = !virtualKeyOverlay.isEnabled();
+                    virtualKeyOverlay.setEnabled(next);
+                    updateStreamMenuSettingStates();
+                    showStreamToast(getString(next ? R.string.stream_toast_vkeys_on : R.string.stream_toast_vkeys_off));
+                    refreshRightDock();
+                }
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_EDIT_CONTROLS:
+                if (virtualKeyOverlay != null) {
+                    virtualKeyOverlay.setEditMode(!virtualKeyOverlay.isEditMode());
+                    updateStreamMenuSettingStates();
+                    refreshRightDock();
+                }
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_MENU:
+                setStreamMenuOpen(!streamMenuOpen, true);
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_PIP:
+                enterBackgroundFromMenu();
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_SHORTCUT_RAIL:
+                setShortcutRailOpen(!shortcutRailOpen, true);
+                break;
+            case com.limelight.piulink.StreamRightDockConfig.FN_DISCONNECT:
+                disconnectFromStreamMenu();
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void sendRightDockChord(int keyCode, byte modifiers) {
+        if (conn == null || keyboardTranslator == null || keyCode == KeyEvent.KEYCODE_UNKNOWN) return;
+        releaseActiveShortcutRailChord();
+        sendShortcutModifiers(RAIL_KEYS, modifiers, true);
+        if (!sendTranslatedShortcutKey(RAIL_KEYS, keyCode, KeyboardPacket.KEY_DOWN)) {
+            sendShortcutModifiers(RAIL_KEYS, modifiers, false);
+            return;
+        }
+        activeShortcutRailAction = "__right_dock__";
+        activeShortcutRailKeyCode = keyCode;
+        activeShortcutRailModifiers = modifiers;
+        streamView.postDelayed(() -> {
+            if ("__right_dock__".equals(activeShortcutRailAction) && activeShortcutRailKeyCode == keyCode) {
+                releaseActiveShortcutRailChord();
+            }
+            if (streamView != null) streamView.requestFocus();
+        }, 80);
+    }
+
     private void setupShortcutRail() {
         shortcutRail = findViewById(R.id.shortcutRail);
         shortcutRailItems = findViewById(R.id.shortcutRailItems);
         shortcutRailTrigger = findViewById(R.id.shortcutRailHandle);
-        View dock = findViewById(R.id.streamQuickDock);
+        LinearLayout dock = findViewById(R.id.streamQuickDock);
         shortcutRailHandle = dock != null ? dock : shortcutRailTrigger;
         if (dock != null) {
-            dock.findViewById(R.id.quickStreamKeyboard).setOnClickListener(v -> {
-                if (connected && !leavingStream) toggleKeyboard();
-            });
+            populateRightDock(dock);
         }
 
         if (usesBottomShortcuts()) {
             shortcutRail.setVisibility(View.GONE);
-            shortcutRailTrigger.setVisibility(View.GONE);
+            if (shortcutRailTrigger != null) shortcutRailTrigger.setVisibility(View.GONE);
             if (dock != null) dock.setVisibility(View.VISIBLE);
             return;
         }
@@ -6397,6 +6660,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         }
 
+        if (gameLookMode && event.getPointerCount() > 0
+                && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
+                && (virtualKeyOverlay == null || !virtualKeyOverlay.isEditMode())
+                && (virtualController == null
+                    || (virtualController.getControllerMode() != VirtualController.ControllerMode.MoveButtons
+                        && virtualController.getControllerMode() != VirtualController.ControllerMode.ResizeButtons))) {
+            return handleGameLookTouch(event);
+        }
         if (handlePinch(view, event)) return true;
         if (event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER &&
                 (viewport.scale != 1f || viewport.x != 0f || viewport.y != 0f)) {
@@ -6438,7 +6709,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 setShortcutRailOpen(!shortcutRailOpen, true);
             } else if (openLeft) {
                 setStreamMenuOpen(!streamMenuOpen, true);
-            } else if (streamMenuOpen && containsRawPoint(findViewById(R.id.quickStreamKeyboard), event.getRawX(), event.getRawY())) {
+            } else if (streamMenuOpen && containsRawPoint(findViewById(R.id.streamQuickDock), event.getRawX(), event.getRawY())) {
                 // The visible dock remains actionable even while the opposite menu is open.
                 setStreamMenuOpen(false, false);
                 return super.dispatchTouchEvent(event);
@@ -7147,6 +7418,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             connecting = true;
             conn.start(new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx),
                     decoderRenderer, Game.this);
+        } else if (connected || connecting) {
+            decoderRenderer.setRenderTarget(holder);
         }
     }
 
@@ -7197,6 +7470,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         surfaceCreated = false;
 
         if (attemptedConnection) {
+            if (backgroundSession != null && !leavingStream && !isFinishing()) {
+                // BackgroundStreamService keeps the session alive across Activity stop;
+                // detach the destroyed surface without tearing down NvConnection.
+                decoderRenderer.setRenderTarget(null);
+                return;
+            }
             // Let the decoder know immediately that the surface is gone
             decoderRenderer.prepareForStop();
 

@@ -389,6 +389,7 @@ fn restore_helpers_cover_monitor_modes_vdd_teardown_and_late_settle() {
         primary_monitor_path: None,
         monitor_scales: vec![],
         monitor_modes: vec![],
+        fault_attempts: 0,
     };
 
     // Empty entry -> no expected paths, no late-settle pass, no VDD teardown.
@@ -565,4 +566,173 @@ fn clamp_window_rect_brings_offscreen_and_oversized_windows_into_work_area() {
         mode_ops::clamp_window_rect_to_work_area(1500, 600, 2300, 1200, 0, 0, 1920, 1040),
         Some((1120, 440, 800, 600))
     );
+}
+
+#[test]
+fn window_identity_checks_pid_tid_class_and_legacy_records() {
+    let rec = crate::recovery::WindowPlacementRecord {
+        hwnd: 0x1234,
+        title: "Editor".to_string(),
+        left: 100,
+        top: 100,
+        right: 900,
+        bottom: 700,
+        pid: 4242,
+        tid: 777,
+        class_name: "Chrome_WidgetWin_1".to_string(),
+        ..Default::default()
+    };
+    assert!(mode_ops::window_identity_matches(
+        &rec,
+        4242,
+        777,
+        "Chrome_WidgetWin_1"
+    ));
+    assert!(!mode_ops::window_identity_matches(
+        &rec,
+        9999,
+        777,
+        "Chrome_WidgetWin_1"
+    ));
+    assert!(!mode_ops::window_identity_matches(
+        &rec,
+        4242,
+        777,
+        "Notepad"
+    ));
+    assert!(mode_ops::window_identity_matches(
+        &rec,
+        4242,
+        888,
+        "chrome_widgetwin_1"
+    ));
+
+    // Legacy record without PID verifies class_name when present.
+    let legacy = crate::recovery::WindowPlacementRecord {
+        hwnd: 0x5678,
+        title: "Legacy".to_string(),
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+        ..Default::default()
+    };
+    assert!(mode_ops::window_identity_matches(&legacy, 123, 456, "Any"));
+}
+
+#[test]
+fn borderless_fullscreen_detection_distinguishes_games_from_normal_windows() {
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_THICKFRAME: u32 = 0x0004_0000;
+    let bounds = (0, 0, 1920, 1080);
+
+    assert!(mode_ops::is_borderless_fullscreen(
+        WS_POPUP,
+        (0, 0, 1920, 1080),
+        bounds
+    ));
+    assert!(mode_ops::is_borderless_fullscreen(
+        0,
+        (1, 1, 1919, 1079),
+        bounds
+    ));
+    assert!(!mode_ops::is_borderless_fullscreen(
+        WS_CAPTION | WS_THICKFRAME,
+        (0, 0, 1920, 1080),
+        bounds
+    ));
+    assert!(!mode_ops::is_borderless_fullscreen(
+        WS_POPUP,
+        (0, 0, 1280, 720),
+        bounds
+    ));
+}
+
+#[test]
+fn resolve_restore_target_rect_validates_monitor_presence_and_visibility() {
+    let mon_a = r"\\?\DISPLAY#MONA#1".to_string();
+    let mon_b = r"\\?\DISPLAY#MONB#1".to_string();
+    let active = vec![
+        (Some(mon_a.clone()), (0, 0, 1920, 1040)),
+        (Some(mon_b.clone()), (1920, 0, 3840, 1040)),
+    ];
+
+    // Window on online monitor A with normal rect from WINDOWPLACEMENT.
+    let rec_a = crate::recovery::WindowPlacementRecord {
+        hwnd: 1,
+        show_cmd: 3, // maximized
+        normal_left: 100,
+        normal_top: 100,
+        normal_right: 1100,
+        normal_bottom: 700,
+        monitor_device_path: Some(mon_a),
+        ..Default::default()
+    };
+    assert_eq!(
+        mode_ops::resolve_restore_target_rect(&rec_a, &active),
+        Some((100, 100, 1100, 700))
+    );
+
+    // Window on offline monitor C -> None (never push to offline coords).
+    let rec_offline = crate::recovery::WindowPlacementRecord {
+        hwnd: 2,
+        left: 4000,
+        top: 100,
+        right: 4800,
+        bottom: 700,
+        monitor_device_path: Some(r"\\?\DISPLAY#MONC#1".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        mode_ops::resolve_restore_target_rect(&rec_offline, &active),
+        None
+    );
+
+    // Off-workarea rect on online monitor B gets clamped into B's work area.
+    let rec_b_shifted = crate::recovery::WindowPlacementRecord {
+        hwnd: 3,
+        left: 4000,
+        top: 100,
+        right: 4800,
+        bottom: 700,
+        monitor_device_path: Some(mon_b),
+        ..Default::default()
+    };
+    assert_eq!(
+        mode_ops::resolve_restore_target_rect(&rec_b_shifted, &active),
+        Some((3040, 100, 3840, 700))
+    );
+
+    // Secondary monitor window is still considered visible (not dragged to primary by gather).
+    let work_areas = vec![(0, 0, 1920, 1040), (1920, 0, 3840, 1040)];
+    assert!(mode_ops::is_rect_visible_on_any_monitor(
+        (2000, 100, 3000, 800),
+        &work_areas
+    ));
+    assert!(!mode_ops::is_rect_visible_on_any_monitor(
+        (5000, 100, 5800, 800),
+        &work_areas
+    ));
+}
+
+#[test]
+fn window_placement_record_deserializes_legacy_json_without_extended_fields() {
+    let legacy = serde_json::json!({
+        "hwnd": 12345,
+        "title": "Old Record",
+        "left": 10,
+        "top": 20,
+        "right": 810,
+        "bottom": 620
+    });
+    let rec: crate::recovery::WindowPlacementRecord =
+        serde_json::from_value(legacy).expect("legacy WindowPlacementRecord must deserialize");
+    assert_eq!(rec.hwnd, 12345);
+    assert_eq!(rec.pid, 0);
+    assert_eq!(rec.tid, 0);
+    assert!(rec.class_name.is_empty());
+    assert_eq!(rec.show_cmd, 0);
+    assert_eq!(rec.monitor_device_path, None);
+    assert_eq!(rec.dpi, 0);
 }

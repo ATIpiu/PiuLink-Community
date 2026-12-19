@@ -3,7 +3,12 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 use windows::{
     core::{implement, Interface, Owned, Ref, HRESULT},
@@ -248,6 +253,112 @@ pub fn activate_excluding_pid(pid: u32) -> Result<IAudioClient> {
     outcome
 }
 
+/// Exclusion policy state published by the background poller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExcludeState {
+    /// No excluded process is running; capture the normal render endpoint.
+    None,
+    /// A single process tree should be excluded via WASAPI process loopback.
+    Pid(u32),
+    /// Multiple separate process trees matched (or ancestry was ambiguous);
+    /// WASAPI process loopback can only exclude one tree, so capture stays muted.
+    Muted,
+}
+
+const ENCODED_NONE: u64 = 0;
+const ENCODED_MUTED: u64 = 1;
+const ENCODED_PID_TAG: u64 = 2 << 32;
+
+fn encode_exclude_state(state: ExcludeState) -> u64 {
+    match state {
+        ExcludeState::None => ENCODED_NONE,
+        ExcludeState::Muted => ENCODED_MUTED,
+        ExcludeState::Pid(pid) => ENCODED_PID_TAG | u64::from(pid),
+    }
+}
+
+fn decode_exclude_state(raw: u64) -> ExcludeState {
+    if raw == ENCODED_NONE {
+        ExcludeState::None
+    } else if raw == ENCODED_MUTED {
+        ExcludeState::Muted
+    } else if (raw & ENCODED_PID_TAG) != 0 {
+        ExcludeState::Pid((raw & 0xffff_ffff) as u32)
+    } else {
+        ExcludeState::None
+    }
+}
+
+pub fn state_from_resolution(res: Result<Option<u32>>) -> ExcludeState {
+    match res {
+        Ok(None) => ExcludeState::None,
+        Ok(Some(pid)) => ExcludeState::Pid(pid),
+        Err(_) => ExcludeState::Muted,
+    }
+}
+
+pub fn poll_exclude_state() -> ExcludeState {
+    let targets = configured_excluded_processes();
+    state_from_resolution(resolve_excluded_pid(&targets))
+}
+
+/// Background poller that runs config file reads and `CreateToolhelp32Snapshot`
+/// off the real-time `Pro Audio` thread and publishes the result lock-free.
+pub struct ExcludePoller {
+    state: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ExcludePoller {
+    pub fn start(interval: Duration) -> Self {
+        Self::start_with(interval, poll_exclude_state)
+    }
+
+    pub(crate) fn start_with<F>(interval: Duration, mut poll_fn: F) -> Self
+    where
+        F: FnMut() -> ExcludeState + Send + 'static,
+    {
+        let state = Arc::new(AtomicU64::new(ENCODED_NONE));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_state = state.clone();
+        let worker_stop = stop.clone();
+        let handle = thread::Builder::new()
+            .name("piulink-audio-exclude".into())
+            .spawn(move || {
+                while !worker_stop.load(Ordering::Acquire) {
+                    let next = poll_fn();
+                    worker_state.store(encode_exclude_state(next), Ordering::Release);
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::park_timeout(interval);
+                }
+            })
+            .ok();
+        Self {
+            state,
+            stop,
+            handle,
+        }
+    }
+
+    #[inline]
+    pub fn current(&self) -> ExcludeState {
+        decode_exclude_state(self.state.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for ExcludePoller {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +369,50 @@ mod tests {
         assert_eq!(excluded_tree(&parents, &HashSet::new()).unwrap(), None);
         assert_eq!(excluded_tree(&parents, &HashSet::from([10, 12])).unwrap(), Some(10));
         assert!(excluded_tree(&parents, &HashSet::from([10, 12, 20])).is_err());
+    }
+
+    #[test]
+    fn exclude_state_roundtrips_through_atomic_encoding() {
+        for state in [
+            ExcludeState::None,
+            ExcludeState::Muted,
+            ExcludeState::Pid(0),
+            ExcludeState::Pid(42),
+            ExcludeState::Pid(u32::MAX),
+        ] {
+            assert_eq!(decode_exclude_state(encode_exclude_state(state)), state);
+        }
+        assert_eq!(state_from_resolution(Ok(None)), ExcludeState::None);
+        assert_eq!(state_from_resolution(Ok(Some(1234))), ExcludeState::Pid(1234));
+        assert_eq!(
+            state_from_resolution(Err(anyhow::anyhow!("separate process trees"))),
+            ExcludeState::Muted
+        );
+    }
+
+    #[test]
+    fn background_exclude_poller_publishes_updates_and_stops_promptly() {
+        use std::sync::atomic::AtomicUsize;
+        let step = Arc::new(AtomicUsize::new(0));
+        let worker_step = step.clone();
+        let poller = ExcludePoller::start_with(Duration::from_millis(10), move || {
+            match worker_step.fetch_add(1, Ordering::AcqRel) {
+                0 => ExcludeState::Pid(777),
+                1 => ExcludeState::Muted,
+                _ => ExcludeState::None,
+            }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while (step.load(Ordering::Acquire) < 3 || poller.current() != ExcludeState::None)
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(step.load(Ordering::Acquire) >= 3);
+        assert_eq!(poller.current(), ExcludeState::None);
+        let drop_start = std::time::Instant::now();
+        drop(poller);
+        assert!(drop_start.elapsed() < Duration::from_millis(500));
     }
 
     #[test]

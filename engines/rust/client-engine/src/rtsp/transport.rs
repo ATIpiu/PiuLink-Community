@@ -145,6 +145,7 @@ impl RtspClient<'_> {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "RTSP seal failed"));
             }
         }
+        let mut retried = false;
         let stream = loop {
             let reused = self.tcp_stream.is_some();
             let mut stream = match self.tcp_stream.take() {
@@ -160,6 +161,7 @@ impl RtspClient<'_> {
                     Ok(()) => {}
                     Err(e)
                         if reused
+                            && !retried
                             && matches!(
                                 e.kind(),
                                 io::ErrorKind::BrokenPipe
@@ -176,6 +178,9 @@ impl RtspClient<'_> {
                 }
             }
             if stale {
+                retried = true;
+                check_deadline(self.stopped, deadline)?;
+                thread::sleep(Duration::from_millis(25));
                 continue;
             }
             let mut reply = Vec::new();
@@ -185,12 +190,13 @@ impl RtspClient<'_> {
                 match stream.read(&mut buf) {
                     Ok(0) => {
                         if reply.is_empty() {
-                            if !reused {
+                            if !reused || retried {
                                 return Err(io::Error::new(
                                     io::ErrorKind::UnexpectedEof,
                                     "Empty RTSP reply",
                                 ));
                             }
+                            stale = true;
                             break;
                         }
                         if self.key.is_some() {
@@ -220,6 +226,7 @@ impl RtspClient<'_> {
                     }
                     Err(e)
                         if reused
+                            && !retried
                             && reply.is_empty()
                             && matches!(
                                 e.kind(),
@@ -253,7 +260,10 @@ impl RtspClient<'_> {
                     }
                 }
             }
-            if stale || (reused && reply.is_empty()) {
+            if stale {
+                retried = true;
+                check_deadline(self.stopped, deadline)?;
+                thread::sleep(Duration::from_millis(25));
                 continue;
             }
             break (stream, reply);
@@ -368,4 +378,163 @@ pub(super) fn write_all_before<W: Write>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        Arc,
+    };
+
+    fn read_encrypted(stream: &mut TcpStream, key: &[u8; 16]) -> io::Result<(u32, String)> {
+        let mut header = [0u8; rtsp_record::HEADER];
+        stream.read_exact(&mut header)?;
+        let size = rtsp_record::encrypted_payload_length(header[..4].try_into().unwrap())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad record"))?
+            as usize;
+        let mut record = vec![0u8; rtsp_record::HEADER + size];
+        record[..rtsp_record::HEADER].copy_from_slice(&header);
+        stream.read_exact(&mut record[rtsp_record::HEADER..])?;
+        if !rtsp_record::open(key, false, &mut record) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "auth failed"));
+        }
+        let seq = u32::from_be_bytes(record[4..8].try_into().unwrap());
+        let text = String::from_utf8(record[rtsp_record::HEADER..].to_vec())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok((seq, text))
+    }
+
+    fn write_encrypted_ok(
+        stream: &mut TcpStream,
+        key: &[u8; 16],
+        outgoing: u32,
+        cseq: u32,
+        keep_alive: bool,
+    ) -> io::Result<()> {
+        let ka = if keep_alive {
+            "Connection: keep-alive\r\n"
+        } else {
+            ""
+        };
+        let body = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n{ka}Content-Length: 0\r\n\r\n");
+        let mut record = vec![0u8; rtsp_record::HEADER];
+        record.extend_from_slice(body.as_bytes());
+        assert!(rtsp_record::seal(key, true, outgoing, &mut record));
+        stream.write_all(&record)?;
+        stream.flush()
+    }
+
+    #[test]
+    fn stale_keep_alive_recovers_on_single_retry() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = [0x51; 16];
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, AtomicOrdering::SeqCst);
+            let (_seq, msg) = read_encrypted(&mut s1, &key).unwrap();
+            let cseq: u32 = msg
+                .lines()
+                .find_map(|l| l.strip_prefix("CSeq: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            write_encrypted_ok(&mut s1, &key, 1, cseq, true).unwrap();
+            // Simulate server closing idle keep-alive socket before reading next request.
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, AtomicOrdering::SeqCst);
+            let (_seq, msg) = read_encrypted(&mut s2, &key).unwrap();
+            let cseq: u32 = msg
+                .lines()
+                .find_map(|l| l.strip_prefix("CSeq: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            write_encrypted_ok(&mut s2, &key, 2, cseq, false).unwrap();
+        });
+
+        let authority = addr.to_string();
+        let stopped = AtomicBool::new(false);
+        let mut client = RtspClient {
+            peer: addr,
+            authority: &authority,
+            enet: None,
+            tcp_stream: None,
+            key: Some(&key),
+            client_version: 14,
+            major: 7,
+            network_handle: 0,
+            stopped: &stopped,
+            request_seq: 0,
+            server_seq: 0,
+        };
+        let target = format!("rtspenc://{authority}");
+        client.exchange("OPTIONS", &target, &[], &[]).unwrap();
+        assert!(client.tcp_stream.is_some());
+        client.exchange("DESCRIBE", &target, &[], &[]).unwrap();
+        server.join().unwrap();
+        assert_eq!(accepts.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn lost_reply_on_keep_alive_fails_fast_instead_of_spinning() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = [0x52; 16];
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, AtomicOrdering::SeqCst);
+            let (_seq1, msg1) = read_encrypted(&mut s1, &key).unwrap();
+            let cseq1: u32 = msg1
+                .lines()
+                .find_map(|l| l.strip_prefix("CSeq: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            write_encrypted_ok(&mut s1, &key, 1, cseq1, true).unwrap();
+            // Server receives seq=2, advances incoming=2, then drops connection without reply.
+            let (seq2, _msg2) = read_encrypted(&mut s1, &key).unwrap();
+            drop(s1);
+
+            // On client's single retry, server sees replayed seq2 <= incoming and closes.
+            let (mut s2, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, AtomicOrdering::SeqCst);
+            let (retry_seq, _) = read_encrypted(&mut s2, &key).unwrap();
+            assert_eq!(retry_seq, seq2);
+            drop(s2);
+        });
+
+        let authority = addr.to_string();
+        let stopped = AtomicBool::new(false);
+        let mut client = RtspClient {
+            peer: addr,
+            authority: &authority,
+            enet: None,
+            tcp_stream: None,
+            key: Some(&key),
+            client_version: 14,
+            major: 7,
+            network_handle: 0,
+            stopped: &stopped,
+            request_seq: 0,
+            server_seq: 0,
+        };
+        let target = format!("rtspenc://{authority}");
+        client.exchange("OPTIONS", &target, &[], &[]).unwrap();
+        let start = Instant::now();
+        let err = client.exchange("DESCRIBE", &target, &[], &[]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        server.join().unwrap();
+        assert_eq!(accepts.load(AtomicOrdering::SeqCst), 2);
+    }
 }

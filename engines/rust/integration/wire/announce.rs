@@ -69,11 +69,15 @@ pub extern "C" fn pl_announced_bitrate(
     if kbps <= 0 || kbps > i32::MAX as i64 || !(1..=8).contains(&channels) {
         return 0;
     }
+    let configured = kbps;
     if (0..=80).contains(&fec) {
         kbps = (kbps as f32 / (100.0f32 / (100 - fec) as f32)) as i64;
     }
     kbps -= (i64::from(channels) * if quality { 256 } else { 96 }).min(kbps / 5);
     kbps -= 500.min(kbps / 10);
+    if configured >= 100 {
+        kbps = kbps.max(100);
+    }
     kbps as i32
 }
 
@@ -130,5 +134,8 @@ mod tests {
         assert_eq!(pl_announced_bitrate(45000, 20, true, 2), 34988);
         assert_eq!(pl_announced_bitrate(1000, 90, false, 8), 720);
         assert_eq!(pl_announced_bitrate(0, 20, false, 2), 0);
+        assert_eq!(pl_announced_bitrate(100, 20, false, 2), 100);
+        assert_eq!(pl_announced_bitrate(170, 20, false, 2), 100);
+        assert_eq!(pl_announced_bitrate(100, 80, true, 8), 100);
     }
 }

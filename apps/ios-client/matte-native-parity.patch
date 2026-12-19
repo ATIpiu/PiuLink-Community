@@ -11,7 +11,7 @@
      UIBarButtonItem *_plBack, *_plMore;
      UISearchController *_plSearch;
      NSString *_plDesktopHostID, *_plPrivacyDisplayID;
-@@ -799,19 +801,23 @@
+@@ -799,19 +801,27 @@
              style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [self plEditRemarkForHost:host]; }]];
      }
  #endif
@@ -36,8 +36,12 @@
 +            [self->_discMan removeHostFromDiscovery:host];
 +            [[[DataManager alloc] init] removeHost:host];
 +#if !TARGET_OS_TV
++            [PiuLinkInvite saveLink:nil uuid:host.uuid];
++            [NSUserDefaults.standardUserDefaults removeObjectForKey:[PLDeviceAccess marker:host]];
 +            NSString *remarkKey = PLHostRemarkKey(host);
 +            if (remarkKey) [NSUserDefaults.standardUserDefaults removeObjectForKey:remarkKey];
++            [NSUserDefaults.standardUserDefaults removeObjectForKey:[self plSavedRoutesKey:host]];
++            [NSUserDefaults.standardUserDefaults removeObjectForKey:[self plRouteHistoryKey:host]];
 +#endif
 +            @synchronized(hostList) {
 +                [hostList removeObject:host];

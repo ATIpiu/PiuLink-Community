@@ -9,7 +9,11 @@
     <string name="vk_toolbar_delete">删除</string>
     <string name="vk_toolbar_reset">重置</string>
     <string name="vk_toolbar_done">完成</string>
-    <string name="vk_edit_hint">拖动可移动位置 · 点击按键可调整大小或删除</string>
+    <string name="vk_edit_hint">拖动移动位置 · 拖动右下角或滑动条缩放大小</string>
+    <string name="vk_slider_size">大小 %ddp</string>
+    <string name="vk_slider_opacity">透明 %d%%</string>
+    <string name="stream_toast_game_look_on">游戏视角已开启：滑动屏幕旋转视角</string>
+    <string name="stream_toast_game_look_off">游戏视角已关闭</string>
     <string name="vk_add_category_title">添加虚拟按键</string>
     <string name="vk_reset_confirm_title">重置虚拟按键？</string>
     <string name="vk_reset_confirm_message">确定恢复默认的 WASD 轮盘与常用键位布局吗？</string>

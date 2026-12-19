@@ -79,7 +79,7 @@ impl Pending {
     pub(super) fn remember_external_roles(&mut self, current: &[String; 3]) -> bool {
         let mut changed = false;
         for (previous, actual) in self.previous.iter_mut().zip(current) {
-            if actual != &self.target {
+            if actual != &self.target && previous != actual {
                 previous.clone_from(actual);
                 changed = true;
             }
@@ -148,6 +148,8 @@ pub struct OutputLease {
     pub(super) owned: bool,
     pub(super) managed_virtual: bool,
     pub(super) format_revision: u64,
+    pub(super) target: Option<String>,
+    pub(super) format_configured: bool,
 }
 
 impl OutputLease {
@@ -172,12 +174,17 @@ impl OutputLease {
             owned: false,
             managed_virtual: false,
             format_revision: 0,
+            target: None,
+            format_configured: false,
         })
     }
 
     pub(super) fn record(&mut self, pending: &Pending) -> Result<()> {
         self.write_pending(pending, self.owned)?;
         self.owned = true;
+        if !pending.target.is_empty() {
+            self.target = Some(pending.target.clone());
+        }
         Ok(())
     }
 
@@ -208,6 +215,7 @@ impl OutputLease {
         for candidate in crate::audio_format::candidates(channels, bits) {
             if current == candidate {
                 pending.format = FormatChange::applied(original, current);
+                self.format_configured = true;
                 return Ok(());
             }
             // A crash before SetDeviceFormat finishes can leave either
@@ -226,6 +234,7 @@ impl OutputLease {
                 pending.format = FormatChange::applied(original, readback);
                 self.record(pending)?;
                 ensure!(exact, "virtual audio format differs from the negotiated format");
+                self.format_configured = true;
                 eprintln!("Audio: virtual stream output selected {bits} valid bits");
                 return Ok(());
             }
@@ -241,12 +250,23 @@ impl OutputLease {
         if !self.managed_virtual {
             return Ok(());
         }
-        let mut pending: Pending = serde_json::from_slice(&fs::read(&self.path)?)?;
         let devices = Devices::open()?;
         let current = devices.roles()?;
-        if !pending.remember_external_roles(&current) {
+        // Fast-path: if all 3 default roles already point at the virtual stream output,
+        // avoid disk reads/writes and prevent self-induced OnDefaultDeviceChanged loops.
+        if self
+            .target
+            .as_deref()
+            .is_some_and(|target| all_roles_match(&current, target))
+        {
             return Ok(());
         }
+        let mut pending: Pending = serde_json::from_slice(&fs::read(&self.path)?)?;
+        self.target = Some(pending.target.clone());
+        if all_roles_match(&current, &pending.target) {
+            return Ok(());
+        }
+        let previous_changed = pending.remember_external_roles(&current);
         let device = unsafe { devices.0.GetDevice(&HSTRING::from(&pending.target)) }?;
         ensure!(
             unsafe { device.GetState()? } == DEVICE_STATE_ACTIVE,
@@ -255,11 +275,15 @@ impl OutputLease {
         // Keep later Windows selections recoverable if any role write fails
         // or the Host stops before the audio worker can release the lease.
         let policy = unsafe { CoCreateInstance(&POLICY_CLIENT, None, CLSCTX_ALL)? };
-        if current[0] != pending.target {
+        if !self.format_configured && current[0] != pending.target {
             let bits = preferred_bits(&policy, &current[0]);
             self.configure_virtual_format(&mut pending, &policy, channels, bits)?;
         }
-        self.record(&pending)?;
+        // Only persist to disk (NamedTempFile + fsync) when the journaled state
+        // actually changed, avoiding unnecessary blocking I/O on the 5ms audio thread.
+        if previous_changed || !self.owned {
+            self.record(&pending)?;
+        }
         let mut first_error = None;
         for role in ROLES {
             let result = devices.role(role).and_then(|id| {
@@ -321,6 +345,8 @@ impl OutputLease {
             } else {
                 fs::remove_file(&self.path)?;
                 self.owned = false;
+                self.target = None;
+                self.format_configured = false;
                 return Ok(());
             }
         }
@@ -363,9 +389,15 @@ impl OutputLease {
         roles?;
         fs::remove_file(&self.path)?;
         self.owned = false;
+        self.target = None;
+        self.format_configured = false;
         eprintln!("Audio: session output restored");
         Ok(())
     }
+}
+
+pub(super) fn all_roles_match(roles: &[String; 3], target: &str) -> bool {
+    !target.is_empty() && roles.iter().all(|id| id == target)
 }
 
 pub(super) fn restore_roles(

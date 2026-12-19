@@ -474,6 +474,10 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     active_override = Some((outcome.width, outcome.height, outcome.fps));
                 }
 
+                let teardown_virtual = should_teardown_virtual_on_super_screen_exit(
+                    false,
+                    pending_before_close.as_ref(),
+                );
                 *ctx.virtual_extension_active
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = false;
@@ -485,7 +489,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     .unwrap_or_else(|e| e.into_inner()) = false;
                 finalize_physical_return(
                     host_fp,
-                    true,
+                    teardown_virtual,
                     pending_before_close.as_ref(),
                     ctx.recovery.as_ref(),
                 );
@@ -811,6 +815,14 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                             ) {
                                 Ok(v) => encoded_video = Some(v),
                                 Err(err) => {
+                                    if hold_active {
+                                        let _ = crate::stream_admin::live_topology_hold(
+                                            host_fp,
+                                            &cmd.session_id,
+                                            fp,
+                                            0,
+                                        );
+                                    }
                                     if err.to_string().contains("failed with HTTP")
                                         || crate::stream_admin::get_stream_state(host_fp).is_ok()
                                     {
@@ -863,11 +875,22 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                 );
                             }
                         }
+                        if let Some(r) = ctx.recovery.as_ref() {
+                            if let Err(err) = r.set_super_screen_active(false) {
+                                r.append_diag_line(&format!(
+                                    "EXIT_SUPER_CLEAR_FLAG_ERROR error={err}"
+                                ));
+                            }
+                        }
                         let bg_host_fp = ctx.host_fingerprint.clone();
                         let bg_exclusive = ctx.exclusive_display.clone();
                         let bg_pending = pending_before_exit.clone();
                         let bg_recovery = ctx.recovery.clone();
+                        let bg_session_lock = ctx.session_displays_lock.clone();
                         std::thread::spawn(move || {
+                            let _bg_guard = bg_session_lock
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
                             let still_physical = !*bg_exclusive
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
@@ -881,7 +904,14 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                     // ~2s PnP cold-start. Full PnP disable still runs automatically
                                     // via `repair_desktop()` when the stream ends.
                                     if let Some(entry) = bg_pending.as_ref() {
-                                        let _ = crate::display_topology::restore_primary_scales_and_windows(entry);
+                                        let (win_count, primary_ok, verified) =
+                                            crate::display_topology::restore_primary_scales_and_windows_verified(entry);
+                                        if let Some(r) = bg_recovery.as_ref() {
+                                            r.append_diag_line(&format!(
+                                                "EXIT_SUPER_BG_DETACHED session={} verified={verified} primary_ok={primary_ok} restored_windows={win_count}",
+                                                entry.session_id
+                                            ));
+                                        }
                                     }
                                 } else {
                                     finalize_physical_return(

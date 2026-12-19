@@ -568,7 +568,19 @@ impl AppleAppController {
                     self.state.settings_tab = "updates".into();
                     #[cfg(target_os = "macos")]
                     if let Some(rt) = self.mac_rt.as_ref() {
-                        match rt.check_updates("0.1.33") {
+                        let installed_ver = std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.parent()?.parent().map(|d| d.join("Info.plist")))
+                            .and_then(|plist| std::fs::read_to_string(plist).ok())
+                            .and_then(|text| {
+                                let key = "<key>CFBundleShortVersionString</key>";
+                                let after = text.split_once(key)?.1;
+                                let s = after.split_once("<string>")?.1;
+                                Some(s.split_once("</string>")?.0.trim().to_string())
+                            })
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+                        match rt.check_updates(&installed_ver) {
                             Ok(msg) => {
                                 self.state.status = msg.clone();
                                 res.message = msg;

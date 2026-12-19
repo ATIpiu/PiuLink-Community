@@ -4,13 +4,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use piulink_linux_suite::deb::{package_deb, stage_deb_tree, PackageDebOptions};
-use piulink_linux_suite::doctor::{collect_doctor_report, format_doctor_human, DoctorOptions};
+use piulink_linux_suite::doctor::{
+    collect_doctor_report, doctor_exit_result, evaluate_doctor_report, format_doctor_human,
+    ComponentStatus, DisplayEnvironment, DoctorOptions, DoctorProbe, ServiceStatus, SubsystemCheck,
+};
 use piulink_linux_suite::lifecycle::{
     install_user, setup_suite, uninstall_user, InstallUserOptions, SetupOptions,
     UninstallUserOptions,
 };
 use piulink_linux_suite::spec::{
-    DebArch, HostMode, OPTIONAL_SUITE_BINARIES, REQUIRED_SUITE_BINARIES,
+    validate_deb_control_fields, DebArch, HostMode, CORE_COMPONENTS, DEB_DEPENDS, DEB_RECOMMENDS,
+    OPTIONAL_SUITE_BINARIES, REQUIRED_SUITE_BINARIES, SYSTEMD_UNIT_NAME,
 };
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -105,21 +109,22 @@ fn install_setup_doctor_and_uninstall_lifecycle() {
         .expect("systemd unit");
     assert!(unit.contains("ExecStart=%h/.local/bin/piulink-linux-host run"));
 
-    // 2. Doctor reports all 4 core components healthy
+    // 2. Doctor reports all 4 core components installed
     let report = collect_doctor_report(
         &DoctorOptions {
             bin_dir: Some(home_dir.join(".local/bin")),
             home_dir: Some(home_dir.clone()),
             json: true,
+            strict: false,
         },
         "0.2.0",
     );
     assert!(report.pure_rust);
-    assert!(report.healthy);
+    assert!(report.installed);
     assert_eq!(report.components.len(), 4);
     assert!(report.components.iter().all(|c| c.found && c.executable));
     let human = format_doctor_human(&report);
-    assert!(human.contains("READY"));
+    assert!(human.contains("Installation  : OK"));
     assert!(human.contains("piulink-linux-client"));
     assert!(human.contains("piulink-stream-host"));
 
@@ -191,6 +196,7 @@ fn deb_staging_layout_and_pure_rust_archive() {
         readme_path: None,
         skip_elf_check: false,
         pure_rust_ar: true,
+        min_glibc: None,
         json: false,
     };
 
@@ -221,7 +227,7 @@ fn deb_staging_layout_and_pure_rust_archive() {
     assert!(control.contains("Package: piulink-suite"));
     assert!(control.contains("Version: 0.2.0"));
     assert!(control.contains("Architecture: amd64"));
-    assert!(control.contains("Depends: libc6\n"));
+    assert!(control.contains("Depends: libc6 (>= 2.31)\n"));
     assert!(control.contains("Recommends: "));
     assert!(control.contains("pulseaudio-utils"));
     assert!(control.contains("Provides: piulink-client, piulink-host"));
@@ -278,6 +284,7 @@ fn rejects_legacy_non_rust_artifacts_and_wrong_elf_arch() {
         readme_path: None,
         skip_elf_check: false,
         pure_rust_ar: true,
+        min_glibc: None,
         json: false,
     });
     assert!(wrong_arch.is_err());
@@ -295,8 +302,160 @@ fn rejects_legacy_non_rust_artifacts_and_wrong_elf_arch() {
         readme_path: None,
         skip_elf_check: false,
         pure_rust_ar: true,
+        min_glibc: None,
         json: false,
     });
     assert!(legacy_err.is_err());
     assert!(legacy_err.unwrap_err().contains("legacy non-Rust artifact"));
+}
+
+fn make_ready_probe() -> DoctorProbe {
+    let components = CORE_COMPONENTS
+        .iter()
+        .map(|name| ComponentStatus {
+            name: (*name).to_string(),
+            found: true,
+            path: Some(format!("/usr/bin/{name}")),
+            executable: true,
+        })
+        .collect();
+    DoctorProbe {
+        components,
+        suite_binary: ComponentStatus {
+            name: "piulink-suite".to_string(),
+            found: true,
+            path: Some("/usr/bin/piulink-suite".to_string()),
+            executable: true,
+        },
+        desktop_entry: Some("/usr/share/applications/piulink.desktop".to_string()),
+        systemd_service: ServiceStatus {
+            unit_name: SYSTEMD_UNIT_NAME.to_string(),
+            unit_file: Some("/usr/lib/systemd/user/piulink-host.service".to_string()),
+            enabled: "enabled".to_string(),
+            active: "active".to_string(),
+        },
+        display: DisplayEnvironment {
+            session_type: Some("x11".to_string()),
+            wayland_display: None,
+            x11_display: Some(":0".to_string()),
+            xauthority: None,
+            wayland_ready: false,
+            x11_ready: true,
+        },
+        subsystems: vec![
+            SubsystemCheck {
+                name: "gtk-webkit-gui".to_string(),
+                ready: true,
+                detail: "/usr/lib/x86_64-linux-gnu/libgtk-3.so.0, /usr/lib/x86_64-linux-gnu/libwebkit2gtk-4.1.so.0".to_string(),
+            },
+            SubsystemCheck {
+                name: "ffmpeg-decode".to_string(),
+                ready: true,
+                detail: "/usr/lib/x86_64-linux-gnu/libavcodec.so.60".to_string(),
+            },
+        ],
+        legacy_artifacts: Vec::new(),
+    }
+}
+
+#[test]
+fn doctor_reports_degraded_and_nonzero_when_systemd_failed_or_gui_missing() {
+    // Healthy baseline
+    let ok_report = evaluate_doctor_report("0.2.9", make_ready_probe());
+    assert_eq!(ok_report.overall_status, "READY");
+    assert!(ok_report.healthy);
+    assert!(ok_report.installed);
+    assert!(ok_report.client_ready);
+    assert!(ok_report.host_ready);
+    assert!(doctor_exit_result(&ok_report, false).is_ok());
+    assert!(doctor_exit_result(&ok_report, true).is_ok());
+    let ok_human = format_doctor_human(&ok_report);
+    assert!(ok_human.contains("Overall Status: READY"));
+    assert!(ok_human.contains("Client GUI    : READY"));
+    assert!(ok_human.contains("Host Service  : READY"));
+
+    // B207 Case 1: systemd service active=failed must NOT report READY and must exit non-zero
+    let mut failed_svc = make_ready_probe();
+    failed_svc.systemd_service.active = "failed".to_string();
+    let failed_report = evaluate_doctor_report("0.2.9", failed_svc);
+    assert_eq!(failed_report.overall_status, "DEGRADED");
+    assert!(!failed_report.healthy);
+    assert!(failed_report.installed);
+    assert!(failed_report.client_ready);
+    assert!(!failed_report.host_ready);
+    assert!(failed_report.warnings.iter().any(|w| w.contains("failed state")));
+    assert!(doctor_exit_result(&failed_report, false).is_err());
+    assert!(doctor_exit_result(&failed_report, true).is_err());
+    let failed_human = format_doctor_human(&failed_report);
+    assert!(failed_human.contains("Overall Status: DEGRADED"));
+    assert!(!failed_human.contains("Overall Status: READY"));
+    assert!(failed_human.contains("Host Service  : FAILED"));
+
+    // B207 Case 2: GUI runtime libs missing must NOT report READY and must fail --strict
+    let mut missing_gui = make_ready_probe();
+    missing_gui.subsystems[0].ready = false;
+    missing_gui.subsystems[0].detail = "GTK3/WebKit2GTK runtime libraries not found".to_string();
+    let gui_report = evaluate_doctor_report("0.2.9", missing_gui);
+    assert_eq!(gui_report.overall_status, "DEGRADED");
+    assert!(!gui_report.healthy);
+    assert!(gui_report.installed);
+    assert!(!gui_report.client_ready);
+    assert!(gui_report.host_ready);
+    assert!(gui_report.warnings.iter().any(|w| w.contains("gtk-webkit-gui")));
+    assert!(doctor_exit_result(&gui_report, true).is_err());
+    let gui_human = format_doctor_human(&gui_report);
+    assert!(gui_human.contains("Overall Status: DEGRADED"));
+    assert!(gui_human.contains("Client GUI    : NOT READY"));
+}
+
+#[test]
+fn deb_enforces_libc6_min_version_and_pulseaudio_utils_recommends() {
+    // Default spec fields pass validation
+    assert!(validate_deb_control_fields(DEB_DEPENDS, DEB_RECOMMENDS).is_ok());
+
+    // Bare libc6 without minimum version must be rejected
+    let bare_err = validate_deb_control_fields("libc6", DEB_RECOMMENDS).unwrap_err();
+    assert!(bare_err.contains("minimum libc6 version"));
+
+    // Missing pulseaudio-utils in Recommends must be rejected
+    let missing_pa = validate_deb_control_fields("libc6 (>= 2.31)", "libpulse0, libx11-6")
+        .unwrap_err();
+    assert!(missing_pa.contains("pulseaudio-utils"));
+
+    // ELF binary requiring GLIBC_2.38 automatically raises Depends to libc6 (>= 2.38)
+    let tmp = TempDir::new("glibc-detect");
+    let bin_dir = tmp.path().join("bins");
+    let stage_dir = tmp.path().join("stage");
+    let out_dir = tmp.path().join("out");
+    populate_fake_binaries(&bin_dir, DebArch::Amd64, false);
+    let mut elf_with_glibc = make_fake_elf64(DebArch::Amd64);
+    elf_with_glibc.extend_from_slice(b"\0GLIBC_2.2.5\0GLIBC_2.38\0GLIBC_2.34\0");
+    fs::write(bin_dir.join("piulink-linux-client"), &elf_with_glibc).unwrap();
+
+    let opts = PackageDebOptions {
+        bin_dir: bin_dir.clone(),
+        out_dir: out_dir.clone(),
+        version: Some("0.2.9".to_string()),
+        arch: DebArch::Amd64,
+        licenses_dir: None,
+        icon_path: None,
+        readme_path: None,
+        skip_elf_check: false,
+        pure_rust_ar: true,
+        min_glibc: None,
+        json: false,
+    };
+    stage_deb_tree(&opts, &stage_dir).expect("stage_deb_tree with GLIBC_2.38");
+    let control = fs::read_to_string(stage_dir.join("DEBIAN/control")).unwrap();
+    assert!(control.contains("Depends: libc6 (>= 2.38)\n"));
+    assert!(control.contains("pulseaudio-utils"));
+
+    // Explicitly passing --min-glibc lower than ELF requirement must fail
+    let mut lower_opts = opts;
+    lower_opts.min_glibc = Some("2.31".to_string());
+    let stage_dir2 = tmp.path().join("stage2");
+    let err = stage_deb_tree(&lower_opts, &stage_dir2)
+        .err()
+        .expect("lower --min-glibc must fail");
+    assert!(err.contains("lower than ELF required GLIBC_2.38"));
 }

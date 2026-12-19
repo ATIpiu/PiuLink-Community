@@ -5,10 +5,16 @@ import android.net.wifi.WifiManager;
 
 import java.io.IOException;
 import java.io.UnsupportedEncodingException;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import javax.jmdns.JmmDNS;
+import javax.jmdns.NetworkTopologyDiscovery;
 import javax.jmdns.ServiceEvent;
 import javax.jmdns.ServiceInfo;
 import javax.jmdns.ServiceListener;
@@ -19,7 +25,7 @@ import com.limelight.LimeLog;
 public class JmDNSDiscoveryAgent extends MdnsDiscoveryAgent implements ServiceListener {
     private static final String SERVICE_TYPE = "_nvstream._tcp.local.";
     private WifiManager.MulticastLock multicastLock;
-    private Thread discoveryThread;
+    private volatile Thread discoveryThread;
     private HashSet<String> pendingResolution = new HashSet<>();
     
     // The resolver factory's instance member has a static lifetime which
@@ -76,7 +82,57 @@ public class JmDNSDiscoveryAgent extends MdnsDiscoveryAgent implements ServiceLi
         }
     };
 
+    static boolean shouldUseInterface(boolean isUp, boolean isLoopback, boolean supportsMulticast) {
+        return isUp && !isLoopback;
+    }
+
     public static class MyNetworkTopologyDiscovery extends NetworkTopologyDiscoveryImpl {
+        private static final Set<String> loggedInterfaceDecisions =
+                Collections.newSetFromMap(new ConcurrentHashMap<>());
+
+        @Override
+        public boolean useInetAddress(NetworkInterface networkInterface, InetAddress interfaceAddress) {
+            // This is a copy of jmDNS's implementation, except we omit the supportsMulticast()
+            // check, since some Android devices report supportsMulticast() == false on interfaces
+            // that still carry mDNS traffic when MulticastLock is held.
+            if (networkInterface == null || interfaceAddress == null) {
+                return false;
+            }
+            String ifName = networkInterface.getName();
+            try {
+                boolean isUp = networkInterface.isUp();
+                boolean isLoopback = networkInterface.isLoopback();
+                boolean supportsMulticast = networkInterface.supportsMulticast();
+                if (!shouldUseInterface(isUp, isLoopback, supportsMulticast)) {
+                    if (!isLoopback && loggedInterfaceDecisions.add("skip:" + ifName + ":down")) {
+                        LimeLog.info("mDNS: Skipping inactive interface " + ifName);
+                    }
+                    return false;
+                }
+
+                if (!supportsMulticast && loggedInterfaceDecisions.add("compat:" + ifName + ":" + interfaceAddress.getHostAddress())) {
+                    LimeLog.info("mDNS: Including interface " + ifName + " (" +
+                            interfaceAddress.getHostAddress() + ") despite supportsMulticast()=false");
+                }
+
+                return true;
+            } catch (Exception exception) {
+                if (loggedInterfaceDecisions.add("err:" + ifName)) {
+                    LimeLog.warning("mDNS: Skipping interface " + ifName + " due to error: " + exception.getMessage());
+                }
+                return false;
+            }
+        }
+    }
+
+    static {
+        // Override jmDNS's default topology discovery class with ours
+        NetworkTopologyDiscovery.Factory.setClassDelegate(new NetworkTopologyDiscovery.Factory.ClassDelegate() {
+            @Override
+            public NetworkTopologyDiscovery newNetworkTopologyDiscovery() {
+                return new MyNetworkTopologyDiscovery();
+            }
+        });
     }
 
     private static JmmDNS referenceResolver() {
@@ -205,9 +261,15 @@ public class JmDNSDiscoveryAgent extends MdnsDiscoveryAgent implements ServiceLi
         }
         
         // If there's already a running thread, interrupt it
-        if (discoveryThread != null) {
-            discoveryThread.interrupt();
+        Thread thread = discoveryThread;
+        if (thread != null) {
+            thread.interrupt();
             discoveryThread = null;
+        }
+
+        // Clear stale unresolved entries from the stopped session
+        synchronized (pendingResolution) {
+            pendingResolution.clear();
         }
     }
 
@@ -230,7 +292,12 @@ public class JmDNSDiscoveryAgent extends MdnsDiscoveryAgent implements ServiceLi
 
     @Override
     public void serviceRemoved(ServiceEvent event) {
-        LimeLog.info("mDNS: Machine disappeared: "+event.getInfo().getName());
+        String name = event.getInfo().getName();
+        LimeLog.info("mDNS: Machine disappeared: "+name);
+        synchronized (pendingResolution) {
+            pendingResolution.remove(name);
+        }
+        removeComputersByName(name);
     }
 
     @Override

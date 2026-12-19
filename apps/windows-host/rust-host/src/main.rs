@@ -662,7 +662,10 @@ fn run() -> Result<()> {
                         rt.active_stream_count = st.active_streams;
                     }
                     if !st.is_busy() && !companion_ctx_watch.has_active_lease() {
-                        let _ = recovery_watch.repair_desktop();
+                        if let Err(err) = recovery_watch.repair_desktop() {
+                            recovery_watch.append_diag_line(&format!("STARTUP_REPAIR_ERROR error={err}"));
+                            eprintln!("[piulink-host] startup display repair failed: {err}");
+                        }
                     } else if st.active_streams > 0 {
                         watcher.saw_active = true;
                     }
@@ -683,7 +686,10 @@ fn run() -> Result<()> {
                     let confirmed_idle = !companion_ctx_watch.has_active_lease()
                         && matches!(poll_streams(), Ok(s) if !s.is_busy());
                     if confirmed_idle && recovery_watch.load_pending().is_some() {
-                        let _ = recovery_watch.repair_desktop();
+                        if let Err(err) = recovery_watch.repair_desktop() {
+                            recovery_watch.append_diag_line(&format!("WATCHER_REPAIR_ERROR error={err}"));
+                            eprintln!("[piulink-host] watcher display repair failed: {err}");
+                        }
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -718,7 +724,10 @@ fn run() -> Result<()> {
                 Ok(s) if !s.is_busy()
             );
         if confirmed_idle {
-            let _ = recovery_exit.repair_desktop();
+            if let Err(err) = recovery_exit.repair_desktop() {
+                recovery_exit.append_diag_line(&format!("EXIT_REPAIR_ERROR error={err}"));
+                eprintln!("[piulink-host] exit display repair failed: {err}");
+            }
         }
     }
     Ok(())

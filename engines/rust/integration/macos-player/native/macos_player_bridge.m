@@ -97,6 +97,10 @@ typedef struct PLWindowHandle PLWindowHandle;
 @property (nonatomic, strong) CATextLayer *hudLayer;
 @property (nonatomic, strong) PLStreamBarController *barController;
 @property (nonatomic, assign) BOOL mouseCaptured;
+@property (nonatomic, assign) double relAccumX;
+@property (nonatomic, assign) double relAccumY;
+@property (nonatomic, assign) double scrollAccumX;
+@property (nonatomic, assign) double scrollAccumY;
 @end
 
 @interface PLWindowDelegate : NSObject <NSWindowDelegate>
@@ -683,8 +687,16 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
 - (void)emitMouseMove:(NSEvent *)event {
     if (!self.owner) return;
     if (self.mouseCaptured) {
-        PLWindowEvent ev = { PL_EV_MOUSE_REL, (int32_t)event.deltaX, (int32_t)event.deltaY, 0, 0 };
-        pl_push_event(self.owner, ev);
+        self.relAccumX += event.deltaX;
+        self.relAccumY += event.deltaY;
+        int32_t dx = (int32_t)trunc(self.relAccumX);
+        int32_t dy = (int32_t)trunc(self.relAccumY);
+        self.relAccumX -= (double)dx;
+        self.relAccumY -= (double)dy;
+        if (dx != 0 || dy != 0) {
+            PLWindowEvent ev = { PL_EV_MOUSE_REL, dx, dy, 0, 0 };
+            pl_push_event(self.owner, ev);
+        }
     } else {
         NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
         if (self.barController) {
@@ -760,8 +772,12 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
 - (void)scrollWheel:(NSEvent *)event {
     if ([self isEventInToolbar:event]) return;
     double mult = event.hasPreciseScrollingDeltas ? 4.0 : 120.0;
-    int32_t dy = (int32_t)(event.scrollingDeltaY * mult);
-    int32_t dx = (int32_t)(-event.scrollingDeltaX * mult);
+    self.scrollAccumY += event.scrollingDeltaY * mult;
+    self.scrollAccumX += -event.scrollingDeltaX * mult;
+    int32_t dy = (int32_t)trunc(self.scrollAccumY);
+    int32_t dx = (int32_t)trunc(self.scrollAccumX);
+    self.scrollAccumY -= (double)dy;
+    self.scrollAccumX -= (double)dx;
     if (dy != 0 || dx != 0) {
         PLWindowEvent ev = { PL_EV_SCROLL, dx, dy, 0, 0 };
         pl_push_event(self.owner, ev);

@@ -174,9 +174,26 @@ impl Read for PipeRead {
     }
 }
 
+#[cfg(test)]
+pub(super) struct MockPipe(pub(super) Arc<std::sync::Mutex<Vec<u8>>>);
+
+#[cfg(test)]
+impl Write for MockPipe {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) enum CaptureChild {
     Local(Child),
     Brokered(crate::secure_capture_client::BrokeredProcess),
+    #[cfg(test)]
+    Mock(MockPipe),
 }
 
 impl CaptureChild {
@@ -185,6 +202,8 @@ impl CaptureChild {
         match self {
             Self::Local(child) => child.id(),
             Self::Brokered(brokered) => brokered.id(),
+            #[cfg(test)]
+            Self::Mock(_) => 0,
         }
     }
 
@@ -192,6 +211,8 @@ impl CaptureChild {
         match self {
             Self::Local(child) => child.stdin.as_mut().map(|pipe| pipe as &mut dyn Write),
             Self::Brokered(brokered) => brokered.stdin.as_mut().map(|pipe| pipe as &mut dyn Write),
+            #[cfg(test)]
+            Self::Mock(pipe) => Some(pipe as &mut dyn Write),
         }
     }
 
@@ -199,6 +220,8 @@ impl CaptureChild {
         match self {
             Self::Local(child) => child.stdout.take().map(PipeRead::ChildOut),
             Self::Brokered(brokered) => brokered.stdout.take().map(PipeRead::File),
+            #[cfg(test)]
+            Self::Mock(_) => None,
         }
     }
 
@@ -206,6 +229,8 @@ impl CaptureChild {
         match self {
             Self::Local(child) => child.stderr.take().map(PipeRead::ChildErr),
             Self::Brokered(brokered) => brokered.stderr.take().map(PipeRead::File),
+            #[cfg(test)]
+            Self::Mock(_) => None,
         }
     }
 
@@ -213,6 +238,8 @@ impl CaptureChild {
         match self {
             Self::Local(child) => child.stdout.take().map(Stdio::from),
             Self::Brokered(brokered) => brokered.stdout.take().map(Stdio::from),
+            #[cfg(test)]
+            Self::Mock(_) => None,
         }
     }
 
@@ -220,6 +247,8 @@ impl CaptureChild {
         match self {
             Self::Local(child) => child.kill(),
             Self::Brokered(brokered) => brokered.kill(),
+            #[cfg(test)]
+            Self::Mock(_) => Ok(()),
         }
     }
 
@@ -227,6 +256,8 @@ impl CaptureChild {
         match self {
             Self::Local(child) => child.wait().map(|_| ()),
             Self::Brokered(brokered) => brokered.wait(),
+            #[cfg(test)]
+            Self::Mock(_) => Ok(()),
         }
     }
 
@@ -237,6 +268,8 @@ impl CaptureChild {
                 let _ = brokered.kill();
                 let _ = brokered.wait();
             }
+            #[cfg(test)]
+            Self::Mock(_) => {}
         }
     }
 }

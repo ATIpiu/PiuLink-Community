@@ -1,0 +1,542 @@
+#import "PLVirtualWasd.h"
+
+static NSString *const kPLWasdVisibleKey = @"piulink.virtualWasd.visible";
+static NSString *const kPLWasdCenterXKey = @"piulink.virtualWasd.centerX";
+static NSString *const kPLWasdCenterYKey = @"piulink.virtualWasd.centerY";
+static NSString *const kPLWasdScaleKey   = @"piulink.virtualWasd.scale";
+static NSString *const kPLWasdOpacityKey = @"piulink.virtualWasd.opacity";
+
+static const CGFloat kPLWasdDefaultCenterX = 0.16;
+static const CGFloat kPLWasdDefaultCenterY = 0.72;
+static const CGFloat kPLWasdDefaultScale   = 1.0;
+static const CGFloat kPLWasdDefaultOpacity = 0.78;
+static const CGFloat kPLWasdMinScale       = 0.7;
+static const CGFloat kPLWasdMaxScale       = 1.6;
+static const CGFloat kPLWasdMinOpacity     = 0.25;
+static const CGFloat kPLWasdMaxOpacity     = 1.0;
+static const CGFloat kPLWasdBaseSize       = 156.0;
+static const CGFloat kPLWasdKnobSize       = 60.0;
+static const CGFloat kPLWasdDeadzoneRatio  = 0.22;
+
+static const short kPLVK_W = 0x57;
+static const short kPLVK_A = 0x41;
+static const short kPLVK_S = 0x53;
+static const short kPLVK_D = 0x44;
+
+static BOOL PLWasdIsChinese(void) {
+    NSString *lang = NSLocale.preferredLanguages.firstObject ?: @"";
+    return [lang hasPrefix:@"zh"];
+}
+
+static NSString *PLWasdText(NSString *en, NSString *zh) {
+    return PLWasdIsChinese() ? zh : en;
+}
+
+static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
+    if (val < lo) return lo;
+    if (val > hi) return hi;
+    return val;
+}
+
+@implementation PLVirtualWasdConfig
+
++ (instancetype)defaultConfig {
+    PLVirtualWasdConfig *cfg = [PLVirtualWasdConfig new];
+    cfg.visible = NO;
+    cfg.centerX = kPLWasdDefaultCenterX;
+    cfg.centerY = kPLWasdDefaultCenterY;
+    cfg.scale = kPLWasdDefaultScale;
+    cfg.opacity = kPLWasdDefaultOpacity;
+    return cfg;
+}
+
++ (instancetype)loadConfig {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    PLVirtualWasdConfig *cfg = [self defaultConfig];
+    if ([defaults objectForKey:kPLWasdVisibleKey] != nil) {
+        cfg.visible = [defaults boolForKey:kPLWasdVisibleKey];
+    }
+    if ([defaults objectForKey:kPLWasdCenterXKey] != nil) {
+        cfg.centerX = PLWasdClamp([defaults doubleForKey:kPLWasdCenterXKey], 0.05, 0.95);
+    }
+    if ([defaults objectForKey:kPLWasdCenterYKey] != nil) {
+        cfg.centerY = PLWasdClamp([defaults doubleForKey:kPLWasdCenterYKey], 0.08, 0.92);
+    }
+    if ([defaults objectForKey:kPLWasdScaleKey] != nil) {
+        cfg.scale = PLWasdClamp([defaults doubleForKey:kPLWasdScaleKey], kPLWasdMinScale, kPLWasdMaxScale);
+    }
+    if ([defaults objectForKey:kPLWasdOpacityKey] != nil) {
+        cfg.opacity = PLWasdClamp([defaults doubleForKey:kPLWasdOpacityKey], kPLWasdMinOpacity, kPLWasdMaxOpacity);
+    }
+    return cfg;
+}
+
+- (void)save {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setBool:self.visible forKey:kPLWasdVisibleKey];
+    [defaults setDouble:PLWasdClamp(self.centerX, 0.05, 0.95) forKey:kPLWasdCenterXKey];
+    [defaults setDouble:PLWasdClamp(self.centerY, 0.08, 0.92) forKey:kPLWasdCenterYKey];
+    [defaults setDouble:PLWasdClamp(self.scale, kPLWasdMinScale, kPLWasdMaxScale) forKey:kPLWasdScaleKey];
+    [defaults setDouble:PLWasdClamp(self.opacity, kPLWasdMinOpacity, kPLWasdMaxOpacity) forKey:kPLWasdOpacityKey];
+}
+
+- (void)resetToDefaults {
+    self.centerX = kPLWasdDefaultCenterX;
+    self.centerY = kPLWasdDefaultCenterY;
+    self.scale = kPLWasdDefaultScale;
+    self.opacity = kPLWasdDefaultOpacity;
+    [self save];
+}
+
+@end
+
+@interface PLVirtualWasdView ()
+@property (nonatomic, strong, readwrite) PLVirtualWasdConfig *config;
+@property (nonatomic, strong) UIView *padContainer;
+@property (nonatomic, strong) UIView *outerRing;
+@property (nonatomic, strong) UIView *innerKnob;
+@property (nonatomic, strong) CAShapeLayer *editBorderLayer;
+@property (nonatomic, strong) NSDictionary<NSNumber *, UILabel *> *dirLabels;
+@property (nonatomic, strong) UIView *editToolbar;
+@property (nonatomic, strong) UISlider *scaleSlider;
+@property (nonatomic, strong) UISlider *opacitySlider;
+@property (nonatomic, strong) UILabel *scaleValueLabel;
+@property (nonatomic, strong) UILabel *opacityValueLabel;
+@property (nonatomic, strong, nullable) UITouch *activeTouch;
+@property (nonatomic, assign) CGPoint dragStartTouch;
+@property (nonatomic, assign) CGPoint dragStartCenter;
+@property (nonatomic, assign) BOOL keyW;
+@property (nonatomic, assign) BOOL keyA;
+@property (nonatomic, assign) BOOL keyS;
+@property (nonatomic, assign) BOOL keyD;
+@end
+
+@implementation PLVirtualWasdView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (self = [super initWithFrame:frame]) {
+        self.backgroundColor = UIColor.clearColor;
+        self.multipleTouchEnabled = YES;
+        self.exclusiveTouch = NO;
+        _config = [PLVirtualWasdConfig loadConfig];
+        [self buildPadViews];
+        [self buildEditToolbar];
+        [self applyConfig];
+    }
+    return self;
+}
+
+- (void)buildPadViews {
+    _padContainer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kPLWasdBaseSize, kPLWasdBaseSize)];
+    _padContainer.backgroundColor = UIColor.clearColor;
+    _padContainer.userInteractionEnabled = NO;
+    [self addSubview:_padContainer];
+
+    _outerRing = [[UIView alloc] initWithFrame:_padContainer.bounds];
+    _outerRing.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.14 alpha:0.34];
+    _outerRing.layer.cornerRadius = kPLWasdBaseSize * 0.5;
+    _outerRing.layer.borderWidth = 1.8;
+    _outerRing.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.42].CGColor;
+    _outerRing.layer.shadowColor = UIColor.blackColor.CGColor;
+    _outerRing.layer.shadowOpacity = 0.25;
+    _outerRing.layer.shadowRadius = 8.0;
+    _outerRing.layer.shadowOffset = CGSizeZero;
+    [_padContainer addSubview:_outerRing];
+
+    // Subtle inner guide ring (Honor of Kings style concentric ring)
+    CGFloat innerGuideSize = kPLWasdBaseSize * 0.52;
+    UIView *innerGuide = [[UIView alloc] initWithFrame:CGRectMake(
+        (kPLWasdBaseSize - innerGuideSize) * 0.5,
+        (kPLWasdBaseSize - innerGuideSize) * 0.5,
+        innerGuideSize,
+        innerGuideSize)];
+    innerGuide.backgroundColor = UIColor.clearColor;
+    innerGuide.layer.cornerRadius = innerGuideSize * 0.5;
+    innerGuide.layer.borderWidth = 1.0;
+    innerGuide.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
+    [_outerRing addSubview:innerGuide];
+
+    // Directional labels W / A / S / D
+    NSMutableDictionary *labels = [NSMutableDictionary dictionary];
+    NSArray *specs = @[
+        @{@"key": @(kPLVK_W), @"text": @"W", @"cx": @(0.50), @"cy": @(0.13)},
+        @{@"key": @(kPLVK_S), @"text": @"S", @"cx": @(0.50), @"cy": @(0.87)},
+        @{@"key": @(kPLVK_A), @"text": @"A", @"cx": @(0.13), @"cy": @(0.50)},
+        @{@"key": @(kPLVK_D), @"text": @"D", @"cx": @(0.87), @"cy": @(0.50)},
+    ];
+    for (NSDictionary *spec in specs) {
+        UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 24, 20)];
+        lbl.text = spec[@"text"];
+        lbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        lbl.textAlignment = NSTextAlignmentCenter;
+        lbl.textColor = [UIColor colorWithWhite:1.0 alpha:0.65];
+        lbl.center = CGPointMake(kPLWasdBaseSize * [spec[@"cx"] doubleValue],
+                                 kPLWasdBaseSize * [spec[@"cy"] doubleValue]);
+        [_outerRing addSubview:lbl];
+        labels[spec[@"key"]] = lbl;
+    }
+    _dirLabels = [labels copy];
+
+    // Thumbstick knob
+    _innerKnob = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kPLWasdKnobSize, kPLWasdKnobSize)];
+    _innerKnob.center = CGPointMake(kPLWasdBaseSize * 0.5, kPLWasdBaseSize * 0.5);
+    _innerKnob.backgroundColor = [UIColor colorWithRed:0.95 green:0.97 blue:1.0 alpha:0.38];
+    _innerKnob.layer.cornerRadius = kPLWasdKnobSize * 0.5;
+    _innerKnob.layer.borderWidth = 2.0;
+    _innerKnob.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.85].CGColor;
+    _innerKnob.layer.shadowColor = UIColor.blackColor.CGColor;
+    _innerKnob.layer.shadowOpacity = 0.35;
+    _innerKnob.layer.shadowRadius = 6.0;
+    _innerKnob.layer.shadowOffset = CGSizeMake(0, 2);
+    [_padContainer addSubview:_innerKnob];
+
+    // Dashed edit border shown in edit mode
+    _editBorderLayer = [CAShapeLayer layer];
+    _editBorderLayer.fillColor = UIColor.clearColor.CGColor;
+    _editBorderLayer.strokeColor = [UIColor colorWithRed:0.20 green:0.83 blue:0.60 alpha:0.95].CGColor;
+    _editBorderLayer.lineWidth = 2.2;
+    _editBorderLayer.lineDashPattern = @[@6, @4];
+    _editBorderLayer.path = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(_padContainer.bounds, -4, -4)].CGPath;
+    _editBorderLayer.hidden = YES;
+    [_padContainer.layer addSublayer:_editBorderLayer];
+}
+
+- (void)buildEditToolbar {
+    _editToolbar = [[UIView alloc] init];
+    _editToolbar.translatesAutoresizingMaskIntoConstraints = NO;
+    _editToolbar.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.13 alpha:0.88];
+    _editToolbar.layer.cornerRadius = 16;
+    _editToolbar.layer.borderWidth = 1;
+    _editToolbar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    _editToolbar.hidden = YES;
+    [self addSubview:_editToolbar];
+
+    UILabel *title = [UILabel new];
+    title.text = PLWasdText(@"Drag WASD to reposition", @"拖动虚拟方向盘调整位置");
+    title.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    title.textColor = [UIColor colorWithRed:0.42 green:0.93 blue:0.72 alpha:1.0];
+    title.textAlignment = NSTextAlignmentCenter;
+
+    UILabel *sizeTitle = [UILabel new];
+    sizeTitle.text = PLWasdText(@"Size", @"大小");
+    sizeTitle.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    sizeTitle.textColor = UIColor.whiteColor;
+    [sizeTitle setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    _scaleSlider = [UISlider new];
+    _scaleSlider.minimumValue = (float)kPLWasdMinScale;
+    _scaleSlider.maximumValue = (float)kPLWasdMaxScale;
+    _scaleSlider.tintColor = [UIColor colorWithRed:0.20 green:0.83 blue:0.60 alpha:1.0];
+    [_scaleSlider addTarget:self action:@selector(scaleSliderChanged:) forControlEvents:UIControlEventValueChanged];
+
+    _scaleValueLabel = [UILabel new];
+    _scaleValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightRegular];
+    _scaleValueLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.8];
+    _scaleValueLabel.textAlignment = NSTextAlignmentRight;
+    [_scaleValueLabel.widthAnchor constraintEqualToConstant:40].active = YES;
+
+    UIStackView *sizeRow = [[UIStackView alloc] initWithArrangedSubviews:@[sizeTitle, _scaleSlider, _scaleValueLabel]];
+    sizeRow.spacing = 8;
+    sizeRow.alignment = UIStackViewAlignmentCenter;
+
+    UILabel *opTitle = [UILabel new];
+    opTitle.text = PLWasdText(@"Opacity", @"透明");
+    opTitle.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    opTitle.textColor = UIColor.whiteColor;
+    [opTitle setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    _opacitySlider = [UISlider new];
+    _opacitySlider.minimumValue = (float)kPLWasdMinOpacity;
+    _opacitySlider.maximumValue = (float)kPLWasdMaxOpacity;
+    _opacitySlider.tintColor = [UIColor colorWithRed:0.20 green:0.83 blue:0.60 alpha:1.0];
+    [_opacitySlider addTarget:self action:@selector(opacitySliderChanged:) forControlEvents:UIControlEventValueChanged];
+
+    _opacityValueLabel = [UILabel new];
+    _opacityValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightRegular];
+    _opacityValueLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.8];
+    _opacityValueLabel.textAlignment = NSTextAlignmentRight;
+    [_opacityValueLabel.widthAnchor constraintEqualToConstant:40].active = YES;
+
+    UIStackView *opRow = [[UIStackView alloc] initWithArrangedSubviews:@[opTitle, _opacitySlider, _opacityValueLabel]];
+    opRow.spacing = 8;
+    opRow.alignment = UIStackViewAlignmentCenter;
+
+    UIButton *resetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [resetBtn setTitle:PLWasdText(@"Reset", @"重置") forState:UIControlStateNormal];
+    resetBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    [resetBtn setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.85] forState:UIControlStateNormal];
+    resetBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
+    resetBtn.layer.cornerRadius = 10;
+    [resetBtn.heightAnchor constraintEqualToConstant:32].active = YES;
+    [resetBtn addTarget:self action:@selector(resetTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *doneBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [doneBtn setTitle:PLWasdText(@"Done", @"完成") forState:UIControlStateNormal];
+    doneBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [doneBtn setTitleColor:[UIColor colorWithRed:0.05 green:0.12 blue:0.10 alpha:1.0] forState:UIControlStateNormal];
+    doneBtn.backgroundColor = [UIColor colorWithRed:0.20 green:0.83 blue:0.60 alpha:1.0];
+    doneBtn.layer.cornerRadius = 10;
+    [doneBtn.heightAnchor constraintEqualToConstant:32].active = YES;
+    [doneBtn addTarget:self action:@selector(doneTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *btnRow = [[UIStackView alloc] initWithArrangedSubviews:@[resetBtn, doneBtn]];
+    btnRow.spacing = 8;
+    btnRow.distribution = UIStackViewDistributionFillEqually;
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, sizeRow, opRow, btnRow]];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 8;
+    [_editToolbar addSubview:stack];
+
+    UILayoutGuide *safe = self.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [_editToolbar.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
+        [_editToolbar.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [_editToolbar.widthAnchor constraintEqualToConstant:288],
+        [_editToolbar.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:12],
+        [_editToolbar.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-12],
+        [stack.topAnchor constraintEqualToAnchor:_editToolbar.topAnchor constant:10],
+        [stack.bottomAnchor constraintEqualToAnchor:_editToolbar.bottomAnchor constant:-10],
+        [stack.leadingAnchor constraintEqualToAnchor:_editToolbar.leadingAnchor constant:12],
+        [stack.trailingAnchor constraintEqualToAnchor:_editToolbar.trailingAnchor constant:-12],
+    ]];
+}
+
+- (void)applyConfig {
+    self.hidden = !self.config.visible && !self.editing;
+    _padContainer.transform = CGAffineTransformMakeScale(self.config.scale, self.config.scale);
+    _padContainer.alpha = self.editing ? MAX(self.config.opacity, 0.55) : self.config.opacity;
+    _scaleSlider.value = (float)self.config.scale;
+    _opacitySlider.value = (float)self.config.opacity;
+    _scaleValueLabel.text = [NSString stringWithFormat:@"%d%%", (int)llround(self.config.scale * 100.0)];
+    _opacityValueLabel.text = [NSString stringWithFormat:@"%d%%", (int)llround(self.config.opacity * 100.0)];
+    [self updatePadCenterFromConfig];
+}
+
+- (void)updatePadCenterFromConfig {
+    CGSize size = self.bounds.size;
+    if (size.width < 1.0 || size.height < 1.0) return;
+    CGFloat half = (kPLWasdBaseSize * self.config.scale) * 0.5;
+    UIEdgeInsets insets = self.safeAreaInsets;
+    CGFloat minX = insets.left + half + 6.0;
+    CGFloat maxX = size.width - insets.right - half - 6.0;
+    CGFloat minY = insets.top + half + 6.0;
+    CGFloat maxY = size.height - insets.bottom - half - 6.0;
+    if (maxX < minX) maxX = minX = size.width * 0.5;
+    if (maxY < minY) maxY = minY = size.height * 0.5;
+    CGFloat cx = PLWasdClamp(self.config.centerX * size.width, minX, maxX);
+    CGFloat cy = PLWasdClamp(self.config.centerY * size.height, minY, maxY);
+    _padContainer.center = CGPointMake(cx, cy);
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self updatePadCenterFromConfig];
+}
+
+- (void)setEditing:(BOOL)editing {
+    [self setEditing:editing animated:NO];
+}
+
+- (void)setEditing:(BOOL)editing animated:(BOOL)animated {
+    if (_editing == editing) return;
+    _editing = editing;
+    if (editing) {
+        [self releaseAllKeys];
+        self.config.visible = YES;
+        self.hidden = NO;
+    } else {
+        [self.config save];
+        if (!self.config.visible) {
+            self.hidden = YES;
+        }
+    }
+    _editBorderLayer.hidden = !editing;
+    _editToolbar.hidden = !editing;
+    if (animated) {
+        [UIView animateWithDuration:0.18 animations:^{
+            [self applyConfig];
+        }];
+    } else {
+        [self applyConfig];
+    }
+}
+
+- (void)scaleSliderChanged:(UISlider *)slider {
+    self.config.scale = PLWasdClamp(slider.value, kPLWasdMinScale, kPLWasdMaxScale);
+    [self applyConfig];
+}
+
+- (void)opacitySliderChanged:(UISlider *)slider {
+    self.config.opacity = PLWasdClamp(slider.value, kPLWasdMinOpacity, kPLWasdMaxOpacity);
+    [self applyConfig];
+}
+
+- (void)resetTapped {
+    [self.config resetToDefaults];
+    [self applyConfig];
+}
+
+- (void)doneTapped {
+    [self setEditing:NO animated:YES];
+    if (self.onEditFinished) {
+        self.onEditFinished();
+    }
+}
+
+#pragma mark - Pass-through hit testing
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || self.alpha <= 0.01 || !self.userInteractionEnabled) {
+        return nil;
+    }
+    if (self.editing && !_editToolbar.hidden) {
+        CGPoint toolbarPt = [self convertPoint:point toView:_editToolbar];
+        if ([_editToolbar pointInside:toolbarPt withEvent:event]) {
+            return [_editToolbar hitTest:toolbarPt withEvent:event];
+        }
+    }
+    CGFloat padRadius = (kPLWasdBaseSize * self.config.scale) * 0.5 + 14.0;
+    CGFloat dx = point.x - _padContainer.center.x;
+    CGFloat dy = point.y - _padContainer.center.y;
+    if (dx * dx + dy * dy <= padRadius * padRadius) {
+        return self;
+    }
+    return nil;
+}
+
+#pragma mark - Touch handling (joystick + edit drag)
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (self.activeTouch != nil) return;
+    UITouch *touch = touches.anyObject;
+    if (!touch) return;
+    CGPoint pt = [touch locationInView:self];
+    self.activeTouch = touch;
+    if (self.editing) {
+        self.dragStartTouch = pt;
+        self.dragStartCenter = _padContainer.center;
+    } else {
+        [self updateJoystickWithPoint:pt];
+    }
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (!self.activeTouch || ![touches containsObject:self.activeTouch]) return;
+    CGPoint pt = [self.activeTouch locationInView:self];
+    if (self.editing) {
+        CGSize size = self.bounds.size;
+        if (size.width < 1.0 || size.height < 1.0) return;
+        CGFloat half = (kPLWasdBaseSize * self.config.scale) * 0.5;
+        UIEdgeInsets insets = self.safeAreaInsets;
+        CGFloat minX = insets.left + half + 6.0;
+        CGFloat maxX = size.width - insets.right - half - 6.0;
+        CGFloat minY = insets.top + half + 6.0;
+        CGFloat maxY = size.height - insets.bottom - half - 6.0;
+        if (maxX < minX) maxX = minX = size.width * 0.5;
+        if (maxY < minY) maxY = minY = size.height * 0.5;
+        CGFloat nx = PLWasdClamp(self.dragStartCenter.x + (pt.x - self.dragStartTouch.x), minX, maxX);
+        CGFloat ny = PLWasdClamp(self.dragStartCenter.y + (pt.y - self.dragStartTouch.y), minY, maxY);
+        _padContainer.center = CGPointMake(nx, ny);
+        self.config.centerX = nx / size.width;
+        self.config.centerY = ny / size.height;
+    } else {
+        [self updateJoystickWithPoint:pt];
+    }
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (!self.activeTouch || ![touches containsObject:self.activeTouch]) return;
+    self.activeTouch = nil;
+    if (self.editing) {
+        [self.config save];
+    } else {
+        [self resetKnobAndReleaseKeys];
+    }
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (!self.activeTouch || ![touches containsObject:self.activeTouch]) return;
+    self.activeTouch = nil;
+    if (self.editing) {
+        [self.config save];
+    } else {
+        [self resetKnobAndReleaseKeys];
+    }
+}
+
+- (void)updateJoystickWithPoint:(CGPoint)pt {
+    CGFloat maxRadius = (kPLWasdBaseSize * 0.5) - (kPLWasdKnobSize * 0.42);
+    CGFloat scale = MAX(self.config.scale, 0.01);
+    CGFloat dx = (pt.x - _padContainer.center.x) / scale;
+    CGFloat dy = (pt.y - _padContainer.center.y) / scale;
+    CGFloat dist = hypot(dx, dy);
+
+    CGFloat knobX = dx;
+    CGFloat knobY = dy;
+    if (dist > maxRadius && dist > 0.0) {
+        knobX = (dx / dist) * maxRadius;
+        knobY = (dy / dist) * maxRadius;
+    }
+    _innerKnob.center = CGPointMake(kPLWasdBaseSize * 0.5 + knobX, kPLWasdBaseSize * 0.5 + knobY);
+
+    CGFloat deadzone = maxRadius * kPLWasdDeadzoneRatio;
+    BOOL w = NO, a = NO, s = NO, d = NO;
+    if (dist >= deadzone) {
+        CGFloat angle = atan2(dy, dx); // radians, 0 = right, -pi/2 = up
+        CGFloat deg = angle * (180.0 / M_PI);
+        // 8-way sectors (each cardinal spans +/-67.5 deg, diagonals overlap)
+        if (deg >= -157.5 && deg <= -22.5) w = YES;
+        if (deg >= 22.5 && deg <= 157.5) s = YES;
+        if (deg >= -67.5 && deg <= 67.5) d = YES;
+        if (deg >= 112.5 || deg <= -112.5) a = YES;
+    }
+    [self setKeyStateW:w a:a s:s d:d];
+}
+
+- (void)resetKnobAndReleaseKeys {
+    [UIView animateWithDuration:0.10 animations:^{
+        self->_innerKnob.center = CGPointMake(kPLWasdBaseSize * 0.5, kPLWasdBaseSize * 0.5);
+    }];
+    [self setKeyStateW:NO a:NO s:NO d:NO];
+}
+
+- (void)releaseAllKeys {
+    self.activeTouch = nil;
+    _innerKnob.center = CGPointMake(kPLWasdBaseSize * 0.5, kPLWasdBaseSize * 0.5);
+    [self setKeyStateW:NO a:NO s:NO d:NO];
+}
+
+- (void)setKeyStateW:(BOOL)w a:(BOOL)a s:(BOOL)s d:(BOOL)d {
+    if (w != _keyW) {
+        _keyW = w;
+        [self emitKey:kPLVK_W pressed:w];
+    }
+    if (a != _keyA) {
+        _keyA = a;
+        [self emitKey:kPLVK_A pressed:a];
+    }
+    if (s != _keyS) {
+        _keyS = s;
+        [self emitKey:kPLVK_S pressed:s];
+    }
+    if (d != _keyD) {
+        _keyD = d;
+        [self emitKey:kPLVK_D pressed:d];
+    }
+}
+
+- (void)emitKey:(short)vk pressed:(BOOL)pressed {
+    UILabel *lbl = _dirLabels[@(vk)];
+    if (lbl) {
+        lbl.textColor = pressed
+            ? [UIColor colorWithRed:0.42 green:0.93 blue:0.72 alpha:1.0]
+            : [UIColor colorWithWhite:1.0 alpha:0.65];
+    }
+    if (self.onKeyEvent) {
+        self.onKeyEvent(vk, pressed);
+    }
+}
+
+@end

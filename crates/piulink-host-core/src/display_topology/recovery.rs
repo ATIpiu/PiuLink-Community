@@ -425,7 +425,7 @@ pub fn restore_primary_scales_and_windows(entry: &DisplayRecoveryEntry) -> (usiz
     (restored_windows, primary_restored)
 }
 
-fn restore_primary_scales_and_windows_verified(entry: &DisplayRecoveryEntry) -> (usize, bool, bool) {
+pub fn restore_primary_scales_and_windows_verified(entry: &DisplayRecoveryEntry) -> (usize, bool, bool) {
     #[cfg(windows)]
     {
         let preferred_primary = entry.primary_monitor_path.as_deref();
@@ -587,11 +587,20 @@ fn restore_primary_scales_and_windows_verified(entry: &DisplayRecoveryEntry) -> 
             || expected_paths
                 .iter()
                 .all(|p| win32_dc::windows_name_for_monitor_path_impl(p).is_some());
-        let restored_windows = restore_windows_impl(&entry.window_placements);
+        let ready_for_windows = all_expected_online && modes_restored && scales_restored;
+        let restored_windows = if ready_for_windows {
+            restore_windows_impl(&entry.window_placements)
+        } else {
+            eprintln!(
+                "[piulink-host-core] deferring window restoration for session {}: all_expected_online={all_expected_online}, modes_restored={modes_restored}, scales_restored={scales_restored}",
+                entry.session_id
+            );
+            0
+        };
         (
             restored_windows,
             primary_restored,
-            all_expected_online && modes_restored && scales_restored && (primary_restored || primary_intentionally_skipped),
+            ready_for_windows && (primary_restored || primary_intentionally_skipped),
         )
     }
     #[cfg(not(windows))]

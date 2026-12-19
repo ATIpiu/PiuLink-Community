@@ -10,6 +10,7 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -38,11 +39,16 @@ public final class VirtualKeyOverlayController {
     private int opacity;
     private String selectedId;
 
-    private HorizontalScrollView editToolbarWrapper;
+    private LinearLayout editToolbarWrapper;
     private TextView opacityButton;
     private TextView biggerButton;
     private TextView smallerButton;
     private TextView deleteButton;
+    private TextView sizeSliderLabel;
+    private SeekBar sizeSeekBar;
+    private TextView opacitySliderLabel;
+    private SeekBar opacitySeekBar;
+    private boolean updatingSliders;
 
     public VirtualKeyOverlayController(Activity activity, FrameLayout container, VirtualKeyInputDispatcher.Sink sink) {
         this.activity = activity;
@@ -167,6 +173,10 @@ public final class VirtualKeyOverlayController {
                 wheel.setEditListener(new VirtualWheelView.EditListener() {
                     @Override public void onSelected(VirtualKeyItem target) { selectItem(target); }
                     @Override public void onDragged(VirtualKeyItem target, float nx, float ny) { moveItem(target, nx, ny); }
+                    @Override public void onResized(VirtualKeyItem target, float sizeDp) { resizeItem(target, sizeDp); }
+                    @Override public void onEditGestureFinished(VirtualKeyItem target) {
+                        VirtualKeyLayoutStore.saveLayout(activity, items);
+                    }
                 });
                 child = wheel;
             } else {
@@ -176,6 +186,10 @@ public final class VirtualKeyOverlayController {
                 btn.setEditListener(new VirtualKeyButtonView.EditListener() {
                     @Override public void onSelected(VirtualKeyItem target) { selectItem(target); }
                     @Override public void onDragged(VirtualKeyItem target, float nx, float ny) { moveItem(target, nx, ny); }
+                    @Override public void onResized(VirtualKeyItem target, float sizeDp) { resizeItem(target, sizeDp); }
+                    @Override public void onEditGestureFinished(VirtualKeyItem target) {
+                        VirtualKeyLayoutStore.saveLayout(activity, items);
+                    }
                 });
                 child = btn;
             }
@@ -231,6 +245,16 @@ public final class VirtualKeyOverlayController {
 
     private void moveItem(VirtualKeyItem item, float nextXPercent, float nextYPercent) {
         item.setPositionPercent(nextXPercent, nextYPercent);
+        updateItemLayout(item);
+    }
+
+    private void resizeItem(VirtualKeyItem item, float nextSizeDp) {
+        item.setSizeDp(nextSizeDp);
+        updateItemLayout(item);
+        updateToolbarButtons();
+    }
+
+    private void updateItemLayout(VirtualKeyItem item) {
         View view = viewFor(item.id);
         if (view != null) {
             int cw = container.getWidth();
@@ -238,6 +262,8 @@ public final class VirtualKeyOverlayController {
             if (cw > 0 && ch > 0) {
                 int sizePx = dp(item.sizeDp);
                 FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) view.getLayoutParams();
+                lp.width = sizePx;
+                lp.height = sizePx;
                 int left = Math.round(item.xPercent * cw - sizePx * 0.5f);
                 int top = Math.round(item.yPercent * ch - sizePx * 0.5f);
                 lp.leftMargin = Math.max(0, Math.min(Math.max(0, cw - sizePx), left));
@@ -276,20 +302,24 @@ public final class VirtualKeyOverlayController {
     private void ensureEditToolbar() {
         if (editToolbarWrapper != null) return;
 
-        editToolbarWrapper = new HorizontalScrollView(activity);
-        editToolbarWrapper.setHorizontalScrollBarEnabled(false);
-        editToolbarWrapper.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        editToolbarWrapper = new LinearLayout(activity);
+        editToolbarWrapper.setOrientation(LinearLayout.VERTICAL);
+        editToolbarWrapper.setGravity(Gravity.CENTER_HORIZONTAL);
         editToolbarWrapper.setElevation(dp(12));
+        editToolbarWrapper.setPadding(dp(10), dp(6), dp(10), dp(6));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xE6181B22);
+        bg.setCornerRadius(dp(18));
+        bg.setStroke(dp(1), 0x44FFFFFF);
+        editToolbarWrapper.setBackground(bg);
+
+        HorizontalScrollView btnScroll = new HorizontalScrollView(activity);
+        btnScroll.setHorizontalScrollBarEnabled(false);
+        btnScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
 
         LinearLayout bar = new LinearLayout(activity);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(8), dp(6), dp(8), dp(6));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xE0181B22);
-        bg.setCornerRadius(dp(22));
-        bg.setStroke(dp(1), 0x44FFFFFF);
-        bar.setBackground(bg);
 
         bar.addView(toolbarBtn(activity.getString(R.string.vk_toolbar_add), false, v -> showAddCategoryDialog()));
         biggerButton = toolbarBtn(activity.getString(R.string.vk_toolbar_bigger), false, v -> adjustSelectedSize(8f));
@@ -297,22 +327,91 @@ public final class VirtualKeyOverlayController {
         smallerButton = toolbarBtn(activity.getString(R.string.vk_toolbar_smaller), false, v -> adjustSelectedSize(-8f));
         bar.addView(smallerButton);
         opacityButton = toolbarBtn(activity.getString(R.string.vk_toolbar_opacity, opacity), false, v -> cycleOpacity());
+        opacityButton.setVisibility(View.GONE);
         bar.addView(opacityButton);
         deleteButton = toolbarBtn(activity.getString(R.string.vk_toolbar_delete), false, v -> deleteSelected());
         bar.addView(deleteButton);
         bar.addView(toolbarBtn(activity.getString(R.string.vk_toolbar_reset), false, v -> confirmReset()));
         bar.addView(toolbarBtn(activity.getString(R.string.vk_toolbar_done), true, v -> setEditMode(false)));
 
-        editToolbarWrapper.addView(bar, new ViewGroup.LayoutParams(
+        btnScroll.addView(bar, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        editToolbarWrapper.addView(btnScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Honor-of-Kings-style compact inline sliders for selected size & overlay opacity
+        LinearLayout slidersRow = new LinearLayout(activity);
+        slidersRow.setOrientation(LinearLayout.HORIZONTAL);
+        slidersRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        srLp.topMargin = dp(4);
+
+        sizeSliderLabel = sliderLabel();
+        sizeSeekBar = new SeekBar(activity);
+        sizeSeekBar.setMax(Math.round(VirtualKeyItem.MAX_SIZE_DP - VirtualKeyItem.MIN_SIZE_DP));
+        sizeSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser || updatingSliders) return;
+                VirtualKeyItem item = findSelectedItem();
+                if (item == null) return;
+                float nextSize = VirtualKeyItem.MIN_SIZE_DP + progress;
+                item.setSizeDp(nextSize);
+                updateItemLayout(item);
+                sizeSliderLabel.setText(activity.getString(R.string.vk_slider_size, Math.round(item.sizeDp)));
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                VirtualKeyLayoutStore.saveLayout(activity, items);
+            }
+        });
+        LinearLayout.LayoutParams szBarLp = new LinearLayout.LayoutParams(dp(110), ViewGroup.LayoutParams.WRAP_CONTENT);
+        szBarLp.rightMargin = dp(10);
+
+        opacitySliderLabel = sliderLabel();
+        opacitySeekBar = new SeekBar(activity);
+        opacitySeekBar.setMax(VirtualKeyLayoutStore.MAX_OPACITY - VirtualKeyLayoutStore.MIN_OPACITY);
+        opacitySeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser || updatingSliders) return;
+                opacity = VirtualKeyLayoutStore.clampOpacity(VirtualKeyLayoutStore.MIN_OPACITY + progress);
+                float alpha = opacity / 100f;
+                for (View view : controlViews) {
+                    view.setAlpha(alpha);
+                }
+                opacitySliderLabel.setText(activity.getString(R.string.vk_slider_opacity, opacity));
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                VirtualKeyLayoutStore.setOpacity(activity, opacity);
+            }
+        });
+        LinearLayout.LayoutParams opBarLp = new LinearLayout.LayoutParams(dp(110), ViewGroup.LayoutParams.WRAP_CONTENT);
+
+        slidersRow.addView(sizeSliderLabel);
+        slidersRow.addView(sizeSeekBar, szBarLp);
+        slidersRow.addView(opacitySliderLabel);
+        slidersRow.addView(opacitySeekBar, opBarLp);
+        editToolbarWrapper.addView(slidersRow, srLp);
+
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        lp.topMargin = dp(10);
+        lp.topMargin = dp(8);
         lp.leftMargin = dp(12);
         lp.rightMargin = dp(12);
         editToolbarWrapper.setVisibility(View.GONE);
         container.addView(editToolbarWrapper, lp);
+    }
+
+    private TextView sliderLabel() {
+        TextView tv = new TextView(activity);
+        tv.setTextSize(11.5f);
+        tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        tv.setTextColor(0xDDFFFFFF);
+        tv.setMinWidth(dp(58));
+        tv.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        return tv;
     }
 
     private TextView toolbarBtn(String label, boolean primary, View.OnClickListener click) {
@@ -341,13 +440,33 @@ public final class VirtualKeyOverlayController {
     }
 
     private void updateToolbarButtons() {
-        boolean hasSelection = findSelectedItem() != null;
+        VirtualKeyItem selected = findSelectedItem();
+        boolean hasSelection = selected != null;
         float alpha = hasSelection ? 1.0f : 0.45f;
         if (biggerButton != null) biggerButton.setAlpha(alpha);
         if (smallerButton != null) smallerButton.setAlpha(alpha);
         if (deleteButton != null) deleteButton.setAlpha(alpha);
         if (opacityButton != null) {
             opacityButton.setText(activity.getString(R.string.vk_toolbar_opacity, opacity));
+        }
+        updatingSliders = true;
+        try {
+            if (sizeSeekBar != null && sizeSliderLabel != null) {
+                sizeSeekBar.setEnabled(hasSelection);
+                sizeSeekBar.setAlpha(hasSelection ? 1.0f : 0.45f);
+                int sizeDp = hasSelection ? Math.round(selected.sizeDp) : Math.round(VirtualKeyItem.MIN_SIZE_DP);
+                sizeSeekBar.setProgress(Math.max(0, Math.min(sizeSeekBar.getMax(),
+                        Math.round(sizeDp - VirtualKeyItem.MIN_SIZE_DP))));
+                sizeSliderLabel.setText(activity.getString(R.string.vk_slider_size, sizeDp));
+                sizeSliderLabel.setAlpha(hasSelection ? 1.0f : 0.45f);
+            }
+            if (opacitySeekBar != null && opacitySliderLabel != null) {
+                opacitySeekBar.setProgress(Math.max(0, Math.min(opacitySeekBar.getMax(),
+                        opacity - VirtualKeyLayoutStore.MIN_OPACITY)));
+                opacitySliderLabel.setText(activity.getString(R.string.vk_slider_opacity, opacity));
+            }
+        } finally {
+            updatingSliders = false;
         }
     }
 
@@ -359,6 +478,7 @@ public final class VirtualKeyOverlayController {
         }
         item.setSizeDp(item.sizeDp + deltaDp);
         repositionAll();
+        updateToolbarButtons();
         VirtualKeyLayoutStore.saveLayout(activity, items);
     }
 
@@ -397,6 +517,8 @@ public final class VirtualKeyOverlayController {
                 .setMessage(R.string.vk_reset_confirm_message)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.vk_reset_confirm_positive, (d, which) -> {
+                    opacity = VirtualKeyLayoutStore.DEFAULT_OPACITY;
+                    VirtualKeyLayoutStore.setOpacity(activity, opacity);
                     items.clear();
                     items.addAll(VirtualKeyLayoutStore.resetLayout(activity));
                     selectedId = items.isEmpty() ? null : items.get(0).id;

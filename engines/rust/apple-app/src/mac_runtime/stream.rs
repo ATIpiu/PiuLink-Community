@@ -89,22 +89,9 @@ impl MacRuntime {
     }
 
     pub fn check_updates(&self, installed: &str) -> Result<String, String> {
-        let Some(ref bin) = self.paths.direct_bin else {
-            return Err("未找到更新组件 piulink-direct。".into());
-        };
-        let out = Command::new(bin)
-            .args(["update", "check", "mac-arm64", installed])
-            .output()
-            .map_err(|e| format!("执行更新检查失败：{e}"))?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if !out.status.success() {
-            return Err(format!("检查更新返回退出码 {}", out.status));
-        }
-        let _val: Value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
-        if let Ok((ver, _name)) = self.check_updates_json(installed) {
-            if ver != installed {
-                return Ok(format!("发现新版本 {ver}（当前 {installed}）。"));
-            }
+        let (ver, _name) = self.check_updates_json(installed)?;
+        if ver != installed {
+            return Ok(format!("发现新版本 {ver}（当前 {installed}）。"));
         }
         Ok(format!("当前已是最新版本（{installed}）。"))
     }

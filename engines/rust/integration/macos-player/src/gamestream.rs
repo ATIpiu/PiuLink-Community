@@ -90,6 +90,13 @@ impl ClientIdentity {
     }
 
     pub fn rustls_config(&self) -> Result<Arc<rustls::ClientConfig>> {
+        self.rustls_config_pinned(None)
+    }
+
+    pub fn rustls_config_pinned(
+        &self,
+        expected_host_pin: Option<&str>,
+    ) -> Result<Arc<rustls::ClientConfig>> {
         let certs = certificates_from_pem(&self.cert_pem)
             .map_err(|_| anyhow::anyhow!("parse client cert PEM failed"))?;
         let mut key_reader = std::io::Cursor::new(&self.key_pem);
@@ -103,9 +110,17 @@ impl ClientIdentity {
             .with_safe_default_protocol_versions()
             .context("configure rustls protocol versions")?;
 
+        let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+            match expected_host_pin.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(pin) => Arc::new(PinnedHostCertVerifier {
+                    expected_sha256_upper: pin.to_ascii_uppercase(),
+                }),
+                None => Arc::new(SelfSignedHostVerifier),
+            };
+
         let config = builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SelfSignedHostVerifier))
+            .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(certs, key)
             .context("configure mTLS")?;
         Ok(Arc::new(config))
@@ -154,6 +169,71 @@ pub fn sign_device_access_proof(host_pin: &str, nonce: &str, stream_pin: &str) -
 }
 
 #[derive(Debug)]
+struct PinnedHostCertVerifier {
+    expected_sha256_upper: String,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedHostCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let digest = Sha256::digest(end_entity.as_ref());
+        let mut actual = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut actual, "{b:02X}");
+        }
+        let a = actual.as_bytes();
+        let b = self.expected_sha256_upper.as_bytes();
+        let mut diff = a.len() ^ b.len();
+        for i in 0..a.len().max(b.len()) {
+            diff |= (*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&0)) as usize;
+        }
+        if diff == 0 {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "host certificate SHA-256 fingerprint mismatch".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        #[allow(deprecated)]
+        let algs = &rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        #[allow(deprecated)]
+        let algs = &rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[derive(Debug)]
 struct SelfSignedHostVerifier;
 
 impl rustls::client::danger::ServerCertVerifier for SelfSignedHostVerifier {
@@ -170,20 +250,24 @@ impl rustls::client::danger::ServerCertVerifier for SelfSignedHostVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        #[allow(deprecated)]
+        let algs = &rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algs)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        #[allow(deprecated)]
+        let algs = &rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algs)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -620,7 +704,7 @@ pub fn authorize_device_access(
 ) -> Result<serde_json::Value> {
     let host_pin = read_companion_host_pin(host, companion_port, timeout)?;
     let identity = ClientIdentity::load_or_create()?;
-    let tls_cfg = identity.rustls_config()?;
+    let tls_cfg = identity.rustls_config_pinned(Some(&host_pin))?;
 
     let mut tcp = connect_with_timeout(host, companion_port, timeout)?;
     let wait_timeout = if request_approval {

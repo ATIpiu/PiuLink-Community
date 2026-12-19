@@ -213,6 +213,32 @@ func (s *punchState) pruneLocked(now time.Time) []punchAuditRecord {
 	return flushed
 }
 
+func (s *punchState) revokeRoom(room string, now time.Time) {
+	s.Lock()
+	delete(s.hosts, room)
+	s.wakeHostLocked(room)
+	var flushed []punchAuditRecord
+	fullIP := s.auditLogger().useFullIP()
+	for id, c := range s.calls {
+		if c.room != room {
+			continue
+		}
+		s.wakeV3Locked(c, 0)
+		s.wakeV3Locked(c, 1)
+		if c.diag != nil && !c.diag.flushed {
+			c.diag.flushed = true
+			rec := c.buildAuditRecord(now, "revoked", fullIP)
+			if rec.CallID == "" {
+				rec.CallID = id
+			}
+			flushed = append(flushed, rec)
+		}
+		delete(s.calls, id)
+	}
+	s.Unlock()
+	s.emitAudits(flushed)
+}
+
 func (s *punchState) PruneExpired(now time.Time) {
 	s.Lock()
 	flushed := s.pruneLocked(now)

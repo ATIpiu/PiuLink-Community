@@ -34,16 +34,16 @@ fn clamp_u8(v: i32) -> u8 {
     }
 }
 
-/// BT.709 / BT.601 limited-range YUV to BGRX (X11 ZPixmap little-endian 32-bit: B, G, R, 0xFF).
+/// BT.709 limited-range YUV to BGRX (X11 ZPixmap little-endian 32-bit: B, G, R, 0xFF).
 #[inline(always)]
 fn yuv_limited_to_bgrx(y: u8, u: u8, v: u8) -> [u8; 4] {
     let c = i32::from(y) - 16;
     let d = i32::from(u) - 128;
     let e = i32::from(v) - 128;
     let c298 = 298 * c + 128;
-    let r = clamp_u8((c298 + 409 * e) >> 8);
-    let g = clamp_u8((c298 - 100 * d - 208 * e) >> 8);
-    let b = clamp_u8((c298 + 516 * d) >> 8);
+    let r = clamp_u8((c298 + 459 * e) >> 8);
+    let g = clamp_u8((c298 - 55 * d - 136 * e) >> 8);
+    let b = clamp_u8((c298 + 541 * d) >> 8);
     [b, g, r, 0xFF]
 }
 
@@ -194,15 +194,25 @@ pub fn scale_bgrx_nearest(
         out.copy_from_slice(src);
         return;
     }
+    out.fill(0);
     out.resize(dst_w * dst_h * 4, 0);
-    for dy in 0..dst_h {
-        let sy = dy * src_h / dst_h;
+    let (fit_w, fit_h) = if src_w * dst_h >= dst_w * src_h {
+        let fh = (dst_w * src_h / src_w).max(1);
+        (dst_w, fh.min(dst_h))
+    } else {
+        let fw = (dst_h * src_w / src_h).max(1);
+        (fw.min(dst_w), dst_h)
+    };
+    let off_x = (dst_w - fit_w) / 2;
+    let off_y = (dst_h - fit_h) / 2;
+    for dy in 0..fit_h {
+        let sy = dy * src_h / fit_h;
         let src_row = &src[sy * src_w * 4..(sy + 1) * src_w * 4];
-        let dst_row = &mut out[dy * dst_w * 4..(dy + 1) * dst_w * 4];
-        for dx in 0..dst_w {
-            let sx = dx * src_w / dst_w;
+        let dst_row = &mut out[(off_y + dy) * dst_w * 4..(off_y + dy + 1) * dst_w * 4];
+        for dx in 0..fit_w {
+            let sx = dx * src_w / fit_w;
             let soff = sx * 4;
-            let doff = dx * 4;
+            let doff = (off_x + dx) * 4;
             dst_row[doff..doff + 4].copy_from_slice(&src_row[soff..soff + 4]);
         }
     }
@@ -334,7 +344,9 @@ mod tests {
         let mut scaled = Vec::new();
         scale_bgrx_nearest(&out, 4, 4, 8, 6, &mut scaled);
         assert_eq!(scaled.len(), 8 * 6 * 4);
-        assert_eq!(&scaled[0..4], &[255, 255, 255, 255]);
+        // 4x4 (1:1) inside 8x6 (4:3) produces 1px pillarbox bars on left/right.
+        assert_eq!(&scaled[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&scaled[4..8], &[255, 255, 255, 255]);
     }
 
     #[test]

@@ -154,6 +154,11 @@ pub(super) fn start_session(
     }
     let net_handle = network_handle();
 
+    if params.width <= 0 || params.height <= 0 || params.fps <= 0 {
+        platform::cl_stage_starting(STAGE_PLATFORM_INIT);
+        platform::cl_stage_failed(STAGE_PLATFORM_INIT, -1);
+        return -1;
+    }
     if params.width > 1 && params.width & 1 != 0 {
         params.width &= !1;
     }
@@ -181,34 +186,33 @@ pub(super) fn start_session(
     };
     platform::cl_stage_complete(STAGE_NAME_RESOLUTION);
 
-    let is_local_lan = peer_addrs
-        .first()
-        .is_some_and(|addr| crate::rtsp::is_local_lan_route(params.streaming_remotely, addr.ip()));
-    let slash_initial = !is_local_lan;
-    let live_bitrate = tuning.filter(|_| version[3] < 0).and_then(|tuning| {
-        LiveBitrate::new_for_route(
-            params.width,
-            params.height,
-            params.fps,
-            params.bitrate_kbps,
-            tuning,
-            slash_initial,
-        )
-    });
-    if let Some(rate) = live_bitrate.as_ref() {
-        params.bitrate_kbps = rate.initial();
-        eprintln!("PiuLink live bitrate starting at {} kbps", params.bitrate_kbps);
-    }
-
     // Stage 3: Audio stream init
     platform::cl_stage_starting(STAGE_AUDIO_STREAM_INIT);
     platform::cl_stage_complete(STAGE_AUDIO_STREAM_INIT);
 
     // Stage 4: RTSP handshake
     platform::cl_stage_starting(STAGE_RTSP_HANDSHAKE);
+    let requested_bitrate_kbps = params.bitrate_kbps;
+    let mut live_bitrate = None;
     let mut last_rtsp_err = None;
     let mut setup_ok = None;
     for peer_addr in peer_addrs {
+        let is_local_lan =
+            crate::rtsp::is_local_lan_route(params.streaming_remotely, peer_addr.ip());
+        let slash_initial = !is_local_lan;
+        let candidate_live_bitrate = tuning.filter(|_| version[3] < 0).and_then(|tuning| {
+            LiveBitrate::new_for_route(
+                params.width,
+                params.height,
+                params.fps,
+                requested_bitrate_kbps,
+                tuning,
+                slash_initial,
+            )
+        });
+        let attempt_bitrate_kbps = candidate_live_bitrate
+            .as_ref()
+            .map_or(requested_bitrate_kbps, LiveBitrate::initial);
         let rtsp_req = AndroidRtspRequest {
             peer_addr,
             session_url: params.rtsp_session_url.as_deref(),
@@ -217,7 +221,7 @@ pub(super) fn start_session(
             width: params.width,
             height: params.height,
             fps: params.fps,
-            bitrate_kbps: params.bitrate_kbps,
+            bitrate_kbps: attempt_bitrate_kbps,
             packet_size: params.packet_size,
             streaming_remotely: params.streaming_remotely,
             audio_configuration: params.audio_configuration,
@@ -232,6 +236,11 @@ pub(super) fn start_session(
         };
         match negotiate(&rtsp_req, stopped) {
             Ok(s) => {
+                if candidate_live_bitrate.is_some() {
+                    params.bitrate_kbps = attempt_bitrate_kbps;
+                    eprintln!("PiuLink live bitrate starting at {} kbps", params.bitrate_kbps);
+                }
+                live_bitrate = candidate_live_bitrate;
                 setup_ok = Some(s);
                 break;
             }
@@ -350,6 +359,10 @@ pub(super) fn start_session(
             Err(0)
         };
 
+        if video_res.is_err() || audio_res.is_err() {
+            stopped.store(true, Ordering::Release);
+        }
+
         let ctrl_res = match ctrl_handle.join() {
             Ok(res) => res,
             Err(_) => Err(io::Error::other("Control connect worker panicked")),
@@ -357,20 +370,34 @@ pub(super) fn start_session(
         (ctrl_res, video_res, audio_res)
     });
 
+    let (mut video_receiver, mut audio_receiver) = match (video_res, audio_res) {
+        (Ok(video), Ok(audio)) => (video, audio),
+        (Err(err), _) => {
+            platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, err);
+            platform::cl_stage_starting(STAGE_VIDEO_STREAM_START);
+            platform::cl_stage_failed(STAGE_VIDEO_STREAM_START, err);
+            return err;
+        }
+        (Ok(_), Err(err)) => {
+            platform::dr_stop();
+            platform::dr_cleanup();
+            platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, err);
+            platform::cl_stage_starting(STAGE_AUDIO_STREAM_START);
+            platform::cl_stage_failed(STAGE_AUDIO_STREAM_START, err);
+            return err;
+        }
+    };
+
     let mut control = match ctrl_res {
         Ok(c) => {
             platform::cl_stage_complete(STAGE_CONTROL_STREAM_START);
             c
         }
         Err(error) => {
-            if audio_res.is_ok() {
-                platform::ar_stop();
-                platform::ar_cleanup();
-            }
-            if video_res.is_ok() {
-                platform::dr_stop();
-                platform::dr_cleanup();
-            }
+            platform::ar_stop();
+            platform::ar_cleanup();
+            platform::dr_stop();
+            platform::dr_cleanup();
             eprintln!("Rust client control connection failed: {error}");
             let err = if stopped.load(Ordering::Acquire) {
                 -4
@@ -384,31 +411,11 @@ pub(super) fn start_session(
 
     // Stage 9: Video stream start (configure MediaCodec)
     platform::cl_stage_starting(STAGE_VIDEO_STREAM_START);
-    let mut video_receiver = match video_res {
-        Ok(receiver) => {
-            platform::cl_stage_complete(STAGE_VIDEO_STREAM_START);
-            receiver
-        }
-        Err(err) => {
-            platform::cl_stage_failed(STAGE_VIDEO_STREAM_START, err);
-            return err;
-        }
-    };
+    platform::cl_stage_complete(STAGE_VIDEO_STREAM_START);
 
     // Stage 10: Audio stream start (configure AudioTrack + Opus decoder)
     platform::cl_stage_starting(STAGE_AUDIO_STREAM_START);
-    let mut audio_receiver = match audio_res {
-        Ok(receiver) => {
-            platform::cl_stage_complete(STAGE_AUDIO_STREAM_START);
-            receiver
-        }
-        Err(err) => {
-            platform::dr_stop();
-            platform::dr_cleanup();
-            platform::cl_stage_failed(STAGE_AUDIO_STREAM_START, err);
-            return err;
-        }
-    };
+    platform::cl_stage_complete(STAGE_AUDIO_STREAM_START);
 
     // Stage 11: Input stream start
     platform::cl_stage_starting(STAGE_INPUT_STREAM_START);
@@ -458,7 +465,7 @@ pub(super) fn start_session(
     let video_gate = Arc::clone(&start_gate);
     let v_ping_token = setup.video.ping;
     let codec = setup.codec;
-    let is_hdr_stream = (setup.negotiated_video_format & 0x2200) != 0;
+    let is_hdr_stream = (setup.negotiated_video_format & 0xAA00) != 0;
     let video_thread = match thread::Builder::new()
         .name("pl-video-rx".into())
         .spawn(move || {

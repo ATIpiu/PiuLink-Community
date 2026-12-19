@@ -21,7 +21,7 @@ INSTALLERS = Path(__file__).resolve().parent
 ROOT = INSTALLERS.parents[2]
 HOST = ROOT / "engines/rust/integration/macos-host"
 PLAYER = ROOT / "engines/rust/integration/macos-player"
-PROJECT = INSTALLERS.parent / "src/PiuLink.Mac/PiuLink.Mac.csproj"
+VERSION_FILE = INSTALLERS.parent / "VERSION"
 RUNTIMES = {"osx-arm64": "arm64", "osx-x64": "x86_64"}
 HOST_ID = "labs.atipiu.piulink.mac.host"
 VIRTUAL_HID = "com.apple.developer.hid.virtual.device"
@@ -431,8 +431,8 @@ def main():
                         help="include the virtual display helper for direct-distribution builds (enabled by default)")
     parser.add_argument("--no-virtual-displays", action="store_false", dest="preview_virtual_displays",
                         help="omit the virtual display helper")
-    parser.add_argument("--pure-rust", action="store_true",
-                        help="package the zero-.NET pure-Rust piulink-mac shell instead of PiuLink.Mac")
+    parser.add_argument("--pure-rust", action="store_true", default=True,
+                        help="package the zero-.NET pure-Rust piulink-mac shell (default)")
     args = parser.parse_args()
     if platform.system() != "Darwin":
         parser.error("The native macOS Host and Client bundle must be built on macOS.")
@@ -452,9 +452,9 @@ def main():
         if (output / rid / "PiuLink.app").exists():
             parser.error(f"Choose a fresh output directory: {output / rid}")
     output.mkdir(parents=True, exist_ok=True)
-    version = ET.parse(PROJECT).findtext("./PropertyGroup/Version")
+    version = VERSION_FILE.read_text(encoding="utf-8").strip()
     if not version:
-        raise RuntimeError(f"Missing app version in {PROJECT}")
+        raise RuntimeError(f"Missing app version in {VERSION_FILE}")
     opus_archive = args.opus_archive.resolve(strict=True) if args.opus_archive is not None else None
     receiver = None
     if args.receiver_bundle:

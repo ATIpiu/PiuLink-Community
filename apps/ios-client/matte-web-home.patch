@@ -570,15 +570,21 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
      [self restoreStreamKeyboardFocus];
  #endif
  }
-@@ -1772,6 +1784,14 @@
+@@ -1772,6 +1784,20 @@
      return YES;
  }
  
 +- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
++    if (self.streamConfig.height > self.streamConfig.width) {
++        return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown;
++    }
 +    return UIInterfaceOrientationMaskLandscape;
 +}
 +
 +- (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation {
++    if (self.streamConfig.height > self.streamConfig.width) {
++        return UIInterfaceOrientationPortrait;
++    }
 +    return UIInterfaceOrientationLandscapeRight;
 +}
 +

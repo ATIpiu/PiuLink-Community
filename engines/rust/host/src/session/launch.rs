@@ -186,7 +186,7 @@ impl Sessions {
                     None
                 };
                 drop(registry);
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(11);
                 while streams.iter().any(|done| !done.load(Ordering::Acquire))
                     || stop_retained.is_some_and(|app| !app.done.load(Ordering::Acquire))
                 {

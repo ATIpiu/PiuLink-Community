@@ -123,6 +123,13 @@ impl Trackpad {
         }
         self.pointer_count = count;
         self.maximum_pointer_count = self.maximum_pointer_count.max(count);
+        if count <= self.action_index {
+            self.effect.drag_delay = -1;
+            if self.dragging {
+                self.effect.release_mask |= 1 << self.drag_button();
+                self.dragging = false;
+            }
+        }
     }
 
     fn down(&mut self, x: i32, y: i32, time: i64, width: i32, height: i32, new_finger: bool) {
@@ -241,7 +248,11 @@ impl Trackpad {
     }
 
     fn drag_deadline(&mut self) {
-        if !self.cancelled && !self.moved && self.action_index == self.maximum_pointer_count - 1 {
+        if !self.cancelled
+            && !self.moved
+            && self.pointer_count > self.action_index
+            && self.action_index == self.maximum_pointer_count - 1
+        {
             self.dragging = true;
             self.effect.press_button = self.drag_button();
         }
@@ -482,5 +493,93 @@ mod tests {
             ));
             assert_eq!(effect(), [0, 0, 0, 0, 0, 0, 0, 1]);
         }
+    }
+
+    #[test]
+    fn two_finger_long_press_primary_lift_releases_right_button() {
+        // Simulate Game.java dispatching two-finger long press where primary (index 0) lifts first.
+        let mut primary = Trackpad::new(0, 1280, 720, 8);
+        let mut secondary = Trackpad::new(1, 1280, 720, 8);
+
+        // Finger 0 down
+        primary.set_pointer_count(1);
+        secondary.set_pointer_count(1);
+        primary.down(100, 100, 1000, 1280, 720, true);
+
+        // Finger 1 down
+        primary.set_pointer_count(2);
+        secondary.set_pointer_count(2);
+        secondary.down(200, 100, 1050, 1280, 720, true);
+        assert_eq!(secondary.effect.drag_delay, DRAG_DELAY_MS);
+
+        // 650ms elapses: secondary triggers RIGHT DOWN
+        primary.effect = Effect::default();
+        secondary.effect = Effect::default();
+        primary.drag_deadline();
+        secondary.drag_deadline();
+        assert_eq!(primary.effect.press_button, 0);
+        assert_eq!(secondary.effect.press_button, RIGHT);
+
+        // Primary (index 0) lifts first: Game.java calls primary.up(), then set_pointer_count(1) on both,
+        // then primary.down(..., new_finger=false) as secondary promotes to index 0.
+        primary.effect = Effect::default();
+        secondary.effect = Effect::default();
+        primary.up(1800);
+        primary.set_pointer_count(1);
+        secondary.set_pointer_count(1);
+        let released_on_primary_lift =
+            (primary.effect.release_mask | secondary.effect.release_mask) & (1 << RIGHT) != 0;
+        assert_eq!(secondary.effect.drag_delay, -1);
+
+        primary.effect = Effect::default();
+        primary.down(200, 100, 1800, 1280, 720, false);
+
+        // Remaining finger (now at index 0) lifts
+        primary.effect = Effect::default();
+        secondary.effect = Effect::default();
+        primary.up(2000);
+        primary.set_pointer_count(0);
+        secondary.set_pointer_count(0);
+        let released_on_final_lift =
+            (primary.effect.release_mask | secondary.effect.release_mask) & (1 << RIGHT) != 0;
+
+        assert!(
+            released_on_primary_lift || released_on_final_lift,
+            "RIGHT button must be released when primary lifts before secondary"
+        );
+        assert!(!secondary.dragging);
+    }
+
+    #[test]
+    fn two_finger_primary_lift_before_drag_deadline_cancels_right_press() {
+        // Finger 0 down, Finger 1 down, Finger 0 lifts BEFORE 650ms; single remaining finger must NOT trigger RIGHT DOWN.
+        let mut primary = Trackpad::new(0, 1280, 720, 8);
+        let mut secondary = Trackpad::new(1, 1280, 720, 8);
+
+        primary.set_pointer_count(1);
+        secondary.set_pointer_count(1);
+        primary.down(100, 100, 1000, 1280, 720, true);
+
+        primary.set_pointer_count(2);
+        secondary.set_pointer_count(2);
+        secondary.down(200, 100, 1050, 1280, 720, true);
+        assert_eq!(secondary.effect.drag_delay, DRAG_DELAY_MS);
+
+        // Primary lifts at t=1500 (< 650ms, > 400ms tap timeout)
+        primary.effect = Effect::default();
+        secondary.effect = Effect::default();
+        primary.up(1500);
+        primary.set_pointer_count(1);
+        secondary.set_pointer_count(1);
+        assert_eq!(
+            secondary.effect.drag_delay, -1,
+            "secondary drag timer must be cancelled when pointer count drops to 1"
+        );
+
+        // Even if a queued drag_deadline fires afterwards, it must not press RIGHT on a single finger.
+        secondary.effect = Effect::default();
+        secondary.drag_deadline();
+        assert_eq!(secondary.effect.press_button, 0);
+        assert!(!secondary.dragging);
     }
 }

@@ -1,58 +1,85 @@
-# 快速入门与各平台安装指南
+# 快速入门与安装指南
 
-PiuLink 全端采用统一纯 Rust 架构，各桌面与移动端安装入口均已收口为**单包一体化应用**（同时集成控制端与被控能力，不再区分独立客户端与 Host 端）。
+> **角色说明**：**Windows / macOS / Linux 桌面端**为单包一体化应用（同时集成控制端与被控端能力）；**Android / iOS / HarmonyOS 移动端均为纯控制端**，不支持作为被控端（Host）被其他设备连接。
 
-## 一、获取安装包
+## 一、各端最新安装包与系统要求
 
-请前往 [PiuLink 官网下载页](https://blog.atipiu.org/piulink/#downloads)（默认通过 CDN 镜像下载并校验 SHA-256），或在 [GitHub Releases](https://github.com/ATIpiu/PiuLink-Community/releases) 下载对应平台安装包：
+| 平台 | 最新版本 | 官方发布包形态 | 最低系统要求 | 状态 |
+| --- | --- | --- | --- | --- |
+| **Windows** | `0.2.328` | `PiuLink-Windows-0.2.328-win-x64.exe`（WiX v6 Burn 统一整合包，内部串联 Host MSI + Client MSI，零 .NET 依赖） | 64 位 **Windows 10 1809（17763）+** | ✅ 正式支持 |
+| **macOS** | `0.1.47` | `PiuLink-Mac-0.1.47-osx-arm64-unsigned.zip`（Apple Silicon）/ `osx-x64-unsigned.zip`（Intel） | 控制端 **macOS 12.0+**；被控端 **macOS 13.0+**；5.1/7.1 环绕声 **14.2+**；HEVC Main10 HDR **15.0+（仅 Apple Silicon）** | ✅ 可用（未签名 ZIP） |
+| **Linux** | `0.2.9` | `piulink-suite_<版本>_amd64.deb`（打包器亦支持 `arm64`，自动平滑替换旧版 `piulink-client`/`piulink-host`）；也支持免 root 用户目录安装 | `libc6 >= 2.31`；图形界面需 `GTK3` + `WebKit2GTK 4.1`；**播放器当前需 X11/XWayland** | ✅ 正式支持（无新版 AppImage/RPM） |
+| **Android** | `0.3.409` | `PiuLink-Android-0.3.409-nonRoot-universal-release.apk`（通用推荐）/ `...-arm64-v8a-release.apk`（ARM64 精简版） | **Android 8.0（API 26）+**（支持手机 / 平板 / Android TV） | ✅ 正式支持 |
+| **iOS / iPadOS** | `0.1.26` | `PiuLink-iOS-0.1.26-arm64-unsigned.ipa`（需自行签名安装） | **iOS / iPadOS 15.0+**（仅 ARM64） | 🧪 公开预览（真机待验收） |
+| **HarmonyOS** | `0.1.27` | `PiuLink-HarmonyOS-0.1.27-unsigned.hap`（含 `arm64-v8a` + `x86_64`，真机需自行签名） | API 26 编译（已在 HarmonyOS 6.0.1 / 6.1.1 模拟器验证） | 🧪 公开预览（真机待验收） |
 
-| 平台 | 安装包形式 | 系统要求与说明 |
-| --- | --- | --- |
-| **Windows x64** | `PiuLink-Windows-*-win-x64.exe` | 支持 Windows 10 1809（17763）及以上 64 位系统；零 .NET 依赖。仅控制端图形界面依赖 WebView2（缺失时默认在线引导安装，断网/国产/精简系统可改用离线包）；被控服务不依赖 WebView2。 |
-| **macOS** | 未签名 `.zip`（Apple Silicon / Intel） | 解压后将 `PiuLink.app` 拖入「应用程序」即可；原生 Cocoa / VideoToolbox / CoreAudio。公开下载包当前未签名、未公证，首次打开如遇拦截请在「系统设置 → 隐私与安全性」允许运行。 |
-| **Linux** | `piulink-suite_*_amd64.deb` | 零 .NET / Qt 依赖，支持 Wayland（含 Niri）/ X11 / 无头模式；运行时动态加载系统 `libgtk-3.so.0` 与 `libwebkit2gtk-4.1.so.0`，内置纯 Rust 被控守护进程与 P2P 隧道。 |
-| **Android** | 通用版 / ARM64 APK | 包名 `labs.atipiu.piulink`，支持手机、平板、电视；推荐普通设备选通用版，确认 `arm64-v8a` 可选体积更小的 ARM64 专用版。 |
-| **iPhone / iPad** | ARM64 未签名 IPA | 支持 iOS / iPadOS 15 及以上；安装到真机前需使用个人证书或签名工具自行签名。 |
-| **HarmonyOS（鸿蒙）** | `.hap` 安装包 | 含 ARM64 / x86_64 原生库；真机安装需开启开发者/调试模式并按提示完成签名，或沿用同签名覆盖升级。 |
-
----
-
-## 二、各平台首次安装与权限
-
-### 1. Windows 一体化整合版
-1. 双击运行 `PiuLink-Windows-*-win-x64.exe` 完成安装（默认安装至 `C:\Program Files\ATIPiu Labs\PiuLink Host` 与 `PiuLink Client`；点击「选项」可自定义安装在固定本地磁盘中仅管理员可修改的程序目录）。
-2. 安装后从开始菜单或桌面打开 **「PiuLink」**：
-   - 左栏选择要连接的设备，右侧进入远端桌面或传输文件。
-   - 打开 **「允许连接本机」** 即可开启本机纯 Rust 被控服务（`PiuLinkRustStream`）与邀请接收；在 **「连接设置 → 整合端设置」** 中管理本机服务与自动更新。
-3. **远端麦克风驱动（可选）**：如需要将手机/控制端麦克风回传给 Windows 被控端，请安装配套的 PiuLink 虚拟麦克风驱动，并在被控端录音/会议软件中选择对应虚拟输入设备。
-
-#### 国产 / 精简 / 断网 Windows 缺失 WebView2 的解决办法
-PiuLink 安装包**不内置** WebView2 离线包；当启动控制端图形界面检测到缺少 WebView2 时，会默认调用微软在线引导程序（`MicrosoftEdgeWebview2Setup.exe`）。在**浪潮等国产系统、精简版、LTSC 或内网断网环境**下，在线下载可能报错 `自动安装 WebView2 运行时失败` 或 `系统仍未检测到 WebView2 运行时`。
-
-请注意：**只有 Windows 控制端图形界面依赖 WebView2，被控端服务（`PiuLinkRustStream` / `PiuLink.Host.exe`）与命令行工具（`piulink.exe` / `piulink-host.exe`）均不依赖 WebView2。** 遇到缺失报错时可按以下任一方式解决：
-1. **安装微软独立离线包（推荐）**：从有网设备前往微软官网下载 **WebView2 常青独立安装程序（Evergreen Standalone Installer x64）**，拷贝至目标电脑运行安装后重新打开 PiuLink。
-2. **使用固定版本（Fixed Version）免安装**：下载微软 **WebView2 Fixed Version** 压缩包解压至本地目录，设置系统环境变量 `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` 指向该解压目录后再启动 PiuLink。
-3. **仅作被控端或改用网页临时控制**：若该电脑仅作为被控端运行，可直接使用被控服务，或由另一台设备通过 Windows 被控端发起的 `/piulink/web` 网页免安装入口进行临时控制。
-
-### 2. macOS
-1. 按芯片架构选择对应包（Apple Silicon `osx-arm64` 或 Intel `osx-x64`），解压下载的未签名 `.zip` 后将 `PiuLink.app` 拖入「应用程序」；首次运行如被 Gatekeeper 拦截，请在「系统设置 → 隐私与安全性」中允许打开。
-2. 官网当前公开包主打控制端能力（Apple Silicon 真机已验证纯 Rust 控制端与被控端互联；Intel 端以控制端为主）。若在受支持的 Apple Silicon 环境开启被控功能，应用会弹出**置顶拖拽引导窗**协助添加「屏幕录制」与「辅助功能」权限。
-3. 请注意：**未签名 ZIP 升级后 macOS 通常不会继承原有 TCC 权限**，更新后如遇黑屏或无法键鼠控制，需在系统设置中重新勾选权限（仅使用固定开发者证书签名的自建包才可保留 TCC 权限）。
-
-### 3. Linux
-1. 使用包管理器安装：`sudo apt install ./piulink-suite_*_amd64.deb`。
-2. 支持 Wayland（含 Niri）、X11 与无头模式，可与 Windows、macOS、Android、iOS、HarmonyOS 双向局域网及 P2P 串流。
-
-### 4. Android / iOS / HarmonyOS
-- **Android**：下载对应 APK 直接安装，按需授予麦克风或局域网发现权限。
-- **iPhone / iPad**：使用个人 Apple 开发者证书或常用签名工具对未签名 IPA 签名后安装到 iOS / iPadOS 15+ 设备。
-- **HarmonyOS**：在真机开启开发者/调试模式后，使用签名工具完成 `.hap` 签名并安装（后续升级请沿用同一签名覆盖安装）。
+> 提示：官方公开渠道的 **Windows** 整合包支持应用内差分增量更新；**iOS / HarmonyOS** 若要真机安装请使用自签工具（App Store 分发构建会自动隐藏应用内更新入口）。
 
 ---
 
-## 三、升级与卸载清理
+## 二、各端首次安装与权限设置
 
-- **升级**：直接运行新版整合安装包即可覆盖升级，默认保留现有配置与已配对设备信息。
-- **Windows 彻底卸载与清理**：
-  1. 在应用内打开 **「帮助与更新 → 卸载与清理」**，工具会调用卸载程序并自动清理 Windows 防火墙入站规则、后台进程、服务与开机启动项。
-  2. 卸载默认保留个人配置与配对记录；如需一并清除，可在第二步勾选删除本地设置、保存的电脑列表与更新缓存。
+### 1. Windows（`0.2.328`）
+- **安装**：运行 `PiuLink-Windows-0.2.328-win-x64.exe` 按向导完成。整合包已默认使用独立服务名 **`PiuLinkRustStream`** 与基础端口 **`48989`**，**默认与本机独立 Sunshine 共存**（避开 `47989`）。
+- **WebView2 运行时要求**：
+  - 控制端图形界面（`PiuLink.Client.Rust.exe`，Dioxus Desktop Matte UI）**仍依赖 Microsoft Edge WebView2 Runtime**；被控端守护进程/服务（`PiuLink.Host.exe` / `PiuLinkRustStream`）及两端 CLI **不依赖** WebView2。
+  - 首次启动若缺失 WebView2，客户端会弹窗提示自动下载安装（静默参数 `/silent /install`）。
+  - **离线或下载失败时**：请手动前往微软官方下载 Evergreen WebView2 Runtime 离线安装器（`MicrosoftEdgeWebview2Setup.exe` 或 Standalone Installer）完成安装后再启动。
+- **开启被控**：打开应用首页右侧 **「接收连接」** 卡片，开启 **「开启邀请」**；如需管理本机服务、编码、虚拟屏或高级网络，点击底栏 **「本机被控中心」**（或点击顶部设置后切换到 **「本机被控中心」**）。
+- **检查更新**：前往 **「客户端偏好 → 版本与更新」**（或「本机被控中心 → 概览与安全」右下卡片）。
+
+### 2. macOS（`0.1.47`）
+- 解压 `.zip` 后将 `PiuLink.app` 拖入 **`/Applications`**。首次打开未签名包如被 Gatekeeper 拦截，请在「系统设置 → 隐私与安全性」点击「仍要打开」。
+- **需按功能授予的系统权限**：
+  1. **录屏与系统录音（Screen Recording）**：被控端采集桌面必需（应用内置置顶拖拽引导窗）。**注意**：未签名 ZIP 升级后 TCC 权限不会继承，升级后需重新授权。
+  2. **辅助功能（Accessibility）**：被控端响应远程键鼠与输入焦点查询必需。
+  3. **本地网络（Local Network / Bonjour `_nvstream._tcp`）**：局域网自动发现与连接必需。
+  4. **系统音频录制**：macOS 14.2+ Core Audio 5.1/7.1 环绕声采集必需。
+  5. **麦克风**：控制端向远端回传本机麦克风时必需。
+  6. **「下载」文件夹**：接收文件保存至 `~/Downloads/PiuLink` 时首次触发。
+- **特殊说明**：虚拟 HID 手柄需要 Apple 签发的 `com.apple.developer.hid.virtual.device` 权限，默认未签名预览包不包含；虚拟屏幕助手仅在 `--preview-virtual-displays` 构建中提供。
+
+### 3. Linux（`0.2.9`）
+- **方式 A：DEB 安装（推荐）**
+  ```bash
+  sudo apt install ./piulink-suite_0.2.9_amd64.deb
+  ```
+- **方式 B：免 root 用户目录安装**
+  ```bash
+  piulink-suite install-user --bin-dir ~/.local/bin
+  ```
+  会安装到 `~/.local/bin`、`~/.local/share/applications/piulink.desktop` 与 `~/.config/systemd/user/piulink-host.service`。
+- **初始化并启动被控端服务**：
+  ```bash
+  piulink-suite setup desktop   # 可选：desktop | niri | headless
+  systemctl --user enable --now piulink-host.service
+  ```
+- **运行时依赖与环境边界**：
+  - 核心库按需 `dlopen` 动态加载（无需 `-dev` 包）：`libgtk-3.so.0`、`libwebkit2gtk-4.1.so.0`、`libavcodec`、`libpipewire-0.3.so.0` / `libpulse-simple.so.0` + `pulseaudio-utils`（音频与虚拟麦克风）、`libX11.so.6` + `libXtst.so.6`（窗口与输入）、`libva.so.2` + `/dev/dri/renderD128`（VA-API 硬解）。
+  - **重要边界**：`piulink-linux-player` 目前仍需 **X11 / XWayland** 渲染，纯 Wayland 且无 XWayland 环境下控制端无法播放。
+  - **输入权限**：Host 键鼠默认走 `XTest`，若 `/dev/uinput` 可写则自动启用 `xtest+uinput`。
+  - **剪贴板**：依赖外部工具 `wl-clipboard`（Wayland）或 `xclip` / `xsel`（X11）。
+
+### 4. Android / Android TV（`0.3.409`）
+- 下载并安装 APK（普通手机/平板/电视优先选 `universal` 通用版，已知纯 ARM64 设备可选 `arm64-v8a` 精简版）。
+- 支持 Android TV（内置 Leanback 启动器与电视横幅）、平板双栏布局、自由窗口与后台画中画（PiP）。
+- 首次使用时按提示授予「本地网络 / 附近设备」权限；如需向远端回传语音或接收文件通知，按提示授予「麦克风」与「通知」权限。
+
+### 5. iOS / iPadOS（`0.1.26` 预览）与 HarmonyOS（`0.1.27` 预览）
+- 官方发布的均为未签名预览包（`.ipa` / `.hap`），请通过个人开发者证书或签名工具安装。
+- 首次连接局域网主机时请允许「本地网络」访问；回传语音时请允许「麦克风」权限。
+
+---
+
+## 三、升级与彻底卸载
+
+- **Windows**：
+  - 升级：在 **「客户端偏好 → 版本与更新」** 检查并执行应用内增量更新，或直接运行新版整合 `.exe`。
+  - 卸载：打开 Windows **「设置 → 应用 → 已安装的应用」** 卸载 PiuLink，或重新运行整合安装包选择 **「卸载」**。（旧版文档提到的应用内「帮助与更新 → 卸载与清理」菜单在纯 Rust Matte UI 中已移除。）
+- **macOS**：
+  - 如曾开启登录启动，请先在应用内或「系统设置 → 登录项」取消注册；再将 `/Applications/PiuLink.app` 移到废纸篓。
+  - 如需彻底清理数据，删除 `~/Library/Application Support/PiuLink/`（配置）与 `~/Downloads/PiuLink/`（收到的文件，按需保留）。
+- **Linux**：
+  - DEB 卸载：`sudo apt remove piulink-suite`（如需连配置清理使用 `purge`）。
+  - 免 root 卸载：`piulink-suite uninstall-user`（默认保留 `~/.config/piulink` 与 `~/.local/share/piulink-linux`，加 `--purge-config` 彻底清除）。
+- **Android / iOS / HarmonyOS**：直接在系统桌面卸载对应 App 即可。

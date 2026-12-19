@@ -415,11 +415,10 @@ public class MediaCodecHelper {
         initialized = true;
     }
 
-    private static boolean isDecoderInList(List<String> decoderList, String decoderName) {
-        if (!initialized) {
-            throw new IllegalStateException("MediaCodecHelper must be initialized before use");
+    private static boolean isDecoderInListUnchecked(List<String> decoderList, String decoderName) {
+        if (decoderName == null) {
+            return false;
         }
-
         for (String badPrefix : decoderList) {
             if (decoderName.length() >= badPrefix.length()) {
                 String prefix = decoderName.substring(0, badPrefix.length());
@@ -428,8 +427,15 @@ public class MediaCodecHelper {
                 }
             }
         }
-        
         return false;
+    }
+
+    private static boolean isDecoderInList(List<String> decoderList, String decoderName) {
+        if (!initialized) {
+            throw new IllegalStateException("MediaCodecHelper must be initialized before use");
+        }
+
+        return isDecoderInListUnchecked(decoderList, decoderName);
     }
 
     private static boolean decoderSupportsAndroidRLowLatency(MediaCodecInfo decoderInfo, String mimeType) {
@@ -478,21 +484,16 @@ public class MediaCodecHelper {
     }
 
     private static boolean decoderSupportsMaxOperatingRate(String decoderName) {
-        // Operate at maximum rate to lower latency as much as possible on
-        // some Qualcomm platforms. We could also set KEY_PRIORITY to 0 (realtime)
-        // but that will actually result in the decoder crashing if it can't satisfy
-        // our (ludicrous) operating rate requirement. This seems to cause reliable
-        // crashes on the Xiaomi Mi 10 lite 5G and Redmi K30i 5G on Android 10, so
-        // we'll disable it on Snapdragon 765G and all non-Qualcomm devices to be safe.
-        //
-        // NB: Even on Android 10, this optimization still provides significant
-        // performance gains on Pixel 2.
-        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-                decoderName != null &&
-                !isAdreno620;
+        return DecoderOperatingRatePolicy.decoderSupportsMaxOperatingRate(
+                decoderName, Build.VERSION.SDK_INT, isAdreno620);
     }
 
     public static boolean setDecoderLowLatencyOptions(MediaFormat videoFormat, MediaCodecInfo decoderInfo, int tryNumber) {
+        return setDecoderLowLatencyOptions(videoFormat, decoderInfo, tryNumber, true);
+    }
+
+    public static boolean setDecoderLowLatencyOptions(MediaFormat videoFormat, MediaCodecInfo decoderInfo,
+                                                      int tryNumber, boolean allowMaxOperatingRate) {
         // Options here should be tried in the order of most to least risky. The decoder will use
         // the first MediaFormat that doesn't fail in configure().
 
@@ -507,7 +508,7 @@ public class MediaCodecHelper {
                 videoFormat.setInteger("low-latency", 1);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     videoFormat.setInteger(MediaFormat.KEY_PRIORITY, 0);
-                    if (MediaCodecHelper.decoderSupportsMaxOperatingRate(decoderInfo.getName())) {
+                    if (allowMaxOperatingRate && MediaCodecHelper.decoderSupportsMaxOperatingRate(decoderInfo.getName())) {
                         videoFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
                     }
                 }
@@ -544,7 +545,7 @@ public class MediaCodecHelper {
         }
 
         if (tryNumber < 3) {
-            if (MediaCodecHelper.decoderSupportsMaxOperatingRate(decoderInfo.getName())) {
+            if (allowMaxOperatingRate && MediaCodecHelper.decoderSupportsMaxOperatingRate(decoderInfo.getName())) {
                 videoFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
                 setNewOption = true;
             }

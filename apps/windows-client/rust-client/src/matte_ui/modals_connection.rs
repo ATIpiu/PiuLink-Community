@@ -776,6 +776,7 @@ pub(super) fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> El
                         st.busy = false;
                         st.connection_text.clear();
                     }
+                    st.new_invite_input.clear();
                     st.modal = ModalKind::None;
                 },
                 if busy { "取消连接" } else { "取消" }

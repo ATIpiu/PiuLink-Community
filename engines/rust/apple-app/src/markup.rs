@@ -837,9 +837,9 @@ let rendezvousDraft = '', rendezvousDraftDirty = false;\n\
 function renderRendezvousServersFields() {\n\
   const currentText = rendezvousDraftDirty\n\
     ? rendezvousDraft\n\
-    : ((state.rendezvousServers || ['https://47.93.41.226:8443/piulink/', 'https://atipiu.org:8443/piulink/']).join('\\n'));\n\
+    : ((state.rendezvousServers || ['https://47.93.41.226:8443/piulink/']).join('\\n'));\n\
   return '<p class=\"p-note\" style=\"margin-top:0\">打洞服务器（支持多个，每行一个，并发优先取最快）。第一行主服务器同时用于生成本机邀请链接与二维码。</p>' +\n\
-    '<textarea id=\"p-rendezvous-servers-input\" class=\"p-field p-rendezvous-textarea\" rows=\"3\" spellcheck=\"false\" autocomplete=\"off\" placeholder=\"https://47.93.41.226:8443/piulink/&#10;https://atipiu.org:8443/piulink/\">' + esc(currentText) + '</textarea>' +\n\
+    '<textarea id=\"p-rendezvous-servers-input\" class=\"p-field p-rendezvous-textarea\" rows=\"3\" spellcheck=\"false\" autocomplete=\"off\" placeholder=\"https://47.93.41.226:8443/piulink/\">' + esc(currentText) + '</textarea>' +\n\
     '<div class=\"p-inline-actions\" style=\"margin-top:6px\">' +\n\
       '<button type=\"button\" class=\"p-btn p-primary p-compact-pill\" data-action=\"saveRendezvousServers\">保存</button>' +\n\
       '<button type=\"button\" class=\"p-btn p-ghost p-compact-pill\" data-action=\"resetRendezvousServers\">恢复默认</button>' +\n\

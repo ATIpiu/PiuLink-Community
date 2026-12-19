@@ -16,6 +16,45 @@ pub enum Service {
     Other,
 }
 
+/// Validates a single-line human-confirmed command proposal.
+///
+/// Rejects CR/LF, ASCII control characters, ANSI escape sequences, empty
+/// values, and oversized payloads so a remote agent can never silently trigger
+/// execution in the user's terminal.
+pub fn validate_single_line_command(command: &str) -> Result<(), &'static str> {
+    if command.trim().is_empty() {
+        return Err("command must not be empty");
+    }
+    if command.len() > 512 {
+        return Err("command exceeds 512 bytes");
+    }
+    if command.contains('\r') || command.contains('\n') {
+        return Err("command must be single-line");
+    }
+    if command.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("command must not contain control characters");
+    }
+    if command.contains("\u{1b}[") {
+        return Err("command must not contain ANSI escape sequences");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_single_line_command;
+
+    #[test]
+    fn validates_single_line_commands() {
+        assert!(validate_single_line_command("piulink-host.exe status").is_ok());
+        assert!(validate_single_line_command("").is_err());
+        assert!(validate_single_line_command("echo a\necho b").is_err());
+        assert!(validate_single_line_command("echo a\r").is_err());
+        assert!(validate_single_line_command("whoami\x03").is_err());
+        assert!(validate_single_line_command(&"a".repeat(513)).is_err());
+    }
+}
+
 #[cfg(feature = "client")]
 pub mod client {
     use std::{error::Error, net::TcpStream};

@@ -323,6 +323,7 @@ impl Session {
         }
         let initial = self.capture_state.lock().unwrap().output;
         let mut current_display = initial.display;
+        let mut last_keyframe_request: Option<Instant> = None;
         let mut display_power = display_power::IdleDisplay::new();
         let mut capture = CaptureWorker::start_with_cursor(
             &self.capture,
@@ -426,7 +427,13 @@ impl Session {
                 acquire_display_power,
             );
             if self.control.take_keyframe_request() && !first_frame {
-                capture.request_keyframe();
+                let now = Instant::now();
+                let cooldown_elapsed = last_keyframe_request
+                    .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(300));
+                if cooldown_elapsed {
+                    last_keyframe_request = Some(now);
+                    capture.request_keyframe();
+                }
             }
             if let Some(hidden) = self.control.take_cursor_change() {
                 capture.set_cursor_visible(!hidden);

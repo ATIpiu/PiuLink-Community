@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fs, io, io::Write, path::PathBuf};
+use std::{collections::BTreeSet, fs, io, path::PathBuf};
 use windows_sys::Win32::{
     Devices::Display::{SDC_APPLY, SDC_VALIDATE},
     Foundation::ERROR_GEN_FAILURE,
@@ -115,14 +115,15 @@ impl TopologyLease {
         Snapshot::read().is_ok_and(|current| same_groups(&current.groups(), &self.pending.desired))
     }
 
-    pub(crate) fn restore(mut self) -> Result<()> {
+    pub(crate) fn restore(&mut self) -> Result<()> {
         self.journal.restore(&mut self.pending)
     }
 
     pub(crate) fn recover_pending() -> Result<()> {
-        let path = Journal::path()?;
-        if path.try_exists()? {
-            Journal::lock(path)?.recover()?;
+        for path in [Journal::path()?, Journal::legacy_path()?] {
+            if path.try_exists()? {
+                Journal::lock(path)?.recover()?;
+            }
         }
         Ok(())
     }
@@ -150,12 +151,11 @@ fn same_groups(before: &[Vec<String>], after: &[Vec<String>]) -> bool {
 
 impl Journal {
     fn path() -> Result<PathBuf> {
-        Ok(
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").context("missing LocalAppData")?)
-                .join("PiuLink")
-                .join("RustDisplayModeRecovery")
-                .join("topology.json"),
-        )
+        Ok(crate::display_persistence::recovery_dir()?.join("topology.json"))
+    }
+
+    fn legacy_path() -> Result<PathBuf> {
+        Ok(crate::display_persistence::legacy_recovery_dir()?.join("topology.json"))
     }
 
     fn lock(path: PathBuf) -> Result<Self> {
@@ -175,17 +175,15 @@ impl Journal {
     }
 
     fn record(&self, pending: &Pending) -> Result<()> {
-        let mut temporary = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
-        serde_json::to_writer(&mut temporary, pending)?;
-        temporary.flush()?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(&self.path)?;
-        Ok(())
+        crate::display_persistence::write_atomic_json(&self.path, pending)
     }
 
     fn archive(&self) -> Result<()> {
-        let name = format!("topology-superseded-{}.json", uuid::Uuid::new_v4().simple());
-        fs::rename(&self.path, self.path.with_file_name(name))?;
+        crate::display_persistence::archive_superseded(
+            &self.path,
+            "topology-superseded-",
+            crate::display_persistence::MAX_SUPERSEDED_FILES,
+        )?;
         eprintln!("Display recovery left the externally changed topology in place");
         Ok(())
     }

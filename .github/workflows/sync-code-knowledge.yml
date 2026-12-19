@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -39,24 +41,31 @@ jobs:
           retention-days: 14
 
       - name: Push updated knowledge to support server (if SSH secrets configured)
-        if: ${{ secrets.SUPPORT_SYNC_SSH_KEY != '' && secrets.SUPPORT_SYNC_HOST != '' }}
+        if: ${{ secrets.SUPPORT_SYNC_SSH_KEY != '' && secrets.SUPPORT_SYNC_HOST != '' && secrets.SUPPORT_SYNC_KNOWN_HOSTS != '' }}
         env:
           SSH_KEY: ${{ secrets.SUPPORT_SYNC_SSH_KEY }}
           SSH_HOST: ${{ secrets.SUPPORT_SYNC_HOST }}
           SSH_PORT: ${{ secrets.SUPPORT_SYNC_PORT || '2222' }}
           SSH_USER: ${{ secrets.SUPPORT_SYNC_USER || 'atipiu-home' }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SUPPORT_SYNC_KNOWN_HOSTS }}
         run: |
           install -m 700 -d ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/support_sync_key
-          chmod 600 ~/.ssh/support_sync_key
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/support_sync_key ~/.ssh/known_hosts
           tar -czf /tmp/piulink-support-knowledge-src.tar.gz -C services/piulink-support/knowledge/src .
-          scp -i ~/.ssh/support_sync_key -P "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+          scp -i ~/.ssh/support_sync_key -P "$SSH_PORT" \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts \
             services/piulink-support/knowledge/*.md \
             services/piulink-support/knowledge/code_index.json \
             services/piulink-support/knowledge/lookup.py \
             /tmp/piulink-support-knowledge-src.tar.gz \
             "${SSH_USER}@${SSH_HOST}:~/piulink-support/knowledge/"
-          ssh -i ~/.ssh/support_sync_key -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+          ssh -i ~/.ssh/support_sync_key -p "$SSH_PORT" \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts \
             "${SSH_USER}@${SSH_HOST}" \
             "mkdir -p ~/piulink-support/knowledge/src && tar -xzf ~/piulink-support/knowledge/piulink-support-knowledge-src.tar.gz -C ~/piulink-support/knowledge/src && rm -f ~/piulink-support/knowledge/piulink-support-knowledge-src.tar.gz"
-          rm -f ~/.ssh/support_sync_key /tmp/piulink-support-knowledge-src.tar.gz
+
+      - name: Cleanup temporary SSH credentials and archives
+        if: always()
+        run: rm -f ~/.ssh/support_sync_key ~/.ssh/known_hosts /tmp/piulink-support-knowledge-src.tar.gz

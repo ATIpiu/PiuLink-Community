@@ -19,7 +19,7 @@ use piulink_wire::client_sdp_offer as sdp_offer;
 use crate::Codec;
 use enet::LegacyEnet;
 use response::{media_channel, server_address};
-use route::{is_private_ip, is_virtual_overlay_ip, resolve_rtsp_peer};
+use route::resolve_rtsp_peer;
 use sdp::{parse_opus_layouts, sdp_value, select_video_format};
 use transport::RtspClient;
 
@@ -104,19 +104,7 @@ pub fn negotiate(
         ));
     }
 
-    let local_route = match req.streaming_remotely {
-        0 => true,
-        1 => false,
-        _ => is_private_ip(req.peer_addr.ip()),
-    };
-    let mut packet_size = (req.packet_size & !15).max(512);
-    if (!local_route
-        || is_virtual_overlay_ip(req.peer_addr.ip())
-        || (req.streaming_remotely == -1 && req.peer_addr.ip().is_loopback()))
-        && packet_size > 1024
-    {
-        packet_size = 1024;
-    }
+    let local_route = is_local_lan_route(req.streaming_remotely, req.peer_addr.ip());
 
     let (rtsp_peer, encrypted_rtsp) = resolve_rtsp_peer(req.peer_addr, req.session_url, legacy_enet)?;
     let authority = rtsp_peer.to_string();
@@ -220,6 +208,10 @@ pub fn negotiate(
 
     // Pass Limelight ENCFLG_AUDIO (1) | ENCFLG_VIDEO (2) to Android SDP builder
     let client_wire_enc = req.client_encryption_flags & 0x03;
+    let video_encrypted = req.version[3] < 0
+        && ((client_wire_enc & 0x02 != 0 && enc_supported & 0x02 != 0)
+            || (client_wire_enc & 0x02 == 0 && enc_requested & 0x02 != 0));
+    let packet_size = clamp_packet_size(req.packet_size, local_route, video_encrypted);
 
     let offer_cfg = sdp_offer::Configuration {
         version: req.version,
@@ -301,4 +293,54 @@ pub fn negotiate(
             ..chosen_opus
         },
     })
+}
+
+fn clamp_packet_size(requested_packet_size: i32, local_route: bool, video_encrypted: bool) -> i32 {
+    let max_packet_size = if !local_route {
+        1024
+    } else if video_encrypted {
+        1472 + 32
+    } else {
+        1472
+    };
+    (requested_packet_size & !15).clamp(512, max_packet_size)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn clamp_packet_size_enforces_host_bounds_and_alignment() {
+        // Encrypted LAN allows up to 1504 so packetSize after 32B header subtraction is <= 1472.
+        assert_eq!(clamp_packet_size(9000, true, true), 1504);
+        assert_eq!(clamp_packet_size(1504, true, true), 1504);
+        assert_eq!(clamp_packet_size(1392, true, true), 1392);
+        // Unencrypted LAN caps directly at 1472.
+        assert_eq!(clamp_packet_size(9000, true, false), 1472);
+        assert_eq!(clamp_packet_size(1504, true, false), 1472);
+        // Non-LAN / overlay routes cap at 1024.
+        assert_eq!(clamp_packet_size(1392, false, true), 1024);
+        assert_eq!(clamp_packet_size(9000, false, false), 1024);
+        // Lower bound is 512 and 16-byte aligned.
+        assert_eq!(clamp_packet_size(100, true, true), 512);
+        assert_eq!(clamp_packet_size(-1, false, false), 512);
+        assert_eq!(clamp_packet_size(1399, true, true), 1392);
+    }
+
+    #[test]
+    fn virtual_overlay_ips_are_non_local_for_rtsp_policy() {
+        let tailscale = IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2));
+        let easytier = IpAddr::V4(Ipv4Addr::new(10, 126, 126, 5));
+        let zerotier = IpAddr::V4(Ipv4Addr::new(10, 144, 0, 10));
+        let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+        for ip in [tailscale, easytier, zerotier] {
+            assert!(!is_local_lan_route(0, ip));
+            assert!(!is_local_lan_route(-1, ip));
+        }
+        assert!(is_local_lan_route(0, lan));
+        assert!(is_local_lan_route(-1, lan));
+        assert!(!is_local_lan_route(1, lan));
+    }
 }

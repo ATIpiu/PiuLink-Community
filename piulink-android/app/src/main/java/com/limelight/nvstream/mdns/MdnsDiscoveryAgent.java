@@ -55,6 +55,21 @@ public abstract class MdnsDiscoveryAgent {
         }
     }
 
+    protected void removeComputersByName(String name) {
+        if (name == null) {
+            return;
+        }
+        synchronized (computers) {
+            computers.removeIf(computer -> name.equals(computer.getName()));
+        }
+    }
+
+    protected void clearComputers() {
+        synchronized (computers) {
+            computers.clear();
+        }
+    }
+
     protected static Inet6Address getLocalAddress(Inet6Address[] addresses) {
         for (Inet6Address addr : addresses) {
             if (addr.isLinkLocalAddress() || addr.isSiteLocalAddress()) {

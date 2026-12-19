@@ -21,25 +21,27 @@ pub fn candidates(channels: u8, wanted_bits: u16) -> Vec<Vec<u8>> {
         _ => return Vec::new(),
     };
     let mut result = Vec::new();
-    for &(container, valid, subtype) in forms {
-        if valid != wanted_bits {
-            continue;
-        }
-        let align = u16::from(channels) * container / 8;
-        for mask in masks {
-            let mut bytes = Vec::with_capacity(40);
-            bytes.extend(0xfffeu16.to_le_bytes());
-            bytes.extend(u16::from(channels).to_le_bytes());
-            bytes.extend(48000u32.to_le_bytes());
-            bytes.extend((48000 * u32::from(align)).to_le_bytes());
-            bytes.extend(align.to_le_bytes());
-            bytes.extend(container.to_le_bytes());
-            bytes.extend(22u16.to_le_bytes());
-            bytes.extend(valid.to_le_bytes());
-            bytes.extend(mask.to_le_bytes());
-            bytes.extend(subtype.to_le_bytes());
-            bytes.extend([0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
-            result.push(bytes);
+    for want_match in [true, false] {
+        for &(container, valid, subtype) in forms {
+            if (valid == wanted_bits) != want_match {
+                continue;
+            }
+            let align = u16::from(channels) * container / 8;
+            for mask in masks {
+                let mut bytes = Vec::with_capacity(40);
+                bytes.extend(0xfffeu16.to_le_bytes());
+                bytes.extend(u16::from(channels).to_le_bytes());
+                bytes.extend(48000u32.to_le_bytes());
+                bytes.extend((48000 * u32::from(align)).to_le_bytes());
+                bytes.extend(align.to_le_bytes());
+                bytes.extend(container.to_le_bytes());
+                bytes.extend(22u16.to_le_bytes());
+                bytes.extend(valid.to_le_bytes());
+                bytes.extend(mask.to_le_bytes());
+                bytes.extend(subtype.to_le_bytes());
+                bytes.extend([0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
+                result.push(bytes);
+            }
         }
     }
     result
@@ -60,4 +62,32 @@ pub fn valid_bits(bytes: &[u8]) -> Option<u16> {
         14
     };
     Some(u16::from_le_bytes([bytes[offset], bytes[offset + 1]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidates_prioritize_wanted_bits_then_append_fallbacks() {
+        let stereo_16 = candidates(2, 16);
+        let depths: Vec<u16> = stereo_16.iter().filter_map(|b| valid_bits(b)).collect();
+        assert_eq!(depths, vec![16, 24, 24, 32, 32]);
+
+        let stereo_24 = candidates(2, 24);
+        let depths: Vec<u16> = stereo_24.iter().filter_map(|b| valid_bits(b)).collect();
+        assert_eq!(depths, vec![24, 24, 16, 32, 32]);
+
+        let surround_16 = candidates(8, 16);
+        let depths: Vec<u16> = surround_16.iter().filter_map(|b| valid_bits(b)).collect();
+        assert_eq!(depths, vec![16, 32, 32, 24, 24]);
+    }
+
+    #[test]
+    fn candidates_fallback_on_unmatched_bit_depth_instead_of_empty() {
+        let stereo_unknown = candidates(2, 8);
+        let depths: Vec<u16> = stereo_unknown.iter().filter_map(|b| valid_bits(b)).collect();
+        assert_eq!(depths, vec![24, 24, 16, 32, 32]);
+        assert!(candidates(4, 24).is_empty());
+    }
 }

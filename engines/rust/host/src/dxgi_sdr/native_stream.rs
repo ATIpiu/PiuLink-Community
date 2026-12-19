@@ -1013,7 +1013,9 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                 if late {
                     due = now;
                 }
-                timer.wait_until(due)?;
+                if !(pending_idr || wake_for_command) {
+                    timer.wait_until(due)?;
+                }
             }
             if fresh || late || pending_idr || wake_for_command {
                 break;

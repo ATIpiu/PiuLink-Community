@@ -65,6 +65,22 @@ import { StreamLifecycleManager } from '../service/streaming/StreamLifecycleMana
 import { StreamIMEManager } from '../service/streaming/StreamIMEManager';
 import { VirtualKeyboard } from '../components/virtual/VirtualKeyboard';
 import { CustomKeyOverlay } from '../components/CustomKeyOverlay';
+import {
+  RightQuickDock,
+  RightQuickDockEditorDialog,
+  RightDockItem,
+  defaultRightDockItems,
+  loadRightDockItems,
+  saveRightDockItems,
+  rightDockKeysFromChord
+} from '../components/RightQuickDock';
+import {
+  VirtualWasdOverlay,
+  VirtualWasdConfig,
+  defaultVirtualWasdConfig,
+  loadVirtualWasdConfig,
+  saveVirtualWasdConfig
+} from '../components/VirtualWasdOverlay';
 import { StreamSessionReport, StreamReportData, StreamReportStats, StreamReportConfigSnapshot, createEmptyStreamReport, createStreamReportConfigSnapshot, buildStreamReportDataFromSnapshot, buildStreamDiagnosticsText, markStreamReportAiLoading } from '../components/StreamSessionReport';
 import { CustomKeyManager, CustomKeyManagerHost, SessionLike } from '../service/customkey/CustomKeyManager';
 import { CustomKeyStore } from '../service/customkey/CustomKeyStore';
@@ -224,6 +240,19 @@ struct StreamPage {
   @State imePanelLocked: boolean = false;
   @State keyboardHeight: number = 0;  // IME 键盘高度 (vp)
   @State showVirtualKeyboard: boolean = false;  // PC 虚拟键盘
+  @State rightDockItems: RightDockItem[] = defaultRightDockItems();
+  private rightDockEditorController: CustomDialogController | null = null;
+  @State gameLookMode: boolean = false;  // 3D 游戏视角模式（滑动发送相对鼠标增量）
+  private gameLookPointerId: number = -1;
+  private gameLookLastX: number = 0;
+  private gameLookLastY: number = 0;
+  private gameLookAccumX: number = 0;
+  private gameLookAccumY: number = 0;
+  private readonly gameLookSensitivity: number = 1.6;
+  private savedLocalCursorBeforeGameLook: boolean = false;
+  @State showVirtualWasd: boolean = false;  // 王者荣耀风格虚拟 WASD 摇杆
+  @State wasdEditMode: boolean = false;  // 虚拟 WASD 摇杆编辑模式
+  @State wasdConfig: VirtualWasdConfig = defaultVirtualWasdConfig();
   @State showCustomKeys: boolean = false;  // 自定义按键覆盖层
   @State customKeyEditMode: boolean = false;  // 自定义按键编辑模式
   @State customKeyProfileVersion: number = 0;  // 配置切换信号（递增触发 Overlay 重载）
@@ -451,6 +480,7 @@ struct StreamPage {
         // 防止 KEY_UP 丢失导致主机端修饰键/普通键卡住
         this.inputHandler.releaseAllKeys();
         this.touchInputHandler.cancelActiveInput();
+        this.resetGameLookTouch();
         this.inputHandler.stopMouseInterceptor();
         this.stopMouseKeepAlive();
       } else {
@@ -578,14 +608,9 @@ struct StreamPage {
       this.videoScale = state.scale;
       this.videoTranslateX = state.translateX;
       this.videoTranslateY = state.translateY;
-      // 缩放状态下设置坐标逆变换，确保触摸坐标映射到正确的游戏画面位置
-      if (this.panZoomHandler.isZoomed()) {
-        this.touchInputHandler.setCoordinateTransform((x: number, y: number): PointXY => {
-          return this.panZoomHandler.inverseTransform(x, y);
-        });
-      } else {
-        this.touchInputHandler.setCoordinateTransform(null);
-      }
+      // ArkUI Stack 上的 .scale/.translate 已在 hit-test 阶段将 XComponent.onTouch 坐标转换到局部坐标系，
+      // 不再叠加 panZoomHandler.inverseTransform，避免缩放状态下双重逆变换导致触控偏移。
+      this.touchInputHandler.setCoordinateTransform(null);
     });
     
     // 初始化生命周期管理器
@@ -1028,6 +1053,13 @@ struct StreamPage {
     // 虚拟 PC 键盘正在显示时，优先收起
     if (this.showVirtualKeyboard) {
       this.showVirtualKeyboard = false;
+      return true;
+    }
+
+    // 虚拟 WASD 编辑模式时，优先退出编辑
+    if (this.wasdEditMode) {
+      this.wasdEditMode = false;
+      saveVirtualWasdConfig(this.wasdConfig).catch(() => {});
       return true;
     }
 
@@ -1874,6 +1906,192 @@ struct StreamPage {
   /**
    * 显示串流菜单
    */
+  private handleRightDockAction(item: RightDockItem): void {
+    if (!this.viewModel.isConnected) return;
+    const session = this.viewModel.getSession();
+    if (item.type === 'shortcut') {
+      if (session && item.keyCodes.length > 0) {
+        session.sendKeys(rightDockKeysFromChord(item.keyCodes[0], item.modifiers));
+      }
+      return;
+    }
+    switch (item.action) {
+      case 'keyboard':
+        if (this.useVirtualKeyboard) {
+          this.showVirtualKeyboard = !this.showVirtualKeyboard;
+        } else {
+          this.imeManager.show();
+        }
+        break;
+      case 'show_desktop':
+        session?.sendKeys([VirtualKey.VK_LWIN, 0x44]);
+        break;
+      case 'screenshot':
+        session?.sendKeys([VirtualKey.VK_LWIN, 0x10, 0x53]);
+        break;
+      case 'print_screen':
+        session?.sendKeys([0x2C]);
+        break;
+      case 'task_view':
+        session?.sendKeys([VirtualKey.VK_LWIN, VirtualKey.VK_TAB]);
+        break;
+      case 'window_next':
+        session?.sendKeys([0x12, VirtualKey.VK_TAB]);
+        break;
+      case 'window_previous':
+        session?.sendKeys([0x12, 0x10, VirtualKey.VK_TAB]);
+        break;
+      case 'close_window':
+        session?.sendKeys([0x12, VirtualKey.VK_F4]);
+        break;
+      case 'task_manager':
+        session?.sendKeys([VirtualKey.VK_CONTROL, 0x10, VirtualKey.VK_ESCAPE]);
+        break;
+      case 'stats':
+        this.viewModel.showOverlay = !this.viewModel.showOverlay;
+        break;
+      case 'mouse_mode':
+        if (this.gameLookMode) {
+          this.setGameLookMode(false, false);
+        }
+        this.viewModel.touchMode = this.viewModel.touchMode === TouchMode.TRACKPAD
+          ? TouchMode.DIRECT
+          : TouchMode.TRACKPAD;
+        break;
+      case 'game_look':
+        this.setGameLookMode(!this.gameLookMode, true);
+        break;
+      case 'edit_controls':
+        this.showVirtualWasd = true;
+        this.wasdEditMode = !this.wasdEditMode;
+        if (!this.wasdEditMode) {
+          saveVirtualWasdConfig(this.wasdConfig).catch(() => {});
+        } else {
+          ToastQueue.show({ message: '已进入按键编辑模式：拖动摇杆调整位置、大小和透明度', duration: 2200 });
+        }
+        break;
+      case 'menu':
+        this.showStreamMenu();
+        break;
+      case 'custom_keys':
+        this.showCustomKeys = !this.showCustomKeys;
+        break;
+      default:
+        break;
+    }
+  }
+
+  private getRightDockActiveActions(): string[] {
+    const active: string[] = [];
+    if (this.gameLookMode) active.push('game_look');
+    if (this.wasdEditMode) active.push('edit_controls');
+    if (this.showCustomKeys) active.push('custom_keys');
+    return active;
+  }
+
+  private setGameLookMode(enabled: boolean, notify: boolean): void {
+    if (this.gameLookMode === enabled) return;
+    this.resetGameLookTouch();
+    this.touchInputHandler.cancelActiveInput();
+    this.gameLookMode = enabled;
+    if (enabled) {
+      this.savedLocalCursorBeforeGameLook = this.viewModel.showLocalCursor;
+      this.viewModel.showLocalCursor = false;
+      if (notify) {
+        ToastQueue.show({ message: '游戏视角模式已开启：滑动画面旋转 3D 视角', duration: 2000 });
+      }
+    } else {
+      this.viewModel.showLocalCursor = this.savedLocalCursorBeforeGameLook;
+      if (notify) {
+        ToastQueue.show({ message: '游戏视角模式已关闭', duration: 1500 });
+      }
+    }
+  }
+
+  private resetGameLookTouch(): void {
+    this.gameLookPointerId = -1;
+    this.gameLookAccumX = 0;
+    this.gameLookAccumY = 0;
+  }
+
+  /**
+   * 3D 游戏视角模式：仅发送平滑相对鼠标增量（sendMouseMove），
+   * 完全抑制本地光标干扰与误触点击。
+   */
+  private handleGameLookTouch(event: TouchEvent): boolean {
+    if (!this.gameLookMode || !this.viewModel.isConnected) return false;
+    if (this.menuMouseSuspended || this.hotkeyHelpVisible || !this.streamWindowFocused || this.wasdEditMode) {
+      this.resetGameLookTouch();
+      return true;
+    }
+    const changed = event.changedTouches;
+    if (!changed || changed.length === 0) return true;
+
+    if (event.type === TouchType.Down && this.gameLookPointerId === -1) {
+      const t = changed[0];
+      this.gameLookPointerId = t.id;
+      this.gameLookLastX = t.windowX;
+      this.gameLookLastY = t.windowY;
+      this.gameLookAccumX = 0;
+      this.gameLookAccumY = 0;
+      return true;
+    }
+
+    if (event.type === TouchType.Move) {
+      const active = changed.find((t) => t.id === this.gameLookPointerId);
+      if (active) {
+        const rawDx = active.windowX - this.gameLookLastX;
+        const rawDy = active.windowY - this.gameLookLastY;
+        this.gameLookLastX = active.windowX;
+        this.gameLookLastY = active.windowY;
+        const sensitivity = this.gameLookSensitivity * Math.max(0.5, this.touchpadSensitivity / 1.5);
+        this.gameLookAccumX += rawDx * sensitivity;
+        this.gameLookAccumY += rawDy * sensitivity;
+        const sendDx = Math.trunc(this.gameLookAccumX);
+        const sendDy = Math.trunc(this.gameLookAccumY);
+        if (sendDx !== 0 || sendDy !== 0) {
+          this.gameLookAccumX -= sendDx;
+          this.gameLookAccumY -= sendDy;
+          MoonBridge.sendMouseMove(sendDx, sendDy);
+        }
+      }
+      return true;
+    }
+
+    if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      const ended = changed.find((t) => t.id === this.gameLookPointerId);
+      if (ended || event.type === TouchType.Cancel) {
+        this.resetGameLookTouch();
+      }
+      return true;
+    }
+
+    return true;
+  }
+
+  private sendWasdKey(vk: number, isDown: boolean): void {
+    const session = this.viewModel.getSession();
+    if (session) {
+      session.sendKeyboardInput(vk, isDown ? 0x03 : 0x04);
+    }
+  }
+
+  private openRightDockEditor(): void {
+    this.rightDockEditorController = new CustomDialogController({
+      builder: RightQuickDockEditorDialog({
+        initialItems: this.rightDockItems,
+        onSave: (items: RightDockItem[]): void => {
+          this.rightDockItems = items;
+          saveRightDockItems(items).catch(() => {});
+        }
+      }),
+      alignment: DialogAlignment.Center,
+      customStyle: true,
+      backgroundColor: Color.Transparent,
+    });
+    this.rightDockEditorController.open();
+  }
+
   showStreamMenu(): void {
     if (!this.menuManager) return;
 
@@ -2449,6 +2667,8 @@ struct StreamPage {
 
       // 初始化自定义按键存储
       await this.customKeyManager?.init();
+      this.rightDockItems = await loadRightDockItems();
+      this.wasdConfig = await loadVirtualWasdConfig();
       if (this.pageDisposed || this.streamExiting || this.viewModel.isStopping) return;
 
       // 配置窗口（分辨率→全屏→方向→屏幕尺寸→XComponent 尺寸）
@@ -3142,6 +3362,10 @@ struct StreamPage {
     if (!this.viewModel.isConnected) {
       return;
     }
+    if (this.gameLookMode) {
+      this.handleGameLookTouch(event);
+      return;
+    }
     // 虚拟手柄显示时，默认不处理触摸输入（避免与虚拟按键手势竞争）
     // touchPassthrough 开启时允许共存
     if (this.viewModel.showController && !this.touchPassthrough &&
@@ -3550,6 +3774,10 @@ struct StreamPage {
             // 过滤鼠标源触摸事件：物理鼠标点击会同时触发 .onMouse 和 .onTouch，
             // 鼠标事件已在 .onMouse 中处理，此处跳过避免重复发送为触摸
             if (event.source === SourceType.Mouse) return;
+            if (this.gameLookMode && this.viewModel.isConnected) {
+              this.handleGameLookTouch(event);
+              return;
+            }
             // 系统手势和双指缩放可能消费后续事件，先更新 DS5 区域的视觉状态，
             // 确保它们结束时也能正确收起轮廓。
             if (this.viewModel.isConnected && this.isDs5TouchMode(this.viewModel.touchMode)) {
@@ -3740,6 +3968,40 @@ struct StreamPage {
       }
 
       // 移除悬浮菜单按钮，改用返回手势触发菜单
+
+      // 王者荣耀风格虚拟 WASD 摇杆（支持拖动位置、缩放、透明度、重置）
+      if (this.viewModel.isConnected && (this.showVirtualWasd || this.wasdEditMode) && !this.showStreamReport) {
+        VirtualWasdOverlay({
+          editMode: this.wasdEditMode,
+          inputEnabled: !this.menuMouseSuspended && !this.hotkeyHelpVisible && this.streamWindowFocused,
+          config: this.wasdConfig,
+          onKeyEvent: (vk: number, isDown: boolean): void => {
+            this.sendWasdKey(vk, isDown);
+          },
+          onConfigChange: (cfg: VirtualWasdConfig): void => {
+            this.wasdConfig = cfg;
+          },
+          onExitEditMode: (): void => {
+            this.wasdEditMode = false;
+            saveVirtualWasdConfig(this.wasdConfig).catch(() => {});
+            ToastQueue.show({ message: '摇杆布局已保存', duration: 1500 });
+          }
+        })
+      }
+
+      // 右侧自定义快捷按钮栏（支持功能键与自定义图标快捷键）
+      if (this.viewModel.isConnected && !this.showKeyboardPanel && !this.showVirtualKeyboard && !this.showStreamReport) {
+        RightQuickDock({
+          items: this.rightDockItems,
+          activeActions: this.getRightDockActiveActions(),
+          onAction: (item: RightDockItem): void => {
+            this.handleRightDockAction(item);
+          },
+          onEdit: (): void => {
+            this.openRightDockEditor();
+          }
+        })
+      }
 
       // 系统键盘输入面板
       if (this.showKeyboardPanel) {

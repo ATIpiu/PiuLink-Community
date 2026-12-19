@@ -669,7 +669,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             print_json(&parsed)?;
         }
         ["p2p-stream", url, rest @ ..] => {
-            let mut http_port: u16 = 47989;
+            let mut http_port: Option<u16> = None;
             let mut password: Option<String> = None;
             let mut app_id_override: Option<u32> = None;
             let mut headless_frames: Option<u32> = None;
@@ -678,7 +678,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 match rest[i] {
                     "--port" => {
                         i += 1;
-                        http_port = next_arg(rest, i, "--port")?.parse()?;
+                        http_port = Some(next_arg(rest, i, "--port")?.parse()?);
                     }
                     "--password" => {
                         i += 1;
@@ -697,11 +697,9 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 i += 1;
             }
             let parsed = parse_invite_link(url)?;
-            if http_port == 47989 {
-                if let Some((_, Some(hint_port))) = crate::invite::best_local_hint(&parsed) {
-                    http_port = hint_port;
-                }
-            }
+            let http_port = http_port
+                .or_else(|| crate::invite::best_local_hint(&parsed).and_then(|(_, hint_port)| hint_port))
+                .unwrap_or(piulink_client_core::GAMESTREAM_PORT);
             let https_port = http_port.saturating_sub(5);
             let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
             let dev_key = crate::device_access::DeviceKey::load_or_create(&paths.identity_dir())?;

@@ -469,8 +469,14 @@ impl Host {
         for upnp in &self.upnp {
             upnp.stop();
         }
-        let display = display_modes::recover_pending();
-        release_leased_owned_vdd(self.owned_vdd.as_ref());
+        let display = if self.gate.is_none() {
+            display_modes::recover_pending()
+        } else {
+            Ok(())
+        };
+        if self.gate.is_none() {
+            release_leased_owned_vdd(self.owned_vdd.as_ref());
+        }
         if let Err(error) = audio_route::recover_on_start()
             .and(audio_route::recover_display_context()) {
             eprintln!("Audio restoration at service stop: {error}");

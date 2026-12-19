@@ -1,8 +1,0 @@
-{
-  "permissions": {
-    "deny": [
-      "write_file",
-      "edit_file"
-    ]
-  }
-}

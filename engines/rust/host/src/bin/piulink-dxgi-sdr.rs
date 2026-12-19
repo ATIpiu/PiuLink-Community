@@ -149,8 +149,8 @@ fn run() -> Result<()> {
     );
     let period = frame_period(rate)?;
     ensure!(
-        (64..=3840).contains(&width)
-            && (64..=2160).contains(&height)
+        (64..=8192).contains(&width)
+            && (64..=8192).contains(&height)
             && width % 2 == 0
             && height % 2 == 0
             && (!pq || main10)
