@@ -16,20 +16,118 @@ use std::{
     time::{Duration, Instant},
 };
 
+const SECURE_SWITCH_MAX_ATTEMPTS: u32 = 4;
+const SECURE_SWITCH_DEADLINE: Duration = Duration::from_secs(12);
+
+fn can_capture_secure_desktop() -> bool {
+    crate::secure_capture_client::configured()
+        || std::env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_some()
+}
+
+#[derive(Default)]
+struct SecureDesktopSwitch {
+    target_secure: Option<bool>,
+    deadline: Option<Instant>,
+    attempts: u32,
+    last_attempt: Option<Instant>,
+    exhausted: bool,
+}
+
+impl SecureDesktopSwitch {
+    fn backoff(attempts: u32) -> Duration {
+        match attempts {
+            0 => Duration::ZERO,
+            1 => Duration::from_secs(1),
+            2 => Duration::from_secs(2),
+            _ => Duration::from_secs(4),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.target_secure = None;
+        self.deadline = None;
+        self.attempts = 0;
+        self.last_attempt = None;
+        self.exhausted = false;
+    }
+
+    fn mark_exhausted(&mut self) {
+        self.exhausted = true;
+    }
+
+    fn next_attempt(
+        &mut self,
+        now: Instant,
+        now_secure: bool,
+        broker_available: bool,
+    ) -> Option<Instant> {
+        if self.target_secure != Some(now_secure) {
+            self.target_secure = Some(now_secure);
+            self.deadline = Some(now + SECURE_SWITCH_DEADLINE);
+            self.attempts = 0;
+            self.last_attempt = None;
+            self.exhausted = false;
+        }
+        if now_secure && !broker_available {
+            self.exhausted = true;
+            return None;
+        }
+        if self.exhausted {
+            return None;
+        }
+        let deadline = self.deadline.unwrap_or(now);
+        if now >= deadline || self.attempts >= SECURE_SWITCH_MAX_ATTEMPTS {
+            self.exhausted = true;
+            return None;
+        }
+        let delay = Self::backoff(self.attempts);
+        if self
+            .last_attempt
+            .is_some_and(|prev| now.saturating_duration_since(prev) < delay)
+        {
+            return None;
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        self.last_attempt = Some(now);
+        Some(deadline)
+    }
+}
+
 #[derive(Default)]
 struct CaptureRecovery {
     worker: Option<thread::JoinHandle<()>>,
     last_attempt: Option<Instant>,
+    attempts: u32,
 }
 
 impl CaptureRecovery {
+    fn backoff(&self) -> Duration {
+        match self.attempts {
+            0 | 1 => Duration::from_millis(300),
+            2 => Duration::from_millis(600),
+            3 => Duration::from_millis(1200),
+            4 => Duration::from_millis(2400),
+            _ => Duration::from_secs(5),
+        }
+    }
+
+    fn ready_at(&self, now: Instant) -> bool {
+        self.worker.as_ref().is_none_or(|job| job.is_finished())
+            && self
+                .last_attempt
+                .is_none_or(|last| now.saturating_duration_since(last) >= self.backoff())
+    }
+
+    fn reset(&mut self) {
+        self.attempts = 0;
+    }
+
     fn schedule(&mut self, live: &Arc<LiveCapture>, deadline: Instant, display_changed: bool) -> Result<()> {
         let now = Instant::now();
         ensure!(now < deadline, "desktop capture did not recover");
-        if self.worker.as_ref().is_none_or(|job| job.is_finished())
-            && self.last_attempt.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(300))
-        {
+        if self.ready_at(now) {
             self.last_attempt = Some(now);
+            self.attempts = self.attempts.saturating_add(1);
             let live = live.clone();
             let attempt_deadline = deadline.min(
                 now + Duration::from_secs(if display_changed || secure_desktop_active() {
@@ -80,12 +178,14 @@ pub fn stream(
     let mut topology_recovery_deadline: Option<(u64, Instant)> = None;
     let mut first_sent = false;
     let mut stall_idr_requested = false;
+    let mut stall_restart_requested = false;
     let mut audio_socket = Some(audio);
     let mut sound = None;
     let mut connected = false;
     let mut input = crate::input::SessionInput::new(input_settings);
     let mut display_switch: Option<thread::JoinHandle<()>> = None;
     let mut capture_recovery = CaptureRecovery::default();
+    let mut secure_switch = SecureDesktopSwitch::default();
     let mut refresh = Refresh::default();
     let mut rates = rate_control::RateControl::default();
     let mut dest = None;
@@ -376,6 +476,10 @@ pub fn stream(
                     }
                     mode = next_mode;
                     refresh = Refresh::default();
+                    capture_recovery.reset();
+                    secure_switch.reset();
+                    stall_idr_requested = false;
+                    stall_restart_requested = false;
                     *capture = next;
                     if !matches!(capture.source, DesktopSource::Gdi { .. }) {
                         gdi_fallback_since = None;
@@ -394,44 +498,54 @@ pub fn stream(
                 Err(_) => {}
             }
             if last_desktop_check.elapsed() >= Duration::from_millis(250) {
-                last_desktop_check = Instant::now();
+                let now = Instant::now();
+                last_desktop_check = now;
                 let now_secure = secure_desktop_active();
                 if capture.secure_desktop != now_secure {
-                    crate::display_power::wake();
-                    let _ = crate::secure_input_client::wake_display();
-                    capture_recovery.schedule(&live, Instant::now() + Duration::from_secs(8), true)?;
-                } else if !now_secure
-                    && first_sent
-                    && capture.output_id.is_some()
-                    && matches!(capture.source, DesktopSource::Gdi { .. })
-                {
-                    let entered = *gdi_fallback_since.get_or_insert_with(Instant::now);
-                    let backoff = match gdi_upgrade_attempts {
-                        0 => Duration::from_millis(1500),
-                        1 => Duration::from_secs(3),
-                        _ => Duration::from_secs(6),
-                    };
-                    if gdi_upgrade_attempts < 3
-                        && entered.elapsed() >= Duration::from_millis(1500)
-                        && last_gdi_upgrade_attempt
-                            .is_none_or(|prev| prev.elapsed() >= backoff)
+                    if let Some(deadline) =
+                        secure_switch.next_attempt(now, now_secure, can_capture_secure_desktop())
                     {
-                        gdi_upgrade_attempts += 1;
-                        last_gdi_upgrade_attempt = Some(Instant::now());
-                        eprintln!(
-                            "Attempting GPU capture upgrade out of GDI fallback (attempt {}/3)",
-                            gdi_upgrade_attempts
-                        );
-                        let _ = capture_recovery.schedule(
-                            &live,
-                            Instant::now() + Duration::from_secs(6),
-                            false,
-                        );
+                        crate::display_power::wake();
+                        let _ = crate::secure_input_client::wake_display();
+                        if capture_recovery.schedule(&live, deadline, true).is_err() {
+                            secure_switch.mark_exhausted();
+                        }
                     }
-                } else if !matches!(capture.source, DesktopSource::Gdi { .. }) {
-                    gdi_fallback_since = None;
-                    last_gdi_upgrade_attempt = None;
-                    gdi_upgrade_attempts = 0;
+                } else {
+                    secure_switch.reset();
+                    if !now_secure
+                        && first_sent
+                        && capture.output_id.is_some()
+                        && matches!(capture.source, DesktopSource::Gdi { .. })
+                    {
+                        let entered = *gdi_fallback_since.get_or_insert_with(Instant::now);
+                        let backoff = match gdi_upgrade_attempts {
+                            0 => Duration::from_millis(1500),
+                            1 => Duration::from_secs(3),
+                            _ => Duration::from_secs(6),
+                        };
+                        if gdi_upgrade_attempts < 3
+                            && entered.elapsed() >= Duration::from_millis(1500)
+                            && last_gdi_upgrade_attempt
+                                .is_none_or(|prev| prev.elapsed() >= backoff)
+                        {
+                            gdi_upgrade_attempts += 1;
+                            last_gdi_upgrade_attempt = Some(Instant::now());
+                            eprintln!(
+                                "Attempting GPU capture upgrade out of GDI fallback (attempt {}/3)",
+                                gdi_upgrade_attempts
+                            );
+                            let _ = capture_recovery.schedule(
+                                &live,
+                                Instant::now() + Duration::from_secs(6),
+                                false,
+                            );
+                        }
+                    } else if !matches!(capture.source, DesktopSource::Gdi { .. }) {
+                        gdi_fallback_since = None;
+                        last_gdi_upgrade_attempt = None;
+                        gdi_upgrade_attempts = 0;
+                    }
                 }
             }
             if connected
@@ -478,9 +592,12 @@ pub fn stream(
             {
                 // A late driver reply cannot change the live session after failure.
                 let _ = capture.child.kill();
+                let _ = capture.child.wait();
                 capture.rate_request.take();
                 capture.first = None;
-                refresh.request(mode, capture);
+                if refresh.can_request_process_restart() {
+                    refresh.request(mode, capture);
+                }
             }
             refresh.poll(capture);
             capture.sync_cursor();
@@ -543,10 +660,13 @@ pub fn stream(
                             }
                             diagnostics.record(crate::diagnostics::Event::FirstVideoFrameSent);
                         }
-                        if refresh.pending.is_some() && is_key {
-                            refresh.pending.take();
+                        if (refresh.pending.is_some() || refresh.spawning.is_some()) && is_key {
+                            refresh.clear_pending();
                         }
+                        refresh.reset_restart_backoff();
+                        capture_recovery.reset();
                         stall_idr_requested = false;
+                        stall_restart_requested = false;
                         received_frame = Instant::now();
                         continue;
                     }
@@ -559,7 +679,9 @@ pub fn stream(
                         let deadline = received_frame + wait;
                         if !first_sent || capture.output_id.is_none() {
                             ensure!(Instant::now() < deadline, "desktop capture did not recover");
-                            refresh.request(mode, capture);
+                            if refresh.can_request_process_restart() {
+                                refresh.request_async(mode, capture);
+                            }
                         } else {
                             capture_recovery.schedule(&live, deadline, false)?;
                         }
@@ -578,15 +700,19 @@ pub fn stream(
                                 if let Some(pipe) = capture.child.stdin_mut() {
                                     refresh.request_native_idr(pipe);
                                     stall_idr_requested = true;
-                                } else {
+                                } else if refresh.can_request_process_restart() {
                                     refresh.request(mode, capture);
+                                    stall_idr_requested = true;
+                                    stall_restart_requested = true;
                                 }
-                            } else if (!stall_idr_requested
-                                || received_frame.elapsed() >= Duration::from_secs(5))
+                            } else if !stall_restart_requested
+                                && (!stall_idr_requested
+                                    || received_frame.elapsed() >= Duration::from_secs(5))
                                 && refresh.can_request_process_restart()
                             {
                                 refresh.request(mode, capture);
                                 stall_idr_requested = true;
+                                stall_restart_requested = true;
                             }
                         }
                         let timeout = Duration::from_secs(if secure_desktop_active() { 15 } else { 10 });
@@ -610,4 +736,99 @@ pub fn stream(
         control.flush();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CaptureRecovery, SecureDesktopSwitch, SECURE_SWITCH_DEADLINE, SECURE_SWITCH_MAX_ATTEMPTS,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn capture_recovery_applies_exponential_backoff_and_resets() {
+        let mut recovery = CaptureRecovery::default();
+        let t0 = Instant::now();
+        assert_eq!(recovery.backoff(), Duration::from_millis(300));
+        assert!(recovery.ready_at(t0));
+
+        recovery.last_attempt = Some(t0);
+        recovery.attempts = 1;
+        assert_eq!(recovery.backoff(), Duration::from_millis(300));
+        assert!(!recovery.ready_at(t0 + Duration::from_millis(299)));
+        assert!(recovery.ready_at(t0 + Duration::from_millis(300)));
+
+        recovery.attempts = 2;
+        assert_eq!(recovery.backoff(), Duration::from_millis(600));
+        assert!(!recovery.ready_at(t0 + Duration::from_millis(599)));
+        assert!(recovery.ready_at(t0 + Duration::from_millis(600)));
+
+        recovery.attempts = 3;
+        assert_eq!(recovery.backoff(), Duration::from_millis(1200));
+        recovery.attempts = 4;
+        assert_eq!(recovery.backoff(), Duration::from_millis(2400));
+        recovery.attempts = 8;
+        assert_eq!(recovery.backoff(), Duration::from_secs(5));
+
+        recovery.reset();
+        assert_eq!(recovery.attempts, 0);
+        assert_eq!(recovery.backoff(), Duration::from_millis(300));
+    }
+
+    #[test]
+    fn secure_desktop_switch_persists_deadline_backs_off_and_stops_at_limit() {
+        let mut sw = SecureDesktopSwitch::default();
+        let t0 = Instant::now();
+
+        // First transition to secure desktop with broker available returns persistent deadline.
+        let d1 = sw.next_attempt(t0, true, true).expect("first attempt allowed");
+        assert_eq!(d1, t0 + SECURE_SWITCH_DEADLINE);
+
+        // 250ms later is within 1s backoff -> suppressed.
+        assert!(sw.next_attempt(t0 + Duration::from_millis(250), true, true).is_none());
+
+        // 1s later -> second attempt keeps the exact same persistent deadline.
+        let d2 = sw
+            .next_attempt(t0 + Duration::from_secs(1), true, true)
+            .expect("second attempt allowed");
+        assert_eq!(d2, d1);
+
+        // 2s backoff before third attempt.
+        assert!(sw.next_attempt(t0 + Duration::from_secs(2), true, true).is_none());
+        let d3 = sw
+            .next_attempt(t0 + Duration::from_secs(3), true, true)
+            .expect("third attempt allowed");
+        assert_eq!(d3, d1);
+
+        // 4s backoff before fourth (final) attempt.
+        assert!(sw.next_attempt(t0 + Duration::from_secs(6), true, true).is_none());
+        let d4 = sw
+            .next_attempt(t0 + Duration::from_secs(7), true, true)
+            .expect("fourth attempt allowed");
+        assert_eq!(d4, d1);
+        assert_eq!(sw.attempts, SECURE_SWITCH_MAX_ATTEMPTS);
+
+        // Further retries for the same `now_secure` state are suppressed.
+        assert!(sw.next_attempt(t0 + Duration::from_secs(11), true, true).is_none());
+
+        // Transitioning back to non-secure resets deadline and attempts.
+        let d_back = sw
+            .next_attempt(t0 + Duration::from_secs(12), false, true)
+            .expect("state flip must reset retry budget");
+        assert_eq!(d_back, t0 + Duration::from_secs(12) + SECURE_SWITCH_DEADLINE);
+        assert_eq!(sw.attempts, 1);
+    }
+
+    #[test]
+    fn secure_desktop_switch_stops_immediately_without_broker_until_state_changes() {
+        let mut sw = SecureDesktopSwitch::default();
+        let t0 = Instant::now();
+
+        // No broker available when entering secure desktop -> do not retry.
+        assert!(sw.next_attempt(t0, true, false).is_none());
+        assert!(sw.next_attempt(t0 + Duration::from_secs(5), true, false).is_none());
+
+        // Leaving secure desktop resets and allows switching back to normal desktop.
+        assert!(sw.next_attempt(t0 + Duration::from_secs(6), false, false).is_some());
+    }
 }

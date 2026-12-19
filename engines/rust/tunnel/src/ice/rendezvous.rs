@@ -665,6 +665,43 @@ pub(super) async fn exchange_and_connect(
     }
 }
 
+const EXCHANGE_BASE_DELAY: Duration = Duration::from_millis(150);
+const EXCHANGE_ERROR_MAX_DELAY: Duration = Duration::from_millis(1000);
+const EXCHANGE_NO_CONTENT_FAST_WINDOW: Duration = Duration::from_secs(3);
+const EXCHANGE_NO_CONTENT_MEDIUM_WINDOW: Duration = Duration::from_secs(10);
+const EXCHANGE_NO_CONTENT_MEDIUM_DELAY: Duration = Duration::from_millis(300);
+const EXCHANGE_NO_CONTENT_SLOW_DELAY: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct ExchangeBackoff {
+    consecutive_errors: u32,
+    no_content_since: Option<std::time::Instant>,
+}
+
+impl ExchangeBackoff {
+    fn on_no_content(&mut self, now: std::time::Instant) -> Duration {
+        self.consecutive_errors = 0;
+        let since = *self.no_content_since.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed < EXCHANGE_NO_CONTENT_FAST_WINDOW {
+            EXCHANGE_BASE_DELAY
+        } else if elapsed < EXCHANGE_NO_CONTENT_MEDIUM_WINDOW {
+            EXCHANGE_NO_CONTENT_MEDIUM_DELAY
+        } else {
+            EXCHANGE_NO_CONTENT_SLOW_DELAY
+        }
+    }
+
+    fn on_transient_error(&mut self) -> Duration {
+        self.no_content_since = None;
+        let shift = self.consecutive_errors.min(4);
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        let factor = 1u64 << shift;
+        Duration::from_millis((EXCHANGE_BASE_DELAY.as_millis() as u64).saturating_mul(factor))
+            .min(EXCHANGE_ERROR_MAX_DELAY)
+    }
+}
+
 async fn exchange(
     base: &str,
     id: &str,
@@ -687,6 +724,7 @@ async fn exchange(
             .build()
             .into();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut backoff = ExchangeBackoff::default();
         while !stopping.load(Ordering::Acquire) {
             if std::time::Instant::now() >= deadline {
                 return Err("ICE signaling timed out".into());
@@ -696,7 +734,7 @@ async fn exchange(
                 .content_type("application/json")
                 .header("Authorization", header.clone())
                 .send(payload.as_slice());
-            match res {
+            let delay = match res {
                 Ok(res) if res.status() == 200 => {
                     match res
                         .into_body()
@@ -705,17 +743,23 @@ async fn exchange(
                         .read_json()
                     {
                         Ok(desc) => return Ok(desc),
-                        Err(ureq::Error::Timeout(_) | ureq::Error::Io(_)) => {}
+                        Err(ureq::Error::Timeout(_) | ureq::Error::Io(_)) => {
+                            backoff.on_transient_error()
+                        }
                         Err(e) => return Err(format!("invalid signaling response: {e}")),
                     }
                 }
-                Ok(res) if res.status() == 204 => {}
-                Err(ureq::Error::StatusCode(502 | 503 | 504)) => {}
-                Err(ureq::Error::Timeout(_) | ureq::Error::Io(_)) => {}
+                Ok(res) if res.status() == 204 => backoff.on_no_content(std::time::Instant::now()),
+                Err(ureq::Error::StatusCode(502 | 503 | 504)) => backoff.on_transient_error(),
+                Err(ureq::Error::Timeout(_) | ureq::Error::Io(_)) => backoff.on_transient_error(),
                 Ok(res) => return Err(format!("ICE signaling HTTP {}", res.status())),
                 Err(e) => return Err(format!("ICE signaling unavailable: {e}")),
+            };
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("ICE signaling timed out".into());
             }
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(delay.min(remaining));
         }
         Err("ICE signaling cancelled".into())
     })
@@ -809,5 +853,52 @@ pub(super) fn physical(name: &str) -> bool {
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exchange_backoff_caps_exponential_error_delays_and_resets_on_204() {
+        let mut backoff = ExchangeBackoff::default();
+        assert_eq!(backoff.on_transient_error(), Duration::from_millis(150));
+        assert_eq!(backoff.on_transient_error(), Duration::from_millis(300));
+        assert_eq!(backoff.on_transient_error(), Duration::from_millis(600));
+        assert_eq!(backoff.on_transient_error(), Duration::from_millis(1000));
+        assert_eq!(backoff.on_transient_error(), Duration::from_millis(1000));
+
+        // Receiving 204 resets consecutive error backoff.
+        let t0 = std::time::Instant::now();
+        assert_eq!(backoff.on_no_content(t0), Duration::from_millis(150));
+        assert_eq!(backoff.on_transient_error(), Duration::from_millis(150));
+    }
+
+    #[test]
+    fn exchange_backoff_steps_204_polling_after_fast_window() {
+        let mut backoff = ExchangeBackoff::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(backoff.on_no_content(t0), Duration::from_millis(150));
+        assert_eq!(
+            backoff.on_no_content(t0 + Duration::from_millis(2999)),
+            Duration::from_millis(150)
+        );
+        assert_eq!(
+            backoff.on_no_content(t0 + Duration::from_secs(3)),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            backoff.on_no_content(t0 + Duration::from_millis(9999)),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            backoff.on_no_content(t0 + Duration::from_secs(10)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            backoff.on_no_content(t0 + Duration::from_secs(25)),
+            Duration::from_millis(500)
+        );
+    }
 }
 

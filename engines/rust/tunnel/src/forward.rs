@@ -391,8 +391,14 @@ async fn read_source_udp(
     loop {
         let (len, origin) = match proxy.socket.recv_from(&mut packet).await {
             Ok(pair) => pair,
-            Err(e) if crate::net_iface::is_transient_udp_recv_error(&e) => continue,
-            Err(_) => break,
+            Err(ref e) => match crate::net_iface::classify_udp_recv_error(e) {
+                crate::net_iface::UdpRecvErrorClass::Transient => continue,
+                crate::net_iface::UdpRecvErrorClass::NetworkDown => {
+                    tokio::time::sleep(crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF).await;
+                    continue;
+                }
+                crate::net_iface::UdpRecvErrorClass::Fatal => break,
+            },
         };
         if !origin.ip().is_loopback() {
             continue;
@@ -432,8 +438,14 @@ async fn read_host_udp(
     loop {
         let len = match sock.recv(&mut packet).await {
             Ok(len) => len,
-            Err(ref error) if crate::net_iface::is_transient_udp_recv_error(error) => continue,
-            Err(_) => break,
+            Err(ref error) => match crate::net_iface::classify_udp_recv_error(error) {
+                crate::net_iface::UdpRecvErrorClass::Transient => continue,
+                crate::net_iface::UdpRecvErrorClass::NetworkDown => {
+                    tokio::time::sleep(crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF).await;
+                    continue;
+                }
+                crate::net_iface::UdpRecvErrorClass::Fatal => break,
+            },
         };
         sender.enqueue(&raw_out, port, &packet[..len]);
     }

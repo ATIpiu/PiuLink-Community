@@ -10,7 +10,10 @@ pub mod dxva;
 pub mod pool;
 pub mod syntax;
 
-use std::slice;
+use std::{
+    slice,
+    time::{Duration, Instant},
+};
 use windows::{
     core::{Error, Interface, Result, HRESULT},
     Win32::{
@@ -47,6 +50,31 @@ struct DecodedSurface {
     aperture: Aperture,
 }
 
+const MAX_DEVICE_LOST_REBUILDS: u32 = 3;
+const DEVICE_LOST_REBUILD_COOLDOWN: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+struct DeviceLostBudget {
+    rebuilds: u32,
+    last_rebuild: Option<Instant>,
+}
+
+impl DeviceLostBudget {
+    fn try_consume(&mut self, now: Instant) -> bool {
+        if self.rebuilds >= MAX_DEVICE_LOST_REBUILDS {
+            return false;
+        }
+        if let Some(last) = self.last_rebuild {
+            if now.saturating_duration_since(last) < DEVICE_LOST_REBUILD_COOLDOWN {
+                return false;
+            }
+        }
+        self.rebuilds += 1;
+        self.last_rebuild = Some(now);
+        true
+    }
+}
+
 /// Native D3D11VA HEVC RExt 4:4:4 (`AYUV`) hardware video decoder.
 pub(crate) struct D3d11vaHevcDecoder {
     device: ID3D11Device,
@@ -60,6 +88,7 @@ pub(crate) struct D3d11vaHevcDecoder {
     feedback_seq: u32,
     initial_width: u32,
     initial_height: u32,
+    device_lost_budget: DeviceLostBudget,
 }
 
 impl D3d11vaHevcDecoder {
@@ -90,6 +119,7 @@ impl D3d11vaHevcDecoder {
             feedback_seq: 0,
             initial_width: width,
             initial_height: height,
+            device_lost_budget: DeviceLostBudget::default(),
         })
     }
 
@@ -136,6 +166,9 @@ impl D3d11vaHevcDecoder {
     fn handle_device_lost_hresult(&mut self, hr: HRESULT) -> Result<bool> {
         if !is_dxgi_device_lost_hresult(hr) {
             return Ok(false);
+        }
+        if !self.device_lost_budget.try_consume(Instant::now()) {
+            return Err(Error::from(hr));
         }
         self.pool = None;
         self.ayuv_staging = None;
@@ -835,6 +868,29 @@ mod tests {
         assert!(is_dxgi_device_lost_hresult(HRESULT(0x887A_0005u32 as i32)));
         assert!(is_dxgi_device_lost_hresult(HRESULT(0x887A_0007u32 as i32)));
         assert!(!is_dxgi_device_lost_hresult(HRESULT(0)));
+    }
+
+    #[test]
+    fn device_lost_budget_enforces_cooldown_and_session_rebuild_cap() {
+        let mut budget = DeviceLostBudget::default();
+        let t0 = Instant::now();
+
+        // 1st rebuild succeeds, immediate retry within cooldown is rejected.
+        assert!(budget.try_consume(t0));
+        assert!(!budget.try_consume(t0 + Duration::from_millis(500)));
+        assert!(!budget.try_consume(t0 + DEVICE_LOST_REBUILD_COOLDOWN - Duration::from_millis(1)));
+
+        // 2nd and 3rd rebuilds succeed once cooldown elapses.
+        let t1 = t0 + DEVICE_LOST_REBUILD_COOLDOWN;
+        assert!(budget.try_consume(t1));
+        let t2 = t1 + DEVICE_LOST_REBUILD_COOLDOWN;
+        assert!(budget.try_consume(t2));
+        assert_eq!(budget.rebuilds, MAX_DEVICE_LOST_REBUILDS);
+
+        // 4th rebuild is permanently denied even after cooldown elapses.
+        let t3 = t2 + DEVICE_LOST_REBUILD_COOLDOWN * 10;
+        assert!(!budget.try_consume(t3));
+        assert_eq!(budget.rebuilds, MAX_DEVICE_LOST_REBUILDS);
     }
 
     #[test]

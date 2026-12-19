@@ -47,8 +47,14 @@ impl Conn for PunchedConn {
         loop {
             let (n, src) = match self.sock.recv_from(buf).await {
                 Ok(pair) => pair,
-                Err(err) if crate::net_iface::is_transient_udp_recv_error(&err) => continue,
-                Err(err) => return Err(err.into()),
+                Err(err) => match crate::net_iface::classify_udp_recv_error(&err) {
+                    crate::net_iface::UdpRecvErrorClass::Transient => continue,
+                    crate::net_iface::UdpRecvErrorClass::NetworkDown => {
+                        tokio::time::sleep(crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF).await;
+                        continue;
+                    }
+                    crate::net_iface::UdpRecvErrorClass::Fatal => return Err(err.into()),
+                },
             };
             if src != self.peer || n == 0 {
                 continue;

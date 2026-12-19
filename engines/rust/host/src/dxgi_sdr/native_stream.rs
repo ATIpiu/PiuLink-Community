@@ -296,8 +296,57 @@ fn conversion_input(method: &str, desc: &DXGI_OUTPUT_DESC) -> Result<(f32, u32)>
     Ok((white, rotation))
 }
 
+fn logical_size_from_bounds(width: u32, height: u32, rotation: u32) -> (u32, u32) {
+    if rotation & 1 == 0 {
+        (width, height)
+    } else {
+        (height, width)
+    }
+}
+
+fn refresh_stale_output(
+    method: &str,
+    index: u32,
+    monitor: usize,
+    is_local_dup: bool,
+    expected_size: (u32, u32),
+    expected_rotation: u32,
+    output: &mut crate::capture_topology::CaptureOutput,
+) -> Result<()> {
+    if unsafe { output.factory.IsCurrent().as_bool() } {
+        return Ok(());
+    }
+    let fresh = if is_local_dup {
+        crate::capture_topology::open_checked(index, monitor).ok()
+    } else {
+        Some(crate::capture_topology::open_checked(index, monitor)?)
+    };
+    if let Some(fresh) = fresh {
+        let (_, fresh_rotation) = conversion_input(method, &fresh.desc)?;
+        let bounds = super::capture::monitor_rect(fresh.desc.Monitor)?;
+        let logical = logical_size_from_bounds(
+            (bounds.right - bounds.left) as u32,
+            (bounds.bottom - bounds.top) as u32,
+            fresh_rotation,
+        );
+        ensure!(
+            logical == expected_size && fresh_rotation == expected_rotation,
+            "capture geometry changed during desktop switch"
+        );
+        *output = fresh;
+    }
+    Ok(())
+}
+
 pub(super) fn publish_capture(method: &str, index: u32, monitor: usize) -> Result<()> {
-    let output = crate::capture_topology::open_checked(index, monitor)?;
+    let mut output = crate::capture_topology::open_checked(index, monitor)?;
+    let (_, rotation) = conversion_input(method, &output.desc)?;
+    let initial_bounds = super::capture::monitor_rect(output.desc.Monitor)?;
+    let initial_logical = logical_size_from_bounds(
+        (initial_bounds.right - initial_bounds.left) as u32,
+        (initial_bounds.bottom - initial_bounds.top) as u32,
+        rotation,
+    );
     let cursor = Arc::new(AtomicBool::new(super::capture::initial_cursor_visibility()));
     let active = Arc::new(AtomicBool::new(true));
     let mut current_cursor = cursor.load(Ordering::Relaxed);
@@ -321,10 +370,14 @@ pub(super) fn publish_capture(method: &str, index: u32, monitor: usize) -> Resul
         });
     }
     let (texture, slice) = frame.texture()?;
+    let device = unsafe { texture.GetDevice()? };
     let mut publisher = Published::new(&texture)?;
     ensure!(publisher.publish(&texture, slice)?, "initial shared capture busy");
     drop(texture);
     drop(frame);
+    let _display = capture._display.take();
+    let _apartment = capture._apartment.take();
+    let mut local = LocalDuplicationRecovery::from_local(method, index, monitor, capture);
     let stdout_lock = std::io::stdout().lock();
     let raw_out = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(stdout_lock.as_raw_handle()) });
     let mut stdout = BufWriter::with_capacity(256 * 1024, &*raw_out);
@@ -343,15 +396,49 @@ pub(super) fn publish_capture(method: &str, index: u32, monitor: usize) -> Resul
     stdout.flush()?;
     eprintln!("Shared capture opened: {method} output {index}, pid {}", std::process::id());
     while active.load(Ordering::Acquire) {
-        crate::capture_topology::ensure_current(&output.factory)?;
+        let (is_local_dup, expected_size) = if local.is_duplication() {
+            (true, local.expected_size)
+        } else {
+            (false, initial_logical)
+        };
+        refresh_stale_output(
+            method,
+            index,
+            monitor,
+            is_local_dup,
+            expected_size,
+            rotation,
+            &mut output,
+        )?;
         let visible = cursor.load(Ordering::Relaxed);
         if visible != current_cursor {
-            capture.source.set_cursor_visible(visible);
+            if let Some(src) = &mut local.source {
+                src.set_cursor_visible(visible);
+            }
             current_cursor = visible;
         }
-        if let Some(frame) = capture.source.next_before(Instant::now() + Duration::from_millis(16))? {
-            let (texture, slice) = frame.texture()?;
-            publisher.publish(&texture, slice)?;
+        if let Some(src) = &mut local.source {
+            match src.next_before(Instant::now() + Duration::from_millis(16)) {
+                Ok(Some(frame)) => {
+                    let (texture, slice) = frame.texture()?;
+                    publisher.publish(&texture, slice)?;
+                    local.lost_since = None;
+                }
+                Ok(None) => {}
+                Err(err)
+                    if local.is_duplication() && super::capture::is_duplication_lost(&err) =>
+                {
+                    eprintln!("Shared Desktop Duplication lost during desktop transition: {err}");
+                    let _ = local.try_reopen(&device, &mut output, current_cursor)?;
+                }
+                Err(err) => return Err(err),
+            }
+        } else if local.is_duplication() {
+            if !local.try_reopen(&device, &mut output, current_cursor)? {
+                thread::sleep(Duration::from_millis(16));
+            }
+        } else {
+            break;
         }
     }
     Ok(())
@@ -410,6 +497,21 @@ impl LocalDuplicationRecovery {
         self.expected_size != (0, 0)
     }
 
+    fn can_attempt_reopen(&self, now: Instant) -> bool {
+        !(self.lost_since.is_some()
+            && self
+                .last_attempt
+                .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(250)))
+    }
+
+    fn max_wait(&self) -> Duration {
+        if self.running_as_system {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_millis(1500)
+        }
+    }
+
     fn try_reopen(
         &mut self,
         device: &ID3D11Device,
@@ -417,11 +519,7 @@ impl LocalDuplicationRecovery {
         cursor_visible: bool,
     ) -> Result<bool> {
         let now = Instant::now();
-        if self.lost_since.is_some()
-            && self
-                .last_attempt
-                .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(250))
-        {
+        if !self.can_attempt_reopen(now) {
             return Ok(false);
         }
         let started = self.lost_since.get_or_insert(now);
@@ -455,12 +553,7 @@ impl LocalDuplicationRecovery {
             }
             Err(err) if super::capture::is_geometry_changed(&err) => Err(err),
             Err(err) => {
-                let max_wait = if self.running_as_system {
-                    Duration::from_secs(30)
-                } else {
-                    Duration::from_millis(1500)
-                };
-                if started.elapsed() >= max_wait {
+                if started.elapsed() >= self.max_wait() {
                     Err(err)
                 } else {
                     Ok(false)
@@ -636,15 +729,11 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
     let mut output = crate::capture_topology::open_checked(index, monitor)?;
     let (white, rotation) = conversion_input(source, &output.desc)?;
     let initial_bounds = super::capture::monitor_rect(output.desc.Monitor)?;
-    let initial_raw = (
+    let initial_logical = logical_size_from_bounds(
         (initial_bounds.right - initial_bounds.left) as u32,
         (initial_bounds.bottom - initial_bounds.top) as u32,
+        rotation,
     );
-    let initial_logical = if rotation & 1 == 0 {
-        initial_raw
-    } else {
-        (initial_raw.1, initial_raw.0)
-    };
     let (input, first_frame) = super::capture::open_with_first(
         || {
             crate::capture_topology::ensure_current(&output.factory)?;
@@ -777,35 +866,19 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
     let mut last_frame_fresh = true;
     let mut settle_refinements = 0u8;
     loop {
-        if !unsafe { output.factory.IsCurrent().as_bool() } {
-            let (is_local_dup, expected_size) = match &stream_input {
-                StreamInput::Local(local, _, _) if local.is_duplication() => (true, local.expected_size),
-                _ => (false, initial_logical),
-            };
-            let fresh = if is_local_dup {
-                crate::capture_topology::open_checked(index, monitor).ok()
-            } else {
-                Some(crate::capture_topology::open_checked(index, monitor)?)
-            };
-            if let Some(fresh) = fresh {
-                let (_, fresh_rotation) = conversion_input(source, &fresh.desc)?;
-                let bounds = super::capture::monitor_rect(fresh.desc.Monitor)?;
-                let raw_size = (
-                    (bounds.right - bounds.left) as u32,
-                    (bounds.bottom - bounds.top) as u32,
-                );
-                let logical = if fresh_rotation & 1 == 0 {
-                    raw_size
-                } else {
-                    (raw_size.1, raw_size.0)
-                };
-                ensure!(
-                    logical == expected_size && fresh_rotation == rotation,
-                    "capture geometry changed during desktop switch"
-                );
-                output = fresh;
-            }
-        }
+        let (is_local_dup, expected_size) = match &stream_input {
+            StreamInput::Local(local, _, _) if local.is_duplication() => (true, local.expected_size),
+            _ => (false, initial_logical),
+        };
+        refresh_stale_output(
+            source,
+            index,
+            monitor,
+            is_local_dup,
+            expected_size,
+            rotation,
+            &mut output,
+        )?;
         loop {
             let cmd = match commands.try_recv() {
                 Ok(cmd) => cmd,
@@ -955,17 +1028,19 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                             }
                         } else if cmd == "idr" {
                             pending_idr = true;
-                            wake_for_command = true;
                         } else if let Some(range) = cmd.strip_prefix("invalidate ") {
                             let parsed = range
                                 .split_once(' ')
                                 .and_then(|(f, l)| Some((f.parse().ok()?, l.parse().ok()?)));
+                            let was_recovered = recovered;
                             apply_invalidation_result(
                                 parsed.and_then(|(f, l)| encoder.invalidate(f, l)),
                                 &mut pending_idr,
                                 &mut recovered,
                             );
-                            wake_for_command = true;
+                            if recovered && !was_recovered {
+                                wake_for_command = true;
+                            }
                         } else if matches!(cmd.as_str(), "adaptive 0" | "adaptive 1") {
                             let enabled = cmd == "adaptive 1";
                             let change = if enabled {
@@ -997,6 +1072,17 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
             }
             let now = Instant::now();
             let late = now >= due + period;
+            let has_active_source = match &stream_input {
+                StreamInput::Local(local, _, _) => local.source.is_some(),
+                StreamInput::Shared(_) => true,
+            };
+            let can_force_idr = pending_idr && encoder.can_force_idr(frame, minimum_idr_gap);
+            let skip_wait = should_skip_idle_wait(
+                has_active_source,
+                pending_idr,
+                can_force_idr,
+                wake_for_command,
+            );
             if fresh {
                 // Encode newly acquired frames immediately without waiting for `due`,
                 // phase-locking `due` to `now` while enforcing a light minimum-interval
@@ -1013,15 +1099,27 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                 if late {
                     due = now;
                 }
-                if !(pending_idr || wake_for_command) {
+                if !skip_wait {
                     timer.wait_until(due)?;
                 }
             }
-            if fresh || late || pending_idr || wake_for_command {
+            if fresh || late || skip_wait {
                 break;
             }
         }
     }
+}
+
+fn should_skip_idle_wait(
+    has_active_source: bool,
+    pending_idr: bool,
+    can_force_idr: bool,
+    wake_for_command: bool,
+) -> bool {
+    if !has_active_source {
+        return false;
+    }
+    (pending_idr && can_force_idr) || wake_for_command
 }
 
 const MAX_SETTLE_REFINEMENTS: u8 = 6;
@@ -1051,8 +1149,9 @@ fn static_keepalive_skip_limit(period: Duration) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_invalidation_result, desktop_codec_color, next_settle_refinements,
-        sample_shared_frame, static_keepalive_skip_limit, Colorspace, MAX_SETTLE_REFINEMENTS,
+        apply_invalidation_result, desktop_codec_color, logical_size_from_bounds,
+        next_settle_refinements, sample_shared_frame, should_skip_idle_wait,
+        static_keepalive_skip_limit, Colorspace, LocalDuplicationRecovery, MAX_SETTLE_REFINEMENTS,
     };
     use std::time::{Duration, Instant};
 
@@ -1225,5 +1324,57 @@ mod tests {
         apply_invalidation_result(None, &mut idr, &mut recovered);
         assert!(idr);
         assert!(recovered);
+    }
+
+    #[test]
+    fn idle_wait_skip_requires_active_source_and_ready_idr_gap() {
+        // When local.source is None (duplication lost), never skip frame cadence wait.
+        assert!(!should_skip_idle_wait(false, true, true, false));
+        assert!(!should_skip_idle_wait(false, true, true, true));
+        assert!(!should_skip_idle_wait(false, false, false, true));
+
+        // With active source, pending_idr only skips wait when minimum_idr_gap allows forcing IDR.
+        assert!(!should_skip_idle_wait(true, true, false, false));
+        assert!(should_skip_idle_wait(true, true, true, false));
+
+        // Non-IDR wake commands (rate/recovered) still wake immediately when source is active.
+        assert!(should_skip_idle_wait(true, false, false, true));
+        assert!(!should_skip_idle_wait(true, false, false, false));
+    }
+
+    #[test]
+    fn local_duplication_recovery_throttles_reopen_and_scales_window_by_privilege() {
+        let t0 = Instant::now();
+        let mut recovery = LocalDuplicationRecovery {
+            index: 0,
+            monitor: 1,
+            scrgb: false,
+            pq: false,
+            expected_size: (1920, 1080),
+            expected_rotation: 0,
+            running_as_system: false,
+            source: None,
+            lost_since: None,
+            last_attempt: None,
+        };
+        assert!(recovery.is_duplication());
+        assert_eq!(recovery.max_wait(), Duration::from_millis(1500));
+        assert!(recovery.can_attempt_reopen(t0));
+
+        recovery.lost_since = Some(t0);
+        recovery.last_attempt = Some(t0);
+        assert!(!recovery.can_attempt_reopen(t0 + Duration::from_millis(249)));
+        assert!(recovery.can_attempt_reopen(t0 + Duration::from_millis(250)));
+
+        recovery.running_as_system = true;
+        assert_eq!(recovery.max_wait(), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn logical_size_swaps_axes_on_odd_rotations() {
+        assert_eq!(logical_size_from_bounds(1920, 1080, 0), (1920, 1080));
+        assert_eq!(logical_size_from_bounds(1920, 1080, 1), (1080, 1920));
+        assert_eq!(logical_size_from_bounds(1920, 1080, 2), (1920, 1080));
+        assert_eq!(logical_size_from_bounds(1920, 1080, 3), (1080, 1920));
     }
 }

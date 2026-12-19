@@ -960,16 +960,33 @@ fn is_network_unreachable_error(err: &webrtc_util::Error) -> bool {
         return false;
     };
     let io_err = &io_err.0;
+    if matches!(
+        io_err.kind(),
+        std::io::ErrorKind::NetworkDown
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::AddrNotAvailable
+    ) {
+        return true;
+    }
     #[cfg(windows)]
-    if matches!(io_err.raw_os_error(), Some(10051 | 10065)) {
+    if matches!(
+        io_err.raw_os_error(),
+        Some(10049 | 10050 | 10051 | 10052 | 10065)
+    ) {
         return true;
     }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    if matches!(io_err.raw_os_error(), Some(51 | 65)) {
-        return true;
-    }
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
-    if matches!(io_err.raw_os_error(), Some(101 | 113)) {
+    #[cfg(unix)]
+    if matches!(
+        io_err.raw_os_error(),
+        Some(
+            libc::ENETDOWN
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::EHOSTUNREACH
+                | libc::EADDRNOTAVAIL
+        )
+    ) {
         return true;
     }
     false
@@ -1283,13 +1300,76 @@ mod tests {
     #[test]
     fn network_unreachable_budget_and_transient_send_errors() {
         assert_eq!(MAX_NETWORK_UNREACHABLE_DURATION, Duration::from_secs(15));
-        #[cfg(windows)]
-        for code in [10035, 10040, 10049, 10050, 10051, 10052, 10053, 10054, 10055, 10061, 10065] {
-            let err: webrtc_util::Error = std::io::Error::from_raw_os_error(code).into();
+        for kind in [
+            std::io::ErrorKind::NetworkDown,
+            std::io::ErrorKind::NetworkUnreachable,
+            std::io::ErrorKind::HostUnreachable,
+            std::io::ErrorKind::AddrNotAvailable,
+        ] {
+            let err: webrtc_util::Error = std::io::Error::from(kind).into();
             assert!(
-                is_transient_udp_send_error(&err),
-                "WSA error {code} should be transient"
+                is_network_unreachable_error(&err),
+                "{kind:?} should trigger network unreachable circuit breaker"
             );
+        }
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            let err: webrtc_util::Error = std::io::Error::from(kind).into();
+            assert!(
+                !is_network_unreachable_error(&err),
+                "{kind:?} should not be classified as network unreachable"
+            );
+        }
+        #[cfg(windows)]
+        {
+            for code in [10049, 10050, 10051, 10052, 10065] {
+                let err: webrtc_util::Error = std::io::Error::from_raw_os_error(code).into();
+                assert!(
+                    is_network_unreachable_error(&err),
+                    "WSA error {code} should trigger network unreachable circuit breaker"
+                );
+            }
+            for code in [10035, 10040, 10053, 10054, 10055, 10061] {
+                let err: webrtc_util::Error = std::io::Error::from_raw_os_error(code).into();
+                assert!(
+                    !is_network_unreachable_error(&err),
+                    "WSA error {code} should remain single-packet transient"
+                );
+            }
+            for code in [10035, 10040, 10049, 10050, 10051, 10052, 10053, 10054, 10055, 10061, 10065]
+            {
+                let err: webrtc_util::Error = std::io::Error::from_raw_os_error(code).into();
+                assert!(
+                    is_transient_udp_send_error(&err),
+                    "WSA error {code} should be transient"
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            for code in [
+                libc::ENETDOWN,
+                libc::ENETUNREACH,
+                libc::EHOSTDOWN,
+                libc::EHOSTUNREACH,
+                libc::EADDRNOTAVAIL,
+            ] {
+                let err: webrtc_util::Error = std::io::Error::from_raw_os_error(code).into();
+                assert!(
+                    is_network_unreachable_error(&err),
+                    "errno {code} should trigger network unreachable circuit breaker"
+                );
+            }
+            for code in [libc::ENOBUFS, libc::EMSGSIZE] {
+                let err: webrtc_util::Error = std::io::Error::from_raw_os_error(code).into();
+                assert!(
+                    !is_network_unreachable_error(&err),
+                    "errno {code} should remain single-packet transient"
+                );
+            }
         }
     }
 }

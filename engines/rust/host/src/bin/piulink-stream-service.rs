@@ -270,6 +270,18 @@ fn prelogin_profile_record_path() -> std::path::PathBuf {
 }
 
 #[cfg(windows)]
+fn write_prelogin_profile_if_changed(record: &Path, content: &str) -> io::Result<bool> {
+    if std::fs::read_to_string(record).ok().as_deref() == Some(content) {
+        return Ok(false);
+    }
+    if let Some(parent) = record.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(record, content)?;
+    Ok(true)
+}
+
+#[cfg(windows)]
 fn save_prelogin_local_app_data(token: &OwnedHandle) {
     let mut env = null_mut();
     if unsafe { CreateEnvironmentBlock(&mut env, token.as_raw_handle(), 0) } == 0 || env.is_null() {
@@ -284,11 +296,9 @@ fn save_prelogin_local_app_data(token: &OwnedHandle) {
         return;
     }
     let record = prelogin_profile_record_path();
-    if let Some(parent) = record.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(sid) = owned_vdd_broker::user_sid(token) {
-        let _ = std::fs::write(&record, format!("{sid}\n{}", path.display()));
+        let content = format!("{sid}\n{}", path.display());
+        let _ = write_prelogin_profile_if_changed(&record, &content);
     }
 }
 
@@ -554,11 +564,128 @@ enum SignIn {
 }
 
 #[cfg(windows)]
+const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(15);
+#[cfg(windows)]
+const WORKER_RECOVERY_SUPPRESS_THRESHOLD: u32 = 3;
+#[cfg(windows)]
+const MAX_PRELOGIN_TRAY_RETRIES: u32 = 4;
+#[cfg(windows)]
+const MAX_PRELOGIN_BRIDGE_FAILURES: u32 = 5;
+
+#[cfg(windows)]
+fn should_run_worker_recovery(consecutive_failures: u32) -> bool {
+    consecutive_failures < WORKER_RECOVERY_SUPPRESS_THRESHOLD
+}
+
+#[cfg(windows)]
+fn worker_restart_backoff(failures: u32) -> Duration {
+    match failures {
+        0 | 1 => Duration::from_secs(5),
+        2 => Duration::from_secs(10),
+        3 => Duration::from_secs(20),
+        4 => Duration::from_secs(40),
+        _ => Duration::from_secs(60),
+    }
+}
+
+#[cfg(windows)]
+fn prelogin_tray_backoff(failures: u32) -> Option<Duration> {
+    match failures {
+        0 | 1 => Some(Duration::from_secs(5)),
+        2 => Some(Duration::from_secs(15)),
+        3 => Some(Duration::from_secs(30)),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn prelogin_bridge_backoff(failures: u32) -> Option<Duration> {
+    match failures {
+        0 | 1 => Some(Duration::from_secs(3)),
+        2 => Some(Duration::from_secs(6)),
+        3 => Some(Duration::from_secs(15)),
+        4 => Some(Duration::from_secs(30)),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct PreloginTrayRetry {
+    failures: u32,
+    retry_at: Option<std::time::Instant>,
+}
+
+#[cfg(windows)]
+impl PreloginTrayRetry {
+    fn ready(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    fn record_failure(&mut self, now: std::time::Instant) -> Option<Duration> {
+        self.failures = self.failures.saturating_add(1);
+        let delay = prelogin_tray_backoff(self.failures);
+        self.retry_at = delay.map(|d| now + d);
+        delay
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+        self.retry_at = None;
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct BridgeRestartState {
+    started_at: Option<std::time::Instant>,
+    retry_at: Option<std::time::Instant>,
+    failures: u32,
+}
+
+#[cfg(windows)]
+impl BridgeRestartState {
+    fn mark_started(&mut self, now: std::time::Instant) {
+        self.started_at = Some(now);
+        self.retry_at = None;
+    }
+
+    fn maybe_reset_healthy(&mut self, now: std::time::Instant) {
+        if self
+            .started_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= HEALTHY_UPTIME_RESET)
+        {
+            self.failures = 0;
+        }
+    }
+
+    fn record_failure(&mut self, now: std::time::Instant) -> Option<Duration> {
+        self.maybe_reset_healthy(now);
+        self.failures = self.failures.saturating_add(1);
+        self.started_at = None;
+        let delay = prelogin_bridge_backoff(self.failures);
+        self.retry_at = delay.map(|d| now + d);
+        delay
+    }
+
+    fn should_restart(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_some_and(|at| now >= at)
+    }
+
+    fn clear(&mut self) {
+        self.started_at = None;
+        self.retry_at = None;
+        self.failures = 0;
+    }
+}
+
+#[cfg(windows)]
 struct Worker {
     session: u32,
     token: OwnedHandle,
     prelogin: bool,
     user_signed_in: bool,
+    suppress_recovery: bool,
     prelogin_owner: Option<String>,
     prelogin_local_app_data: Option<std::path::PathBuf>,
     stop_event: OwnedHandle,
@@ -569,7 +696,8 @@ struct Worker {
     prelogin_handoff_event: Option<OwnedHandle>,
     prelogin_token: Option<String>,
     prelogin_handoff_event_name: Option<String>,
-    prelogin_bridge_retry_at: Option<std::time::Instant>,
+    prelogin_bridge_state: BridgeRestartState,
+    prelogin_tray_retry: PreloginTrayRetry,
 }
 
 #[cfg(windows)]
@@ -723,6 +851,7 @@ impl Worker {
             token,
             prelogin: false,
             user_signed_in: true,
+            suppress_recovery: false,
             prelogin_owner: None,
             prelogin_local_app_data: None,
             stop_event,
@@ -733,7 +862,8 @@ impl Worker {
             prelogin_handoff_event: None,
             prelogin_token: None,
             prelogin_handoff_event_name: None,
-            prelogin_bridge_retry_at: None,
+            prelogin_bridge_state: BridgeRestartState::default(),
+            prelogin_tray_retry: PreloginTrayRetry::default(),
         })
     }
 
@@ -772,16 +902,19 @@ impl Worker {
             &prelogin_token,
             handoff_name_opt.as_deref(),
         );
-        let prelogin_bridge_retry_at = if prelogin_bridge.is_none() {
-            Some(std::time::Instant::now() + Duration::from_secs(3))
+        let mut prelogin_bridge_state = BridgeRestartState::default();
+        let now = std::time::Instant::now();
+        if prelogin_bridge.is_some() {
+            prelogin_bridge_state.mark_started(now);
         } else {
-            None
-        };
+            prelogin_bridge_state.record_failure(now);
+        }
         Ok(Self {
             session,
             token,
             prelogin: true,
             user_signed_in: false,
+            suppress_recovery: false,
             prelogin_owner,
             prelogin_local_app_data: Some(local_app_data),
             stop_event,
@@ -792,7 +925,8 @@ impl Worker {
             prelogin_handoff_event,
             prelogin_token: Some(prelogin_token),
             prelogin_handoff_event_name: handoff_name_opt,
-            prelogin_bridge_retry_at,
+            prelogin_bridge_state,
+            prelogin_tray_retry: PreloginTrayRetry::default(),
         })
     }
 
@@ -912,6 +1046,10 @@ impl Worker {
         if self.user_signed_in {
             return SignIn::Unchanged;
         }
+        let now = std::time::Instant::now();
+        if !self.prelogin_tray_retry.ready(now) {
+            return SignIn::Unchanged;
+        }
         save_prelogin_local_app_data(&user_token);
         // Signal the pre-login WAN invite bridge to release TCP 48011 and stop polling
         // rendezvous for new offers, while keeping any active P2P tunnel alive across
@@ -931,34 +1069,56 @@ impl Worker {
                 }
             }
         }
-        self.prelogin_bridge_retry_at = None;
+        self.prelogin_bridge_state.clear();
         if let Err(error) = Self::launch_tray_with_token(&user_token) {
+            if let Some(delay) = self.prelogin_tray_retry.record_failure(now) {
+                eprintln!(
+                    "PiuLink service: launch_tray_with_token(session={}) failed during prelogin adoption (attempt {}/{MAX_PRELOGIN_TRAY_RETRIES}, retrying in {} s): {error:#}",
+                    self.session,
+                    self.prelogin_tray_retry.failures,
+                    delay.as_secs()
+                );
+                return SignIn::Unchanged;
+            }
             eprintln!(
-                "PiuLink service: launch_tray_with_token(session={}) failed during prelogin adoption: {error:#}",
+                "PiuLink service: launch_tray_with_token(session={}) exhausted after {MAX_PRELOGIN_TRAY_RETRIES} attempts; adopting session without tray: {error:#}",
                 self.session
             );
-            return SignIn::Unchanged;
+            self.user_signed_in = true;
+            return SignIn::Adopted;
         }
+        self.prelogin_tray_retry.reset();
         self.user_signed_in = true;
         SignIn::Adopted
     }
 
     fn reap_exited_prelogin_bridge(&mut self) {
+        let now = std::time::Instant::now();
+        if self.prelogin_bridge.is_some() {
+            self.prelogin_bridge_state.maybe_reset_healthy(now);
+        }
         let exited = self.prelogin_bridge.as_ref().is_some_and(|bridge| {
             unsafe { WaitForSingleObject(bridge.process.as_raw_handle(), 0) != WAIT_TIMEOUT }
         });
         if exited {
-            eprintln!("PiuLink service: pre-login bridge exited unexpectedly; scheduling restart");
             drop(self.prelogin_bridge.take());
-            self.prelogin_bridge_retry_at =
-                Some(std::time::Instant::now() + Duration::from_secs(3));
+            if let Some(delay) = self.prelogin_bridge_state.record_failure(now) {
+                eprintln!(
+                    "PiuLink service: pre-login bridge exited unexpectedly (failure {}/{MAX_PRELOGIN_BRIDGE_FAILURES}); scheduling restart in {} s",
+                    self.prelogin_bridge_state.failures,
+                    delay.as_secs()
+                );
+            } else {
+                eprintln!(
+                    "PiuLink service: pre-login bridge hit consecutive failure circuit breaker ({}/{MAX_PRELOGIN_BRIDGE_FAILURES}); disabling further automatic restarts",
+                    self.prelogin_bridge_state.failures
+                );
+            }
         }
         if self.prelogin
             && !self.user_signed_in
             && self.prelogin_bridge.is_none()
-            && self
-                .prelogin_bridge_retry_at
-                .is_some_and(|at| std::time::Instant::now() >= at)
+            && self.prelogin_bridge_state.should_restart(now)
         {
             if let (Some(local_app_data), Some(prelogin_token)) = (
                 self.prelogin_local_app_data.as_deref(),
@@ -970,11 +1130,14 @@ impl Worker {
                     prelogin_token,
                     self.prelogin_handoff_event_name.as_deref(),
                 );
-                self.prelogin_bridge_retry_at = if restarted.is_none() {
-                    Some(std::time::Instant::now() + Duration::from_secs(5))
-                } else {
-                    None
-                };
+                if restarted.is_some() {
+                    self.prelogin_bridge_state.mark_started(now);
+                } else if self.prelogin_bridge_state.record_failure(now).is_none() {
+                    eprintln!(
+                        "PiuLink service: pre-login bridge restart hit circuit breaker ({}/{MAX_PRELOGIN_BRIDGE_FAILURES}); disabling further automatic restarts",
+                        self.prelogin_bridge_state.failures
+                    );
+                }
                 self.prelogin_bridge = restarted;
             }
         }
@@ -1001,7 +1164,11 @@ impl Drop for Worker {
         drop(child); // Reap the job, including any remaining capture or application processes.
         drop(self.secure_input_helper.take());
         drop(self.display_broker.take());
-        if !clean {
+        if !clean && self.suppress_recovery {
+            eprintln!(
+                "PiuLink service: suppressing --recover-worker-state after consecutive fast worker exits"
+            );
+        } else if !clean {
             // Use the original account even if another console user is now active.
             let repair = if let Some(local_app_data) = self.prelogin_local_app_data.as_ref() {
                 let extra_env = [
@@ -1077,17 +1244,41 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     );
     owned_vdd_broker::heal_failed_mttvdd_on_startup();
     let mut worker: Option<Worker> = None;
+    let mut worker_started_at: Option<std::time::Instant> = None;
+    let mut start_failures: u32 = 0;
+    let mut sign_in_restarts: u32 = 0;
     let mut tray_session = None;
     let mut retry = std::time::Instant::now();
     let allow_single_active_wts = ALLOW_SINGLE_ACTIVE_WTS.load(Ordering::Acquire);
     while !STOP.load(Ordering::Acquire) {
         let console = unsafe { WTSGetActiveConsoleSessionId() };
         let session = select_session(console, allow_single_active_wts, enumerate_active_session);
-        if worker
-            .as_ref()
-            .is_some_and(|w| Some(w.session) != session || w.exited())
+        if worker.is_some()
+            && worker_started_at.is_some_and(|at| at.elapsed() >= HEALTHY_UPTIME_RESET)
         {
+            start_failures = 0;
+            sign_in_restarts = 0;
+        }
+        if let Some(exited) = worker
+            .as_ref()
+            .and_then(|w| (Some(w.session) != session || w.exited()).then_some(w.exited()))
+        {
+            let healthy = worker_started_at.is_some_and(|at| at.elapsed() >= HEALTHY_UPTIME_RESET);
+            if healthy || !exited {
+                start_failures = 0;
+            } else {
+                start_failures = start_failures.saturating_add(1);
+            }
+            if let Some(w) = worker.as_mut() {
+                w.suppress_recovery = !should_run_worker_recovery(start_failures);
+            }
             worker.take();
+            worker_started_at = None;
+            retry = if exited {
+                std::time::Instant::now() + worker_restart_backoff(start_failures)
+            } else {
+                std::time::Instant::now()
+            };
         }
         if let Some(session) =
             session.filter(|_| worker.is_none() && std::time::Instant::now() >= retry)
@@ -1096,25 +1287,46 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
             // side-by-side with an independent Sunshine installation on 47984-48010.
             worker = match Worker::start(session) {
                 Ok(started) => {
-                    let _ = thread::Builder::new()
-                        .name("vdd-session-heal".into())
-                        .spawn(owned_vdd_broker::heal_failed_mttvdd_on_startup);
+                    worker_started_at = Some(std::time::Instant::now());
+                    if should_run_worker_recovery(start_failures) {
+                        let _ = thread::Builder::new()
+                            .name("vdd-session-heal".into())
+                            .spawn(owned_vdd_broker::heal_failed_mttvdd_on_startup);
+                    } else {
+                        eprintln!(
+                            "Service: suppressing vdd-session-heal after {start_failures} consecutive fast worker failures"
+                        );
+                    }
                     Some(started)
                 }
                 Err(error) => {
-                    eprintln!("Service: Worker::start(session={session}) failed: {error:#}");
+                    start_failures = start_failures.saturating_add(1);
+                    let delay = worker_restart_backoff(start_failures);
+                    eprintln!(
+                        "Service: Worker::start(session={session}) failed (retrying in {} s): {error:#}",
+                        delay.as_secs()
+                    );
+                    retry = std::time::Instant::now() + delay;
                     None
                 }
             };
-            retry = std::time::Instant::now() + Duration::from_secs(5);
         }
         if let Some(active) = worker.as_mut() {
             active.reap_exited_prelogin_bridge();
             match active.check_prelogin_sign_in() {
                 SignIn::Restart => {
                     worker.take();
+                    worker_started_at = None;
                     tray_session = None;
-                    retry = std::time::Instant::now();
+                    sign_in_restarts = sign_in_restarts.saturating_add(1);
+                    let delay = Duration::from_secs(match sign_in_restarts {
+                        1 => 1,
+                        2 => 3,
+                        3 => 5,
+                        _ => 10,
+                    });
+                    retry = std::time::Instant::now() + delay;
+                    thread::sleep(Duration::from_millis(250));
                     continue;
                 }
                 SignIn::Adopted => tray_session = Some(active.session),
@@ -1256,5 +1468,92 @@ mod tests {
             None
         );
         assert_eq!(select_session(u32::MAX, true, || None), None);
+    }
+
+    #[test]
+    fn prelogin_profile_write_deduplicates_unchanged_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("PiuLink").join("prelogin-profile.txt");
+        let first = "S-1-5-21-1\nC:\\Users\\Alice\\AppData\\Local";
+        let second = "S-1-5-21-2\nC:\\Users\\Bob\\AppData\\Local";
+        assert!(write_prelogin_profile_if_changed(&record, first).unwrap());
+        assert!(!write_prelogin_profile_if_changed(&record, first).unwrap());
+        assert!(write_prelogin_profile_if_changed(&record, second).unwrap());
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), second);
+    }
+
+    #[test]
+    fn prelogin_tray_retry_backs_off_and_stops_at_limit() {
+        let mut retry = PreloginTrayRetry::default();
+        let t0 = std::time::Instant::now();
+        assert!(retry.ready(t0));
+
+        assert_eq!(retry.record_failure(t0), Some(Duration::from_secs(5)));
+        assert!(!retry.ready(t0 + Duration::from_secs(4)));
+        assert!(retry.ready(t0 + Duration::from_secs(5)));
+
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(retry.record_failure(t1), Some(Duration::from_secs(15)));
+        assert!(!retry.ready(t1 + Duration::from_secs(14)));
+        assert!(retry.ready(t1 + Duration::from_secs(15)));
+
+        let t2 = t1 + Duration::from_secs(15);
+        assert_eq!(retry.record_failure(t2), Some(Duration::from_secs(30)));
+        assert!(!retry.ready(t2 + Duration::from_secs(29)));
+        assert!(retry.ready(t2 + Duration::from_secs(30)));
+
+        let t3 = t2 + Duration::from_secs(30);
+        assert_eq!(retry.record_failure(t3), None);
+        assert_eq!(retry.failures, MAX_PRELOGIN_TRAY_RETRIES);
+    }
+
+    #[test]
+    fn worker_restart_backoff_and_recovery_suppression() {
+        assert_eq!(worker_restart_backoff(0), Duration::from_secs(5));
+        assert_eq!(worker_restart_backoff(1), Duration::from_secs(5));
+        assert_eq!(worker_restart_backoff(2), Duration::from_secs(10));
+        assert_eq!(worker_restart_backoff(3), Duration::from_secs(20));
+        assert_eq!(worker_restart_backoff(4), Duration::from_secs(40));
+        assert_eq!(worker_restart_backoff(5), Duration::from_secs(60));
+        assert_eq!(worker_restart_backoff(99), Duration::from_secs(60));
+
+        assert!(should_run_worker_recovery(0));
+        assert!(should_run_worker_recovery(1));
+        assert!(should_run_worker_recovery(2));
+        assert!(!should_run_worker_recovery(3));
+        assert!(!should_run_worker_recovery(4));
+    }
+
+    #[test]
+    fn prelogin_bridge_backoff_circuit_breaker_and_healthy_reset() {
+        let mut state = BridgeRestartState::default();
+        let t0 = std::time::Instant::now();
+
+        assert_eq!(state.record_failure(t0), Some(Duration::from_secs(3)));
+        assert!(!state.should_restart(t0 + Duration::from_secs(2)));
+        assert!(state.should_restart(t0 + Duration::from_secs(3)));
+
+        let t1 = t0 + Duration::from_secs(3);
+        assert_eq!(state.record_failure(t1), Some(Duration::from_secs(6)));
+
+        let t2 = t1 + Duration::from_secs(6);
+        assert_eq!(state.record_failure(t2), Some(Duration::from_secs(15)));
+
+        let t3 = t2 + Duration::from_secs(15);
+        assert_eq!(state.record_failure(t3), Some(Duration::from_secs(30)));
+
+        let t4 = t3 + Duration::from_secs(30);
+        assert_eq!(state.record_failure(t4), None);
+        assert_eq!(state.failures, MAX_PRELOGIN_BRIDGE_FAILURES);
+        assert!(!state.should_restart(t4 + Duration::from_secs(3600)));
+
+        // Surviving past HEALTHY_UPTIME_RESET resets consecutive failure count.
+        let mut healthy_state = BridgeRestartState::default();
+        healthy_state.record_failure(t0);
+        healthy_state.record_failure(t0 + Duration::from_secs(3));
+        healthy_state.mark_started(t0 + Duration::from_secs(10));
+        let later = t0 + Duration::from_secs(10) + HEALTHY_UPTIME_RESET;
+        assert_eq!(healthy_state.record_failure(later), Some(Duration::from_secs(3)));
+        assert_eq!(healthy_state.failures, 1);
     }
 }

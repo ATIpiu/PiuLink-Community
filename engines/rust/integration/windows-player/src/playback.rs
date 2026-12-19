@@ -293,6 +293,8 @@ pub fn play(
                     }
                 })?;
                 let mut consecutive_decode_errors = 0u32;
+                let mut dxgi_recovery = DxgiRecoveryState::default();
+                let mut last_dec_idr: Option<Instant> = None;
                 let mut wait_idr = false;
                 while let Ok(unit) = decode_rx.recv() {
                     if worker_stopped.load(Ordering::Acquire)
@@ -328,25 +330,60 @@ pub fn play(
                             if decoder.is_native_d3d11va()
                                 && is_dxgi_device_lost_hresult(error.code()) =>
                         {
-                            wait_idr = true;
-                            dec_needs_idr.store(true, Ordering::Release);
-                            let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
-                            DecodedFrames::None
+                            consecutive_decode_errors += 1;
+                            let now = Instant::now();
+                            if dxgi_recovery.record_native_device_lost(now)
+                                && consecutive_decode_errors < MAX_CONSECUTIVE_DECODE_ERRORS
+                            {
+                                wait_idr = true;
+                                request_decoder_keyframe(
+                                    &dec_needs_idr,
+                                    &dec_video_tx,
+                                    &mut last_dec_idr,
+                                    now,
+                                );
+                                DecodedFrames::None
+                            } else {
+                                let replacement = recover_mf_d3d11_decoder(
+                                    false,
+                                    &mut dxgi_recovery,
+                                    now,
+                                    || SessionDecoder::open(profile, request, true),
+                                    || SessionDecoder::open(profile, request, false),
+                                )?;
+                                decoder = replacement;
+                                consecutive_decode_errors = 0;
+                                wait_idr = true;
+                                request_decoder_keyframe(
+                                    &dec_needs_idr,
+                                    &dec_video_tx,
+                                    &mut last_dec_idr,
+                                    now,
+                                );
+                                DecodedFrames::None
+                            }
                         }
                         Err(error)
                             if decoder.uses_d3d11()
                                 && is_dxgi_device_lost_hresult(error.code()) =>
                         {
+                            let now = Instant::now();
                             let replacement = recover_mf_d3d11_decoder(
                                 true,
+                                &mut dxgi_recovery,
+                                now,
                                 || SessionDecoder::open(profile, request, true),
                                 || SessionDecoder::open(profile, request, false),
                             )?;
                             decoder = replacement;
                             consecutive_decode_errors = 0;
                             wait_idr = true;
-                            dec_needs_idr.store(true, Ordering::Release);
-                            let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
+                            request_decoder_keyframe(
+                                &dec_needs_idr,
+                                &dec_video_tx,
+                                &mut last_dec_idr,
+                                now,
+                            );
                             DecodedFrames::None
                         }
                         Err(error) => {
@@ -355,22 +392,33 @@ pub fn play(
                                 "decode.error",
                                 &format!("consecutive={consecutive_decode_errors} hresult={:#010x} err={error}", error.code().0 as u32),
                             );
+                            let now = Instant::now();
                             if consecutive_decode_errors < MAX_CONSECUTIVE_DECODE_ERRORS {
                                 wait_idr = true;
-                                dec_needs_idr.store(true, Ordering::Release);
-                                let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
+                                request_decoder_keyframe(
+                                    &dec_needs_idr,
+                                    &dec_video_tx,
+                                    &mut last_dec_idr,
+                                    now,
+                                );
                                 DecodedFrames::None
                             } else if decoder.uses_d3d11() {
                                 let replacement = recover_mf_d3d11_decoder(
                                     false,
+                                    &mut dxgi_recovery,
+                                    now,
                                     || SessionDecoder::open(profile, request, true),
                                     || SessionDecoder::open(profile, request, false),
                                 )?;
                                 decoder = replacement;
                                 consecutive_decode_errors = 0;
                                 wait_idr = true;
-                                dec_needs_idr.store(true, Ordering::Release);
-                                let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
+                                request_decoder_keyframe(
+                                    &dec_needs_idr,
+                                    &dec_video_tx,
+                                    &mut last_dec_idr,
+                                    now,
+                                );
                                 DecodedFrames::None
                             } else {
                                 return Err(io::Error::new(
@@ -995,19 +1043,73 @@ fn is_video_timed_out(last_ms: u64, elapsed: Duration) -> bool {
 }
 
 const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 8;
+const MAX_DXGI_HW_REBUILDS: u32 = 3;
+const DXGI_HW_REBUILD_COOLDOWN: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+struct DxgiRecoveryState {
+    hw_rebuilds: u32,
+    last_hw_rebuild: Option<Instant>,
+    software_latched: bool,
+}
+
+impl DxgiRecoveryState {
+    fn can_attempt_hw_rebuild(&self, now: Instant) -> bool {
+        if self.software_latched || self.hw_rebuilds >= MAX_DXGI_HW_REBUILDS {
+            return false;
+        }
+        if let Some(last) = self.last_hw_rebuild {
+            if now.saturating_duration_since(last) < DXGI_HW_REBUILD_COOLDOWN {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn record_native_device_lost(&mut self, now: Instant) -> bool {
+        if !self.can_attempt_hw_rebuild(now) {
+            self.software_latched = true;
+            return false;
+        }
+        self.hw_rebuilds += 1;
+        self.last_hw_rebuild = Some(now);
+        true
+    }
+}
+
+fn request_decoder_keyframe(
+    dec_needs_idr: &AtomicBool,
+    dec_video_tx: &mpsc::Sender<VideoEvent>,
+    last_idr: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    dec_needs_idr.store(true, Ordering::Release);
+    let allowed = match *last_idr {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= IDR_DEBOUNCE,
+    };
+    if allowed {
+        *last_idr = Some(now);
+        let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
+    }
+    allowed
+}
 
 fn recover_mf_d3d11_decoder<D, E: std::fmt::Display>(
     device_lost: bool,
+    state: &mut DxgiRecoveryState,
+    now: Instant,
     open_hw: impl FnOnce() -> Result<D, E>,
     open_sw: impl FnOnce() -> Result<D, E>,
 ) -> io::Result<D> {
-    if device_lost {
+    if device_lost && state.can_attempt_hw_rebuild(now) {
+        state.hw_rebuilds += 1;
+        state.last_hw_rebuild = Some(now);
         if let Ok(hw) = open_hw() {
             return Ok(hw);
         }
-        return open_sw()
-            .map_err(|err| io::Error::new(io::ErrorKind::ConnectionReset, err.to_string()));
     }
+    state.software_latched = true;
     open_sw().map_err(|err| io::Error::new(io::ErrorKind::ConnectionReset, err.to_string()))
 }
 
@@ -1297,9 +1399,13 @@ mod tests {
 
     #[test]
     fn mf_d3d11_device_lost_retries_hardware_before_software_and_marks_unrecoverable_retryable() {
+        let t0 = Instant::now();
+        let mut state = DxgiRecoveryState::default();
         let mut sw_called = false;
         let recovered = recover_mf_d3d11_decoder(
             true,
+            &mut state,
+            t0,
             || Ok::<_, &str>("hw-rebuilt"),
             || {
                 sw_called = true;
@@ -1309,25 +1415,38 @@ mod tests {
         .unwrap();
         assert_eq!(recovered, "hw-rebuilt");
         assert!(!sw_called);
+        assert_eq!(state.hw_rebuilds, 1);
+        assert!(!state.software_latched);
 
+        let mut fallback_state = DxgiRecoveryState::default();
         let fallback = recover_mf_d3d11_decoder(
             true,
+            &mut fallback_state,
+            t0,
             || Err::<&str, _>("adapter still resetting"),
             || Ok("sw-fallback"),
         )
         .unwrap();
         assert_eq!(fallback, "sw-fallback");
+        assert!(fallback_state.software_latched);
 
+        let mut unrecoverable_state = DxgiRecoveryState::default();
         let unrecoverable = recover_mf_d3d11_decoder(
             true,
+            &mut unrecoverable_state,
+            t0,
             || Err::<&str, _>("hw unavailable"),
             || Err("no software HEVC MFT"),
         )
         .unwrap_err();
         assert_eq!(unrecoverable.kind(), io::ErrorKind::ConnectionReset);
+        assert!(unrecoverable_state.software_latched);
 
+        let mut non_device_lost_state = DxgiRecoveryState::default();
         let non_device_lost_unrecoverable = recover_mf_d3d11_decoder(
             false,
+            &mut non_device_lost_state,
+            t0,
             || Ok::<&str, _>("unused"),
             || Err("no software HEVC MFT"),
         )
@@ -1336,6 +1455,128 @@ mod tests {
             non_device_lost_unrecoverable.kind(),
             io::ErrorKind::ConnectionReset
         );
+        assert!(non_device_lost_state.software_latched);
+    }
+
+    #[test]
+    fn dxgi_device_lost_enforces_rebuild_limit_cooldown_and_latches_software_fallback() {
+        let t0 = Instant::now();
+        let mut state = DxgiRecoveryState::default();
+
+        // Allow up to MAX_DXGI_HW_REBUILDS (3) hardware rebuilds separated by cooldown.
+        for i in 0..MAX_DXGI_HW_REBUILDS {
+            let now = t0 + DXGI_HW_REBUILD_COOLDOWN * i;
+            let mut sw_called = false;
+            let res = recover_mf_d3d11_decoder(
+                true,
+                &mut state,
+                now,
+                || Ok::<_, &str>("hw"),
+                || {
+                    sw_called = true;
+                    Ok("sw")
+                },
+            )
+            .unwrap();
+            assert_eq!(res, "hw");
+            assert!(!sw_called);
+        }
+        assert_eq!(state.hw_rebuilds, MAX_DXGI_HW_REBUILDS);
+        assert!(!state.software_latched);
+
+        // 4th device-lost exceeds cap -> skips open_hw and latches software fallback.
+        let mut hw_called = false;
+        let downgraded = recover_mf_d3d11_decoder(
+            true,
+            &mut state,
+            t0 + DXGI_HW_REBUILD_COOLDOWN * 10,
+            || {
+                hw_called = true;
+                Ok::<_, &str>("hw")
+            },
+            || Ok("sw-latched"),
+        )
+        .unwrap();
+        assert!(!hw_called);
+        assert_eq!(downgraded, "sw-latched");
+        assert!(state.software_latched);
+
+        // Second failure within cooldown latches software immediately without calling open_hw.
+        let mut cooldown_state = DxgiRecoveryState::default();
+        assert_eq!(
+            recover_mf_d3d11_decoder(
+                true,
+                &mut cooldown_state,
+                t0,
+                || Ok::<_, &str>("hw-1"),
+                || Ok("sw"),
+            )
+            .unwrap(),
+            "hw-1"
+        );
+        let mut hw_called_during_cooldown = false;
+        let res = recover_mf_d3d11_decoder(
+            true,
+            &mut cooldown_state,
+            t0 + Duration::from_millis(500),
+            || {
+                hw_called_during_cooldown = true;
+                Ok::<_, &str>("hw-2")
+            },
+            || Err("no software decoder"),
+        )
+        .unwrap_err();
+        assert!(!hw_called_during_cooldown);
+        assert_eq!(res.kind(), io::ErrorKind::ConnectionReset);
+        assert!(cooldown_state.software_latched);
+
+        // Native D3D11VA path also honors cooldown and rebuild cap.
+        let mut native_state = DxgiRecoveryState::default();
+        assert!(native_state.record_native_device_lost(t0));
+        assert!(!native_state.record_native_device_lost(t0 + Duration::from_millis(100)));
+        assert!(native_state.software_latched);
+        assert!(!native_state.record_native_device_lost(t0 + DXGI_HW_REBUILD_COOLDOWN * 5));
+    }
+
+    #[test]
+    fn decoder_keyframe_requests_are_throttled_by_idr_debounce() {
+        let dec_needs_idr = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let mut last_idr = None;
+        let t0 = Instant::now();
+
+        assert!(request_decoder_keyframe(&dec_needs_idr, &tx, &mut last_idr, t0));
+        assert!(dec_needs_idr.load(Ordering::Acquire));
+
+        // Burst within IDR_DEBOUNCE must not emit additional NeedKeyframe events.
+        assert!(!request_decoder_keyframe(
+            &dec_needs_idr,
+            &tx,
+            &mut last_idr,
+            t0 + Duration::from_millis(10),
+        ));
+        assert!(!request_decoder_keyframe(
+            &dec_needs_idr,
+            &tx,
+            &mut last_idr,
+            t0 + IDR_DEBOUNCE - Duration::from_millis(1),
+        ));
+
+        // Once IDR_DEBOUNCE elapses, the next request is allowed.
+        assert!(request_decoder_keyframe(
+            &dec_needs_idr,
+            &tx,
+            &mut last_idr,
+            t0 + IDR_DEBOUNCE,
+        ));
+
+        let mut count = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, VideoEvent::NeedKeyframe) {
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2);
     }
 
     #[test]

@@ -6,7 +6,6 @@ use crate::net_iface::is_global_ipv6;
 use crate::SocketBinder;
 use rand::RngCore;
 use std::{
-    io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::Arc,
     time::Duration,
@@ -182,10 +181,6 @@ impl ResilientUdpSocket {
     }
 }
 
-fn is_transient_udp_recv_error(err: &io::Error) -> bool {
-    crate::net_iface::is_transient_udp_recv_error(err)
-}
-
 #[async_trait::async_trait]
 impl Conn for ResilientUdpSocket {
     async fn connect(&self, addr: SocketAddr) -> webrtc_util::Result<()> {
@@ -196,8 +191,14 @@ impl Conn for ResilientUdpSocket {
         loop {
             match self.0.recv(buf).await {
                 Ok(n) => return Ok(n),
-                Err(err) if is_transient_udp_recv_error(&err) => continue,
-                Err(err) => return Err(err.into()),
+                Err(err) => match crate::net_iface::classify_udp_recv_error(&err) {
+                    crate::net_iface::UdpRecvErrorClass::Transient => continue,
+                    crate::net_iface::UdpRecvErrorClass::NetworkDown => {
+                        tokio::time::sleep(crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF).await;
+                        continue;
+                    }
+                    crate::net_iface::UdpRecvErrorClass::Fatal => return Err(err.into()),
+                },
             }
         }
     }
@@ -206,8 +207,14 @@ impl Conn for ResilientUdpSocket {
         loop {
             match self.0.recv_from(buf).await {
                 Ok(pair) => return Ok(pair),
-                Err(err) if is_transient_udp_recv_error(&err) => continue,
-                Err(err) => return Err(err.into()),
+                Err(err) => match crate::net_iface::classify_udp_recv_error(&err) {
+                    crate::net_iface::UdpRecvErrorClass::Transient => continue,
+                    crate::net_iface::UdpRecvErrorClass::NetworkDown => {
+                        tokio::time::sleep(crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF).await;
+                        continue;
+                    }
+                    crate::net_iface::UdpRecvErrorClass::Fatal => return Err(err.into()),
+                },
             }
         }
     }
@@ -415,8 +422,18 @@ pub(super) async fn probe_stun_ipv4_with_delays(
                         return Some(mapped);
                     }
                 }
-                Ok(Err(ref err)) if is_transient_udp_recv_error(err) => continue,
-                Ok(Err(_)) | Err(_) => break,
+                Ok(Err(ref err)) => match crate::net_iface::classify_udp_recv_error(err) {
+                    crate::net_iface::UdpRecvErrorClass::Transient => continue,
+                    crate::net_iface::UdpRecvErrorClass::NetworkDown => {
+                        tokio::time::sleep(
+                            crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF.min(remaining),
+                        )
+                        .await;
+                        continue;
+                    }
+                    crate::net_iface::UdpRecvErrorClass::Fatal => break,
+                },
+                Err(_) => break,
             }
         }
     }

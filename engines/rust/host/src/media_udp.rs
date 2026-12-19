@@ -58,6 +58,84 @@ struct Channel {
 }
 
 const MEDIA_UDP_SOCKET_BUFFER_BYTES: usize = 4 << 20;
+const MEDIA_UDP_NETWORK_DOWN_BACKOFF: Duration = Duration::from_millis(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpRecvErrorClass {
+    Transient,
+    NetworkDown,
+    Fatal,
+}
+
+fn is_network_down_udp_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        ErrorKind::NetworkDown
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+            | ErrorKind::AddrNotAvailable
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        error.raw_os_error(),
+        Some(10049 | 10050 | 10051 | 10052 | 10065)
+    ) {
+        return true;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::ENETDOWN
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::EHOSTUNREACH
+                | libc::EADDRNOTAVAIL
+        )
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(error.raw_os_error(), Some(49 | 50 | 51 | 64 | 65)) {
+        return true;
+    }
+    false
+}
+
+fn classify_udp_recv_error(error: &io::Error) -> UdpRecvErrorClass {
+    if is_network_down_udp_error(error) {
+        return UdpRecvErrorClass::NetworkDown;
+    }
+    if matches!(
+        error.kind(),
+        ErrorKind::TimedOut
+            | ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionAborted
+    ) {
+        return UdpRecvErrorClass::Transient;
+    }
+    #[cfg(windows)]
+    if matches!(
+        error.raw_os_error(),
+        Some(996 | 997 | 10035 | 10036 | 10037 | 10040 | 10053 | 10054 | 10055 | 10061)
+    ) {
+        return UdpRecvErrorClass::Transient;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if matches!(error.raw_os_error(), Some(libc::ENOBUFS | libc::EMSGSIZE)) {
+        return UdpRecvErrorClass::Transient;
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(error.raw_os_error(), Some(40 | 55)) {
+        return UdpRecvErrorClass::Transient;
+    }
+    UdpRecvErrorClass::Fatal
+}
 
 fn bind_media_socket(address: SocketAddr) -> io::Result<UdpSocket> {
     let socket = socket2::Socket::new(
@@ -101,43 +179,16 @@ impl Channel {
                             Err(error) if nonblocking && error.kind() == ErrorKind::WouldBlock => {
                                 thread::sleep(Duration::from_millis(2));
                             }
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    ErrorKind::TimedOut
-                                        | ErrorKind::WouldBlock
-                                        | ErrorKind::Interrupted
-                                        | ErrorKind::ConnectionReset
-                                        | ErrorKind::ConnectionRefused
-                                        | ErrorKind::ConnectionAborted
-                                        | ErrorKind::NetworkDown
-                                        | ErrorKind::NetworkUnreachable
-                                        | ErrorKind::HostUnreachable
-                                ) || matches!(
-                                    error.raw_os_error(),
-                                    Some(
-                                        996 | 997
-                                            | 10035
-                                            | 10036
-                                            | 10037
-                                            | 10040
-                                            | 10050
-                                            | 10051
-                                            | 10052
-                                            | 10053
-                                            | 10054
-                                            | 10055
-                                            | 10061
-                                            | 10065
-                                    )
-                                ) =>
-                            {
-                                ()
-                            }
-                            Err(error) => {
-                                eprintln!("Media UDP receive failed: {error}");
-                                break;
-                            }
+                            Err(error) => match classify_udp_recv_error(&error) {
+                                UdpRecvErrorClass::Transient => {}
+                                UdpRecvErrorClass::NetworkDown => {
+                                    thread::sleep(MEDIA_UDP_NETWORK_DOWN_BACKOFF);
+                                }
+                                UdpRecvErrorClass::Fatal => {
+                                    eprintln!("Media UDP receive failed: {error}");
+                                    break;
+                                }
+                            },
                         }
                     }
                     let mut routes = routes.lock().unwrap();
@@ -373,6 +424,95 @@ mod tests {
             .expect("subscribe must release ports lock while retrying so Endpoint::drop can finish");
         dropper.join().unwrap();
         assert_eq!(rebound.socket().local_addr().unwrap(), fixed);
+    }
+
+    #[test]
+    fn classifies_transient_vs_network_down_udp_recv_errors() {
+        for kind in [
+            ErrorKind::WouldBlock,
+            ErrorKind::Interrupted,
+            ErrorKind::TimedOut,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionAborted,
+        ] {
+            assert_eq!(
+                classify_udp_recv_error(&io::Error::from(kind)),
+                UdpRecvErrorClass::Transient,
+                "{kind:?} should be Transient"
+            );
+        }
+        for kind in [
+            ErrorKind::NetworkDown,
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::HostUnreachable,
+            ErrorKind::AddrNotAvailable,
+        ] {
+            assert_eq!(
+                classify_udp_recv_error(&io::Error::from(kind)),
+                UdpRecvErrorClass::NetworkDown,
+                "{kind:?} should be NetworkDown"
+            );
+        }
+        assert_eq!(
+            classify_udp_recv_error(&io::Error::from(ErrorKind::PermissionDenied)),
+            UdpRecvErrorClass::Fatal
+        );
+        #[cfg(windows)]
+        {
+            for code in [10049, 10050, 10051, 10052, 10065] {
+                assert_eq!(
+                    classify_udp_recv_error(&io::Error::from_raw_os_error(code)),
+                    UdpRecvErrorClass::NetworkDown,
+                    "WSA {code} should be NetworkDown"
+                );
+            }
+            for code in [996, 997, 10035, 10036, 10037, 10040, 10053, 10054, 10055, 10061] {
+                assert_eq!(
+                    classify_udp_recv_error(&io::Error::from_raw_os_error(code)),
+                    UdpRecvErrorClass::Transient,
+                    "WSA {code} should be Transient"
+                );
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            for code in [
+                libc::ENETDOWN,
+                libc::ENETUNREACH,
+                libc::EHOSTDOWN,
+                libc::EHOSTUNREACH,
+                libc::EADDRNOTAVAIL,
+            ] {
+                assert_eq!(
+                    classify_udp_recv_error(&io::Error::from_raw_os_error(code)),
+                    UdpRecvErrorClass::NetworkDown,
+                    "errno {code} should be NetworkDown"
+                );
+            }
+            for code in [libc::ENOBUFS, libc::EMSGSIZE] {
+                assert_eq!(
+                    classify_udp_recv_error(&io::Error::from_raw_os_error(code)),
+                    UdpRecvErrorClass::Transient,
+                    "errno {code} should be Transient"
+                );
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for code in [49, 50, 51, 64, 65] {
+                assert_eq!(
+                    classify_udp_recv_error(&io::Error::from_raw_os_error(code)),
+                    UdpRecvErrorClass::NetworkDown
+                );
+            }
+            for code in [40, 55] {
+                assert_eq!(
+                    classify_udp_recv_error(&io::Error::from_raw_os_error(code)),
+                    UdpRecvErrorClass::Transient
+                );
+            }
+        }
     }
 }
 

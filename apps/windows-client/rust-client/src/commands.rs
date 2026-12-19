@@ -3,8 +3,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 use zeroize::Zeroize;
 
@@ -354,7 +355,7 @@ impl Backend {
                         }
                         resolve()
                     },
-                    |route, is_reconnect, reconnect_to, connected| {
+                    |route, is_reconnect, reconnect_to, connected_at| {
                         crate::stream::run(
                             crate::stream::StreamRequest {
                                 address: &route.address,
@@ -383,7 +384,9 @@ impl Backend {
                                     .and_then(crate::stream::RecoveryPeer::app_id),
                                 on_progress: &|message| status(message.into()),
                                 on_frame: &|app, host| {
-                                    connected.store(true, Ordering::Release);
+                                    if let Ok(mut guard) = connected_at.lock() {
+                                        guard.get_or_insert_with(Instant::now);
+                                    }
                                     if let Some(profile) = profile_id {
                                         if let Ok(device) = devices::record_activity(
                                             profile,
@@ -408,18 +411,49 @@ impl Backend {
 }
 
 const RECONNECT_DELAYS_SECS: [u64; 5] = [2, 4, 8, 12, 16];
+const MIN_STABLE_CONNECT_DURATION: Duration = Duration::from_secs(15);
+
+fn should_reset_reconnect_attempt(connected_at: Option<Instant>, now: Instant) -> bool {
+    connected_at
+        .is_some_and(|since| now.saturating_duration_since(since) >= MIN_STABLE_CONNECT_DURATION)
+}
 
 fn run_stream_with_reconnect<R>(
     cancelled: &AtomicBool,
     offer_history: bool,
     status: &impl Fn(String),
-    mut wait_delay: impl FnMut(&AtomicBool, std::time::Duration) -> Result<(), String>,
+    wait_delay: impl FnMut(&AtomicBool, Duration) -> Result<(), String>,
+    resolve: impl FnMut(bool) -> Result<R, String>,
+    run_once: impl FnMut(
+        R,
+        bool,
+        Option<&crate::stream::RecoveryPeer>,
+        &Mutex<Option<Instant>>,
+    ) -> Result<Reply, String>,
+) -> Result<Reply, String> {
+    run_stream_with_reconnect_with_clock(
+        cancelled,
+        offer_history,
+        status,
+        Instant::now,
+        wait_delay,
+        resolve,
+        run_once,
+    )
+}
+
+fn run_stream_with_reconnect_with_clock<R>(
+    cancelled: &AtomicBool,
+    offer_history: bool,
+    status: &impl Fn(String),
+    mut now: impl FnMut() -> Instant,
+    mut wait_delay: impl FnMut(&AtomicBool, Duration) -> Result<(), String>,
     mut resolve: impl FnMut(bool) -> Result<R, String>,
     mut run_once: impl FnMut(
         R,
         bool,
         Option<&crate::stream::RecoveryPeer>,
-        &AtomicBool,
+        &Mutex<Option<Instant>>,
     ) -> Result<Reply, String>,
 ) -> Result<Reply, String> {
     let mut reconnect_to: Option<crate::stream::RecoveryPeer> = None;
@@ -439,7 +473,7 @@ fn run_stream_with_reconnect<R>(
         let total = RECONNECT_DELAYS_SECS.len();
         if let Some(delay) = delay {
             status(format!("连接中断，{delay} 秒后重新连接（{attempt}/{total}）…"));
-            if wait_delay(cancelled, std::time::Duration::from_secs(delay)).is_err() {
+            if wait_delay(cancelled, Duration::from_secs(delay)).is_err() {
                 return Ok(Reply::Cancelled);
             }
         }
@@ -458,12 +492,13 @@ fn run_stream_with_reconnect<R>(
         if delay.is_some() {
             status(format!("正在重新连接远端桌面（{attempt}/{total}）…"));
         }
-        let connected = AtomicBool::new(false);
-        let result = run_once(route, delay.is_some(), reconnect_to.as_ref(), &connected);
+        let connected_at = Mutex::new(None::<Instant>);
+        let result = run_once(route, delay.is_some(), reconnect_to.as_ref(), &connected_at);
         match result {
             Ok(Reply::StreamInterrupted(peer)) => {
                 reconnect_to = Some(peer);
-                if connected.load(Ordering::Acquire) {
+                let connected_since = connected_at.lock().ok().and_then(|guard| *guard);
+                if should_reset_reconnect_attempt(connected_since, now()) {
                     attempt = 1;
                 } else {
                     attempt += 1;
@@ -520,12 +555,12 @@ mod tests {
                 Ok(())
             },
             |_| Ok(()),
-            |(), is_reconnect, _, connected| {
+            |(), is_reconnect, _, connected_at| {
                 step += 1;
                 match step {
                     1 => {
                         assert!(!is_reconnect);
-                        connected.store(true, Ordering::Release);
+                        *connected_at.lock().unwrap() = Some(Instant::now());
                         Ok(Reply::StreamInterrupted(
                             crate::stream::RecoveryPeer::for_window_test(),
                         ))
@@ -548,7 +583,7 @@ mod tests {
                     }
                     6 => {
                         assert!(is_reconnect);
-                        connected.store(true, Ordering::Release);
+                        *connected_at.lock().unwrap() = Some(Instant::now());
                         Ok(Reply::StreamClosed)
                     }
                     _ => panic!("unexpected extra attempt"),
@@ -564,29 +599,34 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let mut delays = Vec::new();
         let mut step = 0usize;
-        let result = run_stream_with_reconnect(
+        let clock = std::cell::Cell::new(Instant::now());
+        let result = run_stream_with_reconnect_with_clock(
             &cancelled,
             false,
             &|_| {},
+            || clock.get(),
             |_, duration| {
                 delays.push(duration.as_secs());
+                clock.set(clock.get() + duration);
                 Ok(())
             },
             |_| Ok(()),
-            |(), _, _, connected| {
+            |(), _, _, connected_at| {
                 step += 1;
                 match step {
-                    // Initial stream connects, then drops.
+                    // Initial stream connects stably (>= 15s), then drops.
                     1 => {
-                        connected.store(true, Ordering::Release);
+                        *connected_at.lock().unwrap() = Some(clock.get());
+                        clock.set(clock.get() + MIN_STABLE_CONNECT_DURATION);
                         Ok(Reply::StreamInterrupted(
                             crate::stream::RecoveryPeer::for_window_test(),
                         ))
                     }
-                    // Attempt 1 (2s) fails transiently; attempt 2 (4s) connects and later drops.
+                    // Attempt 1 (2s) fails transiently; attempt 2 (4s) connects stably (>= 15s) and later drops.
                     2 => Err("transient launch failure".into()),
                     3 => {
-                        connected.store(true, Ordering::Release);
+                        *connected_at.lock().unwrap() = Some(clock.get());
+                        clock.set(clock.get() + MIN_STABLE_CONNECT_DURATION);
                         Ok(Reply::StreamInterrupted(
                             crate::stream::RecoveryPeer::for_window_test(),
                         ))
@@ -595,7 +635,7 @@ mod tests {
                     4 => Err("transient failure after reset #1".into()),
                     5 => Err("transient failure after reset #2".into()),
                     6 => {
-                        connected.store(true, Ordering::Release);
+                        *connected_at.lock().unwrap() = Some(clock.get());
                         Ok(Reply::StreamClosed)
                     }
                     _ => panic!("unexpected extra attempt"),
@@ -604,6 +644,38 @@ mod tests {
         );
         assert!(matches!(result, Ok(Reply::StreamClosed)));
         assert_eq!(delays, vec![2, 4, 2, 4, 8]);
+    }
+
+    #[test]
+    fn auto_reconnect_does_not_reset_budget_when_session_drops_before_stable_duration() {
+        let cancelled = AtomicBool::new(false);
+        let mut delays = Vec::new();
+        let mut step = 0usize;
+        let clock = std::cell::Cell::new(Instant::now());
+        let result = run_stream_with_reconnect_with_clock(
+            &cancelled,
+            false,
+            &|_| {},
+            || clock.get(),
+            |_, duration| {
+                delays.push(duration.as_secs());
+                clock.set(clock.get() + duration);
+                Ok(())
+            },
+            |_| Ok(()),
+            |(), _, _, connected_at| {
+                step += 1;
+                // Every attempt receives a first frame but drops after only 5s (< 15s stable threshold).
+                *connected_at.lock().unwrap() = Some(clock.get());
+                clock.set(clock.get() + Duration::from_secs(5));
+                Ok(Reply::StreamInterrupted(
+                    crate::stream::RecoveryPeer::for_window_test(),
+                ))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(step, 6);
+        assert_eq!(delays, vec![2, 4, 8, 12, 16]);
     }
 
     #[test]

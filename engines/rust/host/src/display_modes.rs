@@ -8,6 +8,8 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use std::{
+    io,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex, Weak,
@@ -40,6 +42,7 @@ struct State {
 
 struct PendingRetry {
     deadline: Instant,
+    attempts: u32,
     retry: ModeRetry,
     hdr: Option<HdrLease>,
     mode: Option<ModeLease>,
@@ -53,6 +56,7 @@ impl PendingRetry {
         });
         Self {
             deadline: Instant::now(),
+            attempts: 0,
             retry: ModeRetry::default(),
             hdr,
             mode,
@@ -62,6 +66,70 @@ impl PendingRetry {
 }
 
 const MAX_APPLY_ATTEMPTS: u32 = 3;
+const MAX_RESTORE_ATTEMPTS: u32 = 5;
+
+fn restore_backoff(attempts: u32) -> Duration {
+    match attempts {
+        0 | 1 => RETRY_INTERVAL,
+        2 => Duration::from_secs(10),
+        3 => Duration::from_secs(20),
+        4 => Duration::from_secs(40),
+        _ => Duration::from_secs(60),
+    }
+}
+
+fn is_corrupt_journal_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<serde_json::Error>() || cause.is::<uuid::Error>())
+        || {
+            let text = format!("{error:#}");
+            text.contains("unsupported HDR recovery schema")
+                || text.contains("invalid HDR recovery generation")
+                || text.contains("invalid HDR recovery target")
+                || text.contains("invalid display recovery entry")
+        }
+}
+
+fn archive_faulted_journal_in(dir: &Path, file_name: &str, prefix: &str) {
+    let path = dir.join(file_name);
+    if !path.is_file() {
+        return;
+    }
+    match crate::display_persistence::archive_superseded(
+        &path,
+        prefix,
+        crate::display_persistence::MAX_SUPERSEDED_FILES,
+    ) {
+        Ok(()) => eprintln!(
+            "Display recovery archived faulted journal {} with prefix {prefix}",
+            path.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!(
+            "Display recovery failed to archive faulted journal {}: {error}",
+            path.display()
+        ),
+    }
+}
+
+fn archive_faulted_journals_in_dirs(recovery_dir: Option<&Path>, legacy_dir: Option<&Path>) {
+    if let Some(dir) = recovery_dir {
+        archive_faulted_journal_in(dir, "hdr.json", "hdr-fault-");
+        archive_faulted_journal_in(dir, "mode.json", "mode-fault-");
+        archive_faulted_journal_in(dir, "topology.json", "topology-fault-");
+    }
+    if let Some(dir) = legacy_dir {
+        archive_faulted_journal_in(dir, "mode.json", "mode-fault-");
+        archive_faulted_journal_in(dir, "topology.json", "topology-fault-");
+    }
+}
+
+fn archive_faulted_journals() {
+    let recovery = crate::display_persistence::recovery_dir().ok();
+    let legacy = crate::display_persistence::legacy_recovery_dir().ok();
+    archive_faulted_journals_in_dirs(recovery.as_deref(), legacy.as_deref());
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct Target {
@@ -281,11 +349,7 @@ impl DisplayModes {
         let _ops = self.0.ops.lock().unwrap();
         if let Err(error) = recover_pending() {
             eprintln!("Display restoration pending on start: {error:#}");
-            let mut state = self.0.state.lock().unwrap();
-            let mut retry = PendingRetry::from_applied(None);
-            retry.deadline = Instant::now() + RETRY_INTERVAL;
-            state.retry = Some(retry);
-            self.0.start_worker(&mut state);
+            self.0.schedule_retry(PendingRetry::from_applied(None), Some(&error), true);
         }
     }
 
@@ -468,6 +532,16 @@ pub(crate) fn recover_pending() -> Result<()> {
     TopologyLease::recover_pending()
 }
 
+fn recover_pending_with_retry(mode_retry: &mut ModeRetry) -> Result<bool> {
+    HdrLease::recover_pending()?;
+    let mut mode = None;
+    if !mode_retry.attempt(&mut mode)? {
+        return Ok(false);
+    }
+    TopologyLease::recover_pending()?;
+    Ok(true)
+}
+
 fn restore_once(applied: Applied) {
     let mut retry = PendingRetry::from_applied(Some(applied));
     if let Err(error) = Reversion::attempt(&mut retry) {
@@ -643,22 +717,76 @@ impl Reversion {
         Ok(true)
     }
 
+    fn schedule_retry(
+        self: &Arc<Self>,
+        retry: PendingRetry,
+        error: Option<&anyhow::Error>,
+        start_worker: bool,
+    ) {
+        self.schedule_retry_with(retry, error, start_worker, archive_faulted_journals);
+    }
+
+    fn schedule_retry_with(
+        self: &Arc<Self>,
+        mut retry: PendingRetry,
+        error: Option<&anyhow::Error>,
+        start_worker: bool,
+        archive_journals: impl FnOnce(),
+    ) {
+        let corrupt = error.is_some_and(is_corrupt_journal_error);
+        retry.attempts = retry.attempts.saturating_add(1);
+        if corrupt || retry.attempts >= MAX_RESTORE_ATTEMPTS {
+            if corrupt {
+                if let Some(error) = error {
+                    eprintln!(
+                        "Display restoration encountered a corrupt journal; archiving residual journals and clearing pending retry: {error:#}"
+                    );
+                }
+            } else if let Some(error) = error {
+                eprintln!(
+                    "Display restoration exhausted after {} attempts; archiving residual journals and clearing pending retry so future sessions are not blocked: {error:#}",
+                    retry.attempts
+                );
+            } else {
+                eprintln!(
+                    "Display restoration exhausted after {} attempts; archiving residual journals and clearing pending retry so future sessions are not blocked",
+                    retry.attempts
+                );
+            }
+            // Drop held leases before archiving so exclusive recovery locks are released first.
+            drop(retry);
+            archive_journals();
+            let mut state = self.state.lock().unwrap();
+            state.retry = None;
+            return;
+        }
+        let delay = restore_backoff(retry.attempts);
+        if let Some(error) = error {
+            eprintln!(
+                "Display restoration pending (attempt {}/{MAX_RESTORE_ATTEMPTS}, retrying in {} s): {error:#}",
+                retry.attempts,
+                delay.as_secs()
+            );
+        }
+        retry.deadline = Instant::now() + delay;
+        let mut state = self.state.lock().unwrap();
+        if !state.closed {
+            state.retry = Some(retry);
+            if start_worker {
+                self.start_worker(&mut state);
+            }
+        }
+    }
+
     fn restore_locked(self: &Arc<Self>, applied: Option<Applied>) {
         let mut retry = PendingRetry::from_applied(applied);
         match Self::attempt(&mut retry) {
             Ok(true) => {}
             Ok(false) => {
-                retry.deadline = Instant::now() + RETRY_INTERVAL;
-                let mut state = self.state.lock().unwrap();
-                state.retry = Some(retry);
-                self.start_worker(&mut state);
+                self.schedule_retry(retry, None, true);
             }
             Err(error) => {
-                eprintln!("Display restoration pending: {error:#}");
-                retry.deadline = Instant::now() + RETRY_INTERVAL;
-                let mut state = self.state.lock().unwrap();
-                state.retry = Some(retry);
-                self.start_worker(&mut state);
+                self.schedule_retry(retry, Some(&error), true);
             }
         }
     }
@@ -710,26 +838,17 @@ impl Reversion {
                         && retry.mode.is_none()
                         && retry.topology.is_none()
                     {
-                        recover_pending().map(|()| true)
+                        recover_pending_with_retry(&mut retry.retry)
                     } else {
                         Self::attempt(&mut retry)
                     };
                     match pending_result {
                         Ok(true) => {}
                         Ok(false) => {
-                            retry.deadline = Instant::now() + RETRY_INTERVAL;
-                            let mut state = self.state.lock().unwrap();
-                            if !state.closed {
-                                state.retry = Some(retry);
-                            }
+                            self.schedule_retry(retry, None, false);
                         }
                         Err(error) => {
-                            eprintln!("Display restoration pending: {error:#}");
-                            retry.deadline = Instant::now() + RETRY_INTERVAL;
-                            let mut state = self.state.lock().unwrap();
-                            if !state.closed {
-                                state.retry = Some(retry);
-                            }
+                            self.schedule_retry(retry, Some(&error), false);
                         }
                     }
                 }
@@ -854,5 +973,83 @@ mod tests {
         assert!(has_live_receiver(&stops));
         second.request();
         assert!(!has_live_receiver(&stops));
+    }
+
+    #[test]
+    fn restore_retry_backs_off_archives_faulted_journals_and_clears_after_max_attempts() {
+        assert_eq!(restore_backoff(1), Duration::from_secs(5));
+        assert_eq!(restore_backoff(2), Duration::from_secs(10));
+        assert_eq!(restore_backoff(3), Duration::from_secs(20));
+        assert_eq!(restore_backoff(4), Duration::from_secs(40));
+        assert_eq!(restore_backoff(5), Duration::from_secs(60));
+
+        let recovery_dir = tempfile::tempdir().unwrap();
+        let legacy_dir = tempfile::tempdir().unwrap();
+        std::fs::write(recovery_dir.path().join("hdr.json"), b"{}").unwrap();
+        std::fs::write(recovery_dir.path().join("mode.json"), b"{}").unwrap();
+        std::fs::write(recovery_dir.path().join("topology.json"), b"{}").unwrap();
+        std::fs::write(legacy_dir.path().join("mode.json"), b"{}").unwrap();
+
+        let reversion = Arc::new(Reversion::default());
+        let mut retry = PendingRetry::from_applied(None);
+        for expected in 1..MAX_RESTORE_ATTEMPTS {
+            reversion.schedule_retry_with(retry, None, false, || {
+                archive_faulted_journals_in_dirs(Some(recovery_dir.path()), Some(legacy_dir.path()));
+            });
+            retry = reversion.state.lock().unwrap().retry.take().expect("retry retained");
+            assert_eq!(retry.attempts, expected);
+            assert!(recovery_dir.path().join("hdr.json").exists());
+        }
+        reversion.schedule_retry_with(retry, None, false, || {
+            archive_faulted_journals_in_dirs(Some(recovery_dir.path()), Some(legacy_dir.path()));
+        });
+        assert!(reversion.state.lock().unwrap().retry.is_none());
+        assert!(!recovery_dir.path().join("hdr.json").exists());
+        assert!(!recovery_dir.path().join("mode.json").exists());
+        assert!(!recovery_dir.path().join("topology.json").exists());
+        assert!(!legacy_dir.path().join("mode.json").exists());
+
+        let archived: Vec<String> = std::fs::read_dir(recovery_dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        assert!(archived.iter().any(|name| name.starts_with("hdr-fault-") && name.ends_with(".json")));
+        assert!(archived.iter().any(|name| name.starts_with("mode-fault-") && name.ends_with(".json")));
+        assert!(archived.iter().any(|name| name.starts_with("topology-fault-") && name.ends_with(".json")));
+    }
+
+    #[test]
+    fn corrupt_journal_error_archives_immediately_and_clears_retry() {
+        let json_err: anyhow::Error =
+            serde_json::from_str::<serde_json::Value>("{corrupt").unwrap_err().into();
+        let schema_err = anyhow::anyhow!("unsupported HDR recovery schema");
+        let transient_err = anyhow::anyhow!("CCD busy");
+        assert!(is_corrupt_journal_error(&json_err));
+        assert!(is_corrupt_journal_error(&schema_err));
+        assert!(!is_corrupt_journal_error(&transient_err));
+
+        let recovery_dir = tempfile::tempdir().unwrap();
+        std::fs::write(recovery_dir.path().join("hdr.json"), b"{corrupt").unwrap();
+
+        let reversion = Arc::new(Reversion::default());
+        reversion.schedule_retry_with(
+            PendingRetry::from_applied(None),
+            Some(&json_err),
+            false,
+            || archive_faulted_journals_in_dirs(Some(recovery_dir.path()), None),
+        );
+        assert!(reversion.state.lock().unwrap().retry.is_none());
+        assert!(!recovery_dir.path().join("hdr.json").exists());
+        let has_fault_archive = std::fs::read_dir(recovery_dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("hdr-fault-") && name.ends_with(".json"))
+            });
+        assert!(has_fault_archive);
     }
 }

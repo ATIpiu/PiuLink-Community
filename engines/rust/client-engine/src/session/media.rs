@@ -41,9 +41,31 @@ pub(super) fn send_media_ping(sock: &UdpSocket, ping: Option<&[u8; 16]>, seq: &m
 
 pub(super) const DECODE_QUEUE_CAPACITY: usize = 8;
 const VIDEO_BURST_MAX_DATAGRAMS: usize = 2048;
+const DECODE_IDR_COOLDOWN: Duration = Duration::from_millis(120);
 const POST_FIRST_FRAME_IDR_FIRST: Duration = Duration::from_secs(5);
 const POST_FIRST_FRAME_IDR_SECOND: Duration = Duration::from_secs(10);
 const POST_FIRST_FRAME_STALL_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn consume_decode_needs_idr(
+    decode_needs_idr: &AtomicBool,
+    needs_idr: &mut bool,
+    receiver: &mut VideoReceiver,
+    cmd_tx: &CommandSender,
+    last_idr_req: &mut Instant,
+    now: Instant,
+) -> bool {
+    if !decode_needs_idr.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    *needs_idr = true;
+    receiver.require_keyframe();
+    if now.saturating_duration_since(*last_idr_req) >= DECODE_IDR_COOLDOWN {
+        let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
+        *last_idr_req = now;
+        return true;
+    }
+    false
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StallAction {
@@ -156,7 +178,6 @@ pub(super) fn run_video_loop(
     let dec_last_submit_ms = Arc::clone(&last_decode_submit_ms);
     let dec_last_output_ms = Arc::clone(&last_decode_output_ms);
     let dec_telemetry = Arc::clone(&telemetry);
-    let dec_cmd_tx = cmd_tx.clone();
     let decode_thread = match thread::Builder::new()
         .name("pl-video-dec".into())
         .spawn(move || {
@@ -207,7 +228,6 @@ pub(super) fn run_video_loop(
                 if failed_idr || !submitted_picture {
                     wait_idr = true;
                     dec_telemetry.decode_needs_idr.store(true, Ordering::Release);
-                    let _ = dec_cmd_tx.enqueue(SessionCommand::RequestIdr, true);
                 } else {
                     let now_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                     dec_last_submit_ms.store(now_ms, Ordering::Release);
@@ -299,11 +319,14 @@ pub(super) fn run_video_loop(
                 }
             }
         }
-        if telemetry.decode_needs_idr.swap(false, Ordering::AcqRel) {
-            needs_idr = true;
-            receiver.require_keyframe();
-            last_idr_req = Instant::now();
-        }
+        consume_decode_needs_idr(
+            &telemetry.decode_needs_idr,
+            &mut needs_idr,
+            receiver,
+            &cmd_tx,
+            &mut last_idr_req,
+            Instant::now(),
+        );
         match partial_frame_since {
             Some((pending_num, since)) => {
                 if receiver.pending_frame_number() != Some(pending_num) {
@@ -405,14 +428,14 @@ pub(super) fn run_video_loop(
                                 }
                             }
                         }
-                        if telemetry.decode_needs_idr.swap(false, Ordering::AcqRel) {
-                            needs_idr = true;
-                            receiver.require_keyframe();
-                            if last_idr_req.elapsed() >= Duration::from_millis(120) {
-                                let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
-                                last_idr_req = Instant::now();
-                            }
-                        }
+                        consume_decode_needs_idr(
+                            &telemetry.decode_needs_idr,
+                            &mut needs_idr,
+                            receiver,
+                            &cmd_tx,
+                            &mut last_idr_req,
+                            Instant::now(),
+                        );
                         next_ev = handle_receive_event(
                             ev,
                             receiver,
@@ -554,9 +577,11 @@ pub(super) fn run_audio_loop(
 #[cfg(test)]
 mod tests {
     use super::{
-        StallAction, VideoStallWatchdog, POST_FIRST_FRAME_IDR_FIRST, POST_FIRST_FRAME_IDR_SECOND,
-        POST_FIRST_FRAME_STALL_TIMEOUT,
+        consume_decode_needs_idr, CommandSender, SessionCommand, StallAction, VideoReceiver,
+        VideoStallWatchdog, DECODE_IDR_COOLDOWN, POST_FIRST_FRAME_IDR_FIRST,
+        POST_FIRST_FRAME_IDR_SECOND, POST_FIRST_FRAME_STALL_TIMEOUT,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -649,5 +674,64 @@ mod tests {
         }
         assert_eq!(idr_requests, 2);
         assert_eq!(terminated_at, Some(15));
+    }
+
+    #[test]
+    fn decode_needs_idr_enqueues_once_and_respects_120ms_cooldown() {
+        let decode_needs_idr = AtomicBool::new(true);
+        let mut needs_idr = false;
+        let mut receiver =
+            VideoReceiver::for_codec(None, 1024, [7, 1, 431, 0], crate::Codec::H264).unwrap();
+        let (cmd_tx, cmd_rx) = CommandSender::channel();
+        let t0 = Instant::now();
+        let mut last_idr_req = t0;
+
+        // Within 120ms cooldown: marks needs_idr and clears flag, but does not enqueue.
+        let sent = consume_decode_needs_idr(
+            &decode_needs_idr,
+            &mut needs_idr,
+            &mut receiver,
+            &cmd_tx,
+            &mut last_idr_req,
+            t0 + DECODE_IDR_COOLDOWN - Duration::from_millis(1),
+        );
+        assert!(!sent);
+        assert!(needs_idr);
+        assert!(!decode_needs_idr.load(Ordering::Acquire));
+        assert!(cmd_rx.receiver.try_recv().is_err());
+
+        // At 120ms: enqueues exactly one RequestIdr and updates last_idr_req.
+        decode_needs_idr.store(true, Ordering::Release);
+        needs_idr = false;
+        let t1 = t0 + DECODE_IDR_COOLDOWN;
+        let sent = consume_decode_needs_idr(
+            &decode_needs_idr,
+            &mut needs_idr,
+            &mut receiver,
+            &cmd_tx,
+            &mut last_idr_req,
+            t1,
+        );
+        assert!(sent);
+        assert!(needs_idr);
+        assert_eq!(last_idr_req, t1);
+        assert!(matches!(
+            cmd_rx.receiver.try_recv(),
+            Ok(SessionCommand::RequestIdr)
+        ));
+        assert!(cmd_rx.receiver.try_recv().is_err());
+
+        // Second rapid failure within 120ms of t1 must not double-enqueue.
+        decode_needs_idr.store(true, Ordering::Release);
+        let sent = consume_decode_needs_idr(
+            &decode_needs_idr,
+            &mut needs_idr,
+            &mut receiver,
+            &cmd_tx,
+            &mut last_idr_req,
+            t1 + Duration::from_millis(50),
+        );
+        assert!(!sent);
+        assert!(cmd_rx.receiver.try_recv().is_err());
     }
 }

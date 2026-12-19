@@ -625,6 +625,32 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
         videoDecoder.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT);
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            videoDecoder.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
+                private boolean reported;
+                private android.util.Size renderedSize;
+                @Override
+                public void onFrameRendered(MediaCodec mediaCodec, long presentationTimeUs, long renderTimeNanos) {
+                    if (presentationTimeUs != Long.MAX_VALUE) {
+                        renderWatchdog.noteFrameRendered(SystemClock.elapsedRealtime());
+                        stallRecoveryCount = 0;
+                    }
+                    if (!reported && presentationTimeUs != Long.MAX_VALUE) {
+                        reported = true;
+                        LimeLog.info("PiuLink desktop first frame monotonicMs=" + renderTimeNanos / 1000000L);
+                        perfListener.onFirstVideoFrameRendered();
+                    }
+                    android.util.Size size = decodedSize;
+                    if (size != null && !size.equals(renderedSize) && presentationTimeUs != Long.MAX_VALUE &&
+                            presentationTimeUs >= firstSizePts) {
+                        renderedSize = size;
+                        LimeLog.info("PiuLink rendered " + size + " monotonicMs=" + renderTimeNanos / 1000000L);
+                        perfListener.onVideoSizeRendered(size.getWidth(), size.getHeight());
+                    }
+                }
+            }, null);
+        }
+
         // Start the decoder
         videoDecoder.start();
 
@@ -803,32 +829,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             }
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            videoDecoder.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
-                private boolean reported;
-                private android.util.Size renderedSize;
-                @Override
-                public void onFrameRendered(MediaCodec mediaCodec, long presentationTimeUs, long renderTimeNanos) {
-                    if (presentationTimeUs != Long.MAX_VALUE) {
-                        renderWatchdog.noteFrameRendered(SystemClock.elapsedRealtime());
-                        stallRecoveryCount = 0;
-                    }
-                    if (!reported && presentationTimeUs != Long.MAX_VALUE) {
-                        reported = true;
-                        LimeLog.info("PiuLink desktop first frame monotonicMs=" + renderTimeNanos / 1000000L);
-                        perfListener.onFirstVideoFrameRendered();
-                    }
-                    android.util.Size size = decodedSize;
-                    if (size != null && !size.equals(renderedSize) && presentationTimeUs != Long.MAX_VALUE &&
-                            presentationTimeUs >= firstSizePts) {
-                        renderedSize = size;
-                        LimeLog.info("PiuLink rendered " + size + " monotonicMs=" + renderTimeNanos / 1000000L);
-                        perfListener.onVideoSizeRendered(size.getWidth(), size.getHeight());
-                    }
-                }
-            }, null);
-        }
-
+        renderWatchdog.reset();
         return 0;
     }
 
@@ -902,9 +903,14 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                             switch (stage) {
                                 case 1: videoDecoder.flush(); break;
                                 case 2: videoDecoder.stop(); configureAndStartDecoder(configuredFormat); break;
-                                case 3: videoDecoder.reset(); configureAndStartDecoder(configuredFormat); break;
+                                case 3:
+                                    videoDecoder.reset();
+                                    renderWatchdog.reset();
+                                    configureAndStartDecoder(configuredFormat);
+                                    break;
                                 case 4:
                                     videoDecoder.release();
+                                    renderWatchdog.reset();
                                     int err = initializeDecoder(true);
                                     if (err != 0) throw new IllegalStateException("Decoder reset failed: " + err);
                                     break;

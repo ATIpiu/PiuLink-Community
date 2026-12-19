@@ -47,6 +47,13 @@ const RATE_SMOOTH_ALPHA: f64 = 0.08;
 const WASAPI_BUFFER_100NS: i64 = 800_000; // 80 ms shared buffer
 const WASAPI_TARGET_PADDING_FRAMES: u32 = (15 * FRAMES_PER_MS) as u32;
 const RENDER_POLL_INTERVAL: Duration = Duration::from_millis(4);
+const WASAPI_WRITE_FAILURE_BACKOFFS: [Duration; 5] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
 const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const DEFAULT_DEVICE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -867,6 +874,36 @@ impl Drop for Audio {
     }
 }
 
+#[derive(Debug, Default)]
+struct WasapiWriteBackoff {
+    consecutive_failures: u32,
+}
+
+impl WasapiWriteBackoff {
+    fn current_delay(&self) -> Duration {
+        if self.consecutive_failures == 0 {
+            return Duration::ZERO;
+        }
+        let idx = (self.consecutive_failures as usize - 1)
+            .min(WASAPI_WRITE_FAILURE_BACKOFFS.len() - 1);
+        WASAPI_WRITE_FAILURE_BACKOFFS[idx]
+    }
+
+    fn record_failure(&mut self, now: Instant) -> Instant {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        now + self.current_delay()
+    }
+
+    fn record_frame_written(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    #[cfg(test)]
+    fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+}
+
 fn run_render_loop(
     channels: u16,
     ring: Arc<Mutex<JitterRingBuffer>>,
@@ -881,6 +918,7 @@ fn run_render_loop(
         *id_guard = output.as_ref().map(|o| o.device_id.clone());
     }
     let mut next_output_attempt = Instant::now() + Duration::from_secs(1);
+    let mut write_backoff = WasapiWriteBackoff::default();
     let mut scratch = vec![0.0f32; RING_CAPACITY_FRAMES * ch];
 
     while !stop.is_stopped() {
@@ -895,41 +933,50 @@ fn run_render_loop(
         let now = Instant::now();
         if output.is_none() && now >= next_output_attempt {
             output = Output::open(channels).ok();
-            next_output_attempt = now + Duration::from_secs(1);
+            let reopen_delay = Duration::from_secs(1).max(write_backoff.current_delay());
+            next_output_attempt = now + reopen_delay;
             if let Ok(mut id_guard) = active_device_id.lock() {
                 *id_guard = output.as_ref().map(|o| o.device_id.clone());
             }
         }
 
         if let Some(out) = &output {
-            let write_result = (|| -> windows::core::Result<()> {
+            let write_result = (|| -> windows::core::Result<bool> {
                 let padding = out.current_padding()?;
                 let target = WASAPI_TARGET_PADDING_FRAMES.min(out.capacity);
                 let available = out.capacity.saturating_sub(padding);
                 let frames_needed = target.saturating_sub(padding).min(available) as usize;
                 if frames_needed == 0 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let max_frames = scratch.len() / ch;
                 let frames = frames_needed.min(max_frames);
                 if muted.load(Ordering::Relaxed) {
-                    return out.write_silent(frames as u32);
+                    out.write_silent(frames as u32)?;
+                    return Ok(true);
                 }
                 let pull = match ring.lock() {
                     Ok(mut guard) => guard.pull_resampled(&mut scratch[..frames * ch]),
                     Err(_) => PullResult::Silent,
                 };
                 match pull {
-                    PullResult::Audio => out.write(&scratch[..frames * ch]),
-                    PullResult::Silent => out.write_silent(frames as u32),
+                    PullResult::Audio => out.write(&scratch[..frames * ch])?,
+                    PullResult::Silent => out.write_silent(frames as u32)?,
                 }
+                Ok(true)
             })();
 
-            if write_result.is_err() {
-                output = None;
-                next_output_attempt = Instant::now();
-                if let Ok(mut id_guard) = active_device_id.lock() {
-                    *id_guard = None;
+            match write_result {
+                Ok(true) => {
+                    write_backoff.record_frame_written();
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    output = None;
+                    next_output_attempt = write_backoff.record_failure(Instant::now());
+                    if let Ok(mut id_guard) = active_device_id.lock() {
+                        *id_guard = None;
+                    }
                 }
             }
         }
@@ -1519,5 +1566,38 @@ mod tests {
             ring_slow.current_rate()
         );
         assert!(ring_slow.available_frames() > 0);
+    }
+
+    #[test]
+    fn wasapi_write_backoff_escalates_to_5s_cap_and_resets_only_after_frame_write() {
+        let mut backoff = WasapiWriteBackoff::default();
+        let t0 = Instant::now();
+        assert_eq!(backoff.consecutive_failures(), 0);
+        assert_eq!(backoff.current_delay(), Duration::ZERO);
+
+        let expected = [
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ];
+        for (i, &delay) in expected.iter().enumerate() {
+            let next = backoff.record_failure(t0);
+            assert_eq!(next.duration_since(t0), delay, "failure #{}", i + 1);
+            assert_eq!(backoff.consecutive_failures(), (i + 1) as u32);
+            assert_eq!(backoff.current_delay(), delay);
+        }
+
+        // Only a successful frame write resets consecutive failure count back to 0.
+        backoff.record_frame_written();
+        assert_eq!(backoff.consecutive_failures(), 0);
+        assert_eq!(backoff.current_delay(), Duration::ZERO);
+        assert_eq!(
+            backoff.record_failure(t0).duration_since(t0),
+            Duration::from_millis(250)
+        );
     }
 }

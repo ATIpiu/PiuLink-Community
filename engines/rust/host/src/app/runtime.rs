@@ -10,7 +10,10 @@ use std::{
     env,
     io,
     net::{Ipv4Addr, TcpListener, TcpStream},
-    sync::{atomic::AtomicUsize, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -30,6 +33,7 @@ pub(crate) fn next_connection<T>(
                         | io::ErrorKind::TimedOut
                 ) =>
             {
+                thread::sleep(Duration::from_millis(25));
                 continue
             }
             Err(error) => return Err(error),
@@ -175,7 +179,54 @@ fn configured_installed_port(profile: &std::path::Path) -> u16 {
         .unwrap_or(DEFAULT_INSTALLED_HTTP_PORT)
 }
 
-fn spawn_companion_host_watchdog() {
+const MAX_COMPANION_WATCHDOG_FAILURES: u32 = 10;
+
+fn companion_watchdog_backoff(failures: u32) -> Duration {
+    match failures {
+        0 | 1 => Duration::from_secs(12),
+        2 => Duration::from_secs(24),
+        3 => Duration::from_secs(60),
+        _ => Duration::from_secs(300),
+    }
+}
+
+#[derive(Default)]
+struct CompanionWatchdogState {
+    consecutive_failures: u32,
+}
+
+impl CompanionWatchdogState {
+    fn record_failure(&mut self) -> Option<(u32, Duration)> {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures > MAX_COMPANION_WATCHDOG_FAILURES {
+            return None;
+        }
+        Some((
+            self.consecutive_failures,
+            companion_watchdog_backoff(self.consecutive_failures),
+        ))
+    }
+
+    fn record_alive(&mut self) {
+        self.consecutive_failures = 0;
+    }
+}
+
+fn sleep_interruptible(duration: Duration, stop: &AtomicBool) -> bool {
+    let deadline = std::time::Instant::now() + duration;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(500)));
+    }
+}
+
+fn spawn_companion_host_watchdog(stop: Arc<AtomicBool>) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -188,26 +239,48 @@ fn spawn_companion_host_watchdog() {
     else {
         return;
     };
-    std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("companion-host-watchdog".to_string())
         .spawn(move || {
             // Give the service-launched user tray (--sign-in / WaitForShellAsync) time to bind 48011.
-            std::thread::sleep(Duration::from_secs(15));
+            if sleep_interruptible(Duration::from_secs(15), &stop) {
+                return;
+            }
             let probe_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 48011));
-            loop {
+            let mut state = CompanionWatchdogState::default();
+            while !stop.load(Ordering::Acquire) {
                 let alive = TcpStream::connect_timeout(&probe_addr, Duration::from_millis(400)).is_ok();
                 if !alive {
-                    let _ = std::process::Command::new(&host_exe)
+                    let Some((attempt, delay)) = state.record_failure() else {
+                        eprintln!(
+                            "Companion host watchdog stopped after {MAX_COMPANION_WATCHDOG_FAILURES} consecutive failures"
+                        );
+                        break;
+                    };
+                    if let Err(error) = std::process::Command::new(&host_exe)
                         .arg("--silent")
                         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-                        .spawn();
-                    std::thread::sleep(Duration::from_secs(12));
+                        .spawn()
+                    {
+                        eprintln!(
+                            "Companion host watchdog could not spawn {} (attempt {attempt}/{MAX_COMPANION_WATCHDOG_FAILURES}): {error}",
+                            host_exe.display()
+                        );
+                    }
+                    if sleep_interruptible(delay, &stop) {
+                        break;
+                    }
                 } else {
-                    std::thread::sleep(Duration::from_secs(5));
+                    state.record_alive();
+                    if sleep_interruptible(Duration::from_secs(5), &stop) {
+                        break;
+                    }
                 }
             }
         })
-        .ok();
+    {
+        eprintln!("Companion host watchdog thread could not start: {error}");
+    }
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -261,6 +334,15 @@ pub(crate) fn run() -> Result<()> {
         .or_else(|| env::var_os("LOCALAPPDATA"))
         .map(|path| std::path::PathBuf::from(path).join("PiuLink").join("RustHost"));
 
+    struct WatchdogStopGuard(Arc<AtomicBool>);
+    impl Drop for WatchdogStopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let watchdog_stop = Arc::new(AtomicBool::new(false));
+    let _watchdog_guard = WatchdogStopGuard(watchdog_stop.clone());
+
     let (profile, port, name, standalone_bind, gated) = if installed {
         let profile = managed_profile.clone().context("missing Windows user profile")?;
         bootstrap::installed(&profile, &env::current_exe()?)?;
@@ -270,7 +352,7 @@ pub(crate) fn run() -> Result<()> {
         // Never spawn PiuLink.Host.exe --silent from a SYSTEM-owned pre-login host:
         // it would steal the single-instance pipe and block the user-session tray after sign-in.
         if !stop_event.as_ref().is_some_and(|stop| stop.system_owned) {
-            spawn_companion_host_watchdog();
+            spawn_companion_host_watchdog(watchdog_stop);
         }
         let port = configured_installed_port(&profile);
         (
@@ -441,4 +523,41 @@ pub(crate) fn run() -> Result<()> {
         host.shutdown(1);
     }
     host.shutdown(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        companion_watchdog_backoff, CompanionWatchdogState, MAX_COMPANION_WATCHDOG_FAILURES,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn companion_watchdog_backs_off_trips_breaker_and_resets_on_alive() {
+        assert_eq!(companion_watchdog_backoff(0), Duration::from_secs(12));
+        assert_eq!(companion_watchdog_backoff(1), Duration::from_secs(12));
+        assert_eq!(companion_watchdog_backoff(2), Duration::from_secs(24));
+        assert_eq!(companion_watchdog_backoff(3), Duration::from_secs(60));
+        assert_eq!(companion_watchdog_backoff(4), Duration::from_secs(300));
+        assert_eq!(companion_watchdog_backoff(10), Duration::from_secs(300));
+
+        let mut state = CompanionWatchdogState::default();
+        assert_eq!(state.record_failure(), Some((1, Duration::from_secs(12))));
+        assert_eq!(state.record_failure(), Some((2, Duration::from_secs(24))));
+        assert_eq!(state.record_failure(), Some((3, Duration::from_secs(60))));
+        assert_eq!(state.record_failure(), Some((4, Duration::from_secs(300))));
+
+        // Successful probe resets backoff and failure count.
+        state.record_alive();
+        assert_eq!(state.record_failure(), Some((1, Duration::from_secs(12))));
+
+        // Consecutive failures beyond MAX_COMPANION_WATCHDOG_FAILURES trip the breaker.
+        for expected in 2..=MAX_COMPANION_WATCHDOG_FAILURES {
+            let (attempt, _) = state
+                .record_failure()
+                .expect("attempt within limit should proceed");
+            assert_eq!(attempt, expected);
+        }
+        assert_eq!(state.record_failure(), None);
+    }
 }

@@ -59,4 +59,30 @@ public class VideoRenderWatchdogTest {
         assertEquals(50L, watchdog.getEffectiveRenderAgeMs(2_050L));
         assertEquals(5_100L, watchdog.getEffectiveRenderAgeMs(7_100L));
     }
+
+    @Test
+    public void resetClearsCallbackObservedAndStaleRenderTimestampAfterDecoderRebuild() {
+        VideoRenderWatchdog watchdog = new VideoRenderWatchdog(true);
+
+        // Before decoder reset, callback was observed and then stalled for >5s.
+        watchdog.noteFrameSubmitted(1_000L);
+        watchdog.noteFrameRendered(1_016L);
+        assertTrue(watchdog.isRenderCallbackObserved());
+        assertTrue(watchdog.getEffectiveRenderAgeMs(6_500L) >= 5_000L);
+
+        // Stage 3/4 decoder reset clears stale callback flag and timestamps.
+        watchdog.reset();
+        assertFalse(watchdog.isRenderCallbackObserved());
+        assertEquals(-1L, watchdog.getEffectiveRenderAgeMs(6_500L));
+        assertEquals(-1L, watchdog.getLastConfirmedRenderAgeMs(6_500L));
+
+        // New decoder submissions do not immediately false-trigger stall before first callback.
+        assertTrue(watchdog.noteFrameSubmitted(6_600L));
+        assertEquals(16L, watchdog.getEffectiveRenderAgeMs(6_616L));
+
+        // Once the rebuilt decoder's re-bound listener fires, callback clock resumes.
+        watchdog.noteFrameRendered(6_632L);
+        assertTrue(watchdog.isRenderCallbackObserved());
+        assertEquals(8L, watchdog.getEffectiveRenderAgeMs(6_640L));
+    }
 }

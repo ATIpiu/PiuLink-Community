@@ -217,6 +217,19 @@ impl Journal {
         self.rollback(pending, &current)
     }
 
+    fn finish_rollback(&self, audio_release: Option<Result<()>>) -> Result<()> {
+        if let Some(Err(error)) = audio_release {
+            eprintln!(
+                "Audio: could not restore display output defaults after topology recovery (continuing journal cleanup): {error:#}"
+            );
+        }
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn rollback(&self, pending: &mut Pending, observed: &Snapshot) -> Result<()> {
         if !pending.before.same_layout(observed) {
             pending.observe_audio();
@@ -224,11 +237,8 @@ impl Journal {
             pending.before.restore(observed)?;
             eprintln!("Display topology recovered the previous layout");
         }
-        if let Some(audio) = pending.audio.take() {
-            audio.release()?;
-        }
-        fs::remove_file(&self.path)?;
-        Ok(())
+        let audio_release = pending.audio.take().map(|audio| audio.release());
+        self.finish_rollback(audio_release)
     }
 }
 
@@ -267,6 +277,23 @@ mod tests {
         assert!(same_groups(&original, &topology(&[&["C"], &["B", "A"]])));
         assert!(!same_groups(&original, &topology(&[&["C", "A"], &["B"]])));
         assert!(!same_groups(&original, &topology(&[&["A", "B"]])));
+    }
+
+    #[test]
+    fn rollback_deletes_topology_journal_even_when_audio_release_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topology.json");
+        let journal = Journal::lock(path.clone()).unwrap();
+        fs::write(&path, b"{}").unwrap();
+        assert!(path.exists());
+
+        journal
+            .finish_rollback(Some(Err(anyhow::anyhow!("audio endpoint conflict"))))
+            .unwrap();
+        assert!(!path.exists());
+
+        // Idempotent if the journal was already removed.
+        journal.finish_rollback(None).unwrap();
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use crate::{
     net_iface::{
-        disable_udp_connreset, enumerate_physical_interfaces, is_transient_udp_recv_error,
-        default_ipv4_gateway, V4IfaceAddr, V6IfaceAddr,
+        classify_udp_recv_error, default_ipv4_gateway, disable_udp_connreset,
+        enumerate_physical_interfaces, UdpRecvErrorClass, V4IfaceAddr, V6IfaceAddr,
+        UDP_RECV_NETWORK_DOWN_BACKOFF,
     },
     SocketBinder,
 };
@@ -40,8 +41,14 @@ impl UdpSocketLike for OsUdpSocket {
         loop {
             match self.0.recv_from(buf).await {
                 Ok(pair) => return Ok(pair),
-                Err(err) if is_transient_udp_recv_error(&err) => continue,
-                Err(err) => return Err(err),
+                Err(err) => match classify_udp_recv_error(&err) {
+                    UdpRecvErrorClass::Transient => continue,
+                    UdpRecvErrorClass::NetworkDown => {
+                        tokio::time::sleep(UDP_RECV_NETWORK_DOWN_BACKOFF).await;
+                        continue;
+                    }
+                    UdpRecvErrorClass::Fatal => return Err(err),
+                },
             }
         }
     }

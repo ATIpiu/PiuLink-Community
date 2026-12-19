@@ -281,7 +281,7 @@ impl Recovery {
             owner.is_none_or(|expected| expected == record.generation),
             "the active HDR recovery generation changed"
         );
-        self.restore_record(record, devices, owner.is_none())
+        self.restore_record(record, devices, true)
     }
 
     fn restore_record(&self, mut record: Journal, devices: &impl Display, defer_missing: bool) -> Result<()> {
@@ -582,10 +582,10 @@ mod tests {
         display.attach("B-replacement", 74, Some(true));
         assert!(!lease.still_applied_with(&display));
         let lease_generation = lease.generation.clone();
-        assert!(lease
+        lease
             .recovery
             .restore(Some(&lease_generation), &display)
-            .is_err());
+            .unwrap();
         assert_eq!(display.stored("A"), Some(false));
         assert_eq!(display.stored("B-replacement"), Some(true));
         drop(lease);
@@ -637,15 +637,15 @@ mod tests {
         let lease = HdrLease::apply_with(display.lock(), display.targets(), true, &display)
             .unwrap()
             .unwrap();
-        // Temporarily unplug monitor B so restore fails.
-        display.devices.borrow_mut().remove("B");
+        // Simulate a transient HDR query failure on attached monitor B so restore fails.
+        display.attach("B", 74, None);
         assert!(lease.restore_with(&display).is_err());
         // Lease must still hold the exclusive lock while retained for retry.
         assert!(Recovery::lock(display.path.clone()).is_err());
         assert_eq!(display.stored("A"), Some(false));
         assert!(display.path.exists());
 
-        // Re-attach monitor B and retry restore on the same lease.
+        // Restore HDR capability on monitor B and retry restore on the same lease.
         display.attach("B", 99, Some(true));
         lease.restore_with(&display).unwrap();
         assert_eq!(display.stored("B"), Some(false));
@@ -654,5 +654,31 @@ mod tests {
         // Dropping the lease after successful restore releases the exclusive lock.
         drop(lease);
         assert!(Recovery::lock(display.path.clone()).is_ok());
+    }
+
+    #[test]
+    fn missing_monitor_defers_and_releases_lock_on_session_end() {
+        let display = Fixture::new();
+        let lease = HdrLease::apply_with(display.lock(), display.targets(), true, &display)
+            .unwrap()
+            .unwrap();
+        // Unplug monitor B (e.g. cable disconnect or KVM switch) before session ends.
+        display.devices.borrow_mut().remove("B");
+        lease.restore_with(&display).unwrap();
+        assert_eq!(display.stored("A"), Some(false));
+        assert!(display.path.exists());
+        let pending = display.load();
+        assert_eq!(pending.entries.len(), 1);
+        assert_eq!(pending.entries[0].monitor_path, "B");
+
+        // Session end drops the lease and releases the exclusive lock immediately.
+        drop(lease);
+        assert!(Recovery::lock(display.path.clone()).is_ok());
+
+        // When monitor B returns later, deferred recovery completes and removes hdr.json.
+        display.attach("B", 99, Some(true));
+        display.lock().restore(None, &display).unwrap();
+        assert_eq!(display.stored("B"), Some(false));
+        assert!(!display.path.exists());
     }
 }
