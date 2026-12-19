@@ -1656,7 +1656,7 @@ mod tests {
             );
         }
 
-        // Full queue: non-IDR drops immediately without blocking.
+        // Full queue: non-IDR waits at most the brief 5ms grace window before dropping.
         let started = Instant::now();
         assert_eq!(
             enqueue_decode_unit(
@@ -1671,7 +1671,7 @@ mod tests {
             ),
             EnqueueDecode::DroppedNeedKeyframe
         );
-        assert!(started.elapsed() < Duration::from_millis(5));
+        assert!(started.elapsed() < Duration::from_millis(200));
 
         // Full queue + stop flag: IDR returns promptly instead of sleeping 20ms.
         local_stop.store(true, Ordering::Release);

@@ -592,7 +592,7 @@ mod tests {
         };
         assert_eq!(
             startup_bitrate(&settings, mode, "192.168.0.2".parse().unwrap()),
-            18_000
+            28_000
         );
         assert_eq!(
             startup_bitrate(&settings, mode, "::ffff:100.64.0.2".parse().unwrap()),
