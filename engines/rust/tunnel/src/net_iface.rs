@@ -52,9 +52,19 @@ pub(crate) fn physical(name: &str) -> bool {
     if name == "lo" || name == "lo0" || name.starts_with("loopback") {
         return false;
     }
+    if name.contains("vpn")
+        || name.starts_with("local area connection*")
+        || name.starts_with("本地连接*")
+    {
+        return false;
+    }
     name.starts_with("vethernet (wsl")
         || ![
             "tailscale",
+            "radmin",
+            "hamachi",
+            "nordlynx",
+            "mullvad",
             "tun",
             "tap",
             "utun",
@@ -329,7 +339,7 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
     use windows_sys::Win32::{
         NetworkManagement::{
             IpHelper::{
-                GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+                GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
                 GAA_FLAG_SKIP_MULTICAST, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
                 IP_ADAPTER_ADDRESSES_LH,
             },
@@ -340,7 +350,10 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
         },
     };
 
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER;
     let Some(buf) = adapter_buffer(AF_UNSPEC as u32, flags) else {
         return WindowsPhysicalAddresses { ipv4: Vec::new(), ipv6: Vec::new() };
     };
@@ -364,6 +377,8 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
             let name = unsafe { decode_wide_cstr(entry.FriendlyName) };
             if !name.is_empty() && physical(&name) {
                 let is_wsl = name.to_ascii_lowercase().starts_with("vethernet (wsl");
+                let has_gateway = !entry.FirstGatewayAddress.is_null();
+                let is_secondary = is_wsl || !has_gateway;
                 let v4_if_index = unsafe { entry.Anonymous1.Anonymous.IfIndex };
                 let v6_if_index = entry.Ipv6IfIndex;
                 let mut unicast = entry.FirstUnicastAddress;
@@ -380,7 +395,7 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
                             let ip =
                                 Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
                             if usable(IpAddr::V4(ip)) && seen_v4.insert((name.clone(), ip)) {
-                                if is_wsl {
+                                if is_secondary {
                                     secondary_v4.push((name.clone(), ip, v4_if_index));
                                 } else {
                                     primary_v4.push((name.clone(), ip, v4_if_index));
@@ -393,7 +408,7 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
                             let sin6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
                             let ip = Ipv6Addr::from(unsafe { sin6.sin6_addr.u.Byte });
                             if usable(IpAddr::V6(ip)) && seen_v6.insert((name.clone(), ip)) {
-                                if is_wsl {
+                                if is_secondary {
                                     secondary_v6.push((name.clone(), ip, v6_if_index));
                                 } else {
                                     primary_v6.push((name.clone(), ip, v6_if_index));
@@ -1223,6 +1238,27 @@ mod dns_request_tests {
         assert_eq!(unix_iface_rank("ccmni0"), 1);
         assert_eq!(unix_iface_rank("pdp_ip0"), 2);
         assert_eq!(unix_iface_rank("eth0"), 2);
+    }
+
+    #[test]
+    fn windows_virtual_and_vpn_adapters_are_excluded() {
+        for excluded in [
+            "Radmin VPN",
+            "radmin0",
+            "本地连接* 2",
+            "本地连接* 11",
+            "Local Area Connection* 10",
+            "Hamachi",
+            "NordLynx",
+            "Mullvad",
+            "Tailscale",
+            "ZeroTier One",
+        ] {
+            assert!(!physical(excluded), "{excluded} should be excluded");
+        }
+        for allowed in ["WLAN", "Wi-Fi", "以太网", "Ethernet", "Ethernet 2"] {
+            assert!(physical(allowed), "{allowed} should be allowed");
+        }
     }
 
     #[cfg(windows)]

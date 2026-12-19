@@ -21,15 +21,27 @@ use tokio::{net::UdpSocket, sync::Notify};
 
 pub const DEFAULT_PUNCH_LOCAL_PORT: u16 = 14711;
 pub const DEFAULT_PUNCH_TARGET_PORT: u16 = 7654;
+pub const DEFAULT_PUNCH_PREDICT_PORT: u16 = 13056;
+pub const DEFAULT_PUNCH_TARGET_PORTS: [u16; 2] =
+    [DEFAULT_PUNCH_TARGET_PORT, DEFAULT_PUNCH_PREDICT_PORT];
 pub const DEFAULT_RELAY_PORT: u16 = 7088;
 pub const DEFAULT_RELAY_MEDIA_PORT: u16 = 59053;
 pub const DEFAULT_RELAY_ALT_PORT: u16 = 443;
+pub const DEFAULT_RELAY_EXTRA_PORT: u16 = 18579;
+pub const DEFAULT_RELAY_PORTS: [u16; 4] = [
+    DEFAULT_RELAY_PORT,
+    DEFAULT_RELAY_MEDIA_PORT,
+    DEFAULT_RELAY_ALT_PORT,
+    DEFAULT_RELAY_EXTRA_PORT,
+];
 pub const RELAY_FRAME_MAGIC: u32 = 0x2112_A442;
 pub const STREAM_ID_LEN: usize = 16;
 pub const PUNCH_PKT_TYPE: u8 = 0x03;
 pub const PUNCH_SUBTYPE_REQUEST: u8 = 0x05;
 pub const PUNCH_SUBTYPE_RESPONSE: u8 = 0x06;
-pub const PROTOCOL_VERSION: &str = "6.2.0";
+pub const PUNCH_REPLY_ACK_TYPE: u8 = 0x44;
+pub const LEGACY_PROTOCOL_VERSION: &str = "6.2.0";
+pub const PROTOCOL_VERSION: &str = "1736.2.0";
 pub const DEFAULT_PUNCH_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_PUNCH_INTERVAL: Duration = Duration::from_millis(50);
 pub const DEFAULT_P2P_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
@@ -268,6 +280,105 @@ impl SeqDeduper {
     }
 }
 
+/// Builds a deduplicated target port pool (`[base..., predicted..., history...]`)
+/// following v2 `port_predict_cb` (`7654` primary + `13056` predicted + optional offset/history).
+pub fn predict_ports(base_ports: &[u16], history_ports: &[u16], offset: i32) -> Vec<u16> {
+    let mut ports = Vec::with_capacity(base_ports.len() + history_ports.len() + 2);
+    for &p in base_ports {
+        if p != 0 && !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    if ports.is_empty() {
+        ports.push(DEFAULT_PUNCH_TARGET_PORT);
+    }
+    if !ports.contains(&DEFAULT_PUNCH_PREDICT_PORT) {
+        ports.push(DEFAULT_PUNCH_PREDICT_PORT);
+    }
+    for &p in base_ports {
+        if offset != 0 {
+            if let Ok(cand) = u16::try_from(i32::from(p) + offset) {
+                if cand != 0 && !ports.contains(&cand) {
+                    ports.push(cand);
+                }
+            }
+        }
+    }
+    for &p in history_ports {
+        if p != 0 && !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    ports
+}
+
+/// Per-target punch tracking state (corresponds to v2 `punch_target_map_insert`).
+#[derive(Clone, Debug)]
+pub struct PunchTargetEntry {
+    pub last_seq: u8,
+    pub last_ack: Option<Instant>,
+    pub best_rtt: Option<Duration>,
+    pub hits: u32,
+    pub acked: bool,
+}
+
+impl Default for PunchTargetEntry {
+    fn default() -> Self {
+        Self {
+            last_seq: 0,
+            last_ack: None,
+            best_rtt: None,
+            hits: 0,
+            acked: false,
+        }
+    }
+}
+
+/// Target table keyed by `(ip, port)` for `candidate_ip × port_pool` simultaneous punching.
+#[derive(Clone, Debug, Default)]
+pub struct PunchTargetMap {
+    pub entries: HashMap<SocketAddr, PunchTargetEntry>,
+}
+
+impl PunchTargetMap {
+    pub fn insert(&mut self, addr: SocketAddr) {
+        self.entries.entry(addr).or_default();
+    }
+
+    pub fn insert_pool(&mut self, ips: &[IpAddr], ports: &[u16]) {
+        for &ip in ips {
+            for &port in ports {
+                if port != 0 {
+                    self.insert(SocketAddr::new(ip, port));
+                }
+            }
+        }
+    }
+
+    pub fn record_reply(&mut self, src: SocketAddr, seq: u8, rtt: Duration, is_ack44: bool) {
+        let entry = self.entries.entry(src).or_default();
+        entry.last_seq = seq;
+        entry.last_ack = Some(Instant::now());
+        entry.hits = entry.hits.saturating_add(1);
+        if is_ack44 {
+            entry.acked = true;
+        }
+        entry.best_rtt = Some(match entry.best_rtt {
+            Some(prev) => prev.min(rtt),
+            None => rtt,
+        });
+    }
+
+    /// Selects the best opened target, preferring `0x44`-acked targets and then minimum RTT.
+    pub fn best_target(&self) -> Option<(SocketAddr, Duration)> {
+        self.entries
+            .iter()
+            .filter_map(|(&addr, e)| e.best_rtt.map(|rtt| (addr, e.acked, rtt)))
+            .min_by_key(|&(_, acked, rtt)| (!acked, rtt))
+            .map(|(addr, _, rtt)| (addr, rtt))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DirectPunchConfig {
     pub room_id: [u8; 8],
@@ -278,6 +389,8 @@ pub struct DirectPunchConfig {
     pub backup_fast_interval: Duration,
     pub backup_slow_interval: Duration,
     pub local_candidates: Vec<SocketAddr>,
+    pub protocol_version: String,
+    pub target_ports: Vec<u16>,
 }
 
 impl DirectPunchConfig {
@@ -291,6 +404,8 @@ impl DirectPunchConfig {
             backup_fast_interval: DEFAULT_PUNCH_INTERVAL,
             backup_slow_interval: Duration::from_millis(400),
             local_candidates: Vec::new(),
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            target_ports: DEFAULT_PUNCH_TARGET_PORTS.to_vec(),
         }
     }
 }
@@ -378,6 +493,16 @@ pub async fn establish_direct_p2p(
     let rx_notify = won_notify.clone();
     let rx_room = cfg.room_id;
     let rx_local_cands = cfg.local_candidates.clone();
+    let rx_version = cfg.protocol_version.clone();
+    let target_map: Arc<Mutex<PunchTargetMap>> = Arc::new(Mutex::new(PunchTargetMap::default()));
+    {
+        if let Ok(mut tm) = target_map.lock() {
+            for &cand in &peer_candidates {
+                tm.insert(cand);
+            }
+        }
+    }
+    let rx_targets = target_map.clone();
     let rx_task = tokio::spawn(async move {
         let mut dedup = SeqDeduper::new(256);
         let mut buf = [0u8; 2048];
@@ -400,23 +525,23 @@ pub async fn establish_direct_p2p(
                     seq: pkt.seq,
                     room_id: rx_room,
                     nonce: pkt.nonce,
-                    version: PROTOCOL_VERSION.to_owned(),
+                    version: rx_version.clone(),
                     candidates: rx_local_cands.clone(),
                 };
                 let _ = rx_sock.send_to(&resp.encode(), src).await;
             } else if pkt.subtype == PUNCH_SUBTYPE_RESPONSE {
+                let is_ack44 = pkt.seq == PUNCH_REPLY_ACK_TYPE;
                 let rtt = rx_sent
                     .lock()
                     .ok()
                     .and_then(|m| m.get(&(src, pkt.seq)).map(|t| t.elapsed()))
                     .unwrap_or(Duration::from_millis(1));
-                if let Ok(mut guard) = rx_best.lock() {
-                    let replace = match *guard {
-                        None => true,
-                        Some((_, prev_rtt)) => rtt < prev_rtt,
-                    };
-                    if replace {
-                        *guard = Some((src, rtt));
+                if let Ok(mut tm) = rx_targets.lock() {
+                    tm.record_reply(src, pkt.seq, rtt, is_ack44);
+                    if let Some(best) = tm.best_target() {
+                        if let Ok(mut guard) = rx_best.lock() {
+                            *guard = Some(best);
+                        }
                     }
                 }
                 rx_notify.notify_waiters();
@@ -607,12 +732,13 @@ pub enum TransportMode {
     Relay,
 }
 
-/// Active P2P session with an always-on relay socket and 5s no-media seamless failover.
+/// Active P2P session with an always-on relay port pool and 5s no-media seamless failover.
 pub struct DirectOrRelaySession {
     mode: TransportMode,
     p2p: Option<DirectP2pLink>,
     relay_sock: Arc<UdpSocket>,
-    relay_server: SocketAddr,
+    relay_servers: Vec<SocketAddr>,
+    active_relay_idx: usize,
     stream_id: [u8; STREAM_ID_LEN],
     last_p2p_rx: Instant,
     failover_timeout: Duration,
@@ -625,6 +751,18 @@ impl DirectOrRelaySession {
 
     pub fn p2p_peer(&self) -> Option<SocketAddr> {
         self.p2p.as_ref().map(DirectP2pLink::peer)
+    }
+
+    pub fn active_relay(&self) -> SocketAddr {
+        self.relay_servers[self.active_relay_idx % self.relay_servers.len()]
+    }
+
+    /// Rotates to the next relay server in the port pool (`[7088, 59053, 443, 18579]`).
+    pub fn rotate_relay(&mut self) -> SocketAddr {
+        if !self.relay_servers.is_empty() {
+            self.active_relay_idx = (self.active_relay_idx + 1) % self.relay_servers.len();
+        }
+        self.active_relay()
     }
 
     pub fn note_p2p_rx(&mut self) {
@@ -648,7 +786,7 @@ impl DirectOrRelaySession {
         .encode();
         match (self.mode, &self.p2p) {
             (TransportMode::P2p, Some(link)) => link.send(&frame).await,
-            _ => self.relay_sock.send_to(&frame, self.relay_server).await,
+            _ => self.relay_sock.send_to(&frame, self.active_relay()).await,
         }
     }
 
@@ -664,12 +802,12 @@ impl DirectOrRelaySession {
         .encode();
         match (self.mode, &self.p2p) {
             (TransportMode::P2p, Some(link)) => link.send(&ka).await,
-            _ => self.relay_sock.send_to(&ka, self.relay_server).await,
+            _ => self.relay_sock.send_to(&ka, self.active_relay()).await,
         }
     }
 }
 
-/// Attempts direct P2P hole punching while keeping the relay socket bound;
+/// Attempts direct P2P hole punching while keeping the relay port pool bound;
 /// falls back seamlessly to `TransportMode::Relay` if punching times out.
 pub async fn establish_direct_or_relay(
     cfg: DirectPunchConfig,
@@ -677,6 +815,13 @@ pub async fn establish_direct_or_relay(
     relay_server: SocketAddr,
     stream_id: &str,
 ) -> io::Result<DirectOrRelaySession> {
+    let mut relay_servers = vec![relay_server];
+    for &port in &DEFAULT_RELAY_PORTS {
+        let cand = SocketAddr::new(relay_server.ip(), port);
+        if !relay_servers.contains(&cand) {
+            relay_servers.push(cand);
+        }
+    }
     let bind_ip = match relay_server {
         SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         SocketAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
@@ -688,7 +833,8 @@ pub async fn establish_direct_or_relay(
             mode: TransportMode::P2p,
             p2p: Some(link),
             relay_sock,
-            relay_server,
+            relay_servers,
+            active_relay_idx: 0,
             stream_id: sid,
             last_p2p_rx: Instant::now(),
             failover_timeout: DEFAULT_RELAY_FAILOVER_TIMEOUT,
@@ -697,7 +843,8 @@ pub async fn establish_direct_or_relay(
             mode: TransportMode::Relay,
             p2p: None,
             relay_sock,
-            relay_server,
+            relay_servers,
+            active_relay_idx: 0,
             stream_id: sid,
             last_p2p_rx: Instant::now(),
             failover_timeout: DEFAULT_RELAY_FAILOVER_TIMEOUT,
