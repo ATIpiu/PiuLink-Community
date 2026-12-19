@@ -25,7 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, BM_CLICK,
     CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDNO, IDOK, IDYES,
-    LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
+    LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_SHOW,
     WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -295,11 +296,21 @@ impl ConsentWatcher {
                 continue;
             }
             self.tracked_dialogs.insert(raw);
-            hide_legacy_dialog(dlg);
             if auto_allow {
-                respond_legacy_dialog(dlg, true);
+                // Run cross-process hide + click off the UI thread so slow/closing
+                // MeshAgent dialogs can never freeze the main window ("Not Responding").
+                std::thread::spawn(move || {
+                    let target = HWND(raw as *mut std::ffi::c_void);
+                    hide_legacy_dialog(target);
+                    respond_legacy_dialog(target, true);
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    if unsafe { IsWindow(Some(target)).as_bool() } {
+                        respond_legacy_dialog(target, true);
+                    }
+                });
                 continue;
             }
+            hide_legacy_dialog(dlg);
             let prompt = read_dialog_prompt(dlg);
             let popup = spawn_consent_window(self.hinstance, self.dpi, Some(dlg), prompt, false);
             if let Some(hwnd) = popup {
@@ -611,7 +622,7 @@ fn hide_legacy_dialog(dlg: HWND) {
             -32000,
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
     }
 }
