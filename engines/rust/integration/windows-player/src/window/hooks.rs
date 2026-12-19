@@ -292,6 +292,20 @@ impl PlaybackHooks for Hooks {
         }
         self.rate.observe(self.rate_time(), sample);
         self.publish_rate();
+        super::state::log_stream_trace(
+            "stream.sample",
+            serde_json::json!({
+                "receivedFps": sample.received_fps,
+                "renderedFps": sample.rendered_fps,
+                "receivedKbps": sample.received_kbps,
+                "networkLoss": sample.network_loss_percent,
+                "jitterLoss": sample.jitter_loss_percent,
+                "rttMs": sample.rtt_ms,
+                "hostMs": sample.host_ms,
+                "decodeMs": sample.decode_ms,
+                "renderMs": sample.render_ms,
+            }),
+        );
         if let Ok(mut performance) = self.controls.performance.lock() {
             performance.sample = Some(sample);
         }

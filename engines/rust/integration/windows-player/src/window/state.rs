@@ -82,6 +82,64 @@ pub(super) fn save_display_mode_preference(fullscreen: bool) {
     }
 }
 
+pub(super) fn stream_trace_flag_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        std::path::PathBuf::from(base)
+            .join("ATIPiu Labs")
+            .join("PiuLink Client")
+            .join("debug-trace.flag")
+    })
+}
+
+pub(super) fn stream_trace_log_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        std::path::PathBuf::from(base)
+            .join("ATIPiu Labs")
+            .join("PiuLink Client")
+            .join("logs")
+            .join("stream-trace.jsonl")
+    })
+}
+
+pub(super) fn stream_trace_enabled() -> bool {
+    if std::env::var("PIULINK_STREAM_TRACE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+    {
+        return true;
+    }
+    stream_trace_flag_path().is_some_and(|p| p.exists())
+}
+
+pub(super) fn log_stream_trace(event: &str, data: serde_json::Value) {
+    if !stream_trace_enabled() {
+        return;
+    }
+    let Some(path) = stream_trace_log_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let line = serde_json::json!({
+        "tsMs": ts_ms,
+        "event": event,
+        "data": data,
+    });
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 fn load_bool_setting_at(subkey: *const u16, value_name: *const u16) -> bool {
     let mut value = 0u32;
     let mut size = std::mem::size_of_val(&value) as u32;

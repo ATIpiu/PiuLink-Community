@@ -47,6 +47,7 @@ const HELP: &str = "PiuLink Client CLI for Windows
     piulink status [--json]                  Show client version, saved host count, and port config
     piulink tunnel [--json]                  Check local UDP bind and STUN/ICE reachability
     piulink stream-stats [--json]            Show recent stream/decoder diagnostic events
+    piulink trace <on|off|status> [--json]   Toggle detailed per-second stream trace logging
     piulink logs [--lines N] [--json]        Show recent local client diagnostic events
     piulink version [--json]                 Show client CLI version and platform info
     piulink skill <show|status|install>      Inspect or install the AI diagnostic skill
@@ -159,6 +160,8 @@ fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
     }
     match command.as_slice() {
         [] | ["-h" | "--help" | "help"] if !json_output => outln(format_args!("{HELP}"))?,
+        ["trace", mode] => handle_trace_command(mode, json_output)?,
+        ["trace"] => handle_trace_command("status", json_output)?,
         ["hosts"] => {
             let items = profiles::hosts()?;
             print_list(&items, json_output, "No saved Hosts.", |host| {
@@ -1128,6 +1131,51 @@ fn skill_cmd(options: &[&str], json_output: bool) -> Result<u8, Error> {
             "Usage: piulink skill <show|status|install> [--agent claude|codex|cursor|agents|all] [--path DIR] [--json]".into(),
         )),
     }
+}
+
+fn handle_trace_command(mode: &str, json_output: bool) -> Result<(), Error> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| Error::Operation("无法定位 LOCALAPPDATA 目录。".into()))?
+        .join("ATIPiu Labs")
+        .join("PiuLink Client");
+    let flag_path = base.join("debug-trace.flag");
+    let log_path = base.join("logs").join("stream-trace.jsonl");
+    match mode {
+        "on" | "enable" | "1" => {
+            std::fs::create_dir_all(&base)
+                .map_err(|e| Error::Operation(format!("无法创建配置目录：{e}")))?;
+            std::fs::write(&flag_path, "1\n")
+                .map_err(|e| Error::Operation(format!("无法开启详细串流日志：{e}")))?;
+        }
+        "off" | "disable" | "0" => {
+            let _ = std::fs::remove_file(&flag_path);
+        }
+        "status" => {}
+        _ => {
+            return Err(Error::Usage(
+                "Usage: piulink trace <on|off|status> [--json]".into(),
+            ));
+        }
+    }
+    let enabled = flag_path.exists();
+    let bytes = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    if json_output {
+        print_json(&json!({
+            "enabled": enabled,
+            "flagPath": flag_path.display().to_string(),
+            "logPath": log_path.display().to_string(),
+            "logBytes": bytes,
+        }))?;
+    } else {
+        outln(format_args!(
+            "stream-trace: {}\nlog: {} ({} bytes)",
+            if enabled { "ON" } else { "OFF" },
+            log_path.display(),
+            bytes
+        ))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

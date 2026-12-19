@@ -99,6 +99,12 @@ impl RateControl {
         }
         if let Some(request) = self.pending.pop_front() {
             let op = request.operation();
+            if !native {
+                // Non-native FFmpeg encoders (QSV/Software) cannot change bitrate without
+                // respawning capture + encoder processes, which causes severe frame drops.
+                self.reply(op, 0, endpoint, key)?;
+                return Ok(());
+            }
             // The encoder replacement waits for this media thread to send its
             // first keyframe. Keep ENet, audio and the current picture moving.
             let live = live.clone();
