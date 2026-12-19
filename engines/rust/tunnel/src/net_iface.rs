@@ -83,6 +83,16 @@ pub(crate) fn physical(name: &str) -> bool {
             "wireguard",
             "zerotier",
             "vethernet",
+            "vmenet",
+            "feth",
+            "zt",
+            "cni",
+            "flannel",
+            "cilium",
+            "podman",
+            "lxc",
+            "incus",
+            "cali",
             "veth",
             "virbr",
             "br-",
@@ -105,6 +115,7 @@ pub(crate) fn physical(name: &str) -> bool {
             "swlan",
             "p2p",
             "ap0",
+            "ap1",
             "ims",
             "v4-epdg",
         ]
@@ -145,7 +156,52 @@ fn windows_description_is_virtual(desc: &str) -> bool {
     .any(|kw| desc.contains(kw))
 }
 
-pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
+pub(crate) const UDP_RECV_NETWORK_DOWN_BACKOFF: Duration = Duration::from_millis(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UdpRecvErrorClass {
+    Transient,
+    NetworkDown,
+    Fatal,
+}
+
+pub(crate) fn is_network_down_udp_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ENETDOWN
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::EHOSTUNREACH
+                | libc::EADDRNOTAVAIL
+        )
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        err.raw_os_error(),
+        Some(10049 | 10050 | 10051 | 10052 | 10065)
+    ) {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn classify_udp_recv_error(err: &io::Error) -> UdpRecvErrorClass {
+    if is_network_down_udp_error(err) {
+        return UdpRecvErrorClass::NetworkDown;
+    }
     if matches!(
         err.kind(),
         io::ErrorKind::ConnectionReset
@@ -154,30 +210,24 @@ pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
             | io::ErrorKind::Interrupted
             | io::ErrorKind::WouldBlock
     ) {
-        return true;
+        return UdpRecvErrorClass::Transient;
     }
     #[cfg(unix)]
-    if matches!(
-        err.raw_os_error(),
-        Some(
-            libc::ENOBUFS
-                | libc::EMSGSIZE
-                | libc::ENETUNREACH
-                | libc::EHOSTUNREACH
-                | libc::ENETDOWN
-                | libc::EHOSTDOWN
-        )
-    ) {
-        return true;
+    if matches!(err.raw_os_error(), Some(libc::ENOBUFS | libc::EMSGSIZE)) {
+        return UdpRecvErrorClass::Transient;
     }
     #[cfg(windows)]
     if matches!(
         err.raw_os_error(),
-        Some(996 | 997 | 10035 | 10036 | 10037 | 10040 | 10050 | 10051 | 10052 | 10054 | 10055 | 10061 | 10065)
+        Some(996 | 997 | 10035 | 10036 | 10037 | 10040 | 10054 | 10055 | 10061)
     ) {
-        return true;
+        return UdpRecvErrorClass::Transient;
     }
-    false
+    UdpRecvErrorClass::Fatal
+}
+
+pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
+    !matches!(classify_udp_recv_error(err), UdpRecvErrorClass::Fatal)
 }
 
 pub(crate) fn is_transient_udp_send_error(err: &io::Error) -> bool {
@@ -725,7 +775,11 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
 #[cfg(any(not(windows), test))]
 fn unix_iface_rank(name: &str) -> u8 {
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with("en") || lower.starts_with("wlan") {
+    if lower.starts_with("en")
+        || lower.starts_with("wlan")
+        || lower.starts_with("wlp")
+        || lower.starts_with("wlo")
+    {
         0
     } else if lower.starts_with("v4-rmnet")
         || lower.starts_with("rmnet_data")
@@ -1166,8 +1220,15 @@ pub(crate) async fn resolve_ipv6_via_direct_dns(
                         return Some(SocketAddr::new(IpAddr::V6(ip), port));
                     }
                 }
-                Ok(Err(ref err)) if is_transient_udp_recv_error(err) => continue,
-                Ok(Err(_)) | Err(_) => break,
+                Ok(Err(ref err)) => match classify_udp_recv_error(err) {
+                    UdpRecvErrorClass::Transient => continue,
+                    UdpRecvErrorClass::NetworkDown => {
+                        tokio::time::sleep(UDP_RECV_NETWORK_DOWN_BACKOFF.min(remaining)).await;
+                        continue;
+                    }
+                    UdpRecvErrorClass::Fatal => break,
+                },
+                Err(_) => break,
             }
         }
     }
@@ -1207,8 +1268,15 @@ pub(crate) async fn resolve_ipv4_via_direct_dns(
                         return Some(SocketAddr::new(IpAddr::V4(ip), port));
                     }
                 }
-                Ok(Err(ref err)) if is_transient_udp_recv_error(err) => continue,
-                Ok(Err(_)) | Err(_) => break,
+                Ok(Err(ref err)) => match classify_udp_recv_error(err) {
+                    UdpRecvErrorClass::Transient => continue,
+                    UdpRecvErrorClass::NetworkDown => {
+                        tokio::time::sleep(UDP_RECV_NETWORK_DOWN_BACKOFF.min(remaining)).await;
+                        continue;
+                    }
+                    UdpRecvErrorClass::Fatal => break,
+                },
+                Err(_) => break,
             }
         }
     }
@@ -1270,15 +1338,24 @@ mod dns_request_tests {
             "swlan0",
             "p2p0",
             "ap0",
+            "ap1",
+            "vmenet0",
+            "feth0",
+            "zt3j2k4l5m",
+            "cni0",
+            "flannel.1",
+            "podman0",
             "ims0",
             "v4-epdg0",
         ] {
             assert!(!physical(excluded), "{excluded} should be excluded");
         }
-        for allowed in ["wlan0", "v4-rmnet_data0", "rmnet_data1", "ccmni0", "en0"] {
+        for allowed in ["wlan0", "wlp2s0", "wlo1", "v4-rmnet_data0", "rmnet_data1", "ccmni0", "en0"] {
             assert!(physical(allowed), "{allowed} should be allowed");
         }
         assert_eq!(unix_iface_rank("wlan0"), 0);
+        assert_eq!(unix_iface_rank("wlp2s0"), 0);
+        assert_eq!(unix_iface_rank("wlo1"), 0);
         assert_eq!(unix_iface_rank("en0"), 0);
         assert_eq!(unix_iface_rank("v4-rmnet_data0"), 1);
         assert_eq!(unix_iface_rank("rmnet_data0"), 1);
@@ -1337,10 +1414,81 @@ mod dns_request_tests {
     #[cfg(windows)]
     #[test]
     fn transient_udp_recv_error_covers_windows_wsa_codes() {
-        for code in [10040, 10050, 10051, 10052, 10054, 10055, 10061, 10065] {
+        for code in [10040, 10049, 10050, 10051, 10052, 10054, 10055, 10061, 10065] {
             assert!(is_transient_udp_recv_error(&io::Error::from_raw_os_error(
                 code
             )));
+        }
+    }
+
+    #[test]
+    fn classifies_udp_recv_errors_into_transient_network_down_and_fatal() {
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionAborted,
+        ] {
+            assert_eq!(
+                classify_udp_recv_error(&io::Error::from(kind)),
+                UdpRecvErrorClass::Transient
+            );
+        }
+        for kind in [
+            io::ErrorKind::NetworkDown,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::AddrNotAvailable,
+        ] {
+            assert_eq!(
+                classify_udp_recv_error(&io::Error::from(kind)),
+                UdpRecvErrorClass::NetworkDown
+            );
+        }
+        assert_eq!(
+            classify_udp_recv_error(&io::Error::from(io::ErrorKind::PermissionDenied)),
+            UdpRecvErrorClass::Fatal
+        );
+        #[cfg(windows)]
+        {
+            for code in [10049, 10050, 10051, 10052, 10065] {
+                assert_eq!(
+                    classify_udp_recv_error(&io::Error::from_raw_os_error(code)),
+                    UdpRecvErrorClass::NetworkDown,
+                    "WSA {code} should be NetworkDown"
+                );
+            }
+            for code in [996, 997, 10035, 10036, 10037, 10040, 10054, 10055, 10061] {
+                assert_eq!(
+                    classify_udp_recv_error(&io::Error::from_raw_os_error(code)),
+                    UdpRecvErrorClass::Transient,
+                    "WSA {code} should be Transient"
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            for code in [
+                libc::ENETDOWN,
+                libc::ENETUNREACH,
+                libc::EHOSTDOWN,
+                libc::EHOSTUNREACH,
+                libc::EADDRNOTAVAIL,
+            ] {
+                assert_eq!(
+                    classify_udp_recv_error(&io::Error::from_raw_os_error(code)),
+                    UdpRecvErrorClass::NetworkDown,
+                    "errno {code} should be NetworkDown"
+                );
+            }
+            for code in [libc::ENOBUFS, libc::EMSGSIZE] {
+                assert_eq!(
+                    classify_udp_recv_error(&io::Error::from_raw_os_error(code)),
+                    UdpRecvErrorClass::Transient,
+                    "errno {code} should be Transient"
+                );
+            }
         }
     }
 }

@@ -31,6 +31,58 @@ const HDR_STATUS: u16 = 0x010e;
 const DECODE_QUEUE_CAPACITY: usize = 8;
 const NO_DECODED_FRAME_MS: u64 = u64::MAX;
 
+fn trace_playback_event(event: &str, detail: &str) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        if std::env::var("PIULINK_STREAM_TRACE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+        {
+            return true;
+        }
+        std::env::var_os("LOCALAPPDATA")
+            .map(|base| {
+                std::path::PathBuf::from(base)
+                    .join("ATIPiu Labs")
+                    .join("PiuLink Client")
+                    .join("debug-trace.flag")
+                    .exists()
+            })
+            .unwrap_or(false)
+    });
+    if !enabled {
+        return;
+    }
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(base)
+        .join("ATIPiu Labs")
+        .join("PiuLink Client")
+        .join("logs")
+        .join("stream-trace.jsonl");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let line = serde_json::json!({
+        "tsMs": ts_ms,
+        "event": event,
+        "detail": detail,
+    });
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum StartupPhase {
     Negotiating,
@@ -299,6 +351,10 @@ pub fn play(
                         }
                         Err(error) => {
                             consecutive_decode_errors += 1;
+                            trace_playback_event(
+                                "decode.error",
+                                &format!("consecutive={consecutive_decode_errors} hresult={:#010x} err={error}", error.code().0 as u32),
+                            );
                             if consecutive_decode_errors < MAX_CONSECUTIVE_DECODE_ERRORS {
                                 wait_idr = true;
                                 dec_needs_idr.store(true, Ordering::Release);
@@ -689,12 +745,14 @@ fn drain_receive_events(
                     }
                     EnqueueDecode::DroppedNeedKeyframe => {
                         *needs_idr = true;
+                        trace_playback_event("decode.queue_dropped", "decode_queue_full");
                         let promoted = receiver.pop_ready();
                         let promoted_is_idr = matches!(
                             &promoted,
                             Some(ReceiveEvent::Frame(u)) if u.keyframe
                         );
                         if !promoted_is_idr && last_idr.elapsed() >= IDR_DEBOUNCE {
+                            trace_playback_event("decode.need_keyframe", "decode_queue_full");
                             let _ = video_tx.send(VideoEvent::NeedKeyframe);
                             *last_idr = Instant::now();
                         }
@@ -711,6 +769,7 @@ fn drain_receive_events(
                     Some(ReceiveEvent::Frame(u)) if u.keyframe
                 );
                 if !promoted_is_idr && last_idr.elapsed() >= IDR_DEBOUNCE {
+                    trace_playback_event("decode.need_keyframe", "receiver_gap");
                     let _ = video_tx.send(VideoEvent::NeedKeyframe);
                     *last_idr = Instant::now();
                 }
