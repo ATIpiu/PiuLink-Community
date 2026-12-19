@@ -77,5 +77,11 @@ piulink-linux-host set-port 48989
 
 ---
 
-## 附录：内测独立辅助工具
-仓库内另有面向开发排查/内测场景的独立工具（非普通用户必装）：`PiuLink Assist`（远程诊断协助）、`PiuLink Files`（独立文件调试工具），普通日常使用请直接使用统一主安装包。
+## 附录：远程诊断助手（Windows / macOS / Linux）
+如遇复杂网络打洞、显卡编码或显示恢复故障需要远程协助排查，可直接前往官网下载中心（`https://blog.atipiu.org/piulink/#downloads`）对应平台页面下载 **PiuLink 远程诊断助手**（`TLS 1.3 · 零驻留`，退出即销毁，不安装后台服务）：
+
+- **Windows x64**：`PiuLink-RemoteAssist-0.1.0-win-x64.exe`（双击运行，授权后即可协助排查，关闭窗口立即断开）
+- **macOS（Apple Silicon / Intel 通用）**：`PiuLink-RemoteAssist-0.1.0-macos-universal.zip`（解压后运行 `PiuLink-RemoteAssist.app`）
+- **Linux x64（静态编译免依赖）**：`PiuLink-RemoteAssist-0.1.0-linux-x64.tar.gz`（解压后在终端运行 `./PiuLink-RemoteAssist`，按 `Ctrl+C` 退出即清理）
+
+普通日常使用请直接使用官网各平台统一主安装包。

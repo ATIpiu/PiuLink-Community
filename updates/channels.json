@@ -142,5 +142,26 @@
     "bytes": 3151380,
     "sha256": "cee137226b6af16c56b841e8ba2c8b30422a7c4dd2eb5eeb675a150b9ba6bf73",
     "mapSha256": "886ea27b140d70c56bfdb4fabcac510945d12abae878819961d7edf2f91386c3"
+  },
+  "win-assist": {
+    "version": "0.1.0",
+    "tag": "assist-0.1.0",
+    "name": "PiuLink-RemoteAssist-0.1.0-win-x64.exe",
+    "bytes": 3728384,
+    "sha256": "6d81cad0300813068551c91f78332839c9c532d9a2e94da76e54d7c4f9d4ecc9"
+  },
+  "mac-assist": {
+    "version": "0.1.0",
+    "tag": "assist-0.1.0",
+    "name": "PiuLink-RemoteAssist-0.1.0-macos-universal.zip",
+    "bytes": 8161077,
+    "sha256": "c9570df019395b1d5985910ab11df480f91dcb19d092cee499c370ed2007589c"
+  },
+  "linux-assist": {
+    "version": "0.1.0",
+    "tag": "assist-0.1.0",
+    "name": "PiuLink-RemoteAssist-0.1.0-linux-x64.tar.gz",
+    "bytes": 2013159,
+    "sha256": "220335b43fb70a40005a6fd900cad18e5cae107c9dde93759fd4868b8c662808"
   }
 }

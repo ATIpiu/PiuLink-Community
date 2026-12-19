@@ -86,13 +86,16 @@ def sync_catalog(channels: dict, release_date: str) -> None:
     )
     package_specs = [
         ("win-suite", None),
+        ("win-assist", None),
         ("android-client", None),
         ("android-arm64", None),
         ("mac-arm64", None),
         ("mac-x64", None),
+        ("mac-assist", None),
         ("ios-client", None),
         ("harmony-client", None),
         ("linux-suite", None),
+        ("linux-assist", None),
     ]
     for pkg_id, portable_id in package_specs:
         text = update_package_block(
@@ -125,13 +128,16 @@ def sync_device(channels: dict) -> None:
 def sync_integrity(channels: dict) -> None:
     keys = [
         "win-suite",
+        "win-assist",
         "android-client",
         "android-arm64",
         "mac-arm64",
         "mac-x64",
+        "mac-assist",
         "ios-client",
         "harmony-client",
         "linux-suite",
+        "linux-assist",
     ]
     integrity = {}
     for key in keys:

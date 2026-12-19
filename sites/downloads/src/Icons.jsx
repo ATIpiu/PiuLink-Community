@@ -40,6 +40,13 @@ const strokes = {
       <path d="M10.5 18.5h3" />
     </>
   ),
+  assist: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="m7.5 9.5 3 2.5-3 2.5" />
+      <path d="M12.5 14.5h4" />
+    </>
+  ),
 };
 
 export function Icon({ name, size = 20 }) {
