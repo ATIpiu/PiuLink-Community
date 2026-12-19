@@ -1,68 +1,68 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Plan B: Modern IDE Dark Frosted Glass Palette -->
-    <color name="piulink_background">#0E151B</color>
-    <color name="piulink_rail">#16222B</color>
-    <color name="piulink_surface">#BD182026</color>
-    <color name="piulink_surface_secondary">#14FFFFFF</color>
-    <color name="piulink_surface_pressed">#24FFFFFF</color>
-    <color name="piulink_text_primary">#F1F5F9</color>
-    <color name="piulink_text_secondary">#8DA1B0</color>
-    <color name="piulink_blue">#8EC5D0</color>
-    <color name="piulink_blue_pressed">#A5D5DF</color>
-    <color name="piulink_blue_soft">#248EC5D0</color>
-    <color name="piulink_purple">#7CB5C2</color>
-    <color name="piulink_success">#4ADE80</color>
-    <color name="piulink_warning">#FBBF24</color>
-    <color name="piulink_danger">#F87171</color>
-    <color name="piulink_danger_fill">#29F87171</color>
-    <color name="piulink_danger_rim">#4DF87171</color>
-    <color name="piulink_divider">#12FFFFFF</color>
-    <color name="piulink_focus">#8EC5D0</color>
-    <color name="piulink_on_accent">#0F1C22</color>
+    <!-- V6.6 Dark Palette -->
+    <color name="piulink_background">#0E1420</color>
+    <color name="piulink_rail">#181F2E</color>
+    <color name="piulink_surface">#181F2E</color>
+    <color name="piulink_surface_secondary">#222C3E</color>
+    <color name="piulink_surface_pressed">#2A364C</color>
+    <color name="piulink_text_primary">#F0F4FF</color>
+    <color name="piulink_text_secondary">#B1BDD1</color>
+    <color name="piulink_blue">#94B7FF</color>
+    <color name="piulink_blue_pressed">#7AA3F7</color>
+    <color name="piulink_blue_soft">#20365A</color>
+    <color name="piulink_purple">#3261E7</color>
+    <color name="piulink_success">#63DFB6</color>
+    <color name="piulink_warning">#FFC97E</color>
+    <color name="piulink_danger">#FF949A</color>
+    <color name="piulink_danger_fill">#47212C</color>
+    <color name="piulink_danger_rim">#55FF949A</color>
+    <color name="piulink_divider">#2C374B</color>
+    <color name="piulink_focus">#94B7FF</color>
+    <color name="piulink_on_accent">#0E1420</color>
     <color name="home_desktop_text">@color/piulink_on_accent</color>
-    <color name="piulink_overlay">#B80E151B</color>
+    <color name="piulink_overlay">#B8050913</color>
 
-    <!-- Plan B Explicit Elevation & Glass Tokens (L0-L4 Dark IDE Glass) -->
-    <color name="plan_b_canvas_start">#0E151B</color>
-    <color name="plan_b_canvas_end">#16222B</color>
-    <color name="plan_b_glass_l1">#BD182026</color>
-    <color name="plan_b_rim_l1">#24FFFFFF</color>
-    <color name="plan_b_glass_l3">#E01C252C</color>
-    <color name="plan_b_rim_l3">#2EFFFFFF</color>
-    <color name="plan_b_surface_control">#14FFFFFF</color>
-    <color name="plan_b_border_hairline">#12FFFFFF</color>
+    <!-- V6.6 Dark Surface & Elevation Tokens -->
+    <color name="plan_b_canvas_start">#0E1420</color>
+    <color name="plan_b_canvas_end">#0E1420</color>
+    <color name="plan_b_glass_l1">#181F2E</color>
+    <color name="plan_b_rim_l1">#2C374B</color>
+    <color name="plan_b_glass_l3">#F0181F2E</color>
+    <color name="plan_b_rim_l3">#3A4760</color>
+    <color name="plan_b_surface_control">#222C3E</color>
+    <color name="plan_b_border_hairline">#2C374B</color>
 
-    <!-- Semantic Home & Glass Dark Tokens -->
+    <!-- Semantic Home & Surface Dark Tokens -->
     <color name="home_canvas">@color/piulink_background</color>
     <color name="home_ink">@color/piulink_text_primary</color>
     <color name="home_muted">@color/piulink_text_secondary</color>
     <color name="home_line">@color/piulink_divider</color>
-    <color name="home_device_start">#BD1C262E</color>
-    <color name="home_device_end">#BD161E24</color>
+    <color name="home_device_start">#181F2E</color>
+    <color name="home_device_end">#181F2E</color>
     <color name="home_device_action">@color/piulink_blue</color>
     <color name="home_device_online">@color/piulink_success</color>
 
-    <color name="airbuddy_glass_top">#E01C252C</color>
-    <color name="airbuddy_glass_bottom">#E0151D23</color>
-    <color name="airbuddy_glass_rim">#24FFFFFF</color>
-    <color name="airbuddy_glass_rim_strong">#2EFFFFFF</color>
-    <color name="airbuddy_glass_rim_subtle">#24FFFFFF</color>
-    <color name="airbuddy_input_fill">#14FFFFFF</color>
-    <color name="airbuddy_input_rim">#24FFFFFF</color>
-    <color name="airbuddy_inner_divider">@color/plan_b_border_hairline</color>
-    <color name="airbuddy_switch_off">#1FFFFFFF</color>
-    <color name="airbuddy_switch_off_disabled">#12FFFFFF</color>
-    <color name="airbuddy_switch_on_disabled">#668EC5D0</color>
-    <color name="airbuddy_mode_track">#14FFFFFF</color>
-    <color name="airbuddy_online_badge_bg">#244ADE80</color>
-    <color name="airbuddy_online_badge_rim">#454ADE80</color>
-    <color name="airbuddy_pair_badge_bg">#24FBBF24</color>
-    <color name="airbuddy_pair_badge_rim">#45FBBF24</color>
-    <color name="airbuddy_offline_badge_bg">#29F87171</color>
-    <color name="airbuddy_offline_badge_rim">#45F87171</color>
-    <color name="airbuddy_neutral_badge_bg">#14FFFFFF</color>
-    <color name="airbuddy_neutral_badge_rim">#24FFFFFF</color>
+    <color name="airbuddy_glass_top">#181F2E</color>
+    <color name="airbuddy_glass_bottom">#151C2A</color>
+    <color name="airbuddy_glass_rim">#2C374B</color>
+    <color name="airbuddy_glass_rim_strong">#3A4760</color>
+    <color name="airbuddy_glass_rim_subtle">#2C374B</color>
+    <color name="airbuddy_input_fill">#222C3E</color>
+    <color name="airbuddy_input_rim">#2C374B</color>
+    <color name="airbuddy_inner_divider">@color/piulink_divider</color>
+    <color name="airbuddy_switch_off">#46546B</color>
+    <color name="airbuddy_switch_off_disabled">#2C374B</color>
+    <color name="airbuddy_switch_on_disabled">#6694B7FF</color>
+    <color name="airbuddy_mode_track">#222C3E</color>
+    <color name="airbuddy_online_badge_bg">#13392F</color>
+    <color name="airbuddy_online_badge_rim">#4563DFB6</color>
+    <color name="airbuddy_pair_badge_bg">#46331F</color>
+    <color name="airbuddy_pair_badge_rim">#45FFC97E</color>
+    <color name="airbuddy_offline_badge_bg">#47212C</color>
+    <color name="airbuddy_offline_badge_rim">#45FF949A</color>
+    <color name="airbuddy_neutral_badge_bg">#222C3E</color>
+    <color name="airbuddy_neutral_badge_rim">#2C374B</color>
     <color name="airbuddy_stream_card">@color/plan_b_stream_l2</color>
     <color name="airbuddy_stream_card_deep">@color/plan_b_stream_l2_end</color>
 </resources>

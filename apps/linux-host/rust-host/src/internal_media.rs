@@ -233,7 +233,7 @@ fn run_video_stream(
     Ok(())
 }
 
-fn try_run_gstreamer_video(
+fn build_gstreamer_video_args(
     width: u32,
     height: u32,
     fps: u32,
@@ -241,7 +241,12 @@ fn try_run_gstreamer_video(
     is_testsrc: bool,
     draw_mouse: bool,
     encoder: &str,
-) -> io::Result<std::process::ExitStatus> {
+) -> Vec<String> {
+    let fps = fps.max(1);
+    let gop = (fps / 2).max(15);
+    let is_hevc = encoder.contains("265") || encoder.contains("hevc");
+    let is_vaapi = encoder.contains("vaapi") || encoder == "vah264enc" || encoder == "vah265enc";
+
     let mut args = vec!["-q".to_string()];
     if is_testsrc {
         args.extend([
@@ -267,34 +272,80 @@ fn try_run_gstreamer_video(
         format!("video/x-raw,format=I420,width={width},height={height}"),
         "!".into(),
     ]);
-    if encoder.contains("vaapi") {
+    if is_hevc {
+        if is_vaapi {
+            args.extend([
+                "vah265enc".into(),
+                format!("bitrate={bitrate_kbps}"),
+                "rate-control=cbr".into(),
+                format!("key-int-max={gop}"),
+            ]);
+        } else {
+            args.extend([
+                "x265enc".into(),
+                "tune=zerolatency".into(),
+                "speed-preset=ultrafast".into(),
+                format!("bitrate={bitrate_kbps}"),
+                format!("key-int-max={gop}"),
+            ]);
+        }
         args.extend([
-            "vah264enc".into(),
-            format!("bitrate={bitrate_kbps}"),
-            "rate-control=cbr".into(),
+            "!".into(),
+            "h265parse".into(),
+            "config-interval=-1".into(),
+            "!".into(),
+            "video/x-h265,stream-format=byte-stream,alignment=au".into(),
         ]);
     } else {
+        if is_vaapi {
+            args.extend([
+                "vah264enc".into(),
+                format!("bitrate={bitrate_kbps}"),
+                "rate-control=cbr".into(),
+                format!("key-int-max={gop}"),
+            ]);
+        } else {
+            args.extend([
+                "x264enc".into(),
+                "tune=zerolatency".into(),
+                "speed-preset=ultrafast".into(),
+                format!("bitrate={bitrate_kbps}"),
+                format!("key-int-max={gop}"),
+                "bframes=0".into(),
+                "aud=true".into(),
+                "byte-stream=true".into(),
+            ]);
+        }
         args.extend([
-            "x264enc".into(),
-            "tune=zerolatency".into(),
-            "speed-preset=ultrafast".into(),
-            format!("bitrate={bitrate_kbps}"),
-            format!("key-int-max={}", fps.max(30) * 2),
-            "bframes=0".into(),
-            "aud=true".into(),
-            "byte-stream=true".into(),
+            "!".into(),
+            "h264parse".into(),
+            "config-interval=-1".into(),
+            "!".into(),
+            "video/x-h264,stream-format=byte-stream,alignment=au".into(),
         ]);
     }
-    args.extend([
-        "!".into(),
-        "h264parse".into(),
-        "config-interval=-1".into(),
-        "!".into(),
-        "video/x-h264,stream-format=byte-stream,alignment=au".into(),
-        "!".into(),
-        "fdsink".into(),
-        "fd=1".into(),
-    ]);
+    args.extend(["!".into(), "fdsink".into(), "fd=1".into()]);
+    args
+}
+
+fn try_run_gstreamer_video(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    is_testsrc: bool,
+    draw_mouse: bool,
+    encoder: &str,
+) -> io::Result<std::process::ExitStatus> {
+    let args = build_gstreamer_video_args(
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        is_testsrc,
+        draw_mouse,
+        encoder,
+    );
 
     Command::new("gst-launch-1.0")
         .args(&args)
@@ -302,6 +353,14 @@ fn try_run_gstreamer_video(
         .stdout(Stdio::inherit())
         .stderr(Stdio::null())
         .status()
+}
+
+fn advance_silence_deadline(next_due: &mut Instant, now: Instant, period: Duration) -> Duration {
+    *next_due += period;
+    if now.saturating_duration_since(*next_due) > Duration::from_millis(50) {
+        *next_due = now + period;
+    }
+    next_due.saturating_duration_since(now)
 }
 
 #[cfg(unix)]
@@ -414,8 +473,8 @@ fn run_audio_stream(monitor: &str, frame_duration_ms: u32, bitrate_bps: u32) -> 
         }
 
         let mut stdout = io::stdout().lock();
+        let mut next_due = Instant::now();
         loop {
-            let started = Instant::now();
             if let (Some(read_fn), false) = (pa_read_fn, pa_handle.is_null()) {
                 let mut pa_err: c_int = 0;
                 if read_fn(
@@ -430,6 +489,7 @@ fn run_audio_stream(monitor: &str, frame_duration_ms: u32, bitrate_bps: u32) -> 
                         free_fn(pa_handle);
                     }
                     pa_handle = null_mut();
+                    next_due = Instant::now();
                 }
             } else {
                 pcm.fill(0);
@@ -453,7 +513,8 @@ fn run_audio_stream(monitor: &str, frame_duration_ms: u32, bitrate_bps: u32) -> 
             }
 
             if pa_handle.is_null() {
-                if let Some(rem) = period.checked_sub(started.elapsed()) {
+                let rem = advance_silence_deadline(&mut next_due, Instant::now(), period);
+                if !rem.is_zero() {
                     std::thread::sleep(rem);
                 }
             }
@@ -737,5 +798,51 @@ mod tests {
         assert!(au.windows(5).any(|w| w == [0x00, 0x00, 0x00, 0x01, 0x65]));
         // 320/16 = 20, ceil(180/16) = 12 -> 240 MBs * 384 bytes = 92160+ bytes
         assert!(au.len() > 92_160);
+    }
+
+    #[test]
+    fn gstreamer_fallback_uses_half_second_gop_on_software_and_vaapi() {
+        for (fps, expected_gop) in [(30, 15), (60, 30), (120, 60)] {
+            for (enc, elem) in [
+                ("libx264", "x264enc"),
+                ("h264_vaapi", "vah264enc"),
+                ("libx265", "x265enc"),
+                ("hevc_vaapi", "vah265enc"),
+            ] {
+                let args = build_gstreamer_video_args(1280, 720, fps, 8000, true, false, enc);
+                assert!(args.iter().any(|a| a == elem), "args={args:?}");
+                let gop_arg = format!("key-int-max={expected_gop}");
+                assert!(args.iter().any(|a| a == &gop_arg), "args={args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn silence_deadline_preserves_cumulative_grid_and_resets_after_50ms_stall() {
+        let t0 = Instant::now();
+        let period = Duration::from_millis(5);
+        let mut next_due = t0;
+
+        // Iteration 0 finishes at +1ms -> sleeps remaining 4ms to t0+5ms.
+        assert_eq!(
+            advance_silence_deadline(&mut next_due, t0 + Duration::from_millis(1), period),
+            Duration::from_millis(4)
+        );
+        assert_eq!(next_due, t0 + Duration::from_millis(5));
+
+        // Iteration 1 wakes 2ms late (at +7ms) -> preserves t0+10ms grid (sleeps 3ms).
+        assert_eq!(
+            advance_silence_deadline(&mut next_due, t0 + Duration::from_millis(7), period),
+            Duration::from_millis(3)
+        );
+        assert_eq!(next_due, t0 + Duration::from_millis(10));
+
+        // Major >50ms stall (at +80ms, 65ms behind t0+15ms) -> resets to now + period.
+        let stalled_now = t0 + Duration::from_millis(80);
+        assert_eq!(
+            advance_silence_deadline(&mut next_due, stalled_now, period),
+            period
+        );
+        assert_eq!(next_due, stalled_now + period);
     }
 }

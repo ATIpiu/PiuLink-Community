@@ -11,7 +11,7 @@
 import { display } from '@kit.ArkUI';
 import { AppNav } from '../common/AppNav';
 import { LengthMetrics, ColorMetrics } from '@kit.ArkUI';
-import { common, Want, bundleManager } from '@kit.AbilityKit';
+import { common, ConfigurationConstant, Want, bundleManager } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { getSupportedDisplayRates } from '../utils/DisplayFrameRate';
 import { PreferencesUtil } from '../utils/PreferencesUtil';
@@ -114,7 +114,7 @@ interface SettingItem {
   title: string;
   subtitle?: string;
   tooltip?: string;
-  type: 'toggle' | 'select' | 'input' | 'action' | 'slider' | 'segment' | 'grid' | 'overlayPreview';
+  type: 'toggle' | 'select' | 'input' | 'action' | 'slider' | 'segment' | 'grid' | 'overlayPreview' | 'chips';
   key?: string;
   value?: string | boolean | number;
   options?: string[];
@@ -123,6 +123,11 @@ interface SettingItem {
   isPro?: boolean;     // 是否为 Pro 功能（需要开发者模式）
   visible?: boolean;   // 是否可见（用于条件显示子选项，默认 true）
   isRemoteChild?: boolean; // 远程设置的子项
+  // Chips 单行快速选择专用属性 (V6.6 .respick)
+  chipLabels?: string[];
+  chipValues?: string[];
+  onChipSelect?: (value: string) => void;
+  chipMoreLabel?: string;
   // Slider 专用属性
   min?: number;
   max?: number;
@@ -313,8 +318,9 @@ struct SettingsPageV2 {
   // UI 设置
   @StorageLink('smallIconMode') smallIconMode: boolean = false;
   @StorageLink('piulinkTransparentEffect') transparentEffect: boolean = true;
-  @State activeCategory: string = '全部';
-  private readonly categoryTabs: string[] = ['全部', '画面', '输入', '声音', '工具'];
+  @State private isDarkMode: boolean = false;
+  @State activeCategory: string = '画面';
+  private readonly categoryTabs: string[] = ['画面', '操控', '音频', '连接'];
   @State isUploadingDiagnostics: boolean = false;
   @State backgroundImageType: string = 'default';
   @State backgroundImageUrl: string = '';
@@ -406,11 +412,27 @@ struct SettingsPageV2 {
 
   aboutToAppear(): void {
     this.settingsPageVisible = true;
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.isDarkMode = ctx?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    } catch (_e) {
+      this.isDarkMode = false;
+    }
     this.loadVersionInfo();
     this.loadNativeResolution();
     this.loadSettings();
     this.loadDecoderCapabilities();
   }
+
+  private cBg(): string { return this.isDarkMode ? '#0E1420' : '#F5F7FB'; }
+  private cPaper(): string { return this.isDarkMode ? '#181F2E' : '#FFFFFF'; }
+  private cSoft(): string { return this.isDarkMode ? '#222C3E' : '#F1F4F9'; }
+  private cText(): string { return this.isDarkMode ? '#F0F4FF' : '#182238'; }
+  private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
+  private cMute(): string { return this.isDarkMode ? '#96A7BF' : '#718096'; }
+  private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cTint(): string { return this.isDarkMode ? '#20365A' : '#EDF3FF'; }
 
   aboutToDisappear(): void {
     this.settingsPageVisible = false;
@@ -1178,7 +1200,15 @@ struct SettingsPageV2 {
                 subtitle: this.resolution === 'native'
                   ? `本机 (${this.nativeWidth}×${this.nativeHeight})`
                   : this.resolution,
-                type: 'select',
+                type: 'chips',
+                value: this.resolution,
+                chipLabels: ['本机', '1080p', '1440p', '4K'],
+                chipValues: ['native', '1080p', '1440p', '4K'],
+                chipMoreLabel: '更多',
+                onChipSelect: (value: string) => {
+                  this.resolution = value;
+                  this.saveSetting(SettingsKeys.RESOLUTION, value);
+                },
                 action: () => this.showResolutionPicker()
               },
               {
@@ -1186,7 +1216,15 @@ struct SettingsPageV2 {
                 subtitle: this.fps.startsWith('自定义:') 
                   ? `${this.fps.split(':')[1]} FPS (自定义)` 
                   : this.fps,
-                type: 'select',
+                type: 'chips',
+                value: this.fps,
+                chipLabels: ['30', '60', '90', '120'],
+                chipValues: ['30 FPS', '60 FPS', '90 FPS', '120 FPS'],
+                chipMoreLabel: '更多',
+                onChipSelect: (value: string) => {
+                  this.fps = value;
+                  this.saveSetting(SettingsKeys.FPS, value);
+                },
                 action: () => this.showFpsPicker()
               },
               {
@@ -2873,7 +2911,7 @@ struct SettingsPageV2 {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(AppColors.Background)
+    .backgroundColor(this.cBg())
     .onAreaChange((_oldValue: Area, newValue: Area) => {
       const width = newValue.width as number;
       this.isWideScreen = width > 840;
@@ -2899,55 +2937,48 @@ struct SettingsPageV2 {
   @Builder
   TitleBar() {
     Row() {
-      Button({ type: ButtonType.Circle }) {
+      Button({ type: ButtonType.Normal }) {
         Image($r('app.media.ic_back'))
-          .width(AppSizes.IconMedium)
-          .height(AppSizes.IconMedium)
-          .fillColor(AppColors.Primary)
+          .width(20)
+          .height(20)
+          .fillColor(this.cText())
       }
-      .width(40)
-      .height(40)
-      .backgroundColor(AppColors.Surface)
-      .borderWidth(1)
-      .borderColor(AppColors.CardBorder)
+      .width(38)
+      .height(38)
+      .borderRadius(10)
+      .backgroundColor(this.cSoft())
       .onClick(() => AppNav.pop())
 
-      Column() {
-        Text('设置')
-          .fontSize(AppSizes.FontTitle)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(AppColors.Primary)
-        Text('自定义串流体验')
-          .fontSize(AppSizes.FontCaption)
-          .fontColor(AppColors.TextSecondary)
-          .margin({ top: 2 })
-      }
-      .alignItems(HorizontalAlign.Start)
-      .margin({ left: AppSpacing.Medium })
+      Text('设置')
+        .fontSize(20)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(this.cText())
+        .margin({ left: 10 })
 
       Blank()
     }
     .width('100%')
+    .backgroundColor(this.cPaper())
     .padding({
-      left: AppSpacing.Large,
-      right: AppSpacing.Large,
-      top: this.topSafeHeight,
-      bottom: AppSpacing.Large
+      left: 14,
+      right: 16,
+      top: this.topSafeHeight + 2,
+      bottom: this.isWideScreen ? 12 : 6
     })
+    .border(this.isWideScreen ? { width: { bottom: 1 }, color: this.cLine() } : { width: 0 })
   }
 
   private isGroupInActiveCategory(groupId: string): boolean {
     switch (this.activeCategory) {
       case '画面':
-        return groupId === 'video' || groupId === 'post_process' || groupId === 'ui' ||
-          groupId === 'host' || groupId === 'performance';
-      case '输入':
+        return groupId === 'video' || groupId === 'post_process' || groupId === 'performance';
+      case '操控':
         return groupId === 'mouse' || groupId === 'osc' || groupId === 'gamepad' ||
           groupId === 'vibration' || groupId === 'usb_driver';
-      case '声音':
+      case '音频':
         return groupId === 'audio';
-      case '工具':
-        return groupId === 'backup' || groupId === 'about';
+      case '连接':
+        return groupId === 'host' || groupId === 'ui' || groupId === 'backup' || groupId === 'about';
       default:
         return true;
     }
@@ -2956,13 +2987,13 @@ struct SettingsPageV2 {
   private isHeaderInActiveCategory(title: string): boolean {
     switch (this.activeCategory) {
       case '画面':
-        return title === '画面与编码' || title === '外观与体验';
-      case '输入':
-        return title === '触控与键盘' || title === '声音与手柄';
-      case '声音':
+        return title === '画面与编码';
+      case '操控':
+        return title === '触控与键盘';
+      case '音频':
         return title === '声音与手柄';
-      case '工具':
-        return title === '工具与帮助';
+      case '连接':
+        return title === '外观与体验' || title === '工具与帮助';
       default:
         return true;
     }
@@ -2972,53 +3003,55 @@ struct SettingsPageV2 {
     this.activeCategory = tab;
     if (tab === '画面') {
       this.expandedGroup = 'video';
-    } else if (tab === '输入') {
+    } else if (tab === '操控') {
       this.expandedGroup = 'mouse';
-    } else if (tab === '声音') {
+    } else if (tab === '音频') {
       this.expandedGroup = 'audio';
-    } else if (tab === '工具') {
-      this.expandedGroup = 'about';
+    } else if (tab === '连接') {
+      this.expandedGroup = 'host';
     }
   }
 
   @Builder
   CategoryFilterBar() {
-    Scroll() {
-      Row({ space: 8 }) {
-        ForEach(this.categoryTabs, (tab: string) => {
+    Row({ space: 6 }) {
+      ForEach(this.categoryTabs, (tab: string) => {
+        Column() {
           Text(tab)
-            .fontSize(AppSizes.FontCaption)
+            .fontSize(14)
             .fontWeight(this.activeCategory === tab ? FontWeight.Bold : FontWeight.Medium)
-            .fontColor(this.activeCategory === tab ? AppColors.TextOnPrimary : AppColors.TextSecondary)
-            .padding({ left: 14, right: 14, top: 7, bottom: 7 })
-            .borderRadius(AppSizes.RadiusFull)
-            .backgroundColor(this.activeCategory === tab ? AppColors.Primary : AppColors.Surface)
-            .border({
-              width: 1,
-              color: this.activeCategory === tab ? AppColors.Primary : AppColors.CardBorder
-            })
-            .onClick(() => {
-              this.selectCategoryTab(tab);
-            })
-        }, (tab: string) => tab)
-      }
-      .padding({ left: AppSpacing.Large, right: AppSpacing.Large })
+            .fontColor(this.activeCategory === tab ? this.cBlue() : this.cSub())
+            .height(41)
+            .textAlign(TextAlign.Center)
+
+          Row()
+            .width(30)
+            .height(3)
+            .borderRadius(3)
+            .backgroundColor(this.activeCategory === tab ? this.cBlue() : Color.Transparent)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Center)
+        .onClick(() => {
+          this.selectCategoryTab(tab);
+        })
+      }, (tab: string) => tab)
     }
-    .scrollable(ScrollDirection.Horizontal)
-    .scrollBar(BarState.Off)
     .width('100%')
-    .padding({ bottom: AppSpacing.Small })
+    .padding({ left: 10, right: 10 })
+    .backgroundColor(this.cPaper())
+    .border({ width: { bottom: 1 }, color: this.cLine() })
   }
 
   @Builder
   SettingsCategoryHeader(title: string) {
     if (!this.isWideScreen && this.isHeaderInActiveCategory(title)) {
       Text(title)
-        .fontSize(AppSizes.FontCaption)
+        .fontSize(13)
         .fontWeight(FontWeight.Medium)
-        .fontColor(AppColors.TextSecondary)
+        .fontColor(this.cSub())
         .width('100%')
-        .padding({ left: AppSpacing.Small, top: AppSpacing.Medium, bottom: AppSpacing.XSmall })
+        .padding({ left: 4, top: 14, bottom: 6 })
     }
   }
 
@@ -3030,9 +3063,9 @@ struct SettingsPageV2 {
           Column({ space: 4 }) {
             if (index === 0 || this.sidebarGroups[index - 1].category !== meta.category) {
               Text(meta.category)
-                .fontSize(11)
+                .fontSize(11.5)
                 .fontWeight(FontWeight.Medium)
-                .fontColor(AppColors.TextSecondary)
+                .fontColor(this.cMute())
                 .width('100%')
                 .padding({ left: AppSpacing.Medium, top: index === 0 ? 4 : 10, bottom: 2 })
             }
@@ -3041,7 +3074,7 @@ struct SettingsPageV2 {
               Column() {
                 SymbolGlyph(meta.icon)
                   .fontSize(16)
-                  .fontColor([this.expandedGroup === meta.id ? AppColors.Primary : AppColors.TextSecondary])
+                  .fontColor([this.expandedGroup === meta.id ? this.cBlue() : this.cSub()])
                   .renderingStrategy(SymbolRenderingStrategy.SINGLE)
               }
               .width(24)
@@ -3050,20 +3083,18 @@ struct SettingsPageV2 {
               .alignItems(HorizontalAlign.Center)
 
               Text(meta.title)
-                .fontSize(AppSizes.FontCaption)
-                .fontWeight(this.expandedGroup === meta.id ? FontWeight.Bold : FontWeight.Normal)
-                .fontColor(this.expandedGroup === meta.id ? AppColors.Primary : AppColors.TextPrimary)
+                .fontSize(13.5)
+                .fontWeight(this.expandedGroup === meta.id ? FontWeight.Bold : FontWeight.Medium)
+                .fontColor(this.expandedGroup === meta.id ? this.cBlue() : this.cText())
                 .margin({ left: AppSpacing.Small })
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
             .width('100%')
-            .height(44)
+            .height(42)
             .padding({ left: AppSpacing.Medium, right: AppSpacing.Medium })
-            .borderRadius(AppSizes.RadiusMedium)
-            .backgroundColor(this.expandedGroup === meta.id ? AppColors.Surface : Color.Transparent)
-            .borderWidth(this.expandedGroup === meta.id ? 1 : 0)
-            .borderColor(this.expandedGroup === meta.id ? AppColors.CardBorder : Color.Transparent)
+            .borderRadius(10)
+            .backgroundColor(this.expandedGroup === meta.id ? this.cTint() : Color.Transparent)
             .onClick(() => {
               this.expandedGroup = meta.id;
             })
@@ -3074,8 +3105,10 @@ struct SettingsPageV2 {
       .width('100%')
       .padding({ left: AppSpacing.Medium, right: AppSpacing.Small, top: AppSpacing.Medium })
     }
-    .width(180)
+    .width(190)
     .height('100%')
+    .backgroundColor(this.cPaper())
+    .border({ width: { right: 1 }, color: this.cLine() })
     .scrollBar(BarState.Off)
     .edgeEffect(EdgeEffect.Spring)
     .align(Alignment.Top)
@@ -3094,67 +3127,64 @@ struct SettingsPageV2 {
 
               if (index < group.items.filter((i: SettingItem) => i.visible !== false).length - 1) {
                 Divider()
-                  .color(AppColors.CardBorder)
-                  .margin({ left: AppSpacing.Medium, right: AppSpacing.Medium })
+                  .color(this.cLine())
+                  .margin({ left: 16, right: 16 })
               }
             }, (item: SettingItem) => `${item.title}_${item.value}_${item.subtitle}_${item.disabled}_${item.visible}`)
           }
           .width('100%')
-          .backgroundColor(AppColors.CardBackground)
-          .borderRadius(AppSizes.RadiusLarge)
+          .backgroundColor(this.cPaper())
+          .borderRadius(16)
           .borderWidth(1)
-          .borderColor(AppColors.CardBorder)
+          .borderColor(this.cLine())
         }
         .width('100%')
       }
     } else if (this.isGroupInActiveCategory(group.id)) {
-      // 窄屏模式：分组标题 + 可折叠内容
+      // 窄屏模式：V6.6 卡片分组（点击可折叠/展开）
       Column() {
-        // 分组标题 - 带图标的霍虹风格（可点击展开/折叠）
         Row() {
-          // 分组图标
           Column() {
             SymbolGlyph(group.icon)
-              .fontSize(18)
-              .fontColor([AppColors.Primary])
+              .fontSize(16)
+              .fontColor([this.cBlue()])
               .renderingStrategy(SymbolRenderingStrategy.SINGLE)
           }
-          .width(28)
-          .height(28)
-          .borderRadius(8)
-          .backgroundColor(AppColors.Surface)
-          .borderWidth(1)
-          .borderColor(AppColors.CardBorder)
+          .width(30)
+          .height(30)
+          .borderRadius(9)
+          .backgroundColor(this.cTint())
           .justifyContent(FlexAlign.Center)
           .alignItems(HorizontalAlign.Center)
-          .margin({ right: AppSpacing.Small })
+          .margin({ right: 10 })
 
-          Text(group.title.toUpperCase())
-            .fontSize(AppSizes.FontCaption)
+          Text(group.title)
+            .fontSize(14.5)
             .fontWeight(FontWeight.Bold)
-            .fontColor(AppColors.Primary)
+            .fontColor(this.cText())
           
           Blank()
           
-          // 展开/折叠箭头
           Image($r('app.media.ic_arrow_right'))
-            .width(16)
-            .height(16)
-            .fillColor(AppColors.Primary)
+            .width(15)
+            .height(15)
+            .fillColor(this.cMute())
             .rotate({ angle: this.expandedGroup === group.id ? 90 : 0 })
             .animation({ duration: AppAnimation.Fast, curve: Curve.EaseInOut })
         }
         .width('100%')
-        .height(40)
+        .height(46)
         .alignItems(VerticalAlign.Center)
-        .padding({ left: AppSpacing.Small, right: AppSpacing.Medium })
-        .backgroundColor(this.expandedGroup === group.id ? AppColors.Surface : Color.Transparent)
-        .borderRadius(AppSizes.RadiusMedium)
+        .padding({ left: 14, right: 14 })
+        .backgroundColor(this.cPaper())
+        .borderRadius(this.expandedGroup === group.id ? { topLeft: 16, topRight: 16, bottomLeft: 0, bottomRight: 0 } : 16)
+        .borderWidth(1)
+        .borderColor(this.cLine())
         .focusable(true)
         .focusOnTouch(true)
         .focusBox({
           margin: LengthMetrics.vp(1),
-          strokeColor: ColorMetrics.rgba(0, 212, 255, 0.8),
+          strokeColor: ColorMetrics.rgba(49, 95, 223, 0.8),
           strokeWidth: LengthMetrics.vp(1.5)
         })
         .onKeyEvent((event: KeyEvent) => {
@@ -3176,7 +3206,7 @@ struct SettingsPageV2 {
           }
         })
 
-        // 设置项容器 - 深色卡片（可折叠）
+        // 设置项容器 - V6.6 16vp 圆角卡片
         if (this.expandedGroup === group.id) {
           Column() {
             ForEach(group.items.filter((item: SettingItem) => item.visible !== false), (item: SettingItem, index: number) => {
@@ -3184,28 +3214,107 @@ struct SettingsPageV2 {
 
               if (index < group.items.filter((i: SettingItem) => i.visible !== false).length - 1) {
                 Divider()
-                  .color(AppColors.CardBorder)
-                  .margin({ left: AppSpacing.Medium, right: AppSpacing.Medium })
+                  .color(this.cLine())
+                  .margin({ left: 16, right: 16 })
               }
             }, (item: SettingItem) => `${item.title}_${item.value}_${item.subtitle}_${item.disabled}_${item.visible}`)
           }
           .width('100%')
-          .backgroundColor(AppColors.CardBackground)
-          .borderRadius(AppSizes.RadiusLarge)
-          .borderWidth(1)
-          .borderColor(AppColors.CardBorder)
-          .margin({ top: AppSpacing.Small })
+          .backgroundColor(this.cPaper())
+          .borderRadius({ topLeft: 0, topRight: 0, bottomLeft: 16, bottomRight: 16 })
+          .border({
+            width: { left: 1, right: 1, bottom: 1 },
+            color: this.cLine()
+          })
           .transition(TransitionEffect.OPACITY.animation({ duration: AppAnimation.Fast }))
         }
       }
       .width('100%')
-      .margin({ bottom: AppSpacing.Medium })
+      .margin({ bottom: 12 })
     }
   }
 
   @Builder
   SettingItemView(item: SettingItem) {
-    if (item.type === 'overlayPreview') {
+    if (item.type === 'chips') {
+      // V6.6 单行快速选择芯片栏 (.respick: [预设芯片...] + [更多])
+      Column({ space: 10 }) {
+        Row() {
+          Text(item.title)
+            .fontSize(14.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.cText())
+          Blank()
+          if (item.subtitle) {
+            Text(item.subtitle)
+              .fontSize(12.5)
+              .fontColor(this.cBlue())
+              .fontWeight(FontWeight.Medium)
+          }
+        }
+        .width('100%')
+
+        Row({ space: 6 }) {
+          Row({ space: 2 }) {
+            ForEach(item.chipLabels ?? [], (label: string, idx: number) => {
+              Text(label)
+                .fontSize(12.5)
+                .fontWeight(
+                  (item.value as string) === (item.chipValues ? item.chipValues[idx] : label)
+                    ? FontWeight.Bold : FontWeight.Medium
+                )
+                .fontColor(
+                  (item.value as string) === (item.chipValues ? item.chipValues[idx] : label)
+                    ? this.cBlue() : this.cSub()
+                )
+                .textAlign(TextAlign.Center)
+                .layoutWeight(idx === 0 ? 1.25 : 1)
+                .height(34)
+                .borderRadius(7.5)
+                .backgroundColor(
+                  (item.value as string) === (item.chipValues ? item.chipValues[idx] : label)
+                    ? this.cPaper() : Color.Transparent
+                )
+                .shadow(
+                  (item.value as string) === (item.chipValues ? item.chipValues[idx] : label) && !this.isDarkMode
+                    ? { radius: 4, color: '#1A14273C', offsetX: 0, offsetY: 1 }
+                    : undefined
+                )
+                .onClick(() => {
+                  const val = item.chipValues ? item.chipValues[idx] : label;
+                  if (item.onChipSelect) {
+                    item.onChipSelect(val);
+                  }
+                })
+            }, (label: string, idx: number) => `chip_${item.title}_${idx}_${item.value}`)
+          }
+          .layoutWeight(1)
+          .padding(3)
+          .borderRadius(10)
+          .backgroundColor(this.cSoft())
+
+          Button({ type: ButtonType.Normal }) {
+            Text(item.chipMoreLabel ?? '更多')
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.cText())
+          }
+          .height(38)
+          .padding({ left: 11, right: 11 })
+          .borderRadius(9)
+          .backgroundColor(this.cSoft())
+          .onClick(() => {
+            if (item.action) {
+              item.action();
+            }
+          })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+    } else if (item.type === 'overlayPreview') {
       Column() {
         PerformanceOverlayPreview({
           fontSize: this.perfOverlayFontSize,
@@ -3364,8 +3473,9 @@ struct SettingsPageV2 {
         Column() {
           Row() {
             Text(item.title)
-              .fontSize(AppSizes.FontBody)
-              .fontColor(item.disabled ? AppColors.TextSecondary : AppColors.TextPrimary)
+              .fontSize(14.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(item.disabled ? this.cMute() : this.cText())
 
             if (item.tooltip) {
               SymbolGlyph($r('sys.symbol.info_circle'))
@@ -3404,9 +3514,9 @@ struct SettingsPageV2 {
 
           if (item.subtitle) {
             Text(item.subtitle)
-              .fontSize(AppSizes.FontCaption)
-              .fontColor(AppColors.TextSecondary)
-              .margin({ top: 2 })
+              .fontSize(12)
+              .fontColor(this.cSub())
+              .margin({ top: 3 })
           }
         }
         .alignItems(HorizontalAlign.Start)
@@ -3415,7 +3525,7 @@ struct SettingsPageV2 {
         // 右侧控件
         if (item.type === 'toggle') {
           Toggle({ type: ToggleType.Switch, isOn: item.value as boolean })
-            .selectedColor(AppColors.Primary)
+            .selectedColor('#3261E7')
             .enabled(!item.disabled)
             .onChange(() => {
               if (item.action && !item.disabled) {
@@ -3448,15 +3558,15 @@ struct SettingsPageV2 {
             .opacity(item.disabled ? 0.5 : 1.0)
         } else if (item.type === 'select' || item.type === 'action') {
           Image($r('app.media.ic_arrow_right'))
-            .width(16)
-            .height(16)
-            .fillColor(item.disabled ? AppColors.TextSecondary : AppColors.Primary)
+            .width(15)
+            .height(15)
+            .fillColor(item.disabled ? this.cMute() : this.cMute())
         }
       }
       .width('100%')
-      .height(item.type === 'slider' ? 70 : 60)
-      .padding({ left: item.isRemoteChild ? AppSpacing.Medium + 16 : AppSpacing.Medium, right: AppSpacing.Medium })
-      .backgroundColor(item.isRemoteChild ? AppColors.SurfaceDark : Color.Transparent)
+      .constraintSize({ minHeight: item.type === 'slider' ? 68 : 56 })
+      .padding({ left: item.isRemoteChild ? 30 : 16, right: 16, top: 10, bottom: 10 })
+      .backgroundColor(item.isRemoteChild ? this.cSoft() : Color.Transparent)
       .focusable(!item.disabled)
       .focusOnTouch(true)
       .focusBox({

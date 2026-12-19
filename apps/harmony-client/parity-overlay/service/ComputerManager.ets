@@ -43,6 +43,7 @@ import { buffer } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import { Logger } from '../common/Logger';
 import { InviteService, P2pTunnelSession } from './InviteService';
+import { MoonBridge } from './streaming/MoonBridge';
 import { DeviceAccess } from './DeviceAccess';
 
 /**
@@ -1164,12 +1165,21 @@ export class ComputerManager {
     }
   }
 
-  private startInviteTunnel(inviteLink: string, computer: ComputerInfo): P2pTunnelSession | null {
+  private async startInviteTunnel(inviteLink: string, computer: ComputerInfo): Promise<P2pTunnelSession | null> {
     const filesDir = this.context?.filesDir;
     if (filesDir) {
       const certPath = `${filesDir}/client_cert.pem`;
       const keyPath = `${filesDir}/client_key.pem`;
       try {
+        if (!(fileIo.accessSync(certPath) && fileIo.accessSync(keyPath)) && this.context) {
+          const pm = new PairingManager(
+            computer.address || '127.0.0.1',
+            computer.uuid || 'pending',
+            this.context,
+            computer.httpPort
+          );
+          await pm.initialize();
+        }
         if (fileIo.accessSync(certPath) && fileIo.accessSync(keyPath)) {
           const readAll = (path: string): Uint8Array => {
             const st = fileIo.statSync(path);
@@ -1186,7 +1196,8 @@ export class ComputerManager {
           const keyPem = readAll(keyPath);
           let pinnedDer: Uint8Array | undefined = undefined;
           if (computer.serverCert && computer.serverCert.trim().length > 0) {
-            pinnedDer = new Uint8Array(buffer.from(computer.serverCert.trim(), 'base64').buffer);
+            const rawBuf = buffer.from(computer.serverCert.trim(), 'base64');
+            pinnedDer = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.length);
           }
           const pinnedSession = InviteService.startP2pTunnelWithIdentity(
             inviteLink,
@@ -1214,16 +1225,24 @@ export class ComputerManager {
     }
     const existing = this.p2pTunnels.get(computer.uuid);
     if (existing !== undefined && InviteService.isTunnelAlive(existing)) {
-      const addr = computer.localAddress || computer.address;
-      if (addr && isLoopbackAddress(addr)) {
-        return addr;
+      let peerAddr = '';
+      try {
+        peerAddr = MoonBridge.tunnelPeerAddress(existing) || '';
+      } catch (_e) {
+        peerAddr = '';
+      }
+      if (peerAddr && isLoopbackAddress(peerAddr)) {
+        return peerAddr;
+      }
+      if (computer.address && isLoopbackAddress(computer.address)) {
+        return computer.address;
       }
     } else if (existing !== undefined) {
       this.p2pTunnels.delete(computer.uuid);
       InviteService.stopP2pTunnel(existing);
     }
 
-    const session = this.startInviteTunnel(inviteLink, computer);
+    const session = await this.startInviteTunnel(inviteLink, computer);
     if (!session || !session.localAddress) {
       return null;
     }

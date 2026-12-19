@@ -51,6 +51,7 @@ mod imp {
         set_format: FnSetInt,
         set_sample_rate: FnSetInt,
         set_channel_count: FnSetInt,
+        set_buffer_capacity_in_frames: Option<FnSetInt>,
         open_stream: FnOpenStream,
         delete_builder: FnDeleteBuilder,
         request_start: FnStreamControl,
@@ -76,6 +77,15 @@ mod imp {
             None
         } else {
             *loaded += 1;
+            Some(std::mem::transmute_copy(&ptr))
+        }
+    }
+
+    unsafe fn load_optional_sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+        let ptr = libc::dlsym(handle, name.as_ptr() as *const c_char);
+        if ptr.is_null() {
+            None
+        } else {
             Some(std::mem::transmute_copy(&ptr))
         }
     }
@@ -115,6 +125,10 @@ mod imp {
                     set_format: load_sym(handle, b"AAudioStreamBuilder_setFormat\0", &mut loaded)?,
                     set_sample_rate: load_sym(handle, b"AAudioStreamBuilder_setSampleRate\0", &mut loaded)?,
                     set_channel_count: load_sym(handle, b"AAudioStreamBuilder_setChannelCount\0", &mut loaded)?,
+                    set_buffer_capacity_in_frames: load_optional_sym(
+                        handle,
+                        b"AAudioStreamBuilder_setBufferCapacityInFrames\0",
+                    ),
                     open_stream: load_sym(handle, b"AAudioStreamBuilder_openStream\0", &mut loaded)?,
                     delete_builder: load_sym(handle, b"AAudioStreamBuilder_delete\0", &mut loaded)?,
                     request_start: load_sym(handle, b"AAudioStream_requestStart\0", &mut loaded)?,
@@ -188,6 +202,12 @@ mod imp {
                 (api.set_format)(builder, AAUDIO_FORMAT_PCM_I16);
                 (api.set_sample_rate)(builder, sample_rate);
                 (api.set_channel_count)(builder, channel_count);
+                if let Some(set_capacity) = api.set_buffer_capacity_in_frames {
+                    // Request >= 2400 frames (~50 ms at 48 kHz) so Opus 240/480-frame packets
+                    // and P2P network jitter bursts fit without ring-buffer truncation.
+                    let requested_capacity = (sample_rate / 20).max(2400);
+                    (set_capacity)(builder, requested_capacity);
+                }
 
                 let mut stream: *mut AAudioStream = ptr::null_mut();
                 let open_rc = (api.open_stream)(builder, &mut stream);
@@ -212,9 +232,12 @@ mod imp {
                 }
 
                 let burst = (api.get_frames_per_burst)(stream);
-                if burst > 0 {
-                    let _ = (api.set_buffer_size_in_frames)(stream, burst.saturating_mul(2));
-                }
+                let target_buffer_frames = if burst > 0 {
+                    burst.saturating_mul(6).max(1440)
+                } else {
+                    1440
+                };
+                let _ = (api.set_buffer_size_in_frames)(stream, target_buffer_frames);
 
                 Ok((stream, actual_rate, actual_channels, burst))
             }
@@ -348,11 +371,43 @@ mod imp {
             if self.stream.is_null() && !self.try_reopen_if_due() {
                 return;
             }
-            // Non-blocking write (timeout_ns = 0) prevents stalling the UDP receive thread.
-            if let Err(AAUDIO_ERROR_DISCONNECTED) = self.write_pcm_i16(pcm, 0) {
-                self.close_stream();
-                self.next_reopen_at = Some(Instant::now() + Duration::from_millis(self.reopen_backoff_ms));
-                self.reopen_backoff_ms = (self.reopen_backoff_ms * 2).min(2_000);
+            let channels = self.channel_count.max(1);
+            let total_frames = pcm.len() / channels;
+            if total_frames == 0 {
+                return;
+            }
+            const RETRY_TIMEOUT_NS: i64 = 4_000_000; // 4 ms per retry on dedicated pl-audio thread
+            const MAX_RETRIES: usize = 2;
+
+            let mut total_written = 0usize;
+            let mut retries = 0usize;
+            loop {
+                let slice = &pcm[total_written * channels..total_frames * channels];
+                let timeout_ns = if retries == 0 { 0 } else { RETRY_TIMEOUT_NS };
+                match self.write_pcm_i16(slice, timeout_ns) {
+                    Ok(written) => {
+                        let w = written.max(0) as usize;
+                        total_written = (total_written + w).min(total_frames);
+                        if total_written >= total_frames {
+                            break;
+                        }
+                        // Retry partial writes (or a momentarily full buffer on the first non-blocking attempt)
+                        // up to MAX_RETRIES times with a short 4 ms timeout.
+                        if (w > 0 || retries == 0) && retries < MAX_RETRIES {
+                            retries += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(AAUDIO_ERROR_DISCONNECTED) => {
+                        self.close_stream();
+                        self.next_reopen_at =
+                            Some(Instant::now() + Duration::from_millis(self.reopen_backoff_ms));
+                        self.reopen_backoff_ms = (self.reopen_backoff_ms * 2).min(2_000);
+                        break;
+                    }
+                    Err(_) => break,
+                }
             }
         }
     }

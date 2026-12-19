@@ -258,9 +258,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     IpcCommand::SetBitrateKbps(kbps) => {
                         let _ = session::send_piulink_control(1, kbps);
                     }
-                    IpcCommand::SetDisplay(idx) => {
-                        let _ = session::send_piulink_control(2, idx);
-                    }
+                    IpcCommand::SetDisplay(_idx) => {}
                     IpcCommand::Stop => stop_requested = true,
                 }
             }

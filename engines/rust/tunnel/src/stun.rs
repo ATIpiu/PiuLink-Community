@@ -258,6 +258,7 @@ fn bind_direct_dns_v4_socket() -> Option<tokio::net::UdpSocket> {
         }
     }
     let std_sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    crate::net_iface::disable_udp_connreset(&std_sock);
     std_sock.set_nonblocking(true).ok()?;
     tokio::net::UdpSocket::from_std(std_sock).ok()
 }

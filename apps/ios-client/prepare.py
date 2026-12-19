@@ -164,10 +164,10 @@ def main():
         import re
         project_text, count = re.subn(
             r"(CURRENT_PROJECT_VERSION = )1(;(?:(?![{}]).)*?MARKETING_VERSION = 0\.1\.6;)",
-            r"\g<1>127\2", project_text, flags=re.DOTALL)
+            r"\g<1>128\2", project_text, flags=re.DOTALL)
         if count != 2:
             raise ValueError("Unexpected iOS build version settings")
-        project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.1.26;")
+        project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.1.27;")
         # Xcode's recommended deployment target changes across SDKs. Keep the iOS
         # app target in sync with the Rust library and documented minimum.
         project_text, count = re.subn(
@@ -306,7 +306,7 @@ def main():
     _virtualWasdView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _virtualWasdView.hidden = YES;
     _virtualWasdView.onKeyEvent = ^(short vkCode, BOOL pressed) {
-        PLSendKeyboardEvent(vkCode, pressed ? KEY_ACTION_DOWN : KEY_ACTION_UP, 0);
+        PLSendKeyboardEvent((short)(0x8000 | (vkCode & 0xFF)), pressed ? KEY_ACTION_DOWN : KEY_ACTION_UP, 0);
     };
     __weak typeof(self) weakWasdSelf = self;
     _virtualWasdView.onEditFinished = ^{
@@ -351,13 +351,48 @@ def main():
                 "        strongSelf->_streamMenuHandle.hidden = NO;",
                 "        strongSelf->_streamMenuHandle.hidden = NO;\n        strongSelf->_rightDockView.hidden = NO;\n        strongSelf->_gameLookOverlay.hidden = !strongSelf->_gameLookActive;\n        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);",
             )
+            vc_text = vc_text.replace(
+                "[_streamView releaseAllStreamInput];",
+                "[_streamView releaseAllStreamInput]; [_virtualWasdView releaseAllKeys];",
+            )
+            vc_text = vc_text.replace(
+                "[self->_streamView releaseAllStreamInput];",
+                "[self->_streamView releaseAllStreamInput]; [self->_virtualWasdView releaseAllKeys];",
+            )
             helper_anchor = "- (void)openStreamMenu {"
             if helper_anchor not in vc_text:
                 raise ValueError("Missing openStreamMenu anchor for PLRightDockView")
             dock_methods = """- (void)sendRightDockChordWithKeyCode:(short)vk modifiers:(char)mods {
-    LiSendKeyboardEvent(vk, KEY_ACTION_DOWN, mods);
+    const struct { char mask; short vk; } modTable[4] = {
+        { MODIFIER_CTRL,  0xA2 },
+        { MODIFIER_SHIFT, 0xA0 },
+        { MODIFIER_ALT,   0xA4 },
+        { MODIFIER_META,  0x5B },
+    };
+    short keyWithPrefix = (short)(0x8000 | (vk & 0xFF));
+    char activeMods = 0;
+    for (int i = 0; i < 4; i++) {
+        if (mods & modTable[i].mask) {
+            activeMods |= modTable[i].mask;
+            PLSendKeyboardEvent((short)(0x8000 | modTable[i].vk), KEY_ACTION_DOWN, activeMods);
+        }
+    }
+    PLSendKeyboardEvent(keyWithPrefix, KEY_ACTION_DOWN, mods);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        LiSendKeyboardEvent(vk, KEY_ACTION_UP, mods);
+        PLSendKeyboardEvent(keyWithPrefix, KEY_ACTION_UP, mods);
+        char remainingMods = mods;
+        const struct { char mask; short vk; } releaseTable[4] = {
+            { MODIFIER_META,  0x5B },
+            { MODIFIER_ALT,   0xA4 },
+            { MODIFIER_SHIFT, 0xA0 },
+            { MODIFIER_CTRL,  0xA2 },
+        };
+        for (int i = 0; i < 4; i++) {
+            if (mods & releaseTable[i].mask) {
+                remainingMods &= (char)~releaseTable[i].mask;
+                PLSendKeyboardEvent((short)(0x8000 | releaseTable[i].vk), KEY_ACTION_UP, remainingMods);
+            }
+        }
     });
 }
 
@@ -470,6 +505,8 @@ def main():
 }
 
 - (void)openRightDockEditor {
+    [_streamView releaseAllStreamInput];
+    [_virtualWasdView releaseAllKeys];
     PLRightDockEditorViewController *editor = [[PLRightDockEditorViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     __weak typeof(self) weakSelf = self;
     editor.onSaved = ^{

@@ -767,7 +767,9 @@ public final class MonitorSelection {
                 if (inventory.supportsSessionDisplays) {
                     DisplayInventoryClient.Mode savedPhysMode = savedPhysicalSessionMode(activity, physicalProfile);
                     String targetPhysId = physical == null ? null : physical.deviceId;
-                    useSuperScreen = () -> panel.switchSuperScreen(false, targetPhysId, savedPhysMode, fallback);
+                    useSuperScreen = canLiveExitSuperScreen(activity, selection, current, physical, savedPhysMode)
+                            ? () -> panel.switchSuperScreen(false, targetPhysId, savedPhysMode, fallback)
+                            : fallback;
                 } else {
                     useSuperScreen = fallback;
                 }
@@ -788,14 +790,16 @@ public final class MonitorSelection {
                         if ((superScreen || (!display.virtual && !display.isActive()))
                                 && inventory.supportsSessionDisplays && canPrepare) {
                             DisplayInventoryClient.Mode savedPhysMode = savedPhysicalSessionMode(activity, physicalProfile);
-                            yield () -> {
-                                preferences(activity).edit()
-                                        .putString(key(physicalProfile) + DEVICE_SUFFIX, display.deviceId)
-                                        .putBoolean(key(physicalProfile) + ":virtual", false)
-                                        .putBoolean(key(physicalProfile) + EXCLUSIVE_SUFFIX, false)
-                                        .apply();
-                                panel.switchSuperScreen(false, display.deviceId, savedPhysMode, fallback);
-                            };
+                            if (!superScreen || canLiveExitSuperScreen(activity, selection, current, display, savedPhysMode)) {
+                                yield () -> {
+                                    preferences(activity).edit()
+                                            .putString(key(physicalProfile) + DEVICE_SUFFIX, display.deviceId)
+                                            .putBoolean(key(physicalProfile) + ":virtual", false)
+                                            .putBoolean(key(physicalProfile) + EXCLUSIVE_SUFFIX, false)
+                                            .apply();
+                                    panel.switchSuperScreen(false, display.deviceId, savedPhysMode, fallback);
+                                };
+                            }
                         }
                         yield fallback;
                     }
@@ -808,6 +812,50 @@ public final class MonitorSelection {
                 }
             }
         }, parent);
+    }
+
+    private static boolean canLiveExitSuperScreen(Activity activity, GuardedSelection selection,
+            DisplayInventoryClient.Display currentDisplay, DisplayInventoryClient.Display targetDisplay,
+            DisplayInventoryClient.Mode savedPhysMode) {
+        if (selection == null || selection.streamMode == null) return true;
+        PreferenceConfiguration prefs = PreferenceConfiguration.readPreferences(activity);
+        int prefFps = prefs.fps > 0 ? prefs.fps : 60;
+        if (savedPhysMode != null && savedPhysMode.width > 0 && savedPhysMode.height > 0) {
+            int fps = savedPhysMode.fps > 0 ? savedPhysMode.fps
+                    : (targetDisplay != null && targetDisplay.refreshRate > 0 ? targetDisplay.refreshRate : prefFps);
+            return selection.streamMode.supports(savedPhysMode.width, savedPhysMode.height, fps > 0 ? fps : 60);
+        }
+        if (targetDisplay != null && targetDisplay.width > 0 && targetDisplay.height > 0) {
+            int fps = targetDisplay.refreshRate > 0 ? targetDisplay.refreshRate : prefFps;
+            return selection.streamMode.supports(targetDisplay.width, targetDisplay.height, fps > 0 ? fps : 60);
+        }
+        if (targetDisplay != null && targetDisplay.modes != null && !targetDisplay.modes.isEmpty()) {
+            int maxW = 0;
+            int maxH = 0;
+            int maxFps = prefFps;
+            for (DisplayInventoryClient.Mode m : targetDisplay.modes) {
+                if ((long) m.width * m.height > (long) maxW * maxH) {
+                    maxW = m.width;
+                    maxH = m.height;
+                    if (m.fps > 0) maxFps = m.fps;
+                }
+            }
+            if (maxW > 0 && maxH > 0) {
+                return selection.streamMode.supports(maxW, maxH, Math.min(maxFps, prefFps));
+            }
+        }
+        boolean portraitInitialized = (currentDisplay != null && currentDisplay.height > currentDisplay.width)
+                || (prefs.height > prefs.width);
+        if (portraitInitialized) {
+            // Detached physical monitor dimensions are unknown; verify the active portrait decoder
+            // can handle landscape 1080p/2K/4K without overflowing MediaCodec KEY_MAX_WIDTH.
+            return selection.streamMode.supports(1920, 1080, prefFps)
+                    && selection.streamMode.supports(2560, 1440, prefFps)
+                    && selection.streamMode.supports(3840, 2160, prefFps);
+        }
+        int checkW = Math.max(1920, Math.max(prefs.width, prefs.height));
+        int checkH = Math.max(1080, Math.min(prefs.width, prefs.height));
+        return selection.streamMode.supports(checkW, checkH, prefFps);
     }
 
     private static DisplayInventoryClient.Mode savedPhysicalSessionMode(Activity activity, String physicalProfile) {

@@ -82,9 +82,10 @@ use super::tests_helpers::*;
             render_harness(s, false, true);
         }
 
-        // 7. Settings -> Client across ALL 5 SettingsTab variants
+        // 7. Settings -> Client across ALL 6 SettingsTab variants (including V6.6 Input tab)
         for tab in [
             SettingsTab::Stream,
+            SettingsTab::Input,
             SettingsTab::Appearance,
             SettingsTab::Diagnostics,
             SettingsTab::Updates,

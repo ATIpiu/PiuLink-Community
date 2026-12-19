@@ -58,7 +58,15 @@ pub(super) fn continuous_audio(request: Option<&str>) -> Result<bool> {
         .map(|value| value.is_some_and(|value| value != 0))
 }
 
+pub(super) fn should_block_prepared_share(
+    prepared_display: bool,
+    allow_prepared_share: bool,
+) -> bool {
+    prepared_display && !allow_prepared_share
+}
+
 impl Sessions {
+    #[allow(clippy::too_many_arguments)]
     pub fn launch(
         &self,
         owner: &[u8],
@@ -69,6 +77,7 @@ impl Sessions {
         output: Option<String>,
         video: &crate::engine_config::VideoSettings,
         prepared_display: bool,
+        allow_prepared_share: bool,
     ) -> Result<Option<Launch>> {
         let capture = video.capture.as_deref();
         ensure!(
@@ -85,7 +94,7 @@ impl Sessions {
         );
         ensure!(matches!(capture, None | Some("wgc" | "ddx")), "unsupported Windows capture method");
         media::encoder_path()?;
-        self.launch_after_encoder_check(
+        self.launch_after_encoder_check_with_share(
             owner,
             launch,
             q,
@@ -94,12 +103,14 @@ impl Sessions {
             output,
             video,
             prepared_display,
+            allow_prepared_share,
             key_id,
             capture,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn launch_after_encoder_check(
         &self,
         owner: &[u8],
@@ -110,6 +121,36 @@ impl Sessions {
         output: Option<String>,
         video: &crate::engine_config::VideoSettings,
         prepared_display: bool,
+        key_id: i64,
+        capture: Option<&str>,
+    ) -> Result<Option<Launch>> {
+        self.launch_after_encoder_check_with_share(
+            owner,
+            launch,
+            q,
+            peer,
+            local,
+            output,
+            video,
+            prepared_display,
+            false,
+            key_id,
+            capture,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_after_encoder_check_with_share(
+        &self,
+        owner: &[u8],
+        launch: Option<&Application>,
+        q: &Query,
+        peer: HostAddress,
+        local: HostAddress,
+        output: Option<String>,
+        video: &crate::engine_config::VideoSettings,
+        prepared_display: bool,
+        allow_prepared_share: bool,
         key_id: i64,
         capture: Option<&str>,
     ) -> Result<Option<Launch>> {
@@ -146,7 +187,7 @@ impl Sessions {
             let Some(current) = registry.active().next() else {
                 return None;
             };
-            if prepared_display
+            if should_block_prepared_share(prepared_display, allow_prepared_share)
                 || launch.is_some_and(|app| !app.desktop_only)
                 || retained.as_ref().is_some_and(|app| app.owner != owner)
                 || registry.active().any(|s| {
@@ -452,5 +493,35 @@ impl Sessions {
             return Err(e.into());
         }
         Ok(Some(Launch(pending)))
+    }
+}
+
+#[cfg(test)]
+mod share_gate_tests {
+    use super::*;
+    use crate::engine_config::VideoSettings;
+
+    #[test]
+    fn allow_prepared_share_unblocks_shared_desktop_without_enabling_native_display_modes() {
+        // Standalone (`prepared_display = false`) never blocks desktop sharing.
+        assert!(!should_block_prepared_share(false, false));
+        assert!(!should_block_prepared_share(false, true));
+        // Managed non-shared launch (`prepared_display = true, allow_prepared_share = false`) blocks sharing.
+        assert!(should_block_prepared_share(true, false));
+        // Managed shared join (`prepared_display = true, allow_prepared_share = true`) permits sharing...
+        assert!(!should_block_prepared_share(true, true));
+
+        // ...while keeping `prepared_display = true` so if the primary session ended milliseconds
+        // before `/launch`, fallback `NativeDisplay::for_launch` returns `None` and NEVER activates
+        // orphan `DisplayModes` inside a gated/managed stream host.
+        let q = Query::from([
+            ("mode".into(), "1920x1080x60".into()),
+            ("sops".into(), "1".into()),
+        ]);
+        let video = VideoSettings::read("dd_configuration_option=ensure_primary");
+        assert!(
+            NativeDisplay::for_launch(&video, None, true, &q).is_none(),
+            "managed host must never activate NativeDisplay even on a shared-join fallback"
+        );
     }
 }

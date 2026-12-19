@@ -40,7 +40,7 @@ impl FileTransferPairResponse {
             protocol: FILE_TRANSFER_TRANSPORT_PROTOCOL.to_string(),
             token: cfg.token.clone(),
             host_fingerprint: host_fingerprint.into(),
-            directory_v1: false,
+            directory_v1: true,
             receiver_port,
             paired: true,
         }

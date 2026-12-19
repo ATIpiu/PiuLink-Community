@@ -189,25 +189,123 @@ pub fn local_machine_name() -> String {
     "PiuLink Mac".into()
 }
 
-pub fn local_rfc1918_ipv4s() -> Vec<Ipv4Addr> {
-    let mut addrs = Vec::new();
-    let Ok(out) = Command::new("ifconfig").output() else {
-        return addrs;
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
+pub(crate) fn parse_ifconfig_local_ipv4s(text: &str) -> Vec<Ipv4Addr> {
+    struct IfaceV4Block {
+        name: String,
+        eligible: bool,
+        inactive: bool,
+        addrs: Vec<Ipv4Addr>,
+    }
+
+    let mut blocks: Vec<IfaceV4Block> = Vec::new();
+    let mut current: Option<IfaceV4Block> = None;
+
     for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            if let Some((raw_name, rest)) = line.split_once(':') {
+                if let Some(prev) = current.take() {
+                    if prev.eligible && !prev.inactive && !prev.addrs.is_empty() {
+                        blocks.push(prev);
+                    }
+                }
+                let name = raw_name.trim().to_owned();
+                let flags_eligible = if let (Some(lt), Some(gt)) = (rest.find('<'), rest.find('>'))
+                {
+                    if lt < gt {
+                        let flags = &rest[lt + 1..gt];
+                        let is_up = flags.split(',').any(|f| f.trim() == "UP");
+                        let is_loop = flags.split(',').any(|f| f.trim() == "LOOPBACK");
+                        is_up && !is_loop
+                    } else {
+                        !rest.contains("LOOPBACK")
+                    }
+                } else {
+                    !rest.contains("LOOPBACK")
+                };
+                current = Some(IfaceV4Block {
+                    eligible: flags_eligible
+                        && !crate::p2p_rendezvous::is_excluded_apple_iface(&name),
+                    name,
+                    inactive: false,
+                    addrs: Vec::new(),
+                });
+                continue;
+            }
+        }
+
+        let Some(ref mut block) = current else {
+            continue;
+        };
+        if !block.eligible {
+            continue;
+        }
         let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("status: inactive") {
+            block.inactive = true;
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("inet ") {
             if let Some(ip_str) = rest.split_whitespace().next() {
                 if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
-                    if !ip.is_loopback() && is_local_hint_ipv4(ip) && !addrs.contains(&ip) {
-                        addrs.push(ip);
+                    if !ip.is_loopback() && is_local_hint_ipv4(ip) && !block.addrs.contains(&ip) {
+                        block.addrs.push(ip);
                     }
                 }
             }
         }
     }
-    addrs
+    if let Some(prev) = current {
+        if prev.eligible && !prev.inactive && !prev.addrs.is_empty() {
+            blocks.push(prev);
+        }
+    }
+
+    let mut en_rfc1918 = Vec::new();
+    let mut other_rfc1918 = Vec::new();
+    let mut cgnat = Vec::new();
+    for block in blocks {
+        let is_en = block.name.to_ascii_lowercase().starts_with("en");
+        for ip in block.addrs {
+            let [a, b, _, _] = ip.octets();
+            let is_rfc1918 = a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168);
+            if is_rfc1918 {
+                if is_en {
+                    if !en_rfc1918.contains(&ip) {
+                        en_rfc1918.push(ip);
+                    }
+                } else if !other_rfc1918.contains(&ip) && !en_rfc1918.contains(&ip) {
+                    other_rfc1918.push(ip);
+                }
+            } else if !cgnat.contains(&ip) {
+                cgnat.push(ip);
+            }
+        }
+    }
+    for ip in other_rfc1918 {
+        if !en_rfc1918.contains(&ip) {
+            en_rfc1918.push(ip);
+        }
+    }
+    for ip in cgnat {
+        if !en_rfc1918.contains(&ip) {
+            en_rfc1918.push(ip);
+        }
+    }
+    en_rfc1918
+}
+
+pub fn local_rfc1918_ipv4s() -> Vec<Ipv4Addr> {
+    let Ok(out) = Command::new("/sbin/ifconfig")
+        .output()
+        .or_else(|_| Command::new("ifconfig").output())
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_ifconfig_local_ipv4s(&text)
 }
 
 fn is_local_hint_ipv4(ip: Ipv4Addr) -> bool {
@@ -251,5 +349,42 @@ pub(super) fn sha256_hex(input: &[u8]) -> Option<String> {
         Some(hex)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ifconfig_local_ipv4s_excludes_virtual_tunnels_and_prioritizes_en() {
+        let sample = "\
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+utun2: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
+\tinet 100.88.1.2 --> 100.88.1.2 netmask 0xffffffff
+utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+\tinet 10.8.0.2 --> 10.8.0.1 netmask 0xffffffff
+bridge100: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.64.1 netmask 0xffffff00 broadcast 192.168.64.255
+vmenet0: flags=8963<UP,BROADCAST,SMART,RUNNING,PROMISC,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.65.1 netmask 0xffffff00
+vmnet8: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.120.1 netmask 0xffffff00
+feth0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.99.1 netmask 0xffffff00
+pdp_ip0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+\tinet 10.20.30.40 --> 10.20.30.1 netmask 0xffffffff
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255
+\tstatus: active
+";
+        assert_eq!(
+            parse_ifconfig_local_ipv4s(sample),
+            vec![
+                Ipv4Addr::new(192, 168, 1, 42),
+                Ipv4Addr::new(10, 20, 30, 40),
+            ]
+        );
     }
 }

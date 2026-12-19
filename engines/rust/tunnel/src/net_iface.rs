@@ -424,7 +424,7 @@ fn adapter_buffer(family: u32, flags: u32) -> Option<Vec<u64>> {
 }
 
 #[cfg(windows)]
-pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
+fn windows_physical_interfaces_inner() -> PhysicalInterfaces {
     use windows_sys::Win32::{
         NetworkManagement::{
             IpHelper::{
@@ -444,15 +444,15 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
         | GAA_FLAG_SKIP_MULTICAST
         | GAA_FLAG_SKIP_DNS_SERVER;
     let Some(buf) = adapter_buffer(AF_UNSPEC as u32, flags) else {
-        return WindowsPhysicalAddresses { ipv4: Vec::new(), ipv6: Vec::new() };
+        return PhysicalInterfaces::default();
     };
 
-    let mut primary_v4: Vec<(u32, String, Ipv4Addr, u32)> = Vec::new();
-    let mut secondary_v4: Vec<(u32, String, Ipv4Addr, u32)> = Vec::new();
+    let mut primary_v4: Vec<(u32, V4IfaceAddr)> = Vec::new();
+    let mut secondary_v4: Vec<(u32, V4IfaceAddr)> = Vec::new();
     let mut seen_v4 = HashSet::new();
 
-    let mut primary_v6: Vec<(u32, String, Ipv6Addr, u32)> = Vec::new();
-    let mut secondary_v6: Vec<(u32, String, Ipv6Addr, u32)> = Vec::new();
+    let mut primary_v6: Vec<(u32, V6IfaceAddr)> = Vec::new();
+    let mut secondary_v6: Vec<(u32, V6IfaceAddr)> = Vec::new();
     let mut seen_v6 = HashSet::new();
 
     let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
@@ -490,10 +490,23 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
                             let ip =
                                 Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
                             if usable(IpAddr::V4(ip)) && seen_v4.insert((name.clone(), ip)) {
+                                let netmask = (1..=32).contains(&u.OnLinkPrefixLength).then(|| {
+                                    Ipv4Addr::from(
+                                        u32::MAX
+                                            .checked_shl(32 - u32::from(u.OnLinkPrefixLength))
+                                            .unwrap_or(0),
+                                    )
+                                });
+                                let item = V4IfaceAddr {
+                                    name: name.clone(),
+                                    ip,
+                                    if_index: v4_if_index,
+                                    netmask,
+                                };
                                 if is_secondary {
-                                    secondary_v4.push((v4_metric, name.clone(), ip, v4_if_index));
+                                    secondary_v4.push((v4_metric, item));
                                 } else {
-                                    primary_v4.push((v4_metric, name.clone(), ip, v4_if_index));
+                                    primary_v4.push((v4_metric, item));
                                 }
                             }
                         } else if family == AF_INET6
@@ -503,10 +516,15 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
                             let sin6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
                             let ip = Ipv6Addr::from(unsafe { sin6.sin6_addr.u.Byte });
                             if usable(IpAddr::V6(ip)) && seen_v6.insert((name.clone(), ip)) {
+                                let item = V6IfaceAddr {
+                                    name: name.clone(),
+                                    ip,
+                                    if_index: v6_if_index,
+                                };
                                 if is_secondary {
-                                    secondary_v6.push((v6_metric, name.clone(), ip, v6_if_index));
+                                    secondary_v6.push((v6_metric, item));
                                 } else {
-                                    primary_v6.push((v6_metric, name.clone(), ip, v6_if_index));
+                                    primary_v6.push((v6_metric, item));
                                 }
                             }
                         }
@@ -518,16 +536,33 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
         adapter = entry.Next;
     }
 
-    primary_v4.sort_by_key(|(metric, _, _, _)| *metric);
-    secondary_v4.sort_by_key(|(metric, _, _, _)| *metric);
+    primary_v4.sort_by_key(|(metric, _)| *metric);
+    secondary_v4.sort_by_key(|(metric, _)| *metric);
     primary_v4.extend(secondary_v4);
-    primary_v6.sort_by_key(|(metric, _, ip, _)| (u8::from(!is_global_ipv6(*ip)), *metric));
-    secondary_v6.sort_by_key(|(metric, _, ip, _)| (u8::from(!is_global_ipv6(*ip)), *metric));
+    primary_v6.sort_by_key(|(metric, item)| (u8::from(!is_global_ipv6(item.ip)), *metric));
+    secondary_v6.sort_by_key(|(metric, item)| (u8::from(!is_global_ipv6(item.ip)), *metric));
     primary_v6.extend(secondary_v6);
 
+    PhysicalInterfaces {
+        ipv4: primary_v4.into_iter().map(|(_, item)| item).collect(),
+        ipv6: primary_v6.into_iter().map(|(_, item)| item).collect(),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
+    let phys = windows_physical_interfaces_inner();
     WindowsPhysicalAddresses {
-        ipv4: primary_v4.into_iter().map(|(_, n, ip, idx)| (n, ip, idx)).collect(),
-        ipv6: primary_v6.into_iter().map(|(_, n, ip, idx)| (n, ip, idx)).collect(),
+        ipv4: phys
+            .ipv4
+            .into_iter()
+            .map(|i| (i.name, i.ip, i.if_index))
+            .collect(),
+        ipv6: phys
+            .ipv6
+            .into_iter()
+            .map(|i| (i.name, i.ip, i.if_index))
+            .collect(),
     }
 }
 
@@ -570,24 +605,7 @@ fn apple_ipv6_addr_flags(ioctl_fd: i32, ifname: &str, sin6: &libc::sockaddr_in6)
 pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
     #[cfg(windows)]
     {
-        let addrs = windows_physical_addresses();
-        PhysicalInterfaces {
-            ipv4: addrs
-                .ipv4
-                .into_iter()
-                .map(|(name, ip, if_index)| V4IfaceAddr {
-                    name,
-                    ip,
-                    if_index,
-                    netmask: None,
-                })
-                .collect(),
-            ipv6: addrs
-                .ipv6
-                .into_iter()
-                .map(|(name, ip, if_index)| V6IfaceAddr { name, ip, if_index })
-                .collect(),
-        }
+        windows_physical_interfaces_inner()
     }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
@@ -739,15 +757,25 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
             if !physical(&name) {
                 continue;
             }
+            #[cfg(unix)]
+            let if_index = std::ffi::CString::new(name.as_str())
+                .ok()
+                .map(|cstr| unsafe { libc::if_nametoindex(cstr.as_ptr()) })
+                .unwrap_or(0);
+            #[cfg(not(unix))]
             let if_index = 0u32;
             for net_addr in entry.addrs() {
                 match net_addr.addr() {
                     IpAddr::V4(ip) if usable(IpAddr::V4(ip)) && seen_v4.insert((name.clone(), ip)) => {
+                        let netmask = match net_addr.netmask() {
+                            IpAddr::V4(mask) if !mask.is_unspecified() => Some(mask),
+                            _ => None,
+                        };
                         out.ipv4.push(V4IfaceAddr {
                             name: name.clone(),
                             ip,
                             if_index,
-                            netmask: None,
+                            netmask,
                         });
                     }
                     IpAddr::V6(ip) if usable(IpAddr::V6(ip)) && seen_v6.insert((name.clone(), ip)) => {
@@ -761,33 +789,91 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
                 }
             }
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let route_metrics = std::fs::read_to_string("/proc/net/route")
+            .ok()
+            .map(|t| parse_linux_default_route_metrics(&t))
+            .unwrap_or_default();
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let route_metrics: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
+        let route_key = |ifname: &str| -> (u8, u32) {
+            route_metrics
+                .get(ifname)
+                .copied()
+                .map_or((1u8, u32::MAX), |m| (0u8, m))
+        };
         let iface_rank = unix_iface_rank;
-        out.ipv4
-            .sort_by(|a, b| (iface_rank(&a.name), &a.name, a.ip).cmp(&(iface_rank(&b.name), &b.name, b.ip)));
+        out.ipv4.sort_by(|a, b| {
+            (route_key(&a.name), iface_rank(&a.name), &a.name, a.ip).cmp(&(
+                route_key(&b.name),
+                iface_rank(&b.name),
+                &b.name,
+                b.ip,
+            ))
+        });
         out.ipv6.sort_by(|a, b| {
-            (u8::from(!is_global_ipv6(a.ip)), iface_rank(&a.name), &a.name, a.ip)
-                .cmp(&(u8::from(!is_global_ipv6(b.ip)), iface_rank(&b.name), &b.name, b.ip))
+            (
+                u8::from(!is_global_ipv6(a.ip)),
+                route_key(&a.name),
+                iface_rank(&a.name),
+                &a.name,
+                a.ip,
+            )
+                .cmp(&(
+                    u8::from(!is_global_ipv6(b.ip)),
+                    route_key(&b.name),
+                    iface_rank(&b.name),
+                    &b.name,
+                    b.ip,
+                ))
         });
         out
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_linux_default_route_metrics(table: &str) -> std::collections::HashMap<String, u32> {
+    let mut metrics = std::collections::HashMap::new();
+    for line in table.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 8 && cols[1] == "00000000" && cols[7] == "00000000" && physical(cols[0]) {
+            let Ok(flags) = u32::from_str_radix(cols[3], 16) else {
+                continue;
+            };
+            let Ok(gw_raw) = u32::from_str_radix(cols[2], 16) else {
+                continue;
+            };
+            // RTF_UP (0x1) | RTF_GATEWAY (0x2)
+            if (flags & 0x3) == 0x3 && gw_raw != 0 {
+                let metric = cols[6].parse::<u32>().unwrap_or(0);
+                metrics
+                    .entry(cols[0].to_owned())
+                    .and_modify(|m: &mut u32| *m = (*m).min(metric))
+                    .or_insert(metric);
+            }
+        }
+    }
+    metrics
+}
+
 #[cfg(any(not(windows), test))]
 fn unix_iface_rank(name: &str) -> u8 {
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with("en")
-        || lower.starts_with("wlan")
+    if lower.starts_with("eth") || lower.starts_with("en") {
+        0
+    } else if lower.starts_with("wlan")
         || lower.starts_with("wlp")
         || lower.starts_with("wlo")
     {
-        0
+        1
     } else if lower.starts_with("v4-rmnet")
         || lower.starts_with("rmnet_data")
         || lower.starts_with("ccmni")
     {
-        1
-    } else {
         2
+    } else {
+        3
     }
 }
 
@@ -1350,18 +1436,32 @@ mod dns_request_tests {
         ] {
             assert!(!physical(excluded), "{excluded} should be excluded");
         }
-        for allowed in ["wlan0", "wlp2s0", "wlo1", "v4-rmnet_data0", "rmnet_data1", "ccmni0", "en0"] {
+        for allowed in ["eth0", "enp3s0", "wlan0", "wlp2s0", "wlo1", "v4-rmnet_data0", "rmnet_data1", "ccmni0", "en0"] {
             assert!(physical(allowed), "{allowed} should be allowed");
         }
-        assert_eq!(unix_iface_rank("wlan0"), 0);
-        assert_eq!(unix_iface_rank("wlp2s0"), 0);
-        assert_eq!(unix_iface_rank("wlo1"), 0);
+        assert_eq!(unix_iface_rank("eth0"), 0);
         assert_eq!(unix_iface_rank("en0"), 0);
-        assert_eq!(unix_iface_rank("v4-rmnet_data0"), 1);
-        assert_eq!(unix_iface_rank("rmnet_data0"), 1);
-        assert_eq!(unix_iface_rank("ccmni0"), 1);
-        assert_eq!(unix_iface_rank("pdp_ip0"), 2);
-        assert_eq!(unix_iface_rank("eth0"), 2);
+        assert_eq!(unix_iface_rank("enp3s0"), 0);
+        assert_eq!(unix_iface_rank("wlan0"), 1);
+        assert_eq!(unix_iface_rank("wlp2s0"), 1);
+        assert_eq!(unix_iface_rank("wlo1"), 1);
+        assert_eq!(unix_iface_rank("v4-rmnet_data0"), 2);
+        assert_eq!(unix_iface_rank("rmnet_data0"), 2);
+        assert_eq!(unix_iface_rank("ccmni0"), 2);
+        assert_eq!(unix_iface_rank("pdp_ip0"), 3);
+
+        let sample_route = "\
+Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+tun0\t00000000\t010012C6\t0003\t0\t0\t50\t00000000\t0\t0\t0
+wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+enp4s0\t0002A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
+";
+        let metrics = parse_linux_default_route_metrics(sample_route);
+        assert!(!metrics.contains_key("tun0"), "virtual tun0 must be ignored");
+        assert!(!metrics.contains_key("enp4s0"), "link-only subnet route is not default route");
+        assert_eq!(metrics.get("eth0"), Some(&100));
+        assert_eq!(metrics.get("wlan0"), Some(&600));
     }
 
     #[test]

@@ -24,6 +24,9 @@ FORMATS = {
     "linux-suite": rf"piulink-suite_{VERSION}(?:-1)?_amd64\.deb",
     "linux-host": rf"piulink-host_{VERSION}-1_amd64\.deb",
     "linux-host-portable": rf"PiuLink-Host-{VERSION}-ubuntu26\.04-x64\.tar\.gz",
+    "win-assist": rf"PiuLink-RemoteAssist-{VERSION}-win-x64\.exe",
+    "mac-assist": rf"PiuLink-RemoteAssist-{VERSION}-macos-universal\.zip",
+    "linux-assist": rf"PiuLink-RemoteAssist-{VERSION}-linux-x64\.tar\.gz",
 }
 for arch, deb in [("arm64", "arm64"), ("x64", "amd64")]:
     FORMATS["mac-" + arch] = rf"PiuLink-Mac-{VERSION}-osx-{arch}-unsigned\.zip"
@@ -147,7 +150,11 @@ def main(
                         continue
                     version = match["v"]
                     old = channels.get(channel)
-                    if old and tuple(map(int, old["version"].split("."))) >= tuple(map(int, version.split("."))):
+                    if (
+                        old
+                        and old.get("mapSha256")
+                        and tuple(map(int, old["version"].split("."))) >= tuple(map(int, version.split(".")))
+                    ):
                         break
                     if not 0 < asset["size"] <= 1 << 30:
                         raise ValueError("Unexpected asset size")

@@ -14,15 +14,35 @@ pub fn should_teardown_virtual_on_super_screen_exit(
     virtual_was_preexisting: bool,
     pending_journal: Option<&DisplayRecoveryEntry>,
 ) -> bool {
-    if virtual_was_preexisting {
-        return false;
-    }
     if let Some(entry) = pending_journal {
         if entry.virtual_was_preexisting || entry.vdd_initially_enabled == Some(true) {
             return false;
         }
+        if entry.vdd_initially_enabled == Some(false) {
+            return true;
+        }
     }
-    true
+    !virtual_was_preexisting
+}
+
+pub(super) fn try_recover_or_skip_zero_physical_baseline(
+    journal: &DisplayRecoveryJournal,
+    active_virtual: bool,
+    has_inactive_physical: bool,
+    mark_super_screen_active: bool,
+) -> bool {
+    if let Ok(Some(_)) = journal.restore_pending_from_recent_fault_with_physical() {
+        if mark_super_screen_active {
+            let _ = journal.set_super_screen_active(true);
+        }
+        return true;
+    }
+    if active_virtual || has_inactive_physical {
+        journal.append_diag_line(&format!(
+            "SKIP_ZERO_PHYSICAL_SNAPSHOT super_screen={mark_super_screen_active} active_virtual={active_virtual} inactive_physical={has_inactive_physical}"
+        ));
+    }
+    false
 }
 
 /// Enters Super Screen (exclusive virtual display mode):
@@ -58,8 +78,9 @@ pub fn snapshot_super_screen_recovery_if_missing(
     }
     let displays_before = enumerate_displays();
     let vdd_before = inspect_vdd(None);
-    let virtual_was_preexisting = virtual_was_preexisting_override
-        .unwrap_or_else(|| detect_active_virtual_display(&displays_before));
+    let active_virtual = detect_active_virtual_display(&displays_before);
+    let virtual_was_preexisting =
+        virtual_was_preexisting_override.unwrap_or(active_virtual);
     let mut physical_displays_sorted: Vec<&CompanionDisplay> =
         displays_before.iter().filter(|d| !d.is_virtual).collect();
     physical_displays_sorted.sort_by_key(|d| !d.is_primary);
@@ -67,6 +88,14 @@ pub fn snapshot_super_screen_recovery_if_missing(
         .iter()
         .map(|d| d.windows_name.clone())
         .collect();
+    if physical.is_empty() {
+        #[cfg(windows)]
+        let has_inactive_physical = win32_dc::has_inactive_available_physical_target_impl();
+        #[cfg(not(windows))]
+        let has_inactive_physical = false;
+        try_recover_or_skip_zero_physical_baseline(j, active_virtual, has_inactive_physical, true);
+        return Ok(());
+    }
     let placements = capture_window_placements();
     let scales: Vec<(String, u32)> = displays_before
         .iter()
@@ -377,8 +406,16 @@ pub fn teardown_virtual_display_with_primary(
             let _ = restore_available_physical_displays_with_primary(preferred_primary_path);
             std::thread::sleep(std::time::Duration::from_millis(120));
         }
-        !has_available_mttvdd_target()
-            || !enumerate_displays().iter().any(|d| d.is_virtual)
+        let cleared = !has_available_mttvdd_target()
+            || !enumerate_displays().iter().any(|d| d.is_virtual);
+        if cleared {
+            let base = std::env::var_os("ProgramData")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+            let _ = std::fs::remove_file(base.join("PiuLink").join("owned-vdd-lease.marker"));
+        }
+        cleared
     }
     #[cfg(not(windows))]
     {
@@ -607,4 +644,72 @@ pub fn exit_super_screen(
         fps: actual_fps,
         displays: updated,
     })
+}
+
+#[cfg(test)]
+mod zero_physical_tests {
+    use super::*;
+
+    #[test]
+    fn zero_physical_virtual_only_skips_poison_and_rescues_recent_fault_baseline() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-zero-phys-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = DisplayRecoveryJournal::new(dir.join("display-recovery.json"));
+
+        // 1. No pending journal and no fault archive while virtual-only -> skips writing `physical: []`.
+        assert!(!try_recover_or_skip_zero_physical_baseline(
+            &journal, true, true, true
+        ));
+        assert!(
+            journal.load_pending().is_none(),
+            "must never write a poisoned 0-physical baseline while virtual display is active"
+        );
+
+        // 2. Write a recent `display-recovery-fault-<id>.json` with a real physical baseline ->
+        //    rescues it into `display-recovery.json` and marks `super_screen_active = true`.
+        let saved_id = uuid::Uuid::new_v4();
+        let fault_entry = DisplayRecoveryEntry {
+            session_id: saved_id,
+            started_at: "2026-12-19T12:00:00Z".to_string(),
+            physical_displays: vec![r"\\.\DISPLAY1".to_string()],
+            virtual_display_active: true,
+            window_placements: Vec::new(),
+            vdd_initially_enabled: Some(false),
+            display_scales: vec![(r"\\.\DISPLAY1".to_string(), 150)],
+            super_screen_active: false,
+            virtual_was_preexisting: false,
+            primary_monitor_path: Some(r"\\?\DISPLAY#DELA1B2#4&1234".to_string()),
+            monitor_scales: vec![(r"\\?\DISPLAY#DELA1B2#4&1234".to_string(), 150)],
+            monitor_modes: Vec::new(),
+            fault_attempts: 3,
+        };
+        std::fs::write(
+            dir.join(format!("display-recovery-fault-{saved_id}.json")),
+            serde_json::to_vec_pretty(&fault_entry).unwrap(),
+        )
+        .unwrap();
+
+        assert!(try_recover_or_skip_zero_physical_baseline(
+            &journal, true, false, true
+        ));
+        let pending = journal
+            .load_pending()
+            .expect("fault baseline must be rescued");
+        assert_eq!(pending.session_id, saved_id);
+        assert_eq!(pending.physical_displays, vec![r"\\.\DISPLAY1".to_string()]);
+        assert!(!pending.virtual_was_preexisting);
+        assert_eq!(pending.vdd_initially_enabled, Some(false));
+        assert!(pending.super_screen_active);
+        assert_eq!(pending.fault_attempts, 0);
+        // Durable `vdd_initially_enabled == Some(false)` overrides a stale in-memory preexisting flag.
+        assert!(should_teardown_virtual_on_super_screen_exit(
+            true,
+            Some(&pending)
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

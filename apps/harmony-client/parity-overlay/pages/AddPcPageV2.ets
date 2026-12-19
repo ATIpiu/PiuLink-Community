@@ -2,12 +2,14 @@
  * PiuLink for HarmonyOS
  * 添加电脑 / 新连接页面
  */
-import { common } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { buffer } from '@kit.ArkTS';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { fileIo } from '@kit.CoreFileKit';
 import { AppNav } from '../common/AppNav';
 import { ComputerManager } from '../service/ComputerManager';
 import { DeviceAccess } from '../service/DeviceAccess';
-import { InviteService } from '../service/InviteService';
+import { InviteService, P2pTunnelSession } from '../service/InviteService';
 import { NvHttp } from '../service/streaming/NvHttp';
 import { PairingManager } from '../service/network/PairingManager';
 import { QrShareService } from '../service/network/QrShareService';
@@ -55,10 +57,17 @@ struct AddPcPageV2 {
   @State inputFocused: boolean = false;
   @State passwordFocused: boolean = false;
   @State canScanQr: boolean = true;
+  @State private isDarkMode: boolean = false;
 
   private computerManager: ComputerManager = ComputerManager.getInstance();
 
   aboutToAppear(): void {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.isDarkMode = ctx?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    } catch (_e) {
+      this.isDarkMode = false;
+    }
     this.canScanQr = QrShareService.isScanQrCodeSupported();
     try {
       const params = AppNav.topParams<AddPcPageParams>();
@@ -80,6 +89,18 @@ struct AddPcPageV2 {
     this.errorMessage = '';
     this.validateInput();
   }
+
+  private cBg(): string { return this.isDarkMode ? '#0E1420' : '#F5F7FB'; }
+  private cPaper(): string { return this.isDarkMode ? '#181F2E' : '#FFFFFF'; }
+  private cSoft(): string { return this.isDarkMode ? '#222C3E' : '#F1F4F9'; }
+  private cText(): string { return this.isDarkMode ? '#F0F4FF' : '#182238'; }
+  private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
+  private cMute(): string { return this.isDarkMode ? '#96A7BF' : '#718096'; }
+  private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cRed(): string { return this.isDarkMode ? '#FF949A' : '#C7424B'; }
+  private cRose(): string { return this.isDarkMode ? '#47212C' : '#FFF0EF'; }
+  private cLive(): string { return this.isDarkMode ? '#63DFB6' : '#087F60'; }
 
   build() {
     NavDestination() {
@@ -103,7 +124,7 @@ struct AddPcPageV2 {
       }
       .width('100%')
       .height('100%')
-      .backgroundColor(AppColors.Background)
+      .backgroundColor(this.cBg())
     }
     .hideTitleBar(true)
   }
@@ -111,52 +132,52 @@ struct AddPcPageV2 {
   @Builder
   NavBar() {
     Row() {
-      Button({ type: ButtonType.Circle }) {
+      Button({ type: ButtonType.Normal }) {
         Image($r('app.media.ic_back'))
           .width(20)
           .height(20)
-          .fillColor(AppColors.TextPrimary)
+          .fillColor(this.cText())
       }
-      .width(36)
-      .height(36)
-      .backgroundColor(AppColors.CardBackground)
-      .border({ width: 1, color: AppColors.CardBorder })
+      .width(38)
+      .height(38)
+      .borderRadius(10)
+      .backgroundColor(this.cSoft())
       .onClick(() => AppNav.pop())
 
       Text('新连接')
-        .fontSize(AppSizes.FontTitle)
+        .fontSize(20)
         .fontWeight(FontWeight.Bold)
-        .fontColor(AppColors.TextPrimary)
-        .margin({ left: AppSpacing.Medium })
+        .fontColor(this.cText())
+        .margin({ left: 10 })
 
       Blank()
     }
     .width('100%')
-    .height(56)
-    .padding({ left: AppSpacing.Large, right: AppSpacing.Large })
-    .margin({ top: this.topSafeHeight - 12 })
+    .backgroundColor(this.cPaper())
+    .border({ width: { bottom: 1 }, color: this.cLine() })
+    .padding({ left: 16, right: 16, top: this.topSafeHeight + 2, bottom: 12 })
   }
 
   @Builder
   HeaderSection() {
     Column({ space: 6 }) {
       Text('添加电脑或导入邀请')
-        .fontSize(AppSizes.FontHeadline)
+        .fontSize(22)
         .fontWeight(FontWeight.Bold)
-        .fontColor(AppColors.TextPrimary)
+        .fontColor(this.cText())
         .width('100%')
 
       Text('支持 PiuLink 邀请链接、远程演示链接、IPv4/IPv6 地址、端口或主机名')
-        .fontSize(AppSizes.FontCaption)
-        .fontColor(AppColors.TextSecondary)
+        .fontSize(12.5)
+        .fontColor(this.cSub())
         .width('100%')
     }
     .width('100%')
     .padding({
-      left: AppSpacing.Large,
-      right: AppSpacing.Large,
-      top: AppSpacing.Small,
-      bottom: AppSpacing.Medium
+      left: 19,
+      right: 19,
+      top: 16,
+      bottom: 12
     })
   }
 
@@ -169,19 +190,19 @@ struct AddPcPageV2 {
           Image($r('app.media.ic_scan'))
             .width(18)
             .height(18)
-            .fillColor(AppColors.Primary)
+            .fillColor(this.cBlue())
           Text('扫码连接')
-            .fontSize(AppSizes.FontBody)
+            .fontSize(14)
             .fontWeight(FontWeight.Medium)
-            .fontColor(AppColors.TextPrimary)
+            .fontColor(this.cText())
         }
         .justifyContent(FlexAlign.Center)
       }
       .layoutWeight(1)
       .height(44)
-      .borderRadius(AppSizes.RadiusLarge)
-      .backgroundColor(AppColors.CardBackground)
-      .border({ width: 1, color: AppColors.CardBorder })
+      .borderRadius(12)
+      .backgroundColor(this.cPaper())
+      .border({ width: 1, color: this.cLine() })
       .onClick(() => {
         this.scanQrInput();
       })
@@ -192,25 +213,25 @@ struct AddPcPageV2 {
           Image($r('app.media.ic_copy'))
             .width(18)
             .height(18)
-            .fillColor(AppColors.Primary)
+            .fillColor(this.cBlue())
           Text('粘贴剪贴板')
-            .fontSize(AppSizes.FontBody)
+            .fontSize(14)
             .fontWeight(FontWeight.Medium)
-            .fontColor(AppColors.TextPrimary)
+            .fontColor(this.cText())
         }
         .justifyContent(FlexAlign.Center)
       }
       .layoutWeight(1)
       .height(44)
-      .borderRadius(AppSizes.RadiusLarge)
-      .backgroundColor(AppColors.CardBackground)
-      .border({ width: 1, color: AppColors.CardBorder })
+      .borderRadius(12)
+      .backgroundColor(this.cPaper())
+      .border({ width: 1, color: this.cLine() })
       .onClick(() => {
         this.pasteFromClipboard();
       })
     }
     .width('100%')
-    .padding({ left: AppSpacing.Large, right: AppSpacing.Large, bottom: AppSpacing.Medium })
+    .padding({ left: 19, right: 19, bottom: 14 })
   }
 
   @Builder
@@ -220,28 +241,28 @@ struct AddPcPageV2 {
       Column() {
         Row() {
           Text('主机地址或邀请链接')
-            .fontSize(AppSizes.FontCaption)
+            .fontSize(13)
             .fontWeight(FontWeight.Medium)
-            .fontColor(this.inputFocused ? AppColors.Primary : AppColors.TextSecondary)
+            .fontColor(this.inputFocused ? this.cBlue() : this.cSub())
         }
         .width('100%')
-        .margin({ bottom: AppSpacing.Small })
+        .margin({ bottom: 8 })
 
         Row() {
           Image($r('app.media.ic_computer'))
             .width(18)
             .height(18)
-            .fillColor(this.inputFocused || this.ipAddress ? AppColors.Primary : AppColors.TextTertiary)
-            .margin({ right: AppSpacing.Medium })
+            .fillColor(this.inputFocused || this.ipAddress ? this.cBlue() : this.cMute())
+            .margin({ right: 10 })
 
           TextInput({ placeholder: '邀请链接、IP、IP:端口 或主机名', text: this.ipAddress })
             .layoutWeight(1)
             .height(44)
-            .fontSize(AppSizes.FontBody)
-            .fontColor(AppColors.TextPrimary)
-            .caretColor(AppColors.Primary)
-            .placeholderColor(AppColors.TextTertiary)
-            .placeholderFont({ size: AppSizes.FontBody })
+            .fontSize(14)
+            .fontColor(this.cText())
+            .caretColor(this.cBlue())
+            .placeholderColor(this.cMute())
+            .placeholderFont({ size: 14 })
             .backgroundColor(Color.Transparent)
             .onFocus(() => {
               this.inputFocused = true;
@@ -270,11 +291,11 @@ struct AddPcPageV2 {
             Button({ type: ButtonType.Circle }) {
               Text('✕')
                 .fontSize(12)
-                .fontColor(AppColors.TextTertiary)
+                .fontColor(this.cMute())
             }
             .width(24)
             .height(24)
-            .backgroundColor(AppColors.Background)
+            .backgroundColor(this.cPaper())
             .onClick(() => {
               this.ipAddress = '';
               this.isValidInput = false;
@@ -284,23 +305,23 @@ struct AddPcPageV2 {
           }
         }
         .width('100%')
-        .height(50)
-        .padding({ left: AppSpacing.Medium, right: AppSpacing.Small })
-        .backgroundColor(AppColors.Background)
-        .borderRadius(AppSizes.RadiusLarge)
+        .height(48)
+        .padding({ left: 12, right: 8 })
+        .backgroundColor(this.cSoft())
+        .borderRadius(10)
         .border({
           width: this.inputFocused ? 1.5 : 1,
-          color: this.errorMessage ? AppColors.Error :
-            (this.inputFocused ? AppColors.Primary : AppColors.CardBorder)
+          color: this.errorMessage ? this.cRed() :
+            (this.inputFocused ? this.cBlue() : this.cLine())
         })
 
         if (!this.errorMessage && this.ipAddress.length === 0) {
           Text(this.getEffectivePort() !== DEFAULT_HTTP_PORT
             ? `默认端口 :${this.getEffectivePort()}，支持附加 :端口 与 [IPv6]:端口`
             : `支持 IPv4、IPv6（如 [::1]:${DEFAULT_HTTP_PORT}）与 PiuLink 邀请链接`)
-            .fontSize(11)
-            .fontColor(AppColors.TextTertiary)
-            .margin({ top: AppSpacing.XSmall })
+            .fontSize(11.5)
+            .fontColor(this.cMute())
+            .margin({ top: 6 })
             .alignSelf(ItemAlign.Start)
         }
       }
@@ -310,30 +331,30 @@ struct AddPcPageV2 {
       Column() {
         Row() {
           Text('连接密码（可选）')
-            .fontSize(AppSizes.FontCaption)
+            .fontSize(13)
             .fontWeight(FontWeight.Medium)
-            .fontColor(this.passwordFocused ? AppColors.Primary : AppColors.TextSecondary)
+            .fontColor(this.passwordFocused ? this.cBlue() : this.cSub())
         }
         .width('100%')
-        .margin({ bottom: AppSpacing.Small })
+        .margin({ bottom: 8 })
 
         Row() {
           Image($r('app.media.ic_key'))
             .width(18)
             .height(18)
-            .fillColor(this.passwordFocused || this.connectionPassword ? AppColors.Primary : AppColors.TextTertiary)
-            .margin({ right: AppSpacing.Medium })
+            .fillColor(this.passwordFocused || this.connectionPassword ? this.cBlue() : this.cMute())
+            .margin({ right: 10 })
 
           TextInput({ placeholder: '连接密码（可选，免主机弹窗审批）', text: this.connectionPassword })
             .type(InputType.Password)
             .maxLength(128)
             .layoutWeight(1)
             .height(44)
-            .fontSize(AppSizes.FontBody)
-            .fontColor(AppColors.TextPrimary)
-            .caretColor(AppColors.Primary)
-            .placeholderColor(AppColors.TextTertiary)
-            .placeholderFont({ size: AppSizes.FontBody })
+            .fontSize(14)
+            .fontColor(this.cText())
+            .caretColor(this.cBlue())
+            .placeholderColor(this.cMute())
+            .placeholderFont({ size: 14 })
             .backgroundColor(Color.Transparent)
             .onFocus(() => {
               this.passwordFocused = true;
@@ -352,19 +373,19 @@ struct AddPcPageV2 {
             })
         }
         .width('100%')
-        .height(50)
-        .padding({ left: AppSpacing.Medium, right: AppSpacing.Small })
-        .backgroundColor(AppColors.Background)
-        .borderRadius(AppSizes.RadiusLarge)
+        .height(48)
+        .padding({ left: 12, right: 8 })
+        .backgroundColor(this.cSoft())
+        .borderRadius(10)
         .border({
           width: this.passwordFocused ? 1.5 : 1,
-          color: this.passwordFocused ? AppColors.Primary : AppColors.CardBorder
+          color: this.passwordFocused ? this.cBlue() : this.cLine()
         })
 
         Text('填写主机设置的连接密码可一键完成配对授权，无需在电脑端手动弹窗确认')
-          .fontSize(11)
-          .fontColor(AppColors.TextTertiary)
-          .margin({ top: AppSpacing.XSmall })
+          .fontSize(11.5)
+          .fontColor(this.cMute())
+          .margin({ top: 6 })
           .alignSelf(ItemAlign.Start)
       }
       .width('100%')
@@ -374,27 +395,27 @@ struct AddPcPageV2 {
         Row({ space: 12 }) {
           Column({ space: 2 }) {
             Text('强制 P2P 打洞直连')
-              .fontSize(AppSizes.FontBody)
+              .fontSize(14)
               .fontWeight(FontWeight.Medium)
-              .fontColor(AppColors.TextPrimary)
+              .fontColor(this.cText())
             Text('跳过局域网地址探测，直接通过 P2P 隧道连接主机')
-              .fontSize(11)
-              .fontColor(AppColors.TextTertiary)
+              .fontSize(11.5)
+              .fontColor(this.cMute())
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
 
           Toggle({ type: ToggleType.Switch, isOn: this.forceP2pDirect })
-            .selectedColor(AppColors.Primary)
+            .selectedColor('#3261E7')
             .onChange((isOn: boolean) => {
               this.forceP2pDirect = isOn;
             })
         }
         .width('100%')
-        .padding({ left: AppSpacing.Medium, right: AppSpacing.Medium, top: 10, bottom: 10 })
-        .backgroundColor(AppColors.Background)
-        .borderRadius(AppSizes.RadiusLarge)
-        .border({ width: 1, color: AppColors.CardBorder })
+        .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+        .backgroundColor(this.cSoft())
+        .borderRadius(12)
+        .border({ width: 1, color: this.cLine() })
       }
 
       // 错误提示
@@ -403,18 +424,18 @@ struct AddPcPageV2 {
           Image($r('app.media.ic_error'))
             .width(14)
             .height(14)
-            .fillColor(AppColors.Error)
+            .fillColor(this.cRed())
             .margin({ right: 6 })
 
           Text(this.errorMessage)
-            .fontSize(AppSizes.FontCaption)
-            .fontColor(AppColors.Error)
+            .fontSize(12.5)
+            .fontColor(this.cRed())
             .layoutWeight(1)
         }
         .width('100%')
-        .padding(AppSpacing.Medium)
-        .backgroundColor('#1AFF5252')
-        .borderRadius(AppSizes.RadiusMedium)
+        .padding(12)
+        .backgroundColor(this.cRose())
+        .borderRadius(10)
       }
 
       // 主操作按钮
@@ -424,31 +445,30 @@ struct AddPcPageV2 {
             LoadingProgress()
               .width(18)
               .height(18)
-              .color(AppColors.TextOnPrimary)
-              .margin({ right: AppSpacing.Small })
+              .color('#FFFFFF')
+              .margin({ right: 8 })
           } else if (this.showSuccess) {
             Text('✓')
               .fontSize(18)
-              .fontColor(AppColors.TextOnPrimary)
-              .margin({ right: AppSpacing.Small })
+              .fontColor('#FFFFFF')
+              .margin({ right: 8 })
           }
           Text(this.showSuccess
             ? '已添加'
             : (this.isAdding
               ? (this.statusMessage || '连接中...')
               : (this.connectionPassword.trim().length > 0 ? '添加并授权连接' : '添加主机')))
-            .fontSize(AppSizes.FontSubtitle)
+            .fontSize(15)
             .fontWeight(FontWeight.Medium)
-            .fontColor(AppColors.TextOnPrimary)
+            .fontColor('#FFFFFF')
         }
         .justifyContent(FlexAlign.Center)
       }
       .width('100%')
-      .height(50)
-      .borderRadius(AppSizes.RadiusXLarge)
-      .backgroundColor(this.showSuccess ? AppColors.Success : AppColors.Primary)
-      .opacity(this.isValidInput && !this.isAdding || this.showSuccess ? 1.0 : 0.4)
-      .shadow(this.isValidInput && !this.isAdding ? AppShadows.Medium : AppShadows.Small)
+      .height(46)
+      .borderRadius(13)
+      .backgroundColor(this.showSuccess ? this.cLive() : '#3261E7')
+      .opacity(this.isValidInput && !this.isAdding || this.showSuccess ? 1.0 : 0.43)
       .onClick(() => {
         if (this.isValidInput && !this.isAdding) {
           this.addComputer();
@@ -457,13 +477,12 @@ struct AddPcPageV2 {
       .animation({ duration: AppAnimation.Normal })
     }
     .width('100%')
-    .padding(AppSpacing.XLarge)
-    .margin({ left: AppSpacing.Large, right: AppSpacing.Large })
-    .backgroundColor(AppColors.CardBackground)
-    .borderRadius(AppSizes.RadiusXLarge)
+    .padding(18)
+    .margin({ left: 19, right: 19 })
+    .backgroundColor(this.cPaper())
+    .borderRadius(16)
     .borderWidth(1)
-    .borderColor(AppColors.CardBorder)
-    .shadow(AppShadows.Small)
+    .borderColor(this.cLine())
   }
 
   @Builder
@@ -473,15 +492,15 @@ struct AddPcPageV2 {
         Image($r('app.media.ic_lightbulb'))
           .width(14)
           .height(14)
-          .fillColor(AppColors.TextSecondary)
+          .fillColor(this.cSub())
           .margin({ right: 6 })
         Text('支持的连接格式')
-          .fontSize(AppSizes.FontCaption)
+          .fontSize(12.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor(AppColors.TextSecondary)
+          .fontColor(this.cSub())
       }
       .width('100%')
-      .margin({ bottom: AppSpacing.Medium })
+      .margin({ bottom: 10 })
 
       Flex({ wrap: FlexWrap.Wrap }) {
         this.TipChip($r('app.media.ic_globe'), 'PiuLink 邀请')
@@ -494,7 +513,7 @@ struct AddPcPageV2 {
       .width('100%')
     }
     .width('100%')
-    .padding({ left: AppSpacing.XLarge, right: AppSpacing.XLarge, top: AppSpacing.XLarge })
+    .padding({ left: 19, right: 19, top: 18 })
   }
 
   @Builder
@@ -503,19 +522,19 @@ struct AddPcPageV2 {
       Image(icon)
         .width(13)
         .height(13)
-        .fillColor(AppColors.TextSecondary)
+        .fillColor(this.cSub())
         .margin({ right: 6 })
       Text(label)
-        .fontSize(11)
-        .fontColor(AppColors.TextSecondary)
+        .fontSize(11.5)
+        .fontColor(this.cSub())
     }
-    .height(32)
-    .padding({ left: AppSpacing.Medium, right: AppSpacing.Medium })
-    .backgroundColor(AppColors.CardBackground)
-    .borderRadius(AppSizes.RadiusFull)
+    .height(30)
+    .padding({ left: 10, right: 10 })
+    .backgroundColor(this.cPaper())
+    .borderRadius(9)
     .borderWidth(1)
-    .borderColor(AppColors.CardBorder)
-    .margin({ right: AppSpacing.Small, bottom: AppSpacing.Small })
+    .borderColor(this.cLine())
+    .margin({ right: 8, bottom: 8 })
   }
 
   private getEffectivePort(): number {
@@ -666,7 +685,7 @@ struct AddPcPageV2 {
           address = '';
           if (this.forceP2pDirect) {
             this.statusMessage = '正在建立 P2P 打洞直连隧道...';
-            const tunnel = InviteService.startP2pTunnel(rawInput);
+            const tunnel = await this.startAuthenticatedP2pTunnel(rawInput, inviteUuid, ctx);
             if (!tunnel || !tunnel.localAddress) {
               throw new Error('P2P 打洞直连隧道建立失败，请检查网络或确认主机在线。');
             }
@@ -711,7 +730,7 @@ struct AddPcPageV2 {
 
             if (!address) {
               this.statusMessage = '局域网不可达，正在尝试 P2P 打洞直连...';
-              const tunnel = InviteService.startP2pTunnel(rawInput);
+              const tunnel = await this.startAuthenticatedP2pTunnel(rawInput, inviteUuid, ctx);
               if (tunnel && tunnel.localAddress) {
                 startedTunnelHandle = tunnel.handle;
                 address = tunnel.localAddress;
@@ -801,6 +820,41 @@ struct AddPcPageV2 {
     } finally {
       clearPendingAccessPassword();
     }
+  }
+
+  private async startAuthenticatedP2pTunnel(
+    inviteUrl: string,
+    inviteUuid: string,
+    ctx: common.UIAbilityContext
+  ): Promise<P2pTunnelSession | null> {
+    const certPath = `${ctx.filesDir}/client_cert.pem`;
+    const keyPath = `${ctx.filesDir}/client_key.pem`;
+    if (!(fileIo.accessSync(certPath) && fileIo.accessSync(keyPath))) {
+      const pm = new PairingManager('127.0.0.1', inviteUuid || 'pending', ctx);
+      await pm.initialize();
+    }
+    const readAll = (path: string): Uint8Array => {
+      const st = fileIo.statSync(path);
+      const buf = new ArrayBuffer(st.size);
+      const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+      try {
+        fileIo.readSync(file.fd, buf);
+      } finally {
+        fileIo.closeSync(file);
+      }
+      return new Uint8Array(buf);
+    };
+    const certPem = readAll(certPath);
+    const keyPem = readAll(keyPath);
+    let pinnedDer: Uint8Array | undefined = undefined;
+    if (inviteUuid) {
+      const existing = this.computerManager.getComputer(inviteUuid);
+      if (existing && existing.serverCert && existing.serverCert.trim().length > 0) {
+        const rawBuf = buffer.from(existing.serverCert.trim(), 'base64');
+        pinnedDer = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.length);
+      }
+    }
+    return InviteService.startP2pTunnelWithIdentity(inviteUrl, certPem, keyPem, pinnedDer);
   }
 }
 

@@ -67,6 +67,20 @@ pub fn is_vdd_enabled() -> bool {
     inspect_vdd(None).enabled
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn clear_owned_vdd_lease_marker_in(program_data: &Path) {
+    let _ = fs::remove_file(program_data.join("PiuLink").join("owned-vdd-lease.marker"));
+}
+
+#[cfg(windows)]
+fn clear_owned_vdd_lease_marker() {
+    let base = std::env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    clear_owned_vdd_lease_marker_in(&base);
+}
+
 #[cfg(windows)]
 fn set_vdd_enabled_cfgmgr32(instance_id: &str, enabled: bool) -> Result<()> {
     #[link(name = "cfgmgr32")]
@@ -417,6 +431,9 @@ pub fn set_vdd_enabled(enabled: bool) -> Result<VddDeviceInfo> {
             bail!("The installed display device did not match PiuLink's safety allow-list.");
         }
         if before.enabled == enabled {
+            if !enabled {
+                clear_owned_vdd_lease_marker();
+            }
             return Ok(before);
         }
 
@@ -456,6 +473,9 @@ pub fn set_vdd_enabled(enabled: bool) -> Result<VddDeviceInfo> {
         }
         if !after.state_known || after.enabled != enabled {
             bail!("Windows accepted the request, but the virtual display state did not change.");
+        }
+        if !enabled {
+            clear_owned_vdd_lease_marker();
         }
         Ok(after)
     }
@@ -559,6 +579,9 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
             bail!("The installed display device did not match PiuLink's safety allow-list.");
         }
         if before.enabled == enabled {
+            if !enabled {
+                clear_owned_vdd_lease_marker();
+            }
             return Ok(before);
         }
 
@@ -638,6 +661,9 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
         }
         if !after.state_known || after.enabled != enabled {
             bail!("Windows accepted the request, but the virtual display state did not change.");
+        }
+        if !enabled {
+            clear_owned_vdd_lease_marker();
         }
         Ok(after)
     }
@@ -1175,4 +1201,29 @@ fn inspect_vdd_windows(expected_instance_id: Option<&str>) -> VddDeviceInfo {
         .into_iter()
         .find(|c| c.state_known)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod lease_marker_tests {
+    use super::*;
+
+    #[test]
+    fn clear_owned_vdd_lease_marker_removes_stale_marker_and_ignores_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-vdd-clear-marker-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let marker_dir = dir.join("PiuLink");
+        fs::create_dir_all(&marker_dir).unwrap();
+        let marker = marker_dir.join("owned-vdd-lease.marker");
+        fs::write(&marker, b"1").unwrap();
+        assert!(marker.is_file());
+
+        clear_owned_vdd_lease_marker_in(&dir);
+        assert!(!marker.exists());
+
+        // Second call when missing is a clean no-op.
+        clear_owned_vdd_lease_marker_in(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

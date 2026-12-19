@@ -276,7 +276,8 @@ impl Host {
                 let client = owner.context("unpaired launch")?;
                 let resume = path == "/resume";
                 let start = |output: Option<String>, shared: bool| {
-                    let prepared_display = self.gate.is_some() && !shared;
+                    let prepared_display = self.gate.is_some();
+                    let allow_prepared_share = shared;
                     ensure!(self.identity.authorized(client)?, "pairing revoked");
                     let settings = self.catalog.current_video();
                     let settings = settings.as_ref();
@@ -292,7 +293,15 @@ impl Host {
                     }));
                     if resume {
                         return self.sessions.launch(
-                            client, None, &q, peer, local, output, settings, prepared_display,
+                            client,
+                            None,
+                            &q,
+                            peer,
+                            local,
+                            output,
+                            settings,
+                            prepared_display,
+                            allow_prepared_share,
                         );
                     }
                     let id = app_catalog::parse_app_id(q.get("appid").context("missing application ID")?)?;
@@ -309,7 +318,15 @@ impl Host {
                         })
                         .context("unknown application")?;
                     self.sessions.launch(
-                        client, Some(app), &q, peer, local, output, settings, prepared_display,
+                        client,
+                        Some(app),
+                        &q,
+                        peer,
+                        local,
+                        output,
+                        settings,
+                        prepared_display,
+                        allow_prepared_share,
                     )
                 };
                 let confirmed = match &self.gate {

@@ -155,7 +155,7 @@ fn seed_controller(ctrl: &mut AppleAppController) -> (String, String) {
 
 #[test]
 fn every_macos_html_button_and_cmd_is_handled_and_succeeds() {
-    let html_path = repo_root().join("apps/macos-client/src/PiuLink.Mac/MatteWorkspace.html");
+    let html_path = repo_root().join("engines/rust/apple-app/src/MatteWorkspace.html");
     let html = std::fs::read_to_string(&html_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", html_path.display()));
 

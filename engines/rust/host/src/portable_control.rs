@@ -525,6 +525,20 @@ fn piulink_ack_record(
     Ok(record)
 }
 
+fn handle_piulink_ext(op: u32, val: u32, signals: &Signals) -> Option<u32> {
+    match (op, val) {
+        (0, _) => Some(4),
+        (2 | 4, 0 | 1) => {
+            let hide = val == 1;
+            signals.cursor_hidden.store(hide, Ordering::Release);
+            signals.cursor_dirty.store(true, Ordering::Release);
+            Some(if hide { 1 } else { 2 })
+        }
+        (1 | 3, _) | (2, 2) | (6 | 7, 0 | 1) => Some(0),
+        _ => None,
+    }
+}
+
 #[cfg(unix)]
 fn wait_socket_readable(socket: &UdpSocket, timeout_ms: i32) {
     use std::os::fd::AsRawFd;
@@ -625,43 +639,14 @@ fn serve(
                             let op = u32::from_le_bytes(body[..4].try_into().unwrap());
                             let val = u32::from_le_bytes(body[4..8].try_into().unwrap());
                             eprintln!("PiuLink control ext: op={op} val={val}");
-                            match (op, val) {
-                                (0, _) => {
-                                    let seq = server_sequence;
-                                    server_sequence = server_sequence.wrapping_add(1);
-                                    let ack = piulink_ack_record(key, seq, 0, 4)?;
-                                    host.peer_mut(peer)
-                                        .send(0, &Packet::reliable(ack.as_slice()))
-                                        .map_err(io::Error::other)?;
-                                    host.flush();
-                                }
-                                (2 | 4, 0 | 1) => {
-                                    let hide = val == 1;
-                                    signals.cursor_hidden.store(hide, Ordering::Release);
-                                    signals.cursor_dirty.store(true, Ordering::Release);
-                                    let seq = server_sequence;
-                                    server_sequence = server_sequence.wrapping_add(1);
-                                    let ack = piulink_ack_record(
-                                        key,
-                                        seq,
-                                        op,
-                                        if hide { 1 } else { 2 },
-                                    )?;
-                                    host.peer_mut(peer)
-                                        .send(0, &Packet::reliable(ack.as_slice()))
-                                        .map_err(io::Error::other)?;
-                                    host.flush();
-                                }
-                                (6 | 7, 0 | 1) => {
-                                    let seq = server_sequence;
-                                    server_sequence = server_sequence.wrapping_add(1);
-                                    let ack = piulink_ack_record(key, seq, op, 0)?;
-                                    host.peer_mut(peer)
-                                        .send(0, &Packet::reliable(ack.as_slice()))
-                                        .map_err(io::Error::other)?;
-                                    host.flush();
-                                }
-                                _ => {}
+                            if let Some(ack_val) = handle_piulink_ext(op, val, signals) {
+                                let seq = server_sequence;
+                                server_sequence = server_sequence.wrapping_add(1);
+                                let ack = piulink_ack_record(key, seq, op, ack_val)?;
+                                host.peer_mut(peer)
+                                    .send(0, &Packet::reliable(ack.as_slice()))
+                                    .map_err(io::Error::other)?;
+                                host.flush();
                             }
                         }
                         _ => {}
@@ -677,6 +662,37 @@ fn serve(
         host.peer_mut(peer).disconnect_now(0);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod ext_tests {
+    use super::*;
+
+    #[test]
+    fn piulink_ext_replies_zero_ack_for_unsupported_bitrate_and_power_ops() {
+        let signals = Signals {
+            stopped: Arc::new(AtomicBool::new(false)),
+            active: AtomicBool::new(true),
+            hdr: AtomicBool::new(false),
+            connected: AtomicBool::new(true),
+            keyframe: AtomicBool::new(false),
+            cursor_hidden: AtomicBool::new(false),
+            cursor_dirty: AtomicBool::new(false),
+        };
+        assert_eq!(handle_piulink_ext(0, 0, &signals), Some(4));
+        assert_eq!(handle_piulink_ext(1, 20_000, &signals), Some(0));
+        assert_eq!(handle_piulink_ext(1, 0, &signals), Some(0));
+        assert_eq!(handle_piulink_ext(2, 2, &signals), Some(0));
+        assert_eq!(handle_piulink_ext(3, 1, &signals), Some(0));
+        assert_eq!(handle_piulink_ext(3, 0, &signals), Some(0));
+        assert_eq!(handle_piulink_ext(6, 1, &signals), Some(0));
+        assert_eq!(handle_piulink_ext(7, 1, &signals), Some(0));
+        assert_eq!(handle_piulink_ext(2, 1, &signals), Some(1));
+        assert!(signals.cursor_hidden.load(Ordering::Acquire));
+        assert_eq!(handle_piulink_ext(4, 0, &signals), Some(2));
+        assert!(!signals.cursor_hidden.load(Ordering::Acquire));
+        assert_eq!(handle_piulink_ext(99, 0, &signals), None);
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

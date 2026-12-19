@@ -1,11 +1,21 @@
 /*
- * PiuLink Matte Glass 3D Frosted Monitor Art
- * Mirrors the #p-window.p-android 3D glass monitor in the PiuLink Matte Glass prototype.
+ * PiuLink V6.6 Frosted 3D Monitor Art
  */
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 
 @Component
 export struct GlassMonitorArt {
   @StorageProp('piulinkTransparentEffect') transparentEffect: boolean = true;
+  @State private isDarkMode: boolean = false;
+
+  aboutToAppear(): void {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.isDarkMode = ctx?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    } catch (_e) {
+      this.isDarkMode = false;
+    }
+  }
 
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
@@ -17,13 +27,17 @@ export struct GlassMonitorArt {
         .linearGradient({
           angle: 180,
           colors: this.transparentEffect
-            ? [['#B3FFFFFF', 0.0], ['#4DFFFFFF', 1.0]]
-            : [['#DCE7E8', 0.0], ['#C9D7D9', 1.0]]
+            ? (this.isDarkMode
+              ? [['#992C374B', 0.0], ['#44181F2E', 1.0]]
+              : [['#CCFFFFFF', 0.0], ['#66EDF3FF', 1.0]])
+            : (this.isDarkMode
+              ? [['#222C3E', 0.0], ['#181F2E', 1.0]]
+              : [['#E5EAF1', 0.0], ['#D6DFEC', 1.0]])
         })
-        .border({ width: 0.5, color: '#80FFFFFF' })
+        .border({ width: 0.5, color: this.isDarkMode ? '#4094B7FF' : '#99FFFFFF' })
         .shadow({
           radius: 10,
-          color: '#1F1B282C',
+          color: this.isDarkMode ? '#44050913' : '#18162C53',
           offsetX: 0,
           offsetY: 4
         })
@@ -36,12 +50,16 @@ export struct GlassMonitorArt {
         .linearGradient({
           angle: 90,
           colors: this.transparentEffect
-            ? [['#21FFFFFF', 0.0], ['#85F9FFFF', 0.47], ['#28FFFFFF', 1.0]]
-            : [['#CFDCDF', 0.0], ['#E2ECEE', 0.47], ['#CFDCDF', 1.0]]
+            ? (this.isDarkMode
+              ? [['#3320365A', 0.0], ['#8094B7FF', 0.47], ['#3320365A', 1.0]]
+              : [['#33EDF3FF', 0.0], ['#99FFFFFF', 0.47], ['#33EDF3FF', 1.0]])
+            : (this.isDarkMode
+              ? [['#222C3E', 0.0], ['#2C374B', 0.47], ['#222C3E', 1.0]]
+              : [['#DCE3EE', 0.0], ['#EDF3FF', 0.47], ['#DCE3EE', 1.0]])
         })
         .border({
           width: { left: 0.5, right: 0.5 },
-          color: '#50FFFFFF'
+          color: this.isDarkMode ? '#4094B7FF' : '#66FFFFFF'
         })
 
       // Frosted glass monitor screen
@@ -50,40 +68,46 @@ export struct GlassMonitorArt {
           Column()
             .width('100%')
             .height('100%')
-            .borderRadius(15)
+            .borderRadius(16)
             .linearGradient({
               angle: 140,
-              colors: [
-                ['#52FFFFFF', 0.0],
-                ['#1FEEF7F3', 0.65],
-                ['#47FFFFFF', 1.0]
-              ]
+              colors: this.isDarkMode
+                ? [
+                    ['#B320365A', 0.0],
+                    ['#8C181F2E', 0.62],
+                    ['#99222C3E', 1.0]
+                  ]
+                : [
+                    ['#CCFFFFFF', 0.0],
+                    ['#99EDF3FF', 0.62],
+                    ['#B3FFFFFF', 1.0]
+                  ]
             })
             .backdropBlur(18)
-            .border({ width: 1, color: '#E0FFFFFF' })
+            .border({ width: 1, color: this.isDarkMode ? '#5594B7FF' : '#E5EAF1' })
         } else {
           Column()
             .width('100%')
             .height('100%')
-            .borderRadius(15)
-            .backgroundColor('#DCE7E8')
-            .border({ width: 1, color: '#C8D6D8' })
+            .borderRadius(16)
+            .backgroundColor(this.isDarkMode ? '#181F2E' : '#FFFFFF')
+            .border({ width: 1, color: this.isDarkMode ? '#2C374B' : '#E5EAF1' })
         }
 
-        // Transparent vector link symbol floating on the glass
+        // Vector link symbol floating on the glass
         SymbolGlyph($r('sys.symbol.link'))
           .fontSize(30)
-          .fontColor(['#8C3A596A'])
+          .fontColor([this.isDarkMode ? '#94B7FF' : '#315FDF'])
       }
       .width(184)
       .height(117)
       .margin({ bottom: 29 })
-      .borderRadius(15)
+      .borderRadius(16)
       .shadow({
-        radius: 22,
-        color: '#281F2D30',
+        radius: 20,
+        color: this.isDarkMode ? '#44050913' : '#18162C53',
         offsetX: 0,
-        offsetY: 12
+        offsetY: 10
       })
     }
     .width(194)

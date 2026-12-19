@@ -242,10 +242,10 @@ export struct GameMenuDialog {
   private usbDriverDialogController: CustomDialogController | undefined = undefined;
 
   @Styles cardStyle() {
-    .backgroundColor(StreamMenuColors.Surface)
+    .backgroundColor('#CC181F2E')
     .backdropBlur(OV_CARD_BLUR)
     .borderRadius(16)
-    .border({ width: 1, color: StreamMenuColors.Border })
+    .border({ width: 1, color: '#2C374B' })
   }
 
   aboutToAppear(): void {
@@ -808,16 +808,16 @@ export struct GameMenuDialog {
       }
       .width(this.drawerWidthVp)
       .height('100%')
-      .backgroundColor('#E6161B26')
+      .backgroundColor('#F0181F2E')
       .backdropBlur(OV_CARD_BLUR)
-      .border({ width: { left: 1 }, color: StreamMenuColors.Border })
-      .borderRadius({ topLeft: OV_CARD_RADIUS, bottomLeft: OV_CARD_RADIUS })
-      .shadow({ radius: 20, color: '#60000000', offsetX: -4 })
+      .border({ width: { left: 1 }, color: '#2C374B' })
+      .borderRadius({ topLeft: 18, bottomLeft: 18 })
+      .shadow({ radius: 22, color: '#66050913', offsetX: -4 })
       .translate({ x: this.drawerOffsetX })
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(StreamMenuColors.Scrim)
+    .backgroundColor('#88050913')
   }
 
   @Builder
@@ -843,12 +843,12 @@ export struct GameMenuDialog {
       Text('✕')
         .fontSize(14)
         .fontWeight(FontWeight.Bold)
-        .fontColor(StreamMenuColors.TextMedium)
-        .width(28)
-        .height(28)
+        .fontColor('#B1BDD1')
+        .width(30)
+        .height(30)
         .textAlign(TextAlign.Center)
-        .borderRadius(14)
-        .backgroundColor(StreamMenuColors.Control)
+        .borderRadius(10)
+        .backgroundColor('#222C3E')
         .onClick(() => this.animateOut())
     }
     .width('100%')
@@ -925,8 +925,8 @@ export struct GameMenuDialog {
     .height(this.isCompactLandscape ? 46 : 54)
     .justifyContent(FlexAlign.Center)
     .borderRadius(12)
-    .backgroundColor(active ? StreamMenuColors.AccentBlue : StreamMenuColors.Control)
-    .border({ width: 1, color: active ? StreamMenuColors.BlueBorder : StreamMenuColors.Border })
+    .backgroundColor(active ? '#3261E7' : '#222C3E')
+    .border({ width: 1, color: active ? '#6694B7FF' : '#2C374B' })
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
     .onClick(onClick)
   }
@@ -941,12 +941,12 @@ export struct GameMenuDialog {
         Text(label)
           .fontSize(OV_FONT_MD)
           .fontWeight(this.activeTab === idx ? FontWeight.Bold : FontWeight.Medium)
-          .fontColor(this.activeTab === idx ? StreamMenuColors.OnAccent : StreamMenuColors.TextDim)
+          .fontColor(this.activeTab === idx ? '#FFFFFF' : '#B1BDD1')
           .textAlign(TextAlign.Center)
           .layoutWeight(1)
           .height(this.isCompactLandscape ? 28 : 32)
-          .borderRadius(10)
-          .backgroundColor(this.activeTab === idx ? StreamMenuColors.AccentBlue : Color.Transparent)
+          .borderRadius(8)
+          .backgroundColor(this.activeTab === idx ? '#3261E7' : Color.Transparent)
           .onClick(() => {
             this.activeTab = idx;
             if (idx === TAB_SCREEN && this.hostDisplays.length === 0 && this.callbacks.onRefreshDisplays) {
@@ -958,9 +958,9 @@ export struct GameMenuDialog {
     .width('100%')
     .padding(3)
     .margin({ left: 12, right: 12, bottom: this.isCompactLandscape ? 4 : 6 })
-    .borderRadius(12)
-    .backgroundColor(StreamMenuColors.Control)
-    .border({ width: 1, color: StreamMenuColors.Border })
+    .borderRadius(11)
+    .backgroundColor('#222C3E')
+    .border({ width: 1, color: '#2C374B' })
   }
 
   // ===========================================================================
@@ -1040,10 +1040,10 @@ export struct GameMenuDialog {
         Text(this.isTogglingSuperScreen ? '切换中...' : (this.superScreenActiveLocal ? '退出超级屏' : '进入超级屏'))
           .fontSize(OV_FONT_MD)
           .fontWeight(FontWeight.Bold)
-          .fontColor(this.superScreenActiveLocal ? '#FEE2E2' : StreamMenuColors.OnAccent)
+          .fontColor(this.superScreenActiveLocal ? '#FF949A' : '#FFFFFF')
           .padding({ left: 12, right: 12, top: 7, bottom: 7 })
-          .borderRadius(12)
-          .backgroundColor(this.superScreenActiveLocal ? '#DC2626' : StreamMenuColors.AccentBlue)
+          .borderRadius(10)
+          .backgroundColor(this.superScreenActiveLocal ? '#47212C' : '#3261E7')
           .opacity(this.isTogglingSuperScreen ? 0.6 : 1.0)
           .onClick(async () => {
             if (this.isTogglingSuperScreen || !this.callbacks.onToggleSuperScreen) return;
@@ -1779,13 +1779,13 @@ export struct GameMenuDialog {
     Column({ space: 8 }) {
       Button('断开连接（主机继续运行）')
         .width('100%')
-        .height(40)
+        .height(42)
         .fontSize(OV_FONT_MD)
         .fontWeight(FontWeight.Medium)
-        .fontColor(StreamMenuColors.AccentBlueText)
-        .backgroundColor(StreamMenuColors.BlueSurface)
-        .border({ width: 1, color: StreamMenuColors.BlueBorder })
-        .borderRadius(12)
+        .fontColor('#94B7FF')
+        .backgroundColor('#20365A')
+        .border({ width: 1, color: '#4494B7FF' })
+        .borderRadius(11)
         .onClick(() => {
           this.callbacks.onDisconnect();
           this.callbacks.onClose?.();
@@ -1793,12 +1793,13 @@ export struct GameMenuDialog {
 
       Button('退出应用（关闭主机当前会话）')
         .width('100%')
-        .height(40)
+        .height(42)
         .fontSize(OV_FONT_MD)
         .fontWeight(FontWeight.Bold)
-        .fontColor('#FEE2E2')
-        .backgroundColor('#DC2626')
-        .borderRadius(12)
+        .fontColor('#FF949A')
+        .backgroundColor('#47212C')
+        .border({ width: 1, color: '#66FF949A' })
+        .borderRadius(11)
         .onClick(() => {
           this.callbacks.onQuitGame();
           this.callbacks.onClose?.();

@@ -384,7 +384,7 @@ function Start-LinuxSuiteJob([string]$StageDir, [string]$LinuxVersion, [string]$
     try {
         $items = @('Cargo.toml', 'Cargo.lock', 'crates', 'engines', 'apps/linux-host', 'apps/linux-client', 'apps/linux-suite', 'tools/build-linux-deb.py', 'licenses', 'LICENSE.md') |
             Where-Object { Test-Path -LiteralPath $_ }
-        & tar -czf $syncTgz @items
+        & tar --exclude='target' --exclude='*.pdb' --exclude='*.rlib' --exclude='Debug' --exclude='Release' -czf $syncTgz @items
         if ($LASTEXITCODE -ne 0) { throw 'Failed to pack Linux source archive.' }
     } finally {
         Pop-Location

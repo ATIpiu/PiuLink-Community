@@ -57,9 +57,43 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
     rsx! {
         div { id: "p-home-content",
             div { class: "{shell_class}",
-                h2 { class: "p-home-label", "设备" }
+                div { class: "v6-title-row",
+                    h1 { "我的设备" }
+                    if active.is_some() {
+                        div { class: "v6-title-actions",
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-secondary v6-sm",
+                                "data-act": "discover",
+                                onclick: move |_| {
+                                    let mut st = state.write();
+                                    st.discovered.clear();
+                                    st.navigate_to_modal(ModalKind::Discovered);
+                                    drop(st);
+                                    spawn_action(state, Action::Discover, "正在搜索附近电脑…");
+                                },
+                                Icon { kind: IconKind::Radar, size: 15 }
+                                span { "发现附近" }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-primary",
+                                "data-act": "new",
+                                onclick: move |_| {
+                                    let mut st = state.write();
+                                    st.new_addr_error.clear();
+                                    st.menu_open = false;
+                                    st.navigate_to_modal(ModalKind::NewConnection);
+                                },
+                                Icon { kind: IconKind::Plus, size: 15 }
+                                span { "新建连接" }
+                            }
+                        }
+                    }
+                }
                 div { class: "p-home-top",
-                    if let Some(d) = active {
+                    div { class: "v6-leftpane",
+                        if let Some(d) = active {
                         {
                             let target = d.target().to_owned();
                             let target_menu = target.clone();
@@ -239,22 +273,28 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                         }
                     }
 
-                    HomeHostCard { state }
-                }
-
-                if !others.is_empty() {
-                    section { class: "p-devices-section",
-                        div { class: "p-section-head", "其他设备" }
-                        div { class: "{others_grid_class}",
-                            for item in others {
-                                DeviceRow {
-                                    state,
-                                    target: item.target().to_owned(),
-                                    name: item.name.clone(),
+                        if !others.is_empty() {
+                            section { class: "p-devices-section",
+                                div { class: "p-section-head",
+                                    span {
+                                        "其他设备"
+                                        span { class: "v6-count", "{others.len()}" }
+                                    }
+                                }
+                                div { class: "{others_grid_class}",
+                                    for item in others {
+                                        DeviceRow {
+                                            state,
+                                            target: item.target().to_owned(),
+                                            name: item.name.clone(),
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+
+                    HomeHostCard { state }
                 }
             }
         }

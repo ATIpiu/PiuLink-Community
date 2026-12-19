@@ -3,7 +3,7 @@
 use anyhow::{ensure, Context, Result};
 use std::{
     fs::File,
-    io::{self, Read, Write},
+    io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
     sync::{
@@ -13,15 +13,23 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{LocalFree, ERROR_SUCCESS, INVALID_HANDLE_VALUE},
+    Foundation::{
+        GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_NOT_CONNECTED,
+        ERROR_SUCCESS, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
     Security::{
         Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
         IsWellKnownSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
     },
     Storage::FileSystem::{
-        CreateFileW, FILE_READ_DATA, FILE_WRITE_DATA, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
+        CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_READ_DATA, FILE_WRITE_DATA,
+        OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
     },
-    System::Pipes::{CreatePipe, WaitNamedPipeW},
+    System::{
+        Pipes::{CreatePipe, WaitNamedPipeW},
+        Threading::{CreateEventW, ResetEvent, WaitForSingleObject},
+        IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+    },
 };
 
 use crate::secure_capture_wire::{
@@ -29,6 +37,8 @@ use crate::secure_capture_wire::{
 };
 
 const CONNECT_WAIT_MS: u32 = 500;
+const KILL_SIGNAL_TIMEOUT_MS: u32 = 250;
+const TEARDOWN_WAIT_TIMEOUT_MS: u32 = 2_500;
 static CAPTURE_BROKER_ID: OnceLock<uuid::Uuid> = OnceLock::new();
 static NEXT_BROKER_PID: AtomicU32 = AtomicU32::new(1);
 
@@ -40,11 +50,152 @@ pub(crate) fn configured() -> bool {
     CAPTURE_BROKER_ID.get().is_some()
 }
 
+fn create_event() -> io::Result<OwnedHandle> {
+    let raw = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if raw.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+}
+
+fn wait_overlapped(
+    pipe: &OwnedHandle,
+    io_event: &OwnedHandle,
+    operation: &mut OVERLAPPED,
+    timeout_ms: u32,
+) -> io::Result<u32> {
+    let wait = unsafe { WaitForSingleObject(io_event.as_raw_handle(), timeout_ms) };
+    if wait != WAIT_OBJECT_0 {
+        unsafe {
+            CancelIoEx(pipe.as_raw_handle(), operation);
+            let mut discarded = 0;
+            GetOverlappedResult(pipe.as_raw_handle(), operation, &mut discarded, 1);
+        }
+        return Err(io::Error::from(if wait == WAIT_TIMEOUT {
+            io::ErrorKind::TimedOut
+        } else {
+            io::ErrorKind::BrokenPipe
+        }));
+    }
+    let mut bytes = 0;
+    if unsafe { GetOverlappedResult(pipe.as_raw_handle(), operation, &mut bytes, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(bytes)
+}
+
+fn write_all_overlapped(
+    pipe: &OwnedHandle,
+    io_event: &OwnedHandle,
+    mut data: &[u8],
+    timeout_ms: u32,
+) -> io::Result<()> {
+    while !data.is_empty() {
+        unsafe { ResetEvent(io_event.as_raw_handle()) };
+        let mut operation = OVERLAPPED {
+            hEvent: io_event.as_raw_handle(),
+            ..Default::default()
+        };
+        let mut written = 0;
+        let ok = unsafe {
+            WriteFile(
+                pipe.as_raw_handle(),
+                data.as_ptr(),
+                data.len() as u32,
+                &mut written,
+                &mut operation,
+            )
+        };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            if code != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            written = wait_overlapped(pipe, io_event, &mut operation, timeout_ms)?;
+        }
+        if written == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        data = &data[written as usize..];
+    }
+    Ok(())
+}
+
+fn read_exact_overlapped(
+    pipe: &OwnedHandle,
+    io_event: &OwnedHandle,
+    mut buf: &mut [u8],
+    timeout_ms: u32,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        unsafe { ResetEvent(io_event.as_raw_handle()) };
+        let mut operation = OVERLAPPED {
+            hEvent: io_event.as_raw_handle(),
+            ..Default::default()
+        };
+        let mut read = 0;
+        let ok = unsafe {
+            ReadFile(
+                pipe.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut read,
+                &mut operation,
+            )
+        };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            if code != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            read = wait_overlapped(pipe, io_event, &mut operation, timeout_ms)?;
+        }
+        if read == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        buf = &mut buf[read as usize..];
+    }
+    Ok(())
+}
+
+fn wait_pipe_eof_overlapped(pipe: &OwnedHandle, timeout_ms: u32) {
+    let Ok(io_event) = create_event() else {
+        return;
+    };
+    let mut byte = [0u8; 1];
+    unsafe { ResetEvent(io_event.as_raw_handle()) };
+    let mut operation = OVERLAPPED {
+        hEvent: io_event.as_raw_handle(),
+        ..Default::default()
+    };
+    let mut read = 0;
+    let ok = unsafe {
+        ReadFile(
+            pipe.as_raw_handle(),
+            byte.as_mut_ptr(),
+            1,
+            &mut read,
+            &mut operation,
+        )
+    };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        if code == ERROR_BROKEN_PIPE || code == ERROR_PIPE_NOT_CONNECTED {
+            return;
+        }
+        if code == ERROR_IO_PENDING {
+            let _ = wait_overlapped(pipe, &io_event, &mut operation, timeout_ms);
+        }
+    }
+}
+
 pub(crate) struct BrokeredProcess {
     pub stdin: Option<File>,
     pub stdout: Option<File>,
     pub stderr: Option<File>,
     control_pipe: Option<OwnedHandle>,
+    kill_sent: bool,
     pid: u32,
 }
 
@@ -55,12 +206,22 @@ impl BrokeredProcess {
 
     pub(crate) fn kill(&mut self) -> io::Result<()> {
         drop(self.stdin.take());
-        drop(self.control_pipe.take());
+        if !self.kill_sent {
+            self.kill_sent = true;
+            if let Some(pipe) = &self.control_pipe {
+                if let Ok(io_event) = create_event() {
+                    let _ = write_all_overlapped(pipe, &io_event, &[0u8], KILL_SIGNAL_TIMEOUT_MS);
+                }
+            }
+        }
         Ok(())
     }
 
     pub(crate) fn wait(&mut self) -> io::Result<()> {
-        drop(self.control_pipe.take());
+        let _ = self.kill();
+        if let Some(pipe) = self.control_pipe.take() {
+            wait_pipe_eof_overlapped(&pipe, TEARDOWN_WAIT_TIMEOUT_MS);
+        }
         Ok(())
     }
 }
@@ -68,6 +229,7 @@ impl BrokeredProcess {
 impl Drop for BrokeredProcess {
     fn drop(&mut self) {
         let _ = self.kill();
+        let _ = self.wait();
     }
 }
 
@@ -119,7 +281,7 @@ fn connect_pipe(id: uuid::Uuid) -> io::Result<OwnedHandle> {
                 0,
                 null(),
                 OPEN_EXISTING,
-                0,
+                FILE_FLAG_OVERLAPPED,
                 null_mut(),
             )
         };
@@ -160,23 +322,18 @@ pub(crate) fn spawn(args: &[String], env: &[(&str, &str)]) -> Result<BrokeredPro
     };
     ensure!(validate_request(&req), "invalid brokered capture request");
 
-    let payload = serde_json::to_string(&req)?;
+    let mut payload = serde_json::to_vec(&req)?;
+    payload.push(b'\n');
     let control = connect_pipe(id).context("connecting to secure capture broker")?;
-    let mut pipe_file = unsafe { File::from_raw_handle(control.as_raw_handle()) };
-    let write_res = (|| -> io::Result<()> {
-        pipe_file.write_all(payload.as_bytes())?;
-        pipe_file.write_all(b"\n")?;
-        pipe_file.flush()?;
-        let mut reply = [0u8; 2];
-        pipe_file.read_exact(&mut reply)?;
-        if reply[0] != CAPTURE_STATUS_OK {
-            return Err(io::Error::other("broker declined capture launch"));
-        }
-        Ok(())
-    })();
-    // Retain ownership via OwnedHandle; avoid double-close on File drop.
-    let _ = std::mem::ManuallyDrop::new(pipe_file);
-    write_res?;
+    let io_event = create_event().context("creating brokered capture pipe event")?;
+    write_all_overlapped(&control, &io_event, &payload, 2_000)
+        .context("sending brokered capture request")?;
+    let mut reply = [0u8; 2];
+    read_exact_overlapped(&control, &io_event, &mut reply, 5_000)
+        .context("reading brokered capture reply")?;
+    if reply[0] != CAPTURE_STATUS_OK {
+        return Err(io::Error::other("broker declined capture launch").into());
+    }
 
     // Drop our local copies of the child's pipe ends so reads hit EOF on child exit.
     drop(stdin_read);
@@ -188,6 +345,90 @@ pub(crate) fn spawn(args: &[String], env: &[(&str, &str)]) -> Result<BrokeredPro
         stdout: Some(stdout_read),
         stderr: Some(stderr_read),
         control_pipe: Some(control),
+        kill_sent: false,
         pid: 0x8000_0000 | NEXT_BROKER_PID.fetch_add(1, Ordering::Relaxed),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{atomic::AtomicBool, Arc};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::{
+        Storage::FileSystem::{PIPE_ACCESS_DUPLEX, FILE_FLAG_FIRST_PIPE_INSTANCE},
+        System::Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        },
+    };
+
+    #[test]
+    fn brokered_process_wait_synchronizes_with_broker_teardown() {
+        let pipe_name: Vec<u16> = format!(r"\\.\pipe\PiuLinkBrokerWaitTest-{}", uuid::Uuid::new_v4())
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let server_raw = unsafe {
+            CreateNamedPipeW(
+                pipe_name.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                64,
+                64,
+                1_000,
+                null(),
+            )
+        };
+        assert_ne!(server_raw, INVALID_HANDLE_VALUE);
+        let server = unsafe { OwnedHandle::from_raw_handle(server_raw) };
+
+        let client_raw = unsafe {
+            CreateFileW(
+                pipe_name.as_ptr(),
+                FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                null_mut(),
+            )
+        };
+        assert_ne!(client_raw, INVALID_HANDLE_VALUE);
+        let client = unsafe { OwnedHandle::from_raw_handle(client_raw) };
+
+        let _ = unsafe { ConnectNamedPipe(server.as_raw_handle(), null_mut()) };
+        let teardown_completed = Arc::new(AtomicBool::new(false));
+        let server_flag = teardown_completed.clone();
+
+        let broker_thread = std::thread::spawn(move || {
+            let io_event = create_event().unwrap();
+            let mut stop_byte = [0u8; 1];
+            read_exact_overlapped(&server, &io_event, &mut stop_byte, 1_000).unwrap();
+            assert_eq!(stop_byte, [0u8]);
+            // Simulate TerminateJobObject + WaitForSingleObject before DisconnectNamedPipe.
+            std::thread::sleep(Duration::from_millis(60));
+            server_flag.store(true, Ordering::Release);
+            unsafe { DisconnectNamedPipe(server.as_raw_handle()) };
+        });
+
+        let mut proc = BrokeredProcess {
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            control_pipe: Some(client),
+            kill_sent: false,
+            pid: 0x8000_0001,
+        };
+        let started = Instant::now();
+        proc.kill().unwrap();
+        proc.wait().unwrap();
+        assert!(
+            teardown_completed.load(Ordering::Acquire),
+            "BrokeredProcess::wait() returned before broker finished child teardown"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(45));
+        broker_thread.join().unwrap();
+    }
 }

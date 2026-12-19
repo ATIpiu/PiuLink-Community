@@ -2,11 +2,11 @@
 
 ### 1. PiuLink 用到哪些端口？会和 Sunshine 冲突吗？
 默认基础 HTTP 端口为 **`48989`**（HTTPS `48984`、管理回环 `48990`、Video UDP `48998`、Control UDP `48999`、Audio UDP `49000`、RTSP `49010`），固定伴随通道为 **`48011`**（TCP mTLS，授权与终端）、文件传输 **`48012`**（TCP mTLS）。  
-Windows 纯 Rust 整合版（`0.2.328`）使用独立服务名 `PiuLinkRustStream` 与 `48989` 端口，**默认已与独立 Sunshine（`47989`）共存，不再冲突**。
+Windows 纯 Rust 整合版（`0.2.329`）使用独立服务名 `PiuLinkRustStream` 与 `48989` 端口，**默认已与独立 Sunshine（`47989`）共存，不再冲突**。
 
 ### 2. 怎么修改默认端口？
 - **Windows**：在 **「本机被控中心 → 网络与传输 → 启用高级自定义被控端口」** 可视化修改（范围 `1024–65514`，自动校验避开 `48011–48013`）；或命令行运行 `piulink-host.exe set-port <新端口>`。
-- **macOS**：停止主机后在设置修改「串流端口」（范围 `1029–65514`），或运行 `/Applications/PiuLink.app/Contents/MacOS/PiuLink.Mac --set-port <新端口>`。
+- **macOS**：停止主机后在设置修改「串流端口」（范围 `1029–65514`），或运行 `/Applications/PiuLink.app/Contents/MacOS/piulink-mac --set-port <新端口>`。
 - **Linux**：运行 `piulink-linux-host set-port <新端口>`（范围 `1024–65514`）。
 
 ### 3. 手机、平板、电视能当被控端吗？
@@ -31,8 +31,8 @@ Windows 纯 Rust 整合版（`0.2.328`）使用独立服务名 `PiuLinkRustStrea
 是的。Windows 控制端图形界面（Matte UI / Dioxus Desktop）仍依赖 **Microsoft Edge WebView2 Runtime**（缺失时会提示自动下载或可离线安装）；被控端守护进程/服务与两端 CLI **不依赖 WebView2**。
 
 ### 9. macOS、iOS、HarmonyOS 是正式版还是预览版？
-- **macOS (`0.1.47`)**：可用未签名 ZIP，包含控制端与 Host，部分特性（虚拟屏、虚拟 HID 手柄）处于预览或受 Apple 签名权限限制。
-- **iOS (`0.1.26`)** / **HarmonyOS (`0.1.27`)**：均为**公开预览未签名包**（需自行签名），实体真机全量验收仍在进行中，详见 **[串流控制与各端设置全表](streaming-and-features.md)** 中的限制说明。
+- **macOS (`0.1.48`)**：纯 Rust 可用未签名 ZIP，包含控制端与 Host，部分特性（虚拟屏、虚拟 HID 手柄）处于预览或受 Apple 签名权限限制。
+- **iOS (`0.1.27`)** / **HarmonyOS (`0.1.28`)**：均为**公开预览未签名包**（需自行签名），实体真机全量验收仍在进行中，详见 **[串流控制与各端设置全表](streaming-and-features.md)** 中的限制说明。
 
 ### 10. PiuLink 的开源许可是怎样的？
 PiuLink 自有组件采用 **PolyForm Noncommercial 1.0.0**（非商业开源许可），集成的第三方串流引擎与派生组件遵循 **GPLv3** 协议，详见主仓库 `LICENSE.md`。

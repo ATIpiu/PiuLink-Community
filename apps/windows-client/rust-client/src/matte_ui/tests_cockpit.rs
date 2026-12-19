@@ -85,17 +85,41 @@ use super::tests_helpers::*;
             );
         }
 
-        // Clean 5-tab bar directly under top status bar
+        // V6.6 design tokens & aligned Annotated Section Grid CSS must be present
+        for v66_marker in [
+            "#f5f7fb",
+            "#0e1420",
+            "#181f2e",
+            "#315fdf",
+            "#3261e7",
+            "#e5eaf1",
+            "#2c374b",
+            ".v6-roleseg",
+            ".v6-subtabs",
+            ".sec-row",
+        ] {
+            assert!(
+                css.contains(v66_marker),
+                "missing V6.6 design marker in FULL_MATTE_CSS: {v66_marker}"
+            );
+        }
+
+        // V6.6 3-scope role switcher + crisp 4-tab Host sub-tabs directly in .v6-set-top
+        for role_label in ["控制远端", "本机被控", "通用与诊断"] {
+            assert!(
+                collector.has_text(role_label),
+                "missing V6.6 role switcher label: {role_label}"
+            );
+        }
         for tab_label in [
-            "概览与安全",
-            "视频与编码",
-            "显示与音频",
+            "安全与访问",
+            "编码与采集",
+            "屏幕与声音",
             "网络与传输",
-            "文件与服务",
         ] {
             assert!(
                 collector.has_text(tab_label),
-                "missing Host Cockpit tab label: {tab_label}"
+                "missing Host Cockpit V6.6 sub-tab label: {tab_label}"
             );
         }
 
@@ -140,7 +164,9 @@ use super::tests_helpers::*;
         assert!(!client_dom.has_class("pl-modal-backdrop"));
         assert!(!client_dom.has_text("客户端设置"));
         assert!(!client_dom.has_text("被控端设置"));
-        assert!(client_dom.has_text("画面与连接"));
+        assert!(client_dom.has_text("画面与声音"));
+        assert!(client_dom.has_text("输入与外设"));
+        assert!(client_dom.has_class("sec-row"));
     }
 
     #[test]
@@ -680,7 +706,7 @@ use super::tests_helpers::*;
             *props.probe.lock().unwrap() = Some(state);
             rsx! {
                 div {
-                    { render_host_settings_body(state) }
+                    InWindowSettingsCockpit { state }
                 }
             }
         }
@@ -713,14 +739,13 @@ use super::tests_helpers::*;
         let mut collector = MutationAttrCollector::default();
         dom.rebuild(&mut collector);
 
-        // Verify 2-column Bento grid CSS class and all 5 tab buttons exist
+        // Verify V6.6 Host sub-tab buttons exist in .v6-set-top
         assert!(collector.has_class("p-host-bento-grid"));
         for tab_act in [
             "host-tab-security",
             "host-tab-video",
             "host-tab-display",
             "host-tab-network",
-            "host-tab-files",
         ] {
             assert!(
                 collector.has_data_act(tab_act),
@@ -728,12 +753,11 @@ use super::tests_helpers::*;
             );
         }
 
-        // Click through every tab and verify host_tab transitions cleanly
+        // Click through every Host sub-tab and verify host_tab transitions cleanly
         for (act, expected_tab) in [
             ("host-tab-video", HostSettingsTab::VideoEncoder),
             ("host-tab-display", HostSettingsTab::DisplayRuntime),
             ("host-tab-network", HostSettingsTab::Network),
-            ("host-tab-files", HostSettingsTab::FilesService),
             ("host-tab-security", HostSettingsTab::Security),
         ] {
             let id = *collector

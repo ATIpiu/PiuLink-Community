@@ -1,0 +1,1246 @@
+//! V6.6 Design Language CSS overrides & layout classes for Windows PiuLink.
+//!
+//! Appended onto `piulink_matte_ui::full_theme_css()` inside `FULL_MATTE_CSS` so all
+//! canonical motion tokens/keyframes/classes and Plan B compatibility tokens stay intact
+//! while every visual surface, color token, radius, hairline, top bar, home grid,
+//! file transfer page, and 3-scope Annotated Section Grid (`.v6-sec-row` / `.sec-row`)
+//! matches V6.6 1:1 in both Light and Dark themes.
+
+pub(super) const V66_DESIGN_CSS: &str = r#"
+/* ==========================================================================
+   PiuLink V6.6 Design Tokens (Light & Dark — 1:1 from design-tokens.json)
+   ========================================================================== */
+#piulink-demo,
+#piulink-demo[data-piu-theme="light"] {
+    color-scheme: light;
+    --v6-font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    --v6-ease: cubic-bezier(.16, .9, .29, 1);
+
+    --v6-bg: #f5f7fb;
+    --v6-paper: #ffffff;
+    --v6-soft: #f1f4f9;
+    --v6-glass: #ffffffeb;
+    --v6-text: #182238;
+    --v6-sub: #5d6c82;
+    --v6-mute: #718096;
+    --v6-line: #e5eaf1;
+    --v6-hover: #edf1f9;
+    --v6-blue: #315fdf;
+    --v6-primary: #3261e7;
+    --v6-primary-hover: #244ece;
+    --v6-tint: #edf3ff;
+    --v6-live: #087f60;
+    --v6-mint: #e2f6ed;
+    --v6-warn: #ab600c;
+    --v6-sand: #fff3df;
+    --v6-red: #c7424b;
+    --v6-rose: #fff0ef;
+    --v6-shadow: 0 3px 9px rgba(22, 44, 83, .025), 0 1px 3px rgba(22, 44, 83, .018);
+    --v6-veil: #16254447;
+    --v6-knob: #c6cfde;
+
+    /* Bridge legacy theme variables so all modals & popovers inherit V6.6 seamlessly */
+    --bg: var(--v6-bg);
+    --surface: var(--v6-paper);
+    --ink: var(--v6-text);
+    --muted: var(--v6-sub);
+    --line: var(--v6-line);
+    --accent: var(--v6-primary);
+    --piu-bg: var(--v6-bg);
+    --piu-surface: var(--v6-paper);
+    --piu-glass: var(--v6-paper);
+    --piu-glass-soft: var(--v6-soft);
+    --piu-glass-edge: var(--v6-line);
+    --piu-input-bg: var(--v6-paper);
+    --piu-accent: var(--v6-primary);
+    --piu-text: var(--v6-text);
+    --piu-muted: var(--v6-sub);
+    --piu-ok: var(--v6-live);
+    --piu-warn: var(--v6-warn);
+    --piu-danger: var(--v6-red);
+}
+
+#piulink-demo[data-piu-theme="dark"] {
+    color-scheme: dark;
+    --v6-bg: #0e1420;
+    --v6-paper: #181f2e;
+    --v6-soft: #222c3e;
+    --v6-glass: #181f2ef0;
+    --v6-text: #f0f4ff;
+    --v6-sub: #b1bdd1;
+    --v6-mute: #96a7bf;
+    --v6-line: #2c374b;
+    --v6-hover: #2a364c;
+    --v6-blue: #94b7ff;
+    --v6-primary: #3261e7;
+    --v6-primary-hover: #244ece;
+    --v6-tint: #20365a;
+    --v6-live: #63dfb6;
+    --v6-mint: #13392f;
+    --v6-warn: #ffc97e;
+    --v6-sand: #46331f;
+    --v6-red: #ff949a;
+    --v6-rose: #47212c;
+    --v6-shadow: none;
+    --v6-veil: #05091388;
+    --v6-knob: #46546b;
+
+    --bg: var(--v6-bg);
+    --surface: var(--v6-paper);
+    --ink: var(--v6-text);
+    --muted: var(--v6-sub);
+    --line: var(--v6-line);
+    --accent: var(--v6-primary);
+    --piu-bg: var(--v6-bg);
+    --piu-surface: var(--v6-paper);
+    --piu-glass: var(--v6-paper);
+    --piu-glass-soft: var(--v6-soft);
+    --piu-glass-edge: var(--v6-line);
+    --piu-input-bg: var(--v6-paper);
+    --piu-accent: var(--v6-primary);
+    --piu-text: var(--v6-text);
+    --piu-muted: var(--v6-sub);
+    --piu-ok: var(--v6-live);
+    --piu-warn: var(--v6-warn);
+    --piu-danger: var(--v6-red);
+}
+
+/* Base Canvas & Clean Typography */
+#piulink-demo {
+    font-family: var(--v6-font);
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--v6-text);
+    background: var(--v6-bg);
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+}
+
+#piulink-demo .p-wallpaper,
+#piulink-demo .p-wallpaper-fold {
+    display: none !important;
+}
+
+#piulink-demo #p-stage,
+#piulink-demo #p-window {
+    background: var(--v6-bg) !important;
+    color: var(--v6-text);
+    border: none !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+}
+
+#piulink-demo #p-window {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100%;
+    overflow: hidden;
+}
+
+#piulink-demo #p-home {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 0 !important;
+    background: var(--v6-bg);
+}
+
+#piulink-demo #p-home::-webkit-scrollbar {
+    width: 6px;
+}
+#piulink-demo #p-home::-webkit-scrollbar-thumb {
+    background: var(--v6-line);
+    border-radius: 6px;
+}
+
+#piulink-demo #p-home-content {
+    flex: 1 0 auto;
+    width: 100%;
+    padding: 0;
+    margin: 0;
+}
+
+/* ==========================================================================
+   Unified V6.6 Top Bar (我的设备 | 文件传输 | 设置 + 设备自查 + Window Controls)
+   ========================================================================== */
+#piulink-demo #p-titlebar.v6-top {
+    flex: none;
+    height: 64px;
+    min-height: 64px;
+    padding: 0 !important;
+    background: var(--v6-paper) !important;
+    border-bottom: 1px solid var(--v6-line) !important;
+    backdrop-filter: none !important;
+    display: flex;
+    align-items: stretch;
+    position: relative;
+    z-index: 20;
+}
+
+.v6-topinner,
+.v6-container,
+.v6-setbody {
+    margin: 0 auto;
+    width: min(1136px, 90%);
+}
+
+.v6-topinner {
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    position: relative;
+    gap: 16px;
+}
+
+.v6-brand-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 21px;
+    font-weight: 720;
+    letter-spacing: -0.75px;
+    line-height: 1;
+    color: var(--v6-text);
+    background: transparent;
+    border: 0;
+    padding: 6px 4px;
+    border-radius: 10px;
+    cursor: pointer;
+    transition: opacity .16s var(--v6-ease);
+}
+.v6-brand-btn:hover {
+    opacity: .84;
+}
+.v6-brand-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: var(--v6-tint);
+    color: var(--v6-blue);
+}
+
+.v6-mainnav {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    position: absolute;
+    left: 50%;
+    top: 0;
+    height: 100%;
+    transform: translateX(-50%);
+}
+
+.v6-mainnav .v6-navbtn {
+    height: 100%;
+    padding: 0 20px;
+    font-size: 14px;
+    font-weight: 560;
+    color: var(--v6-sub);
+    background: transparent;
+    border: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    position: relative;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: color .16s var(--v6-ease);
+}
+.v6-mainnav .v6-navbtn:hover {
+    color: var(--v6-blue);
+    background: transparent;
+}
+.v6-mainnav .v6-navbtn.is-on {
+    color: var(--v6-blue);
+    font-weight: 630;
+}
+.v6-mainnav .v6-navbtn.is-on::after {
+    content: "";
+    position: absolute;
+    bottom: -1px;
+    left: 15px;
+    right: 15px;
+    height: 3px;
+    border-radius: 2px 2px 0 0;
+    background: var(--v6-blue);
+}
+
+.v6-topacts {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-left: auto;
+}
+
+.v6-check-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 34px;
+    padding: 0 11px;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 530;
+    color: var(--v6-sub);
+    background: transparent;
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: background-color .16s, color .16s, border-color .16s;
+}
+.v6-check-btn:hover {
+    background: var(--v6-hover);
+    color: var(--v6-blue);
+}
+.v6-check-btn .v6-check-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #16bb87;
+    flex: none;
+}
+.v6-check-btn.needs-review .v6-check-dot {
+    background: #eba440;
+}
+.v6-check-btn.needs-review {
+    color: var(--v6-warn);
+}
+
+#piulink-demo .v6-win-controls {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    position: absolute;
+    right: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 25;
+}
+#piulink-demo .v6-win-controls .p-icon-button {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: transparent !important;
+    border: none !important;
+    color: var(--v6-sub) !important;
+    box-shadow: none !important;
+}
+#piulink-demo .v6-win-controls .p-icon-button:hover {
+    background: var(--v6-hover) !important;
+    color: var(--v6-text) !important;
+}
+#piulink-demo .v6-win-controls .p-icon-button.is-close:hover {
+    background: var(--v6-rose) !important;
+    color: var(--v6-red) !important;
+}
+
+/* ==========================================================================
+   V6.6 Shared Surface, Buttons, Switches, Inputs, Badges
+   ========================================================================== */
+.v6-surface {
+    border: 1px solid var(--v6-line);
+    background: var(--v6-paper);
+    border-radius: 18px;
+    box-shadow: var(--v6-shadow);
+    min-width: 0;
+}
+
+#piulink-demo .p-btn {
+    height: 38px;
+    border-radius: 10px;
+    padding: 0 16px;
+    font-size: 13.5px;
+    font-weight: 560;
+    border: 1px solid var(--v6-line);
+    background: var(--v6-paper);
+    color: var(--v6-text);
+    box-shadow: none;
+    transition: background-color .16s, border-color .16s, color .16s, box-shadow .16s, transform .16s;
+}
+#piulink-demo .p-btn:hover:not(:disabled) {
+    background: var(--v6-hover);
+    color: var(--v6-text);
+    transform: none;
+}
+#piulink-demo .p-btn:active:not(:disabled) {
+    transform: scale(.975);
+}
+#piulink-demo .p-btn.p-primary {
+    background: var(--v6-primary) !important;
+    color: #ffffff !important;
+    border: 1px solid rgba(34, 75, 197, .14) !important;
+    box-shadow: 0 2px 4px rgba(27, 69, 181, .12) !important;
+}
+#piulink-demo .p-btn.p-primary:hover:not(:disabled) {
+    background: var(--v6-primary-hover) !important;
+    color: #ffffff !important;
+}
+#piulink-demo .p-btn.p-secondary {
+    background: var(--v6-soft) !important;
+    color: var(--v6-text) !important;
+    border-color: transparent !important;
+}
+#piulink-demo .p-btn.p-secondary:hover:not(:disabled) {
+    background: var(--v6-hover) !important;
+}
+#piulink-demo .p-btn.p-ghost {
+    background: transparent !important;
+    color: var(--v6-sub) !important;
+    border-color: transparent !important;
+}
+#piulink-demo .p-btn.p-ghost:hover:not(:disabled) {
+    background: var(--v6-hover) !important;
+    color: var(--v6-text) !important;
+}
+#piulink-demo .p-btn.p-tint {
+    background: var(--v6-tint) !important;
+    color: var(--v6-blue) !important;
+    border-color: transparent !important;
+}
+#piulink-demo .p-btn.p-danger {
+    background: var(--v6-rose) !important;
+    color: var(--v6-red) !important;
+    border-color: transparent !important;
+}
+#piulink-demo .p-btn.v6-sm {
+    height: 34px;
+    font-size: 13px;
+    border-radius: 8px;
+    padding: 0 13px;
+}
+
+/* V6.6 Refined Switch (40x23px pill, #c6cfde/#46546b off, #396af1 on) */
+#piulink-demo input.p-switch[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 40px !important;
+    height: 23px !important;
+    min-width: 40px;
+    border-radius: 50px !important;
+    background: var(--v6-knob) !important;
+    border: none !important;
+    position: relative;
+    cursor: pointer;
+    flex: none;
+    transition: background-color .2s var(--v6-ease);
+    box-shadow: none !important;
+}
+#piulink-demo input.p-switch[type="checkbox"]::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 17px;
+    height: 17px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 1px 3px rgba(24, 39, 76, .24);
+    transition: transform .2s var(--v6-ease);
+    transform: translateX(0);
+}
+#piulink-demo input.p-switch[type="checkbox"]:checked {
+    background: #396af1 !important;
+}
+#piulink-demo input.p-switch[type="checkbox"]:checked::after {
+    transform: translateX(17px);
+}
+#piulink-demo input.p-switch[type="checkbox"]:disabled {
+    opacity: .45;
+    cursor: default;
+}
+
+/* V6.6 Inputs & Selects */
+#piulink-demo .p-field,
+#piulink-demo .p-bento-select {
+    border: 1px solid var(--v6-line) !important;
+    border-radius: 9px !important;
+    background: var(--v6-paper) !important;
+    color: var(--v6-text) !important;
+    font-size: 13.5px;
+    padding: 7px 12px;
+    min-height: 36px;
+    box-shadow: none !important;
+}
+#piulink-demo select.p-field,
+#piulink-demo select.p-bento-select {
+    background-color: var(--v6-soft) !important;
+    border-color: transparent !important;
+    padding: 7px 28px 7px 12px;
+    font-size: 13px;
+    cursor: pointer;
+}
+#piulink-demo .p-field:focus,
+#piulink-demo .p-bento-select:focus {
+    border-color: var(--v6-blue) !important;
+    outline: none;
+    box-shadow: 0 0 0 3px var(--v6-tint) !important;
+}
+#piulink-demo input.p-range[type="range"] {
+    accent-color: #3869ef;
+    cursor: pointer;
+}
+
+/* V6.6 Badges & Banners */
+#piulink-demo .p-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    background: var(--v6-mint) !important;
+    color: var(--v6-live) !important;
+    border: none !important;
+    padding: 4px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 560;
+}
+#piulink-demo .p-badge.p-badge-warn {
+    background: var(--v6-sand) !important;
+    color: var(--v6-warn) !important;
+}
+#piulink-demo .p-banner {
+    background: var(--v6-tint) !important;
+    border: 1px solid var(--v6-line) !important;
+    color: var(--v6-text) !important;
+    border-radius: 13px;
+    padding: 12px 16px;
+}
+#piulink-demo .p-banner.is-success {
+    background: var(--v6-mint) !important;
+    color: var(--v6-live) !important;
+    border-color: transparent !important;
+}
+#piulink-demo .p-banner.p-error {
+    background: var(--v6-rose) !important;
+    color: var(--v6-red) !important;
+    border-color: transparent !important;
+}
+
+/* ==========================================================================
+   V6.6 Home View (我的设备)
+   ========================================================================== */
+#piulink-demo .p-home-shell {
+    width: min(1136px, 90%) !important;
+    max-width: none !important;
+    margin: 0 auto !important;
+    padding: 0 0 28px 0 !important;
+}
+
+.v6-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: clamp(22px, 3.6vh, 38px) 0 20px;
+}
+.v6-title-row h1 {
+    margin: 0;
+    font-size: 27px;
+    font-weight: 660;
+    letter-spacing: -0.55px;
+    line-height: 1.32;
+    color: var(--v6-text);
+}
+.v6-title-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+#piulink-demo .p-home-top {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1.97fr) minmax(312px, 1fr) !important;
+    gap: 24px !important;
+    align-items: start !important;
+}
+
+.v6-leftpane {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+}
+
+/* V6.6 Hero Feature Card */
+#piulink-demo .p-hero-card {
+    border-radius: 20px !important;
+    background: linear-gradient(120deg, #102a5c 0%, #1d4696 52%, #295fd1 100%) !important;
+    border: none !important;
+    color: #ffffff !important;
+    padding: 25px 30px 26px !important;
+    min-height: 236px;
+    box-shadow: 0 6px 20px rgba(18, 54, 121, .14) !important;
+    position: relative;
+}
+#piulink-demo .p-hero-card .p-eyebrow {
+    color: rgba(240, 246, 255, .86) !important;
+    font-size: 13px;
+    font-weight: 550;
+}
+#piulink-demo .p-hero-card h1 {
+    color: #ffffff !important;
+    font-size: clamp(30px, 3vw, 40px) !important;
+    font-weight: 650 !important;
+    letter-spacing: -1px !important;
+    line-height: 1.15 !important;
+    margin: 8px 0 10px !important;
+}
+#piulink-demo .p-hero-card .p-hero-status,
+#piulink-demo .p-hero-card .p-connect-status {
+    color: rgba(244, 248, 255, .92) !important;
+}
+#piulink-demo .p-hero-card .p-hero-more {
+    background: rgba(17, 33, 83, .28) !important;
+    color: #ffffff !important;
+    border: none !important;
+    border-radius: 50% !important;
+    width: 34px;
+    height: 34px;
+}
+#piulink-demo .p-hero-card .p-hero-more:hover {
+    background: rgba(20, 41, 86, .55) !important;
+}
+#piulink-demo .p-hero-card #p-connect-main.p-primary {
+    background: #ffffff !important;
+    color: #17305a !important;
+    border: 0 !important;
+    height: 41px !important;
+    padding: 0 20px !important;
+    font-weight: 630 !important;
+    box-shadow: 0 2px 10px rgba(3, 28, 73, .18) !important;
+}
+#piulink-demo .p-hero-card #p-connect-main.p-primary:hover:not(:disabled) {
+    background: #e6efff !important;
+    color: #1240a2 !important;
+}
+#piulink-demo .p-hero-card .p-cancel {
+    background: rgba(255, 255, 255, .16) !important;
+    color: #ffffff !important;
+    border: 1px solid rgba(255, 255, 255, .24) !important;
+}
+
+/* Empty State Card */
+#piulink-demo .p-empty {
+    background: var(--v6-paper) !important;
+    border: 1px solid var(--v6-line) !important;
+    border-radius: 18px !important;
+    box-shadow: var(--v6-shadow) !important;
+    padding: 36px 24px !important;
+}
+
+/* Other Devices Section (V6.6 clean white surface + hairline list) */
+#piulink-demo .p-devices-section {
+    margin-top: 24px;
+}
+#piulink-demo .p-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 17px !important;
+    font-weight: 650 !important;
+    color: var(--v6-text) !important;
+    letter-spacing: -0.21px;
+    margin: 0 2px 13px !important;
+}
+.v6-count {
+    font-size: 14px;
+    margin-left: 6px;
+    font-weight: 540;
+    color: var(--v6-mute);
+}
+#piulink-demo .p-device-grid {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 0 !important;
+    background: var(--v6-paper) !important;
+    border: 1px solid var(--v6-line) !important;
+    border-radius: 18px !important;
+    box-shadow: var(--v6-shadow) !important;
+    padding: 0 22px !important;
+}
+#piulink-demo .p-device-card {
+    background: transparent !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+}
+#piulink-demo .p-device-card + .p-device-card {
+    border-top: 1px solid var(--v6-line) !important;
+}
+#piulink-demo .p-device-main {
+    min-height: 70px;
+    padding: 12px 4px !important;
+    background: transparent !important;
+    border: none !important;
+    border-radius: 10px;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    color: var(--v6-text) !important;
+}
+#piulink-demo .p-device-main:hover {
+    background: var(--v6-hover) !important;
+}
+#piulink-demo .p-device-name {
+    font-size: 15px;
+    font-weight: 610;
+    color: var(--v6-text);
+}
+
+/* Right Local Host Card (.p-host-home-card -> V6.6 .local) */
+#piulink-demo .p-host-home-card {
+    background: var(--v6-paper) !important;
+    border: 1px solid var(--v6-line) !important;
+    border-radius: 18px !important;
+    box-shadow: var(--v6-shadow) !important;
+    padding: 24px 26px 0 !important;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 440px;
+}
+#piulink-demo .p-host-home-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+}
+#piulink-demo .p-host-home-head h2 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 650;
+    color: var(--v6-text);
+}
+#piulink-demo .p-host-sub {
+    color: var(--v6-sub) !important;
+    font-size: 12.5px;
+    display: block;
+    margin-bottom: 14px;
+}
+#piulink-demo .p-host-toggle-row {
+    border-top: 1px solid var(--v6-line);
+    padding: 16px 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+#piulink-demo .p-host-footer-rows {
+    margin-top: 16px;
+    border-top: 1px solid var(--v6-line);
+    padding: 4px 0 8px;
+}
+#piulink-demo .p-host-row-btn {
+    background: transparent !important;
+    border: none !important;
+    padding: 14px 4px !important;
+    color: var(--v6-text) !important;
+    font-size: 14px;
+    font-weight: 560;
+    border-radius: 10px;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+#piulink-demo .p-host-row-btn:hover {
+    background: var(--v6-hover) !important;
+    color: var(--v6-blue) !important;
+}
+
+/* ==========================================================================
+   V6.6 Settings: 3-Scope Role Switcher + Sub-tabs + Annotated Section Grid
+   ========================================================================== */
+#piulink-demo .p-cockpit-shell {
+    width: min(1136px, 90%) !important;
+    max-width: none !important;
+    margin: 0 auto !important;
+    padding: 26px 0 54px !important;
+    display: flex;
+    flex-direction: column;
+    gap: 0 !important;
+}
+
+.v6-set-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 18px;
+    margin-bottom: 26px;
+    border-bottom: 1px solid var(--v6-line);
+    gap: 14px;
+    flex-wrap: wrap;
+    min-height: 54px;
+}
+
+.v6-set-nav {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    min-width: 0;
+}
+
+.v6-roleseg {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px;
+    border-radius: 12px;
+    background: var(--v6-soft);
+    border: 1px solid var(--v6-line);
+    gap: 2px;
+}
+.v6-roleseg button {
+    padding: 7px 15px;
+    border-radius: 9px;
+    font-size: 13.5px;
+    font-weight: 560;
+    color: var(--v6-sub);
+    background: transparent;
+    border: 0;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background .15s, color .15s, box-shadow .15s;
+}
+.v6-roleseg button:hover {
+    color: var(--v6-text);
+}
+.v6-roleseg button.is-on {
+    background: var(--v6-paper);
+    color: var(--v6-blue);
+    font-weight: 640;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, .08);
+}
+
+.v6-rule {
+    width: 1px;
+    height: 18px;
+    background: var(--v6-line);
+    flex: none;
+}
+
+.v6-subtabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+}
+.v6-subtabs button {
+    padding: 7px 13px;
+    border-radius: 9px;
+    font-size: 13.5px;
+    font-weight: 540;
+    color: var(--v6-sub);
+    background: transparent;
+    border: 0;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background .15s, color .15s;
+}
+.v6-subtabs button:hover {
+    background: var(--v6-hover);
+    color: var(--v6-text);
+}
+.v6-subtabs button.is-on {
+    background: var(--v6-tint);
+    color: var(--v6-blue);
+    font-weight: 630;
+}
+
+.v6-quiet-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--v6-sub);
+}
+
+/* Aligned Horizontal Annotated Section Grid (.sec-row) */
+.sec-list {
+    display: flex;
+    flex-direction: column;
+    gap: 26px;
+}
+
+.sec-row {
+    display: grid;
+    grid-template-columns: 248px minmax(0, 1fr);
+    gap: 32px;
+    align-items: start;
+}
+
+.sec-row + .sec-row {
+    padding-top: 26px;
+    border-top: 1px solid var(--v6-line);
+}
+
+.sec-meta {
+    padding-top: 4px;
+}
+.sec-meta h2 {
+    margin: 0;
+    font-size: 15.5px;
+    font-weight: 640;
+    color: var(--v6-text);
+    letter-spacing: -0.2px;
+    line-height: 1.4;
+}
+.sec-meta p {
+    margin: 6px 0 0;
+    font-size: 12.5px;
+    color: var(--v6-sub);
+    line-height: 1.62;
+}
+
+.sec-card {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.v6-card-rows {
+    border: 1px solid var(--v6-line);
+    background: var(--v6-paper);
+    border-radius: 15px;
+    box-shadow: var(--v6-shadow);
+    padding: 0 22px;
+    min-width: 0;
+}
+
+.v6-card-pad {
+    border: 1px solid var(--v6-line);
+    background: var(--v6-paper);
+    border-radius: 15px;
+    box-shadow: var(--v6-shadow);
+    padding: 18px 22px;
+    min-width: 0;
+}
+
+/* Clean V6.6 Setting Rows inside .v6-card-rows */
+.v6-card-rows .p-setting-row {
+    display: flex !important;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    min-height: 60px;
+    padding: 13px 0 !important;
+    margin: 0 !important;
+    border: none !important;
+    border-radius: 0 !important;
+    background: transparent !important;
+}
+.v6-card-rows .p-setting-row + .p-setting-row,
+.v6-card-rows .p-setting-row + .v6-field-block,
+.v6-card-rows .v6-field-block + .p-setting-row,
+.v6-card-rows .v6-field-block + .v6-field-block,
+.v6-card-rows .v6-row-div {
+    border-top: 1px solid var(--v6-line) !important;
+}
+.v6-card-rows .p-setting-row > span {
+    font-size: 14px;
+    font-weight: 540;
+    color: var(--v6-text);
+    flex: 1;
+    min-width: 0;
+}
+.v6-card-rows .p-setting-row > span small {
+    display: block;
+    font-size: 12.5px;
+    font-weight: 400;
+    color: var(--v6-sub);
+    margin-top: 3px;
+    line-height: 1.55;
+}
+.v6-field-block {
+    padding: 14px 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.v6-field-block .p-form-field {
+    font-size: 13.5px;
+    font-weight: 540;
+    color: var(--v6-text);
+    margin: 0;
+}
+
+/* Host Status Bar inside Settings -> 本机被控 (V6.6 surface style) */
+#piulink-demo .p-host-status-bar {
+    background: var(--v6-paper) !important;
+    border: 1px solid var(--v6-line) !important;
+    border-radius: 15px !important;
+    box-shadow: var(--v6-shadow) !important;
+    padding: 14px 20px !important;
+    margin-bottom: 22px !important;
+    backdrop-filter: none !important;
+}
+#piulink-demo .p-host-machine-name {
+    color: var(--v6-text) !important;
+    font-weight: 640;
+}
+#piulink-demo .p-status-pill-ok {
+    background: var(--v6-mint) !important;
+    color: var(--v6-live) !important;
+    border: none !important;
+}
+#piulink-demo .p-status-pill-ok.is-offline {
+    background: var(--v6-sand) !important;
+    color: var(--v6-warn) !important;
+}
+#piulink-demo .p-host-pill-primary {
+    background: var(--v6-tint) !important;
+    color: var(--v6-blue) !important;
+    border: none !important;
+    border-radius: 8px !important;
+    height: 34px;
+    font-weight: 580;
+}
+#piulink-demo .p-host-pill-primary:hover:not(:disabled) {
+    background: var(--v6-hover) !important;
+}
+#piulink-demo .p-host-pill-glass {
+    background: var(--v6-soft) !important;
+    color: var(--v6-text) !important;
+    border: none !important;
+    border-radius: 8px !important;
+    height: 34px;
+}
+
+/* Bento Cards (when rendered in Host Security tab) -> Clean V6.6 Surfaces */
+#piulink-demo .p-cockpit-client-card,
+#piulink-demo .p-bento-card {
+    background: var(--v6-paper) !important;
+    border: 1px solid var(--v6-line) !important;
+    border-radius: 15px !important;
+    box-shadow: var(--v6-shadow) !important;
+    backdrop-filter: none !important;
+}
+#piulink-demo .p-cockpit-client-card {
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+}
+#piulink-demo .p-host-bento-grid {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 0 !important;
+}
+#piulink-demo .p-bento-seg {
+    border-radius: 10px !important;
+    background: var(--v6-soft) !important;
+    padding: 3px !important;
+    border: none !important;
+}
+#piulink-demo .p-bento-seg-btn {
+    border-radius: 7.5px !important;
+    color: var(--v6-sub) !important;
+    font-weight: 540;
+}
+#piulink-demo .p-bento-seg-btn.is-active {
+    background: var(--v6-paper) !important;
+    color: var(--v6-blue) !important;
+    font-weight: 640;
+    box-shadow: 0 1px 4px rgba(20, 39, 60, .1) !important;
+}
+#piulink-demo .p-bento-mini-btn {
+    background: var(--v6-soft) !important;
+    color: var(--v6-text) !important;
+    border: 1px solid var(--v6-line) !important;
+    border-radius: 8px !important;
+}
+#piulink-demo .p-bento-mini-btn:hover:not(:disabled) {
+    background: var(--v6-hover) !important;
+}
+#piulink-demo .p-bento-mini-btn.is-danger {
+    background: var(--v6-rose) !important;
+    color: var(--v6-red) !important;
+    border-color: transparent !important;
+}
+
+/* Log Box (V6.6 .logtext) */
+#piulink-demo .p-log-box {
+    background: #101b2e !important;
+    color: #d2e0ff !important;
+    font: 12.5px/1.85 Consolas, "Cascadia Mono", monospace !important;
+    padding: 16px 18px !important;
+    border-radius: 11px !important;
+    border: 1px solid var(--v6-line) !important;
+    max-height: 300px;
+    overflow: auto;
+}
+
+/* ==========================================================================
+   V6.6 In-Window File Transfer Page (文件传输)
+   ========================================================================== */
+.v6-files-page {
+    width: min(1136px, 90%);
+    margin: 0 auto;
+    padding: 0 0 42px;
+}
+.v6-files-card {
+    border: 1px solid var(--v6-line);
+    background: var(--v6-paper);
+    border-radius: 18px;
+    box-shadow: var(--v6-shadow);
+    padding: 20px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+.v6-files-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding-top: 14px;
+    border-top: 1px solid var(--v6-line);
+}
+
+/* ==========================================================================
+   V6.6 Modals, Context Menu, Footer, Toast
+   ========================================================================== */
+#piulink-demo .p-modal-backdrop {
+    background: var(--v6-veil) !important;
+    backdrop-filter: blur(5px);
+}
+#piulink-demo .p-modal {
+    background: var(--v6-paper) !important;
+    border: 1px solid var(--v6-line) !important;
+    border-radius: 21px !important;
+    box-shadow: 0 22px 72px rgba(14, 35, 65, .20), 0 2px 9px rgba(14, 35, 65, .07) !important;
+    color: var(--v6-text) !important;
+}
+#piulink-demo .p-modal-head {
+    border-bottom: 1px solid var(--v6-line) !important;
+}
+#piulink-demo .p-modal-foot {
+    border-top: 1px solid var(--v6-line) !important;
+    background: transparent !important;
+}
+#piulink-demo .p-modal-group {
+    background: var(--v6-paper) !important;
+    border: 1px solid var(--v6-line) !important;
+    border-radius: 15px !important;
+    box-shadow: none !important;
+}
+#piulink-demo #p-context {
+    background: var(--v6-paper) !important;
+    border: 1px solid var(--v6-line) !important;
+    border-radius: 14px !important;
+    box-shadow: 0 14px 40px rgba(14, 35, 65, .16) !important;
+}
+#piulink-demo .p-menu-item:hover {
+    background: var(--v6-hover) !important;
+}
+#piulink-demo #p-toast {
+    background: #152039f2 !important;
+    color: #ffffff !important;
+    border: none !important;
+    border-radius: 12px !important;
+    box-shadow: 0 8px 26px rgba(16, 25, 49, .18) !important;
+}
+
+/* Compact Footer aligned with V6.6 container */
+#piulink-demo .p-footer-bar {
+    width: min(1136px, 90%) !important;
+    margin: auto auto 12px !important;
+    padding: 12px 18px !important;
+    background: var(--v6-paper) !important;
+    border: 1px solid var(--v6-line) !important;
+    border-radius: 14px !important;
+    box-shadow: var(--v6-shadow) !important;
+    color: var(--v6-sub) !important;
+}
+#piulink-demo .p-community-pill {
+    background: var(--v6-soft) !important;
+    color: var(--v6-sub) !important;
+    border: 1px solid transparent !important;
+    border-radius: 8px !important;
+}
+#piulink-demo .p-community-pill:hover {
+    background: var(--v6-hover) !important;
+    color: var(--v6-blue) !important;
+}
+#piulink-demo .p-community-pill.is-accent {
+    background: var(--v6-tint) !important;
+    color: var(--v6-blue) !important;
+}
+#piulink-demo .p-home-skill-hint {
+    width: min(1136px, 90%);
+    margin: 0 auto 18px;
+    font-size: 12.5px;
+    color: var(--v6-mute);
+}
+
+/* ==========================================================================
+   V6.6 Responsive Alignment (2K/4K wide monitors + narrow windows)
+   ========================================================================== */
+@media (min-width: 1500px) and (min-height: 920px) {
+    .v6-topinner,
+    .v6-container,
+    .v6-setbody,
+    .v6-files-page,
+    #piulink-demo .p-home-shell,
+    #piulink-demo .p-cockpit-shell,
+    #piulink-demo .p-footer-bar,
+    #piulink-demo .p-home-skill-hint {
+        max-width: 1250px !important;
+        width: 84% !important;
+    }
+    #piulink-demo .p-home-top {
+        gap: 30px !important;
+    }
+}
+
+@media (max-width: 1050px) {
+    .v6-topinner,
+    .v6-container,
+    .v6-setbody,
+    .v6-files-page,
+    #piulink-demo .p-home-shell,
+    #piulink-demo .p-cockpit-shell,
+    #piulink-demo .p-footer-bar,
+    #piulink-demo .p-home-skill-hint {
+        width: 93% !important;
+    }
+    .v6-mainnav .v6-navbtn {
+        padding: 0 14px;
+    }
+}
+
+@media (max-width: 900px) {
+    #piulink-demo .p-home-top,
+    .sec-row {
+        grid-template-columns: minmax(0, 1fr) !important;
+    }
+    .sec-row {
+        gap: 12px;
+    }
+    .v6-check-btn span {
+        display: none;
+    }
+}
+
+@media (max-width: 740px) {
+    .v6-mainnav {
+        position: static;
+        transform: none;
+    }
+    .v6-mainnav .v6-navbtn {
+        padding: 0 10px;
+        font-size: 13px;
+    }
+}
+"#;

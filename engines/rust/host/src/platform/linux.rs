@@ -523,6 +523,7 @@ fn build_gstreamer_args(
     preferred_enc: &str,
 ) -> Vec<String> {
     let fps = req.fps.max(1);
+    let gop = (fps / 2).max(15);
     let bitrate = req.bitrate_kbps.max(500);
     let mut args = vec!["-q".to_string()];
 
@@ -562,6 +563,7 @@ fn build_gstreamer_args(
                     "vah265enc".into(),
                     format!("bitrate={bitrate}"),
                     "rate-control=cbr".into(),
+                    format!("key-int-max={gop}"),
                 ]);
             } else {
                 args.extend([
@@ -569,7 +571,7 @@ fn build_gstreamer_args(
                     "tune=zerolatency".into(),
                     "speed-preset=ultrafast".into(),
                     format!("bitrate={bitrate}"),
-                    format!("key-int-max={}", fps.max(30) * 2),
+                    format!("key-int-max={gop}"),
                 ]);
             }
             args.extend([
@@ -586,6 +588,7 @@ fn build_gstreamer_args(
                     "vah264enc".into(),
                     format!("bitrate={bitrate}"),
                     "rate-control=cbr".into(),
+                    format!("key-int-max={gop}"),
                 ]);
             } else {
                 args.extend([
@@ -593,7 +596,7 @@ fn build_gstreamer_args(
                     "tune=zerolatency".into(),
                     "speed-preset=ultrafast".into(),
                     format!("bitrate={bitrate}"),
-                    format!("key-int-max={}", fps.max(30) * 2),
+                    format!("key-int-max={gop}"),
                     "bframes=0".into(),
                     "aud=true".into(),
                     "byte-stream=true".into(),
@@ -772,6 +775,7 @@ impl HostPlatformBackend for LinuxHostBackend {
             cmd.args(["-vf", &scale_vf, "-pix_fmt", "yuv420p"]);
         }
 
+        let gop = (fps / 2).max(15);
         cmd.args([
             "-c:v",
             &encoder,
@@ -782,7 +786,7 @@ impl HostPlatformBackend for LinuxHostBackend {
             "-bufsize",
             &format!("{}k", (req.bitrate_kbps / 2).max(250)),
             "-g",
-            &(req.fps.max(30) * 2).to_string(),
+            &gop.to_string(),
         ]);
         if encoder.ends_with("_nvenc") {
             cmd.args([
@@ -918,5 +922,37 @@ mod tests {
         assert_eq!(map_abs_axis(960, 1920, 1920, 1920, 1.0), 960);
         assert_eq!(map_abs_axis(0, 1920, 1920, 1920, 1.0), 0);
         assert_eq!(map_abs_axis(1920, 1920, 1920, 1920, 1.0), 1919);
+    }
+
+    #[test]
+    fn gstreamer_args_use_half_second_gop_on_software_and_vaapi_encoders() {
+        for (fps, expected_gop) in [(24, 15), (30, 15), (60, 30), (120, 60)] {
+            for (codec, enc, expected_elem) in [
+                (VideoCodec::H264, "", "x264enc"),
+                (VideoCodec::H264, "h264_vaapi", "vah264enc"),
+                (VideoCodec::Hevc, "", "x265enc"),
+                (VideoCodec::Hevc, "hevc_vaapi", "vah265enc"),
+            ] {
+                let args = build_gstreamer_args(
+                    &VideoCaptureRequest {
+                        width: 1920,
+                        height: 1080,
+                        fps,
+                        bitrate_kbps: 10_000,
+                        codec,
+                        display_id: None,
+                    },
+                    true,
+                    false,
+                    enc,
+                );
+                assert!(args.iter().any(|a| a == expected_elem), "args={args:?}");
+                let expected_key_int = format!("key-int-max={expected_gop}");
+                assert!(
+                    args.iter().any(|a| a == &expected_key_int),
+                    "missing {expected_key_int} in {args:?}"
+                );
+            }
+        }
     }
 }

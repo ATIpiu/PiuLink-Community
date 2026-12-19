@@ -264,8 +264,11 @@ impl Config {
         {
             return Err("lease ID, ticket, and client ID are required".into());
         }
+        // Allow up to 24h local clock-skew tolerance so a misconfigured client/host
+        // timezone or drifted RTC does not abort startup before the rendezvous server
+        // validates ticket expiry authoritatively.
         if let Some(exp) = self.lease.expires_at {
-            if exp <= OffsetDateTime::now_utc() {
+            if exp + time::Duration::hours(24) <= OffsetDateTime::now_utc() {
                 return Err("connection lease has expired".into());
             }
         }
@@ -1371,5 +1374,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn normalize_tolerates_clock_skew_within_24h_and_rejects_stale_leases() {
+        let make_cfg = |expires_at: Option<OffsetDateTime>| {
+            Config::from_input(
+                InputConfig {
+                    lease: Lease {
+                        service_base: "https://47.93.41.226:8443/piulink/".into(),
+                        lease_id: "0123456789abcdef0123456789abcdef".into(),
+                        ticket: "a".repeat(64),
+                        transport_key: URL_SAFE_NO_PAD.encode([7u8; 32]),
+                        source_client_id: "source".into(),
+                        host_client_id: "host".into(),
+                        expires_at,
+                    },
+                    client_id: "source".into(),
+                    role: Role::Source,
+                    listen_host: "127.0.0.1".into(),
+                    forward_host: "127.0.0.1".into(),
+                    private_companion: false,
+                    private_file_transfer_port: 0,
+                    ephemeral_file_port: false,
+                    reverse_file_target_port: 0,
+                    tcp_ports: Vec::new(),
+                    udp_ports: Vec::new(),
+                    reverse_file_transfer: false,
+                },
+                true,
+                0,
+            )
+        };
+
+        // Skewed local clock 8 hours ahead of server expires_at must still be accepted locally.
+        let mut skewed = make_cfg(Some(OffsetDateTime::now_utc() - time::Duration::hours(8)));
+        assert!(skewed.normalize(false).is_ok());
+
+        // Clearly expired historical lease (>24h old) must still be rejected.
+        let mut stale = make_cfg(Some(OffsetDateTime::now_utc() - time::Duration::hours(48)));
+        assert_eq!(
+            stale.normalize(false).unwrap_err(),
+            "connection lease has expired"
+        );
     }
 }

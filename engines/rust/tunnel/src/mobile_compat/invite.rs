@@ -184,28 +184,31 @@ fn candidate_bases(primary: &str) -> Vec<String> {
     bases
 }
 
-fn map_invite_error(err: ureq::Error) -> (u8, String) {
-    match err {
-        ureq::Error::StatusCode(401) => (
+fn map_invite_status(code: u16) -> (u8, String) {
+    match code {
+        401 => (
             3,
             "邀请凭据被拒绝（HTTP 401）。请在被控电脑重新复制邀请链接".to_string(),
         ),
-        ureq::Error::StatusCode(403) => (
+        403 => (
             3,
             "主机的公网入口未开启（HTTP 403）。请在被控电脑开启「允许公网直连」，也可以连接到同一局域网后重试".to_string(),
         ),
-        ureq::Error::StatusCode(404) => (
+        404 => (
             2,
             "邀请已关闭、已过期或主机离线（HTTP 404）。请在被控电脑检查邀请状态".to_string(),
         ),
-        ureq::Error::StatusCode(429) => (
+        429 => (
             2,
             "主机正在建立其他直连（HTTP 429），请稍后重试".to_string(),
         ),
-        ureq::Error::StatusCode(code) => (
-            1,
-            format!("invitation service returned HTTP {code}"),
-        ),
+        code => (1, format!("invitation service returned HTTP {code}")),
+    }
+}
+
+fn map_invite_error(err: ureq::Error) -> (u8, String) {
+    match err {
+        ureq::Error::StatusCode(code) => map_invite_status(code),
         other => (
             0,
             format!("could not contact the invitation service ({other})"),
@@ -246,6 +249,7 @@ pub fn start_invite(
 
     let client: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
+        .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(10)))
         .build()
         .into();
@@ -268,9 +272,15 @@ pub fn start_invite(
             .header("Authorization", &auth_hdr)
             .send_empty()
         {
-            Ok(resp) => {
+            Ok(resp) if resp.status().is_success() => {
                 identity_hit = Some((candidate.clone(), resp));
                 break;
+            }
+            Ok(resp) => {
+                record_invite_error(
+                    &mut best_identity_err,
+                    map_invite_status(resp.status().as_u16()),
+                );
             }
             Err(err) => record_invite_error(&mut best_identity_err, map_invite_error(err)),
         }
@@ -319,30 +329,7 @@ pub fn start_invite(
     }
 
     let mut key = Zeroizing::new([0u8; 32]);
-    let mut id_bytes = [0u8; 16];
     OsRng.fill_bytes(key.as_mut());
-    OsRng.fill_bytes(&mut id_bytes);
-    let wrapped = host_pub
-        .encrypt(&mut OsRng, Oaep::new::<Sha256>(), key.as_ref())
-        .map_err(|_| "encrypt session key failed".to_string())?;
-    let request_id = hex_lower(&id_bytes);
-    let now = anchored_unix_secs(server_clock)?;
-    let wrapped_b64 = STANDARD.encode(&wrapped);
-    let digest = Sha256::digest(
-        format!("piulink-punch-v2\n{room}\n{request_id}\n{now}\n{wrapped_b64}").as_bytes(),
-    );
-    let sig = signer
-        .sign(Pkcs1v15Sign::new::<Sha256>(), &digest)
-        .map_err(|_| "sign punch request failed".to_string())?;
-
-    let offer = serde_json::to_vec(&serde_json::json!({
-        "id": request_id,
-        "time": now,
-        "wrapped": wrapped_b64,
-        "cert": STANDARD.encode(client_cert_der.as_ref()),
-        "signature": STANDARD.encode(&sig),
-    }))
-    .map_err(|e| e.to_string())?;
 
     #[derive(Deserialize)]
     struct OpenReply {
@@ -358,20 +345,68 @@ pub fn start_invite(
     let mut best_open_err: Option<(u8, String)> = None;
     let mut open_hit = None;
     for candidate in ordered {
-        match client
-            .post(&format!("{candidate}v2/open"))
-            .header("Authorization", &auth_hdr)
-            .content_type("application/json")
-            .send(offer.as_slice())
-        {
-            Ok(resp) => {
-                open_hit = Some((candidate, resp));
-                break;
+        let mut local_clock = server_clock;
+        for clock_attempt in 0..2 {
+            let mut id_bytes = [0u8; 16];
+            OsRng.fill_bytes(&mut id_bytes);
+            let wrapped = host_pub
+                .encrypt(&mut OsRng, Oaep::new::<Sha256>(), key.as_ref())
+                .map_err(|_| "encrypt session key failed".to_string())?;
+            let request_id = hex_lower(&id_bytes);
+            let now = anchored_unix_secs(local_clock)?;
+            let wrapped_b64 = STANDARD.encode(&wrapped);
+            let digest = Sha256::digest(
+                format!("piulink-punch-v2\n{room}\n{request_id}\n{now}\n{wrapped_b64}").as_bytes(),
+            );
+            let sig = signer
+                .sign(Pkcs1v15Sign::new::<Sha256>(), &digest)
+                .map_err(|_| "sign punch request failed".to_string())?;
+
+            let offer = serde_json::to_vec(&serde_json::json!({
+                "id": request_id,
+                "time": now,
+                "wrapped": wrapped_b64,
+                "cert": STANDARD.encode(client_cert_der.as_ref()),
+                "signature": STANDARD.encode(&sig),
+            }))
+            .map_err(|e| e.to_string())?;
+
+            match client
+                .post(&format!("{candidate}v2/open"))
+                .header("Authorization", &auth_hdr)
+                .content_type("application/json")
+                .send(offer.as_slice())
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    open_hit = Some((candidate.clone(), request_id, resp));
+                    break;
+                }
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    let resp_clock = resp
+                        .headers()
+                        .get("Date")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_http_date_unix)
+                        .map(|unix| (unix, Instant::now()));
+                    if code == 400 && clock_attempt == 0 && resp_clock.is_some() {
+                        local_clock = resp_clock;
+                        continue;
+                    }
+                    record_invite_error(&mut best_open_err, map_invite_status(code));
+                    break;
+                }
+                Err(err) => {
+                    record_invite_error(&mut best_open_err, map_invite_error(err));
+                    break;
+                }
             }
-            Err(err) => record_invite_error(&mut best_open_err, map_invite_error(err)),
+        }
+        if open_hit.is_some() {
+            break;
         }
     }
-    let (open_base, open_resp) = open_hit.ok_or_else(|| {
+    let (open_base, winning_request_id, open_resp) = open_hit.ok_or_else(|| {
         best_open_err
             .map(|(_, msg)| msg)
             .unwrap_or_else(|| "could not contact the invitation service".to_string())
@@ -387,7 +422,7 @@ pub fn start_invite(
         InputConfig {
             lease: Lease {
                 service_base: open_base,
-                lease_id: request_id,
+                lease_id: winning_request_id,
                 ticket: reply.ticket,
                 transport_key: URL_SAFE_NO_PAD.encode(key.as_ref()),
                 source_client_id: "source".into(),
@@ -419,36 +454,87 @@ pub fn start_invite(
     })
 }
 
-/// Parses an HTTP `Date` header (IMF-fixdate, e.g. `Fri, 18 Dec 2026 16:37:42 GMT`)
+fn parse_http_month(name: &str) -> Option<i64> {
+    if name.eq_ignore_ascii_case("Jan") {
+        Some(1)
+    } else if name.eq_ignore_ascii_case("Feb") {
+        Some(2)
+    } else if name.eq_ignore_ascii_case("Mar") {
+        Some(3)
+    } else if name.eq_ignore_ascii_case("Apr") {
+        Some(4)
+    } else if name.eq_ignore_ascii_case("May") {
+        Some(5)
+    } else if name.eq_ignore_ascii_case("Jun") {
+        Some(6)
+    } else if name.eq_ignore_ascii_case("Jul") {
+        Some(7)
+    } else if name.eq_ignore_ascii_case("Aug") {
+        Some(8)
+    } else if name.eq_ignore_ascii_case("Sep") {
+        Some(9)
+    } else if name.eq_ignore_ascii_case("Oct") {
+        Some(10)
+    } else if name.eq_ignore_ascii_case("Nov") {
+        Some(11)
+    } else if name.eq_ignore_ascii_case("Dec") {
+        Some(12)
+    } else {
+        None
+    }
+}
+
+fn days_in_http_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+/// Parses an RFC 9110 HTTP `Date` header (IMF-fixdate, RFC 850, or ANSI C `asctime()`)
 /// into Unix epoch seconds so client offer timestamps stay anchored to the server clock.
 fn parse_http_date_unix(value: &str) -> Option<i64> {
-    let parts: Vec<&str> = value.split_whitespace().collect();
-    if parts.len() != 6 || parts[5] != "GMT" {
-        return None;
-    }
-    let day: i64 = parts[1].parse().ok()?;
-    let month: i64 = match parts[2] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
+    let parts: Vec<&str> = value.trim().split_whitespace().collect();
+    let (day, month, year, hms_str) = match parts.as_slice() {
+        // IMF-fixdate: Fri, 18 Dec 2026 16:37:42 GMT
+        [wkday, d, m, y, hms, tz] if wkday.ends_with(',') && tz.eq_ignore_ascii_case("GMT") => {
+            (d.parse::<i64>().ok()?, parse_http_month(m)?, y.parse::<i64>().ok()?, *hms)
+        }
+        // RFC 850: Friday, 18-Dec-26 16:37:42 GMT
+        [wkday, dmy, hms, tz] if wkday.ends_with(',') && tz.eq_ignore_ascii_case("GMT") => {
+            let mut segs = dmy.split('-');
+            let d: i64 = segs.next()?.parse().ok()?;
+            let m = parse_http_month(segs.next()?)?;
+            let y_raw = segs.next()?;
+            if segs.next().is_some() {
+                return None;
+            }
+            let y: i64 = if y_raw.len() == 2 {
+                let yy: i64 = y_raw.parse().ok()?;
+                if yy < 70 { 2000 + yy } else { 1900 + yy }
+            } else {
+                y_raw.parse().ok()?
+            };
+            (d, m, y, *hms)
+        }
+        // ANSI C asctime(): Fri Dec 18 16:37:42 2026
+        [wkday, m, d, hms, y] if !wkday.ends_with(',') => {
+            (d.parse::<i64>().ok()?, parse_http_month(m)?, y.parse::<i64>().ok()?, *hms)
+        }
         _ => return None,
     };
-    let year: i64 = parts[3].parse().ok()?;
-    let mut hms = parts[4].split(':');
+    let mut hms = hms_str.split(':');
     let hour: i64 = hms.next()?.parse().ok()?;
     let min: i64 = hms.next()?.parse().ok()?;
     let sec: i64 = hms.next()?.parse().ok()?;
     if hms.next().is_some()
-        || !(1..=31).contains(&day)
+        || !(1970..=9999).contains(&year)
+        || !(1..=days_in_http_month(year, month)).contains(&day)
         || !(0..=23).contains(&hour)
         || !(0..=59).contains(&min)
         || !(0..=60).contains(&sec)
@@ -496,6 +582,15 @@ mod tests {
             parse_http_date_unix("Thu, 29 Feb 2024 12:00:00 GMT"),
             Some(1_709_208_000)
         );
+        assert_eq!(
+            parse_http_date_unix("Friday, 18-Dec-26 16:37:42 GMT"),
+            Some(1_797_611_862)
+        );
+        assert_eq!(
+            parse_http_date_unix("Fri Dec 18 16:37:42 2026"),
+            Some(1_797_611_862)
+        );
+        assert_eq!(parse_http_date_unix("Thu, 29 Feb 2025 12:00:00 GMT"), None);
         assert_eq!(parse_http_date_unix("Fri, 18 Dec 2026 16:37:42 UTC"), None);
         assert_eq!(parse_http_date_unix("invalid"), None);
     }

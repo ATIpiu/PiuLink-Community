@@ -52,6 +52,7 @@ export const RIGHT_DOCK_FUNCTIONS: RightDockFunctionSpec[] = [
   { id: 'stats', label: '性能统计', subtitle: '开关帧率与延迟面板', defaultIcon: '∿' },
   { id: 'mouse_mode', label: '触控模式', subtitle: '切换触控板/直触', defaultIcon: '▲' },
   { id: 'game_look', label: '游戏视角', subtitle: '滑动旋转 3D 视角', defaultIcon: '◉' },
+  { id: 'virtual_wasd', label: '虚拟摇杆', subtitle: '开关左下角 WASD 摇杆', defaultIcon: '⊕' },
   { id: 'edit_controls', label: '编辑按键', subtitle: '调整摇杆位置/大小/透明度', defaultIcon: '⚙' },
   { id: 'menu', label: '串流菜单', subtitle: '打开串流菜单', defaultIcon: '≡' },
   { id: 'custom_keys', label: '自定义按键', subtitle: '开关屏幕按键层', defaultIcon: '⚡' },
@@ -62,7 +63,7 @@ export const RIGHT_DOCK_ICONS: string[] = [
   '⇄', '↩', '✕', '☰', '∿',
   '▲', '≡', '⚡', '⧉', '⎗',
   '↶', '↓', '⌕', '⛨', '>_',
-  '★', '⚙', '⏻', '◉', '◰',
+  '★', '⚙', '⏻', '◉', '◰', '⊕',
 ];
 
 export const RIGHT_DOCK_KEYS: RightDockKeyOption[] = [
@@ -181,16 +182,16 @@ export struct RightQuickDock {
         Button() {
           Text(item.icon || '⚡')
             .fontSize(18)
-            .fontColor(this.isItemActive(item) ? '#FFFFFF' : '#F5F7FA')
+            .fontColor(this.isItemActive(item) ? '#FFFFFF' : '#F0F4FF')
         }
         .type(ButtonType.Normal)
         .width(42)
         .height(42)
-        .borderRadius(12)
-        .backgroundColor(this.isItemActive(item) ? '#CC3B82F6' : Color.Transparent)
+        .borderRadius(11)
+        .backgroundColor(this.isItemActive(item) ? '#E63261E7' : Color.Transparent)
         .border({
           width: this.isItemActive(item) ? 1 : 0,
-          color: this.isItemActive(item) ? '#8093C5FD' : Color.Transparent,
+          color: this.isItemActive(item) ? '#8094B7FF' : Color.Transparent,
         })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
         .onClick(() => {
@@ -204,11 +205,12 @@ export struct RightQuickDock {
         )
       }, (item: RightDockItem) => item.id)
     }
-    .padding(3)
+    .padding(4)
     .borderRadius(16)
-    .backgroundColor('#B8181B22')
-    .border({ width: 1, color: '#2EFFFFFF' })
-    .shadow({ radius: 10, color: '#55000000', offsetY: 2 })
+    .backgroundColor('#E6181F2E')
+    .backdropBlur(24)
+    .border({ width: 1, color: '#2C374B' })
+    .shadow({ radius: 12, color: '#55050913', offsetY: 2 })
     .position({ right: 6, top: '50%' })
     .translate({ y: '-50%' })
   }
@@ -227,6 +229,11 @@ export struct RightQuickDockEditorDialog {
   @State draftLabel: string = '';
   initialItems: RightDockItem[] = defaultRightDockItems();
   onSave: (items: RightDockItem[]) => void = () => {};
+  onDismiss: () => void = () => {};
+
+  aboutToDisappear(): void {
+    this.onDismiss();
+  }
 
   aboutToAppear(): void {
     this.working = this.initialItems.map((it): RightDockItem => ({
@@ -357,7 +364,8 @@ export struct RightQuickDockEditorDialog {
                 Button('✕')
                   .fontSize(12)
                   .width(28).height(28).padding(0)
-                  .backgroundColor('#33EF4444')
+                  .backgroundColor('#47212C')
+                  .fontColor('#FF949A')
                   .enabled(this.working.length > 1)
                   .onClick(() => {
                     const next = [...this.working];
@@ -366,25 +374,30 @@ export struct RightQuickDockEditorDialog {
                   })
               }
               .width('100%')
-              .padding(8)
+              .padding(9)
               .borderRadius(12)
-              .backgroundColor('#18FFFFFF')
+              .backgroundColor('#222C3E')
+              .border({ width: 1, color: '#2C374B' })
             }, (item: RightDockItem) => item.id)
 
             Row({ space: 8 }) {
               Button('+ 功能键')
                 .layoutWeight(1)
-                .height(36)
+                .height(38)
                 .fontSize(13)
-                .backgroundColor('#2CFFFFFF')
+                .fontColor('#94B7FF')
+                .backgroundColor('#20365A')
+                .borderRadius(10)
                 .onClick(() => {
                   if (this.working.length < RIGHT_DOCK_MAX_ITEMS) this.openItemEditor(-2, 'function');
                 })
               Button('+ 快捷键')
                 .layoutWeight(1)
-                .height(36)
+                .height(38)
                 .fontSize(13)
-                .backgroundColor('#2CFFFFFF')
+                .fontColor('#94B7FF')
+                .backgroundColor('#20365A')
+                .borderRadius(10)
                 .onClick(() => {
                   if (this.working.length < RIGHT_DOCK_MAX_ITEMS) this.openItemEditor(-2, 'shortcut');
                 })
@@ -397,16 +410,22 @@ export struct RightQuickDockEditorDialog {
         Row({ space: 8 }) {
           Button('恢复默认')
             .fontSize(13)
-            .backgroundColor('#22FFFFFF')
+            .fontColor('#B1BDD1')
+            .backgroundColor('#222C3E')
+            .borderRadius(10)
             .onClick(() => { this.working = defaultRightDockItems(); })
           Blank()
           Button('取消')
             .fontSize(13)
-            .backgroundColor('#22FFFFFF')
+            .fontColor('#B1BDD1')
+            .backgroundColor('#222C3E')
+            .borderRadius(10)
             .onClick(() => { this.controller.close(); })
           Button('保存')
             .fontSize(13)
-            .backgroundColor('#3B82F6')
+            .fontColor('#FFFFFF')
+            .backgroundColor('#3261E7')
+            .borderRadius(10)
             .onClick(() => {
               this.onSave(this.working);
               this.controller.close();
@@ -421,13 +440,15 @@ export struct RightQuickDockEditorDialog {
                 .layoutWeight(1)
                 .height(34)
                 .fontSize(13)
-                .backgroundColor(this.draftType === 'function' ? '#3B82F6' : '#22FFFFFF')
+                .borderRadius(9)
+                .backgroundColor(this.draftType === 'function' ? '#3261E7' : '#222C3E')
                 .onClick(() => { this.draftType = 'function'; })
               Button('快捷键')
                 .layoutWeight(1)
                 .height(34)
                 .fontSize(13)
-                .backgroundColor(this.draftType === 'shortcut' ? '#3B82F6' : '#22FFFFFF')
+                .borderRadius(9)
+                .backgroundColor(this.draftType === 'shortcut' ? '#3261E7' : '#222C3E')
                 .onClick(() => { this.draftType = 'shortcut'; })
             }
             .width('100%')
@@ -438,14 +459,15 @@ export struct RightQuickDockEditorDialog {
                   Row({ space: 8 }) {
                     Text(fn.defaultIcon).fontSize(16).width(24).textAlign(TextAlign.Center)
                     Column() {
-                      Text(fn.label).fontSize(13).fontColor('#FFFFFF')
-                      Text(fn.subtitle).fontSize(11).fontColor('#99FFFFFF')
+                      Text(fn.label).fontSize(13).fontColor('#F0F4FF')
+                      Text(fn.subtitle).fontSize(11).fontColor('#B1BDD1')
                     }.alignItems(HorizontalAlign.Start).layoutWeight(1)
                   }
-                  .padding(8)
+                  .padding(9)
                   .width('100%')
                   .borderRadius(10)
-                  .backgroundColor(this.draftAction === fn.id ? '#443B82F6' : '#14FFFFFF')
+                  .backgroundColor(this.draftAction === fn.id ? '#20365A' : '#222C3E')
+                  .border({ width: 1, color: this.draftAction === fn.id ? '#6694B7FF' : '#2C374B' })
                   .onClick(() => {
                     this.draftAction = fn.id;
                     this.draftIcon = fn.defaultIcon;
@@ -461,7 +483,8 @@ export struct RightQuickDockEditorDialog {
                       .fontSize(11)
                       .height(28)
                       .padding({ left: 10, right: 10 })
-                      .backgroundColor('#22FFFFFF')
+                      .borderRadius(8)
+                      .backgroundColor('#222C3E')
                       .onClick(() => {
                         this.draftVk = p.vk;
                         this.draftMods = p.modifiers;
@@ -476,17 +499,17 @@ export struct RightQuickDockEditorDialog {
               .width('100%')
 
               Row({ space: 6 }) {
-                Button('Ctrl').layoutWeight(1).height(32).fontSize(12)
-                  .backgroundColor((this.draftMods & 2) !== 0 ? '#3B82F6' : '#22FFFFFF')
+                Button('Ctrl').layoutWeight(1).height(32).fontSize(12).borderRadius(8)
+                  .backgroundColor((this.draftMods & 2) !== 0 ? '#3261E7' : '#222C3E')
                   .onClick(() => { this.toggleMod(2); })
-                Button('Alt').layoutWeight(1).height(32).fontSize(12)
-                  .backgroundColor((this.draftMods & 4) !== 0 ? '#3B82F6' : '#22FFFFFF')
+                Button('Alt').layoutWeight(1).height(32).fontSize(12).borderRadius(8)
+                  .backgroundColor((this.draftMods & 4) !== 0 ? '#3261E7' : '#222C3E')
                   .onClick(() => { this.toggleMod(4); })
-                Button('Shift').layoutWeight(1).height(32).fontSize(12)
-                  .backgroundColor((this.draftMods & 1) !== 0 ? '#3B82F6' : '#22FFFFFF')
+                Button('Shift').layoutWeight(1).height(32).fontSize(12).borderRadius(8)
+                  .backgroundColor((this.draftMods & 1) !== 0 ? '#3261E7' : '#222C3E')
                   .onClick(() => { this.toggleMod(1); })
-                Button('Win').layoutWeight(1).height(32).fontSize(12)
-                  .backgroundColor((this.draftMods & 8) !== 0 ? '#3B82F6' : '#22FFFFFF')
+                Button('Win').layoutWeight(1).height(32).fontSize(12).borderRadius(8)
+                  .backgroundColor((this.draftMods & 8) !== 0 ? '#3261E7' : '#222C3E')
                   .onClick(() => { this.toggleMod(8); })
               }.width('100%')
 
@@ -497,13 +520,14 @@ export struct RightQuickDockEditorDialog {
                     .height(28)
                     .padding({ left: 8, right: 8 })
                     .margin(2)
-                    .backgroundColor(this.draftVk === k.vk ? '#3B82F6' : '#1EFFFFFF')
+                    .borderRadius(7)
+                    .backgroundColor(this.draftVk === k.vk ? '#3261E7' : '#222C3E')
                     .onClick(() => { this.draftVk = k.vk; })
                 }, (k: RightDockKeyOption) => `${k.vk}`)
               }
             }
 
-            Text('选择图标 / Logo').fontSize(12).fontColor('#A0FFFFFF').width('100%')
+            Text('选择图标 / Logo').fontSize(12).fontColor('#B1BDD1').width('100%')
             Flex({ wrap: FlexWrap.Wrap }) {
               ForEach(RIGHT_DOCK_ICONS, (icon: string) => {
                 Button(icon)
@@ -512,7 +536,8 @@ export struct RightQuickDockEditorDialog {
                   .height(38)
                   .padding(0)
                   .margin(3)
-                  .backgroundColor(this.draftIcon === icon ? '#3B82F6' : '#1EFFFFFF')
+                  .borderRadius(9)
+                  .backgroundColor(this.draftIcon === icon ? '#3261E7' : '#222C3E')
                   .onClick(() => { this.draftIcon = icon; })
               }, (icon: string) => icon)
             }
@@ -520,9 +545,10 @@ export struct RightQuickDockEditorDialog {
             TextInput({ placeholder: '显示名称（可选）', text: this.draftLabel })
               .height(38)
               .fontSize(13)
-              .fontColor('#FFFFFF')
-              .placeholderColor('#77FFFFFF')
-              .backgroundColor('#1EFFFFFF')
+              .fontColor('#F0F4FF')
+              .placeholderColor('#96A7BF')
+              .backgroundColor('#222C3E')
+              .border({ width: 1, color: '#2C374B' })
               .borderRadius(10)
               .onChange((val: string) => { this.draftLabel = val; })
           }
@@ -532,22 +558,27 @@ export struct RightQuickDockEditorDialog {
         Row({ space: 8 }) {
           Button('返回')
             .fontSize(13)
-            .backgroundColor('#22FFFFFF')
+            .fontColor('#B1BDD1')
+            .backgroundColor('#222C3E')
+            .borderRadius(10)
             .onClick(() => { this.editingIndex = -1; })
           Blank()
           Button('确定')
             .fontSize(13)
-            .backgroundColor('#3B82F6')
+            .fontColor('#FFFFFF')
+            .backgroundColor('#3261E7')
+            .borderRadius(10)
             .onClick(() => { this.commitDraft(); })
         }
         .width('100%')
       }
     }
-    .padding(16)
+    .padding(18)
     .width('92%')
     .constraintSize({ maxWidth: 420 })
     .borderRadius(20)
-    .backgroundColor('#F01C1F26')
-    .border({ width: 1, color: '#26FFFFFF' })
+    .backgroundColor('#F5181F2E')
+    .backdropBlur(30)
+    .border({ width: 1, color: '#2C374B' })
   }
 }

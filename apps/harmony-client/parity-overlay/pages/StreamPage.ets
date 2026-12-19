@@ -241,6 +241,7 @@ struct StreamPage {
   @State keyboardHeight: number = 0;  // IME 键盘高度 (vp)
   @State showVirtualKeyboard: boolean = false;  // PC 虚拟键盘
   @State rightDockItems: RightDockItem[] = defaultRightDockItems();
+  @State private rightDockEditorOpen: boolean = false;
   private rightDockEditorController: CustomDialogController | null = null;
   @State gameLookMode: boolean = false;  // 3D 游戏视角模式（滑动发送相对鼠标增量）
   private gameLookPointerId: number = -1;
@@ -1142,8 +1143,22 @@ struct StreamPage {
     return target;
   }
 
+  private static readonly UUID_REGEX: RegExp =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
   private getActiveSessionId(): string {
-    return this.preparedRequestId.length > 0 ? this.preparedRequestId : 'default';
+    const fromSession = (this.viewModel.getSession()?.getPreparedRequestId() ?? '').trim();
+    if (fromSession.length > 0 && StreamPage.UUID_REGEX.test(fromSession)) {
+      if (this.preparedRequestId !== fromSession) {
+        this.preparedRequestId = fromSession;
+      }
+      return fromSession;
+    }
+    const current = this.preparedRequestId.trim();
+    if (current.length > 0 && StreamPage.UUID_REGEX.test(current)) {
+      return current;
+    }
+    return '';
   }
 
   /**
@@ -1239,57 +1254,58 @@ struct StreamPage {
       ToastQueue.show({ message: '未找到当前主机连接信息', duration: 2000 });
       return false;
     }
+    const sessionId = this.getActiveSessionId();
+    if (!sessionId) {
+      ToastQueue.show({ message: '当前串流会话未分配主机显示控制租约，请重连后重试', duration: 2400 });
+      return false;
+    }
     if (enter) {
-      const requestId = this.preparedRequestId || `piulink-hm-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
       const cfg = this.viewModel.streamConfig;
-      const payload: SelectDisplayPayload = {
-        exclusive: true,
-        width: cfg?.width ?? 1920,
-        height: cfg?.height ?? 1080,
-        fps: cfg?.fps ?? 60,
-        requestId: requestId
+      const rawW = Math.max(320, Math.min(8192, Math.floor(cfg?.width ?? 1920)));
+      const rawH = Math.max(320, Math.min(8192, Math.floor(cfg?.height ?? 1080)));
+      const evenW = rawW - (rawW % 2);
+      const evenH = rawH - (rawH % 2);
+      const fps = Math.max(15, Math.min(240, Math.floor(cfg?.fps ?? 60)));
+      const payload: DisplaySessionPayload = {
+        sessionId: sessionId,
+        action: 'enter-super-screen',
+        width: evenW,
+        height: evenH,
+        fps: fps
       };
-      const result = await HostCompanionService.selectDisplay(
+      const resp = await HostCompanionService.displaySessionAction(
         target.host,
         target.companionPort,
         payload,
         target.serverCert
       );
-      if (result.ok) {
-        this.preparedRequestId = result.requestId || requestId;
+      if (resp) {
+        this.cachedDisplays = this.mapOutputsToDisplayItems(resp.outputs, []);
         this.superScreenActive = true;
         ToastQueue.show({ message: '已进入超级屏模式', duration: 2000 });
         return true;
       }
-      ToastQueue.show({ message: `进入超级屏失败: ${result.error || '主机未响应'}`, duration: 2400 });
+      ToastQueue.show({ message: '进入超级屏失败，请确认主机已安装虚拟屏驱动', duration: 2400 });
       return false;
     } else {
-      let ok = false;
-      if (this.preparedRequestId.length > 0) {
-        ok = await HostCompanionService.releaseDisplayLease(
-          target.host,
-          target.companionPort,
-          this.preparedRequestId,
-          'abort',
-          target.serverCert
-        );
-        this.preparedRequestId = '';
-      } else {
-        const sessionPayload: DisplaySessionPayload = {
-          sessionId: this.getActiveSessionId(),
-          action: 'close-virtual-extension'
-        };
-        const resp = await HostCompanionService.displaySessionAction(
-          target.host,
-          target.companionPort,
-          sessionPayload,
-          target.serverCert
-        );
-        ok = resp !== null;
+      const sessionPayload: DisplaySessionPayload = {
+        sessionId: sessionId,
+        action: 'exit-super-screen'
+      };
+      const resp = await HostCompanionService.displaySessionAction(
+        target.host,
+        target.companionPort,
+        sessionPayload,
+        target.serverCert
+      );
+      if (resp) {
+        this.cachedDisplays = this.mapOutputsToDisplayItems(resp.outputs, []);
+        this.superScreenActive = false;
+        ToastQueue.show({ message: '已退出超级屏模式', duration: 2000 });
+        return true;
       }
-      this.superScreenActive = false;
-      ToastQueue.show({ message: ok ? '已退出超级屏模式' : '已请求退出超级屏', duration: 2000 });
-      return true;
+      ToastQueue.show({ message: '退出超级屏失败，主机未确认恢复物理显示器', duration: 2400 });
+      return false;
     }
   }
 
@@ -1337,16 +1353,15 @@ struct StreamPage {
     if (!target) {
       return this.cachedDisplays;
     }
-    const listPayload: DisplaySessionPayload = {
-      sessionId: this.getActiveSessionId(),
-      action: 'list'
-    };
-    const sessionResp = await HostCompanionService.displaySessionAction(
-      target.host,
-      target.companionPort,
-      listPayload,
-      target.serverCert
-    );
+    const sessionId = this.getActiveSessionId();
+    const sessionResp = sessionId.length > 0
+      ? await HostCompanionService.displaySessionAction(
+          target.host,
+          target.companionPort,
+          { sessionId: sessionId, action: 'list' },
+          target.serverCert
+        )
+      : null;
     const displaysResp = await HostCompanionService.listDisplays(
       target.host,
       target.companionPort,
@@ -1369,8 +1384,13 @@ struct StreamPage {
       ToastQueue.show({ message: '未找到当前主机连接信息', duration: 2000 });
       return false;
     }
+    const sessionId = this.getActiveSessionId();
+    if (!sessionId) {
+      ToastQueue.show({ message: '当前串流会话未分配主机显示控制租约', duration: 2200 });
+      return false;
+    }
     const payload: DisplaySessionPayload = {
-      sessionId: this.getActiveSessionId(),
+      sessionId: sessionId,
       action: 'capture',
       key: outputId
     };
@@ -1398,13 +1418,14 @@ struct StreamPage {
       ToastQueue.show({ message: '未找到当前主机连接信息', duration: 2000 });
       return false;
     }
-    const cfg = this.viewModel.streamConfig;
+    const sessionId = this.getActiveSessionId();
+    if (!sessionId) {
+      ToastQueue.show({ message: '当前串流会话未分配主机显示控制租约', duration: 2200 });
+      return false;
+    }
     const payload: DisplaySessionPayload = {
-      sessionId: this.getActiveSessionId(),
-      action: 'extend-virtual',
-      width: cfg?.width ?? 1920,
-      height: cfg?.height ?? 1080,
-      fps: cfg?.fps ?? 60
+      sessionId: sessionId,
+      action: 'extend-virtual'
     };
     const resp = await HostCompanionService.displaySessionAction(
       target.host,
@@ -1430,8 +1451,13 @@ struct StreamPage {
       ToastQueue.show({ message: '未找到当前主机连接信息', duration: 2000 });
       return false;
     }
+    const sessionId = this.getActiveSessionId();
+    if (!sessionId) {
+      ToastQueue.show({ message: '当前串流会话未分配主机显示控制租约', duration: 2200 });
+      return false;
+    }
     const payload: DisplaySessionPayload = {
-      sessionId: this.getActiveSessionId(),
+      sessionId: sessionId,
       action: 'close-virtual-extension'
     };
     const resp = await HostCompanionService.displaySessionAction(
@@ -1474,11 +1500,12 @@ struct StreamPage {
     }
 
     const target = this.getCompanionTarget();
-    if (target) {
+    const sessionId = this.getActiveSessionId();
+    if (target && sessionId.length > 0) {
       const resp = await HostCompanionService.syncClipboard(
         target.host,
         target.companionPort,
-        this.getActiveSessionId(),
+        sessionId,
         ++this.clipboardSequence,
         text,
         target.serverCert
@@ -1961,8 +1988,17 @@ struct StreamPage {
       case 'game_look':
         this.setGameLookMode(!this.gameLookMode, true);
         break;
+      case 'virtual_wasd':
+        if (this.showVirtualWasd && this.wasdEditMode) {
+          this.wasdEditMode = false;
+          saveVirtualWasdConfig(this.wasdConfig).catch(() => {});
+        }
+        this.showVirtualWasd = !this.showVirtualWasd;
+        PreferencesUtil.put('piulink.virtualWasd.visible', this.showVirtualWasd).catch(() => {});
+        break;
       case 'edit_controls':
         this.showVirtualWasd = true;
+        PreferencesUtil.put('piulink.virtualWasd.visible', true).catch(() => {});
         this.wasdEditMode = !this.wasdEditMode;
         if (!this.wasdEditMode) {
           saveVirtualWasdConfig(this.wasdConfig).catch(() => {});
@@ -1984,6 +2020,7 @@ struct StreamPage {
   private getRightDockActiveActions(): string[] {
     const active: string[] = [];
     if (this.gameLookMode) active.push('game_look');
+    if (this.showVirtualWasd) active.push('virtual_wasd');
     if (this.wasdEditMode) active.push('edit_controls');
     if (this.showCustomKeys) active.push('custom_keys');
     return active;
@@ -2077,17 +2114,35 @@ struct StreamPage {
   }
 
   private openRightDockEditor(): void {
+    this.touchInputHandler.cancelActiveInput();
+    this.resetGameLookTouch();
+    this.rightDockEditorOpen = true;
+    const handleDismiss = (): void => {
+      if (!this.rightDockEditorOpen && this.rightDockEditorController === null) {
+        return;
+      }
+      this.rightDockEditorOpen = false;
+      this.rightDockEditorController = null;
+      this.requestStreamFocus();
+    };
     this.rightDockEditorController = new CustomDialogController({
       builder: RightQuickDockEditorDialog({
         initialItems: this.rightDockItems,
         onSave: (items: RightDockItem[]): void => {
           this.rightDockItems = items;
           saveRightDockItems(items).catch(() => {});
+        },
+        onDismiss: (): void => {
+          handleDismiss();
         }
       }),
       alignment: DialogAlignment.Center,
       customStyle: true,
       backgroundColor: Color.Transparent,
+      onWillDismiss: (action: DismissDialogAction): void => {
+        action.dismiss();
+        handleDismiss();
+      }
     });
     this.rightDockEditorController.open();
   }
@@ -2496,6 +2551,7 @@ struct StreamPage {
    */
   private hasInteractiveOverlay(): boolean {
     return this.showVirtualKeyboard || this.showKeyboardPanel || this.customKeyEditMode ||
+      this.wasdEditMode || this.rightDockEditorOpen || this.rightDockEditorController !== null ||
       this.gameMenuDialogController !== null || this.showStreamReport || this.hotkeyHelpVisible;
   }
 
@@ -2550,6 +2606,10 @@ struct StreamPage {
     await this.viewModel.startStreaming(this.computerId, this.appId, surfaceId, this.context, this.displayGuid, this.useVdd);
     // Startup may finish after the page has already released its frame-rate resources.
     if (this.pageDisposed || this.viewModel.isStopping || this.streamExiting) return;
+    const preparedId = (this.viewModel.getSession()?.getPreparedRequestId() ?? '').trim();
+    if (preparedId.length > 0 && StreamPage.UUID_REGEX.test(preparedId)) {
+      this.preparedRequestId = preparedId;
+    }
     if ((this.viewModel.streamConfig?.fps ?? 60) !== requestedFps) {
       this.resetStreamFrameHints();
       this.configureStreamFrameHints();
@@ -2669,6 +2729,7 @@ struct StreamPage {
       await this.customKeyManager?.init();
       this.rightDockItems = await loadRightDockItems();
       this.wasdConfig = await loadVirtualWasdConfig();
+      this.showVirtualWasd = await PreferencesUtil.get<boolean>('piulink.virtualWasd.visible', false);
       if (this.pageDisposed || this.streamExiting || this.viewModel.isStopping) return;
 
       // 配置窗口（分辨率→全屏→方向→屏幕尺寸→XComponent 尺寸）
@@ -3847,7 +3908,7 @@ struct StreamPage {
         }
         .width('100%')
         .alignItems(HorizontalAlign.Center)
-        .position({ bottom: 48 })
+        .position({ bottom: 56 })
         .hitTestBehavior(HitTestMode.Transparent)
       }
 
@@ -3858,7 +3919,7 @@ struct StreamPage {
         }
         .width('100%')
         .alignItems(HorizontalAlign.Center)
-        .position({ bottom: 48 })
+        .position({ bottom: 56 })
         .hitTestBehavior(HitTestMode.None)
       }
 
@@ -3916,9 +3977,9 @@ struct StreamPage {
       if (this.showCustomKeys && this.viewModel.isConnected) {
         Column() {
           CustomKeyOverlay({
-            inputEnabled: !this.menuMouseSuspended && !this.hotkeyHelpVisible && this.streamWindowFocused,
+            inputEnabled: !this.menuMouseSuspended && !this.hotkeyHelpVisible && !this.rightDockEditorOpen && this.streamWindowFocused,
             onMouseLookMovement: (dx: number, dy: number): void => {
-              if (!this.viewModel.isConnected || this.menuMouseSuspended || this.hotkeyHelpVisible || !this.streamWindowFocused) return;
+              if (!this.viewModel.isConnected || this.menuMouseSuspended || this.hotkeyHelpVisible || this.rightDockEditorOpen || !this.streamWindowFocused) return;
               this.customKeyManager?.handleMouseLookMovement(dx, dy);
             },
             editMode: $customKeyEditMode,
@@ -3973,9 +4034,9 @@ struct StreamPage {
       if (this.viewModel.isConnected && (this.showVirtualWasd || this.wasdEditMode) && !this.showStreamReport) {
         VirtualWasdOverlay({
           editMode: this.wasdEditMode,
-          inputEnabled: !this.menuMouseSuspended && !this.hotkeyHelpVisible && this.streamWindowFocused,
+          inputEnabled: !this.menuMouseSuspended && !this.hotkeyHelpVisible && !this.rightDockEditorOpen && this.streamWindowFocused,
           config: this.wasdConfig,
-          onKeyEvent: (vk: number, isDown: boolean): void => {
+          onVirtualKeyEvent: (vk: number, isDown: boolean): void => {
             this.sendWasdKey(vk, isDown);
           },
           onConfigChange: (cfg: VirtualWasdConfig): void => {
@@ -4214,11 +4275,11 @@ struct StreamPage {
             .fillColor('#D0FFFFFF')
 
           Button('主机键盘')
-            .fontSize(11)
+            .fontSize(11.5)
             .fontColor('#FFFFFF')
-            .backgroundColor('#3B82F6')
-            .height(26)
-            .borderRadius(13)
+            .backgroundColor('#3261E7')
+            .height(28)
+            .borderRadius(9)
             .padding({ left: 10, right: 10 })
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
             .onClick(() => {
@@ -4228,11 +4289,12 @@ struct StreamPage {
 
           // ── 切换到虚拟键盘 ──
           Button('虚拟键盘')
-            .fontSize(11)
-            .fontColor('#FFFFFF')
-            .backgroundColor('#8B5CF6')
-            .height(26)
-            .borderRadius(13)
+            .fontSize(11.5)
+            .fontColor('#94B7FF')
+            .backgroundColor('#20365A')
+            .border({ width: 1, color: '#4494B7FF' })
+            .height(28)
+            .borderRadius(9)
             .padding({ left: 10, right: 10 })
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
             .onClick(() => {
@@ -4308,65 +4370,68 @@ struct StreamPage {
     }
     .direction(Direction.Ltr)
     .width('100%')
-    .height(40)
-    .backgroundColor('#CC1A1A2E')
-    .backdropBlur(40)
+    .height(44)
+    .backgroundColor('#F0181F2E')
+    .backdropBlur(36)
+    .border({ width: { top: 1 }, color: '#2C374B' })
     .borderRadius({ topLeft: 16, topRight: 16 })
-    .shadow({ radius: 12, color: '#40000000', offsetY: -2 })
-    .position({ left: 0, bottom: this.keyboardHeight })
+    .shadow({ radius: 14, color: '#44050913', offsetY: -2 })
+    .position({ left: 0, bottom: Math.max(56, this.keyboardHeight) })
 
     // 右上角关闭按钮（悬浮在工具条上方）
     Text('✕')
       .fontSize(13)
-      .fontColor('#99FFFFFF')
-      .width(24)
-      .height(24)
+      .fontColor('#B1BDD1')
+      .width(26)
+      .height(26)
       .textAlign(TextAlign.Center)
-      .borderRadius(12)
-      .backgroundColor('#661A1A2E')
+      .borderRadius(9)
+      .backgroundColor('#E6181F2E')
+      .border({ width: 1, color: '#2C374B' })
       .backdropBlur(20)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.85 })
       .onClick(() => {
         this.imeManager.hide();
       })
-      .position({ right: 8, bottom: this.keyboardHeight + 44 })
+      .position({ right: 8, bottom: Math.max(56, this.keyboardHeight) + 48 })
 
     // 锁定按钮（紧邻 ✕ 左侧）：开启后点击其他区域不会收回 IME / 工具条；✕ 仍可关闭
     Text(this.imePanelLocked ? '🔒' : '🔓')
       .fontSize(12)
-      .fontColor(this.imePanelLocked ? '#A8D8EA' : '#99FFFFFF')
-      .width(24)
-      .height(24)
+      .fontColor(this.imePanelLocked ? '#94B7FF' : '#B1BDD1')
+      .width(26)
+      .height(26)
       .textAlign(TextAlign.Center)
-      .borderRadius(12)
-      .backgroundColor(this.imePanelLocked ? '#66395A78' : '#661A1A2E')
+      .borderRadius(9)
+      .backgroundColor(this.imePanelLocked ? '#E620365A' : '#E6181F2E')
+      .border({ width: 1, color: this.imePanelLocked ? '#6694B7FF' : '#2C374B' })
       .backdropBlur(20)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.85 })
       .onClick(() => {
         this.imePanelLocked = !this.imePanelLocked;
         this.imeManager.setLocked(this.imePanelLocked);
       })
-      .position({ right: 38, bottom: this.keyboardHeight + 44 })
+      .position({ right: 40, bottom: Math.max(56, this.keyboardHeight) + 48 })
   }
 
   @Builder
   ConnectionWarningOverlay() {
     Row({ space: 8 }) {
       Text('⚠')
-        .fontSize(16)
-        .fontColor('#FFFFB74D')
+        .fontSize(15)
+        .fontColor('#FFC97E')
       Text(this.viewModel.streamConfig && this.viewModel.streamConfig.bitrate > 5000
         ? '网速慢，请尝试降低码率或使用有线连接'
         : '网络连接不稳定')
         .fontSize(13)
-        .fontColor('#EEFFFFFF')
+        .fontColor('#F0F4FF')
     }
     .padding({ left: 16, right: 16, top: 10, bottom: 10 })
-    .borderRadius(20)
-    .backgroundColor('#B01A1A2E')
+    .borderRadius(16)
+    .backgroundColor('#F0181F2E')
     .backdropBlur(30)
-    .border({ width: 1, color: '#18FFFFFF' })
-    .shadow({ radius: 12, color: '#40000000', offsetY: 4 })
+    .border({ width: 1, color: '#2C374B' })
+    .shadow({ radius: 14, color: '#44050913', offsetY: 4 })
     .hitTestBehavior(HitTestMode.None)
     .transition(TransitionEffect.OPACITY.animation({ duration: 300 }))
   }
@@ -4466,32 +4531,34 @@ struct StreamPage {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
         Text('✕')
-          .fontSize(16)
-          .fontColor('#FFEF5350')
+          .fontSize(15)
+          .fontColor('#FF949A')
         Text(this.viewModel.errorMessage)
           .fontSize(13)
-          .fontColor('#EEFFFFFF')
+          .fontColor('#F0F4FF')
           .constraintSize({ maxWidth: 280 })
           .maxLines(3)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
 
       Text('返回')
-        .fontSize(12)
-        .fontColor('#EEFFFFFF')
-        .padding({ left: 20, right: 20, top: 6, bottom: 6 })
-        .borderRadius(14)
-        .backgroundColor('#30FFFFFF')
+        .fontSize(12.5)
+        .fontWeight(FontWeight.Medium)
+        .fontColor('#F0F4FF')
+        .padding({ left: 20, right: 20, top: 7, bottom: 7 })
+        .borderRadius(10)
+        .backgroundColor('#222C3E')
+        .border({ width: 1, color: '#2C374B' })
         .onClick(() => {
           AppNav.pop();
         })
     }
     .padding({ left: 20, right: 20, top: 14, bottom: 14 })
-    .borderRadius(20)
-    .backgroundColor('#B01A1A2E')
+    .borderRadius(16)
+    .backgroundColor('#F0181F2E')
     .backdropBlur(30)
-    .border({ width: 1, color: '#18FFFFFF' })
-    .shadow({ radius: 12, color: '#40000000', offsetY: 4 })
+    .border({ width: 1, color: '#2C374B' })
+    .shadow({ radius: 14, color: '#44050913', offsetY: 4 })
     .transition(TransitionEffect.OPACITY.animation({ duration: 300 }))
   }
 }

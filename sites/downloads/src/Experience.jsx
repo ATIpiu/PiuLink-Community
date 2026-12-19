@@ -506,6 +506,16 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "全六端深度稳定性更新（Windows 0.2.329 / Android 0.3.410 / macOS 0.1.48 / Linux 0.2.10 / iOS 0.1.27 / 鸿蒙 0.1.28）：全链路抗抖动防丢帧、P2P 网卡与时钟加固、超级屏恢复及外设同步升级",
+    tag: "windows-0.2.329",
+    date: "2026-12-19",
+    changes: [
+      "串流音视频链路深度抗抖动加固：Windows 与跨端共享接收引擎重组窗口由 2 帧扩至有序 4 帧并统一非关键帧 5ms 解码缓冲宽限，消除 P2P 突发乱序误丢 P 帧引发的整段 GOP 卡顿；修复 macOS VideoToolbox 回调解码错误漏检导致 5 秒冻屏、iOS 满队误清空缓冲帧、Windows 加密音频 FEC 尾部零填充解密、Linux 播放器音频积压及非原生编码器远程光标能力通告。",
+      "全平台 P2P 直连、物理网卡过滤与显示恢复加固：Windows/Linux/macOS/Android 全面剔除 VPN/容器网桥/虚拟交换机并按默认路由跃点数优先有线物理网卡，补齐纯 Rust macOS 与鸿蒙 P2P 邀请兑换及全端 HTTP 400 服务器 Date 时钟纠偏重试；串行化超级屏选择与桌面恢复锁，彻底杜绝物理屏关机/KVM 切走或残留标记导致的空基线覆写与开机幽灵虚拟显示器。",
+      "外设、剪贴板与文件互传体验升级：修复 Alt+Tab 失焦误拔 ViGEm 虚拟手柄及物理手柄持续震动、F11 全屏切换记忆与托盘优雅退出回收租约；开启纯 Rust Windows Host 整文件夹传输与临时授权传文件，消除浏览器/Office 普通文本剪贴板误触发隐私拦截，并完善 Android 竖屏超级屏切回横屏重连保护、iOS 侧边快捷栏与鸿蒙虚拟摇杆体验。",
+    ],
+  },
+  {
     title: "里程碑大更新：全端纯 Rust 主线正式取代旧 main，Linux 唯一纯 Rust 整合版 0.2.0 正式上线（体积瘦身 93%）",
     tag: "linux-suite-0.2.0",
     date: "2026-12-14",

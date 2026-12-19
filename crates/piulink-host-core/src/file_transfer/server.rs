@@ -10,7 +10,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -22,6 +22,27 @@ pub struct FileTransferTlsServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+const MAX_ACTIVE_TRANSFER_CONNECTIONS: usize = 16;
+
+struct TransferConnectionSlotGuard(Arc<AtomicUsize>);
+
+impl TransferConnectionSlotGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_ACTIVE_TRANSFER_CONNECTIONS).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| Self(active.clone()))
+    }
+}
+
+impl Drop for TransferConnectionSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl FileTransferTlsServer {
@@ -37,6 +58,7 @@ impl FileTransferTlsServer {
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let active_connections = Arc::new(AtomicUsize::new(0));
 
         let thread = thread::spawn(move || {
             let mut accept_backoff = Duration::from_millis(50);
@@ -46,12 +68,19 @@ impl FileTransferTlsServer {
                     Ok((stream, _peer)) => {
                         accept_backoff = Duration::from_millis(50);
                         accept_error_streak = 0;
+                        let Some(slot_guard) =
+                            TransferConnectionSlotGuard::try_acquire(&active_connections)
+                        else {
+                            drop(stream);
+                            continue;
+                        };
                         let mgr = manager.clone();
                         let auth = authority.clone();
                         let cfg = tls_config.clone();
                         let _ = thread::Builder::new()
                             .name("ft-tls-conn".to_string())
                             .spawn(move || {
+                                let _slot = slot_guard;
                                 let _ = handle_tls_transfer(stream, &mgr, &auth, cfg);
                             });
                     }
@@ -273,7 +302,7 @@ fn handle_tls_transfer(
         return Ok(());
     };
     let peer_fp = compute_cert_sha256_upper(peer_cert);
-    let is_paired = {
+    let is_trusted_in_authority = {
         let mut guard = authority.lock().unwrap_or_else(|e| e.into_inner());
         guard.reload_from_disk();
         guard
@@ -281,7 +310,14 @@ fn handle_tls_transfer(
             .iter()
             .any(|d| d.trusted && d.fingerprint.eq_ignore_ascii_case(&peer_fp))
     };
-    if !is_paired {
+    let cfg = manager.load_or_create()?;
+    let is_paired_in_transfer_mgr = cfg.peers.iter().any(|p| {
+        !p.certificate_fingerprint.is_empty()
+            && p.certificate_fingerprint.eq_ignore_ascii_case(&peer_fp)
+            && !p.token.is_empty()
+            && p.token.as_bytes().ct_eq(cfg.token.as_bytes()).unwrap_u8() == 1
+    });
+    if !is_trusted_in_authority && !is_paired_in_transfer_mgr {
         let _ = tls.write_all(&[0u8]);
         return Ok(());
     }
@@ -298,7 +334,6 @@ fn handle_tls_transfer(
     let name_len = u16::from_be_bytes([header[12], header[13]]) as usize;
     let size = i64::from_be_bytes(header[14..22].try_into()?);
 
-    let cfg = manager.load_or_create()?;
     let cfg_max_bytes = cfg.max_file_size_mb.saturating_mul(1024 * 1024);
     let max_bytes = if is_dir {
         if cfg_max_bytes == 0 {

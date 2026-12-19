@@ -17,11 +17,21 @@ const MAXIMUM_TEXT: usize = 32 * 1024;
 const POLL: Duration = Duration::from_millis(300);
 const REQUEST_TIME: Duration = Duration::from_secs(3);
 
-const PRIVACY_MARKER_FORMATS: [&str; 3] = [
+const PRESENCE_ONLY_PRIVACY_MARKER_FORMATS: [&str; 2] = [
     "ExcludeClipboardContentFromMonitorProcessing",
-    "CanIncludeInClipboardHistory",
     "Clipboard Viewer Ignore",
 ];
+const CAN_INCLUDE_IN_CLIPBOARD_HISTORY_FORMAT: &str = "CanIncludeInClipboardHistory";
+
+fn is_can_include_in_clipboard_history_denied(payload: &[u8]) -> bool {
+    if payload.len() >= std::mem::size_of::<u32>() {
+        u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) == 0
+    } else if !payload.is_empty() {
+        payload.iter().all(|&b| b == 0)
+    } else {
+        false
+    }
+}
 
 fn privacy_filter_enabled() -> bool {
     crate::devices::load_default_stream_settings()
@@ -35,13 +45,34 @@ fn should_gate_clipboard_sync(privacy_filter: bool, privacy_marked: bool) -> boo
 
 #[cfg(windows)]
 fn system_clipboard_privacy_marked() -> bool {
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::DataExchange::{
-        IsClipboardFormatAvailable, RegisterClipboardFormatW,
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW,
     };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
-    static MARKER_IDS: OnceLock<Vec<u32>> = OnceLock::new();
-    let ids = MARKER_IDS.get_or_init(|| {
-        PRIVACY_MARKER_FORMATS
+    struct ClipboardCloseGuard;
+    impl Drop for ClipboardCloseGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    struct GlobalUnlockGuard(HANDLE);
+    impl Drop for GlobalUnlockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                GlobalUnlock(self.0);
+            }
+        }
+    }
+
+    static PRESENCE_IDS: OnceLock<Vec<u32>> = OnceLock::new();
+    let presence_ids = PRESENCE_IDS.get_or_init(|| {
+        PRESENCE_ONLY_PRIVACY_MARKER_FORMATS
             .iter()
             .filter_map(|name| {
                 let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -50,8 +81,51 @@ fn system_clipboard_privacy_marked() -> bool {
             })
             .collect()
     });
-    ids.iter()
+    if presence_ids
+        .iter()
         .any(|&id| unsafe { IsClipboardFormatAvailable(id) != 0 })
+    {
+        return true;
+    }
+
+    static HISTORY_ID: OnceLock<u32> = OnceLock::new();
+    let history_id = *HISTORY_ID.get_or_init(|| {
+        let wide: Vec<u16> = CAN_INCLUDE_IN_CLIPBOARD_HISTORY_FORMAT
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
+    });
+    if history_id == 0 || unsafe { IsClipboardFormatAvailable(history_id) == 0 } {
+        return false;
+    }
+
+    unsafe {
+        let mut opened = OpenClipboard(std::ptr::null_mut()) != 0;
+        if !opened {
+            std::thread::yield_now();
+            opened = OpenClipboard(std::ptr::null_mut()) != 0;
+        }
+        if !opened {
+            return false;
+        }
+        let _close_guard = ClipboardCloseGuard;
+        let handle = GetClipboardData(history_id);
+        if handle.is_null() {
+            return false;
+        }
+        let byte_size = GlobalSize(handle);
+        if byte_size == 0 {
+            return false;
+        }
+        let ptr = GlobalLock(handle) as *const u8;
+        if ptr.is_null() {
+            return false;
+        }
+        let _unlock_guard = GlobalUnlockGuard(handle);
+        let slice = std::slice::from_raw_parts(ptr, byte_size.min(16));
+        is_can_include_in_clipboard_history_denied(slice)
+    }
 }
 
 #[cfg(not(windows))]
@@ -394,5 +468,12 @@ mod tests {
         assert_eq!(parsed.sequence, 4);
         assert_eq!(parsed.text.as_deref(), Some("synced-text"));
         assert!(!parsed.applied);
+    }
+
+    #[test]
+    fn can_include_in_clipboard_history_only_blocks_dword_zero() {
+        assert!(is_can_include_in_clipboard_history_denied(&0u32.to_le_bytes()));
+        assert!(!is_can_include_in_clipboard_history_denied(&1u32.to_le_bytes()));
+        assert!(!is_can_include_in_clipboard_history_denied(&[]));
     }
 }

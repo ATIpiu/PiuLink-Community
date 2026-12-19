@@ -11,12 +11,12 @@ static inline UIColor *PLHomeAlphaColor(uint32_t light, uint32_t dark) {
     }];
 }
 
-static inline UIColor *PLHomeRim(void) { return PLHomeAlphaColor(0xB8FFFFFF, 0xFF485D64); }
-static inline UIColor *PLHomeSubtleRim(void) { return PLHomeAlphaColor(0x303D5964, 0xFF3A5058); }
-static inline UIColor *PLHomePearl(void) { return PLClientAccent(); }
-static inline UIColor *PLHomePearlInk(void) { return PLClientOnAccent(); }
-static inline UIColor *PLHomeTitaniumFill(void) { return PLAndroidColor(0xECF4F1, 0x2C3F47); }
-static inline UIColor *PLHomeQuietInk(void) { return PLAndroidColor(0x52646C, 0xAABFC3); }
+static inline UIColor *PLHomeRim(void) { return PLHomeAlphaColor(0xFFE5EAF1, 0xFF2C374B); }
+static inline UIColor *PLHomeSubtleRim(void) { return PLHomeAlphaColor(0xFFE5EAF1, 0xFF2C374B); }
+static inline UIColor *PLHomePearl(void) { return PLClientPrimaryFill(); }
+static inline UIColor *PLHomePearlInk(void) { return PLClientPrimaryInk(); }
+static inline UIColor *PLHomeTitaniumFill(void) { return PLClientControl(); }
+static inline UIColor *PLHomeQuietInk(void) { return PLClientMuted(); }
 
 static inline UILabel *PLHomeLabel(NSString *text, CGFloat size, UIFontWeight weight, UIFontTextStyle style) {
     UILabel *label = [UILabel new];
@@ -35,13 +35,14 @@ static inline UIButton *PLHomeButton(NSString *title, NSString *symbol, BOOL pri
     config.preferredSymbolConfigurationForImage =
         [UIImageSymbolConfiguration configurationWithPointSize:iconOnly ? 20 : 15 weight:UIImageSymbolWeightMedium];
     config.imagePadding = primary ? 9 : 7;
-    config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     config.baseBackgroundColor = primary ? PLHomePearl() : PLHomeTitaniumFill();
     config.baseForegroundColor = primary ? PLHomePearlInk() : PLClientInk();
     config.contentInsets = iconOnly ? NSDirectionalEdgeInsetsMake(0, 0, 0, 0) :
-        NSDirectionalEdgeInsetsMake(8, primary ? 18 : 13, 8, primary ? 18 : 13);
+        NSDirectionalEdgeInsetsMake(8, primary ? 18 : 14, 8, primary ? 18 : 14);
     UIBackgroundConfiguration *background = config.background;
-    background.strokeColor = primary ? PLHomeAlphaColor(0xFF53727C, 0x76FFFFFF) : PLHomeSubtleRim();
+    background.cornerRadius = iconOnly ? 10 : (primary ? 13 : 10);
+    background.strokeColor = primary ? PLHomeAlphaColor(0x21224BC5, 0x3394B7FF) : PLHomeSubtleRim();
     background.strokeWidth = 1;
     if (iconOnly) background.backgroundInsets = NSDirectionalEdgeInsetsMake(2, 2, 2, 2);
     config.background = background;
@@ -195,17 +196,17 @@ static inline void PLPresentAbout(UIViewController *presenter) {
         gradient.colors = [self resolvedColors:@[PLClientCanvas(), PLClientCanvas(), PLClientCanvas()]];
     } else {
         gradient.colors = [self resolvedColors:@[
-            PLAndroidColor(0xC5D4D8, 0x253942), PLAndroidColor(0xECEBE4, 0x263235),
-            PLAndroidColor(0xA7B9BD, 0x17272E)
+            PLAndroidColor(0xF5F7FB, 0x0E1420), PLAndroidColor(0xF1F4F9, 0x121A2A),
+            PLAndroidColor(0xEEF2F9, 0x0E1420)
         ]];
         _folds[0].colors = [self resolvedColors:@[
-            PLAndroidColor(0x385B66, 0x1D3944), PLAndroidColor(0x8AA6AD, 0x34525B), PLAndroidColor(0xAFC6CC, 0x476770)
+            PLHomeAlphaColor(0x55EDF3FF, 0x3D20365A), PLHomeAlphaColor(0x33DCE7FF, 0x241B2E4E), PLHomeAlphaColor(0x14F5F7FB, 0x000E1420)
         ]];
         _folds[1].colors = [self resolvedColors:@[
-            PLAndroidColor(0xEDE9E2, 0x273840), PLAndroidColor(0xF6F3ED, 0x293A40), PLAndroidColor(0xC4C3BA, 0x2D4147)
+            PLHomeAlphaColor(0x70FFFFFF, 0x24181F2E), PLHomeAlphaColor(0x40F5F7FB, 0x1A222C3E), PLHomeAlphaColor(0x18EDF1F9, 0x000E1420)
         ]];
         _folds[2].colors = [self resolvedColors:@[
-            PLAndroidColor(0xC1B5A7, 0x283937), PLAndroidColor(0xE4DCD0, 0x354743), PLAndroidColor(0xF4EEE6, 0x465650)
+            PLHomeAlphaColor(0x3DE2F6ED, 0x2413392F), PLHomeAlphaColor(0x24EDF3FF, 0x1820365A), PLHomeAlphaColor(0x10F5F7FB, 0x000E1420)
         ]];
     }
     for (CALayer *fold in _folds) fold.hidden = solid;
@@ -236,13 +237,13 @@ static inline void PLPresentAbout(UIViewController *presenter) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.accessibilityViewIsModal = YES;
-    self.view.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.22];
+    self.view.backgroundColor = PLHomeAlphaColor(0x47162544, 0x88050913);
     if (!PLMatteSolid()) {
         UIVisualEffectView *frost = [[UIVisualEffectView alloc] initWithEffect:
-            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
         frost.frame = self.view.bounds;
         frost.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        frost.alpha = 0.81;
+        frost.alpha = 0.55;
         [self.view addSubview:frost];
     }
 
@@ -271,12 +272,12 @@ static inline void PLPresentAbout(UIViewController *presenter) {
         [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterial]];
     panel.translatesAutoresizingMaskIntoConstraints = NO;
     panel.layer.cornerCurve = kCACornerCurveContinuous;
-    panel.layer.cornerRadius = 24;
+    panel.layer.cornerRadius = 21;
     panel.layer.borderWidth = 1;
     panel.layer.borderColor = [PLHomeRim() resolvedColorWithTraitCollection:self.traitCollection].CGColor;
     panel.clipsToBounds = YES;
     panel.contentView.backgroundColor = PLMatteSolid() ? PLClientSurface() :
-        PLHomeAlphaColor(0x75FFFFFF, 0x50283C45);
+        PLHomeAlphaColor(0xEBFFFFFF, 0xF0181F2E);
     _panel = panel;
     [panel.contentView addSubview:scroll];
     [self.view addSubview:panel];
@@ -370,8 +371,8 @@ static inline void PLPresentAbout(UIViewController *presenter) {
     UIBezierPath *glass = [UIBezierPath bezierPathWithRoundedRect:screen cornerRadius:16];
     CGContextRef context = UIGraphicsGetCurrentContext();
     CGContextSaveGState(context);
-    CGContextSetShadowWithColor(context, CGSizeMake(0, 7), 14, [UIColor colorWithWhite:0 alpha:0.12].CGColor);
-    [PLHomeAlphaColor(0x8CF8FCFB, 0x70435F69) setFill];
+    CGContextSetShadowWithColor(context, CGSizeMake(0, 6), 14, [UIColor colorWithRed:0.09 green:0.17 blue:0.33 alpha:0.08].CGColor);
+    [PLHomeAlphaColor(0xE8EDF3FF, 0xD9181F2E) setFill];
     [glass fill];
     CGContextRestoreGState(context);
     [PLHomeRim() setStroke];
@@ -392,7 +393,7 @@ static inline void PLPresentAbout(UIViewController *presenter) {
 
 @implementation PLHomeCard
 - (void)configureSurface {
-    self.layer.cornerRadius = 24;
+    self.layer.cornerRadius = 16;
     self.layer.cornerCurve = kCACornerCurveContinuous;
     self.layer.borderWidth = 1;
     self.clipsToBounds = YES;
@@ -407,9 +408,9 @@ static inline void PLPresentAbout(UIViewController *presenter) {
         gradient.borderColor = [PLClientAccent() resolvedColorWithTraitCollection:self.traitCollection].CGColor;
         return;
     }
-    UIColor *start = PLAndroidColor(0xFFFFFF, self.available ? 0x2C414A : 0x26373F);
-    UIColor *middle = PLAndroidColor(0xEDF5F1, self.available ? 0x23353E : 0x202F37);
-    UIColor *end = PLAndroidColor(0xDFEAE8, 0x1B2A30);
+    UIColor *start = PLAndroidColor(0xFFFFFF, self.available ? 0x1B2436 : 0x181F2E);
+    UIColor *middle = PLAndroidColor(0xFFFFFF, 0x181F2E);
+    UIColor *end = PLAndroidColor(0xF8FAFD, 0x151C2A);
     UIColor *rim = self.emphasized ? PLClientAccent() : (self.available ? PLHomeRim() : PLHomeSubtleRim());
     UITraitCollection *traits = self.traitCollection;
     gradient.startPoint = CGPointMake(0, 0);
@@ -482,9 +483,9 @@ static inline void PLPresentAbout(UIViewController *presenter) {
 - (void)setSelected:(BOOL)selected {
     [super setSelected:selected];
     self.accessibilityTraits = UIAccessibilityTraitButton | (selected ? UIAccessibilityTraitSelected : 0);
-    _label.textColor = selected ? PLClientInk() : PLHomeQuietInk();
-    _icon.tintColor = selected ? PLHomePearlInk() : PLHomeQuietInk();
-    _selection.backgroundColor = selected ? PLHomePearl() : UIColor.clearColor;
+    _label.textColor = selected ? PLClientAccent() : PLHomeQuietInk();
+    _icon.tintColor = selected ? PLClientAccent() : PLHomeQuietInk();
+    _selection.backgroundColor = selected ? PLClientTint() : UIColor.clearColor;
 }
 - (void)useAccessibilityLayout:(BOOL)accessibility {
     _content.axis = accessibility ? UILayoutConstraintAxisHorizontal : UILayoutConstraintAxisVertical;

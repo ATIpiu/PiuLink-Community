@@ -92,14 +92,38 @@ fn set_windows_clipboard_text(text: &str) -> Result<()> {
     Ok(())
 }
 
+fn bounded_utf16_prefix(units: &[u16]) -> &[u16] {
+    let end = units.iter().position(|&ch| ch == 0).unwrap_or(units.len());
+    &units[..end]
+}
+
 #[cfg(windows)]
 fn get_windows_clipboard_text() -> Result<Option<String>> {
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     const CF_UNICODETEXT: u32 = 13;
+
+    struct ClipboardCloseGuard;
+    impl Drop for ClipboardCloseGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    struct GlobalUnlockGuard(HANDLE);
+    impl Drop for GlobalUnlockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                GlobalUnlock(self.0);
+            }
+        }
+    }
 
     unsafe {
         if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
@@ -108,24 +132,29 @@ fn get_windows_clipboard_text() -> Result<Option<String>> {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
             bail!("Failed to open Windows clipboard.");
         }
+        let _close_guard = ClipboardCloseGuard;
+
         let handle = GetClipboardData(CF_UNICODETEXT);
         if handle.is_null() {
-            CloseClipboard();
+            return Ok(None);
+        }
+        let byte_size = GlobalSize(handle);
+        let max_units = (byte_size / std::mem::size_of::<u16>()).min(MAX_CLIPBOARD_TEXT_BYTES / 2);
+        if max_units == 0 {
             return Ok(None);
         }
         let ptr = GlobalLock(handle) as *const u16;
         if ptr.is_null() {
-            CloseClipboard();
             return Ok(None);
         }
+        let _unlock_guard = GlobalUnlockGuard(handle);
+
         let mut len = 0usize;
-        while len < (MAX_CLIPBOARD_TEXT_BYTES / 2) && *ptr.add(len) != 0 {
+        while len < max_units && *ptr.add(len) != 0 {
             len += 1;
         }
         let slice = std::slice::from_raw_parts(ptr, len);
-        let text = String::from_utf16_lossy(slice);
-        GlobalUnlock(handle);
-        CloseClipboard();
+        let text = String::from_utf16_lossy(bounded_utf16_prefix(slice));
         Ok(Some(text))
     }
 }
@@ -138,5 +167,19 @@ mod tests {
     fn rejects_oversized_clipboard_payload() {
         let huge = "a".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
         assert!(set_clipboard_text(&huge).is_err());
+    }
+
+    #[test]
+    fn bounded_utf16_prefix_handles_non_nul_terminated_and_nul_terminated_buffers() {
+        let non_terminated = [b'P' as u16, b'i' as u16, b'u' as u16];
+        assert_eq!(
+            String::from_utf16_lossy(bounded_utf16_prefix(&non_terminated)),
+            "Piu"
+        );
+        let terminated = [b'H' as u16, b'i' as u16, 0, b'X' as u16];
+        assert_eq!(
+            String::from_utf16_lossy(bounded_utf16_prefix(&terminated)),
+            "Hi"
+        );
     }
 }

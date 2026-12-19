@@ -91,6 +91,12 @@ fn is_corrupt_journal_error(error: &anyhow::Error) -> bool {
         }
 }
 
+fn is_waiting_for_display_error(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("waiting for a recorded display to become available")
+        || text.contains("waiting for a recorded display path to return")
+}
+
 fn archive_faulted_journal_in(dir: &Path, file_name: &str, prefix: &str) {
     let path = dir.join(file_name);
     if !path.is_file() {
@@ -348,8 +354,17 @@ impl DisplayModes {
     pub fn recover_on_start(&self) {
         let _ops = self.0.ops.lock().unwrap();
         if let Err(error) = recover_pending() {
-            eprintln!("Display restoration pending on start: {error:#}");
-            self.0.schedule_retry(PendingRetry::from_applied(None), Some(&error), true);
+            if is_waiting_for_display_error(&error) {
+                self.0.schedule_deferred_retry(
+                    PendingRetry::from_applied(None),
+                    Some(&error),
+                    true,
+                );
+            } else {
+                eprintln!("Display restoration pending on start: {error:#}");
+                self.0
+                    .schedule_retry(PendingRetry::from_applied(None), Some(&error), true);
+            }
         }
     }
 
@@ -717,6 +732,28 @@ impl Reversion {
         Ok(true)
     }
 
+    fn schedule_deferred_retry(
+        self: &Arc<Self>,
+        mut retry: PendingRetry,
+        reason: Option<&anyhow::Error>,
+        start_worker: bool,
+    ) {
+        if let Some(error) = reason {
+            eprintln!(
+                "Display restoration deferred until recorded display returns (rechecking in {} s): {error:#}",
+                RETRY_INTERVAL.as_secs()
+            );
+        }
+        retry.deadline = Instant::now() + RETRY_INTERVAL;
+        let mut state = self.state.lock().unwrap();
+        if !state.closed {
+            state.retry = Some(retry);
+            if start_worker {
+                self.start_worker(&mut state);
+            }
+        }
+    }
+
     fn schedule_retry(
         self: &Arc<Self>,
         retry: PendingRetry,
@@ -783,7 +820,10 @@ impl Reversion {
         match Self::attempt(&mut retry) {
             Ok(true) => {}
             Ok(false) => {
-                self.schedule_retry(retry, None, true);
+                self.schedule_deferred_retry(retry, None, true);
+            }
+            Err(error) if is_waiting_for_display_error(&error) => {
+                self.schedule_deferred_retry(retry, Some(&error), true);
             }
             Err(error) => {
                 self.schedule_retry(retry, Some(&error), true);
@@ -845,7 +885,10 @@ impl Reversion {
                     match pending_result {
                         Ok(true) => {}
                         Ok(false) => {
-                            self.schedule_retry(retry, None, false);
+                            self.schedule_deferred_retry(retry, None, false);
+                        }
+                        Err(error) if is_waiting_for_display_error(&error) => {
+                            self.schedule_deferred_retry(retry, Some(&error), false);
                         }
                         Err(error) => {
                             self.schedule_retry(retry, Some(&error), false);
@@ -1051,5 +1094,46 @@ mod tests {
                     .is_some_and(|name| name.starts_with("hdr-fault-") && name.ends_with(".json"))
             });
         assert!(has_fault_archive);
+    }
+
+    #[test]
+    fn deferred_waiting_for_monitor_never_increments_attempts_or_wipes_journals() {
+        let missing_mode_err =
+            anyhow::anyhow!("waiting for a recorded display to become available");
+        let missing_topo_err = anyhow::anyhow!("waiting for a recorded display path to return");
+        let driver_err = anyhow::anyhow!("SetDisplayConfig apply failed");
+        assert!(is_waiting_for_display_error(&missing_mode_err));
+        assert!(is_waiting_for_display_error(&missing_topo_err));
+        assert!(!is_waiting_for_display_error(&driver_err));
+
+        let recovery_dir = tempfile::tempdir().unwrap();
+        std::fs::write(recovery_dir.path().join("hdr.json"), b"{}").unwrap();
+        std::fs::write(recovery_dir.path().join("mode.json"), b"{}").unwrap();
+        std::fs::write(recovery_dir.path().join("topology.json"), b"{}").unwrap();
+
+        let reversion = Arc::new(Reversion::default());
+        let mut retry = PendingRetry::from_applied(None);
+        for tick in 0..25 {
+            let reason = if tick == 0 {
+                Some(&missing_mode_err)
+            } else {
+                None
+            };
+            reversion.schedule_deferred_retry(retry, reason, false);
+            retry = reversion
+                .state
+                .lock()
+                .unwrap()
+                .retry
+                .take()
+                .expect("deferred retry must remain pending");
+            assert_eq!(
+                retry.attempts, 0,
+                "deferred waiting-for-monitor ticks must never consume MAX_RESTORE_ATTEMPTS"
+            );
+        }
+        assert!(recovery_dir.path().join("hdr.json").exists());
+        assert!(recovery_dir.path().join("mode.json").exists());
+        assert!(recovery_dir.path().join("topology.json").exists());
     }
 }

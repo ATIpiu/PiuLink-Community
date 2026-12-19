@@ -72,13 +72,22 @@ pub(super) fn super_screen_topology_svg(vdd_enabled: bool) -> String {
 pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
     let scope = s.settings_scope;
+    let client_tab = s.settings_tab;
+    let host_tab = s.host_tab;
     let view_gen = s.view_transition_gen;
     let exe_path = s.exe_path.clone();
     let host = s.local_host.clone();
     let busy = s.local_host_busy;
     let local_host_err = s.local_host_error.clone();
     let public_rev = s.public_toggle_rev;
+    let selected_dev_name = s.selected_device().map(|d| d.name.clone());
     drop(s);
+
+    let is_remote_role = scope == SettingsScope::Client
+        && matches!(client_tab, SettingsTab::Stream | SettingsTab::Input);
+    let is_host_role = scope == SettingsScope::Host;
+    let is_general_role = scope == SettingsScope::Client && !is_remote_role;
+    let ver_label = settings::installed_version_label(&exe_path);
 
     let machine_name = std::env::var("COMPUTERNAME")
         .ok()
@@ -107,59 +116,185 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                 key: "cockpit-{view_gen}",
                 class: "p-cockpit-shell pl-page-forward",
 
-                // Unified in-window scope switcher: 本机被控中心 | 客户端偏好
-                div {
-                    class: "p-cockpit-scope-bar",
-                    style: "display: flex; align-items: center; justify-content: flex-start; margin-bottom: 10px;",
-                    div {
-                        class: "p-bento-seg",
-                        role: "tablist",
-                        "aria-label": "设置模块切换",
-                        button {
-                            r#type: "button",
-                            role: "tab",
-                            "aria-selected": if scope == SettingsScope::Host { "true" } else { "false" },
-                            class: if scope == SettingsScope::Host { "p-bento-seg-btn is-active" } else { "p-bento-seg-btn" },
-                            "data-act": "cockpit-scope-host",
-                            onclick: move |_| {
-                                {
-                                    let mut st = state.write();
-                                    st.settings_menu_open = false;
-                                    st.set_settings_scope(SettingsScope::Host);
-                                    st.auth_devices_error.clear();
-                                    st.host_pwd_error.clear();
-                                    st.host_port_error.clear();
-                                }
-                                spawn_load_authorized_devices(state);
-                                spawn_load_host_languages(state);
-                            },
-                            "本机被控中心"
+                // V6.6 Unified 3-Scope Role Switcher (控制远端 | 本机被控 | 通用与诊断) + Crisp Sub-tabs
+                div { class: "v6-set-top",
+                    div { class: "v6-set-nav",
+                        nav {
+                            class: "v6-roleseg",
+                            role: "tablist",
+                            "aria-label": "设置角色",
+                            button {
+                                r#type: "button",
+                                role: "tab",
+                                "aria-selected": if is_remote_role { "true" } else { "false" },
+                                class: if is_remote_role { "is-on" } else { "" },
+                                "data-act": "cockpit-scope-client",
+                                onclick: move |_| {
+                                    {
+                                        let mut st = state.write();
+                                        st.settings_menu_open = false;
+                                        st.sync_draft_from_selected();
+                                        st.set_settings_scope(SettingsScope::Client);
+                                        if !matches!(st.settings_tab, SettingsTab::Stream | SettingsTab::Input) {
+                                            st.set_settings_tab(SettingsTab::Stream);
+                                        }
+                                    }
+                                    spawn_probe_host_codecs(state);
+                                },
+                                "控制远端"
+                            }
+                            button {
+                                r#type: "button",
+                                role: "tab",
+                                "aria-selected": if is_host_role { "true" } else { "false" },
+                                class: if is_host_role { "is-on" } else { "" },
+                                "data-act": "cockpit-scope-host",
+                                onclick: move |_| {
+                                    {
+                                        let mut st = state.write();
+                                        st.settings_menu_open = false;
+                                        st.set_settings_scope(SettingsScope::Host);
+                                        st.auth_devices_error.clear();
+                                        st.host_pwd_error.clear();
+                                        st.host_port_error.clear();
+                                    }
+                                    spawn_load_authorized_devices(state);
+                                    spawn_load_host_languages(state);
+                                },
+                                "本机被控"
+                            }
+                            button {
+                                r#type: "button",
+                                role: "tab",
+                                "aria-selected": if is_general_role { "true" } else { "false" },
+                                class: if is_general_role { "is-on" } else { "" },
+                                "data-act": "cockpit-scope-general",
+                                onclick: move |_| {
+                                    {
+                                        let mut st = state.write();
+                                        st.settings_menu_open = false;
+                                        st.set_settings_scope(SettingsScope::Client);
+                                        if matches!(st.settings_tab, SettingsTab::Stream | SettingsTab::Input) {
+                                            st.set_settings_tab(SettingsTab::Appearance);
+                                        }
+                                    }
+                                    spawn_load_host_languages(state);
+                                },
+                                "通用与诊断"
+                            }
                         }
-                        button {
-                            r#type: "button",
-                            role: "tab",
-                            "aria-selected": if scope == SettingsScope::Client { "true" } else { "false" },
-                            class: if scope == SettingsScope::Client { "p-bento-seg-btn is-active" } else { "p-bento-seg-btn" },
-                            "data-act": "cockpit-scope-client",
-                            onclick: move |_| {
-                                {
-                                    let mut st = state.write();
-                                    st.settings_menu_open = false;
-                                    st.sync_draft_from_selected();
-                                    st.set_settings_scope(SettingsScope::Client);
+                        span { class: "v6-rule", "aria-hidden": "true" }
+                        nav { class: "v6-subtabs", "aria-label": "设置子项",
+                            if is_remote_role {
+                                button {
+                                    r#type: "button",
+                                    "data-act": "client-tab-stream",
+                                    class: if client_tab == SettingsTab::Stream { "is-on" } else { "" },
+                                    onclick: move |_| { state.write().set_settings_tab(SettingsTab::Stream); },
+                                    "画面与声音"
                                 }
-                                spawn_probe_host_codecs(state);
-                            },
-                            "客户端偏好"
+                                button {
+                                    r#type: "button",
+                                    "data-act": "client-tab-input",
+                                    class: if client_tab == SettingsTab::Input { "is-on" } else { "" },
+                                    onclick: move |_| { state.write().set_settings_tab(SettingsTab::Input); },
+                                    "输入与外设"
+                                }
+                            } else if is_host_role {
+                                button {
+                                    r#type: "button",
+                                    "data-act": "host-tab-security",
+                                    class: if host_tab == HostSettingsTab::Security { "is-on" } else { "" },
+                                    onclick: move |_| { state.write().set_host_tab(HostSettingsTab::Security); },
+                                    "安全与访问"
+                                }
+                                button {
+                                    r#type: "button",
+                                    "data-act": "host-tab-video",
+                                    class: if host_tab == HostSettingsTab::VideoEncoder { "is-on" } else { "" },
+                                    onclick: move |_| { state.write().set_host_tab(HostSettingsTab::VideoEncoder); },
+                                    "编码与采集"
+                                }
+                                button {
+                                    r#type: "button",
+                                    "data-act": "host-tab-display",
+                                    class: if host_tab == HostSettingsTab::DisplayRuntime { "is-on" } else { "" },
+                                    onclick: move |_| { state.write().set_host_tab(HostSettingsTab::DisplayRuntime); },
+                                    "屏幕与声音"
+                                }
+                                button {
+                                    r#type: "button",
+                                    "data-act": "host-tab-network",
+                                    class: if host_tab == HostSettingsTab::Network { "is-on" } else { "" },
+                                    onclick: move |_| { state.write().set_host_tab(HostSettingsTab::Network); },
+                                    "网络与传输"
+                                }
+                            } else {
+                                button {
+                                    r#type: "button",
+                                    "data-act": "general-tab-appearance",
+                                    class: if client_tab == SettingsTab::Appearance { "is-on" } else { "" },
+                                    onclick: move |_| {
+                                        state.write().set_settings_tab(SettingsTab::Appearance);
+                                        spawn_load_host_languages(state);
+                                    },
+                                    "外观与服务"
+                                }
+                                button {
+                                    r#type: "button",
+                                    "data-act": "general-tab-diagnostics",
+                                    class: if client_tab == SettingsTab::Diagnostics { "is-on" } else { "" },
+                                    onclick: move |_| {
+                                        {
+                                            let mut st = state.write();
+                                            st.set_settings_tab(SettingsTab::Diagnostics);
+                                            st.logs_loading = true;
+                                        }
+                                        let tx = state.read().tx.clone();
+                                        std::thread::spawn(move || {
+                                            let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                        });
+                                    },
+                                    "日志与诊断"
+                                }
+                                button {
+                                    r#type: "button",
+                                    "data-act": "general-tab-updates",
+                                    class: if matches!(client_tab, SettingsTab::Updates | SettingsTab::Community) { "is-on" } else { "" },
+                                    onclick: move |_| { state.write().set_settings_tab(SettingsTab::Updates); },
+                                    "更新与社区"
+                                }
+                            }
+                        }
+                    }
+                    div { class: "v6-quiet-state",
+                        if is_remote_role {
+                            span {
+                                if let Some(ref name) = selected_dev_name {
+                                    "配置范围：{name}"
+                                } else {
+                                    "配置范围：全局默认"
+                                }
+                            }
+                        } else if is_host_role {
+                            span { class: if host.ready { "p-dot online" } else { "p-dot" } }
+                            span {
+                                if host.ready {
+                                    "{machine_name} · 被控服务就绪"
+                                } else {
+                                    "{machine_name} · 服务待机"
+                                }
+                            }
+                        } else {
+                            span { "PiuLink v{ver_label}" }
                         }
                     }
                 }
 
                 if scope == SettingsScope::Client {
                     section {
-                        class: "p-bento-card p-cockpit-client-card",
+                        class: "p-cockpit-client-card",
                         "aria-label": "客户端偏好",
-                        style: "padding: 16px 20px; display: flex; flex-direction: column; gap: 10px;",
                         { render_client_settings_only(state) }
                     }
                 } else {

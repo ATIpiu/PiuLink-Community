@@ -167,7 +167,7 @@ impl CaptureWorker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let (send, frames) = mpsc::sync_channel(2);
+        let (send, frames) = mpsc::sync_channel(8);
         let stdin = child.stdin.take();
         let mut worker = Self { child, stdin, frames };
         let mut output = BufReader::with_capacity(

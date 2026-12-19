@@ -325,6 +325,7 @@ struct BrokeredChild {
 
 impl Drop for BrokeredChild {
     fn drop(&mut self) {
+        let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             TerminateJobObject(self.job.as_raw_handle(), 0);
             WaitForSingleObject(self.process.as_raw_handle(), 2_000);
@@ -485,28 +486,27 @@ fn wait_for_pipe_close_or_exit(
     worker: &OwnedHandle,
     child: &BrokeredChild,
 ) {
+    // Wait until the client sends a 1-byte shutdown request, closes the control
+    // pipe, the helper process exits, or the worker process exits.
     let mut byte = [0u8; 1];
-    loop {
-        unsafe { ResetEvent(io_event.as_raw_handle()) };
-        let mut operation = OVERLAPPED {
-            hEvent: io_event.as_raw_handle(),
-            ..Default::default()
-        };
-        let mut read = 0;
-        let ok = unsafe {
-            ReadFile(
-                pipe.as_raw_handle(),
-                byte.as_mut_ptr(),
-                1,
-                &mut read,
-                &mut operation,
-            )
-        };
-        if ok == 0 {
-            let code = unsafe { GetLastError() };
-            if code != ERROR_IO_PENDING {
-                break;
-            }
+    unsafe { ResetEvent(io_event.as_raw_handle()) };
+    let mut operation = OVERLAPPED {
+        hEvent: io_event.as_raw_handle(),
+        ..Default::default()
+    };
+    let mut read = 0;
+    let ok = unsafe {
+        ReadFile(
+            pipe.as_raw_handle(),
+            byte.as_mut_ptr(),
+            1,
+            &mut read,
+            &mut operation,
+        )
+    };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        if code == ERROR_IO_PENDING {
             let handles = [
                 io_event.as_raw_handle(),
                 child.process.as_raw_handle(),
@@ -521,16 +521,11 @@ fn wait_for_pipe_close_or_exit(
                     let mut discarded = 0;
                     GetOverlappedResult(pipe.as_raw_handle(), &operation, &mut discarded, 1);
                 }
-                break;
+            } else {
+                let mut discarded = 0;
+                let _ =
+                    unsafe { GetOverlappedResult(pipe.as_raw_handle(), &operation, &mut discarded, 0) };
             }
-            let mut bytes = 0;
-            if unsafe { GetOverlappedResult(pipe.as_raw_handle(), &operation, &mut bytes, 0) } == 0
-                || bytes == 0
-            {
-                break;
-            }
-        } else if read == 0 {
-            break;
         }
     }
 }

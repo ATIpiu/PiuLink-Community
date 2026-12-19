@@ -135,111 +135,81 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
     };
 
     rsx! {
-        div { class: "p-tabs",
-            button {
-                r#type: "button",
-                "data-act": "host-tab-security",
-                class: if host_tab == HostSettingsTab::Security { "p-tab is-active" } else { "p-tab" },
-                onclick: move |_| { state.write().set_host_tab(HostSettingsTab::Security); },
-                "概览与安全"
-            }
-            button {
-                r#type: "button",
-                "data-act": "host-tab-video",
-                class: if host_tab == HostSettingsTab::VideoEncoder { "p-tab is-active" } else { "p-tab" },
-                onclick: move |_| { state.write().set_host_tab(HostSettingsTab::VideoEncoder); },
-                "视频与编码"
-            }
-            button {
-                r#type: "button",
-                "data-act": "host-tab-display",
-                class: if host_tab == HostSettingsTab::DisplayRuntime { "p-tab is-active" } else { "p-tab" },
-                onclick: move |_| { state.write().set_host_tab(HostSettingsTab::DisplayRuntime); },
-                "显示与音频"
-            }
-            button {
-                r#type: "button",
-                "data-act": "host-tab-network",
-                class: if host_tab == HostSettingsTab::Network { "p-tab is-active" } else { "p-tab" },
-                onclick: move |_| { state.write().set_host_tab(HostSettingsTab::Network); },
-                "网络与传输"
-            }
-            button {
-                r#type: "button",
-                "data-act": "host-tab-files",
-                class: if host_tab == HostSettingsTab::FilesService { "p-tab is-active" } else { "p-tab" },
-                onclick: move |_| {
-                    state.write().set_host_tab(HostSettingsTab::FilesService);
-                    spawn_load_host_languages(state);
-                },
-                "文件与服务"
-            }
-        }
-
         div {
             key: "host-tab-{host_tab_gen}",
             class: "pl-tab-panel p-host-bento-grid",
             match host_tab {
             HostSettingsTab::Security => rsx! {
-                { render_host_overview_bento(state) }
+                div { class: "sec-list",
+                    { render_host_overview_bento(state) }
 
-                section { class: "p-modal-group",
-                    div { class: "p-modal-group-title", "输入权限、UIPI 主动保护与锁屏自解" }
-                    p { class: "p-note", style: "margin-top: 0;",
-                        "串流控制端操作管理员权限窗口（如任务管理器、UAC 弹窗）时，被控端会自动执行 UIPI 权限探测并上报拦截状态。若需无缝控制特权窗口，请确保 PiuLink 被控端以系统服务模式运行。"
-                    }
-                    div { class: "p-setting-row",
-                        span {
-                            "UIPI 特权窗口输入保护"
-                            small {
-                                if host.ready {
-                                    "本机被控服务在线 · 主动探测 UAC / 管理员窗口拦截状态"
-                                } else {
-                                    "等待本机被控服务就绪后自动检测"
+                    section { class: "sec-row",
+                        div { class: "sec-meta",
+                            h2 { "系统权限状态" }
+                            p { "串流控制端操作管理员权限窗口（如任务管理器、UAC 弹窗）时，被控端会自动执行 UIPI 权限探测并上报拦截状态。" }
+                        }
+                        div { class: "sec-card",
+                            div { class: "v6-card-rows",
+                                div { class: "p-setting-row",
+                                    span {
+                                        "UIPI 特权窗口输入保护"
+                                        small {
+                                            if host.ready {
+                                                "本机被控服务在线 · 主动探测 UAC / 管理员窗口拦截状态"
+                                            } else {
+                                                "等待本机被控服务就绪后自动检测"
+                                            }
+                                        }
+                                    }
+                                    span {
+                                        class: if host.ready { "p-badge" } else { "p-badge p-badge-warn" },
+                                        if host.ready { "已启用" } else { "未就绪" }
+                                    }
+                                }
+                                div { class: "p-setting-row",
+                                    span {
+                                        "锁屏自动唤醒与解锁通道"
+                                        small {
+                                            if host.ready && host.companion_listening {
+                                                "伴随通道 (48011) 已监听 · 支持控制端携带凭据自动解锁锁屏会话"
+                                            } else {
+                                                "伴随通道未监听 · 请先启动本机被控服务以支持远程锁屏解锁"
+                                            }
+                                        }
+                                    }
+                                    span {
+                                        class: if host.ready && host.companion_listening { "p-badge" } else { "p-badge p-badge-warn" },
+                                        if host.ready && host.companion_listening { "就绪" } else { "待机" }
+                                    }
+                                }
+                                div { class: "v6-field-block",
+                                    div { class: "p-inline-actions", style: "margin-top: 0;",
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-secondary v6-sm",
+                                            disabled: busy || !host.installed,
+                                            onclick: move |_| {
+                                                spawn_refresh_host_all(state);
+                                                announce(state, "已刷新本机被控服务与 UIPI 提权状态");
+                                            },
+                                            "刷新服务与提权状态"
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        span {
-                            class: if host.ready { "p-badge" } else { "p-badge p-badge-warn" },
-                            if host.ready { "已启用" } else { "未就绪" }
-                        }
-                    }
-                    div { class: "p-setting-row",
-                        span {
-                            "锁屏自动唤醒与解锁通道"
-                            small {
-                                if host.ready && host.companion_listening {
-                                    "伴随通道 (48011) 已监听 · 支持控制端携带凭据自动解锁锁屏会话"
-                                } else {
-                                    "伴随通道未监听 · 请先启动本机被控服务以支持远程锁屏解锁"
-                                }
-                            }
-                        }
-                        span {
-                            class: if host.ready && host.companion_listening { "p-badge" } else { "p-badge p-badge-warn" },
-                            if host.ready && host.companion_listening { "就绪" } else { "待机" }
-                        }
-                    }
-                    div { class: "p-inline-actions", style: "margin-top: 8px;",
-                        button {
-                            r#type: "button",
-                            class: "p-btn p-secondary",
-                            disabled: busy || !host.installed,
-                            onclick: move |_| {
-                                spawn_refresh_host_all(state);
-                                announce(state, "已刷新本机被控服务与 UIPI 提权状态");
-                            },
-                            "刷新服务与提权状态"
                         }
                     }
                 }
             },
             HostSettingsTab::VideoEncoder => rsx! {
-                section { class: "p-modal-group",
-                    div { class: "p-modal-group-title", "核心采集与编解码" }
-                    p { class: "p-note", style: "margin-top: 0;",
-                        "直接读写 Rust 串流引擎配置 (sunshine.conf)，保留端口与进程排除等其他选项，修改后重启引擎生效。"
-                    }
+                div { class: "sec-list",
+                    section { class: "sec-row",
+                        div { class: "sec-meta",
+                            h2 { "桌面采集与硬件编码" }
+                            p { "直接读写 Rust 串流引擎配置 (sunshine.conf)，优先调用独立显卡硬件编码器降低延迟，修改后重启引擎生效。" }
+                        }
+                        div { class: "sec-card",
+                            div { class: "v6-card-rows",
                     label { class: "p-setting-row",
                         span {
                             "画面采集方式"
@@ -314,30 +284,41 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                             option { value: "3", selected: engine_cfg.av1_mode == "3", "3 · 强制启用" }
                         }
                     }
-                    label { class: "p-form-field", "指定显卡适配器名称（可选）" }
-                    input {
-                        class: "p-field",
-                        r#type: "text",
-                        placeholder: "留空自动选择主显卡，例如 NVIDIA GeForce RTX 5090 D",
-                        value: "{engine_cfg.adapter_name}",
-                        oninput: move |e| {
-                            state.write().host_engine_cfg.adapter_name = e.value();
-                        },
+                                div { class: "v6-field-block",
+                                    label { class: "p-form-field", "指定显卡适配器名称（可选）" }
+                                    input {
+                                        class: "p-field",
+                                        r#type: "text",
+                                        placeholder: "留空自动选择主显卡，例如 NVIDIA GeForce RTX 5090 D",
+                                        value: "{engine_cfg.adapter_name}",
+                                        oninput: move |e| {
+                                            state.write().host_engine_cfg.adapter_name = e.value();
+                                        },
+                                    }
+                                }
+                                div { class: "v6-field-block",
+                                    label { class: "p-form-field", "指定输出显示器名称 / GUID（可选）" }
+                                    input {
+                                        class: "p-field",
+                                        r#type: "text",
+                                        placeholder: "留空自动选择主显示器，例如 \\\\.\\DISPLAY1 或 GUID",
+                                        value: "{engine_cfg.output_name}",
+                                        oninput: move |e| {
+                                            state.write().host_engine_cfg.output_name = e.value();
+                                        },
+                                    }
+                                }
+                            }
+                        }
                     }
-                    label { class: "p-form-field", "指定输出显示器名称 / GUID（可选）" }
-                    input {
-                        class: "p-field",
-                        r#type: "text",
-                        placeholder: "留空自动选择主显示器，例如 \\\\.\\DISPLAY1 或 GUID",
-                        value: "{engine_cfg.output_name}",
-                        oninput: move |e| {
-                            state.write().host_engine_cfg.output_name = e.value();
-                        },
-                    }
-                }
 
-                section { class: "p-modal-group",
-                    div { class: "p-modal-group-title", "硬件编码器高级调优" }
+                    section { class: "sec-row",
+                        div { class: "sec-meta",
+                            h2 { "编码器精细调优" }
+                            p { "针对当前硬件编码器调整预设档位、多遍分析与游戏运行实时优先级。" }
+                        }
+                        div { class: "sec-card",
+                            div { class: "v6-card-rows",
                     label { class: "p-setting-row",
                         span {
                             "NVENC 预设 (P1–P7)"
@@ -497,48 +478,53 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                             option { value: "medium", selected: engine_cfg.sw_preset == "medium", "medium" }
                         }
                     }
-                    if !engine_err.is_empty() {
-                        p { class: "p-form-error", "{engine_err}" }
-                    }
-                    div { class: "p-inline-actions", style: "margin-top: 10px;",
-                        button {
-                            r#type: "button",
-                            class: "p-btn p-primary",
-                            "data-act": "host-save-engine-video",
-                            onclick: move |_| {
-                                let cfg = state.read().host_engine_cfg.clone();
-                                match settings::save_host_engine_config(&cfg) {
-                                    Ok(()) => {
-                                        state.write().host_engine_error.clear();
-                                        announce(state, "编码配置已保存至 sunshine.conf");
-                                    }
-                                    Err(err) => {
-                                        state.write().host_engine_error = err.clone();
-                                        announce(state, format!("保存失败：{err}"));
+                                if !engine_err.is_empty() {
+                                    p { class: "p-form-error", "{engine_err}" }
+                                }
+                                div { class: "v6-field-block",
+                                    div { class: "p-inline-actions", style: "margin-top: 0;",
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-primary v6-sm",
+                                            "data-act": "host-save-engine-video",
+                                            onclick: move |_| {
+                                                let cfg = state.read().host_engine_cfg.clone();
+                                                match settings::save_host_engine_config(&cfg) {
+                                                    Ok(()) => {
+                                                        state.write().host_engine_error.clear();
+                                                        announce(state, "编码配置已保存至 sunshine.conf");
+                                                    }
+                                                    Err(err) => {
+                                                        state.write().host_engine_error = err.clone();
+                                                        announce(state, format!("保存失败：{err}"));
+                                                    }
+                                                }
+                                            },
+                                            "保存编码配置"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-secondary v6-sm",
+                                            "data-act": "host-save-restart-engine",
+                                            disabled: busy || !host.installed,
+                                            onclick: move |_| {
+                                                let cfg = state.read().host_engine_cfg.clone();
+                                                match settings::save_host_engine_config(&cfg) {
+                                                    Ok(()) => {
+                                                        state.write().host_engine_error.clear();
+                                                        spawn_restart_host_engine(state, "编码配置已保存，正在重启串流引擎");
+                                                    }
+                                                    Err(err) => {
+                                                        state.write().host_engine_error = err.clone();
+                                                        announce(state, format!("保存失败：{err}"));
+                                                    }
+                                                }
+                                            },
+                                            "保存并重启引擎"
+                                        }
                                     }
                                 }
-                            },
-                            "保存编码配置"
-                        }
-                        button {
-                            r#type: "button",
-                            class: "p-btn p-secondary",
-                            "data-act": "host-save-restart-engine",
-                            disabled: busy || !host.installed,
-                            onclick: move |_| {
-                                let cfg = state.read().host_engine_cfg.clone();
-                                match settings::save_host_engine_config(&cfg) {
-                                    Ok(()) => {
-                                        state.write().host_engine_error.clear();
-                                        spawn_restart_host_engine(state, "编码配置已保存，正在重启串流引擎");
-                                    }
-                                    Err(err) => {
-                                        state.write().host_engine_error = err.clone();
-                                        announce(state, format!("保存失败：{err}"));
-                                    }
-                                }
-                            },
-                            "保存并重启引擎"
+                            }
                         }
                     }
                 }

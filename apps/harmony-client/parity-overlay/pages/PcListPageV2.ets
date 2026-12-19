@@ -16,7 +16,7 @@ import { ComputerManager } from '../service/ComputerManager';
 import { ComputerCard } from '../components/ComputerCard';
 import { ComputerListViewModel, ObservableComputer, ComputerDataSource } from '../viewmodel/ComputerViewModel';
 import { AppColors, AppSizes, AppSpacing } from '../common/Theme';
-import { common } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { display } from '@kit.ArkUI';
 import { BackgroundImageUtil, BackgroundImageType } from '../utils/BackgroundImageUtil';
 import { BackgroundImage } from '../components/BackgroundImage';
@@ -35,6 +35,7 @@ import { SettingsBackupService } from '../service/SettingsBackupService';
 import {
   HostCompanionService,
   DEFAULT_COMPANION_PORT,
+  CompanionDisplayInfo,
   SelectDisplayPayload
 } from '../service/HostCompanionService';
 import { AutoUnlockService } from '../service/AutoUnlockService';
@@ -76,6 +77,7 @@ struct PcListPageV2 {
   @State canScanQrCode: boolean = true; // 当前设备是否支持系统扫码
   @State preferSuperScreen: boolean = false;
   @State remarkVersion: number = 0;
+  @State private isDarkMode: boolean = false;
   @StorageProp('topSafeHeight') topSafeHeight: number = 56;  // 动态状态栏安全区高度
 
   // 自定义设备备注缓存
@@ -172,6 +174,7 @@ struct PcListPageV2 {
     this.backgroundPageVisible = true;
     // 先设置 context 以便后续使用本地缓存（aboutToAppear 期间组件未挂载，走全局 UI 载体取 context）
     const context = UI.get().getHostContext() as common.UIAbilityContext;
+    this.isDarkMode = context?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     this.backgroundUtil.setContext(context);
     try {
       display.on('change', this.displayChangeListener);
@@ -552,6 +555,17 @@ struct PcListPageV2 {
     }
   }
 
+  private cBg(): string { return this.isDarkMode ? '#0E1420' : '#F5F7FB'; }
+  private cPaper(): string { return this.isDarkMode ? '#181F2E' : '#FFFFFF'; }
+  private cSoft(): string { return this.isDarkMode ? '#222C3E' : '#F1F4F9'; }
+  private cText(): string { return this.isDarkMode ? '#F0F4FF' : '#182238'; }
+  private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
+  private cMute(): string { return this.isDarkMode ? '#96A7BF' : '#718096'; }
+  private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cTint(): string { return this.isDarkMode ? '#20365A' : '#EDF3FF'; }
+  private cVeil(): string { return this.isDarkMode ? '#88050913' : '#47162544'; }
+
   build() {
     NavDestination() {
     Stack() {
@@ -584,6 +598,21 @@ struct PcListPageV2 {
           .width('100%')
           .layoutWeight(1)
         } else {
+          // V6.6 我的设备分区头
+          Row() {
+            Text('我的设备')
+              .fontSize(24)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.cText())
+            Blank()
+            Text(`${this.viewModel.onlineCount} / ${this.viewModel.computerCount} 在线`)
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.cSub())
+          }
+          .width('100%')
+          .padding({ left: 19, right: 19, top: 4, bottom: 12 })
+
           this.ComputerList()
         }
 
@@ -624,6 +653,7 @@ struct PcListPageV2 {
     }
     .width('100%')
     .height('100%')
+    .backgroundColor(this.cBg())
     .onAreaChange((oldValue: Area, newValue: Area) => {
       // 检测屏幕尺寸变化（旋转屏幕时）
       const width = newValue.width as number;
@@ -649,13 +679,13 @@ struct PcListPageV2 {
   LoadingState() {
     Column() {
       LoadingProgress()
-        .width(48)
-        .height(48)
-        .color(AppColors.Primary)
+        .width(44)
+        .height(44)
+        .color('#3261E7')
       Text('正在加载...')
-        .fontSize(AppSizes.FontBody)
-        .fontColor(AppColors.TextSecondary)
-        .margin({ top: AppSpacing.Large })
+        .fontSize(14)
+        .fontColor(this.cSub())
+        .margin({ top: 14 })
     }
     .width('100%')
     .height('100%')
@@ -670,66 +700,63 @@ struct PcListPageV2 {
         .margin({ bottom: AppSpacing.XLarge })
 
       Text('开始连接')
-        .fontSize(AppSizes.FontTitle)
+        .fontSize(24)
         .fontWeight(FontWeight.Bold)
-        .fontColor(AppColors.TextPrimary)
-        .margin({ bottom: AppSpacing.Small })
+        .fontColor(this.cText())
+        .margin({ bottom: 8 })
 
       Text('查找同一局域网内运行 PiuLink Host 的电脑')
-        .fontSize(AppSizes.FontBody)
-        .fontColor(AppColors.TextSecondary)
+        .fontSize(14)
+        .fontColor(this.cSub())
         .textAlign(TextAlign.Center)
         .padding({ left: AppSpacing.XXLarge, right: AppSpacing.XXLarge })
 
       Text('支持扫描 PiuLink 邀请二维码，或手动输入局域网 IP / 连接密码')
-        .fontSize(AppSizes.FontCaption)
-        .fontColor(AppColors.TextTertiary)
+        .fontSize(12.5)
+        .fontColor(this.cMute())
         .textAlign(TextAlign.Center)
-        .margin({ top: AppSpacing.Small })
+        .margin({ top: 6 })
         .padding({ left: AppSpacing.Large, right: AppSpacing.Large })
 
       // 快速操作按钮
-      Row() {
+      Row({ space: 12 }) {
         Button({ type: ButtonType.Normal }) {
-          Row() {
+          Row({ space: 8 }) {
             Image($r('app.media.ic_refresh'))
-              .width(20)
-              .height(20)
-              .fillColor(AppColors.TextOnPrimary)
-              .margin({ right: 8 })
+              .width(18)
+              .height(18)
+              .fillColor('#FFFFFF')
             Text('刷新')
-              .fontSize(AppSizes.FontBody)
+              .fontSize(14.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor(AppColors.TextOnPrimary)
+              .fontColor('#FFFFFF')
           }
         }
-        .height(46)
-        .padding({ left: AppSpacing.XLarge, right: AppSpacing.XLarge })
-        .borderRadius(AppSizes.RadiusLarge)
-        .backgroundColor(AppColors.Primary)
+        .height(44)
+        .padding({ left: 22, right: 22 })
+        .borderRadius(12)
+        .backgroundColor('#3261E7')
         .enabled(!this.isScanning)
         .onClick(() => this.refreshKnownHosts())
 
         Button({ type: ButtonType.Normal }) {
-          Row() {
+          Row({ space: 8 }) {
             Image($r('app.media.ic_add'))
-              .width(20)
-              .height(20)
-              .fillColor(AppColors.Primary)
-              .margin({ right: 8 })
+              .width(18)
+              .height(18)
+              .fillColor(this.cBlue())
             Text('新连接')
-              .fontSize(AppSizes.FontBody)
+              .fontSize(14.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor(AppColors.Primary)
+              .fontColor(this.cBlue())
           }
         }
-        .height(46)
-        .padding({ left: AppSpacing.XLarge, right: AppSpacing.XLarge })
-        .borderRadius(AppSizes.RadiusLarge)
-        .backgroundColor(Color.Transparent)
-        .borderWidth(1.5)
-        .borderColor(AppColors.Primary)
-        .margin({ left: AppSpacing.Medium })
+        .height(44)
+        .padding({ left: 22, right: 22 })
+        .borderRadius(12)
+        .backgroundColor(this.cPaper())
+        .borderWidth(1)
+        .borderColor(this.cLine())
         .onClick(() => AppNav.push('AddPcPageV2'))
       }
       .margin({ top: AppSpacing.XXLarge })
@@ -821,68 +848,79 @@ struct PcListPageV2 {
   @SuppressWarnings({ rules: [SuppressWarningsType.COMPATIBILITY] })
   @Builder
   BottomBar() {
-    Row() {
+    Row({ space: 10 }) {
       // 刷新按钮 - 重新轮询已知主机状态
-      Button({ type: ButtonType.Circle }) {
+      Button({ type: ButtonType.Normal }) {
         if (this.isScanning) {
           LoadingProgress()
-            .width(22)
-            .height(22)
-            .color(AppColors.TextSecondary)
+            .width(20)
+            .height(20)
+            .color(this.cSub())
         } else {
           Image($r('app.media.ic_refresh'))
-            .width(22)
-            .height(22)
-            .fillColor(AppColors.TextSecondary)
+            .width(20)
+            .height(20)
+            .fillColor(this.cSub())
         }
       }
-      .width(44)
-      .height(44)
-      .backgroundColor(0x1A000000)  // 与 SaveButton 保持一致的半透明背景
+      .width(46)
+      .height(46)
+      .borderRadius(13)
+      .backgroundColor(this.cSoft())
+      .border({ width: 1, color: this.cLine() })
       .enabled(!this.isScanning)
       .onClick(() => this.refreshKnownHosts())
 
-      // 添加按钮 - 突出显示的中央大按钮
-      Button({ type: ButtonType.Circle }) {
-        Image($r('app.media.ic_add'))
-          .width(28)
-          .height(28)
-          .fillColor(Color.White)
+      // 主操作按钮 - V6.6 .mbottom primary button
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 8 }) {
+          Image($r('app.media.ic_add'))
+            .width(20)
+            .height(20)
+            .fillColor('#FFFFFF')
+          Text('新建连接')
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+        }
+        .justifyContent(FlexAlign.Center)
       }
-      .width(56)
-      .height(56)
-      .backgroundColor(AppColors.Primary)
-      .shadow({
-        radius: 12,
-        color: AppColors.PrimaryGlow,
+      .layoutWeight(1)
+      .height(46)
+      .borderRadius(13)
+      .backgroundColor('#3261E7')
+      .shadow(this.isDarkMode ? undefined : {
+        radius: 8,
+        color: '#221B45B5',
         offsetX: 0,
-        offsetY: 4
+        offsetY: 2
       })
-      .margin({ left: AppSpacing.XLarge, right: AppSpacing.XLarge })
       .onClick(() => AppNav.push('AddPcPageV2'))
 
       // 下载壁纸到相册 - 使用 SaveButton 安全控件
       // 注意：SaveButton 作为安全控件，背景色透明度有最低限制 (α >= 0x1A)
       SaveButton({
         icon: SaveIconStyle.FULL_FILLED,
-        buttonType: ButtonType.Circle
+        buttonType: ButtonType.Normal
       })
-        .width(44)
-        .height(44)
-        .iconSize(22)
-        .iconColor(AppColors.TextSecondary)
-        .backgroundColor(0x1A000000)  // 最低透明度的黑色背景
+        .width(46)
+        .height(46)
+        .borderRadius(13)
+        .iconSize(20)
+        .iconColor(this.cSub())
+        .backgroundColor(this.isDarkMode ? 0xFF222C3E : 0xFFF1F4F9)
         .onClick(this.handleSaveWallpaperClick)
     }
     .width('100%')
-    .justifyContent(FlexAlign.Center)
     .alignItems(VerticalAlign.Center)
     .padding({
-      left: AppSpacing.Large,
-      right: AppSpacing.Large,
-      top: AppSpacing.Small,
-      bottom: AppSpacing.Medium
+      left: 19,
+      right: 19,
+      top: 12,
+      bottom: 14
     })
+    .backgroundColor(this.cPaper())
+    .border({ width: { top: 1 }, color: this.cLine() })
   }
 
   // 刷新壁纸（获取新的随机图片）- 由摇一摇触发
@@ -1175,10 +1213,11 @@ struct PcListPageV2 {
         selectedValue: selectedValue,
         onSelect: async (opt: OptionItem) => {
           const targetId = opt.value as string;
+          const targetDisplay = displays.find((d: CompanionDisplayInfo) => d.deviceId === targetId);
           try {
             const payload: SelectDisplayPayload = {
               deviceId: targetId,
-              exclusive: false,
+              exclusive: targetDisplay ? targetDisplay.isVirtual : false,
               requestId: StringUtil.generateUUID()
             };
             const res = await HostCompanionService.selectDisplay(
@@ -1347,30 +1386,31 @@ struct PcListPageV2 {
       Column()
         .width('100%')
         .height('100%')
-        .backgroundColor('#80000000')
+        .backgroundColor(this.cVeil())
         .onClick(() => {
           this.showRemarkDialog = false;
         })
 
       Column({ space: 14 }) {
         Text('修改设备备注')
-          .fontSize(AppSizes.FontTitle)
+          .fontSize(18)
           .fontWeight(FontWeight.Bold)
-          .fontColor(AppColors.TextPrimary)
+          .fontColor(this.cText())
           .width('100%')
 
         Text(`原主机名：${this.remarkTargetName}（留空则恢复默认名称）`)
-          .fontSize(AppSizes.FontCaption)
-          .fontColor(AppColors.TextSecondary)
+          .fontSize(12.5)
+          .fontColor(this.cSub())
           .width('100%')
 
         TextInput({ placeholder: '输入自定义备注名称', text: this.remarkInput })
           .maxLength(40)
           .height(44)
-          .backgroundColor(AppColors.Background)
-          .borderRadius(AppSizes.RadiusLarge)
-          .border({ width: 1, color: AppColors.CardBorder })
-          .fontColor(AppColors.TextPrimary)
+          .backgroundColor(this.cSoft())
+          .borderRadius(10)
+          .border({ width: 1, color: this.cLine() })
+          .fontColor(this.cText())
+          .placeholderColor(this.cMute())
           .onChange((value: string) => {
             this.remarkInput = value;
           })
@@ -1382,9 +1422,9 @@ struct PcListPageV2 {
           Button('取消')
             .layoutWeight(1)
             .height(42)
-            .borderRadius(AppSizes.RadiusLarge)
-            .backgroundColor(AppColors.Surface)
-            .fontColor(AppColors.TextSecondary)
+            .borderRadius(10)
+            .backgroundColor(this.cSoft())
+            .fontColor(this.cSub())
             .onClick(() => {
               this.showRemarkDialog = false;
             })
@@ -1392,9 +1432,9 @@ struct PcListPageV2 {
           Button('保存')
             .layoutWeight(1)
             .height(42)
-            .borderRadius(AppSizes.RadiusLarge)
-            .backgroundColor(AppColors.Primary)
-            .fontColor(AppColors.TextOnPrimary)
+            .borderRadius(10)
+            .backgroundColor('#3261E7')
+            .fontColor('#FFFFFF')
             .onClick(() => {
               this.saveRemark();
             })
@@ -1403,10 +1443,10 @@ struct PcListPageV2 {
       }
       .width('86%')
       .constraintSize({ maxWidth: 420 })
-      .padding(AppSpacing.XLarge)
-      .borderRadius(AppSizes.RadiusXLarge)
-      .backgroundColor(AppColors.CardBackground)
-      .border({ width: 1, color: AppColors.CardBorder })
+      .padding(22)
+      .borderRadius(21)
+      .backgroundColor(this.cPaper())
+      .border({ width: 1, color: this.cLine() })
     }
     .width('100%')
     .height('100%')
@@ -1418,7 +1458,7 @@ struct PcListPageV2 {
       Column()
         .width('100%')
         .height('100%')
-        .backgroundColor('#80000000')
+        .backgroundColor(this.cVeil())
         .onClick(() => {
           if (!this.autoUnlockBusy) {
             this.showAutoUnlockDialog = false;
@@ -1427,26 +1467,27 @@ struct PcListPageV2 {
 
       Column({ space: 12 }) {
         Text('锁屏自动解锁配置')
-          .fontSize(AppSizes.FontTitle)
+          .fontSize(18)
           .fontWeight(FontWeight.Bold)
-          .fontColor(AppColors.TextPrimary)
+          .fontColor(this.cText())
           .width('100%')
 
         Text(this.autoUnlockTarget
           ? `目标电脑：${this.getComputerRemark(this.autoUnlockTarget.uuid, this.remarkVersion) || this.autoUnlockTarget.name}`
           : '')
-          .fontSize(AppSizes.FontCaption)
-          .fontColor(AppColors.TextSecondary)
+          .fontSize(12.5)
+          .fontColor(this.cSub())
           .width('100%')
 
         TextInput({ placeholder: '锁屏 PIN / 密码（留空保存将清除凭据）', text: this.autoUnlockCredential })
           .type(InputType.Password)
           .maxLength(128)
           .height(44)
-          .backgroundColor(AppColors.Background)
-          .borderRadius(AppSizes.RadiusLarge)
-          .border({ width: 1, color: AppColors.CardBorder })
-          .fontColor(AppColors.TextPrimary)
+          .backgroundColor(this.cSoft())
+          .borderRadius(10)
+          .border({ width: 1, color: this.cLine() })
+          .fontColor(this.cText())
+          .placeholderColor(this.cMute())
           .onChange((value: string) => {
             this.autoUnlockCredential = value;
           })
@@ -1454,10 +1495,9 @@ struct PcListPageV2 {
         Button('立即解锁')
           .width('100%')
           .height(42)
-          .borderRadius(AppSizes.RadiusLarge)
-          .backgroundColor(AppColors.Surface)
-          .fontColor(AppColors.Primary)
-          .border({ width: 1, color: AppColors.Primary })
+          .borderRadius(10)
+          .backgroundColor(this.cTint())
+          .fontColor(this.cBlue())
           .enabled(!this.autoUnlockBusy && (this.autoUnlockHasSaved || this.autoUnlockCredential.length > 0))
           .onClick(() => {
             this.triggerAutoUnlockNow();
@@ -1467,9 +1507,9 @@ struct PcListPageV2 {
           Button('取消')
             .layoutWeight(1)
             .height(42)
-            .borderRadius(AppSizes.RadiusLarge)
-            .backgroundColor(AppColors.Surface)
-            .fontColor(AppColors.TextSecondary)
+            .borderRadius(10)
+            .backgroundColor(this.cSoft())
+            .fontColor(this.cSub())
             .enabled(!this.autoUnlockBusy)
             .onClick(() => {
               this.showAutoUnlockDialog = false;
@@ -1478,9 +1518,9 @@ struct PcListPageV2 {
           Button(this.autoUnlockCredential.length > 0 ? '保存凭据' : '清除凭据')
             .layoutWeight(1)
             .height(42)
-            .borderRadius(AppSizes.RadiusLarge)
-            .backgroundColor(AppColors.Primary)
-            .fontColor(AppColors.TextOnPrimary)
+            .borderRadius(10)
+            .backgroundColor('#3261E7')
+            .fontColor('#FFFFFF')
             .enabled(!this.autoUnlockBusy)
             .onClick(() => {
               this.saveAutoUnlockCredential();
@@ -1490,10 +1530,10 @@ struct PcListPageV2 {
       }
       .width('88%')
       .constraintSize({ maxWidth: 420 })
-      .padding(AppSpacing.XLarge)
-      .borderRadius(AppSizes.RadiusXLarge)
-      .backgroundColor(AppColors.CardBackground)
-      .border({ width: 1, color: AppColors.CardBorder })
+      .padding(22)
+      .borderRadius(21)
+      .backgroundColor(this.cPaper())
+      .border({ width: 1, color: this.cLine() })
     }
     .width('100%')
     .height('100%')
