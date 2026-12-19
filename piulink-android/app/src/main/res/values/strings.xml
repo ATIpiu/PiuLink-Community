@@ -74,6 +74,8 @@
     <string name="pair_pairing_help">On the PC, open PiuLink, choose Manage access on the home page and expand the four-digit pairing section. Enter this code and select Pair. For standalone Sunshine, use its pairing page.</string>
     <string name="pair_incorrect_pin">Incorrect PIN</string>
     <string name="pair_fail">Pairing failed</string>
+    <string name="pair_cert_rejected">Host rejected this device certificate. Please pair again.</string>
+    <string name="pair_cert_rejected_repairing">Host rejected this device certificate. Re-pairing…</string>
     <string name="pair_already_in_progress">Pairing already in progress</string>
 
     <!-- WOL messages -->

@@ -1230,6 +1230,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             com.limelight.nvstream.http.NvApp target = null;
             String errorText = null;
             boolean choosePublishedApp = false;
+            boolean certRejected = false;
             try {
                 if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
                 com.limelight.nvstream.http.ComputerDetails.AddressTuple endpoint =
@@ -1302,14 +1303,20 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             } catch (Exception e) {
                 if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
                 LimeLog.warning("launchDesktopDirectly failed: " + e.getMessage());
-                errorText = e.getLocalizedMessage() != null && !e.getLocalizedMessage().isEmpty()
-                        ? e.getLocalizedMessage()
-                        : getString(R.string.pc_desktop_unavailable);
+                if (com.limelight.nvstream.http.NvHTTP.isClientCertRejected(e)) {
+                    certRejected = true;
+                    errorText = getString(R.string.pair_cert_rejected);
+                } else {
+                    errorText = e.getLocalizedMessage() != null && !e.getLocalizedMessage().isEmpty()
+                            ? e.getLocalizedMessage()
+                            : getString(R.string.pc_desktop_unavailable);
+                }
             }
             if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
             final com.limelight.nvstream.http.NvApp launchTarget = target;
             final String failure = errorText;
             final boolean showLibrary = choosePublishedApp;
+            final boolean repairNeeded = certRejected;
             runOnUiThread(() -> {
                 if (directLaunchGeneration != launchGeneration || directLaunchRequest != currentThread) return;
                 directLaunchRequest = null;
@@ -1318,6 +1325,11 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                     matteHome.setConnectingState(false, "", computer.uuid);
                 }
                 if (!inForeground || isFinishing() || isDestroyed()) return;
+                if (repairNeeded) {
+                    Toast.makeText(PcView.this, R.string.pair_cert_rejected_repairing, Toast.LENGTH_LONG).show();
+                    doPair(computer);
+                    return;
+                }
                 if (showLibrary) {
                     Toast.makeText(PcView.this, R.string.pc_choose_desktop, Toast.LENGTH_LONG).show();
                     doAppList(computer, false, false);

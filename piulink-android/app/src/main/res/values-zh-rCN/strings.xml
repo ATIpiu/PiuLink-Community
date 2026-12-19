@@ -115,6 +115,8 @@
     <string name="pair_pairing_msg"> 请在目标电脑上输入以下PIN码： </string>
     <string name="pair_incorrect_pin"> PIN码错误 </string>
     <string name="pair_fail"> 配对失败 </string>
+    <string name="pair_cert_rejected">主机未信任当前设备证书，请重新配对</string>
+    <string name="pair_cert_rejected_repairing">主机未信任当前设备证书，正在重新配对…</string>
     <string name="pair_already_in_progress"> 配对中，请稍候 </string>
     <!-- WOL messages -->
     <string name="wol_pc_online"> 电脑在线中 </string>

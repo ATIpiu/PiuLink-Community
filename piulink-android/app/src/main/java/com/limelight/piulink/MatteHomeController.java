@@ -59,8 +59,8 @@ public final class MatteHomeController {
     private static final String PREF_TRANSPARENT = "matte_transparent";
     private static final String PREF_REDUCED_MOTION = "matte_reduced_motion";
     private static final String PREF_DISPLAY_THEME = "display_theme";
-    private static final int BG_COLOR_LIGHT = 0xFFE2ECEE;
-    private static final int BG_COLOR_DARK = 0xFF0E151B;
+    private static final int BG_COLOR_LIGHT = 0xFFF5F7FB;
+    private static final int BG_COLOR_DARK = 0xFF0E1420;
 
     public interface Callbacks {
         ComputerDetails findComputer(String uuid);
@@ -616,9 +616,13 @@ public final class MatteHomeController {
                             }
                         } catch (Exception e) {
                             LimeLog.warning("MatteHomeController.loadApps failed: " + e.getMessage());
-                            error = e.getLocalizedMessage() != null && !e.getLocalizedMessage().isEmpty()
-                                    ? e.getLocalizedMessage()
-                                    : e.getClass().getSimpleName();
+                            if (NvHTTP.isClientCertRejected(e)) {
+                                error = activity.getString(R.string.pair_cert_rejected);
+                            } else {
+                                error = e.getLocalizedMessage() != null && !e.getLocalizedMessage().isEmpty()
+                                        ? e.getLocalizedMessage()
+                                        : e.getClass().getSimpleName();
+                            }
                         }
                         try {
                             res.put("items", items);

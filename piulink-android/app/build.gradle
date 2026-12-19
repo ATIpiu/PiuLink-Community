@@ -124,7 +124,8 @@ android {
 
     buildTypes {
         debug {
-            applicationIdSuffix ".debug"
+            // Keep the same applicationId as release so debug and release builds
+            // cannot coexist on the same device with separate client certificates.
             resValue "string", "app_label", "PiuLink"
             resValue "string", "app_label_root", "PiuLink (Root)"
 

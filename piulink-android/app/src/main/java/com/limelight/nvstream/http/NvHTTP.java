@@ -863,4 +863,23 @@ public class NvHTTP {
             LimeLog.warning("triggerAutoUnlock failed: " + e.getClass().getSimpleName());
         }
     }
+
+    /**
+     * Returns true when the TLS failure indicates the Host rejected our client certificate
+     * (e.g., Host pairing state was reset or another build's certificate replaced it).
+     */
+    public static boolean isClientCertRejected(Throwable error) {
+        for (Throwable cur = error; cur != null; cur = cur.getCause()) {
+            String msg = cur.getMessage();
+            if (msg != null && (msg.contains("TLSV1_ALERT_UNKNOWN_CA")
+                    || msg.contains("TLSV1_ALERT_BAD_CERTIFICATE")
+                    || msg.contains("BAD_CERTIFICATE"))) {
+                return true;
+            }
+            if (cur instanceof SSLHandshakeException && msg != null && msg.contains("certificate")) {
+                return true;
+            }
+        }
+        return false;
+    }
 }
