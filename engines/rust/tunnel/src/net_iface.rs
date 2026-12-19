@@ -53,6 +53,8 @@ pub(crate) fn physical(name: &str) -> bool {
         return false;
     }
     if name.contains("vpn")
+        || name.contains("bluetooth")
+        || name.contains("蓝牙")
         || name.starts_with("local area connection*")
         || name.starts_with("本地连接*")
     {
@@ -65,6 +67,10 @@ pub(crate) fn physical(name: &str) -> bool {
             "hamachi",
             "nordlynx",
             "mullvad",
+            "easytier",
+            "oray",
+            "pgy",
+            "sangfor",
             "tun",
             "tap",
             "utun",
@@ -104,6 +110,39 @@ pub(crate) fn physical(name: &str) -> bool {
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
+}
+
+#[cfg(any(windows, test))]
+fn windows_description_is_virtual(desc: &str) -> bool {
+    let desc = desc.to_ascii_lowercase();
+    [
+        "wintun",
+        "tap-windows",
+        "tap-win",
+        "openvpn",
+        "wireguard",
+        "zerotier",
+        "tailscale",
+        "radmin",
+        "hamachi",
+        "virtual",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+        "wi-fi direct",
+        "bluetooth",
+        "npcap",
+        "loopback",
+        "vpn",
+        "sangfor",
+        "oray",
+        "easytier",
+        "anyconnect",
+        "fortinet",
+        "tunnel",
+    ]
+    .iter()
+    .any(|kw| desc.contains(kw))
 }
 
 pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
@@ -358,12 +397,12 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
         return WindowsPhysicalAddresses { ipv4: Vec::new(), ipv6: Vec::new() };
     };
 
-    let mut primary_v4 = Vec::new();
-    let mut secondary_v4 = Vec::new();
+    let mut primary_v4: Vec<(u32, String, Ipv4Addr, u32)> = Vec::new();
+    let mut secondary_v4: Vec<(u32, String, Ipv4Addr, u32)> = Vec::new();
     let mut seen_v4 = HashSet::new();
 
-    let mut primary_v6 = Vec::new();
-    let mut secondary_v6 = Vec::new();
+    let mut primary_v6: Vec<(u32, String, Ipv6Addr, u32)> = Vec::new();
+    let mut secondary_v6: Vec<(u32, String, Ipv6Addr, u32)> = Vec::new();
     let mut seen_v6 = HashSet::new();
 
     let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
@@ -375,10 +414,16 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
             && entry.IfType != IF_TYPE_TUNNEL
         {
             let name = unsafe { decode_wide_cstr(entry.FriendlyName) };
-            if !name.is_empty() && physical(&name) {
-                let is_wsl = name.to_ascii_lowercase().starts_with("vethernet (wsl");
+            let desc = unsafe { decode_wide_cstr(entry.Description) };
+            let is_wsl = name.to_ascii_lowercase().starts_with("vethernet (wsl");
+            if !name.is_empty()
+                && physical(&name)
+                && (is_wsl || !windows_description_is_virtual(&desc))
+            {
                 let has_gateway = !entry.FirstGatewayAddress.is_null();
                 let is_secondary = is_wsl || !has_gateway;
+                let v4_metric = entry.Ipv4Metric;
+                let v6_metric = entry.Ipv6Metric;
                 let v4_if_index = unsafe { entry.Anonymous1.Anonymous.IfIndex };
                 let v6_if_index = entry.Ipv6IfIndex;
                 let mut unicast = entry.FirstUnicastAddress;
@@ -396,9 +441,9 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
                                 Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
                             if usable(IpAddr::V4(ip)) && seen_v4.insert((name.clone(), ip)) {
                                 if is_secondary {
-                                    secondary_v4.push((name.clone(), ip, v4_if_index));
+                                    secondary_v4.push((v4_metric, name.clone(), ip, v4_if_index));
                                 } else {
-                                    primary_v4.push((name.clone(), ip, v4_if_index));
+                                    primary_v4.push((v4_metric, name.clone(), ip, v4_if_index));
                                 }
                             }
                         } else if family == AF_INET6
@@ -409,9 +454,9 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
                             let ip = Ipv6Addr::from(unsafe { sin6.sin6_addr.u.Byte });
                             if usable(IpAddr::V6(ip)) && seen_v6.insert((name.clone(), ip)) {
                                 if is_secondary {
-                                    secondary_v6.push((name.clone(), ip, v6_if_index));
+                                    secondary_v6.push((v6_metric, name.clone(), ip, v6_if_index));
                                 } else {
-                                    primary_v6.push((name.clone(), ip, v6_if_index));
+                                    primary_v6.push((v6_metric, name.clone(), ip, v6_if_index));
                                 }
                             }
                         }
@@ -423,14 +468,16 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
         adapter = entry.Next;
     }
 
+    primary_v4.sort_by_key(|(metric, _, _, _)| *metric);
+    secondary_v4.sort_by_key(|(metric, _, _, _)| *metric);
     primary_v4.extend(secondary_v4);
-    primary_v6.sort_by_key(|(_, ip, _)| u8::from(!is_global_ipv6(*ip)));
-    secondary_v6.sort_by_key(|(_, ip, _)| u8::from(!is_global_ipv6(*ip)));
+    primary_v6.sort_by_key(|(metric, _, ip, _)| (u8::from(!is_global_ipv6(*ip)), *metric));
+    secondary_v6.sort_by_key(|(metric, _, ip, _)| (u8::from(!is_global_ipv6(*ip)), *metric));
     primary_v6.extend(secondary_v6);
 
     WindowsPhysicalAddresses {
-        ipv4: primary_v4,
-        ipv6: primary_v6,
+        ipv4: primary_v4.into_iter().map(|(_, n, ip, idx)| (n, ip, idx)).collect(),
+        ipv6: primary_v6.into_iter().map(|(_, n, ip, idx)| (n, ip, idx)).collect(),
     }
 }
 
@@ -1253,11 +1300,37 @@ mod dns_request_tests {
             "Mullvad",
             "Tailscale",
             "ZeroTier One",
+            "蓝牙网络连接",
+            "Bluetooth Network Connection",
+            "EasyTier",
         ] {
             assert!(!physical(excluded), "{excluded} should be excluded");
         }
         for allowed in ["WLAN", "Wi-Fi", "以太网", "Ethernet", "Ethernet 2"] {
             assert!(physical(allowed), "{allowed} should be allowed");
+        }
+        for virtual_desc in [
+            "Wintun Userspace Tunnel",
+            "TAP-Windows Adapter V9",
+            "Microsoft Wi-Fi Direct Virtual Adapter",
+            "Hyper-V Virtual Ethernet Adapter",
+            "Radmin VPN",
+            "Bluetooth Device (Personal Area Network)",
+        ] {
+            assert!(
+                windows_description_is_virtual(virtual_desc),
+                "{virtual_desc} should be flagged virtual"
+            );
+        }
+        for real_desc in [
+            "Intel(R) Wi-Fi 6E AX211 160MHz",
+            "Realtek PCIe 2.5GbE Family Controller",
+            "Killer E3100G 2.5 Gigabit Ethernet Controller",
+        ] {
+            assert!(
+                !windows_description_is_virtual(real_desc),
+                "{real_desc} should be allowed"
+            );
         }
     }
 
