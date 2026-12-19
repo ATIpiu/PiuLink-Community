@@ -136,8 +136,13 @@ try {
             'sites/downloads/src/catalog.js',
             'sites/downloads/src/device.js',
             'sites/downloads/src/Experience.jsx',
+            'sites/downloads/src/Icons.jsx',
             'sites/downloads/src/mirrors.jsx',
             'sites/downloads/src/release-integrity.json',
+            'updates/channels.json',
+            'tools/sync-public-surfaces.py',
+            'tools/Publish-PublicSurfaces.ps1',
+            'docs/user-guide/troubleshooting.md',
             'README.md'
         )
         & git add -- @stagedPaths
