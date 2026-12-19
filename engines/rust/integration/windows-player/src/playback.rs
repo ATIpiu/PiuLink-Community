@@ -26,7 +26,9 @@ const IDR_DEBOUNCE: Duration = Duration::from_millis(120);
 const PENDING_FRAME_TIMEOUT: Duration = Duration::from_millis(120);
 const RATE_SAMPLE: Duration = Duration::from_secs(1);
 const HDR_STATUS: u16 = 0x010e;
-const DECODE_QUEUE_CAPACITY: usize = 2;
+// Hold short P2P network bursts (3-6 frames arriving together) without dropping
+// an interframe and triggering a full 1s GOP stall waiting for the next IDR.
+const DECODE_QUEUE_CAPACITY: usize = 8;
 const NO_DECODED_FRAME_MS: u64 = u64::MAX;
 
 #[derive(Clone, Copy)]
@@ -742,7 +744,9 @@ fn enqueue_decode_unit(
     stopped: &AtomicBool,
     local_stop: &AtomicBool,
 ) -> EnqueueDecode {
-    let retry_limit = if unit.keyframe { 20 } else { 0 };
+    // Give interframes a brief 5 ms grace window when the queue is full so a
+    // 1 ms hardware decoder can drain a slot before we discard the entire GOP.
+    let retry_limit = if unit.keyframe { 20 } else { 5 };
     for attempt in 0..=retry_limit {
         match decode_tx.try_send(unit) {
             Ok(()) => return EnqueueDecode::Queued,
