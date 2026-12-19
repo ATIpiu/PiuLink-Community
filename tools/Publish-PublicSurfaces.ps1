@@ -84,6 +84,11 @@ chmod 644 "`$rel/piulink/index.html"
 ln -sfn "`$rel" /var/www/atipiu-blog/current_tmp
 mv -Tf /var/www/atipiu-blog/current_tmp /var/www/atipiu-blog/current
 rm -f "$remoteTgz"
+cur_real=`$(readlink -f /var/www/atipiu-blog/current)
+ls -1dt /var/www/atipiu-blog/releases/piulink-* 2>/dev/null | tail -n +5 | while IFS= read -r old_rel; do
+  [ "`$old_rel" = "`$cur_real" ] && continue
+  rm -rf "`$old_rel"
+done
 readlink /var/www/atipiu-blog/current
 "@
         & ssh $HostName ($remoteScript -replace "`r", '')
@@ -140,6 +145,8 @@ try {
             'sites/downloads/src/mirrors.jsx',
             'sites/downloads/src/release-integrity.json',
             'updates/channels.json',
+            'updates/channels.json.sig',
+            'updates/maps',
             'tools/sync-public-surfaces.py',
             'tools/Publish-PublicSurfaces.ps1',
             'docs/user-guide/troubleshooting.md',
