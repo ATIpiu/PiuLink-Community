@@ -300,6 +300,7 @@ pub struct EncoderOptions {
     pub amf: AmfOptions,
     pub qsv_preset: Option<&'static str>,
     pub qsv_cavlc: Option<bool>,
+    pub qsv_low_power: Option<bool>,
     pub software_av1_preset: Option<&'static str>,
 }
 
@@ -396,6 +397,7 @@ impl EncoderOptions {
                 Some("auto") => Some(false),
                 _ => entropy("qsv_coder"),
             },
+            qsv_low_power: optional_bool(config, "qsv_low_power"),
             software_av1_preset: software_av1
                 .then(|| svtav1_preset(option(config, "sw_preset").as_deref())),
         }

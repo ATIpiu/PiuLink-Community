@@ -201,7 +201,9 @@ impl Backend {
             Self::QuickSync => {
                 command.args([
                     "-preset",
-                    options.qsv_preset.unwrap_or("medium"),
+                    options.qsv_preset.unwrap_or("veryfast"),
+                    "-low_power",
+                    if options.qsv_low_power.unwrap_or(true) { "1" } else { "0" },
                     "-async_depth",
                     "1",
                     "-forced_idr",
@@ -1038,10 +1040,18 @@ mod option_tests {
         assert!(has(&amf_av1, "-bf", "0"));
 
         let qsv = args(Backend::QuickSync, Codec::Avc);
-        assert!(has(&qsv, "-preset", "faster") && has(&qsv, "-cavlc", "1"));
+        assert!(has(&qsv, "-preset", "faster") && has(&qsv, "-cavlc", "1") && has(&qsv, "-low_power", "1"));
         assert!(!qsv.iter().any(|arg| arg == "-quality"));
         let qsv_hevc = args(Backend::QuickSync, Codec::Hevc);
         assert!(!qsv_hevc.iter().any(|arg| arg == "-cavlc"));
+        assert!(has(&qsv_hevc, "-low_power", "1"));
+
+        let qsv_defaults = VideoSettings::read("").encoder_options;
+        let mut qsv_def_cmd = Command::new("ffmpeg");
+        assert!(Backend::QuickSync.configure(&mut qsv_def_cmd, Codec::Hevc, 1920, 1080, 3000, 60, 0, qsv_defaults));
+        let qsv_def_args: Vec<_> = qsv_def_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(has(&qsv_def_args, "-preset", "veryfast"));
+        assert!(has(&qsv_def_args, "-low_power", "1"));
     }
 
     #[test]

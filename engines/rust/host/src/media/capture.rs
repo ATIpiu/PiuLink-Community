@@ -528,11 +528,7 @@ impl Capture {
         let color = source.color(m);
         let metadata = color.codec();
         let range = if color.full_range { "pc" } else { "tv" };
-        let matrix = if metadata.swscale == 1 {
-            "bt709"
-        } else {
-            "smpte170m"
-        };
+        let matrix = swscale_color_matrix(metadata.swscale);
         let mut command = Command::new(crate::codec::ffmpeg_for_backend(executable, m.encoder));
         command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
         if let EncoderInput::Hardware(vendor) = input {
@@ -558,13 +554,10 @@ impl Capture {
             vendor.upload(&mut command);
         } else if matches!(source, DesktopSource::Gdi { .. }) {
             let pix_fmt = crate::codec::pixel_format(m.main10, m.chroma444);
-            let filter = format!(
-                "scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range={range}:out_color_matrix={matrix},format={pix_fmt},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
-                w=m.width, h=m.height
-            );
+            let filter = gdi_filter_chain(m.width, m.height, range, matrix, pix_fmt);
             command.args(["-vf", &filter, "-pix_fmt", pix_fmt]);
         } else if m.encoder == Backend::Software && m.codec == Codec::Av1 {
-            let format = if m.main10 { "yuv420p10le" } else { "yuv420p" };
+            let format = crate::codec::pixel_format(m.main10, m.chroma444);
             command.args(["-pix_fmt", format]);
         }
         command.args([
@@ -727,7 +720,12 @@ impl Refresh {
     }
     pub(super) fn client_request(&mut self, mode: Mode, active: &mut Capture) {
         if !matches!(active.source, DesktopSource::Native { .. }) {
-            self.request(mode, active);
+            // Non-native FFmpeg encoders already emit a natural IDR every 1s (-g <fps>).
+            // Avoid respawning the capture+encoder process pair more than once per 5s
+            // so transient packet loss or handoff jitter cannot trigger a respawn loop.
+            if self.can_request_process_restart() {
+                self.request(mode, active);
+            }
         } else if self.can_request() {
             if let Some(pipe) = active.child.stdin_mut() {
                 self.request_native_idr(pipe);
@@ -753,6 +751,15 @@ impl Refresh {
         self.pending.is_none()
             && self.attempted.is_none_or(|t| t.elapsed() >= Duration::from_millis(300))
     }
+    pub(super) fn can_request_process_restart(&self) -> bool {
+        self.pending.is_none()
+            && self.attempted.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+    }
+    pub(super) fn install_pending(&mut self, next: Capture) {
+        next.frames.set_retain_keyframe(!next.native_rate());
+        self.pending = Some(next);
+    }
+
     pub(super) fn request(&mut self, mode: Mode, active: &Capture) {
         if !self.can_request() {
             return;
@@ -769,7 +776,7 @@ impl Refresh {
             Ok(mut next) => {
                 next.output_id = active.output_id.clone();
                 next.hdr = active.hdr;
-                self.pending = Some(next);
+                self.install_pending(next);
             }
             Err(err) => eprintln!("Starting keyframe encoder: {err}"),
         }
@@ -781,18 +788,72 @@ impl Refresh {
         };
         match next.frames.try_recv() {
             Ok(au) if au.key => {
+                next.frames.set_retain_keyframe(false);
                 next.first = Some(au);
                 std::mem::swap(active, next);
             }
-            Ok(_) | Err(mpsc::TryRecvError::Empty)
+            Ok(_) | Err(mpsc::TryRecvError::Empty) => {
+                if next.native_rate() {
+                    if next.frames.take_keyframe_request() {
+                        if let Some(pipe) = next.child.stdin_mut() {
+                            let _ = writeln!(pipe, "idr");
+                        }
+                    }
+                } else if let Some(au) = next.frames.take_retained_keyframe() {
+                    next.frames.set_retain_keyframe(false);
+                    next.first = Some(au);
+                    std::mem::swap(active, next);
+                    self.pending.take();
+                    return;
+                }
                 if self
                     .attempted
-                    .is_some_and(|t| t.elapsed() < CAPTURE_START_TIMEOUT) =>
-            {
-                return
+                    .is_some_and(|t| t.elapsed() < CAPTURE_START_TIMEOUT)
+                {
+                    return;
+                }
             }
-            _ => {}
+            Err(mpsc::TryRecvError::Disconnected) => {}
         }
         self.pending.take();
+    }
+}
+
+fn swscale_color_matrix(swscale: u8) -> &'static str {
+    match swscale {
+        9 => "bt2020nc",
+        1 => "bt709",
+        _ => "smpte170m",
+    }
+}
+
+fn gdi_filter_chain(
+    width: u32,
+    height: u32,
+    range: &str,
+    matrix: &str,
+    pix_fmt: &str,
+) -> String {
+    format!(
+        "scale={width}:{height}:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range={range}:out_color_matrix={matrix},format={pix_fmt},pad={width}:{height}:trunc((ow-iw)/4)*2:trunc((oh-ih)/4)*2,setsar=1",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swscale_matrix_maps_bt2020_bt709_and_bt601() {
+        assert_eq!(swscale_color_matrix(9), "bt2020nc");
+        assert_eq!(swscale_color_matrix(1), "bt709");
+        assert_eq!(swscale_color_matrix(5), "smpte170m");
+    }
+
+    #[test]
+    fn gdi_filter_chain_uses_even_pad_offsets_and_bt2020_matrix() {
+        let filter = gdi_filter_chain(1920, 1080, "tv", swscale_color_matrix(9), "yuv420p");
+        assert!(filter.contains("out_color_matrix=bt2020nc"));
+        assert!(filter.contains("pad=1920:1080:trunc((ow-iw)/4)*2:trunc((oh-ih)/4)*2"));
     }
 }

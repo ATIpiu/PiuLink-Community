@@ -489,8 +489,11 @@ pub fn stream(
                 if let Some(pipe) = capture.child.stdin_mut() {
                     refresh.recover_native_queue(&capture.frames, pipe);
                 }
-            } else if refresh.can_request() && capture.frames.take_keyframe_request() {
-                refresh.request(mode, capture);
+            } else {
+                // Non-native FFmpeg encoders use a 1-second GOP (-g <fps>), so a
+                // transient capture queue overflow recovers on the next natural IDR
+                // without spawning a duplicate capture + encoder process pair.
+                let _ = capture.frames.take_keyframe_request();
             }
             match capture
                 .first
@@ -578,10 +581,12 @@ pub fn stream(
                                 } else {
                                     refresh.request(mode, capture);
                                 }
-                            } else if !stall_idr_requested
-                                || received_frame.elapsed() >= Duration::from_secs(5)
+                            } else if (!stall_idr_requested
+                                || received_frame.elapsed() >= Duration::from_secs(5))
+                                && refresh.can_request_process_restart()
                             {
                                 refresh.request(mode, capture);
+                                stall_idr_requested = true;
                             }
                         }
                         let timeout = Duration::from_secs(if secure_desktop_active() { 15 } else { 10 });
