@@ -10,7 +10,7 @@ use std::{
     io,
     net::UdpSocket,
     sync::{
-        atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicU8, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -265,7 +265,7 @@ pub fn play(
         });
 
         let session_started = Instant::now();
-        let decode_needs_idr = Arc::new(AtomicBool::new(false));
+        let decode_needs_idr = Arc::new(AtomicU8::new(0));
         let decode_us_total = Arc::new(AtomicU64::new(0));
         let decode_frame_count = Arc::new(AtomicU32::new(0));
         let last_decoded_ms = Arc::new(AtomicU64::new(NO_DECODED_FRAME_MS));
@@ -469,10 +469,12 @@ pub fn play(
                 let mut video_data = [0; 4096];
                 while !worker_stopped.load(Ordering::Acquire) && !local_stop.load(Ordering::Acquire)
                 {
-                    if rx_needs_idr.swap(false, Ordering::AcqRel) {
-                        needs_idr = true;
-                        last_idr = Instant::now();
-                    }
+                    consume_decoder_idr_signal(
+                        &rx_needs_idr,
+                        &mut needs_idr,
+                        &mut last_idr,
+                        Instant::now(),
+                    );
                     let now = Instant::now();
                     let elapsed = now.duration_since(rate_sample);
                     if elapsed >= RATE_SAMPLE {
@@ -749,7 +751,7 @@ enum VideoEvent {
 fn drain_receive_events(
     initial: ReceiveEvent,
     receiver: &mut VideoReceiver,
-    rx_needs_idr: &AtomicBool,
+    rx_needs_idr: &AtomicU8,
     needs_idr: &mut bool,
     last_idr: &mut Instant,
     video_tx: &mpsc::Sender<VideoEvent>,
@@ -760,10 +762,7 @@ fn drain_receive_events(
 ) -> bool {
     let mut next_event = Some(initial);
     while let Some(event) = next_event.take() {
-        if rx_needs_idr.swap(false, Ordering::AcqRel) {
-            *needs_idr = true;
-            *last_idr = Instant::now();
-        }
+        consume_decoder_idr_signal(rx_needs_idr, needs_idr, last_idr, Instant::now());
         let complete = match &event {
             ReceiveEvent::Frame(unit) => Some(unit.number),
             _ => None,
@@ -1077,22 +1076,42 @@ impl DxgiRecoveryState {
     }
 }
 
+const DEC_IDR_NEEDED: u8 = 0b01;
+const DEC_IDR_SENT: u8 = 0b10;
+
 fn request_decoder_keyframe(
-    dec_needs_idr: &AtomicBool,
+    dec_needs_idr: &AtomicU8,
     dec_video_tx: &mpsc::Sender<VideoEvent>,
     last_idr: &mut Option<Instant>,
     now: Instant,
 ) -> bool {
-    dec_needs_idr.store(true, Ordering::Release);
     let allowed = match *last_idr {
         None => true,
         Some(prev) => now.saturating_duration_since(prev) >= IDR_DEBOUNCE,
     };
+    let mut flags = DEC_IDR_NEEDED;
     if allowed {
         *last_idr = Some(now);
         let _ = dec_video_tx.send(VideoEvent::NeedKeyframe);
+        flags |= DEC_IDR_SENT;
     }
+    dec_needs_idr.fetch_or(flags, Ordering::Release);
     allowed
+}
+
+fn consume_decoder_idr_signal(
+    rx_needs_idr: &AtomicU8,
+    needs_idr: &mut bool,
+    last_idr: &mut Instant,
+    now: Instant,
+) {
+    let flags = rx_needs_idr.swap(0, Ordering::AcqRel);
+    if (flags & DEC_IDR_NEEDED) != 0 {
+        *needs_idr = true;
+        if (flags & DEC_IDR_SENT) != 0 {
+            *last_idr = now;
+        }
+    }
 }
 
 fn recover_mf_d3d11_decoder<D, E: std::fmt::Display>(
@@ -1540,21 +1559,42 @@ mod tests {
 
     #[test]
     fn decoder_keyframe_requests_are_throttled_by_idr_debounce() {
-        let dec_needs_idr = AtomicBool::new(false);
+        let dec_needs_idr = AtomicU8::new(0);
         let (tx, rx) = mpsc::channel();
         let mut last_idr = None;
         let t0 = Instant::now();
+        let mut rx_needs_flag = false;
+        let mut rx_last_idr = t0 - Duration::from_secs(1);
 
         assert!(request_decoder_keyframe(&dec_needs_idr, &tx, &mut last_idr, t0));
-        assert!(dec_needs_idr.load(Ordering::Acquire));
+        assert_eq!(
+            dec_needs_idr.load(Ordering::Acquire),
+            DEC_IDR_NEEDED | DEC_IDR_SENT
+        );
+        consume_decoder_idr_signal(&dec_needs_idr, &mut rx_needs_flag, &mut rx_last_idr, t0);
+        assert!(rx_needs_flag);
+        assert_eq!(rx_last_idr, t0);
 
-        // Burst within IDR_DEBOUNCE must not emit additional NeedKeyframe events.
+        // Burst within IDR_DEBOUNCE must not emit additional NeedKeyframe events AND must not
+        // advance rx_last_idr (which would otherwise delay RETRY_IDR by another 250ms).
+        rx_needs_flag = false;
+        let t_debounced = t0 + Duration::from_millis(80);
         assert!(!request_decoder_keyframe(
             &dec_needs_idr,
             &tx,
             &mut last_idr,
-            t0 + Duration::from_millis(10),
+            t_debounced,
         ));
+        assert_eq!(dec_needs_idr.load(Ordering::Acquire), DEC_IDR_NEEDED);
+        consume_decoder_idr_signal(
+            &dec_needs_idr,
+            &mut rx_needs_flag,
+            &mut rx_last_idr,
+            t_debounced,
+        );
+        assert!(rx_needs_flag);
+        assert_eq!(rx_last_idr, t0);
+
         assert!(!request_decoder_keyframe(
             &dec_needs_idr,
             &tx,
@@ -1562,13 +1602,22 @@ mod tests {
             t0 + IDR_DEBOUNCE - Duration::from_millis(1),
         ));
 
-        // Once IDR_DEBOUNCE elapses, the next request is allowed.
+        // Once IDR_DEBOUNCE elapses, the next request is allowed and preserves DEC_IDR_SENT.
+        let t1 = t0 + IDR_DEBOUNCE;
         assert!(request_decoder_keyframe(
             &dec_needs_idr,
             &tx,
             &mut last_idr,
-            t0 + IDR_DEBOUNCE,
+            t1,
         ));
+        assert!(!request_decoder_keyframe(
+            &dec_needs_idr,
+            &tx,
+            &mut last_idr,
+            t1 + Duration::from_millis(5),
+        ));
+        consume_decoder_idr_signal(&dec_needs_idr, &mut rx_needs_flag, &mut rx_last_idr, t1);
+        assert_eq!(rx_last_idr, t1);
 
         let mut count = 0usize;
         while let Ok(ev) = rx.try_recv() {
@@ -1735,7 +1784,7 @@ mod tests {
 
         let (video_tx, video_rx) = mpsc::channel();
         let (decode_tx, decode_rx) = mpsc::sync_channel(DECODE_QUEUE_CAPACITY);
-        let rx_needs_idr = AtomicBool::new(false);
+        let rx_needs_idr = AtomicU8::new(0);
         let stopped = AtomicBool::new(false);
         let local_stop = AtomicBool::new(false);
         let mut needs_idr = false;

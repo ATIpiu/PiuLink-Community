@@ -168,31 +168,94 @@ pub fn collect_local_candidate_ips() -> Vec<String> {
     out
 }
 
+#[cfg(any(unix, test))]
+fn is_allowed_host_iface(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "lo" || lower == "lo0" || lower.starts_with("loopback") {
+        return false;
+    }
+    ![
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "cni",
+        "flannel",
+        "cali",
+        "cilium",
+        "podman",
+        "lxc",
+        "incus",
+        "tun",
+        "tap",
+        "utun",
+        "wg",
+        "wireguard",
+        "zt",
+        "zerotier",
+        "vmnet",
+        "vboxnet",
+        "dummy",
+        "ppp",
+        "ipsec",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "singbox",
+        "meta",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+#[cfg(any(unix, test))]
+fn host_iface_rank(name: &str) -> u8 {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.starts_with("eth") || lower.starts_with("en") {
+        0
+    } else if lower.starts_with("wl") {
+        1
+    } else if lower.starts_with("tailscale") {
+        3
+    } else {
+        2
+    }
+}
+
 #[cfg(unix)]
 fn enumerate_interface_ips() -> Vec<IpAddr> {
-    let mut result = Vec::new();
+    let mut ranked: Vec<(u8, u8, IpAddr)> = Vec::new();
     unsafe {
         let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
-            return result;
+            return Vec::new();
         }
         let mut cur = ifap;
         while !cur.is_null() {
             let ifa = &*cur;
             let is_up = (ifa.ifa_flags as i32 & libc::IFF_UP) != 0;
+            let is_running = (ifa.ifa_flags as i32 & libc::IFF_RUNNING) != 0;
             let is_loopback = (ifa.ifa_flags as i32 & libc::IFF_LOOPBACK) != 0;
-            if is_up && !is_loopback && !ifa.ifa_addr.is_null() {
-                let family = (*ifa.ifa_addr).sa_family as i32;
-                if family == libc::AF_INET {
-                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                    let octets = sin.sin_addr.s_addr.to_ne_bytes();
-                    result.push(IpAddr::V4(Ipv4Addr::from(octets)));
-                } else if family == libc::AF_INET6 {
-                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                    if sin6.sin6_scope_id == 0 {
-                        result.push(IpAddr::V6(std::net::Ipv6Addr::from(
-                            sin6.sin6_addr.s6_addr,
-                        )));
+            if is_up && !is_loopback && !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+                if let Ok(name) = std::ffi::CStr::from_ptr(ifa.ifa_name).to_str() {
+                    if is_allowed_host_iface(name) {
+                        let rank = host_iface_rank(name);
+                        let not_running = u8::from(!is_running);
+                        let family = (*ifa.ifa_addr).sa_family as i32;
+                        if family == libc::AF_INET {
+                            let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                            let octets = sin.sin_addr.s_addr.to_ne_bytes();
+                            ranked.push((not_running, rank, IpAddr::V4(Ipv4Addr::from(octets))));
+                        } else if family == libc::AF_INET6 {
+                            let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                            if sin6.sin6_scope_id == 0 {
+                                ranked.push((
+                                    not_running,
+                                    rank,
+                                    IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr)),
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -200,7 +263,8 @@ fn enumerate_interface_ips() -> Vec<IpAddr> {
         }
         libc::freeifaddrs(ifap);
     }
-    result
+    ranked.sort_by_key(|&(not_running, rank, _)| (not_running, rank));
+    ranked.into_iter().map(|(_, _, ip)| ip).collect()
 }
 
 #[cfg(not(unix))]
@@ -1270,5 +1334,35 @@ mod tests {
         expired.id = "fedcba9876543210fedcba9876543210".to_string();
         expired.time = now - 66;
         assert!(!accept_offer_metadata(server_a, &expired, now, &mut seen));
+    }
+
+    #[test]
+    fn host_iface_filter_excludes_containers_vpns_and_orders_eth_wifi_ahead_of_tailscale() {
+        for excluded in [
+            "lo",
+            "docker0",
+            "br-4a8c1f",
+            "veth91ab2c",
+            "virbr0",
+            "cni0",
+            "flannel.1",
+            "cali7f8a9b",
+            "podman0",
+            "tun0",
+            "tap0",
+            "wg0",
+            "zt3j2k4l",
+        ] {
+            assert!(
+                !is_allowed_host_iface(excluded),
+                "{excluded} must be excluded from host candidates"
+            );
+        }
+        for allowed in ["eth0", "enp3s0", "eno1", "wlan0", "wlp2s0", "tailscale0"] {
+            assert!(is_allowed_host_iface(allowed), "{allowed} must be allowed");
+        }
+        assert!(host_iface_rank("eth0") < host_iface_rank("wlan0"));
+        assert!(host_iface_rank("enp3s0") < host_iface_rank("wlp2s0"));
+        assert!(host_iface_rank("wlan0") < host_iface_rank("tailscale0"));
     }
 }

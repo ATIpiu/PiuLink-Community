@@ -647,18 +647,40 @@ impl AudioDecoder {
             (Some(encrypted), Some((key, id))) => {
                 let mut iv = [0u8; 16];
                 audio_sender::pl_audio_iv(&mut iv, *id, seq);
-                let decrypted = unsafe {
+                let mut try_len = encrypted.len();
+                let mut decrypted = unsafe {
                     media_crypto::pl_opus_crypt(
                         key.as_ptr(),
                         key.len(),
                         iv.as_ptr(),
                         false,
                         encrypted.as_ptr(),
-                        encrypted.len(),
+                        try_len,
                         clear_buffer.as_mut_ptr(),
                         clear_buffer.len(),
                     )
                 };
+                // RS(6,4) FEC recovery pads shorter shards with 0x00 to the block's max_len;
+                // strip trailing 16-byte all-zero padding blocks and retry AES-CBC PKCS7.
+                while decrypted <= 0
+                    && try_len > 16
+                    && try_len % 16 == 0
+                    && encrypted[try_len - 16..try_len].iter().all(|&b| b == 0)
+                {
+                    try_len -= 16;
+                    decrypted = unsafe {
+                        media_crypto::pl_opus_crypt(
+                            key.as_ptr(),
+                            key.len(),
+                            iv.as_ptr(),
+                            false,
+                            encrypted.as_ptr(),
+                            try_len,
+                            clear_buffer.as_mut_ptr(),
+                            clear_buffer.len(),
+                        )
+                    };
+                }
                 if decrypted > 0 {
                     &clear_buffer[..decrypted as usize]
                 } else {
@@ -1434,6 +1456,88 @@ mod tests {
         assert_eq!(rec1, p1);
         assert_eq!(&rec2[..p2.len()], p2);
         assert!(rec2[p2.len()..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn encrypted_rs64_fec_recovers_mixed_size_opus_packet_with_trailing_zero_blocks() {
+        let key = [0x5Au8; 16];
+        let key_id = 0x1357_2468u32;
+        let mut dec =
+            AudioDecoder::open(2, "", Some((&key, key_id))).expect("open encrypted stereo decoder");
+
+        let make_celt_opus = |len: usize, fill: u8| -> Vec<u8> {
+            let mut v = vec![fill; len];
+            v[0] = 0xEC; // 5ms stereo FB CELT code-0 frame
+            v
+        };
+        let encrypt_opus = |seq: u16, plain: &[u8]| -> Vec<u8> {
+            let mut iv = [0u8; 16];
+            audio_sender::pl_audio_iv(&mut iv, key_id, seq);
+            let mut out = [0u8; 128];
+            let n = unsafe {
+                media_crypto::pl_opus_crypt(
+                    key.as_ptr(),
+                    key.len(),
+                    iv.as_ptr(),
+                    true,
+                    plain.as_ptr(),
+                    plain.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            };
+            assert!(n > 0);
+            out[..n as usize].to_vec()
+        };
+
+        // Plaintext sizes 19, 35, 51, 35 -> PKCS#7 encrypted sizes 32, 48, 64, 48 bytes.
+        let plain0 = make_celt_opus(19, 0xFE);
+        let plain1 = make_celt_opus(35, 0xFD);
+        let plain2 = make_celt_opus(51, 0xFC);
+        let plain3 = make_celt_opus(35, 0xFB);
+
+        let ct0 = encrypt_opus(0, &plain0);
+        let ct1 = encrypt_opus(1, &plain1);
+        let ct2 = encrypt_opus(2, &plain2);
+        let ct3 = encrypt_opus(3, &plain3);
+        assert_eq!(
+            [ct0.len(), ct1.len(), ct2.len(), ct3.len()],
+            [32, 48, 64, 48]
+        );
+
+        let parity = make_parity_packets(0, &[&ct0, &ct1, &ct2, &ct3]);
+
+        // Verify raw RS(6,4) recovery pads the lost 32-byte shard to 64 bytes with two 0x00 blocks,
+        // and decrypt_shard strips those trailing zero blocks to recover plain0.
+        let mut test_block = Block::new(0, Instant::now());
+        test_block.slots[1] = Some(ct1.clone());
+        test_block.slots[2] = Some(ct2.clone());
+        test_block.slots[3] = Some(ct3.clone());
+        test_block.slots[4] = Some(parity[0][24..].to_vec());
+        test_block.recover();
+        let rec0 = test_block.slots[0].as_deref().expect("recovered slot 0");
+        assert_eq!(rec0.len(), 64);
+        assert!(rec0[32..].iter().all(|&b| b == 0));
+        let mut clear_buf = [0u8; MAX_PACKET];
+        assert_eq!(dec.decrypt_shard(Some(rec0), 0, &mut clear_buf), plain0.as_slice());
+
+        // End-to-end: push seq 1, 2, 3 (dropping 32-byte seq 0) + parity[0] -> all 4 frames decode!
+        let t0 = Instant::now();
+        let mut emitted_frames = 0usize;
+        dec.push_at(&make_data_packet(1, &ct1), t0, |pcm| {
+            emitted_frames += pcm.len() / 2;
+        });
+        dec.push_at(&make_data_packet(2, &ct2), t0, |pcm| {
+            emitted_frames += pcm.len() / 2;
+        });
+        dec.push_at(&make_data_packet(3, &ct3), t0, |pcm| {
+            emitted_frames += pcm.len() / 2;
+        });
+        assert_eq!(emitted_frames, 0);
+        dec.push_at(&parity[0], t0 + Duration::from_millis(1), |pcm| {
+            emitted_frames += pcm.len() / 2;
+        });
+        assert_eq!(emitted_frames, 4 * 240);
     }
 
     #[test]

@@ -63,6 +63,9 @@ pub fn apply_display_selection(
     // Record recovery journal before mutating topology or enabling MttVDD.
     if let Some(j) = journal {
         if j.load_pending().is_none() {
+            let active_virtual = detect_active_virtual_display(&displays);
+            let enter_super_screen_mode =
+                wants_managed_vdd && req.exclusive_display.unwrap_or(false);
             let mut physical_displays_sorted: Vec<&CompanionDisplay> =
                 displays.iter().filter(|d| !d.is_virtual).collect();
             // Always place the original primary physical monitor first.
@@ -71,40 +74,60 @@ pub fn apply_display_selection(
                 .iter()
                 .map(|d| d.windows_name.clone())
                 .collect();
-            let placements = capture_window_placements();
-            let scales: Vec<(String, u32)> = displays
-                .iter()
-                .filter(|d| !d.is_virtual && !d.windows_name.is_empty())
-                .filter_map(|d| get_display_scale(&d.windows_name).map(|s| (d.windows_name.clone(), s.current_percent)))
-                .collect();
-            #[cfg(windows)]
-            let (primary_monitor_path, monitor_scales) = {
-                let primary_win = physical_displays_sorted
+            if physical.is_empty() {
+                #[cfg(windows)]
+                let has_inactive_physical = win32_dc::has_inactive_available_physical_target_impl();
+                #[cfg(not(windows))]
+                let has_inactive_physical = false;
+                super::super_screen::try_recover_or_skip_zero_physical_baseline(
+                    j,
+                    active_virtual,
+                    has_inactive_physical,
+                    enter_super_screen_mode,
+                );
+            } else {
+                let placements = capture_window_placements();
+                let scales: Vec<(String, u32)> = displays
                     .iter()
-                    .find(|d| d.is_primary)
-                    .map(|d| d.windows_name.as_str());
-                win32_dc::capture_hardware_monitor_scales_impl(primary_win)
-            };
-            #[cfg(not(windows))]
-            let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
-                (None, Vec::new());
-            let monitor_modes = capture_physical_monitor_modes(&displays);
-            j.begin_session_if_missing_with_hardware_details(
-                physical,
-                wants_managed_vdd || req.enable_virtual_display.unwrap_or(false),
-                placements,
-                if vdd_before.installed {
-                    Some(detect_active_virtual_display(&displays))
-                } else {
-                    None
-                },
-                scales,
-                wants_managed_vdd && req.exclusive_display.unwrap_or(false),
-                primary_monitor_path,
-                monitor_scales,
-                monitor_modes,
-            )
-            .context("Failed to write display recovery journal before mutating display topology")?;
+                    .filter(|d| !d.is_virtual && !d.windows_name.is_empty())
+                    .filter_map(|d| {
+                        get_display_scale(&d.windows_name)
+                            .map(|s| (d.windows_name.clone(), s.current_percent))
+                    })
+                    .collect();
+                #[cfg(windows)]
+                let (primary_monitor_path, monitor_scales) = {
+                    let primary_win = physical_displays_sorted
+                        .iter()
+                        .find(|d| d.is_primary)
+                        .map(|d| d.windows_name.as_str());
+                    win32_dc::capture_hardware_monitor_scales_impl(primary_win)
+                };
+                #[cfg(not(windows))]
+                let (primary_monitor_path, monitor_scales): (
+                    Option<String>,
+                    Vec<(String, u32)>,
+                ) = (None, Vec::new());
+                let monitor_modes = capture_physical_monitor_modes(&displays);
+                j.begin_session_if_missing_with_hardware_details(
+                    physical,
+                    wants_managed_vdd || req.enable_virtual_display.unwrap_or(false),
+                    placements,
+                    if vdd_before.installed {
+                        Some(active_virtual)
+                    } else {
+                        None
+                    },
+                    scales,
+                    enter_super_screen_mode,
+                    primary_monitor_path,
+                    monitor_scales,
+                    monitor_modes,
+                )
+                .context(
+                    "Failed to write display recovery journal before mutating display topology",
+                )?;
+            }
         }
     }
 

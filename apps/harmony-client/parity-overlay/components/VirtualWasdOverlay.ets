@@ -76,9 +76,9 @@ export async function saveVirtualWasdConfig(config: VirtualWasdConfig): Promise<
 @Component
 export struct VirtualWasdOverlay {
   @Prop @Watch('onEditModeChanged') editMode: boolean = false;
-  @Prop inputEnabled: boolean = true;
+  @Prop @Watch('onInputEnabledChanged') inputEnabled: boolean = true;
   @Prop config: VirtualWasdConfig = defaultVirtualWasdConfig();
-  onKeyEvent: (vk: number, isDown: boolean) => void = () => {};
+  onVirtualKeyEvent: (vk: number, isDown: boolean) => void = () => {};
   onConfigChange: (config: VirtualWasdConfig) => void = () => {};
   onExitEditMode: () => void = () => {};
 
@@ -120,6 +120,12 @@ export struct VirtualWasdOverlay {
     }
   }
 
+  private onInputEnabledChanged(): void {
+    if (!this.inputEnabled) {
+      this.releaseAllKeys();
+    }
+  }
+
   private syncDraftFromConfig(): void {
     const safe = normalizeVirtualWasdConfig(this.config);
     this.draftLeftVp = safe.leftVp;
@@ -152,22 +158,22 @@ export struct VirtualWasdOverlay {
     if (w !== this.pressedW) {
       this.pressedW = w;
       this.dirW = w;
-      this.onKeyEvent(VK_W, w);
+      this.onVirtualKeyEvent(VK_W, w);
     }
     if (a !== this.pressedA) {
       this.pressedA = a;
       this.dirA = a;
-      this.onKeyEvent(VK_A, a);
+      this.onVirtualKeyEvent(VK_A, a);
     }
     if (s !== this.pressedS) {
       this.pressedS = s;
       this.dirS = s;
-      this.onKeyEvent(VK_S, s);
+      this.onVirtualKeyEvent(VK_S, s);
     }
     if (d !== this.pressedD) {
       this.pressedD = d;
       this.dirD = d;
-      this.onKeyEvent(VK_D, d);
+      this.onVirtualKeyEvent(VK_D, d);
     }
   }
 
@@ -311,8 +317,8 @@ export struct VirtualWasdOverlay {
           .height(28)
           .fontSize(12)
           .padding({ left: 10, right: 10 })
-          .backgroundColor('#2BFFFFFF')
-          .fontColor('#FFFFFF')
+          .backgroundColor('#222C3E')
+          .fontColor('#B1BDD1')
           .borderRadius(8)
           .onClick(() => {
             this.resetDraftConfig();
@@ -321,7 +327,7 @@ export struct VirtualWasdOverlay {
           .height(28)
           .fontSize(12)
           .padding({ left: 12, right: 12 })
-          .backgroundColor('#3B82F6')
+          .backgroundColor('#3261E7')
           .fontColor('#FFFFFF')
           .borderRadius(8)
           .onClick(() => {
@@ -334,12 +340,12 @@ export struct VirtualWasdOverlay {
       Row({ space: 8 }) {
         Text('大小')
           .fontSize(11)
-          .fontColor('#CCFFFFFF')
+          .fontColor('#B1BDD1')
           .width(28)
         Button('-')
           .width(26).height(26).padding(0).fontSize(14)
-          .backgroundColor('#26FFFFFF')
-          .fontColor('#FFFFFF')
+          .backgroundColor('#222C3E')
+          .fontColor('#F0F4FF')
           .onClick(() => { this.adjustScale(-0.05); })
         Slider({
           value: Math.round(this.draftScale * 100),
@@ -349,20 +355,20 @@ export struct VirtualWasdOverlay {
           style: SliderStyle.OutSet
         })
           .layoutWeight(1)
-          .selectedColor('#3B82F6')
-          .trackColor('#33FFFFFF')
+          .selectedColor('#3261E7')
+          .trackColor('#2C374B')
           .onChange((value: number) => {
             this.draftScale = clamp(Math.round(value) / 100, MIN_SCALE, MAX_SCALE);
             this.emitDraftConfig();
           })
         Button('+')
           .width(26).height(26).padding(0).fontSize(14)
-          .backgroundColor('#26FFFFFF')
-          .fontColor('#FFFFFF')
+          .backgroundColor('#222C3E')
+          .fontColor('#F0F4FF')
           .onClick(() => { this.adjustScale(0.05); })
         Text(`${Math.round(this.draftScale * 100)}%`)
           .fontSize(11)
-          .fontColor('#CCFFFFFF')
+          .fontColor('#94B7FF')
           .width(38)
           .textAlign(TextAlign.End)
       }
@@ -371,12 +377,12 @@ export struct VirtualWasdOverlay {
       Row({ space: 8 }) {
         Text('透明')
           .fontSize(11)
-          .fontColor('#CCFFFFFF')
+          .fontColor('#B1BDD1')
           .width(28)
         Button('-')
           .width(26).height(26).padding(0).fontSize(14)
-          .backgroundColor('#26FFFFFF')
-          .fontColor('#FFFFFF')
+          .backgroundColor('#222C3E')
+          .fontColor('#F0F4FF')
           .onClick(() => { this.adjustOpacity(-0.05); })
         Slider({
           value: Math.round(this.draftOpacity * 100),
@@ -386,20 +392,20 @@ export struct VirtualWasdOverlay {
           style: SliderStyle.OutSet
         })
           .layoutWeight(1)
-          .selectedColor('#3B82F6')
-          .trackColor('#33FFFFFF')
+          .selectedColor('#3261E7')
+          .trackColor('#2C374B')
           .onChange((value: number) => {
             this.draftOpacity = clamp(Math.round(value) / 100, MIN_OPACITY, MAX_OPACITY);
             this.emitDraftConfig();
           })
         Button('+')
           .width(26).height(26).padding(0).fontSize(14)
-          .backgroundColor('#26FFFFFF')
-          .fontColor('#FFFFFF')
+          .backgroundColor('#222C3E')
+          .fontColor('#F0F4FF')
           .onClick(() => { this.adjustOpacity(0.05); })
         Text(`${Math.round(this.draftOpacity * 100)}%`)
           .fontSize(11)
-          .fontColor('#CCFFFFFF')
+          .fontColor('#94B7FF')
           .width(38)
           .textAlign(TextAlign.End)
       }
@@ -407,11 +413,12 @@ export struct VirtualWasdOverlay {
     }
     .width('90%')
     .constraintSize({ maxWidth: 420 })
-    .padding(12)
-    .borderRadius(14)
-    .backgroundColor('#E6161922')
-    .border({ width: 1, color: '#38FFFFFF' })
-    .shadow({ radius: 12, color: '#66000000', offsetY: 4 })
+    .padding(14)
+    .borderRadius(16)
+    .backgroundColor('#F0181F2E')
+    .backdropBlur(28)
+    .border({ width: 1, color: '#2C374B' })
+    .shadow({ radius: 14, color: '#66050913', offsetY: 4 })
     .position({ top: 14, left: '50%' })
     .translate({ x: '-50%' })
     .hitTestBehavior(HitTestMode.Block)
@@ -432,8 +439,8 @@ export struct VirtualWasdOverlay {
         Circle()
           .width(this.currentBaseSize())
           .height(this.currentBaseSize())
-          .fill(this.isActive ? '#38222B3B' : '#26141820')
-          .stroke(this.editMode ? '#CC3B82F6' : (this.isActive ? '#99F5C26B' : '#55FFFFFF'))
+          .fill(this.isActive ? '#44181F2E' : '#2C0E1420')
+          .stroke(this.editMode ? '#CC3261E7' : (this.isActive ? '#CC94B7FF' : '#55FFFFFF'))
           .strokeWidth(this.editMode ? 2.5 : 1.5)
 
         // Inner guide ring
@@ -448,25 +455,25 @@ export struct VirtualWasdOverlay {
         Text('W')
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.dirW ? '#FFF5C26B' : '#88FFFFFF')
+          .fontColor(this.dirW ? '#FF94B7FF' : '#88FFFFFF')
           .position({ top: 8, left: '50%' })
           .translate({ x: '-50%' })
         Text('S')
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.dirS ? '#FFF5C26B' : '#88FFFFFF')
+          .fontColor(this.dirS ? '#FF94B7FF' : '#88FFFFFF')
           .position({ bottom: 8, left: '50%' })
           .translate({ x: '-50%' })
         Text('A')
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.dirA ? '#FFF5C26B' : '#88FFFFFF')
+          .fontColor(this.dirA ? '#FF94B7FF' : '#88FFFFFF')
           .position({ left: 10, top: '50%' })
           .translate({ y: '-50%' })
         Text('D')
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.dirD ? '#FFF5C26B' : '#88FFFFFF')
+          .fontColor(this.dirD ? '#FF94B7FF' : '#88FFFFFF')
           .position({ right: 10, top: '50%' })
           .translate({ y: '-50%' })
 
@@ -474,7 +481,7 @@ export struct VirtualWasdOverlay {
         Circle()
           .width(this.currentKnobSize())
           .height(this.currentKnobSize())
-          .fill(this.editMode ? '#AA3B82F6' : (this.isActive ? '#DDF5C26B' : '#AAFFFFFF'))
+          .fill(this.editMode ? '#CC3261E7' : (this.isActive ? '#DD94B7FF' : '#AAFFFFFF'))
           .stroke(this.isActive ? '#FFFFFFFF' : '#88FFFFFF')
           .strokeWidth(1.5)
           .shadow({ radius: 6, color: '#66000000', offsetY: 2 })

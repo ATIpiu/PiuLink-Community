@@ -100,6 +100,48 @@ struct CaptureRecovery {
     attempts: u32,
 }
 
+struct PrewarmCapture<T> {
+    generation: u64,
+    rx: mpsc::Receiver<T>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> PrewarmCapture<T> {
+    fn spawn(generation: u64, job: impl FnOnce() -> T + Send + 'static) -> Option<Self> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("piulink-capture-prewarm".into())
+            .spawn(move || {
+                let _ = tx.send(job());
+            })
+            .ok()?;
+        Some(Self {
+            generation,
+            rx,
+            worker: Some(worker),
+        })
+    }
+
+    fn try_take_finished(&mut self) -> std::result::Result<T, mpsc::TryRecvError> {
+        let outcome = self.rx.try_recv()?;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        Ok(outcome)
+    }
+}
+
+impl<T> Drop for PrewarmCapture<T> {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        while let Ok(outcome) = self.rx.try_recv() {
+            drop(outcome);
+        }
+    }
+}
+
 impl CaptureRecovery {
     fn backoff(&self) -> Duration {
         match self.attempts {
@@ -223,30 +265,24 @@ pub fn stream(
     let feeds = desktop.map(crate::session::DesktopLease::feeds);
     let mut prewarm_deadline = Instant::now() + Duration::from_secs(9);
     let spawn_prewarm = |gen: u64, prewarm_mode: Mode, deadline: Instant| {
-        let (tx, rx) = mpsc::sync_channel(1);
         let prewarm_output = output.map(str::to_owned);
         let prewarm_method = capture_method.map(str::to_owned);
         let prewarm_adapter = capture_adapter.map(str::to_owned);
         let prewarm_feeds = feeds.cloned();
-        thread::Builder::new()
-            .name("piulink-capture-prewarm".into())
-            .spawn(move || {
-                let result = Capture::start_with_notice(
-                    prewarm_mode,
-                    prewarm_output.as_deref(),
-                    prewarm_method.as_deref(),
-                    prewarm_adapter.as_deref(),
-                    Some(deadline),
-                    true,
-                    prewarm_feeds.as_ref(),
-                    |_| Ok(()),
-                );
-                let _ = tx.send(result);
-            })
-            .ok()
-            .map(|_| (gen, rx))
+        PrewarmCapture::spawn(gen, move || {
+            Capture::start_with_notice(
+                prewarm_mode,
+                prewarm_output.as_deref(),
+                prewarm_method.as_deref(),
+                prewarm_adapter.as_deref(),
+                Some(deadline),
+                true,
+                prewarm_feeds.as_ref(),
+                |_| Ok(()),
+            )
+        })
     };
-    let mut prewarm: Option<(u64, mpsc::Receiver<Result<(Capture, crate::input::PointerTarget)>>)> =
+    let mut prewarm: Option<PrewarmCapture<Result<(Capture, crate::input::PointerTarget)>>> =
         match feeds {
             Some(f) => f.try_display_generation()?.map(|g| *g),
             None => Some(0),
@@ -364,9 +400,9 @@ pub fn stream(
             let display_generation = generation_guard.as_deref().copied().unwrap_or_default();
             if capture.is_none() {
                 let mut ready_capture = None;
-                if let Some((gen, rx)) = prewarm.take() {
-                    if gen == display_generation {
-                        match rx.try_recv() {
+                if let Some(mut active_prewarm) = prewarm.take() {
+                    if active_prewarm.generation == display_generation {
+                        match active_prewarm.try_take_finished() {
                             Ok(Ok((started, target))) => {
                                 if mode.control_v13 {
                                     rates.hdr(started.hdr, &control, key)?;
@@ -380,7 +416,7 @@ pub fn stream(
                                 );
                             }
                             Err(mpsc::TryRecvError::Empty) => {
-                                prewarm = Some((gen, rx));
+                                prewarm = Some(active_prewarm);
                                 drop(generation_guard);
                                 loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
                                 continue;
@@ -388,6 +424,23 @@ pub fn stream(
                             Err(mpsc::TryRecvError::Disconnected) => {}
                         }
                     } else {
+                        match active_prewarm.try_take_finished() {
+                            Ok(stale) => {
+                                drop(stale);
+                                drop(active_prewarm);
+                            }
+                            Err(mpsc::TryRecvError::Empty) => {
+                                // Drain the in-flight stale prewarm before spawning a replacement
+                                // so two prewarm threads never open DXGI/NVENC concurrently.
+                                prewarm = Some(active_prewarm);
+                                drop(generation_guard);
+                                loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
+                                continue;
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                drop(active_prewarm);
+                            }
+                        }
                         prewarm_deadline = Instant::now() + Duration::from_secs(9);
                         if let Some(respawned) = spawn_prewarm(display_generation, mode, prewarm_deadline) {
                             prewarm = Some(respawned);
@@ -741,7 +794,12 @@ pub fn stream(
 #[cfg(test)]
 mod tests {
     use super::{
-        CaptureRecovery, SecureDesktopSwitch, SECURE_SWITCH_DEADLINE, SECURE_SWITCH_MAX_ATTEMPTS,
+        CaptureRecovery, PrewarmCapture, SecureDesktopSwitch, SECURE_SWITCH_DEADLINE,
+        SECURE_SWITCH_MAX_ATTEMPTS,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc,
     };
     use std::time::{Duration, Instant};
 
@@ -830,5 +888,68 @@ mod tests {
 
         // Leaving secure desktop resets and allows switching back to normal desktop.
         assert!(sw.next_attempt(t0 + Duration::from_secs(6), false, false).is_some());
+    }
+
+    #[test]
+    fn prewarm_capture_joins_worker_and_drops_produced_resource_before_replacement() {
+        struct Resource(Arc<AtomicBool>);
+        impl Drop for Resource {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let concurrent = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let first_dropped = Arc::new(AtomicBool::new(false));
+
+        let c1 = concurrent.clone();
+        let m1 = max_concurrent.clone();
+        let d1 = first_dropped.clone();
+        let mut p1 = PrewarmCapture::spawn(1, move || {
+            let active = c1.fetch_add(1, Ordering::AcqRel) + 1;
+            m1.fetch_max(active, Ordering::AcqRel);
+            std::thread::sleep(Duration::from_millis(40));
+            c1.fetch_sub(1, Ordering::AcqRel);
+            Resource(d1)
+        })
+        .unwrap();
+
+        // While generation 1 is in flight, try_take_finished reports Empty without dropping.
+        assert!(matches!(p1.try_take_finished(), Err(mpsc::TryRecvError::Empty)));
+
+        // Dropping p1 (on early return or stale generation) must wait for completion and drop Resource
+        // before generation 2 starts.
+        drop(p1);
+        assert_eq!(concurrent.load(Ordering::Acquire), 0);
+        assert!(first_dropped.load(Ordering::Acquire));
+
+        let c2 = concurrent.clone();
+        let m2 = max_concurrent.clone();
+        let p2_dropped = Arc::new(AtomicBool::new(false));
+        let d2 = p2_dropped.clone();
+        let mut p2 = PrewarmCapture::spawn(2, move || {
+            let active = c2.fetch_add(1, Ordering::AcqRel) + 1;
+            m2.fetch_max(active, Ordering::AcqRel);
+            c2.fetch_sub(1, Ordering::AcqRel);
+            Resource(d2)
+        })
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let res = loop {
+            match p2.try_take_finished() {
+                Ok(r) => break r,
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("unexpected disconnect: {e}"),
+            }
+        };
+        assert_eq!(max_concurrent.load(Ordering::Acquire), 1);
+        assert!(!p2_dropped.load(Ordering::Acquire));
+        drop(res);
+        assert!(p2_dropped.load(Ordering::Acquire));
     }
 }

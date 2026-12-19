@@ -2,8 +2,11 @@
 <resources>
     <string name="settings_filter_all">全部</string>
     <string name="settings_filter_display">画面</string>
-    <string name="settings_filter_input">输入</string>
-    <string name="settings_filter_audio">声音</string>
+    <string name="settings_filter_input">操控</string>
+    <string name="settings_filter_audio">音频</string>
+    <string name="settings_filter_connect">连接</string>
+    <string name="settings_quick_more">更多</string>
+    <string name="settings_quick_theme_auto">自动</string>
     <string name="settings_quick_bitrate_auto">自动码率</string>
     <string name="settings_quick_bitrate_fixed">固定码率</string>
     <string name="settings_quick_smart_display">智能超级屏</string>

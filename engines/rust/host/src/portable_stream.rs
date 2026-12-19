@@ -6,7 +6,7 @@ use crate::{
     portable_access_unit::AccessUnits,
     portable_audio_packet,
     portable_control::Control,
-    portable_host::UdpVideoPacer,
+    portable_host::{is_transient_udp_send_error, UdpVideoPacer},
     portable_video::{Codec, Packetizer},
     rtsp_setup_target::SetupChannel,
 };
@@ -113,7 +113,7 @@ pub(super) struct PortableStream {
     next_reply: u32,
     video: Option<Endpoint>,
     audio: Option<Endpoint>,
-    control: Control,
+    control: Arc<Control>,
     input_sender: mpsc::Sender<Box<dyn InputSink>>,
     started: bool,
     workers: Vec<thread::JoinHandle<()>>,
@@ -135,10 +135,10 @@ impl PortableStream {
         let cookie = ping.as_bytes().try_into()?;
         let token = OsRng.next_u32();
         // Each session advertises these concrete bound endpoints via SETUP.
-        let video = network.subscribe(local.with_port(base + 9), client, cookie, false)?;
+        let video = network.subscribe(local.with_port(base + 9), client, cookie, true)?;
         let audio = network.subscribe(local.with_port(base + 11), client, cookie, false)?;
         let (input_sender, input_receiver) = mpsc::channel();
-        let control = Control::start_with_input(
+        let control = Arc::new(Control::start_with_input(
             local.with_port(base + 10),
             client,
             token,
@@ -159,7 +159,7 @@ impl PortableStream {
                     Ok(input.as_mut().is_some_and(|input| input.handle(packet)))
                 })
             },
-        )?;
+        )?);
         Ok(Self {
             stopped,
             client,
@@ -393,7 +393,9 @@ impl PortableStream {
         );
         let mut pacer = UdpVideoPacer::new();
         let stop = self.stopped.clone();
-        let mut frame = 0u64;
+        let video_control = Arc::clone(&self.control);
+        let mut video_epoch: Option<Instant> = None;
+        let mut last_rtp_ticks: Option<u64> = None;
         self.workers.push(start_worker(
             "piulink-linux-video",
             capture,
@@ -405,6 +407,7 @@ impl PortableStream {
                 move || units.next()
             },
             move |endpoint, peer, bytes| {
+                let _ = video_control.take_keyframe_request();
                 // FFmpeg supplies an AUD delimiter for pipe framing. GameStream's
                 // keyframe header is derived from the parameter set after it.
                 let start = unsafe {
@@ -418,8 +421,8 @@ impl PortableStream {
                 if picture.is_empty() {
                     return Ok(());
                 }
-                let timestamp = (frame * 90_000 / offer.fps as u64) as u32;
-                frame += 1;
+                let epoch = *video_epoch.get_or_insert_with(Instant::now);
+                let timestamp = next_video_rtp_timestamp(epoch.elapsed(), &mut last_rtp_ticks);
                 for packet in video.packetize(picture, timestamp)? {
                     if !pacer
                         .send_packet(&packet, &stop, |data| endpoint.socket().send_to(data, peer))?
@@ -470,19 +473,36 @@ impl Drop for ChildGuard {
     }
 }
 
+fn next_video_rtp_timestamp(elapsed: Duration, last_ticks: &mut Option<u64>) -> u32 {
+    let raw_ticks = ((elapsed.as_nanos() * 90_000) / 1_000_000_000) as u64;
+    let ticks = match *last_ticks {
+        Some(prev) => raw_ticks.max(prev + 1),
+        None => raw_ticks,
+    };
+    *last_ticks = Some(ticks);
+    ticks as u32
+}
+
 fn send_audio_packet_with_retry(
     stop: &AtomicBool,
     mut send: impl FnMut() -> io::Result<usize>,
 ) -> io::Result<()> {
     const MAX_WOULD_BLOCK_RETRIES: usize = 32;
+    const MAX_INTERRUPTED_RETRIES: usize = 64;
     let mut would_block = 0usize;
+    let mut interrupted = 0usize;
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
         match send() {
             Ok(_) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                interrupted += 1;
+                if interrupted >= MAX_INTERRUPTED_RETRIES {
+                    return Ok(());
+                }
+            }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 would_block += 1;
                 if would_block >= MAX_WOULD_BLOCK_RETRIES {
@@ -490,6 +510,7 @@ fn send_audio_packet_with_retry(
                 }
                 thread::sleep(Duration::from_micros(150));
             }
+            Err(err) if is_transient_udp_send_error(&err) => return Ok(()),
             Err(err) => return Err(err),
         }
     }
@@ -578,6 +599,36 @@ mod audio_send_tests {
         })
         .unwrap();
         assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn audio_send_ignores_transient_udp_errors() {
+        let stop = AtomicBool::new(false);
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+        ] {
+            send_audio_packet_with_retry(&stop, || Err(io::Error::from(kind))).unwrap();
+        }
+    }
+
+    #[test]
+    fn video_rtp_timestamp_uses_90khz_wall_clock_and_advances_monotonically() {
+        let mut last = None;
+        assert_eq!(next_video_rtp_timestamp(Duration::ZERO, &mut last), 0);
+        // Sub-tick arrival (< 11.1us) still strictly advances RTP timestamp by 1.
+        assert_eq!(next_video_rtp_timestamp(Duration::from_micros(2), &mut last), 1);
+        // 16.666ms -> 1500 ticks at 90 kHz.
+        assert_eq!(
+            next_video_rtp_timestamp(Duration::from_nanos(16_666_667), &mut last),
+            1500
+        );
+        // Wraparound across u32::MAX stays strictly monotonic in 32-bit RTP space.
+        let mut wrap_last = Some(u64::from(u32::MAX) - 1);
+        assert_eq!(next_video_rtp_timestamp(Duration::ZERO, &mut wrap_last), u32::MAX);
+        assert_eq!(next_video_rtp_timestamp(Duration::ZERO, &mut wrap_last), 0);
     }
 }
 

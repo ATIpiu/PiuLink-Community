@@ -30,6 +30,45 @@ const UDP_VIDEO_BATCH_SIZE: usize = 24;
 const UDP_VIDEO_BATCH_SLEEP: Duration = Duration::from_micros(100);
 const UDP_VIDEO_WOULD_BLOCK_RETRIES: usize = 32;
 const UDP_VIDEO_WOULD_BLOCK_SLEEP: Duration = Duration::from_micros(150);
+const UDP_INTERRUPTED_RETRIES: usize = 64;
+
+pub(super) fn is_transient_udp_send_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    ) {
+        return true;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::ECONNREFUSED
+                | libc::ECONNRESET
+                | libc::ENOBUFS
+                | libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::ENETDOWN
+                | libc::EHOSTDOWN
+                | libc::EMSGSIZE
+        )
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        error.raw_os_error(),
+        Some(10040 | 10050 | 10051 | 10052 | 10053 | 10054 | 10055 | 10061 | 10065)
+    ) {
+        return true;
+    }
+    false
+}
 
 #[derive(Default)]
 pub(super) struct UdpVideoPacer {
@@ -68,6 +107,7 @@ impl UdpVideoPacer {
             }
         }
         let mut attempts = 0usize;
+        let mut interrupted = 0usize;
         loop {
             if stopped.load(Ordering::Acquire) {
                 return Ok(false);
@@ -83,6 +123,12 @@ impl UdpVideoPacer {
                         "partial video datagram",
                     ));
                 }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    interrupted += 1;
+                    if interrupted >= UDP_INTERRUPTED_RETRIES {
+                        return Ok(false);
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     attempts += 1;
                     if attempts >= UDP_VIDEO_WOULD_BLOCK_RETRIES || stopped.load(Ordering::Acquire)
@@ -90,6 +136,9 @@ impl UdpVideoPacer {
                         return Ok(false);
                     }
                     sleep(UDP_VIDEO_WOULD_BLOCK_SLEEP);
+                }
+                Err(error) if is_transient_udp_send_error(&error) => {
+                    return Ok(false);
                 }
                 Err(error) => return Err(error),
             }
@@ -869,6 +918,47 @@ mod tests {
             .unwrap_err();
         assert_eq!(fatal.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn udp_pacer_retries_interrupted_and_drops_transient_udp_errors() {
+        let mut pacer = UdpVideoPacer::new();
+        let stopped = AtomicBool::new(false);
+        let pkt = [0x33u8; 16];
+        let mut attempts = 0usize;
+        let mut sleeps = 0usize;
+
+        let ok = pacer
+            .send_packet_with_sleep(
+                &pkt,
+                &stopped,
+                |buf| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        Err(io::Error::from(io::ErrorKind::Interrupted))
+                    } else {
+                        Ok(buf.len())
+                    }
+                },
+                |_| sleeps += 1,
+            )
+            .unwrap();
+        assert!(ok);
+        assert_eq!(attempts, 2);
+        assert_eq!(sleeps, 0);
+
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkDown,
+        ] {
+            let sent = pacer
+                .send_packet_with_sleep(&pkt, &stopped, |_| Err(io::Error::from(kind)), |_| {})
+                .unwrap();
+            assert!(!sent, "{kind:?} must drop packet instead of crashing session");
+        }
     }
 
     #[test]

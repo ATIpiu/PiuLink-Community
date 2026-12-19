@@ -116,6 +116,17 @@ pub(super) struct DecodeJob {
     pub(super) recv_ms: i64,
 }
 
+pub(super) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+    ) || err.raw_os_error() == Some(10054)
+}
+
 pub(super) fn drain_udp_burst(
     sock: &UdpSocket,
     dgram: &mut [u8],
@@ -142,6 +153,7 @@ pub(super) fn drain_udp_burst(
                 {
                     break;
                 }
+                Err(ref err) if is_transient_udp_recv_error(err) => continue,
                 Err(_) => break,
             },
         };
@@ -457,7 +469,7 @@ pub(super) fn run_video_loop(
                     break;
                 }
             }
-            Err(ref err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            Err(ref err) if is_transient_udp_recv_error(err) => continue,
             _ => {
                 thread::sleep(Duration::from_millis(5));
             }
@@ -491,7 +503,7 @@ pub(super) fn handle_receive_event(
             }
             let mut job = DecodeJob { unit, recv_ms };
             let mut queued = false;
-            let retry_limit = if is_keyframe { 20 } else { 0 };
+            let retry_limit = if is_keyframe { 20 } else { 5 };
             for attempt in 0..=retry_limit {
                 match decode_tx.try_send(job) {
                     Ok(()) => {
@@ -566,7 +578,7 @@ pub(super) fn run_audio_loop(
                     audio_sink.play_sample(pcm);
                 });
             }
-            Err(ref err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            Err(ref err) if is_transient_udp_recv_error(err) => continue,
             _ => {
                 thread::sleep(Duration::from_millis(5));
             }
@@ -733,5 +745,91 @@ mod tests {
         );
         assert!(!sent);
         assert!(cmd_rx.receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn transient_udp_recv_errors_continue_immediately() {
+        use super::is_transient_udp_recv_error;
+        use std::io;
+
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::Interrupted,
+        ] {
+            assert!(is_transient_udp_recv_error(&io::Error::new(
+                kind,
+                "transient"
+            )));
+        }
+        assert!(is_transient_udp_recv_error(&io::Error::from_raw_os_error(
+            10054
+        )));
+        assert!(!is_transient_udp_recv_error(&io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "fatal"
+        )));
+    }
+
+    #[test]
+    fn interframe_uses_5ms_grace_window_when_decode_queue_briefly_full() {
+        use super::{handle_receive_event, AccessUnit, DecodeJob, ReceiveEvent};
+        use std::sync::{mpsc, Arc};
+        use std::thread;
+
+        let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(1);
+        decode_tx
+            .try_send(DecodeJob {
+                unit: AccessUnit {
+                    number: 1,
+                    timestamp_90khz: 3000,
+                    host_latency_100us: 0,
+                    keyframe: true,
+                    bytes: vec![1, 2, 3],
+                },
+                recv_ms: 0,
+            })
+            .unwrap();
+
+        let drainer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(2));
+            let first = decode_rx.recv().unwrap();
+            assert_eq!(first.unit.number, 1);
+            let second = decode_rx.recv().unwrap();
+            assert_eq!(second.unit.number, 2);
+        });
+
+        let mut receiver =
+            VideoReceiver::for_codec(None, 1024, [7, 1, 431, 0], crate::Codec::H264).unwrap();
+        let (cmd_tx, cmd_rx) = CommandSender::channel();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut needs_idr = false;
+        let mut last_idr_req = Instant::now() - Duration::from_secs(1);
+        let mut disconnected = false;
+
+        let next = handle_receive_event(
+            ReceiveEvent::Frame(AccessUnit {
+                number: 2,
+                timestamp_90khz: 6000,
+                host_latency_100us: 0,
+                keyframe: false,
+                bytes: vec![4, 5, 6],
+            }),
+            &mut receiver,
+            &mut needs_idr,
+            10,
+            &decode_tx,
+            &cmd_tx,
+            &mut last_idr_req,
+            &stopped,
+            &mut disconnected,
+        );
+        assert!(next.is_none());
+        assert!(!needs_idr);
+        assert!(!disconnected);
+        assert!(cmd_rx.receiver.try_recv().is_err());
+        drainer.join().unwrap();
     }
 }

@@ -4,7 +4,7 @@
 //! - Fixed-port-preferred UDP hole punching (default local `14711` with `+1` retry -> peer `7654`,
 //!   3s punch window, 50ms pacing, `(src, seq)` deduplication, 8 rotating punch variants, and min-RTT selection)
 //! - Embedded candidate exchange inside punch packets (`0x03` header + `"6.2.0"` version + optional 32B challenge nonce)
-//! - Dynamic-port P2P media socket allocation once punched
+//! - Direct reuse of the punched UDP socket for P2P media traffic
 //! - Always-on `7088` plaintext TLV relay (`0x2112A442` + 16B `stream_id`) with 5s no-media seamless failover
 
 use std::{
@@ -410,6 +410,13 @@ impl DirectPunchConfig {
     }
 }
 
+fn bind_std_tokio_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let std_sock = std::net::UdpSocket::bind(addr)?;
+    crate::net_iface::disable_udp_connreset(&std_sock);
+    std_sock.set_nonblocking(true)?;
+    UdpSocket::from_std(std_sock)
+}
+
 /// Bind preferred local UDP port (e.g., `14711`), retrying `+1`..`+15` if occupied, then `:0`.
 pub async fn bind_preferred_udp(ip: IpAddr, preferred_port: u16) -> io::Result<UdpSocket> {
     if preferred_port != 0 {
@@ -417,15 +424,15 @@ pub async fn bind_preferred_udp(ip: IpAddr, preferred_port: u16) -> io::Result<U
             let Some(port) = preferred_port.checked_add(offset) else {
                 break;
             };
-            if let Ok(sock) = UdpSocket::bind(SocketAddr::new(ip, port)).await {
+            if let Ok(sock) = bind_std_tokio_udp(SocketAddr::new(ip, port)) {
                 return Ok(sock);
             }
         }
     }
-    UdpSocket::bind(SocketAddr::new(ip, 0)).await
+    bind_std_tokio_udp(SocketAddr::new(ip, 0))
 }
 
-/// Established pure P2P direct link with a dynamically allocated media socket.
+/// Established pure P2P direct link reusing the punched UDP socket.
 pub struct DirectP2pLink {
     media_sock: Arc<UdpSocket>,
     peer: SocketAddr,
@@ -450,12 +457,30 @@ impl DirectP2pLink {
     }
 
     pub async fn recv(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        self.media_sock.recv_from(buf).await
+        loop {
+            match self.media_sock.recv_from(buf).await {
+                Ok((n, src)) => {
+                    if buf[..n].starts_with(&crate::punch::PUNCH_MAGIC)
+                        || DirectPunchPacket::decode(&buf[..n]).is_some()
+                    {
+                        continue;
+                    }
+                    return Ok((n, src));
+                }
+                Err(err) if crate::net_iface::is_transient_udp_recv_error(&err) => {
+                    if crate::net_iface::is_network_down_udp_error(&err) {
+                        tokio::time::sleep(crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF).await;
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 }
 
 /// Runs tiered multi-candidate UDP hole punching (`[primary, backups...]`),
-/// selecting the minimum-RTT P2P endpoint and allocating a dynamic media socket.
+/// selecting the minimum-RTT P2P endpoint and reusing the punched UDP socket for media.
 /// Returns `TimedOut` if no candidate responds (no relay fallback).
 pub async fn establish_direct_p2p(
     cfg: DirectPunchConfig,
@@ -468,13 +493,14 @@ pub async fn establish_direct_p2p(
         ));
     }
 
-    let bind_ip = peer_candidates
-        .first()
-        .map(|a| match a {
-            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            SocketAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        })
-        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let all_loopback = peer_candidates.iter().all(|a| a.ip().is_loopback());
+    let all_v6 = peer_candidates.iter().all(|a| a.is_ipv6());
+    let bind_ip = match (all_v6, all_loopback) {
+        (false, true) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        (false, false) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        (true, true) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        (true, false) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    };
 
     let punch_sock = Arc::new(bind_preferred_udp(bind_ip, cfg.preferred_local_port).await?);
 
@@ -507,8 +533,15 @@ pub async fn establish_direct_p2p(
         let mut dedup = SeqDeduper::new(256);
         let mut buf = [0u8; 2048];
         while !rx_stop.load(Ordering::Acquire) {
-            let Ok((n, src)) = rx_sock.recv_from(&mut buf).await else {
-                continue;
+            let (n, src) = match rx_sock.recv_from(&mut buf).await {
+                Ok(pair) => pair,
+                Err(ref err) if crate::net_iface::is_transient_udp_recv_error(err) => {
+                    if crate::net_iface::is_network_down_udp_error(err) {
+                        tokio::time::sleep(crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF).await;
+                    }
+                    continue;
+                }
+                Err(_) => break,
             };
             let Some(pkt) = DirectPunchPacket::decode(&buf[..n]) else {
                 continue;
@@ -611,14 +644,14 @@ pub async fn establish_direct_p2p(
 
     stop.store(true, Ordering::Release);
     rx_task.abort();
+    let _ = rx_task.await;
     for t in tx_tasks {
         t.abort();
     }
 
     if let Some((peer, rtt)) = best_hit.lock().ok().and_then(|g| *g) {
-        let media_sock = Arc::new(UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?);
         Ok(DirectP2pLink {
-            media_sock,
+            media_sock: punch_sock,
             peer,
             best_rtt: rtt,
         })
@@ -826,7 +859,7 @@ pub async fn establish_direct_or_relay(
         SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         SocketAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
     };
-    let relay_sock = Arc::new(UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?);
+    let relay_sock = Arc::new(bind_std_tokio_udp(SocketAddr::new(bind_ip, 0))?);
     let sid = stream_id_from_ascii(stream_id);
     match establish_direct_p2p(cfg, peer_candidates).await {
         Ok(link) => Ok(DirectOrRelaySession {
@@ -1006,5 +1039,82 @@ mod tests {
         let last = bytes.len() - 1;
         bytes[last] = 255;
         assert!(DirectPunchPacket::decode(&bytes).is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_punch_reuses_punched_port_and_filters_late_punch_packets() {
+        let peer_sock = Arc::new(bind_std_tokio_udp("127.0.0.1:0".parse().unwrap()).unwrap());
+        let peer_addr = peer_sock.local_addr().unwrap();
+        let observed_src = Arc::new(Mutex::new(None));
+        let observed_src_bg = observed_src.clone();
+        let room = room_id_from_ascii("room9876");
+
+        let peer_for_resp = peer_sock.clone();
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, src)) = peer_for_resp.recv_from(&mut buf).await {
+                if let Some(pkt) = DirectPunchPacket::decode(&buf[..n]) {
+                    if pkt.room_id == room && pkt.subtype == PUNCH_SUBTYPE_REQUEST {
+                        *observed_src_bg.lock().unwrap() = Some(src);
+                        let resp = DirectPunchPacket {
+                            subtype: PUNCH_SUBTYPE_RESPONSE,
+                            seq: pkt.seq,
+                            room_id: room,
+                            nonce: pkt.nonce,
+                            version: PROTOCOL_VERSION.to_owned(),
+                            candidates: vec![],
+                        };
+                        let _ = peer_for_resp.send_to(&resp.encode(), src).await;
+                    }
+                }
+            }
+        });
+
+        let mut cfg = DirectPunchConfig::new("room9876");
+        cfg.preferred_local_port = 0;
+        cfg.punch_timeout = Duration::from_millis(500);
+
+        let link = establish_direct_p2p(cfg, vec![peer_addr]).await.unwrap();
+        responder.abort();
+        let _ = responder.await;
+
+        let punched_addr = observed_src.lock().unwrap().expect("peer observed punch");
+        assert_eq!(
+            link.local_addr().unwrap().port(),
+            punched_addr.port(),
+            "DirectP2pLink must reuse the punched UDP port instead of re-binding :0"
+        );
+
+        // Late PLDP frame + late DirectPunchPacket frame must be ignored by recv().
+        let mut pldp = vec![0u8; crate::punch::PUNCH_FRAME_LEN];
+        pldp[..4].copy_from_slice(&crate::punch::PUNCH_MAGIC);
+        peer_sock.send_to(&pldp, punched_addr).await.unwrap();
+
+        let late_punch = DirectPunchPacket {
+            subtype: PUNCH_SUBTYPE_RESPONSE,
+            seq: 9,
+            room_id: room,
+            nonce: 9,
+            version: PROTOCOL_VERSION.to_owned(),
+            candidates: vec![],
+        };
+        peer_sock
+            .send_to(&late_punch.encode(), punched_addr)
+            .await
+            .unwrap();
+
+        let media_payload = b"quic-or-media-frame";
+        peer_sock
+            .send_to(media_payload, punched_addr)
+            .await
+            .unwrap();
+
+        let mut recv_buf = [0u8; 256];
+        let (n, src) = tokio::time::timeout(Duration::from_secs(1), link.recv(&mut recv_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(src, peer_addr);
+        assert_eq!(&recv_buf[..n], media_payload);
     }
 }

@@ -33,7 +33,7 @@
   - 默认双信令节点：`https://47.93.41.226:8443/piulink/` 与 `https://atipiu.org:8443/piulink/`。
   - 被控端会为每个已配置节点起独立 worker 并发 `v1/publish`（60 秒续期）与 `v2/host` 长轮询，最大并发打洞槽位 `MAX_CONCURRENT_PUNCHES=4`。
   - **自定义多打洞服务器 UI 支持范围**：✅ **Windows**、✅ **Linux Client/Host**、✅ **Android**（`设置 → 主机与网络 → 打洞服务器列表`）；❌ **macOS / iOS / HarmonyOS** 暂不提供自定义服务器列表 UI（通过粘贴完整邀请链接自动选择服务，HarmonyOS 内置双默认节点）。
-- **服务器 `Date` 时钟锚定（`0.2.328+` 新特性）**：Host 解析信令响应头 `Date` 作为时间基准，校验窗口 `[now-65, now+45]` 秒并按 `(service_base, offer.id)` 120 秒去重，避免本机系统时间漂移导致合法 P2P 邀请被误拒。
+- **服务器 `Date` 时钟锚定（`0.2.329+` 双端增强）**：Host 与各端 Client 均解析信令响应头 `Date` 作为时间基准（含 HTTP 400 自动时钟纠偏重试），校验窗口 `[now-65, now+45]` 秒并按 `(service_base, offer.id)` 120 秒去重，避免任一端系统时间漂移导致合法 P2P 邀请被误拒。
 - **关于中继的说明**：当前生产 P2P 链路采用 `ice`/`punch` + QUIC 直连隧道，**尚未上线公网流量中继**（仓库中的 `direct_punch` 固定端口探测与 `7088` TLV 中继模块仅导出代码，尚未接入生产链路）。在双层对称型 NAT 下可能无法打通直连，建议检查 IPv6、使用组网工具或自建线路。
 
 ---

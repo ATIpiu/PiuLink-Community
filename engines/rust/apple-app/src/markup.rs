@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
-const MATTE_WORKSPACE_HTML: &str =
-    include_str!("../../../../apps/macos-client/src/PiuLink.Mac/MatteWorkspace.html");
+const MATTE_WORKSPACE_HTML: &str = include_str!("MatteWorkspace.html");
 
 /// Plan B · 现代 IDE 质感毛玻璃 (Modern IDE Frosted Glass) CSS elevation & token layer.
 /// Layers L0-L4 glass elevation, semantic tokens, Bento Glass Cockpit layout,

@@ -65,19 +65,38 @@ pub(super) fn save_display_mode_preference(fullscreen: bool) {
         .join("PiuLink")
         .join("Client")
         .join("default-stream-settings.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return;
-    };
+    save_display_mode_preference_to_path(&path, fullscreen);
+}
+
+fn save_display_mode_preference_to_path(path: &std::path::Path, fullscreen: bool) {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let mut value = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
             "displayMode".to_string(),
-            serde_json::Value::String(if fullscreen { "fullscreen" } else { "windowed" }.to_string()),
+            serde_json::Value::String(
+                if fullscreen { "fullscreen" } else { "windowed" }.to_string(),
+            ),
         );
-        if let Ok(updated) = serde_json::to_string_pretty(&value) {
-            let _ = std::fs::write(&path, updated);
+        let Ok(updated) = serde_json::to_string_pretty(&value) else {
+            return;
+        };
+        let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp_path, &updated).is_ok() {
+            if std::fs::rename(&tmp_path, path).is_err() {
+                let _ = std::fs::write(path, &updated);
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = std::fs::write(path, &updated);
         }
     }
 }
@@ -431,10 +450,45 @@ pub(super) fn new_state(
 #[cfg(test)]
 mod tests {
     use super::{
-        load_bool_setting_at, save_bool_setting_at, HOST_SCREEN_OFF_VALUE,
-        LOCK_ON_DISCONNECT_VALUE,
+        load_bool_setting_at, save_bool_setting_at, save_display_mode_preference_to_path,
+        HOST_SCREEN_OFF_VALUE, LOCK_ON_DISCONNECT_VALUE,
     };
     use windows_sys::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
+
+    #[test]
+    fn save_display_mode_preference_creates_missing_file_and_preserves_existing_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-player-disp-pref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("Client").join("default-stream-settings.json");
+
+        save_display_mode_preference_to_path(&path, false);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["displayMode"], "windowed");
+
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "resolution": "2560x1440",
+                "displayMode": "windowed"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        save_display_mode_preference_to_path(&path, true);
+        let updated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(updated["resolution"], "2560x1440");
+        assert_eq!(updated["displayMode"], "fullscreen");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn host_screen_off_round_trips_through_registry() {

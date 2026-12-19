@@ -446,7 +446,12 @@ unsafe fn wndproc_inner(
                         }
                         HotkeyAction::Release => state.release(window),
                         HotkeyAction::OpenMenu => state.open_menu(window),
-                        HotkeyAction::ToggleFullscreen => state.toggle_fullscreen(window),
+                        HotkeyAction::ToggleFullscreen => {
+                            state.toggle_fullscreen(window);
+                            super::state::save_display_mode_preference(
+                                state.windowed.get().is_some(),
+                            );
+                        }
                     }
                     return 0;
                 }

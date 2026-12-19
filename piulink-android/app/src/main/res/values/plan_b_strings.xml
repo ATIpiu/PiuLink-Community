@@ -2,8 +2,11 @@
 <resources>
     <string name="settings_filter_all">All</string>
     <string name="settings_filter_display">Display</string>
-    <string name="settings_filter_input">Input</string>
+    <string name="settings_filter_input">Controls</string>
     <string name="settings_filter_audio">Audio</string>
+    <string name="settings_filter_connect">Connect</string>
+    <string name="settings_quick_more">More</string>
+    <string name="settings_quick_theme_auto">Auto</string>
     <string name="settings_quick_bitrate_auto">Auto</string>
     <string name="settings_quick_bitrate_fixed">Fixed</string>
     <string name="settings_quick_smart_display">Smart Super Display</string>

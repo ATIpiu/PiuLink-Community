@@ -604,6 +604,7 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
+            let mut start_drag = false;
             if let Some(state) = get_state(hwnd) {
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
@@ -612,14 +613,19 @@ unsafe extern "system" fn wnd_proc(
                     state.pressed = hit;
                     InvalidateRect(hwnd, null(), 0);
                 } else if y <= state.header_height {
-                    // Allow dragging the dialog by its top header area.
-                    ReleaseCapture();
-                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
+                    start_drag = true;
                 }
+            }
+            if start_drag {
+                // Allow dragging the dialog by its top header area after releasing `&mut DialogState`
+                // so synchronous `wnd_proc` re-entry during modal Win32 drag cannot alias `state`.
+                ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
             }
             0
         }
         WM_LBUTTONUP => {
+            let mut should_destroy = false;
             if let Some(state) = get_state(hwnd) {
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
@@ -631,39 +637,49 @@ unsafe extern "system" fn wnd_proc(
                     match hit {
                         HitTarget::Allow => {
                             state.decision = ApprovalDecision::AllowOnce;
-                            DestroyWindow(hwnd);
+                            should_destroy = true;
                         }
                         HitTarget::Deny | HitTarget::Close => {
                             state.decision = ApprovalDecision::Deny;
-                            DestroyWindow(hwnd);
+                            should_destroy = true;
                         }
                         HitTarget::None => {}
                     }
                 }
             }
+            if should_destroy {
+                DestroyWindow(hwnd);
+            }
             0
         }
         WM_KEYDOWN => {
+            let mut should_destroy = false;
             if let Some(state) = get_state(hwnd) {
                 let vk = wparam as u16;
                 if vk == VK_RETURN {
                     state.decision = ApprovalDecision::AllowOnce;
-                    DestroyWindow(hwnd);
-                    return 0;
+                    should_destroy = true;
                 } else if vk == VK_ESCAPE {
                     state.decision = ApprovalDecision::Deny;
-                    DestroyWindow(hwnd);
-                    return 0;
+                    should_destroy = true;
                 }
+            }
+            if should_destroy {
+                DestroyWindow(hwnd);
+                return 0;
             }
             0
         }
         WM_TIMER => {
+            let mut should_destroy = false;
             if let Some(state) = get_state(hwnd) {
                 if state.should_cancel.as_ref().is_some_and(|f| f()) {
                     state.cancelled = true;
-                    DestroyWindow(hwnd);
+                    should_destroy = true;
                 }
+            }
+            if should_destroy {
+                DestroyWindow(hwnd);
             }
             0
         }

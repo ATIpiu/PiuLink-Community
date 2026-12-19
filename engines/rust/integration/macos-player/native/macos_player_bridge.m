@@ -125,6 +125,7 @@ struct PLWindowHandle {
     bool ungrab_chord_armed;
     bool ungrab_chord_tainted;
     uint32_t last_flags;
+    uint16_t active_mod_mask;
     IOPMAssertionID sleep_assertion;
     bool has_sleep_assertion;
 };
@@ -147,6 +148,20 @@ static int32_t pl_modifiers_from_flags(NSEventModifierFlags flags) {
     if (flags & NSEventModifierFlagOption) mods |= 0x04;
     if (flags & NSEventModifierFlagCommand) mods |= 0x08;
     return mods;
+}
+
+static int pl_mod_slot_for_keycode(uint16_t keyCode) {
+    switch (keyCode) {
+        case 56: return 0; // LShift
+        case 60: return 1; // RShift
+        case 59: return 2; // LControl
+        case 62: return 3; // RControl
+        case 58: return 4; // LOption
+        case 61: return 5; // ROption
+        case 55: return 6; // LCommand
+        case 54: return 7; // RCommand
+        default: return -1;
+    }
 }
 
 static void pl_layout_hud(PLPlayerView *view) {
@@ -207,7 +222,29 @@ static void pl_layout_hud(PLPlayerView *view) {
 
 - (void)windowDidResignKey:(NSNotification *)notification {
     (void)notification;
-    if (!self.owner || !self.owner->mouse_captured) return;
+    if (!self.owner) return;
+    self.owner->ungrab_chord_armed = false;
+    self.owner->ungrab_chord_tainted = false;
+    static const int32_t kModKeyCodes[8] = { 56, 60, 59, 62, 58, 61, 55, 54 };
+    static const NSEventModifierFlags kModMasks[8] = {
+        NSEventModifierFlagShift, NSEventModifierFlagShift,
+        NSEventModifierFlagControl, NSEventModifierFlagControl,
+        NSEventModifierFlagOption, NSEventModifierFlagOption,
+        NSEventModifierFlagCommand, NSEventModifierFlagCommand,
+    };
+    uint16_t mask = self.owner->active_mod_mask;
+    uint32_t prev_flags = self.owner->last_flags;
+    self.owner->active_mod_mask = 0;
+    self.owner->last_flags = 0;
+    for (int i = 0; i < 8; i++) {
+        bool was_down = ((mask & (1u << i)) != 0) ||
+                        (mask == 0 && (i % 2 == 0) && (prev_flags & kModMasks[i]) != 0);
+        if (was_down) {
+            PLWindowEvent ev = { PL_EV_KEY, kModKeyCodes[i], 0, 0, 0 };
+            pl_push_event(self.owner, ev);
+        }
+    }
+    if (!self.owner->mouse_captured) return;
     self.owner->mouse_captured = false;
     if (self.owner->view) {
         self.owner->view.mouseCaptured = NO;
@@ -647,6 +684,18 @@ static void pl_release_mouse_capture(PLWindowHandle *h, bool openToolbar);
         case 57: down = (flags & NSEventModifierFlagCapsLock) ? 1 : 0; break;
         default: down = (cur > prev) ? 1 : 0; break;
     }
+    int modSlot = pl_mod_slot_for_keycode(event.keyCode);
+    if (modSlot >= 0) {
+        if (down) {
+            self.owner->active_mod_mask |= (uint16_t)(1u << modSlot);
+        } else {
+            self.owner->active_mod_mask &= (uint16_t)~(1u << modSlot);
+        }
+    }
+    if ((flags & NSEventModifierFlagShift) == 0) self.owner->active_mod_mask &= (uint16_t)~0x03u;
+    if ((flags & NSEventModifierFlagControl) == 0) self.owner->active_mod_mask &= (uint16_t)~0x0Cu;
+    if ((flags & NSEventModifierFlagOption) == 0) self.owner->active_mod_mask &= (uint16_t)~0x30u;
+    if ((flags & NSEventModifierFlagCommand) == 0) self.owner->active_mod_mask &= (uint16_t)~0xC0u;
     PLWindowEvent ev = {
         PL_EV_KEY,
         (int32_t)event.keyCode,
@@ -1118,7 +1167,7 @@ int32_t pl_gamepads_poll(PLGamepadState *out_buf, int32_t max_count, bool swap_f
 // CoreAudio AudioQueue Low-Latency PCM Playout
 // -----------------------------------------------------------------------------
 
-#define PL_AUDIO_BUFFERS 8
+#define PL_AUDIO_BUFFERS 24
 #define PL_AUDIO_BUF_BYTES 16384
 
 typedef struct PLAudioHandle {
@@ -1250,6 +1299,7 @@ typedef struct PLVtDecoder {
     size_t pps_len;
     uint64_t decoded_frames;
     bool last_decode_ok;
+    OSStatus last_cb_status;
 } PLVtDecoder;
 
 static void pl_vt_output_cb(
@@ -1270,9 +1320,12 @@ static void pl_vt_output_cb(
     if (status == noErr && imageBuffer != NULL) {
         dec->decoded_frames++;
         dec->last_decode_ok = true;
+        dec->last_cb_status = noErr;
         if (dec->window) {
             pl_window_present_pixelbuffer(dec->window, (CVPixelBufferRef)imageBuffer);
         }
+    } else {
+        dec->last_cb_status = status;
     }
 }
 
@@ -1588,6 +1641,7 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
     }
 
     dec->last_decode_ok = false;
+    dec->last_cb_status = noErr;
     VTDecodeInfoFlags flags_out = 0;
     st = VTDecompressionSessionDecodeFrame(dec->session, sample_buf, 0, NULL, &flags_out);
     CFRelease(sample_buf);
@@ -1595,6 +1649,13 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
         fprintf(stderr, "PiuLinkStream: VTDecompressionSessionDecodeFrame failed (codec=%d st=%d)\n",
                 dec->codec, (int)st);
         return -1;
+    }
+    if (!(flags_out & kVTDecodeInfo_Asynchronous) &&
+        !(flags_out & kVTDecodeInfo_FrameDropped) &&
+        !dec->last_decode_ok) {
+        fprintf(stderr, "PiuLinkStream: VTDecompressionSessionDecodeFrame callback failed (codec=%d cb_st=%d flags=0x%x)\n",
+                dec->codec, (int)dec->last_cb_status, (unsigned)flags_out);
+        return dec->last_cb_status != noErr ? (int32_t)dec->last_cb_status : -1;
     }
 
     if (out_decoded_total) *out_decoded_total = dec->decoded_frames;

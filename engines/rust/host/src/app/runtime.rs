@@ -423,7 +423,7 @@ pub(crate) fn run() -> Result<()> {
     if !gated {
         sessions.recover_display_on_start();
     }
-    if installed && !gated {
+    if installed {
         release_leased_owned_vdd(owned_vdd.as_ref());
     }
     let audio_recovery = audio_route::recover_while_running()

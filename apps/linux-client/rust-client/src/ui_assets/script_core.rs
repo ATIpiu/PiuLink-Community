@@ -29,6 +29,32 @@ pub(super) fn render_script_core(
         navFiles: '文件传输',
         navSettings: '设置',
         navDiag: '诊断与更新',
+        navDiagShort: '设备自查',
+        roleRemote: '控制远端',
+        roleHost: '本机被控',
+        roleGeneral: '通用与诊断',
+        subStreamNet: '画面与网络',
+        subHostService: '被控服务与授权',
+        settingsStreamMetaTitle: '画面、帧率与音频',
+        prefResolution: '分辨率 (宽 × 高)',
+        prefResolutionHint: '连接远端主机时的默认视频流分辨率',
+        prefFps: '帧率上限 (FPS)',
+        prefFpsHint: '目标串流刷新率',
+        prefBitrate: '目标码率 (kbps)',
+        prefBitrateHint: '更高码率提供更清晰画面，建议局域网 20000+ kbps',
+        prefCodec: '视频编码格式',
+        prefCodecHint: '优先使用硬件编解码支持的格式',
+        prefAudio: '音频声道',
+        prefAudioHint: '远端声音回传声道布局',
+        prefPacing: '帧同步策略 (Pacing)',
+        prefPacingHint: '在最低延迟与画面平滑度之间平衡',
+        prefHdrHint: '在支持的显示器与编码器上启用 HDR 10-bit 串流',
+        hostSessionMode: '采集会话模式',
+        hostSessionModeHint: '按当前桌面环境切换 Desktop / Niri / Headless 模式',
+        hostInviteMetaHint: '开启后可生成跨网直连邀请链接，随时支持轮换或关闭。',
+        sshExecTitle: '远程命令执行',
+        sshExecHint: '选择已保存的 SSH 主机并运行命令查看实时输出。',
+        diagReportLabel: '本机运行环境自查结果',
         toggleTheme: '切换主题',
         devicesTitle: '我的设备',
         devicesSub: '管理远程 PiuLink 主机、邀请链接 P2P 直连、屏幕与多窗口串流',
@@ -91,6 +117,32 @@ pub(super) fn render_script_core(
         navFiles: 'File Transfer',
         navSettings: 'Settings',
         navDiag: 'Diagnostics',
+        navDiagShort: 'Self-Check',
+        roleRemote: 'Control Remote',
+        roleHost: 'Local Host',
+        roleGeneral: 'General & Diag',
+        subStreamNet: 'Video & Network',
+        subHostService: 'Host Service & Auth',
+        settingsStreamMetaTitle: 'Video, FPS & Audio',
+        prefResolution: 'Resolution (W × H)',
+        prefResolutionHint: 'Default stream resolution when connecting to remote hosts',
+        prefFps: 'Frame Rate Cap (FPS)',
+        prefFpsHint: 'Target stream refresh rate',
+        prefBitrate: 'Target Bitrate (kbps)',
+        prefBitrateHint: 'Higher bitrate improves sharpness; 20000+ kbps recommended on LAN',
+        prefCodec: 'Video Codec',
+        prefCodecHint: 'Prefer a codec supported by hardware encode/decode',
+        prefAudio: 'Audio Channels',
+        prefAudioHint: 'Remote audio channel layout',
+        prefPacing: 'Frame Pacing',
+        prefPacingHint: 'Balance between lowest latency and smoothest video',
+        prefHdrHint: 'Enable 10-bit HDR streaming on supported displays and encoders',
+        hostSessionMode: 'Capture Session Mode',
+        hostSessionModeHint: 'Switch between Desktop / Niri / Headless for your environment',
+        hostInviteMetaHint: 'Enable P2P invite links for cross-network direct connections.',
+        sshExecTitle: 'Remote Command Execution',
+        sshExecHint: 'Pick a saved SSH host and run commands to view output.',
+        diagReportLabel: 'Local Environment Self-Check',
         toggleTheme: 'Toggle Theme',
         devicesTitle: 'My Devices',
         devicesSub: 'Manage remote PiuLink hosts, P2P invite links, displays, and multi-window streaming',
@@ -192,17 +244,67 @@ pub(super) fn render_script_core(
       return data;
     }}
 
-    // Tab switching
+    // Tab & V6.6 Settings 3-Scope Role switching
+    function switchTab(tab) {{
+      if (!tab) return;
+      document.querySelectorAll('.pl-tab').forEach(s => s.classList.toggle('active', s.id === 'tab-' + tab));
+
+      const isSettingsScope = tab === 'settings' || tab === 'local-host' || tab === 'ssh' || tab === 'diagnostics';
+      const chrome = document.getElementById('pl-settings-chrome');
+      if (chrome) chrome.classList.toggle('visible', isSettingsScope);
+
+      // Highlight top bar & nav buttons
+      document.querySelectorAll('.pl-nav-btn').forEach(b => {{
+        const bt = b.getAttribute('data-tab');
+        if (b.hasAttribute('data-top-settings')) {{
+          b.classList.toggle('active', tab === 'settings' || tab === 'local-host' || tab === 'ssh');
+          b.classList.toggle('on', tab === 'settings' || tab === 'local-host' || tab === 'ssh');
+        }} else {{
+          const isMatch = bt === tab;
+          b.classList.toggle('active', isMatch);
+          b.classList.toggle('on', isMatch);
+        }}
+      }});
+
+      // Sync 3-scope role switcher & contextual sub-tabs
+      const role = tab === 'settings' ? 'remote' : (tab === 'diagnostics' ? 'general' : 'host');
+      document.querySelectorAll('.roleseg button').forEach(b => {{
+        const target = b.getAttribute('data-role-switch');
+        const on = (role === 'remote' && target === 'settings')
+          || (role === 'host' && target === 'local-host')
+          || (role === 'general' && target === 'diagnostics');
+        b.classList.toggle('on', on);
+      }});
+
+      const subRemote = document.getElementById('pl-subtabs-remote');
+      const subHost = document.getElementById('pl-subtabs-host');
+      const subGeneral = document.getElementById('pl-subtabs-general');
+      if (subRemote) subRemote.hidden = role !== 'remote';
+      if (subHost) {{
+        subHost.hidden = role !== 'host';
+        subHost.querySelectorAll('button').forEach(b => {{
+          b.classList.toggle('on', b.getAttribute('data-role-switch') === tab);
+        }});
+      }}
+      if (subGeneral) subGeneral.hidden = role !== 'general';
+
+      if (tab === 'local-host') refreshLocalHost();
+      if (tab === 'diagnostics') refreshDiagnostics();
+      if (tab === 'ssh') refreshSsh();
+      if (tab === 'files') refreshFiles();
+      if (tab === 'settings') refreshPrefs();
+    }}
+
     document.querySelectorAll('.pl-nav-btn').forEach(btn => {{
       btn.addEventListener('click', () => {{
-        const tab = btn.getAttribute('data-tab');
-        document.querySelectorAll('.pl-nav-btn').forEach(b => b.classList.toggle('active', b === btn));
-        document.querySelectorAll('.pl-tab').forEach(s => s.classList.toggle('active', s.id === 'tab-' + tab));
-        if (tab === 'local-host') refreshLocalHost();
-        if (tab === 'diagnostics') refreshDiagnostics();
-        if (tab === 'ssh') refreshSsh();
-        if (tab === 'files') refreshFiles();
-        if (tab === 'settings') refreshPrefs();
+        switchTab(btn.getAttribute('data-tab'));
+      }});
+    }});
+
+    document.querySelectorAll('[data-role-switch]').forEach(btn => {{
+      if (btn.classList.contains('pl-nav-btn')) return;
+      btn.addEventListener('click', () => {{
+        switchTab(btn.getAttribute('data-role-switch'));
       }});
     }});
 

@@ -2,15 +2,16 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -145,12 +146,22 @@ pub fn sign_device_proof(
     Ok((key, sig))
 }
 
+fn format_authority_host_port(host: &str, port: u16) -> String {
+    let bare = host.trim().trim_matches(['[', ']']);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
 pub fn read_companion_fingerprint_tcp(host: &str, port: u16) -> Result<String, String> {
-    let addr: SocketAddr = format!("{host}:{port}")
+    let authority = format_authority_host_port(host, port);
+    let addr: SocketAddr = authority
         .to_socket_addrs()
         .ok()
         .and_then(|mut it| it.next())
-        .ok_or_else(|| format!("无法解析伴随服务地址 {host}:{port}"))?;
+        .ok_or_else(|| format!("无法解析伴随服务地址 {authority}"))?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
         .map_err(|e| format!("连接伴随服务 {port} 失败：{e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
@@ -197,86 +208,439 @@ pub struct ResolvedP2pInvite {
     pub addresses: Vec<String>,
 }
 
-fn curl_post_json_status(url: &str, body: &str, max_time_secs: u64) -> Result<(u16, String), String> {
-    let out = Command::new("/usr/bin/curl")
-        .args([
-            "-sS",
-            "--http1.1",
-            "--connect-timeout",
-            "4",
-            "--max-time",
-            &max_time_secs.to_string(),
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "-w",
-            "\n__STATUS:%{http_code}",
-            "-d",
-            body,
-            url,
-        ])
-        .output()
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedClientInvite {
+    pub service_base: String,
+    pub room: String,
+    pub host_id: String,
+    pub host_key: Option<String>,
+    pub access_secret: Option<String>,
+    pub local_hints: Vec<(String, u16)>,
+}
+
+const DEFAULT_GAMESTREAM_HTTP_PORT: u16 = 48989;
+const TUNNEL_TCP_PORTS: [u16; 4] = [48984, 48989, 49010, 48011];
+const TUNNEL_UDP_PORTS: [u16; 4] = [48998, 48999, 49000, 49010];
+
+fn parse_local_invite_hint(hint: &str) -> Result<(String, u16), String> {
+    if hint.is_empty() || hint.contains('%') {
+        return Err("邀请链接中的本地地址提示无效。".into());
+    }
+    let (ip, port) = match hint.parse::<IpAddr>() {
+        Ok(ip) => (ip, DEFAULT_GAMESTREAM_HTTP_PORT),
+        Err(_) => {
+            let sa: SocketAddr = hint
+                .parse()
+                .map_err(|_| "邀请链接中的本地地址提示无效。".to_owned())?;
+            if !(1024..=65514).contains(&sa.port()) {
+                return Err("邀请链接中的本地端口提示超出范围。".into());
+            }
+            (sa.ip(), sa.port())
+        }
+    };
+    let is_local = match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private() || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_none() && (v6.segments()[0] & 0xfe00) == 0xfc00,
+    };
+    if !is_local {
+        return Err("邀请链接中的本地地址提示不是局域网地址。".into());
+    }
+    Ok((ip.to_string(), port))
+}
+
+pub fn parse_client_invite_url(link: &str) -> Result<ParsedClientInvite, String> {
+    let trimmed = link.trim();
+    let (prefix, fragment) = trimmed
+        .split_once("join#")
+        .or_else(|| trimmed.split_once('#'))
+        .ok_or_else(|| "邀请链接格式无效。".to_owned())?;
+    let service_base = crate::state::normalize_rendezvous_server(prefix)
+        .ok_or_else(|| "邀请链接必须使用有效的 HTTPS 服务地址。".to_owned())?;
+    let parts: Vec<&str> = fragment.splitn(5, '.').collect();
+    if parts.len() != 2 && parts.len() != 5 {
+        return Err("邀请链接格式无效。".into());
+    }
+    let room = parts[0].trim();
+    if room.len() != 64
+        || !room
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("邀请链接房间凭据无效。".into());
+    }
+    let host_uuid =
+        Uuid::parse_str(parts[1].trim()).map_err(|_| "邀请链接主机标识无效。".to_owned())?;
+    let host_id = host_uuid.hyphenated().to_string();
+    if parts.len() == 2 {
+        return Ok(ParsedClientInvite {
+            service_base,
+            room: room.to_owned(),
+            host_id,
+            host_key: None,
+            access_secret: None,
+            local_hints: Vec::new(),
+        });
+    }
+    let valid_hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid_hex64(parts[2]) || !valid_hex64(parts[3]) || parts[4].len() > 192 {
+        return Err("邀请链接安全指纹或凭据无效。".into());
+    }
+    let mut local_hints = Vec::new();
+    if !parts[4].is_empty() {
+        for (idx, raw_hint) in parts[4].split('~').enumerate() {
+            if idx >= 4 {
+                return Err("邀请链接地址提示过多。".into());
+            }
+            if !raw_hint.is_empty() {
+                local_hints.push(parse_local_invite_hint(raw_hint)?);
+            }
+        }
+    }
+    Ok(ParsedClientInvite {
+        service_base,
+        room: room.to_owned(),
+        host_id,
+        host_key: Some(parts[2].to_ascii_uppercase()),
+        access_secret: Some(parts[3].to_ascii_uppercase()),
+        local_hints,
+    })
+}
+
+fn is_usable_resolved_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            let is_clash_fake = a == 198 && (b == 18 || b == 19);
+            !is_clash_fake
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && a > 0
+                && a < 224
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_usable_resolved_ip(IpAddr::V4(v4));
+            }
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (v6.segments()[0] & 0xffc0) != 0xfe80
+        }
+    }
+}
+
+fn parse_http_month(name: &str) -> Option<i64> {
+    if name.eq_ignore_ascii_case("Jan") {
+        Some(1)
+    } else if name.eq_ignore_ascii_case("Feb") {
+        Some(2)
+    } else if name.eq_ignore_ascii_case("Mar") {
+        Some(3)
+    } else if name.eq_ignore_ascii_case("Apr") {
+        Some(4)
+    } else if name.eq_ignore_ascii_case("May") {
+        Some(5)
+    } else if name.eq_ignore_ascii_case("Jun") {
+        Some(6)
+    } else if name.eq_ignore_ascii_case("Jul") {
+        Some(7)
+    } else if name.eq_ignore_ascii_case("Aug") {
+        Some(8)
+    } else if name.eq_ignore_ascii_case("Sep") {
+        Some(9)
+    } else if name.eq_ignore_ascii_case("Oct") {
+        Some(10)
+    } else if name.eq_ignore_ascii_case("Nov") {
+        Some(11)
+    } else if name.eq_ignore_ascii_case("Dec") {
+        Some(12)
+    } else {
+        None
+    }
+}
+
+fn days_in_http_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_http_date_unix(value: &str) -> Option<i64> {
+    let parts: Vec<&str> = value.trim().split_whitespace().collect();
+    let (day, month, year, hms_str) = match parts.as_slice() {
+        [wkday, d, m, y, hms, tz] if wkday.ends_with(',') && tz.eq_ignore_ascii_case("GMT") => {
+            (d.parse::<i64>().ok()?, parse_http_month(m)?, y.parse::<i64>().ok()?, *hms)
+        }
+        [wkday, dmy, hms, tz] if wkday.ends_with(',') && tz.eq_ignore_ascii_case("GMT") => {
+            let mut segs = dmy.split('-');
+            let d: i64 = segs.next()?.parse().ok()?;
+            let m = parse_http_month(segs.next()?)?;
+            let y_raw = segs.next()?;
+            if segs.next().is_some() {
+                return None;
+            }
+            let y: i64 = if y_raw.len() == 2 {
+                let yy: i64 = y_raw.parse().ok()?;
+                if yy < 70 { 2000 + yy } else { 1900 + yy }
+            } else {
+                y_raw.parse().ok()?
+            };
+            (d, m, y, *hms)
+        }
+        [wkday, m, d, hms, y] if !wkday.ends_with(',') => {
+            (d.parse::<i64>().ok()?, parse_http_month(m)?, y.parse::<i64>().ok()?, *hms)
+        }
+        _ => return None,
+    };
+    let mut hms = hms_str.split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1970..=9999).contains(&year)
+        || !(1..=days_in_http_month(year, month)).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn anchored_unix_secs(server_clock: Option<(i64, Instant)>) -> Result<i64, String> {
+    if let Some((unix_sec, captured)) = server_clock {
+        return Ok(unix_sec.saturating_add(captured.elapsed().as_secs() as i64));
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .map_err(|_| "本机系统时间无效，无法签署直连请求。".to_owned())
+}
+
+fn escape_curl_config_value(value: &str) -> Option<String> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return None;
+    }
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    Some(out)
+}
+
+/// Splits raw `curl -i` output (before `\n__STATUS:`) into `(body, parsed_date_unix)`,
+/// skipping any intermediate `HTTP/1.x 100 Continue` or proxy `200 Connection established` blocks.
+fn split_curl_http_response(raw_with_headers: &str) -> (&str, Option<i64>) {
+    let mut rest = raw_with_headers;
+    let mut last_headers: Option<&str> = None;
+    while rest.starts_with("HTTP/") {
+        if let Some(pos) = rest.find("\r\n\r\n") {
+            last_headers = Some(&rest[..pos]);
+            rest = &rest[pos + 4..];
+        } else if let Some(pos) = rest.find("\n\n") {
+            last_headers = Some(&rest[..pos]);
+            rest = &rest[pos + 2..];
+        } else {
+            break;
+        }
+    }
+    let server_date = last_headers.and_then(|hdrs| {
+        hdrs.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("date")
+                .then(|| parse_http_date_unix(v.trim()))
+                .flatten()
+        })
+    });
+    (rest, server_date)
+}
+
+struct CurlResponse {
+    status: u16,
+    body: String,
+    server_date: Option<i64>,
+}
+
+fn curl_post_rendezvous(
+    url: &str,
+    bearer_room: Option<&str>,
+    json_body: Option<&str>,
+    max_time_secs: u64,
+) -> Result<CurlResponse, String> {
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-sS",
+        "-g",
+        "-i",
+        "--http1.1",
+        "--connect-timeout",
+        "4",
+        "--max-time",
+        &max_time_secs.to_string(),
+        "-X",
+        "POST",
+    ]);
+    if bearer_room.is_some() {
+        cmd.args(["--config", "-"]);
+    }
+    if let Some(body) = json_body {
+        cmd.args(["-H", "Content-Type: application/json", "-d", body]);
+    } else {
+        cmd.args(["-H", "Content-Length: 0"]);
+    }
+    cmd.args(["-w", "\n__STATUS:%{http_code}", url])
+        .stdin(if bearer_room.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("请求 {url} 失败：{e}"))?;
+    if let Some(room) = bearer_room {
+        let escaped = escape_curl_config_value(room)
+            .ok_or_else(|| "邀请凭据包含非法字符。".to_owned())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let cfg_line = format!("header = \"Authorization: Bearer {escaped}\"\n");
+            if stdin.write_all(cfg_line.as_bytes()).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("向 curl 传递授权头失败 ({url})"));
+            }
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("等待 {url} 响应失败：{e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(format!("请求 {url} 失败：{err}"));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let (body_part, status_part) = text
+    let (raw_part, status_part) = text
         .rsplit_once("\n__STATUS:")
         .ok_or_else(|| format!("解析 {url} 响应状态失败"))?;
-    let code = status_part
+    let status = status_part
         .trim()
         .parse::<u16>()
         .map_err(|_| format!("解析 {url} HTTP 状态码失败"))?;
-    Ok((code, body_part.to_owned()))
+    let (body_slice, server_date) = split_curl_http_response(raw_part);
+    Ok(CurlResponse {
+        status,
+        body: body_slice.to_owned(),
+        server_date,
+    })
 }
 
-/// Concurrently races `v1/resolve` across all candidate rendezvous servers using
-/// `std::thread` + `std::sync::mpsc::channel` and returns the first server that succeeds.
+fn map_rendezvous_http_error(code: u16) -> (u8, String) {
+    match code {
+        401 => (
+            3,
+            "邀请凭据被拒绝（HTTP 401）。请在被控电脑重新复制邀请链接。".into(),
+        ),
+        403 => (
+            3,
+            "主机的公网入口未开启（HTTP 403）。请在被控电脑开启「允许公网直连」，或在同一局域网重试。"
+                .into(),
+        ),
+        404 => (
+            2,
+            "邀请已关闭、已过期或主机离线（HTTP 404）。请在被控电脑检查邀请状态。".into(),
+        ),
+        429 => (2, "主机正在建立其他直连（HTTP 429），请稍后重试。".into()),
+        other => (
+            1,
+            format!("邀请服务暂时无法处理这次跨网连接（HTTP {other}）。请稍后再试。"),
+        ),
+    }
+}
+
+fn record_prioritized_error(best: &mut Option<(u8, String)>, next: (u8, String)) {
+    if best.as_ref().is_none_or(|(prio, _)| next.0 > *prio) {
+        *best = Some(next);
+    }
+}
+
+/// Concurrently races `POST {base}v1/resolve` (with `Authorization: Bearer <room>` and empty body)
+/// across all candidate rendezvous servers and returns the first server that succeeds.
 pub fn resolve_p2p_invite_client(
-    direct_bin: &Path,
+    _direct_bin: &Path,
     candidate_servers: Vec<String>,
     room: &str,
     host_id: &str,
 ) -> Result<ResolvedP2pInvite, String> {
     let servers = crate::state::normalize_rendezvous_server_list(&candidate_servers);
-    if !direct_bin.exists() {
-        return Ok(ResolvedP2pInvite {
-            service_base: servers[0].clone(),
-            addresses: Vec::new(),
-        });
-    }
-    let body = json!({ "room": room, "hostId": host_id }).to_string();
-    let (tx, rx) = mpsc::channel::<Result<ResolvedP2pInvite, String>>();
+    let room_trimmed = room.trim().to_owned();
+    let expected_host_id = host_id.trim().to_owned();
+    let (tx, rx) = mpsc::channel::<Result<ResolvedP2pInvite, (u8, String)>>();
     let total = servers.len();
 
     for base in servers {
         let tx_clone = tx.clone();
-        let body_clone = body.clone();
+        let room_clone = room_trimmed.clone();
+        let host_clone = expected_host_id.clone();
         thread::spawn(move || {
             let url = format!("{base}v1/resolve");
-            let res = match curl_post_json_status(&url, &body_clone, 5) {
-                Ok((code, resp)) if (200..300).contains(&code) => {
-                    let val: Value = serde_json::from_str(&resp).unwrap_or(Value::Null);
-                    let addrs = val
-                        .get("addresses")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(ToOwned::to_owned)
-                                .collect()
+            let res = match curl_post_rendezvous(&url, Some(&room_clone), None, 5) {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    let val: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
+                    let got_host = val.get("hostId").and_then(Value::as_str).unwrap_or("");
+                    if !host_clone.is_empty()
+                        && !got_host.is_empty()
+                        && !got_host.eq_ignore_ascii_case(&host_clone)
+                    {
+                        Err((2, "邀请链接主机标识与登记记录不一致。".into()))
+                    } else {
+                        let addrs: Vec<String> = val
+                            .get("addresses")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .filter(|s| {
+                                        s.parse::<IpAddr>()
+                                            .is_ok_and(is_usable_resolved_ip)
+                                    })
+                                    .map(ToOwned::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Ok(ResolvedP2pInvite {
+                            service_base: base,
+                            addresses: addrs,
                         })
-                        .unwrap_or_default();
-                    Ok(ResolvedP2pInvite {
-                        service_base: base,
-                        addresses: addrs,
-                    })
+                    }
                 }
-                Ok((code, resp)) => Err(format!("解析 P2P 邀请失败 ({url}) HTTP {code}: {}", resp.trim())),
-                Err(e) => Err(e),
+                Ok(resp) => Err(map_rendezvous_http_error(resp.status)),
+                Err(e) => Err((0, e)),
             };
             let _ = tx_clone.send(res);
         });
@@ -284,7 +648,7 @@ pub fn resolve_p2p_invite_client(
     drop(tx);
 
     let mut fallback_ok: Option<ResolvedP2pInvite> = None;
-    let mut last_err = String::from("所有打洞服务器均未响应。");
+    let mut best_err: Option<(u8, String)> = None;
     for _ in 0..total {
         match rx.recv() {
             Ok(Ok(resolved)) => {
@@ -295,16 +659,16 @@ pub fn resolve_p2p_invite_client(
                     fallback_ok = Some(resolved);
                 }
             }
-            Ok(Err(err)) => {
-                last_err = err;
-            }
+            Ok(Err(err)) => record_prioritized_error(&mut best_err, err),
             Err(_) => break,
         }
     }
     if let Some(ok) = fallback_ok {
         Ok(ok)
     } else {
-        Err(last_err)
+        Err(best_err
+            .map(|(_, msg)| msg)
+            .unwrap_or_else(|| "所有打洞服务器均未响应。".into()))
     }
 }
 
@@ -314,41 +678,54 @@ pub fn race_p2p_open_client(
     candidate_servers: Vec<String>,
     open_payload: &Value,
 ) -> Result<(String, Value), String> {
+    race_p2p_open_client_with_room(candidate_servers, None, open_payload)
+}
+
+fn race_p2p_open_client_with_room(
+    candidate_servers: Vec<String>,
+    bearer_room: Option<&str>,
+    open_payload: &Value,
+) -> Result<(String, Value), String> {
     let servers = crate::state::normalize_rendezvous_server_list(&candidate_servers);
     let body = serde_json::to_string(open_payload)
         .map_err(|e| format!("序列化 P2P open 请求失败：{e}"))?;
-    let (tx, rx) = mpsc::channel::<Result<(String, Value), String>>();
+    let room_opt = bearer_room.map(ToOwned::to_owned);
+    let (tx, rx) = mpsc::channel::<Result<(String, Value), (u8, String)>>();
     let total = servers.len();
 
     for base in servers {
         let tx_clone = tx.clone();
         let body_clone = body.clone();
+        let room_clone = room_opt.clone();
         thread::spawn(move || {
             let url = format!("{base}v2/open");
-            let res = match curl_post_json_status(&url, &body_clone, 8) {
-                Ok((code, resp)) if (200..300).contains(&code) => {
-                    match serde_json::from_str::<Value>(&resp) {
+            let res = match curl_post_rendezvous(&url, room_clone.as_deref(), Some(&body_clone), 8)
+            {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    match serde_json::from_str::<Value>(&resp.body) {
                         Ok(val) => Ok((base, val)),
-                        Err(e) => Err(format!("解析 P2P open 响应失败 ({url})：{e}")),
+                        Err(e) => Err((1, format!("解析 P2P open 响应失败 ({url})：{e}"))),
                     }
                 }
-                Ok((code, resp)) => Err(format!("P2P open 失败 ({url}) HTTP {code}: {}", resp.trim())),
-                Err(e) => Err(e),
+                Ok(resp) => Err(map_rendezvous_http_error(resp.status)),
+                Err(e) => Err((0, e)),
             };
             let _ = tx_clone.send(res);
         });
     }
     drop(tx);
 
-    let mut last_err = String::from("所有打洞服务器 v2/open 均失败。");
+    let mut best_err: Option<(u8, String)> = None;
     for _ in 0..total {
         match rx.recv() {
             Ok(Ok(winner)) => return Ok(winner),
-            Ok(Err(err)) => last_err = err,
+            Ok(Err(err)) => record_prioritized_error(&mut best_err, err),
             Err(_) => break,
         }
     }
-    Err(last_err)
+    Err(best_err
+        .map(|(_, msg)| msg)
+        .unwrap_or_else(|| "所有打洞服务器 v2/open 均失败。".into()))
 }
 
 /// Races `v2/open` across all candidate servers and spawns `piulink-direct` against
@@ -359,11 +736,17 @@ pub fn spawn_p2p_client_tunnel_race(
     open_payload: &Value,
     transport_key: &str,
 ) -> Result<(String, Child, u16), String> {
+    let fallback_offer_id = open_payload
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let (winning_base, resp) = race_p2p_open_client(candidate_servers, open_payload)?;
     let lease_id = resp
         .get("leaseId")
         .or_else(|| resp.get("id"))
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!fallback_offer_id.is_empty()).then_some(fallback_offer_id))
         .ok_or_else(|| "打洞响应缺少 leaseId。".to_owned())?;
     let ticket = resp
         .get("ticket")
@@ -374,23 +757,75 @@ pub fn spawn_p2p_client_tunnel_race(
     Ok((winning_base, child, local_port))
 }
 
-pub fn spawn_p2p_client_tunnel(
+fn can_bind_all_tunnel_ports(ip: IpAddr) -> bool {
+    let mut tcp_guards = Vec::with_capacity(TUNNEL_TCP_PORTS.len());
+    for &port in &TUNNEL_TCP_PORTS {
+        let Ok(l) = TcpListener::bind(SocketAddr::new(ip, port)) else {
+            return false;
+        };
+        tcp_guards.push(l);
+    }
+    let mut udp_guards = Vec::with_capacity(TUNNEL_UDP_PORTS.len());
+    for &port in &TUNNEL_UDP_PORTS {
+        let Ok(u) = UdpSocket::bind(SocketAddr::new(ip, port)) else {
+            return false;
+        };
+        udp_guards.push(u);
+    }
+    drop(udp_guards);
+    drop(tcp_guards);
+    true
+}
+
+fn hashed_loopback_alias(host_id: &str) -> Ipv4Addr {
+    let mut h1: u32 = 0x811c_9dc5;
+    for &b in host_id.as_bytes() {
+        h1 ^= u32::from(b);
+        h1 = h1.wrapping_mul(0x0100_0193);
+    }
+    let o1 = 1 + ((h1 & 0xff) as u8 % 254);
+    let o2 = ((h1 >> 8) & 0xff) as u8;
+    let o3 = 1 + (((h1 >> 16) & 0xff) as u8 % 254);
+    Ipv4Addr::new(127, o1, o2, o3)
+}
+
+fn pick_non_colliding_loopback_host(host_id: &str) -> String {
+    let alias = IpAddr::V4(hashed_loopback_alias(host_id));
+    if can_bind_all_tunnel_ports(alias) {
+        return alias.to_string();
+    }
+    let v4_lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    if can_bind_all_tunnel_ports(v4_lo) {
+        return v4_lo.to_string();
+    }
+    let v6_lo = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    if can_bind_all_tunnel_ports(v6_lo) {
+        return v6_lo.to_string();
+    }
+    v4_lo.to_string()
+}
+
+struct SpawnedDirectTunnel {
+    listen_host: String,
+    child: Child,
+    stdin: ChildStdin,
+}
+
+fn spawn_and_wait_direct_tunnel(
     direct_bin: &Path,
+    listen_host: &str,
     service_base: &str,
     lease_id: &str,
     ticket: &str,
     transport_key: &str,
-) -> Result<(Child, u16), String> {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("分配本地隧道端口失败：{e}"))?;
-    let local_port = probe.local_addr().map(|a| a.port()).unwrap_or(48989);
-    drop(probe);
-
+) -> Result<SpawnedDirectTunnel, String> {
     let cfg = json!({
         "role": "source",
         "clientId": "source",
-        "listenHost": "127.0.0.1",
+        "listenHost": listen_host,
+        "forwardHost": "127.0.0.1",
         "ephemeralFilePort": true,
+        "reverseFileTransfer": true,
         "lease": {
             "serviceBase": service_base,
             "leaseId": lease_id,
@@ -402,20 +837,821 @@ pub fn spawn_p2p_client_tunnel(
     });
     let mut child = Command::new(direct_bin)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("启动 P2P 客户端隧道失败：{e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = writeln!(stdin, "{cfg}");
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("无法打开 piulink-direct 标准输入管道。".into());
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("无法打开 piulink-direct 标准输出管道。".into());
+    };
+    if writeln!(stdin, "{cfg}").is_err() || stdin.flush().is_err() {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("向 piulink-direct 写入隧道配置失败。".into());
     }
-    Ok((child, local_port))
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut signaled = false;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    if !signaled {
+                        let _ = ready_tx.send(Err("P2P 隧道进程提前退出。".into()));
+                    }
+                    break;
+                }
+                Ok(_) => {
+                    if signaled {
+                        // Continue draining periodic `{"type":"stats",...}` events until EOF
+                        // so piulink-direct never blocks or hits EPIPE on stdout.
+                        continue;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(ev) = serde_json::from_str::<Value>(trimmed) {
+                        match ev.get("type").and_then(Value::as_str) {
+                            Some("ready") => {
+                                signaled = true;
+                                let _ = ready_tx.send(Ok(()));
+                            }
+                            Some("error") => {
+                                signaled = true;
+                                let detail = ev
+                                    .get("message")
+                                    .or_else(|| ev.get("reason"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown");
+                                let _ = ready_tx.send(Err(detail.to_owned()));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(e) => {
+                    if !signaled {
+                        let _ = ready_tx.send(Err(format!("读取 P2P 隧道输出失败：{e}")));
+                    }
+                    break;
+                }
+            }
+        }
+    });
+
+    match ready_rx.recv_timeout(Duration::from_secs(33)) {
+        Ok(Ok(())) => Ok(SpawnedDirectTunnel {
+            listen_host: listen_host.to_owned(),
+            child,
+            stdin,
+        }),
+        Ok(Err(err)) => {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(err)
+        }
+        Err(_) => {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            Err("P2P 打洞等待超时。".into())
+        }
+    }
+}
+
+pub fn spawn_p2p_client_tunnel(
+    direct_bin: &Path,
+    service_base: &str,
+    lease_id: &str,
+    ticket: &str,
+    transport_key: &str,
+) -> Result<(Child, u16), String> {
+    let listen_host = pick_non_colliding_loopback_host(lease_id);
+    let mut spawned = spawn_and_wait_direct_tunnel(
+        direct_bin,
+        &listen_host,
+        service_base,
+        lease_id,
+        ticket,
+        transport_key,
+    )?;
+    // Re-attach stdin to Child so callers holding only `Child` do not trigger EOF cancellation.
+    spawned.child.stdin = Some(spawned.stdin);
+    Ok((spawned.child, DEFAULT_GAMESTREAM_HTTP_PORT))
+}
+
+struct ActiveClientTunnel {
+    invite_key: String,
+    listen_host: String,
+    target_endpoint: String,
+    child: Child,
+    stdin: Option<ChildStdin>,
+}
+
+impl ActiveClientTunnel {
+    fn is_live(&mut self) -> bool {
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return false;
+        }
+        let authority = format_authority_host_port(&self.listen_host, DEFAULT_GAMESTREAM_HTTP_PORT);
+        authority
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_some_and(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok())
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ActiveClientTunnel {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(Default)]
+struct ClientInviteState {
+    active_tunnel: Option<ActiveClientTunnel>,
+    recent_failure: Option<(String, Instant, String)>,
+}
+
+fn client_invite_state() -> &'static Mutex<ClientInviteState> {
+    static STATE: OnceLock<Mutex<ClientInviteState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(ClientInviteState::default()))
+}
+
+pub fn stop_active_p2p_client_tunnel() {
+    if let Ok(mut guard) = client_invite_state().lock() {
+        if let Some(mut old) = guard.active_tunnel.take() {
+            old.shutdown();
+        }
+        guard.recent_failure = None;
+    }
+}
+
+pub fn stop_active_p2p_client_tunnel_unless(keep_invite_url: Option<&str>) {
+    let keep_key = keep_invite_url
+        .and_then(|u| parse_client_invite_url(u).ok())
+        .map(|inv| format!("{}.{}", inv.room, inv.host_id));
+    if let Ok(mut guard) = client_invite_state().lock() {
+        let should_keep = match (&guard.active_tunnel, &keep_key) {
+            (Some(active), Some(k)) => &active.invite_key == k,
+            _ => false,
+        };
+        if !should_keep {
+            if let Some(mut old) = guard.active_tunnel.take() {
+                old.shutdown();
+            }
+        }
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn b64_encode_std(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[b2 & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn b64url_nopad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[b2 & 0x3f] as char);
+        }
+    }
+    out
+}
+
+fn b64_decode_bytes(b64: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((b64.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in b64.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn constant_time_eq_ascii(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut diff = ab.len() ^ bb.len();
+    for i in 0..ab.len().max(bb.len()) {
+        diff |= usize::from(*ab.get(i).unwrap_or(&0) ^ *bb.get(i).unwrap_or(&0));
+    }
+    diff == 0
+}
+
+fn openssl_sha256_upper(data: &[u8]) -> Option<String> {
+    let mut child = Command::new("/usr/bin/openssl")
+        .args(["dgst", "-sha256", "-binary"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(data).ok()?;
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() || out.stdout.len() != 32 {
+        return None;
+    }
+    let mut hex = String::with_capacity(64);
+    for b in out.stdout {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02X}");
+    }
+    Some(hex)
+}
+
+fn ensure_client_rsa_identity(stream_bin: Option<&Path>) -> Result<(String, PathBuf), String> {
+    let dir = crate::mac_runtime::app_support_dir().join("client-identity");
+    let cert_path = dir.join("client.crt");
+    let key_path = dir.join("client.key");
+    if !cert_path.is_file() || !key_path.is_file() {
+        if let Some(bin) = stream_bin.filter(|p| p.exists()) {
+            let _ = run_stream_access_init(bin);
+        }
+    }
+    if !cert_path.is_file() || !key_path.is_file() {
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建客户端身份目录失败：{e}"))?;
+        let generated = piulink_client_core::generate_client_identity(None, None)?;
+        fs::write(&cert_path, &generated.cert_pem)
+            .map_err(|e| format!("写入客户端证书失败：{e}"))?;
+        fs::write(&key_path, generated.pkcs8_pem.as_slice())
+            .map_err(|e| format!("写入客户端私钥失败：{e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+        }
+    }
+    let pem = fs::read_to_string(&cert_path)
+        .map_err(|e| format!("读取客户端证书失败：{e}"))?;
+    let mut cert_b64 = String::new();
+    let mut inside = false;
+    for line in pem.lines() {
+        let t = line.trim();
+        if t == "-----BEGIN CERTIFICATE-----" {
+            inside = true;
+            continue;
+        }
+        if t == "-----END CERTIFICATE-----" {
+            break;
+        }
+        if inside {
+            cert_b64.push_str(t);
+        }
+    }
+    if cert_b64.is_empty() || b64_decode_bytes(&cert_b64).is_none() {
+        return Err("本机客户端串流证书格式无效。".into());
+    }
+    Ok((cert_b64, key_path))
+}
+
+fn validate_host_cert_and_extract_pubkey(
+    temp_dir: &Path,
+    cert_b64: &str,
+    expected_host_key: Option<&str>,
+) -> Result<PathBuf, String> {
+    let cert_der = b64_decode_bytes(cert_b64.trim())
+        .filter(|d| !d.is_empty() && d.len() <= 8192)
+        .ok_or_else(|| "邀请服务返回的主机证书无效。".to_owned())?;
+    let cert_der_path = temp_dir.join("host_cert.der");
+    let pub_pem_path = temp_dir.join("host_pub.pem");
+    fs::write(&cert_der_path, &cert_der)
+        .map_err(|_| "写入临时主机证书失败。".to_owned())?;
+
+    let ok_extract = Command::new("/usr/bin/openssl")
+        .args(["x509", "-inform", "DER", "-in"])
+        .arg(&cert_der_path)
+        .args(["-pubkey", "-noout", "-out"])
+        .arg(&pub_pem_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok_extract || !pub_pem_path.is_file() {
+        return Err("邀请服务返回的主机证书无法解析。".into());
+    }
+
+    if let Some(expected) = expected_host_key.filter(|s| !s.is_empty()) {
+        let expected_upper = expected.to_ascii_uppercase();
+        let spki_der = Command::new("/usr/bin/openssl")
+            .args(["pkey", "-pubin", "-in"])
+            .arg(&pub_pem_path)
+            .args(["-outform", "DER"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+            .ok_or_else(|| "提取主机公钥信息失败。".to_owned())?;
+        let spki_fp = openssl_sha256_upper(&spki_der)
+            .ok_or_else(|| "计算主机公钥指纹失败。".to_owned())?;
+        let cert_fp = openssl_sha256_upper(&cert_der).unwrap_or_default();
+        if !constant_time_eq_ascii(&spki_fp, &expected_upper)
+            && !constant_time_eq_ascii(&cert_fp, &expected_upper)
+        {
+            return Err("邀请服务返回的主机证书与邀请链接中的主机标识不符。".into());
+        }
+    }
+    Ok(pub_pem_path)
+}
+
+fn rsa_oaep_wrap_secret(pub_pem_path: &Path, secret: &[u8; 32]) -> Result<String, String> {
+    let mut child = Command::new("/usr/bin/openssl")
+        .arg("pkeyutl")
+        .arg("-encrypt")
+        .arg("-pubin")
+        .arg("-inkey")
+        .arg(pub_pem_path)
+        .args([
+            "-pkeyopt",
+            "rsa_padding_mode:oaep",
+            "-pkeyopt",
+            "rsa_oaep_md:sha256",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("调用 OpenSSL 加密会话密钥失败：{e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(secret)
+            .map_err(|_| "写入待加密会话密钥失败。".to_owned())?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|_| "加密直连会话密钥失败。".to_owned())?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err("无法使用主机证书加密直连会话密钥。".into());
+    }
+    Ok(b64_encode_std(&out.stdout))
+}
+
+fn rsa_pkcs1v15_sign_transcript(key_pem_path: &Path, transcript: &str) -> Result<String, String> {
+    let mut child = Command::new("/usr/bin/openssl")
+        .args(["dgst", "-sha256", "-sign"])
+        .arg(key_pem_path)
+        .arg("-binary")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("调用 OpenSSL 签署直连请求失败：{e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(transcript.as_bytes())
+            .map_err(|_| "写入待签名直连请求失败。".to_owned())?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|_| "签署直连请求失败。".to_owned())?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err("本机客户端私钥无法签署 P2P 直连请求。".into());
+    }
+    Ok(b64_encode_std(&out.stdout))
+}
+
+fn read_random_secret_32() -> Result<[u8; 32], String> {
+    let mut buf = [0u8; 32];
+    let mut f =
+        fs::File::open("/dev/urandom").map_err(|e| format!("打开系统随机数源失败：{e}"))?;
+    f.read_exact(&mut buf)
+        .map_err(|e| format!("生成直连会话密钥失败：{e}"))?;
+    Ok(buf)
+}
+
+fn probe_direct_gamestream_host(host: &str, port: u16, expected_host_id: &str) -> bool {
+    let authority = format_authority_host_port(host, port);
+    if crate::mac_runtime::is_self_host_address(&authority) {
+        return false;
+    }
+    let Some(addr) = authority.to_socket_addrs().ok().and_then(|mut it| it.next()) else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(650)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let req = format!(
+        "GET /serverinfo HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(8192);
+    let _ = stream.take(16384).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&text);
+    let Some(info) = crate::mac_runtime::parse_serverinfo_xml(body) else {
+        return false;
+    };
+    if info.uniqueid.is_empty() || !info.uniqueid.eq_ignore_ascii_case(expected_host_id) {
+        return false;
+    }
+    if crate::mac_runtime::local_host_uniqueid()
+        .as_deref()
+        .is_some_and(|local_uid| !local_uid.is_empty() && local_uid.eq_ignore_ascii_case(&info.uniqueid))
+    {
+        return false;
+    }
+    true
+}
+
+struct IdentityWinner {
+    service_base: String,
+    cert_b64: String,
+    public_direct: Option<String>,
+    server_clock: Option<(i64, Instant)>,
+}
+
+fn race_v2_identity(candidates: &[String], room: &str) -> Result<IdentityWinner, String> {
+    let (tx, rx) = mpsc::channel::<Result<IdentityWinner, (u8, String)>>();
+    let total = candidates.len();
+    for base in candidates {
+        let tx_clone = tx.clone();
+        let base_clone = base.clone();
+        let room_clone = room.to_owned();
+        thread::spawn(move || {
+            let url = format!("{base_clone}v2/identity");
+            let res = match curl_post_rendezvous(&url, Some(&room_clone), None, 6) {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    let captured = resp.server_date.map(|u| (u, Instant::now()));
+                    match serde_json::from_str::<Value>(&resp.body) {
+                        Ok(val) => {
+                            let cert = val
+                                .get("cert")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_owned();
+                            if cert.is_empty() {
+                                Err((1, "邀请服务未返回主机证书。".into()))
+                            } else {
+                                let pd = val
+                                    .get("publicDirect")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned);
+                                Ok(IdentityWinner {
+                                    service_base: base_clone,
+                                    cert_b64: cert,
+                                    public_direct: pd,
+                                    server_clock: captured,
+                                })
+                            }
+                        }
+                        Err(e) => Err((1, format!("解析主机身份响应失败：{e}"))),
+                    }
+                }
+                Ok(resp) => Err(map_rendezvous_http_error(resp.status)),
+                Err(e) => Err((0, e)),
+            };
+            let _ = tx_clone.send(res);
+        });
+    }
+    drop(tx);
+
+    let mut best_err: Option<(u8, String)> = None;
+    for _ in 0..total {
+        match rx.recv() {
+            Ok(Ok(winner)) => return Ok(winner),
+            Ok(Err(err)) => record_prioritized_error(&mut best_err, err),
+            Err(_) => break,
+        }
+    }
+    Err(best_err
+        .map(|(_, msg)| msg)
+        .unwrap_or_else(|| "无法访问邀请服务，请检查当前网络后重试。".into()))
+}
+
+/// Resolves a PiuLink invite URL on macOS:
+/// 1. Reuses an already-live local P2P tunnel for the same invite if active.
+/// 2. Probes local hints and `POST {server}v1/resolve` (Bearer `<room>`, empty body) LAN/direct candidates first.
+/// 3. Falls back to P2P hole-punching (`v2/identity` capturing HTTP `Date` -> single-server signed `v2/open`
+///    with `leaseId = offer.id` and HTTP 400 clock-skew retry -> spawns `piulink-direct` on a non-colliding
+///    loopback host and waits for `"ready"`).
+pub fn redeem_invite_endpoint(
+    invite_url: &str,
+    configured_servers: &[String],
+    direct_bin: Option<&Path>,
+    stream_bin: Option<&Path>,
+) -> Result<String, String> {
+    let invite = parse_client_invite_url(invite_url)?;
+    let invite_key = format!("{}.{}", invite.room, invite.host_id);
+
+    {
+        let mut guard = client_invite_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut active) = guard.active_tunnel {
+            if active.invite_key == invite_key && active.is_live() {
+                return Ok(active.target_endpoint.clone());
+            }
+        }
+        if let Some((ref key, when, ref err_msg)) = guard.recent_failure {
+            if key == &invite_key && when.elapsed() < Duration::from_millis(1500) {
+                return Err(err_msg.clone());
+            }
+        }
+    }
+
+    let record_fail = |msg: String| -> String {
+        if let Ok(mut guard) = client_invite_state().lock() {
+            guard.recent_failure = Some((invite_key.clone(), Instant::now(), msg.clone()));
+        }
+        msg
+    };
+
+    let candidates =
+        crate::state::build_candidate_rendezvous_servers(invite_url, configured_servers);
+    let default_hint_port = invite
+        .local_hints
+        .first()
+        .map(|(_, p)| *p)
+        .unwrap_or(DEFAULT_GAMESTREAM_HTTP_PORT);
+
+    // 1. Collect & probe LAN / direct endpoints first (invite hints + v1/resolve).
+    let mut direct_candidates: Vec<(String, u16)> = Vec::new();
+    for (h, p) in &invite.local_hints {
+        let entry = (h.clone(), *p);
+        if !direct_candidates.contains(&entry) {
+            direct_candidates.push(entry);
+        }
+    }
+    let dummy_direct = direct_bin.unwrap_or_else(|| Path::new("/nonexistent"));
+    if let Ok(resolved) =
+        resolve_p2p_invite_client(dummy_direct, candidates.clone(), &invite.room, &invite.host_id)
+    {
+        for addr in resolved.addresses {
+            let entry = (addr, default_hint_port);
+            if !direct_candidates.contains(&entry) {
+                direct_candidates.push(entry);
+            }
+        }
+    }
+    for (host, port) in &direct_candidates {
+        if probe_direct_gamestream_host(host, *port, &invite.host_id) {
+            stop_active_p2p_client_tunnel();
+            if let Ok(mut guard) = client_invite_state().lock() {
+                guard.recent_failure = None;
+            }
+            return Ok(format_authority_host_port(host, *port));
+        }
+    }
+
+    // 2. Fall back to P2P hole-punching via v2/identity -> signed v2/open -> piulink-direct.
+    let direct_exe = direct_bin
+        .filter(|p| p.exists())
+        .ok_or_else(|| record_fail("局域网地址不可达，且未找到跨网直连组件 piulink-direct。".into()))?;
+    let (client_cert_b64, client_key_path) =
+        ensure_client_rsa_identity(stream_bin).map_err(&record_fail)?;
+
+    let identity_winner = race_v2_identity(&candidates, &invite.room).map_err(&record_fail)?;
+    if invite.host_key.is_some() && identity_winner.public_direct.as_deref() == Some("disabled") {
+        return Err(record_fail(
+            "主机的公网入口未开启。请在被控电脑开启「允许公网直连」，或在同一局域网重试。".into(),
+        ));
+    }
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("pl-mac-p2p-{}", Uuid::new_v4().simple()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&tmp_dir)
+            .map_err(|e| record_fail(format!("创建临时校验目录失败：{e}")))?;
+    }
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
+
+    let host_pub_pem = validate_host_cert_and_extract_pubkey(
+        &tmp_dir,
+        &identity_winner.cert_b64,
+        invite.host_key.as_deref(),
+    )
+    .map_err(&record_fail)?;
+
+    let mut ordered_servers = Vec::with_capacity(candidates.len());
+    ordered_servers.push(identity_winner.service_base.clone());
+    for srv in candidates {
+        if srv != identity_winner.service_base {
+            ordered_servers.push(srv);
+        }
+    }
+
+    let mut secret = read_random_secret_32().map_err(&record_fail)?;
+    let mut best_open_err: Option<(u8, String)> = None;
+    let mut opened: Option<(String, String, String)> = None;
+
+    for server in ordered_servers {
+        let mut local_clock = identity_winner.server_clock;
+        for clock_attempt in 0..2 {
+            let offer_id = Uuid::new_v4().simple().to_string();
+            let offer_time = anchored_unix_secs(local_clock).map_err(&record_fail)?;
+            let wrapped_b64 = rsa_oaep_wrap_secret(&host_pub_pem, &secret).map_err(&record_fail)?;
+            let transcript = format!(
+                "piulink-punch-v2\n{}\n{offer_id}\n{offer_time}\n{wrapped_b64}",
+                invite.room
+            );
+            let sig_b64 =
+                rsa_pkcs1v15_sign_transcript(&client_key_path, &transcript).map_err(&record_fail)?;
+            let offer_body = json!({
+                "id": offer_id,
+                "time": offer_time,
+                "wrapped": wrapped_b64,
+                "cert": client_cert_b64,
+                "signature": sig_b64,
+            })
+            .to_string();
+
+            let open_url = format!("{server}v2/open");
+            match curl_post_rendezvous(&open_url, Some(&invite.room), Some(&offer_body), 8) {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    let val: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
+                    let ticket = val
+                        .get("ticket")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    if ticket.len() == 64 && ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        opened = Some((server.clone(), offer_id, ticket));
+                        break;
+                    }
+                    record_prioritized_error(
+                        &mut best_open_err,
+                        (1, "邀请服务返回了无效的直连票据。".into()),
+                    );
+                    break;
+                }
+                Ok(resp) => {
+                    if resp.status == 400 && clock_attempt == 0 {
+                        if let Some(unix) = resp.server_date {
+                            local_clock = Some((unix, Instant::now()));
+                            continue;
+                        }
+                    }
+                    record_prioritized_error(
+                        &mut best_open_err,
+                        map_rendezvous_http_error(resp.status),
+                    );
+                    break;
+                }
+                Err(e) => {
+                    record_prioritized_error(&mut best_open_err, (0, e));
+                    break;
+                }
+            }
+        }
+        if opened.is_some() {
+            break;
+        }
+    }
+
+    let (open_base, lease_id, ticket) = match opened {
+        Some(v) => v,
+        None => {
+            secret.fill(0);
+            let msg = best_open_err
+                .map(|(_, m)| m)
+                .unwrap_or_else(|| "所有打洞服务器 v2/open 均未成功。".into());
+            return Err(record_fail(msg));
+        }
+    };
+
+    let transport_key = b64url_nopad(&secret);
+    secret.fill(0);
+
+    // Tear down any stale tunnel before binding the new loopback forwarders.
+    stop_active_p2p_client_tunnel();
+    let listen_host = pick_non_colliding_loopback_host(&invite.host_id);
+    let spawned = match spawn_and_wait_direct_tunnel(
+        direct_exe,
+        &listen_host,
+        &open_base,
+        &lease_id,
+        &ticket,
+        &transport_key,
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            let msg = if invite.host_key.is_some()
+                && identity_winner.public_direct.as_deref() == Some("enabled")
+            {
+                format!(
+                    "主机报告公网入口已开启，但本次 P2P 打洞未成功（{err}）。请检查当前网络是否允许 UDP，或切换网络重试。"
+                )
+            } else {
+                format!(
+                    "本次 P2P 打洞未成功（{err}）。请检查被控电脑是否已开启「允许公网直连」，或切换网络重试。"
+                )
+            };
+            return Err(record_fail(msg));
+        }
+    };
+
+    let target_endpoint =
+        format_authority_host_port(&spawned.listen_host, DEFAULT_GAMESTREAM_HTTP_PORT);
+    let mut guard = client_invite_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(mut old) = guard.active_tunnel.take() {
+        old.shutdown();
+    }
+    guard.recent_failure = None;
+    guard.active_tunnel = Some(ActiveClientTunnel {
+        invite_key,
+        listen_host: spawned.listen_host,
+        target_endpoint: target_endpoint.clone(),
+        child: spawned.child,
+        stdin: Some(spawned.stdin),
+    });
+    Ok(target_endpoint)
 }
 
 pub fn fetch_companion_displays(host: &str, companion_port: u16) -> Result<Vec<CompanionDisplayItem>, String> {
-    let url = format!("https://{host}:{companion_port}/v1/displays");
+    let authority = format_authority_host_port(host, companion_port);
+    let url = format!("https://{authority}/v1/displays");
     let out = Command::new("/usr/bin/curl")
-        .args(["-sk", "--max-time", "3", &url])
+        .args(["-skg", "--max-time", "3", &url])
         .output()
         .map_err(|e| format!("查询远端显示器列表失败：{e}"))?;
     if !out.status.success() {
@@ -439,11 +1675,12 @@ pub fn request_companion_lease(
     companion_port: u16,
     display_id: Option<&str>,
 ) -> Option<String> {
-    let url = format!("https://{host}:{companion_port}/v1/displays/select");
+    let authority = format_authority_host_port(host, companion_port);
+    let url = format!("https://{authority}/v1/displays/select");
     let body = json!({ "displayId": display_id }).to_string();
     let out = Command::new("/usr/bin/curl")
         .args([
-            "-sk",
+            "-skg",
             "--max-time",
             "3",
             "-X",
@@ -473,12 +1710,13 @@ pub fn sync_companion_clipboard(
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    let url = format!("https://{host}:{companion_port}/v1/displays/clipboard");
+    let authority = format_authority_host_port(host, companion_port);
+    let url = format!("https://{authority}/v1/displays/clipboard");
     let post_clipboard = |payload: &Value| -> Option<(u64, String)> {
         let body = payload.to_string();
         let out = Command::new("/usr/bin/curl")
             .args([
-                "-sk",
+                "-skg",
                 "--max-time",
                 "3",
                 "-X",
@@ -556,5 +1794,78 @@ pub fn sync_companion_clipboard(
             }
             last_remote_seq = Some(seq);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_client_invite_url_supports_2_part_and_5_part_fragments() {
+        let room = "a".repeat(64);
+        let key = "B".repeat(64);
+        let sec = "c".repeat(64);
+        let id = "2ada6f80-d8de-4aa3-9dda-6d586923f155";
+
+        let two_part = format!("https://47.93.41.226:8443/piulink/join#{room}.{id}");
+        let parsed2 = parse_client_invite_url(&two_part).unwrap();
+        assert_eq!(parsed2.service_base, "https://47.93.41.226:8443/piulink/");
+        assert_eq!(parsed2.room, room);
+        assert_eq!(parsed2.host_id, id);
+        assert_eq!(parsed2.host_key, None);
+        assert!(parsed2.local_hints.is_empty());
+
+        let five_part = format!(
+            "https://atipiu.org:8443/piulink/join#{room}.{id}.{key}.{sec}.192.168.1.4~100.64.2.9:49010~[fd00::7]:49010"
+        );
+        let parsed5 = parse_client_invite_url(&five_part).unwrap();
+        assert_eq!(parsed5.host_key.as_deref(), Some(key.as_str()));
+        assert_eq!(
+            parsed5.access_secret.as_deref(),
+            Some(sec.to_ascii_uppercase().as_str())
+        );
+        assert_eq!(
+            parsed5.local_hints,
+            vec![
+                ("192.168.1.4".into(), 48989),
+                ("100.64.2.9".into(), 49010),
+                ("fd00::7".into(), 49010),
+            ]
+        );
+
+        assert!(parse_client_invite_url(&two_part.replace("https://", "http://")).is_err());
+        assert!(parse_client_invite_url(&five_part.replace("192.168.1.4", "8.8.8.8")).is_err());
+        assert!(parse_client_invite_url(&five_part.replace(":49010", ":80")).is_err());
+    }
+
+    #[test]
+    fn split_curl_http_response_handles_proxy_headers_and_400_date() {
+        let proxied = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 200 OK\r\nDate: Friday, 18-Dec-26 16:37:42 GMT\r\nContent-Type: application/json\r\n\r\n{\"ticket\":\"abc\"}";
+        let (body, date) = split_curl_http_response(proxied);
+        assert_eq!(body, "{\"ticket\":\"abc\"}");
+        assert_eq!(date, Some(1_797_611_862));
+
+        let err_400 = "HTTP/1.1 400 Bad Request\r\ndate: Fri Dec 18 16:37:42 2026\r\nContent-Length: 0\r\n\r\n";
+        let (body_400, date_400) = split_curl_http_response(err_400);
+        assert_eq!(body_400, "");
+        assert_eq!(date_400, Some(1_797_611_862));
+    }
+
+    #[test]
+    fn base64_and_resolved_ip_helpers_roundtrip_and_filter_fake_ip() {
+        let raw = [0x12u8, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde];
+        let std_b64 = b64_encode_std(&raw);
+        assert_eq!(b64_decode_bytes(&std_b64).as_deref(), Some(&raw[..]));
+        let url_b64 = b64url_nopad(&raw);
+        assert!(!url_b64.contains('='));
+        assert_eq!(b64_decode_bytes(&url_b64).as_deref(), Some(&raw[..]));
+
+        assert!(!is_usable_resolved_ip("198.18.0.1".parse().unwrap()));
+        assert!(!is_usable_resolved_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_usable_resolved_ip("169.254.1.9".parse().unwrap()));
+        assert!(!is_usable_resolved_ip("fe80::1".parse().unwrap()));
+        assert!(is_usable_resolved_ip("192.168.1.50".parse().unwrap()));
+        assert!(is_usable_resolved_ip("2001:db8::1".parse().unwrap()));
     }
 }

@@ -32,6 +32,7 @@ pub(super) static FULL_MATTE_CSS: std::sync::LazyLock<String> = std::sync::LazyL
          .p-auth-host-badge small{display:block;font-size:11.5px;color:var(--muted);margin-top:2px}\
          .p-auth-pwd-row{display:flex;flex-direction:column;gap:8px}\n",
     );
+    css.push_str(super::v66_css::V66_DESIGN_CSS);
     css
 });
 
@@ -178,6 +179,7 @@ pub(super) enum HostSettingsTab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsTab {
     Stream,
+    Input,
     Appearance,
     Diagnostics,
     Updates,

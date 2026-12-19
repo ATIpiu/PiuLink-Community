@@ -408,6 +408,9 @@ fn channel_tag_allowed(channel: &str, tag: &str, version: &str) -> bool {
     if tag == format!("v{ver}") {
         return true;
     }
+    if channel.ends_with("-assist") {
+        return tag == format!("assist-{ver}");
+    }
     if channel.starts_with("win-") {
         tag == format!("windows-{ver}")
     } else if channel.starts_with("android-") {
@@ -471,12 +474,17 @@ fn check_catalog_bytes(
     channel: &str,
     installed: [u32; 3],
 ) -> Result<Option<Release>, String> {
-    let catalog: HashMap<String, Release> =
+    let raw: serde_json::Value =
         serde_json::from_slice(data).map_err(|e| format!("invalid channels.json: {e}"))?;
-    let r = catalog
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "invalid channels.json: root is not an object".to_string())?;
+    let entry = obj
         .get(channel)
         .cloned()
         .ok_or_else(|| "unsupported update channel".to_string())?;
+    let r: Release =
+        serde_json::from_value(entry).map_err(|e| format!("invalid channel entry: {e}"))?;
     let Some(candidate) = parse_version(&r.version) else {
         return Err("invalid release version".into());
     };

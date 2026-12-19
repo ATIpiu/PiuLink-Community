@@ -223,36 +223,84 @@ struct Opened {
     ticket: String,
 }
 
-/// Parses an HTTP `Date` header (IMF-fixdate, e.g. `Fri, 18 Dec 2026 16:37:42 GMT`)
+fn parse_http_month(name: &str) -> Option<i64> {
+    if name.eq_ignore_ascii_case("Jan") {
+        Some(1)
+    } else if name.eq_ignore_ascii_case("Feb") {
+        Some(2)
+    } else if name.eq_ignore_ascii_case("Mar") {
+        Some(3)
+    } else if name.eq_ignore_ascii_case("Apr") {
+        Some(4)
+    } else if name.eq_ignore_ascii_case("May") {
+        Some(5)
+    } else if name.eq_ignore_ascii_case("Jun") {
+        Some(6)
+    } else if name.eq_ignore_ascii_case("Jul") {
+        Some(7)
+    } else if name.eq_ignore_ascii_case("Aug") {
+        Some(8)
+    } else if name.eq_ignore_ascii_case("Sep") {
+        Some(9)
+    } else if name.eq_ignore_ascii_case("Oct") {
+        Some(10)
+    } else if name.eq_ignore_ascii_case("Nov") {
+        Some(11)
+    } else if name.eq_ignore_ascii_case("Dec") {
+        Some(12)
+    } else {
+        None
+    }
+}
+
+fn days_in_http_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+/// Parses an RFC 9110 HTTP `Date` header (IMF-fixdate, RFC 850, or ANSI C `asctime()`)
 /// into Unix epoch seconds so client offer timestamps stay anchored to the server clock.
 fn parse_http_date_unix(value: &str) -> Option<i64> {
-    let parts: Vec<&str> = value.split_whitespace().collect();
-    if parts.len() != 6 || parts[5] != "GMT" {
-        return None;
-    }
-    let day: i64 = parts[1].parse().ok()?;
-    let month: i64 = match parts[2] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
+    let parts: Vec<&str> = value.trim().split_whitespace().collect();
+    let (day, month, year, hms_str) = match parts.as_slice() {
+        [wkday, d, m, y, hms, tz] if wkday.ends_with(',') && tz.eq_ignore_ascii_case("GMT") => {
+            (d.parse::<i64>().ok()?, parse_http_month(m)?, y.parse::<i64>().ok()?, *hms)
+        }
+        [wkday, dmy, hms, tz] if wkday.ends_with(',') && tz.eq_ignore_ascii_case("GMT") => {
+            let mut segs = dmy.split('-');
+            let d: i64 = segs.next()?.parse().ok()?;
+            let m = parse_http_month(segs.next()?)?;
+            let y_raw = segs.next()?;
+            if segs.next().is_some() {
+                return None;
+            }
+            let y: i64 = if y_raw.len() == 2 {
+                let yy: i64 = y_raw.parse().ok()?;
+                if yy < 70 { 2000 + yy } else { 1900 + yy }
+            } else {
+                y_raw.parse().ok()?
+            };
+            (d, m, y, *hms)
+        }
+        [wkday, m, d, hms, y] if !wkday.ends_with(',') => {
+            (d.parse::<i64>().ok()?, parse_http_month(m)?, y.parse::<i64>().ok()?, *hms)
+        }
         _ => return None,
     };
-    let year: i64 = parts[3].parse().ok()?;
-    let mut hms = parts[4].split(':');
+    let mut hms = hms_str.split(':');
     let hour: i64 = hms.next()?.parse().ok()?;
     let min: i64 = hms.next()?.parse().ok()?;
     let sec: i64 = hms.next()?.parse().ok()?;
     if hms.next().is_some()
-        || !(1..=31).contains(&day)
+        || !(1970..=9999).contains(&year)
+        || !(1..=days_in_http_month(year, month)).contains(&day)
         || !(0..=23).contains(&hour)
         || !(0..=59).contains(&min)
         || !(0..=60).contains(&sec)
@@ -269,20 +317,61 @@ fn parse_http_date_unix(value: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
+struct RequestFailure {
+    prio: u8,
+    msg: String,
+    status: Option<u16>,
+    server_now: Option<i64>,
+}
+
+fn map_status_failure(code: u16, server_now: Option<i64>) -> RequestFailure {
+    let (prio, msg) = match code {
+        401 => (
+            3,
+            "邀请凭据被拒绝（HTTP 401）。请在被控电脑重新复制邀请链接。".into(),
+        ),
+        403 => (
+            3,
+            "主机的公网入口未开启（HTTP 403）。请在对方电脑上开启「允许公网直连」，或在同一局域网重试。"
+                .into(),
+        ),
+        404 => (
+            2,
+            "邀请已关闭、已过期或主机离线（HTTP 404）。请在被控电脑检查邀请状态。".into(),
+        ),
+        429 => (2, "主机正在建立其他直连（HTTP 429），请稍后重试。".into()),
+        other => (
+            1,
+            format!("邀请服务暂时无法处理这次跨网连接（HTTP {other}）。请稍后再试。"),
+        ),
+    };
+    RequestFailure {
+        prio,
+        msg,
+        status: Some(code),
+        server_now,
+    }
+}
+
 fn request_single<T: DeserializeOwned>(
     service_base: &str,
     room: &str,
     action: &str,
     body: Option<&serde_json::Value>,
-) -> Result<(T, Option<i64>), (u8, String)> {
+) -> Result<(T, Option<i64>), RequestFailure> {
     let client: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
+        .http_status_as_error(false)
         .timeout_global(Some(DIRECTORY_TIMEOUT))
         .build()
         .into();
     let header = Zeroizing::new(format!("Bearer {room}"));
-    let mut header =
-        ureq::http::HeaderValue::from_str(&header).map_err(|_| (3u8, "邀请凭据无效。".to_owned()))?;
+    let mut header = ureq::http::HeaderValue::from_str(&header).map_err(|_| RequestFailure {
+        prio: 3,
+        msg: "邀请凭据无效。".to_owned(),
+        status: None,
+        server_now: None,
+    })?;
     header.set_sensitive(true);
     let req = client
         .post(format!("{service_base}v2/{action}"))
@@ -293,49 +382,15 @@ fn request_single<T: DeserializeOwned>(
         req.send_empty()
     };
     let reply = match response {
-        Ok(reply) if reply.status().is_success() => reply,
-        Err(ureq::Error::StatusCode(401)) => {
-            return Err((
-                3,
-                "邀请凭据被拒绝（HTTP 401）。请在被控电脑重新复制邀请链接。".into(),
-            ));
-        }
-        Err(ureq::Error::StatusCode(403)) => {
-            return Err((
-                3,
-                "主机的公网入口未开启（HTTP 403）。请在对方电脑上开启「允许公网直连」，或在同一局域网重试。"
-                    .into(),
-            ));
-        }
-        Err(ureq::Error::StatusCode(404)) => {
-            return Err((
-                2,
-                "邀请已关闭、已过期或主机离线（HTTP 404）。请在被控电脑检查邀请状态。".into(),
-            ));
-        }
-        Err(ureq::Error::StatusCode(429)) => {
-            return Err((2, "主机正在建立其他直连（HTTP 429），请稍后重试。".into()));
-        }
-        Err(ureq::Error::StatusCode(code)) => {
-            return Err((
-                1,
-                format!("邀请服务暂时无法处理这次跨网连接（HTTP {code}）。请稍后再试。"),
-            ));
-        }
-        Ok(reply) => {
-            return Err((
-                1,
-                format!(
-                    "邀请服务暂时无法处理这次跨网连接（HTTP {}）。请稍后再试。",
-                    reply.status().as_u16()
-                ),
-            ));
-        }
+        Ok(reply) => reply,
+        Err(ureq::Error::StatusCode(code)) => return Err(map_status_failure(code, None)),
         Err(err) => {
-            return Err((
-                0,
-                format!("暂时无法访问邀请服务（{err}）。请检查本机网络，然后重试。"),
-            ))
+            return Err(RequestFailure {
+                prio: 0,
+                msg: format!("暂时无法访问邀请服务（{err}）。请检查本机网络，然后重试。"),
+                status: None,
+                server_now: None,
+            })
         }
     };
     let server_now = reply
@@ -343,12 +398,20 @@ fn request_single<T: DeserializeOwned>(
         .get("Date")
         .and_then(|v| v.to_str().ok())
         .and_then(parse_http_date_unix);
+    if !reply.status().is_success() {
+        return Err(map_status_failure(reply.status().as_u16(), server_now));
+    }
     let parsed = reply
         .into_body()
         .into_with_config()
         .limit(DIRECTORY_LIMIT)
         .read_json()
-        .map_err(|err| (1, format!("邀请服务返回了无效的直连信息（{err}）。")))?;
+        .map_err(|err| RequestFailure {
+            prio: 1,
+            msg: format!("邀请服务返回了无效的直连信息（{err}）。"),
+            status: Some(200),
+            server_now,
+        })?;
     Ok((parsed, server_now))
 }
 
@@ -370,7 +433,8 @@ fn race_identity(
             let res = request_single::<PeerInfo>(&base, room_owned.as_str(), "identity", None)
                 .map(|(peer, server_now)| {
                     (base, peer, server_now.map(|unix| (unix, Instant::now())))
-                });
+                })
+                .map_err(|f| (f.prio, f.msg));
             let _ = tx.send(res);
         });
     }
@@ -406,19 +470,29 @@ fn open_single_cancellable(
     room: &str,
     body: serde_json::Value,
     cancelled: &AtomicBool,
-) -> Result<Zeroizing<String>, (u8, String)> {
+) -> Result<Zeroizing<String>, RequestFailure> {
     if cancelled.load(Ordering::Acquire) {
-        return Err((u8::MAX, CANCELLED.into()));
+        return Err(RequestFailure {
+            prio: u8::MAX,
+            msg: CANCELLED.into(),
+            status: None,
+            server_now: None,
+        });
     }
-    let (tx, rx) = mpsc::channel::<Result<Zeroizing<String>, (u8, String)>>();
+    let (tx, rx) = mpsc::channel::<Result<Zeroizing<String>, RequestFailure>>();
     let base_owned = base.to_owned();
     let room_owned = Zeroizing::new(room.to_owned());
     thread::spawn(move || {
         let res = request_single::<Opened>(&base_owned, room_owned.as_str(), "open", Some(&body))
-            .and_then(|(reply, _)| {
+            .and_then(|(reply, server_now)| {
                 let ticket = Zeroizing::new(reply.ticket);
                 if ticket.len() != 64 || !ticket.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                    Err((1, "邀请服务返回了无效的直连票据。".into()))
+                    Err(RequestFailure {
+                        prio: 1,
+                        msg: "邀请服务返回了无效的直连票据。".into(),
+                        status: Some(200),
+                        server_now,
+                    })
                 } else {
                     Ok(ticket)
                 }
@@ -428,13 +502,23 @@ fn open_single_cancellable(
 
     loop {
         if cancelled.load(Ordering::Acquire) {
-            return Err((u8::MAX, CANCELLED.into()));
+            return Err(RequestFailure {
+                prio: u8::MAX,
+                msg: CANCELLED.into(),
+                status: None,
+                server_now: None,
+            });
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(res) => return res,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err((0, "暂时无法访问邀请服务。请检查本机网络，然后重试。".into()));
+                return Err(RequestFailure {
+                    prio: 0,
+                    msg: "暂时无法访问邀请服务。请检查本机网络，然后重试。".into(),
+                    status: None,
+                    server_now: None,
+                });
             }
         }
     }
@@ -451,28 +535,41 @@ fn open_sequential(
 ) -> Result<(String, String, Zeroizing<String>), String> {
     let mut best_err: Option<(u8, String)> = None;
     for base in ordered_servers {
-        check(cancelled)?;
-        let id = Uuid::new_v4().simple().to_string();
-        let timestamp = match server_clock {
-            Some((server_unix, captured_at)) => {
-                server_unix.saturating_add(captured_at.elapsed().as_secs() as i64)
-            }
-            None => SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| "本机时间无效，无法建立邀请连接。".to_owned())?
-                .as_secs() as i64,
-        };
-        let offer = create_offer(room, &id, timestamp, peer_key, identity, secret)?;
-        let body = serde_json::to_value(&offer)
-            .map_err(|_| "无法构造直连邀请请求。".to_owned())?;
-        match open_single_cancellable(base, room, body, cancelled) {
-            Ok(ticket) => return Ok((base.clone(), id, ticket)),
-            Err((prio, msg)) => {
-                if cancelled.load(Ordering::Acquire) {
-                    return Err(CANCELLED.into());
+        let mut local_clock = server_clock;
+        for clock_attempt in 0..2 {
+            check(cancelled)?;
+            let id = Uuid::new_v4().simple().to_string();
+            let timestamp = match local_clock {
+                Some((server_unix, captured_at)) => {
+                    server_unix.saturating_add(captured_at.elapsed().as_secs() as i64)
                 }
-                if best_err.as_ref().is_none_or(|(best_prio, _)| prio > *best_prio) {
-                    best_err = Some((prio, msg));
+                None => SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| "本机时间无效，无法建立邀请连接。".to_owned())?
+                    .as_secs() as i64,
+            };
+            let offer = create_offer(room, &id, timestamp, peer_key, identity, secret)?;
+            let body = serde_json::to_value(&offer)
+                .map_err(|_| "无法构造直连邀请请求。".to_owned())?;
+            match open_single_cancellable(base, room, body, cancelled) {
+                Ok(ticket) => return Ok((base.clone(), id, ticket)),
+                Err(failure) => {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(CANCELLED.into());
+                    }
+                    if clock_attempt == 0 && failure.status == Some(400) {
+                        if let Some(unix) = failure.server_now {
+                            local_clock = Some((unix, Instant::now()));
+                            continue;
+                        }
+                    }
+                    if best_err
+                        .as_ref()
+                        .is_none_or(|(best_prio, _)| failure.prio > *best_prio)
+                    {
+                        best_err = Some((failure.prio, failure.msg));
+                    }
+                    break;
                 }
             }
         }
@@ -668,5 +765,22 @@ mod tests {
             rsa.decrypt(Oaep::new::<Sha256>(), &wrapped).unwrap(),
             secret
         );
+    }
+
+    #[test]
+    fn parse_http_date_supports_imf_rfc850_and_asctime() {
+        assert_eq!(
+            parse_http_date_unix("Fri, 18 Dec 2026 16:37:42 GMT"),
+            Some(1_797_611_862)
+        );
+        assert_eq!(
+            parse_http_date_unix("Friday, 18-Dec-26 16:37:42 GMT"),
+            Some(1_797_611_862)
+        );
+        assert_eq!(
+            parse_http_date_unix("Fri Dec 18 16:37:42 2026"),
+            Some(1_797_611_862)
+        );
+        assert_eq!(parse_http_date_unix("Thu, 29 Feb 2025 12:00:00 GMT"), None);
     }
 }

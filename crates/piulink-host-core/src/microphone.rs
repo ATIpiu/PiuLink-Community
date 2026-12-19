@@ -355,13 +355,14 @@ mod win {
     }
 
     pub struct RemoteMicrophoneOutput {
-        _com: ComInit,
         audio_client: IAudioClient,
         render_client: IAudioRenderClient,
         buffer_frames: u32,
         recording_device_name: String,
         capture_id: String,
         original_defaults: Vec<(ERole, String)>,
+        // Must be dropped LAST so COM interface pointers release before CoUninitialize().
+        _com: ComInit,
     }
 
     impl RemoteMicrophoneOutput {
@@ -417,13 +418,13 @@ mod win {
             }
 
             Ok(Self {
-                _com: com,
                 audio_client,
                 render_client,
                 buffer_frames,
                 recording_device_name: matched.recording_device_name,
                 capture_id: matched.capture_id,
                 original_defaults,
+                _com: com,
             })
         }
 

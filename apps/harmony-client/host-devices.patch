@@ -217,22 +217,24 @@ index 023e937..256ca88 100644
    requiresDeviceAccess?: boolean;
    companionPort?: number;
    currentGame: number;
-@@ -1137,15 +1140,35 @@ export class NvHttp {
+@@ -1137,15 +1140,38 @@ export class NvHttp {
    /**
     * 启动应用/游戏
     */
 +  usbMicSelected: boolean = false;
 +  microphoneLease: MicrophoneLease | null = null;
++  preparedRequestId: string = '';
 +
    private async accessLaunchParameter(): Promise<string> {
 +    this.microphoneLease = null;
++    this.preparedRequestId = '';
 +    this.usbMicSelected = await PreferencesUtil.get<boolean>('piulink.usbMicrophone', false);
 +    const ds5 = await PreferencesUtil.get<boolean>('piulink.nativeDualSense', false);
      const info = await this.getServerInfo();
 -    if (!info.requiresDeviceAccess && !await DeviceAccess.enabled(info.uniqueId)) return '';
 +    const query = usbGamepadQuery(ds5, info.paired, info.gamepadModes || '');
 +    const authorization = info.requiresDeviceAccess || await DeviceAccess.enabled(info.uniqueId);
-+    if (!authorization && (!this.usbMicSelected || !info.paired || !info.gamepadModes)) return query;
++    if (!authorization && (!info.paired || !info.gamepadModes)) return query;
      if (!this.context || !this.serverCert) throw new Error('请先核对主机并完成配对。');
 -    const grant = DeviceAccess.takeGrant(info.uniqueId, this.address) ||
 -      await DeviceAccess.authorize(this.address, info.uniqueId, this.serverCert, this.context, info.companionPort);
@@ -250,6 +252,7 @@ index 023e937..256ca88 100644
 +    }
 +    try {
 +      const request = await DeviceAccess.prepare(this.address, grant, this.context);
++      this.preparedRequestId = request;
 +      this.microphoneLease = new MicrophoneLease(this.address,port,request,grant.cert,this.context.filesDir);
 +      return query + '&piulinkPrepared=' + encodeURIComponent(request);
 +    } catch (error) {
@@ -259,7 +262,7 @@ index 023e937..256ca88 100644
    }
  
    async launchApp(appId: number, config: LaunchConfig): Promise<string> {
-@@ -1596,6 +1619,7 @@ export class NvHttp {
+@@ -1596,6 +1622,7 @@ export class NvHttp {
        uniqueId: XmlUtil.getValue(xml, 'uniqueid'),
        macAddress: XmlUtil.getValue(xml, 'mac'),
        paired: XmlUtil.getValue(xml, 'PairStatus') === '1',
@@ -326,7 +329,7 @@ index 7eb9360..3be936e 100644
      if (!this.microphoneStream) return;
      Logger.info('StreamingSession', '停止麦克风...');
      this.microphoneStream.stop().catch((error: Error) => {
-@@ -2305,20 +2313,31 @@ export class StreamingSession implements Ds5TouchpadInputSink {
+@@ -2305,20 +2313,33 @@ export class StreamingSession implements Ds5TouchpadInputSink {
    }
  
    async toggleMicrophone(): Promise<boolean> {
@@ -359,4 +362,6 @@ index 7eb9360..3be936e 100644
 +    return this.nvHttp?.usbMicSelected === true || this.microphoneStream !== null;
    }
  
++  getPreparedRequestId(): string { return this.nvHttp?.preparedRequestId || ''; }
++
    // ---------------------------------------------------------------------------

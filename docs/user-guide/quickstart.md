@@ -6,12 +6,12 @@
 
 | 平台 | 最新版本 | 官方发布包形态 | 最低系统要求 | 状态 |
 | --- | --- | --- | --- | --- |
-| **Windows** | `0.2.328` | `PiuLink-Windows-0.2.328-win-x64.exe`（WiX v6 Burn 统一整合包，内部串联 Host MSI + Client MSI，零 .NET 依赖） | 64 位 **Windows 10 1809（17763）+** | ✅ 正式支持 |
-| **macOS** | `0.1.47` | `PiuLink-Mac-0.1.47-osx-arm64-unsigned.zip`（Apple Silicon）/ `osx-x64-unsigned.zip`（Intel） | 控制端 **macOS 12.0+**；被控端 **macOS 13.0+**；5.1/7.1 环绕声 **14.2+**；HEVC Main10 HDR **15.0+（仅 Apple Silicon）** | ✅ 可用（未签名 ZIP） |
-| **Linux** | `0.2.9` | `piulink-suite_<版本>_amd64.deb`（打包器亦支持 `arm64`，自动平滑替换旧版 `piulink-client`/`piulink-host`）；也支持免 root 用户目录安装 | `libc6 >= 2.31`；图形界面需 `GTK3` + `WebKit2GTK 4.1`；**播放器当前需 X11/XWayland** | ✅ 正式支持（无新版 AppImage/RPM） |
-| **Android** | `0.3.409` | `PiuLink-Android-0.3.409-nonRoot-universal-release.apk`（通用推荐）/ `...-arm64-v8a-release.apk`（ARM64 精简版） | **Android 8.0（API 26）+**（支持手机 / 平板 / Android TV） | ✅ 正式支持 |
-| **iOS / iPadOS** | `0.1.26` | `PiuLink-iOS-0.1.26-arm64-unsigned.ipa`（需自行签名安装） | **iOS / iPadOS 15.0+**（仅 ARM64） | 🧪 公开预览（真机待验收） |
-| **HarmonyOS** | `0.1.27` | `PiuLink-HarmonyOS-0.1.27-unsigned.hap`（含 `arm64-v8a` + `x86_64`，真机需自行签名） | API 26 编译（已在 HarmonyOS 6.0.1 / 6.1.1 模拟器验证） | 🧪 公开预览（真机待验收） |
+| **Windows** | `0.2.329` | `PiuLink-Windows-0.2.329-win-x64.exe`（WiX v6 Burn 统一整合包，内部串联 Host MSI + Client MSI，零 .NET 依赖） | 64 位 **Windows 10 1809（17763）+** | ✅ 正式支持 |
+| **macOS** | `0.1.48` | `PiuLink-Mac-0.1.48-osx-arm64-unsigned.zip`（Apple Silicon）/ `osx-x64-unsigned.zip`（Intel） | 控制端 **macOS 12.0+**；被控端 **macOS 13.0+**；5.1/7.1 环绕声 **14.2+**；HEVC Main10 HDR **15.0+（仅 Apple Silicon）** | ✅ 可用（未签名 ZIP） |
+| **Linux** | `0.2.10` | `piulink-suite_<版本>_amd64.deb`（打包器亦支持 `arm64`，自动平滑替换旧版 `piulink-client`/`piulink-host`）；也支持免 root 用户目录安装 | `libc6 >= 2.31`；图形界面需 `GTK3` + `WebKit2GTK 4.1`；**播放器当前需 X11/XWayland** | ✅ 正式支持（无新版 AppImage/RPM） |
+| **Android** | `0.3.410` | `PiuLink-Android-0.3.410-nonRoot-universal-release.apk`（通用推荐）/ `...-arm64-v8a-release.apk`（ARM64 精简版） | **Android 8.0（API 26）+**（支持手机 / 平板 / Android TV） | ✅ 正式支持 |
+| **iOS / iPadOS** | `0.1.27` | `PiuLink-iOS-0.1.27-arm64-unsigned.ipa`（需自行签名安装） | **iOS / iPadOS 15.0+**（仅 ARM64） | 🧪 公开预览（真机待验收） |
+| **HarmonyOS** | `0.1.28` | `PiuLink-HarmonyOS-0.1.28-unsigned.hap`（含 `arm64-v8a` + `x86_64`，真机需自行签名） | API 26 编译（已在 HarmonyOS 6.0.1 / 6.1.1 模拟器验证） | 🧪 公开预览（真机待验收） |
 
 > 提示：官方公开渠道的 **Windows** 整合包支持应用内差分增量更新；**iOS / HarmonyOS** 若要真机安装请使用自签工具（App Store 分发构建会自动隐藏应用内更新入口）。
 
@@ -19,8 +19,8 @@
 
 ## 二、各端首次安装与权限设置
 
-### 1. Windows（`0.2.328`）
-- **安装**：运行 `PiuLink-Windows-0.2.328-win-x64.exe` 按向导完成。整合包已默认使用独立服务名 **`PiuLinkRustStream`** 与基础端口 **`48989`**，**默认与本机独立 Sunshine 共存**（避开 `47989`）。
+### 1. Windows（`0.2.329`）
+- **安装**：运行 `PiuLink-Windows-0.2.329-win-x64.exe` 按向导完成。整合包已默认使用独立服务名 **`PiuLinkRustStream`** 与基础端口 **`48989`**，**默认与本机独立 Sunshine 共存**（避开 `47989`）。
 - **WebView2 运行时要求**：
   - 控制端图形界面（`PiuLink.Client.Rust.exe`，Dioxus Desktop Matte UI）**仍依赖 Microsoft Edge WebView2 Runtime**；被控端守护进程/服务（`PiuLink.Host.exe` / `PiuLinkRustStream`）及两端 CLI **不依赖** WebView2。
   - 首次启动若缺失 WebView2，客户端会弹窗提示自动下载安装（静默参数 `/silent /install`）。
@@ -28,7 +28,7 @@
 - **开启被控**：打开应用首页右侧 **「接收连接」** 卡片，开启 **「开启邀请」**；如需管理本机服务、编码、虚拟屏或高级网络，点击底栏 **「本机被控中心」**（或点击顶部设置后切换到 **「本机被控中心」**）。
 - **检查更新**：前往 **「客户端偏好 → 版本与更新」**（或「本机被控中心 → 概览与安全」右下卡片）。
 
-### 2. macOS（`0.1.47`）
+### 2. macOS（`0.1.48`）
 - 解压 `.zip` 后将 `PiuLink.app` 拖入 **`/Applications`**。首次打开未签名包如被 Gatekeeper 拦截，请在「系统设置 → 隐私与安全性」点击「仍要打开」。
 - **需按功能授予的系统权限**：
   1. **录屏与系统录音（Screen Recording）**：被控端采集桌面必需（应用内置置顶拖拽引导窗）。**注意**：未签名 ZIP 升级后 TCC 权限不会继承，升级后需重新授权。
@@ -39,10 +39,10 @@
   6. **「下载」文件夹**：接收文件保存至 `~/Downloads/PiuLink` 时首次触发。
 - **特殊说明**：虚拟 HID 手柄需要 Apple 签发的 `com.apple.developer.hid.virtual.device` 权限，默认未签名预览包不包含；虚拟屏幕助手仅在 `--preview-virtual-displays` 构建中提供。
 
-### 3. Linux（`0.2.9`）
+### 3. Linux（`0.2.10`）
 - **方式 A：DEB 安装（推荐）**
   ```bash
-  sudo apt install ./piulink-suite_0.2.9_amd64.deb
+  sudo apt install ./piulink-suite_0.2.10_amd64.deb
   ```
 - **方式 B：免 root 用户目录安装**
   ```bash
@@ -60,12 +60,12 @@
   - **输入权限**：Host 键鼠默认走 `XTest`，若 `/dev/uinput` 可写则自动启用 `xtest+uinput`。
   - **剪贴板**：依赖外部工具 `wl-clipboard`（Wayland）或 `xclip` / `xsel`（X11）。
 
-### 4. Android / Android TV（`0.3.409`）
+### 4. Android / Android TV（`0.3.410`）
 - 下载并安装 APK（普通手机/平板/电视优先选 `universal` 通用版，已知纯 ARM64 设备可选 `arm64-v8a` 精简版）。
 - 支持 Android TV（内置 Leanback 启动器与电视横幅）、平板双栏布局、自由窗口与后台画中画（PiP）。
 - 首次使用时按提示授予「本地网络 / 附近设备」权限；如需向远端回传语音或接收文件通知，按提示授予「麦克风」与「通知」权限。
 
-### 5. iOS / iPadOS（`0.1.26` 预览）与 HarmonyOS（`0.1.27` 预览）
+### 5. iOS / iPadOS（`0.1.27` 预览）与 HarmonyOS（`0.1.28` 预览）
 - 官方发布的均为未签名预览包（`.ipa` / `.hap`），请通过个人开发者证书或签名工具安装。
 - 首次连接局域网主机时请允许「本地网络」访问；回传语音时请允许「麦克风」权限。
 

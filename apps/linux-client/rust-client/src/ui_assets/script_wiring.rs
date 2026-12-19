@@ -244,8 +244,8 @@ pub(super) fn render_script_wiring() -> String {
       '【AI诊断/日志】已运行 piulink-suite doctor 或 AI 诊断排查，附带诊断 JSON 与 ~/.local/share/piulink/logs/host.log';
 
     function obCard(title, body, extraHtml = '') {{
-      return `<div style="padding:12px 14px;border-radius:12px;margin-bottom:9px;background:rgba(128,128,128,0.08);border:1px solid rgba(128,128,128,0.2);">
-        <div style="font-size:13.5px;font-weight:600;margin-bottom:4px;">${{title}}</div>
+      return `<div style="padding:13px 15px;border-radius:12px;margin-bottom:10px;background:var(--soft);border:1px solid var(--line);">
+        <div style="font-size:13.5px;font-weight:620;margin-bottom:4px;color:var(--text);">${{title}}</div>
         <div class="pl-muted" style="font-size:12.5px;line-height:1.65;">${{body}}</div>
         ${{extraHtml}}
       </div>`;
@@ -262,24 +262,24 @@ pub(super) fn render_script_wiring() -> String {
 
       const badge = document.getElementById('ob-badge');
       if (obAllowSkip) {{
-        badge.style.background = 'rgba(35,75,83,0.12)';
-        badge.style.border = '1px solid rgba(35,75,83,0.28)';
-        badge.style.color = 'inherit';
-        badge.textContent = '随时可跳过 · 可在「本机被控端 → 新手引导」再次查看';
+        badge.style.background = 'var(--tint)';
+        badge.style.border = '1px solid transparent';
+        badge.style.color = 'var(--blue)';
+        badge.textContent = '随时可跳过 · 可在「设置 → 本机被控 → 新手引导」再次查看';
       }} else {{
-        badge.style.background = 'rgba(217,119,6,0.14)';
-        badge.style.border = '1px solid rgba(217,119,6,0.38)';
-        badge.style.color = '#D97706';
+        badge.style.background = 'var(--sand)';
+        badge.style.border = '1px solid transparent';
+        badge.style.color = 'var(--warn)';
         badge.textContent = '首次安装必读 · 请依次了解 5 步核心用法（完成后不再自动弹出）';
       }}
 
       document.getElementById('ob-pills').innerHTML = OB_STEPS.map((label, i) => {{
         const st = i === s
-          ? 'background:#234B53;color:#fff;border:1px solid #234B53;font-weight:600;'
+          ? 'background:var(--accent);color:#fff;border:1px solid var(--accent);font-weight:600;'
           : i < s
-            ? 'background:rgba(22,163,74,0.14);color:#16A34A;border:1px solid rgba(22,163,74,0.35);'
-            : 'background:transparent;color:#64748b;border:1px solid rgba(128,128,128,0.25);';
-        return `<span style="font-size:11.5px;padding:4px 9px;border-radius:9px;${{st}}">${{escapeHtml(label)}}</span>`;
+            ? 'background:var(--mint);color:var(--live);border:1px solid transparent;'
+            : 'background:var(--soft);color:var(--sub);border:1px solid var(--line);';
+        return `<span style="font-size:11.5px;padding:4px 9px;border-radius:8px;${{st}}">${{escapeHtml(label)}}</span>`;
       }}).join('');
 
       let html = '';

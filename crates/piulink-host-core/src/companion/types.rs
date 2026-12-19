@@ -235,26 +235,106 @@ pub enum ClipboardReadOutcome {
 }
 
 #[cfg(windows)]
-const CLIPBOARD_PRIVACY_FORMATS: &[&str] = &[
+const PRESENCE_ONLY_PRIVACY_FORMATS: &[&str] = &[
     "ExcludeClipboardContentFromMonitorProcessing",
-    "CanIncludeInClipboardHistory",
     "Clipboard Viewer Ignore",
 ];
 
 #[cfg(windows)]
-fn is_windows_clipboard_privacy_blocked() -> bool {
-    use windows_sys::Win32::System::DataExchange::{
-        IsClipboardFormatAvailable, RegisterClipboardFormatW,
-    };
+const CAN_INCLUDE_IN_CLIPBOARD_HISTORY_FORMAT: &str = "CanIncludeInClipboardHistory";
 
-    for name in CLIPBOARD_PRIVACY_FORMATS {
+pub(crate) fn is_can_include_in_clipboard_history_denied(payload: &[u8]) -> bool {
+    if payload.len() >= std::mem::size_of::<u32>() {
+        u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) == 0
+    } else if !payload.is_empty() {
+        payload.iter().all(|&b| b == 0)
+    } else {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_clipboard_privacy_blocked() -> bool {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    struct ClipboardCloseGuard;
+    impl Drop for ClipboardCloseGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    struct GlobalUnlockGuard(HANDLE);
+    impl Drop for GlobalUnlockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                GlobalUnlock(self.0);
+            }
+        }
+    }
+
+    for name in PRESENCE_ONLY_PRIVACY_FORMATS {
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         let fmt = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
         if fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt) } != 0 {
             return true;
         }
     }
-    false
+
+    let wide: Vec<u16> = CAN_INCLUDE_IN_CLIPBOARD_HISTORY_FORMAT
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let history_fmt = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+    if history_fmt == 0 || unsafe { IsClipboardFormatAvailable(history_fmt) } == 0 {
+        return false;
+    }
+
+    unsafe {
+        let mut opened = OpenClipboard(std::ptr::null_mut()) != 0;
+        if !opened {
+            std::thread::yield_now();
+            opened = OpenClipboard(std::ptr::null_mut()) != 0;
+        }
+        if !opened {
+            return false;
+        }
+        let _close_guard = ClipboardCloseGuard;
+        let handle = GetClipboardData(history_fmt);
+        if handle.is_null() {
+            return false;
+        }
+        let byte_size = GlobalSize(handle);
+        if byte_size == 0 {
+            return false;
+        }
+        let ptr = GlobalLock(handle) as *const u8;
+        if ptr.is_null() {
+            return false;
+        }
+        let _unlock_guard = GlobalUnlockGuard(handle);
+        let slice = std::slice::from_raw_parts(ptr, byte_size.min(16));
+        is_can_include_in_clipboard_history_denied(slice)
+    }
+}
+
+#[cfg(test)]
+mod privacy_format_tests {
+    use super::is_can_include_in_clipboard_history_denied;
+
+    #[test]
+    fn can_include_in_clipboard_history_only_blocks_dword_zero() {
+        assert!(is_can_include_in_clipboard_history_denied(&0u32.to_le_bytes()));
+        assert!(!is_can_include_in_clipboard_history_denied(&1u32.to_le_bytes()));
+        assert!(!is_can_include_in_clipboard_history_denied(&[]));
+    }
 }
 
 #[cfg(not(windows))]

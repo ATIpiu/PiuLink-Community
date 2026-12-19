@@ -47,21 +47,21 @@ namespace {
 
 constexpr int kHeaderHeightPt = 44;
 
-// PiuLink Matte Dark palette (aligned 1:1 with windows-player/src/chrome.rs & loading.rs)
-NSColor* plColorTitle()       { return [NSColor colorWithSRGBRed:16 / 255.0 green:17 / 255.0 blue:19 / 255.0 alpha:1.0]; }
-NSColor* plColorVideoMatte()  { return [NSColor colorWithSRGBRed:11 / 255.0 green:12 / 255.0 blue:14 / 255.0 alpha:1.0]; }
-NSColor* plColorCard(CGFloat a = 1.0) { return [NSColor colorWithSRGBRed:28 / 255.0 green:30 / 255.0 blue:34 / 255.0 alpha:a]; }
-NSColor* plColorPillIdle()    { return [NSColor colorWithSRGBRed:42 / 255.0 green:44 / 255.0 blue:50 / 255.0 alpha:1.0]; }
-NSColor* plColorPillHover()   { return [NSColor colorWithSRGBRed:56 / 255.0 green:59 / 255.0 blue:67 / 255.0 alpha:1.0]; }
-NSColor* plColorBorder(CGFloat a = 1.0) { return [NSColor colorWithSRGBRed:52 / 255.0 green:54 / 255.0 blue:60 / 255.0 alpha:a]; }
-NSColor* plColorAccent()      { return [NSColor colorWithSRGBRed:242 / 255.0 green:242 / 255.0 blue:245 / 255.0 alpha:1.0]; }
-NSColor* plColorOnAccent()    { return [NSColor colorWithSRGBRed:20 / 255.0 green:21 / 255.0 blue:23 / 255.0 alpha:1.0]; }
-NSColor* plColorEmerald()     { return [NSColor colorWithSRGBRed:48 / 255.0 green:209 / 255.0 blue:88 / 255.0 alpha:1.0]; }
-NSColor* plColorEmeraldPill() { return [NSColor colorWithSRGBRed:27 / 255.0 green:45 / 255.0 blue:34 / 255.0 alpha:0.96]; }
-NSColor* plColorDanger()      { return [NSColor colorWithSRGBRed:255 / 255.0 green:105 / 255.0 blue:97 / 255.0 alpha:1.0]; }
-NSColor* plColorDangerPill()  { return [NSColor colorWithSRGBRed:54 / 255.0 green:32 / 255.0 blue:32 / 255.0 alpha:0.96]; }
-NSColor* plColorFg()          { return [NSColor colorWithSRGBRed:244 / 255.0 green:244 / 255.0 blue:246 / 255.0 alpha:1.0]; }
-NSColor* plColorMuted()       { return [NSColor colorWithSRGBRed:158 / 255.0 green:159 / 255.0 blue:167 / 255.0 alpha:1.0]; }
+// PiuLink V6.6 Dark Stream Chrome palette (aligned 1:1 with V6.6 dark tokens & windows-player)
+NSColor* plColorTitle()       { return [NSColor colorWithSRGBRed:14 / 255.0 green:20 / 255.0 blue:32 / 255.0 alpha:1.0]; }
+NSColor* plColorVideoMatte()  { return [NSColor colorWithSRGBRed:10 / 255.0 green:14 / 255.0 blue:24 / 255.0 alpha:1.0]; }
+NSColor* plColorCard(CGFloat a = 1.0) { return [NSColor colorWithSRGBRed:24 / 255.0 green:31 / 255.0 blue:46 / 255.0 alpha:a]; }
+NSColor* plColorPillIdle()    { return [NSColor colorWithSRGBRed:34 / 255.0 green:44 / 255.0 blue:62 / 255.0 alpha:1.0]; }
+NSColor* plColorPillHover()   { return [NSColor colorWithSRGBRed:42 / 255.0 green:54 / 255.0 blue:76 / 255.0 alpha:1.0]; }
+NSColor* plColorBorder(CGFloat a = 1.0) { return [NSColor colorWithSRGBRed:44 / 255.0 green:55 / 255.0 blue:75 / 255.0 alpha:a]; }
+NSColor* plColorAccent()      { return [NSColor colorWithSRGBRed:50 / 255.0 green:97 / 255.0 blue:231 / 255.0 alpha:1.0]; }
+NSColor* plColorOnAccent()    { return [NSColor colorWithSRGBRed:255 / 255.0 green:255 / 255.0 blue:255 / 255.0 alpha:1.0]; }
+NSColor* plColorEmerald()     { return [NSColor colorWithSRGBRed:99 / 255.0 green:223 / 255.0 blue:182 / 255.0 alpha:1.0]; }
+NSColor* plColorEmeraldPill() { return [NSColor colorWithSRGBRed:19 / 255.0 green:57 / 255.0 blue:47 / 255.0 alpha:0.96]; }
+NSColor* plColorDanger()      { return [NSColor colorWithSRGBRed:255 / 255.0 green:148 / 255.0 blue:154 / 255.0 alpha:1.0]; }
+NSColor* plColorDangerPill()  { return [NSColor colorWithSRGBRed:71 / 255.0 green:33 / 255.0 blue:44 / 255.0 alpha:0.96]; }
+NSColor* plColorFg()          { return [NSColor colorWithSRGBRed:240 / 255.0 green:244 / 255.0 blue:255 / 255.0 alpha:1.0]; }
+NSColor* plColorMuted()       { return [NSColor colorWithSRGBRed:177 / 255.0 green:189 / 255.0 blue:209 / 255.0 alpha:1.0]; }
 
 static NSString* const kPiuLinkHostScreenOffDefaultsKey = @"PiuLinkHostScreenOff";
 static NSString* const kPiuLinkLockOnDisconnectDefaultsKey = @"PiuLinkLockOnDisconnect";
@@ -362,7 +362,7 @@ void applyEngineLocalCursor(bool showLocal) {
     if (_showStatusDot) {
         CGFloat dotR = std::max(3.5, w * 0.12);
         NSRect dotRect = NSMakeRect(NSMaxX(b) - dotR * 2.0 - 1.5, 1.5, dotR * 2.0, dotR * 2.0);
-        [[NSColor colorWithSRGBRed:28 / 255.0 green:30 / 255.0 blue:34 / 255.0 alpha:1.0] setFill];
+        [[NSColor colorWithSRGBRed:24 / 255.0 green:31 / 255.0 blue:46 / 255.0 alpha:1.0] setFill];
         [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(dotRect, -1.5, -1.5)] fill];
         [(_isDangerDot ? plColorDanger() : plColorEmerald()) setFill];
         [[NSBezierPath bezierPathWithOvalInRect:dotRect] fill];

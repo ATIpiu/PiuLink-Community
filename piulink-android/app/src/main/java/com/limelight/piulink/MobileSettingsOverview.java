@@ -38,16 +38,16 @@ import java.util.Arrays;
 import java.util.function.IntConsumer;
 
 /**
- * Plan B modern IDE glass one-page flat stream settings:
- * - Phone portrait: single-column glass cards + top filter pills (全部 / 画面 / 输入 / 声音)
- * - Tablet landscape (>= 660dp): 2-column Bento grid with inline flat controls
+ * V6.6 mobile stream settings:
+ * - Clean 4-tab structure: 画面 | 操控 | 音频 | 连接
+ * - Single-row Resolution & FPS pickers (+ 更多), grouped 16dp cards, responsive 1-col / 2-col Bento
  */
 public final class MobileSettingsOverview extends LinearLayout {
     private enum FilterTab {
-        ALL(R.string.settings_filter_all),
         DISPLAY(R.string.settings_filter_display),
         INPUT(R.string.settings_filter_input),
-        AUDIO(R.string.settings_filter_audio);
+        AUDIO(R.string.settings_filter_audio),
+        CONNECT(R.string.settings_filter_connect);
 
         final int labelRes;
         FilterTab(int labelRes) { this.labelRes = labelRes; }
@@ -57,14 +57,14 @@ public final class MobileSettingsOverview extends LinearLayout {
     private static final int BITRATE_MAX_MBPS = 150;
     private static final String[] QUICK_RES_VALUES = {"smart", "1920x1080", "2560x1440", "3840x2160"};
     private static final String[] QUICK_RES_LABELS = {"Smart", "1080p", "2K", "4K"};
-    private static final String[] QUICK_FPS_VALUES = {"60", "90", "120"};
+    private static final String[] QUICK_FPS_VALUES = {"30", "60", "90", "120"};
     private static final String[] AUDIO_CHANNEL_VALUES = {"2", "51", "71"};
     private static final String[] AUDIO_CHANNEL_LABELS = {"2.0", "5.1", "7.1"};
 
     private final Activity activity;
-    private final HorizontalScrollView filterBarScroll;
+    private final LinearLayout filterBarWrap;
     private final Button[] filterButtons = new Button[FilterTab.values().length];
-    private FilterTab activeFilter = FilterTab.ALL;
+    private FilterTab activeFilter = FilterTab.DISPLAY;
 
     private final LinearLayout columnsContainer;
     private final LinearLayout leftColumn, rightColumn;
@@ -103,7 +103,7 @@ public final class MobileSettingsOverview extends LinearLayout {
     private final View localCursorRow;
 
     // Appearance inline theme controls
-    private final Button themeDarkBtn, themeLightBtn;
+    private final Button themeLightBtn, themeDarkBtn, themeAutoBtn;
 
     // Audio inline controls
     private final Button[] audioChannelBtns = new Button[AUDIO_CHANNEL_VALUES.length];
@@ -125,22 +125,24 @@ public final class MobileSettingsOverview extends LinearLayout {
         setGravity(Gravity.TOP);
         setPadding(0, 0, 0, dp(24));
 
-        // Top Filter Pills (全部 / 画面 / 输入 / 声音) for phone portrait single-column browsing
+        // Top V6.6 4-tab bar (画面 | 操控 | 音频 | 连接)
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
         float density = dm.density > 0f ? dm.density : 1f;
         boolean shortLandscape = (dm.heightPixels / density) < 500f && dm.widthPixels > dm.heightPixels;
-        filterBarScroll = new HorizontalScrollView(activity);
-        filterBarScroll.setHorizontalScrollBarEnabled(false);
-        filterBarScroll.setClipToPadding(false);
-        filterBarScroll.setPadding(0, dp(2), 0, dp(shortLandscape ? 8 : 14));
-        LinearLayout filterRow = new LinearLayout(activity);
-        filterRow.setOrientation(HORIZONTAL);
-        filterRow.setGravity(Gravity.CENTER_VERTICAL);
+        filterBarWrap = new LinearLayout(activity);
+        filterBarWrap.setOrientation(HORIZONTAL);
+        filterBarWrap.setGravity(Gravity.CENTER_VERTICAL);
+        filterBarWrap.setPadding(dp(3), dp(3), dp(3), dp(3));
+        GradientDrawable tabTrackBg = new GradientDrawable();
+        tabTrackBg.setCornerRadius(12 * density);
+        tabTrackBg.setColor(ContextCompat.getColor(activity, R.color.airbuddy_mode_track));
+        tabTrackBg.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(activity, R.color.piulink_divider));
+        filterBarWrap.setBackground(tabTrackBg);
         FilterTab[] tabs = FilterTab.values();
         int pillHeightDp = shortLandscape ? 32 : 36;
         for (int i = 0; i < tabs.length; i++) {
             final FilterTab tab = tabs[i];
-            Button pill = createPillButton(activity.getString(tab.labelRes), 13.5f, pillHeightDp, 16);
+            Button pill = createPillButton(activity.getString(tab.labelRes), 13.5f, pillHeightDp, 8);
             pill.setOnClickListener(v -> {
                 if (activeFilter != tab) {
                     activeFilter = tab;
@@ -148,13 +150,15 @@ public final class MobileSettingsOverview extends LinearLayout {
                     updateFilterPills();
                 }
             });
-            LayoutParams lp = new LayoutParams(-2, -2);
-            if (i > 0) lp.setMarginStart(dp(8));
-            filterRow.addView(pill, lp);
+            LayoutParams lp = new LayoutParams(0, -2, 1f);
+            if (i > 0) lp.setMarginStart(dp(2));
+            filterBarWrap.addView(pill, lp);
             filterButtons[i] = pill;
         }
-        filterBarScroll.addView(filterRow);
-        addView(filterBarScroll, new LayoutParams(-1, -2));
+        LayoutParams filterLp = new LayoutParams(-1, -2);
+        filterLp.topMargin = dp(2);
+        filterLp.bottomMargin = dp(shortLandscape ? 10 : 14);
+        addView(filterBarWrap, filterLp);
 
         // Responsive 1-col / 2-col Bento container
         columnsContainer = new LinearLayout(activity);
@@ -228,12 +232,16 @@ public final class MobileSettingsOverview extends LinearLayout {
             resTrack.addView(chip, new LayoutParams(-2, -2));
             quickResChips[i] = chip;
         }
+        Button resMore = createSegmentButton(activity.getString(R.string.settings_quick_more));
+        resMore.setTextColor(ContextCompat.getColor(activity, R.color.piulink_blue));
+        resMore.setOnClickListener(v -> open.accept(0));
+        resTrack.addView(resMore, new LayoutParams(-2, -2));
         resScroll.addView(resTrack);
         resWrap.addView(resScroll, new LayoutParams(-2, -2));
         studioCard.addView(resWrap, new LayoutParams(-1, -2));
         addDivider(studioCard);
 
-        // Inline Frame Rate row (60 / 90 / 120)
+        // Inline Frame Rate row (30 / 60 / 90 / 120 + 更多)
         fpsWrap = new LinearLayout(activity);
         fpsWrap.setOrientation(HORIZONTAL);
         fpsWrap.setGravity(Gravity.CENTER_VERTICAL);
@@ -254,6 +262,10 @@ public final class MobileSettingsOverview extends LinearLayout {
             fpsTrack.addView(chip, new LayoutParams(-2, -2));
             quickFpsChips[i] = chip;
         }
+        Button fpsMore = createSegmentButton(activity.getString(R.string.settings_quick_more));
+        fpsMore.setTextColor(ContextCompat.getColor(activity, R.color.piulink_blue));
+        fpsMore.setOnClickListener(v -> open.accept(0));
+        fpsTrack.addView(fpsMore, new LayoutParams(-2, -2));
         fpsWrap.addView(fpsTrack, new LayoutParams(-2, -2));
         studioCard.addView(fpsWrap, new LayoutParams(-1, -2));
         addDivider(studioCard);
@@ -340,15 +352,19 @@ public final class MobileSettingsOverview extends LinearLayout {
         sliderRow.addView(bitrateSliderValue, valLp);
         studioCard.addView(sliderRow, new LayoutParams(-1, -2));
 
-        // Video codec & advanced picture card directly under studioCard
+        // Video codec & advanced picture + performance monitor card directly under studioCard
         LinearLayout displayCard = createGroupCard(displayGroup);
-        ((LayoutParams) displayCard.getLayoutParams()).topMargin = dp(10);
-        codecValue = addSectionRow(displayCard, R.string.settings_row_codec_advanced, 7, false, open, sections);
+        ((LayoutParams) displayCard.getLayoutParams()).topMargin = dp(12);
+        codecValue = addSectionRow(displayCard, R.string.settings_row_codec_advanced, 7, true, open, sections);
+        View[] perfRowOut = new View[1];
+        perfSwitch = addSwitchRow(displayCard, R.string.settings_row_perf_overlay,
+                "checkbox_enable_perf_overlay", false, false, perfRowOut);
+        perfRow = perfRowOut[0];
 
-        // 2. 触控与键盘 (Touch & Keyboard)
+        // 2. 操控与手柄 (Controls & Gamepad)
         inputGroup = column();
         leftColumn.addView(inputGroup, new LayoutParams(-1, -2));
-        addSectionHeading(inputGroup, R.string.settings_group_input, false);
+        addSectionHeading(inputGroup, R.string.settings_group_input, true);
         LinearLayout inputCard = createGroupCard(inputGroup);
 
         // Inline Touch Mode segmented control (触控板 / 直触)
@@ -384,16 +400,18 @@ public final class MobileSettingsOverview extends LinearLayout {
                 "checkbox_local_cursor", true, true, cursorRowOut);
         localCursorRow = cursorRowOut[0];
         touchValue = addSectionRow(inputCard, R.string.settings_row_touch_pointer, 3, true, open, sections);
-        addActionRow(inputCard, R.string.settings_row_shortcuts_mapping, false, false,
+        addActionRow(inputCard, R.string.settings_row_shortcuts_mapping, false, true,
                 () -> new KeyMappingEditor(activity).show());
+        hwPadValue = addSectionRow(inputCard, R.string.settings_row_external_gamepad, 2, true, open, sections);
+        gamepadValue = addSectionRow(inputCard, R.string.settings_row_virtual_gamepad, 4, false, open, sections);
 
-        // 3. 外观与体验 (Appearance & Experience)
+        // 3. 外观与连接 (Appearance & Connect)
         appearanceGroup = column();
         leftColumn.addView(appearanceGroup, new LayoutParams(-1, -2));
-        addSectionHeading(appearanceGroup, R.string.settings_group_appearance, false);
+        addSectionHeading(appearanceGroup, R.string.settings_group_appearance, true);
         LinearLayout appearanceCard = createGroupCard(appearanceGroup);
 
-        // Inline Dark / Light theme segmented toggle (1-tap switch without sub-page)
+        // Inline Light / Dark / Auto theme segmented toggle (V6.6 3-way)
         LinearLayout themeSegWrap = new LinearLayout(activity);
         themeSegWrap.setOrientation(HORIZONTAL);
         themeSegWrap.setGravity(Gravity.CENTER_VERTICAL);
@@ -403,27 +421,27 @@ public final class MobileSettingsOverview extends LinearLayout {
         themeSegLabel.setText(R.string.display_theme);
         themeSegWrap.addView(themeSegLabel, new LayoutParams(0, -2, 1));
         LinearLayout themeTrack = createSegmentTrack();
-        themeDarkBtn = createSegmentButton(activity.getString(R.string.settings_quick_theme_dark));
         themeLightBtn = createSegmentButton(activity.getString(R.string.settings_quick_theme_light));
-        themeDarkBtn.setOnClickListener(v -> applyThemeChoice("dark"));
+        themeDarkBtn = createSegmentButton(activity.getString(R.string.settings_quick_theme_dark));
+        themeAutoBtn = createSegmentButton(activity.getString(R.string.settings_quick_theme_auto));
         themeLightBtn.setOnClickListener(v -> applyThemeChoice("light"));
-        themeTrack.addView(themeDarkBtn, new LayoutParams(-2, -2));
+        themeDarkBtn.setOnClickListener(v -> applyThemeChoice("dark"));
+        themeAutoBtn.setOnClickListener(v -> applyThemeChoice("system"));
         themeTrack.addView(themeLightBtn, new LayoutParams(-2, -2));
+        themeTrack.addView(themeDarkBtn, new LayoutParams(-2, -2));
+        themeTrack.addView(themeAutoBtn, new LayoutParams(-2, -2));
         themeSegWrap.addView(themeTrack, new LayoutParams(-2, -2));
         appearanceCard.addView(themeSegWrap, new LayoutParams(-1, -2));
         addDivider(appearanceCard);
 
         themeValue = addSectionRow(appearanceCard, R.string.settings_row_appearance_theme, 6, true, open, sections);
-        View[] perfRowOut = new View[1];
-        perfSwitch = addSwitchRow(appearanceCard, R.string.settings_row_perf_overlay,
-                "checkbox_enable_perf_overlay", false, true, perfRowOut);
-        perfRow = perfRowOut[0];
         View[] pipRowOut = new View[1];
         pipSwitch = addSwitchRow(appearanceCard, R.string.settings_row_pip,
-                "checkbox_enable_pip", true, false, pipRowOut);
+                "checkbox_enable_pip", true, true, pipRowOut);
         pipRow = pipRowOut[0];
+        hostValue = addSectionRow(appearanceCard, R.string.settings_row_host_options, 5, false, open, sections);
 
-        // 4. 声音与手柄 (Audio & Controllers)
+        // 4. 音频 (Audio)
         audioGroup = column();
         rightColumn.addView(audioGroup, new LayoutParams(-1, -2));
         addSectionHeading(audioGroup, R.string.settings_group_audio_gamepad, true);
@@ -459,10 +477,7 @@ public final class MobileSettingsOverview extends LinearLayout {
                 "checkbox_host_audio", false, true, hostAudioRowOut);
         hostAudioRow = hostAudioRowOut[0];
 
-        soundValue = addSectionRow(audioGamepadCard, R.string.settings_row_sound_channels, 1, true, open, sections);
-        hwPadValue = addSectionRow(audioGamepadCard, R.string.settings_row_external_gamepad, 2, true, open, sections);
-        gamepadValue = addSectionRow(audioGamepadCard, R.string.settings_row_virtual_gamepad, 4, true, open, sections);
-        hostValue = addSectionRow(audioGamepadCard, R.string.settings_row_host_options, 5, false, open, sections);
+        soundValue = addSectionRow(audioGamepadCard, R.string.settings_row_sound_channels, 1, false, open, sections);
 
         // 5. 工具与帮助 (Tools & Help)
         toolsGroup = column();
@@ -574,8 +589,9 @@ public final class MobileSettingsOverview extends LinearLayout {
         hostValue.setText(prefs.playHostAudio ? R.string.detail_both_devices : R.string.detail_client_only);
 
         String rawTheme = store.getString("display_theme", "dark");
-        styleSegmentState(themeDarkBtn, !"light".equals(rawTheme));
         styleSegmentState(themeLightBtn, "light".equals(rawTheme));
+        styleSegmentState(themeDarkBtn, "dark".equals(rawTheme));
+        styleSegmentState(themeAutoBtn, "system".equals(rawTheme));
         String[] themeNames = getResources().getStringArray(R.array.display_theme_names);
         String[] themeValues = getResources().getStringArray(R.array.display_theme_values);
         int themeIdx = Arrays.asList(themeValues).indexOf(rawTheme);
@@ -620,12 +636,11 @@ public final class MobileSettingsOverview extends LinearLayout {
     }
 
     private void applyFilterVisibility() {
-        boolean all = activeFilter == FilterTab.ALL;
-        displayGroup.setVisibility(all || activeFilter == FilterTab.DISPLAY ? VISIBLE : GONE);
-        appearanceGroup.setVisibility(all || activeFilter == FilterTab.DISPLAY ? VISIBLE : GONE);
-        inputGroup.setVisibility(all || activeFilter == FilterTab.INPUT ? VISIBLE : GONE);
-        audioGroup.setVisibility(all || activeFilter == FilterTab.AUDIO ? VISIBLE : GONE);
-        toolsGroup.setVisibility(all ? VISIBLE : GONE);
+        displayGroup.setVisibility(activeFilter == FilterTab.DISPLAY ? VISIBLE : GONE);
+        inputGroup.setVisibility(activeFilter == FilterTab.INPUT ? VISIBLE : GONE);
+        audioGroup.setVisibility(activeFilter == FilterTab.AUDIO ? VISIBLE : GONE);
+        appearanceGroup.setVisibility(activeFilter == FilterTab.CONNECT ? VISIBLE : GONE);
+        toolsGroup.setVisibility(activeFilter == FilterTab.CONNECT ? VISIBLE : GONE);
 
         boolean leftAny = hasVisibleChild(leftColumn);
         boolean rightAny = hasVisibleChild(rightColumn);
@@ -668,16 +683,19 @@ public final class MobileSettingsOverview extends LinearLayout {
 
     private void stylePillButton(Button chip, boolean active) {
         float density = getResources().getDisplayMetrics().density;
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(999 * density);
         if (active) {
-            bg.setColor(ContextCompat.getColor(activity, R.color.piulink_blue));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(9 * density);
+            bg.setColor(ContextCompat.getColor(activity, R.color.piulink_surface));
+            bg.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(activity, R.color.piulink_divider));
+            chip.setBackground(bg);
+            chip.setTextColor(ContextCompat.getColor(activity, R.color.piulink_blue));
+            chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         } else {
-            bg.setColor(ContextCompat.getColor(activity, R.color.plan_b_surface_control));
-            bg.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(activity, R.color.plan_b_rim_l1));
+            chip.setBackgroundColor(Color.TRANSPARENT);
+            chip.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
+            chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         }
-        chip.setBackground(bg);
-        chip.setTextColor(ContextCompat.getColor(activity, active ? R.color.piulink_on_accent : R.color.piulink_text_primary));
     }
 
     private LinearLayout createSegmentTrack() {
@@ -686,9 +704,8 @@ public final class MobileSettingsOverview extends LinearLayout {
         track.setOrientation(HORIZONTAL);
         track.setPadding(dp(3), dp(3), dp(3), dp(3));
         GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(999 * density);
+        bg.setCornerRadius(10 * density);
         bg.setColor(ContextCompat.getColor(activity, R.color.airbuddy_mode_track));
-        bg.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(activity, R.color.plan_b_border_hairline));
         track.setBackground(bg);
         return track;
     }
@@ -701,9 +718,9 @@ public final class MobileSettingsOverview extends LinearLayout {
         btn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         btn.setMinWidth(0);
         btn.setMinimumWidth(0);
-        btn.setMinHeight(dp(30));
-        btn.setMinimumHeight(dp(30));
-        btn.setPadding(dp(12), 0, dp(12), 0);
+        btn.setMinHeight(dp(32));
+        btn.setMinimumHeight(dp(32));
+        btn.setPadding(dp(11), 0, dp(11), 0);
         btn.setStateListAnimator(null);
         FluidMotion.installPressSpring(btn, 0.96f);
         return btn;
@@ -713,13 +730,16 @@ public final class MobileSettingsOverview extends LinearLayout {
         float density = getResources().getDisplayMetrics().density;
         if (selected) {
             GradientDrawable bg = new GradientDrawable();
-            bg.setCornerRadius(999 * density);
-            bg.setColor(ContextCompat.getColor(activity, R.color.piulink_blue));
+            bg.setCornerRadius(7.5f * density);
+            bg.setColor(ContextCompat.getColor(activity, R.color.piulink_surface));
+            bg.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(activity, R.color.piulink_divider));
             btn.setBackground(bg);
-            btn.setTextColor(ContextCompat.getColor(activity, R.color.piulink_on_accent));
+            btn.setTextColor(ContextCompat.getColor(activity, R.color.piulink_blue));
+            btn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         } else {
             btn.setBackgroundColor(android.graphics.Color.TRANSPARENT);
             btn.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
+            btn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         }
     }
 
@@ -907,8 +927,8 @@ public final class MobileSettingsOverview extends LinearLayout {
             right.topMargin = wide ? 0 : dp(16);
             rightColumn.setLayoutParams(right);
 
-            // Keep filter pills available on both phone portrait and tablet Bento (matches master_4 & master_5)
-            filterBarScroll.setVisibility(VISIBLE);
+            // Keep 4-tab bar visible on both phone portrait and tablet Bento
+            filterBarWrap.setVisibility(VISIBLE);
             applyFilterVisibility();
         }
         if (measuredWidth > 0) {

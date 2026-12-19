@@ -669,7 +669,7 @@ fn file_transfer_pair_response_includes_transport_and_client_fields() {
     assert_eq!(resp["tls"], true);
     assert_eq!(resp["port"], crate::config::FILE_TRANSFER_PORT);
     assert_eq!(resp["receiverPort"], 48013);
-    assert_eq!(resp["directoryV1"], false);
+    assert_eq!(resp["directoryV1"], true);
     assert_eq!(resp["paired"], true);
     assert_eq!(
         resp["hostFingerprint"],
@@ -692,7 +692,7 @@ fn file_transfer_pair_response_includes_transport_and_client_fields() {
     );
     assert_eq!(st2, 200);
     assert_eq!(resp2["status"], "ready");
-    assert_eq!(resp2["directoryV1"], false);
+    assert_eq!(resp2["directoryV1"], true);
     assert_eq!(resp2["receiverPort"], 48013);
     let peers = FileTransferManager::new(dir.join("file-transfer.json"), dir.join("staging"))
         .list_peers()

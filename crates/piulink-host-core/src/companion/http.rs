@@ -247,6 +247,10 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                 _ => None,
             };
 
+            // Serialize the entire display selection + topology preparation / snapshot / VDD enable
+            // transaction against `RecoveryWatcher::repair_desktop()` and `/v1/displays/session`.
+            let _session_guard = ctx.lock_session_displays();
+
             let host_fp = Some(ctx.host_fingerprint.as_str());
             if let Some(fp) = peer_fp {
                 let wants_managed_vdd = req.enable_virtual_display.unwrap_or(false)
@@ -631,6 +635,14 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
 }
 
 impl CompanionContext {
+    /// Blocking guard for `session_displays_lock`, serializing `POST /v1/displays/select`
+    /// against background desktop recovery (`RecoveryWatcher::repair_desktop()`).
+    pub fn lock_session_displays(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.session_displays_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Non-blocking guard for `session_displays_lock`, used by background recovery loops
     /// to defer repairs while an HTTP display topology operation is in flight.
     pub fn try_lock_session_displays(&self) -> Option<std::sync::MutexGuard<'_, ()>> {

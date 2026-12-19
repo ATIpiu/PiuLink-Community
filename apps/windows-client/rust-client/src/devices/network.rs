@@ -895,6 +895,121 @@ pub(super) fn read_mac(endpoint: &Endpoint, cancelled: &AtomicBool) -> Option<St
     None
 }
 
+fn is_physical_windows_adapter_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "lo"
+        || lower == "lo0"
+        || lower.starts_with("loopback")
+        || lower.contains("vpn")
+        || lower.contains("bluetooth")
+        || lower.contains("蓝牙")
+        || lower.starts_with("local area connection*")
+        || lower.starts_with("本地连接*")
+    {
+        return false;
+    }
+    ![
+        "tailscale",
+        "radmin",
+        "hamachi",
+        "nordlynx",
+        "mullvad",
+        "easytier",
+        "oray",
+        "pgy",
+        "sangfor",
+        "tun",
+        "tap",
+        "utun",
+        "meta",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "singbox",
+        "wintun",
+        "wireguard",
+        "zerotier",
+        "vethernet",
+        "vmenet",
+        "feth",
+        "zt",
+        "cni",
+        "flannel",
+        "cilium",
+        "podman",
+        "lxc",
+        "incus",
+        "cali",
+        "veth",
+        "virbr",
+        "br-",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "docker",
+        "awdl",
+        "llw",
+        "anpi",
+        "bridge",
+        "gif",
+        "stf",
+        "ppp",
+        "wg",
+        "dummy",
+        "ipsec",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn is_virtual_windows_adapter_description(desc: &str) -> bool {
+    let lower = desc.to_ascii_lowercase();
+    [
+        "wintun",
+        "tap-windows",
+        "tap-win",
+        "openvpn",
+        "wireguard",
+        "zerotier",
+        "tailscale",
+        "radmin",
+        "hamachi",
+        "virtual",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+        "wi-fi direct",
+        "bluetooth",
+        "npcap",
+        "loopback",
+        "vpn",
+        "sangfor",
+        "oray",
+        "easytier",
+        "anyconnect",
+        "fortinet",
+        "tunnel",
+        "wsl",
+        "clash",
+        "mihomo",
+        "sing-box",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+unsafe fn decode_wide_cstr(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+}
+
 fn ipv4_interfaces() -> io::Result<Vec<Interface>> {
     use std::{mem::size_of, ptr::null};
     use windows_sys::Win32::{
@@ -902,23 +1017,20 @@ fn ipv4_interfaces() -> io::Result<Vec<Interface>> {
         NetworkManagement::{
             IpHelper::{
                 GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-                GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST, IF_TYPE_SOFTWARE_LOOPBACK,
+                GAA_FLAG_SKIP_MULTICAST, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
                 IP_ADAPTER_ADDRESSES_LH,
             },
             Ndis::IfOperStatusUp,
         },
-        Networking::WinSock::{AF_INET, SOCKADDR_IN},
+        Networking::WinSock::{IpDadStatePreferred, AF_INET, SOCKADDR_IN},
     };
 
     // The returned linked structures live inside this suitably aligned allocation.
-    let mut size = 15 * 1024;
-    for _ in 0..3 {
+    let mut size = 32 * 1024;
+    for _ in 0..4 {
         let unit = size_of::<IP_ADAPTER_ADDRESSES_LH>();
         let mut buffer = vec![IP_ADAPTER_ADDRESSES_LH::default(); (size as usize).div_ceil(unit)];
-        let flags = GAA_FLAG_SKIP_ANYCAST
-            | GAA_FLAG_SKIP_DNS_SERVER
-            | GAA_FLAG_SKIP_FRIENDLY_NAME
-            | GAA_FLAG_SKIP_MULTICAST;
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_MULTICAST;
         let mut adapter = buffer.as_mut_ptr();
         let status =
             unsafe { GetAdaptersAddresses(u32::from(AF_INET), flags, null(), adapter, &mut size) };
@@ -931,23 +1043,36 @@ fn ipv4_interfaces() -> io::Result<Vec<Interface>> {
         let mut interfaces = Vec::new();
         unsafe {
             while let Some(current) = adapter.as_ref() {
-                let active = current.OperStatus == IfOperStatusUp
-                    && current.IfType != IF_TYPE_SOFTWARE_LOOPBACK;
-                let mut unicast = current.FirstUnicastAddress;
-                while let Some(current) = unicast.as_ref() {
-                    let socket = current.Address;
-                    if socket.iSockaddrLength >= size_of::<SOCKADDR_IN>() as i32 {
-                        if let Some(ip) = socket.lpSockaddr.cast::<SOCKADDR_IN>().as_ref() {
-                            if ip.sin_family == AF_INET {
-                                interfaces.push(Interface {
-                                    address: Ipv4Addr::from(ip.sin_addr.S_un.S_addr.to_ne_bytes()),
-                                    prefix: current.OnLinkPrefixLength,
-                                    active,
-                                });
+                if current.IfType != IF_TYPE_SOFTWARE_LOOPBACK && current.IfType != IF_TYPE_TUNNEL {
+                    let friendly_name = decode_wide_cstr(current.FriendlyName);
+                    let description = decode_wide_cstr(current.Description);
+                    if !friendly_name.is_empty()
+                        && is_physical_windows_adapter_name(&friendly_name)
+                        && !is_virtual_windows_adapter_description(&description)
+                    {
+                        let active = current.OperStatus == IfOperStatusUp;
+                        let mut unicast = current.FirstUnicastAddress;
+                        while let Some(current) = unicast.as_ref() {
+                            if current.DadState == IpDadStatePreferred {
+                                let socket = current.Address;
+                                if socket.iSockaddrLength >= size_of::<SOCKADDR_IN>() as i32 {
+                                    if let Some(ip) = socket.lpSockaddr.cast::<SOCKADDR_IN>().as_ref()
+                                    {
+                                        if ip.sin_family == AF_INET {
+                                            interfaces.push(Interface {
+                                                address: Ipv4Addr::from(
+                                                    ip.sin_addr.S_un.S_addr.to_ne_bytes(),
+                                                ),
+                                                prefix: current.OnLinkPrefixLength,
+                                                active,
+                                            });
+                                        }
+                                    }
+                                }
                             }
+                            unicast = current.Next;
                         }
                     }
-                    unicast = current.Next;
                 }
                 adapter = current.Next;
             }
@@ -1192,5 +1317,39 @@ mod tests {
         assert!(is_candidate(IpAddr::V4(Ipv4Addr::new(198, 17, 0, 1))));
         assert!(is_candidate(IpAddr::V4(Ipv4Addr::new(198, 20, 0, 1))));
         assert!(is_candidate(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))));
+    }
+
+    #[test]
+    fn windows_adapter_filter_excludes_virtual_vpn_wsl_and_bluetooth() {
+        for excluded in [
+            "vEthernet (WSL)",
+            "vEthernet (Default Switch)",
+            "VMware Network Adapter VMnet8",
+            "VirtualBox Host-Only Network",
+            "Radmin VPN",
+            "Tailscale",
+            "ZeroTier One",
+            "Bluetooth Network Connection",
+            "蓝牙网络连接",
+            "本地连接* 2",
+        ] {
+            assert!(!is_physical_windows_adapter_name(excluded));
+        }
+        for allowed in ["Ethernet", "Wi-Fi", "WLAN", "以太网"] {
+            assert!(is_physical_windows_adapter_name(allowed));
+        }
+        for virtual_desc in [
+            "Wintun Userspace Tunnel",
+            "Hyper-V Virtual Ethernet Adapter",
+            "VMware Virtual Ethernet Adapter",
+            "VirtualBox Host-Only Ethernet Adapter",
+            "Bluetooth Device (Personal Area Network)",
+            "TAP-Windows Adapter V9",
+        ] {
+            assert!(is_virtual_windows_adapter_description(virtual_desc));
+        }
+        assert!(!is_virtual_windows_adapter_description(
+            "Intel(R) Wi-Fi 6E AX211 160MHz"
+        ));
     }
 }

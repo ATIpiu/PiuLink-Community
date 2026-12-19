@@ -4,14 +4,14 @@
         <shape android:shape="rectangle">
             <solid android:color="@color/piulink_blue_soft" />
             <stroke android:width="1dp" android:color="@color/piulink_blue" />
-            <corners android:radius="20dp" />
+            <corners android:radius="16dp" />
         </shape>
     </item>
     <item>
         <shape android:shape="rectangle">
             <solid android:color="@color/plan_b_glass_l1" />
             <stroke android:width="1dp" android:color="@color/plan_b_rim_l1" />
-            <corners android:radius="20dp" />
+            <corners android:radius="16dp" />
         </shape>
     </item>
 </selector>

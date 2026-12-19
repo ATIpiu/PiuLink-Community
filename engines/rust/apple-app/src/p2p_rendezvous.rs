@@ -194,6 +194,17 @@ fn parse_https_host_port(url: &str) -> Option<(String, u16)> {
     }
 }
 
+pub(crate) fn is_excluded_apple_iface(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || [
+            "lo", "utun", "tun", "tap", "awdl", "llw", "anpi", "bridge", "vmenet", "vmnet",
+            "feth", "gif", "stf", "xhc", "ipsec", "ppp", "wg", "zt",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
 fn detect_physical_default_interface() -> Option<String> {
     let out = Command::new("/sbin/route")
         .args(["-n", "get", "default"])
@@ -207,7 +218,7 @@ fn detect_physical_default_interface() -> Option<String> {
         let trimmed = line.trim();
         if let Some(iface) = trimmed.strip_prefix("interface:") {
             let name = iface.trim();
-            if !name.is_empty() && !name.starts_with("utun") && !name.starts_with("tun") {
+            if !is_excluded_apple_iface(name) {
                 return Some(name.to_string());
             }
         }
@@ -513,17 +524,59 @@ fn is_candidate_ip(ip: std::net::IpAddr) -> bool {
 }
 
 fn parse_ifconfig_candidate_ips(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_loopback = false;
+    struct IfaceBlock {
+        name: String,
+        eligible: bool,
+        inactive: bool,
+        addrs: Vec<String>,
+    }
+
+    let mut blocks: Vec<IfaceBlock> = Vec::new();
+    let mut current: Option<IfaceBlock> = None;
+
     for line in text.lines() {
-        if !line.starts_with(char::is_whitespace) && line.contains(':') {
-            in_loopback = line.contains("LOOPBACK");
-            continue;
+        if !line.starts_with(char::is_whitespace) {
+            if let Some((raw_name, rest)) = line.split_once(':') {
+                if let Some(prev) = current.take() {
+                    if prev.eligible && !prev.inactive && !prev.addrs.is_empty() {
+                        blocks.push(prev);
+                    }
+                }
+                let name = raw_name.trim().to_owned();
+                let flags_eligible = if let (Some(lt), Some(gt)) = (rest.find('<'), rest.find('>'))
+                {
+                    if lt < gt {
+                        let flags = &rest[lt + 1..gt];
+                        let is_up = flags.split(',').any(|f| f.trim() == "UP");
+                        let is_loop = flags.split(',').any(|f| f.trim() == "LOOPBACK");
+                        is_up && !is_loop
+                    } else {
+                        !rest.contains("LOOPBACK")
+                    }
+                } else {
+                    !rest.contains("LOOPBACK")
+                };
+                current = Some(IfaceBlock {
+                    eligible: flags_eligible && !is_excluded_apple_iface(&name),
+                    name,
+                    inactive: false,
+                    addrs: Vec::new(),
+                });
+                continue;
+            }
         }
-        if in_loopback {
+
+        let Some(ref mut block) = current else {
+            continue;
+        };
+        if !block.eligible {
             continue;
         }
         let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("status: inactive") {
+            block.inactive = true;
+            continue;
+        }
         let addr_token = if let Some(rest) = trimmed.strip_prefix("inet ") {
             rest.split_whitespace().next()
         } else if let Some(rest) = trimmed.strip_prefix("inet6 ") {
@@ -540,11 +593,33 @@ fn parse_ifconfig_candidate_ips(text: &str) -> Vec<String> {
         if let Ok(ip) = token.parse::<std::net::IpAddr>() {
             if is_candidate_ip(ip) {
                 let s = ip.to_string();
-                if !out.contains(&s) {
-                    out.push(s);
-                    if out.len() >= 12 {
-                        break;
-                    }
+                if !block.addrs.contains(&s) {
+                    block.addrs.push(s);
+                }
+            }
+        }
+    }
+    if let Some(prev) = current {
+        if prev.eligible && !prev.inactive && !prev.addrs.is_empty() {
+            blocks.push(prev);
+        }
+    }
+
+    blocks.sort_by_key(|b| {
+        if b.name.to_ascii_lowercase().starts_with("en") {
+            0u8
+        } else {
+            1u8
+        }
+    });
+
+    let mut out = Vec::new();
+    for block in blocks {
+        for addr in block.addrs {
+            if !out.contains(&addr) {
+                out.push(addr);
+                if out.len() >= 12 {
+                    return out;
                 }
             }
         }
@@ -965,6 +1040,29 @@ utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
         assert_eq!(
             parse_ifconfig_candidate_ips(sample),
             vec!["192.168.1.50".to_string(), "2001:db8::42".to_string()]
+        );
+
+        let virtual_and_ordering = "\
+bridge100: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.64.1 netmask 0xffffff00 broadcast 192.168.64.255
+vmnet8: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.150.1 netmask 0xffffff00 broadcast 192.168.150.255
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
+\tinet 10.8.0.2 --> 10.8.0.1 netmask 0xffffffff
+awdl0: flags=8943<UP,BROADCAST,RUNNING,PROMISC,SIMPLEX,MULTICAST> mtu 1484
+\tinet6 fd00::99 prefixlen 64
+pdp_ip0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+\tinet 10.120.34.56 --> 10.120.34.1 netmask 0xffffffff
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.1.77 netmask 0xffffff00 broadcast 192.168.1.255
+\tstatus: active
+en2: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.1.99 netmask 0xffffff00 broadcast 192.168.1.255
+\tstatus: inactive
+";
+        assert_eq!(
+            parse_ifconfig_candidate_ips(virtual_and_ordering),
+            vec!["192.168.1.77".to_string(), "10.120.34.56".to_string()]
         );
     }
 

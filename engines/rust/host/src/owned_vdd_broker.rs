@@ -609,70 +609,143 @@ fn is_worker(connected_pid: u32, worker_pid: u32, worker_alive: bool) -> bool {
     worker_alive && worker_pid != 0 && connected_pid == worker_pid
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupVddAction {
+    NoOp,
+    ClearStaleLeaseMarker,
+    HealAndKeepStarted,
+    HealAndDisableIdle,
+}
+
+fn needs_startup_recovery(problem: u32) -> bool {
+    problem == CM_PROB_FAILED_POST_START
+}
+
+fn plan_startup_vdd_action(
+    problem: Option<u32>,
+    has_phantom: bool,
+    has_lease_marker: bool,
+) -> StartupVddAction {
+    match problem {
+        Some(CM_PROB_DISABLED) => {
+            if has_lease_marker {
+                StartupVddAction::ClearStaleLeaseMarker
+            } else {
+                StartupVddAction::NoOp
+            }
+        }
+        Some(p) if needs_startup_recovery(p) => {
+            if has_lease_marker {
+                StartupVddAction::HealAndKeepStarted
+            } else {
+                StartupVddAction::HealAndDisableIdle
+            }
+        }
+        Some(_) => StartupVddAction::NoOp,
+        None if has_phantom => {
+            if has_lease_marker {
+                StartupVddAction::HealAndKeepStarted
+            } else {
+                StartupVddAction::HealAndDisableIdle
+            }
+        }
+        None => StartupVddAction::NoOp,
+    }
+}
+
+fn disable_healed_idle_vdd(marker: &Path) {
+    if let (Some(healed_dev), DeviceState::Started) = inspect() {
+        let _ = unsafe { CM_Disable_DevNode(healed_dev, CM_DISABLE_UI_NOT_OK) };
+    }
+    let _ = fs::remove_file(marker);
+}
+
 // Device settings are provisioned from the bundled XML by the installer/UI.
 // The service must not rewrite shared vendor configuration when it starts.
 pub(crate) fn heal_failed_mttvdd_on_startup() {
     let Ok(_operation) = DEVICE_OPERATION.lock() else {
         return;
     };
+    let marker = lease_marker_path();
+    let has_marker = marker.is_file();
     let (device, instance_id, state) = inspect_with_instance();
     if let Some(device) = device {
         let mut flags = 0;
         let mut problem = 0;
-        if unsafe { CM_Get_DevNode_Status(&mut flags, &mut problem, device, 0) } != CR_SUCCESS
-            || !needs_startup_recovery(problem)
-        {
+        if unsafe { CM_Get_DevNode_Status(&mut flags, &mut problem, device, 0) } != CR_SUCCESS {
             return;
         }
-        eprintln!(
-            "PiuLink owned_vdd_broker: startup self-check detected unhealthy/disabled VDD ({:?}, state={:?}, problem={problem})",
-            instance_id, state
-        );
-        let mut recovered = false;
-        unsafe {
-            if CM_Disable_DevNode(device, CM_DISABLE_UI_NOT_OK) == CR_SUCCESS {
-                thread::sleep(Duration::from_millis(400));
-                if CM_Enable_DevNode(device, 0) == CR_SUCCESS {
-                    recovered = true;
-                } else {
-                    reenumerate_root_devnode();
-                    recovered = CM_Enable_DevNode(device, 0) == CR_SUCCESS;
+        match plan_startup_vdd_action(Some(problem), false, has_marker) {
+            StartupVddAction::NoOp => return,
+            StartupVddAction::ClearStaleLeaseMarker => {
+                eprintln!(
+                    "PiuLink owned_vdd_broker: VDD ({:?}) is already cleanly disabled; removing stale lease marker",
+                    instance_id
+                );
+                let _ = fs::remove_file(&marker);
+                return;
+            }
+            action @ (StartupVddAction::HealAndKeepStarted
+            | StartupVddAction::HealAndDisableIdle) => {
+                eprintln!(
+                    "PiuLink owned_vdd_broker: startup self-check detected unhealthy VDD ({:?}, state={:?}, problem={problem})",
+                    instance_id, state
+                );
+                let mut recovered = false;
+                unsafe {
+                    if CM_Disable_DevNode(device, CM_DISABLE_UI_NOT_OK) == CR_SUCCESS {
+                        thread::sleep(Duration::from_millis(400));
+                        if CM_Enable_DevNode(device, 0) == CR_SUCCESS {
+                            recovered = true;
+                        } else {
+                            reenumerate_root_devnode();
+                            recovered = CM_Enable_DevNode(device, 0) == CR_SUCCESS;
+                        }
+                    }
                 }
+                if !recovered || inspect().1 != DeviceState::Started {
+                    if let Some(id) = instance_id.as_deref() {
+                        let _ = rebuild_vdd_from_driver_store(id);
+                    }
+                }
+                if action == StartupVddAction::HealAndDisableIdle {
+                    disable_healed_idle_vdd(&marker);
+                }
+                return;
             }
         }
-        if !recovered || inspect().1 != DeviceState::Started {
-            if let Some(id) = instance_id.as_deref() {
-                let _ = rebuild_vdd_from_driver_store(id);
-            }
-        }
-        return;
     }
 
     // If normal PnP lookup saw Absent, check for a phantom (disconnected) MttVDD
     // node left behind by a prior persisted disable + reboot (error 1167).
-    if let Some(phantom_id) = locate_phantom_mttvdd() {
-        eprintln!(
-            "PiuLink owned_vdd_broker: startup self-check detected phantom VDD ({phantom_id}); attempting automatic recovery"
-        );
-        reenumerate_root_devnode();
-        thread::sleep(Duration::from_millis(300));
-        if let (Some(dev), _, st) = inspect_with_instance() {
-            if st == DeviceState::Started {
-                return;
-            }
-            if unsafe { CM_Enable_DevNode(dev, 0) } == CR_SUCCESS
-                && inspect().1 == DeviceState::Started
-            {
-                return;
-            }
+    let Some(phantom_id) = locate_phantom_mttvdd() else {
+        if state == DeviceState::Absent && has_marker {
+            let _ = fs::remove_file(&marker);
         }
+        return;
+    };
+    let action = plan_startup_vdd_action(None, true, has_marker);
+    eprintln!(
+        "PiuLink owned_vdd_broker: startup self-check detected phantom VDD ({phantom_id}); attempting automatic recovery"
+    );
+    reenumerate_root_devnode();
+    thread::sleep(Duration::from_millis(300));
+    let mut healed = false;
+    if let (Some(dev), _, st) = inspect_with_instance() {
+        if st == DeviceState::Started {
+            healed = true;
+        } else if unsafe { CM_Enable_DevNode(dev, 0) } == CR_SUCCESS
+            && inspect().1 == DeviceState::Started
+        {
+            healed = true;
+        }
+    }
+    if !healed {
         let _ = rebuild_vdd_from_driver_store(&phantom_id);
     }
-}
-
-fn needs_startup_recovery(problem: u32) -> bool {
-    problem == CM_PROB_FAILED_POST_START
-        || (problem == CM_PROB_DISABLED && lease_marker_path().is_file())
+    if action == StartupVddAction::HealAndDisableIdle {
+        disable_healed_idle_vdd(&marker);
+    }
 }
 
 impl Server {
@@ -938,6 +1011,37 @@ mod tests {
         assert!(needs_startup_recovery(CM_PROB_FAILED_POST_START));
         assert!(!needs_startup_recovery(0));
         assert!(!needs_startup_recovery(CM_PROB_DISABLED));
+
+        // Disabled MttVDD with a stale lease marker must clear the stale marker, NEVER re-enable VDD.
+        assert_eq!(
+            plan_startup_vdd_action(Some(CM_PROB_DISABLED), false, true),
+            StartupVddAction::ClearStaleLeaseMarker
+        );
+        assert_eq!(
+            plan_startup_vdd_action(Some(CM_PROB_DISABLED), false, false),
+            StartupVddAction::NoOp
+        );
+        assert_eq!(
+            plan_startup_vdd_action(Some(0), false, true),
+            StartupVddAction::NoOp
+        );
+        // Post-start failure or phantom 1167 without an active lease heals and returns to Disabled.
+        assert_eq!(
+            plan_startup_vdd_action(Some(CM_PROB_FAILED_POST_START), false, false),
+            StartupVddAction::HealAndDisableIdle
+        );
+        assert_eq!(
+            plan_startup_vdd_action(None, true, false),
+            StartupVddAction::HealAndDisableIdle
+        );
+        assert_eq!(
+            plan_startup_vdd_action(Some(CM_PROB_FAILED_POST_START), false, true),
+            StartupVddAction::HealAndKeepStarted
+        );
+        assert_eq!(
+            plan_startup_vdd_action(None, true, true),
+            StartupVddAction::HealAndKeepStarted
+        );
     }
 
     #[test]

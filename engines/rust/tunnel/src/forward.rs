@@ -97,7 +97,9 @@ pub async fn start_forwarders(
                 let _ = sock.set_send_buffer_size(4 << 20);
                 sock.set_nonblocking(true)?;
                 sock.bind(&SocketAddr::new(listen_ip, port).into())?;
-                let udp = UdpSocket::from_std(sock.into())?;
+                let std_sock: std::net::UdpSocket = sock.into();
+                crate::net_iface::disable_udp_connreset(&std_sock);
+                let udp = UdpSocket::from_std(std_sock)?;
                 udp_proxies.insert(
                     port,
                     Arc::new(SourceUdpProxy {
@@ -199,7 +201,9 @@ pub async fn start_forwarders(
                 sock.set_nonblocking(true)?;
                 sock.bind(&SocketAddr::new(bind_unspec, 0).into())?;
                 sock.connect(&SocketAddr::new(forward_ip, port).into())?;
-                let udp = Arc::new(UdpSocket::from_std(sock.into())?);
+                let std_sock: std::net::UdpSocket = sock.into();
+                crate::net_iface::disable_udp_connreset(&std_sock);
+                let udp = Arc::new(UdpSocket::from_std(std_sock)?);
                 host_udp.insert(port, udp);
             }
 
@@ -422,7 +426,19 @@ async fn write_source_udp(
         if let Some(proxy) = proxies.get(&port) {
             let client = proxy.client.lock().ok().and_then(|v| *v);
             if let Some(dest) = client {
-                let _ = proxy.socket.send_to(&payload, dest).await;
+                if let Err(err) = proxy.socket.send_to(&payload, dest).await {
+                    let is_refused_or_reset = matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+                    ) || matches!(err.raw_os_error(), Some(10054 | 10061));
+                    if is_refused_or_reset {
+                        if let Ok(mut guard) = proxy.client.lock() {
+                            if *guard == Some(dest) {
+                                *guard = None;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

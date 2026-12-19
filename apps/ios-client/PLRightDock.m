@@ -1,4 +1,5 @@
 #import "PLRightDock.h"
+#import "PLAndroidTheme.h"
 
 static NSString *const kPLRightDockPrefKey = @"piulink.rightDock.items";
 static const NSInteger kPLRightDockMaxItems = 12;
@@ -256,6 +257,7 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
 @end
 
 @interface PLRightDockView ()
+@property (nonatomic, strong) UIVisualEffectView *glassView;
 @property (nonatomic, strong) UIStackView *stack;
 @property (nonatomic, strong) NSArray<PLRightDockItem *> *items;
 @property (nonatomic, strong) NSMutableSet<NSString *> *activeActions;
@@ -266,28 +268,65 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
 - (instancetype)initWithFrame:(CGRect)frame {
     if (self = [super initWithFrame:frame]) {
         self.translatesAutoresizingMaskIntoConstraints = NO;
-        self.backgroundColor = [UIColor colorWithRed:0.10 green:0.11 blue:0.13 alpha:0.78];
-        self.layer.cornerRadius = 16;
-        self.layer.borderWidth = 1;
-        self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.2].CGColor;
+        self.backgroundColor = UIColor.clearColor;
+        self.clipsToBounds = NO;
+        self.layer.shadowColor = [UIColor colorWithRed:0.05 green:0.10 blue:0.27 alpha:1.0].CGColor;
+        self.layer.shadowOpacity = 0.22;
+        self.layer.shadowRadius = 14.0;
+        self.layer.shadowOffset = CGSizeMake(0, 6);
         _activeActions = [NSMutableSet set];
+
+        BOOL solid = PLMatteSolid();
+        _glassView = [[UIVisualEffectView alloc] initWithEffect:solid ? nil :
+            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial]];
+        _glassView.translatesAutoresizingMaskIntoConstraints = NO;
+        _glassView.layer.cornerRadius = 16;
+        _glassView.layer.cornerCurve = kCACornerCurveContinuous;
+        _glassView.layer.borderWidth = 1;
+        _glassView.clipsToBounds = YES;
+        _glassView.contentView.backgroundColor = solid ? PLClientSurface() : PLClientGlass();
+        [self addSubview:_glassView];
 
         _stack = [[UIStackView alloc] init];
         _stack.translatesAutoresizingMaskIntoConstraints = NO;
         _stack.axis = UILayoutConstraintAxisVertical;
-        _stack.spacing = 2;
-        [self addSubview:_stack];
+        _stack.spacing = 4;
+        [_glassView.contentView addSubview:_stack];
 
         [NSLayoutConstraint activateConstraints:@[
-            [_stack.topAnchor constraintEqualToAnchor:self.topAnchor constant:3],
-            [_stack.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-3],
-            [_stack.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:3],
-            [_stack.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-3],
+            [_glassView.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [_glassView.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            [_glassView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [_glassView.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            [_stack.topAnchor constraintEqualToAnchor:_glassView.contentView.topAnchor constant:6],
+            [_stack.bottomAnchor constraintEqualToAnchor:_glassView.contentView.bottomAnchor constant:-6],
+            [_stack.leadingAnchor constraintEqualToAnchor:_glassView.contentView.leadingAnchor constant:5],
+            [_stack.trailingAnchor constraintEqualToAnchor:_glassView.contentView.trailingAnchor constant:-5],
         ]];
 
+        [self updateGlassAppearance];
         [self reloadButtons];
     }
     return self;
+}
+
+- (void)updateGlassAppearance {
+    BOOL solid = PLMatteSolid();
+    UIColor *border = solid ? PLClientBorder() : PLClientGlassBorder();
+    _glassView.layer.borderColor = [border resolvedColorWithTraitCollection:self.traitCollection].CGColor;
+    _glassView.contentView.backgroundColor = solid ? PLClientSurface() : PLClientGlass();
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if ([self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
+        [self updateGlassAppearance];
+    }
+}
+
+- (void)applyVisualStateForButton:(UIButton *)button active:(BOOL)active {
+    button.tintColor = active ? PLClientPrimaryInk() : PLClientInk();
+    button.backgroundColor = active ? PLClientPrimaryFill() : UIColor.clearColor;
 }
 
 - (void)reloadButtons {
@@ -296,17 +335,20 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
         [sub removeFromSuperview];
     }
     self.items = [PLRightDockConfig loadItems];
+    UIImageSymbolConfiguration *symCfg =
+        [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightMedium];
     for (NSUInteger i = 0; i < self.items.count; i++) {
         PLRightDockItem *item = self.items[i];
         UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
         button.tag = (NSInteger)i;
         button.translatesAutoresizingMaskIntoConstraints = NO;
         button.layer.cornerRadius = 11;
+        button.layer.cornerCurve = kCACornerCurveContinuous;
         button.accessibilityLabel = [item displayLabel];
         BOOL isActive = (item.type == PLRightDockItemTypeFunction && [self.activeActions containsObject:item.action]);
-        button.tintColor = isActive ? [UIColor colorWithRed:0.42 green:0.93 blue:0.72 alpha:1.0] : UIColor.whiteColor;
-        button.backgroundColor = isActive ? [UIColor colorWithRed:0.20 green:0.83 blue:0.60 alpha:0.22] : UIColor.clearColor;
-        UIImage *img = [UIImage systemImageNamed:item.icon] ?: [UIImage systemImageNamed:@"bolt.fill"];
+        [self applyVisualStateForButton:button active:isActive];
+        UIImage *img = [UIImage systemImageNamed:item.icon withConfiguration:symCfg]
+            ?: [UIImage systemImageNamed:@"bolt.fill" withConfiguration:symCfg];
         [button setImage:img forState:UIControlStateNormal];
         [button addTarget:self action:@selector(handleButtonTap:) forControlEvents:UIControlEventTouchUpInside];
         UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc]
@@ -333,8 +375,7 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
         if (idx < 0 || idx >= (NSInteger)self.items.count) continue;
         PLRightDockItem *item = self.items[(NSUInteger)idx];
         if (item.type == PLRightDockItemTypeFunction && [item.action isEqualToString:action]) {
-            sub.tintColor = active ? [UIColor colorWithRed:0.42 green:0.93 blue:0.72 alpha:1.0] : UIColor.whiteColor;
-            sub.backgroundColor = active ? [UIColor colorWithRed:0.20 green:0.83 blue:0.60 alpha:0.22] : UIColor.clearColor;
+            [self applyVisualStateForButton:(UIButton *)sub active:active];
         }
     }
 }
@@ -363,6 +404,9 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = PLDockText(@"Edit Button", @"编辑右侧按钮");
+    self.view.tintColor = PLClientAccent();
+    self.tableView.backgroundColor = PLClientCanvas();
+    self.tableView.separatorColor = PLClientBorder();
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(doneTapped)];
 }
@@ -403,6 +447,10 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"cell"];
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"cell"];
+    cell.backgroundColor = PLClientSurface();
+    cell.textLabel.textColor = PLClientInk();
+    cell.detailTextLabel.textColor = PLClientMuted();
+    cell.imageView.tintColor = PLClientAccent();
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.imageView.image = nil;
     cell.detailTextLabel.text = nil;
@@ -525,6 +573,9 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = PLDockText(@"Right Dock Buttons", @"右侧按钮自定义");
+    self.view.tintColor = PLClientAccent();
+    self.tableView.backgroundColor = PLClientCanvas();
+    self.tableView.separatorColor = PLClientBorder();
     self.working = [NSMutableArray array];
     for (PLRightDockItem *it in [PLRightDockConfig loadItems]) {
         [self.working addObject:[it copyItem]];
@@ -559,6 +610,10 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"dockCell"];
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"dockCell"];
+    cell.backgroundColor = PLClientSurface();
+    cell.textLabel.textColor = indexPath.section == 1 && indexPath.row < 2 ? PLClientAccent() : PLClientInk();
+    cell.detailTextLabel.textColor = PLClientMuted();
+    cell.imageView.tintColor = PLClientAccent();
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.detailTextLabel.text = nil;
     cell.imageView.image = nil;

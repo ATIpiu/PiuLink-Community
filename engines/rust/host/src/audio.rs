@@ -4,6 +4,7 @@ use crate::{
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
     ffi::{c_char, c_void, CStr},
+    io,
     net::{SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -249,6 +250,36 @@ mod timeout_tests {
         assert_eq!(fec_shard_len(&[160, 160, 144, 160]), None);
         assert_eq!(fec_shard_len(&[160, 0, 160, 160]), None);
     }
+
+    #[test]
+    fn send_audio_udp_retries_interrupted_once_and_ignores_transient_errors() {
+        let mut attempts = 0usize;
+        send_audio_udp_with(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(64)
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionRefused,
+        ] {
+            send_audio_udp_with(|| Err(io::Error::from(kind))).unwrap();
+        }
+        for code in [10040, 10051, 10054, 10055, 10065] {
+            send_audio_udp_with(|| Err(io::Error::from_raw_os_error(code))).unwrap();
+        }
+
+        let fatal = send_audio_udp_with(|| Err(io::Error::from(io::ErrorKind::InvalidInput)))
+            .unwrap_err();
+        assert_eq!(fatal.kind(), io::ErrorKind::InvalidInput);
+    }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -409,6 +440,81 @@ fn transmit(
     })
 }
 
+fn is_transient_audio_udp_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            996 | 997
+                | 10035
+                | 10036
+                | 10037
+                | 10040
+                | 10050
+                | 10051
+                | 10052
+                | 10053
+                | 10054
+                | 10055
+                | 10061
+                | 10065
+        )
+    ) {
+        return true;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::ENOBUFS
+                | libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::ENETDOWN
+                | libc::ECONNREFUSED
+                | libc::ECONNRESET
+                | libc::EMSGSIZE
+        )
+    ) {
+        return true;
+    }
+    false
+}
+
+fn send_audio_udp_with(mut send: impl FnMut() -> io::Result<usize>) -> io::Result<()> {
+    let mut retried_interrupted = false;
+    loop {
+        match send() {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && !retried_interrupted => {
+                retried_interrupted = true;
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    || is_transient_audio_udp_error(&error) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn send_audio_udp(socket: &UdpSocket, packet: &[u8], addr: SocketAddr) -> Result<()> {
+    send_audio_udp_with(|| socket.send_to(packet, addr)).context("sending audio datagram")
+}
+
 fn fec_shard_len(lens: &[usize; 4]) -> Option<usize> {
     let first = lens[0];
     (first > 0 && lens.iter().all(|&len| len == first)).then_some(first)
@@ -480,7 +586,7 @@ fn send_frames(
         let mut packet = [0; 1464];
         packet[..12].copy_from_slice(&rtp);
         packet[12..12 + bytes].copy_from_slice(&data[..bytes]);
-        socket.send_to(&packet[..12 + bytes], addr)?;
+        send_audio_udp(socket, &packet[..12 + bytes], addr)?;
         if repair {
             if let Some(fec_bytes) = fec_shard_len(&shard_lens) {
                 let ptrs = shards.each_mut().map(|s| s.as_mut_ptr());
@@ -493,7 +599,7 @@ fn send_frames(
                     audio_sender::pl_audio_parity(&mut header, last, timestamp, ms, i as u8);
                     packet[..24].copy_from_slice(&header);
                     packet[24..24 + fec_bytes].copy_from_slice(&shards[4 + i][..fec_bytes]);
-                    socket.send_to(&packet[..24 + fec_bytes], addr)?;
+                    send_audio_udp(socket, &packet[..24 + fec_bytes], addr)?;
                 }
             } else if !fec_mismatch_logged {
                 fec_mismatch_logged = true;

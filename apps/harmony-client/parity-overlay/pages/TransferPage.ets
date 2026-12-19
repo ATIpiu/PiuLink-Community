@@ -3,7 +3,7 @@
  * 文件传输页面 — 配对状态、文本发送到主机剪贴板、文件选择与传输日志
  */
 
-import { common } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { AppNav } from '../common/AppNav';
@@ -110,11 +110,18 @@ struct TransferPage {
   @State isPickingFiles: boolean = false;
   @State selectedFiles: SelectedFileInfo[] = [];
   @State transferLogs: TransferLogItem[] = [];
+  @State private isDarkMode: boolean = false;
 
   private clipboardSeq: number = 1;
   private sessionId: string = StringUtil.generateUUID();
 
   aboutToAppear(): void {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.isDarkMode = ctx?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    } catch (_e) {
+      this.isDarkMode = false;
+    }
     try {
       const params = AppNav.topParams<TransferPageParams>();
       if (params) {
@@ -383,11 +390,34 @@ struct TransferPage {
     return '未就绪';
   }
 
-  private getPairBadgeColor(): Resource {
-    if (this.pairStatus === 'paired') return AppColors.Success;
-    if (this.pairStatus === 'denied') return AppColors.Warning;
-    if (this.pairStatus === 'checking') return AppColors.Info;
-    return AppColors.Error;
+  private cBg(): string { return this.isDarkMode ? '#0E1420' : '#F5F7FB'; }
+  private cPaper(): string { return this.isDarkMode ? '#181F2E' : '#FFFFFF'; }
+  private cSoft(): string { return this.isDarkMode ? '#222C3E' : '#F1F4F9'; }
+  private cText(): string { return this.isDarkMode ? '#F0F4FF' : '#182238'; }
+  private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
+  private cMute(): string { return this.isDarkMode ? '#96A7BF' : '#718096'; }
+  private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cTint(): string { return this.isDarkMode ? '#20365A' : '#EDF3FF'; }
+  private cLive(): string { return this.isDarkMode ? '#63DFB6' : '#087F60'; }
+  private cMint(): string { return this.isDarkMode ? '#13392F' : '#E2F6ED'; }
+  private cWarn(): string { return this.isDarkMode ? '#FFC97E' : '#AB600C'; }
+  private cSand(): string { return this.isDarkMode ? '#46331F' : '#FFF3DF'; }
+  private cRed(): string { return this.isDarkMode ? '#FF949A' : '#C7424B'; }
+  private cRose(): string { return this.isDarkMode ? '#47212C' : '#FFF0EF'; }
+
+  private getPairBadgeColor(): string {
+    if (this.pairStatus === 'paired') return this.cLive();
+    if (this.pairStatus === 'denied') return this.cWarn();
+    if (this.pairStatus === 'checking') return this.cBlue();
+    return this.cRed();
+  }
+
+  private getPairBadgeBg(): string {
+    if (this.pairStatus === 'paired') return this.cMint();
+    if (this.pairStatus === 'denied') return this.cSand();
+    if (this.pairStatus === 'checking') return this.cTint();
+    return this.cRose();
   }
 
   build() {
@@ -396,7 +426,7 @@ struct TransferPage {
         this.NavBar()
 
         Scroll() {
-          Column({ space: AppSpacing.Large }) {
+          Column({ space: 14 }) {
             this.PairingStatusCard()
             this.SendTextCard()
             this.SendFileCard()
@@ -404,7 +434,7 @@ struct TransferPage {
             Blank().height(32)
           }
           .width('100%')
-          .padding({ left: AppSpacing.Large, right: AppSpacing.Large, top: AppSpacing.Small })
+          .padding({ left: 16, right: 16, top: 14 })
         }
         .layoutWeight(1)
         .scrollBar(BarState.Off)
@@ -412,7 +442,7 @@ struct TransferPage {
       }
       .width('100%')
       .height('100%')
-      .backgroundColor(AppColors.Background)
+      .backgroundColor(this.cBg())
     }
     .hideTitleBar(true)
   }
@@ -420,59 +450,59 @@ struct TransferPage {
   @Builder
   NavBar() {
     Row() {
-      Button({ type: ButtonType.Circle }) {
+      Button({ type: ButtonType.Normal }) {
         Image($r('app.media.ic_back'))
           .width(20)
           .height(20)
-          .fillColor(AppColors.TextPrimary)
+          .fillColor(this.cText())
       }
-      .width(36)
-      .height(36)
-      .backgroundColor(AppColors.CardBackground)
-      .border({ width: 1, color: AppColors.CardBorder })
+      .width(38)
+      .height(38)
+      .borderRadius(10)
+      .backgroundColor(this.cSoft())
       .onClick(() => AppNav.pop())
 
       Column({ space: 2 }) {
         Text('文件传输')
-          .fontSize(AppSizes.FontTitle)
+          .fontSize(19)
           .fontWeight(FontWeight.Bold)
-          .fontColor(AppColors.TextPrimary)
+          .fontColor(this.cText())
         Text(this.computerName)
-          .fontSize(AppSizes.FontCaption)
-          .fontColor(AppColors.TextSecondary)
+          .fontSize(12)
+          .fontColor(this.cSub())
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       .alignItems(HorizontalAlign.Start)
-      .margin({ left: AppSpacing.Medium })
+      .margin({ left: 10 })
       .layoutWeight(1)
 
-      Button({ type: ButtonType.Circle }) {
+      Button({ type: ButtonType.Normal }) {
         if (this.isPairingBusy) {
           LoadingProgress()
             .width(18)
             .height(18)
-            .color(AppColors.Primary)
+            .color(this.cBlue())
         } else {
           Image($r('app.media.ic_refresh'))
             .width(18)
             .height(18)
-            .fillColor(AppColors.TextPrimary)
+            .fillColor(this.cText())
         }
       }
-      .width(36)
-      .height(36)
-      .backgroundColor(AppColors.CardBackground)
-      .border({ width: 1, color: AppColors.CardBorder })
+      .width(38)
+      .height(38)
+      .borderRadius(10)
+      .backgroundColor(this.cSoft())
       .enabled(!this.isPairingBusy)
       .onClick(() => {
         this.checkOrRequestPairing(true);
       })
     }
     .width('100%')
-    .height(56)
-    .padding({ left: AppSpacing.Large, right: AppSpacing.Large })
-    .margin({ top: this.topSafeHeight - 12 })
+    .backgroundColor(this.cPaper())
+    .border({ width: { bottom: 1 }, color: this.cLine() })
+    .padding({ left: 16, right: 16, top: this.topSafeHeight + 2, bottom: 12 })
   }
 
   @Builder
@@ -485,9 +515,9 @@ struct TransferPage {
             .height(18)
             .fillColor(this.getPairBadgeColor())
           Text('通道配对状态')
-            .fontSize(AppSizes.FontSubtitle)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(AppColors.TextPrimary)
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.cText())
         }
 
         Blank()
@@ -500,21 +530,21 @@ struct TransferPage {
             .fontWeight(FontWeight.Medium)
             .fontColor(this.getPairBadgeColor())
         }
-        .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-        .backgroundColor(AppColors.Background)
-        .borderRadius(AppSizes.RadiusFull)
-        .border({ width: 1, color: AppColors.CardBorder })
+        .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+        .backgroundColor(this.getPairBadgeBg())
+        .borderRadius(7)
       }
       .width('100%')
 
       Text(`${this.host}:${this.companionPort}  ·  传输端口 ${this.transferPort}`)
-        .fontSize(AppSizes.FontCaption)
-        .fontColor(AppColors.TextTertiary)
+        .fontSize(12)
+        .fontFamily('monospace')
+        .fontColor(this.cMute())
         .width('100%')
 
       Text(this.pairDetail)
-        .fontSize(AppSizes.FontBody)
-        .fontColor(AppColors.TextSecondary)
+        .fontSize(13.5)
+        .fontColor(this.cSub())
         .width('100%')
 
       if (this.pairStatus === 'denied' || this.pairStatus === 'error') {
@@ -524,24 +554,24 @@ struct TransferPage {
               LoadingProgress()
                 .width(16)
                 .height(16)
-                .color(AppColors.TextOnPrimary)
+                .color('#FFFFFF')
             } else {
               Image($r('app.media.ic_key'))
                 .width(16)
                 .height(16)
-                .fillColor(AppColors.TextOnPrimary)
+                .fillColor('#FFFFFF')
             }
             Text('请求主机配对授权')
-              .fontSize(AppSizes.FontBody)
+              .fontSize(14)
               .fontWeight(FontWeight.Medium)
-              .fontColor(AppColors.TextOnPrimary)
+              .fontColor('#FFFFFF')
           }
           .justifyContent(FlexAlign.Center)
         }
         .width('100%')
-        .height(44)
-        .borderRadius(AppSizes.RadiusLarge)
-        .backgroundColor(AppColors.Primary)
+        .height(42)
+        .borderRadius(10)
+        .backgroundColor('#3261E7')
         .enabled(!this.isPairingBusy)
         .onClick(() => {
           this.checkOrRequestPairing(false);
@@ -549,11 +579,10 @@ struct TransferPage {
       }
     }
     .width('100%')
-    .padding(AppSpacing.Large)
-    .backgroundColor(AppColors.CardBackground)
-    .borderRadius(AppSizes.RadiusXLarge)
-    .border({ width: 1, color: AppColors.CardBorder })
-    .shadow(AppShadows.Small)
+    .padding(16)
+    .backgroundColor(this.cPaper())
+    .borderRadius(16)
+    .border({ width: 1, color: this.cLine() })
   }
 
   @Builder
@@ -564,22 +593,22 @@ struct TransferPage {
           Image($r('app.media.ic_note_pencil'))
             .width(18)
             .height(18)
-            .fillColor(AppColors.Primary)
+            .fillColor(this.cBlue())
           Text('发送文本')
-            .fontSize(AppSizes.FontSubtitle)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(AppColors.TextPrimary)
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.cText())
         }
 
         Blank()
 
         Button('粘贴剪贴板')
-          .height(28)
+          .height(30)
           .fontSize(12)
-          .fontColor(AppColors.Primary)
-          .backgroundColor(AppColors.Background)
-          .borderRadius(AppSizes.RadiusFull)
-          .border({ width: 1, color: AppColors.CardBorder })
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.cBlue())
+          .backgroundColor(this.cTint())
+          .borderRadius(8)
           .padding({ left: 10, right: 10 })
           .onClick(() => {
             this.pasteTextFromClipboard();
@@ -590,13 +619,13 @@ struct TransferPage {
       TextArea({ placeholder: '输入要发送到主机剪贴板的文本或链接...', text: this.textInput })
         .width('100%')
         .height(96)
-        .fontSize(AppSizes.FontBody)
-        .fontColor(AppColors.TextPrimary)
-        .placeholderColor(AppColors.TextTertiary)
-        .backgroundColor(AppColors.Background)
-        .borderRadius(AppSizes.RadiusLarge)
-        .border({ width: 1, color: AppColors.CardBorder })
-        .padding(AppSpacing.Medium)
+        .fontSize(14)
+        .fontColor(this.cText())
+        .placeholderColor(this.cMute())
+        .backgroundColor(this.cSoft())
+        .borderRadius(10)
+        .border({ width: 1, color: this.cLine() })
+        .padding(12)
         .onChange((value: string) => {
           this.textInput = value;
         })
@@ -607,31 +636,30 @@ struct TransferPage {
             LoadingProgress()
               .width(16)
               .height(16)
-              .color(AppColors.TextOnPrimary)
+              .color('#FFFFFF')
           }
           Text(this.isSendingText ? '发送中...' : '发送到主机剪贴板/文件')
-            .fontSize(AppSizes.FontBody)
+            .fontSize(14)
             .fontWeight(FontWeight.Medium)
-            .fontColor(AppColors.TextOnPrimary)
+            .fontColor('#FFFFFF')
         }
         .justifyContent(FlexAlign.Center)
       }
       .width('100%')
-      .height(44)
-      .borderRadius(AppSizes.RadiusLarge)
-      .backgroundColor(AppColors.Primary)
-      .opacity(this.textInput.trim().length > 0 && !this.isSendingText ? 1.0 : 0.45)
+      .height(42)
+      .borderRadius(10)
+      .backgroundColor('#3261E7')
+      .opacity(this.textInput.trim().length > 0 && !this.isSendingText ? 1.0 : 0.43)
       .enabled(this.textInput.trim().length > 0 && !this.isSendingText)
       .onClick(() => {
         this.sendTextToHost();
       })
     }
     .width('100%')
-    .padding(AppSpacing.Large)
-    .backgroundColor(AppColors.CardBackground)
-    .borderRadius(AppSizes.RadiusXLarge)
-    .border({ width: 1, color: AppColors.CardBorder })
-    .shadow(AppShadows.Small)
+    .padding(16)
+    .backgroundColor(this.cPaper())
+    .borderRadius(16)
+    .border({ width: 1, color: this.cLine() })
   }
 
   @Builder
@@ -641,17 +669,17 @@ struct TransferPage {
         Image($r('app.media.ic_save_rounded'))
           .width(18)
           .height(18)
-          .fillColor(AppColors.Primary)
+          .fillColor(this.cBlue())
         Text('发送文件')
-          .fontSize(AppSizes.FontSubtitle)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(AppColors.TextPrimary)
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.cText())
       }
       .width('100%')
 
       Text('通过系统文件选择器挑选文档、图片或压缩包发送至目标主机')
-        .fontSize(AppSizes.FontCaption)
-        .fontColor(AppColors.TextSecondary)
+        .fontSize(12.5)
+        .fontColor(this.cSub())
         .width('100%')
 
       Button({ type: ButtonType.Normal }) {
@@ -660,25 +688,24 @@ struct TransferPage {
             LoadingProgress()
               .width(16)
               .height(16)
-              .color(AppColors.Primary)
+              .color(this.cBlue())
           } else {
             Image($r('app.media.ic_add'))
               .width(18)
               .height(18)
-              .fillColor(AppColors.Primary)
+              .fillColor(this.cBlue())
           }
           Text(this.isPickingFiles ? '正在读取文件...' : '选择并发送文件')
-            .fontSize(AppSizes.FontBody)
+            .fontSize(14)
             .fontWeight(FontWeight.Medium)
-            .fontColor(AppColors.Primary)
+            .fontColor(this.cBlue())
         }
         .justifyContent(FlexAlign.Center)
       }
       .width('100%')
-      .height(44)
-      .borderRadius(AppSizes.RadiusLarge)
-      .backgroundColor(AppColors.Background)
-      .border({ width: 1.5, color: AppColors.Primary })
+      .height(42)
+      .borderRadius(10)
+      .backgroundColor(this.cTint())
       .enabled(!this.isPickingFiles)
       .onClick(() => {
         this.pickAndSendFiles();
@@ -690,14 +717,14 @@ struct TransferPage {
             Row({ space: 10 }) {
               Column({ space: 2 }) {
                 Text(file.name)
-                  .fontSize(AppSizes.FontBody)
+                  .fontSize(14)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor(AppColors.TextPrimary)
+                  .fontColor(this.cText())
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                 Text(`${file.sizeText} · ${file.status}`)
-                  .fontSize(11)
-                  .fontColor(AppColors.TextSecondary)
+                  .fontSize(11.5)
+                  .fontColor(this.cSub())
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
@@ -705,21 +732,20 @@ struct TransferPage {
               .layoutWeight(1)
             }
             .width('100%')
-            .padding(AppSpacing.Medium)
-            .backgroundColor(AppColors.Background)
-            .borderRadius(AppSizes.RadiusMedium)
-            .border({ width: 1, color: AppColors.CardBorder })
+            .padding(12)
+            .backgroundColor(this.cSoft())
+            .borderRadius(10)
+            .border({ width: 1, color: this.cLine() })
           }, (file: SelectedFileInfo) => file.uri)
         }
         .width('100%')
       }
     }
     .width('100%')
-    .padding(AppSpacing.Large)
-    .backgroundColor(AppColors.CardBackground)
-    .borderRadius(AppSizes.RadiusXLarge)
-    .border({ width: 1, color: AppColors.CardBorder })
-    .shadow(AppShadows.Small)
+    .padding(16)
+    .backgroundColor(this.cPaper())
+    .borderRadius(16)
+    .border({ width: 1, color: this.cLine() })
   }
 
   @Builder
@@ -730,19 +756,19 @@ struct TransferPage {
           Image($r('app.media.ic_list'))
             .width(18)
             .height(18)
-            .fillColor(AppColors.TextSecondary)
+            .fillColor(this.cSub())
           Text('最近传输记录')
-            .fontSize(AppSizes.FontSubtitle)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(AppColors.TextPrimary)
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.cText())
         }
 
         Blank()
 
         if (this.transferLogs.length > 0) {
           Text('清空')
-            .fontSize(AppSizes.FontCaption)
-            .fontColor(AppColors.TextTertiary)
+            .fontSize(12.5)
+            .fontColor(this.cMute())
             .padding({ left: 8, right: 4, top: 4, bottom: 4 })
             .onClick(() => {
               this.transferLogs = [];
@@ -753,8 +779,8 @@ struct TransferPage {
 
       if (this.transferLogs.length === 0) {
         Text('暂无传输记录')
-          .fontSize(AppSizes.FontCaption)
-          .fontColor(AppColors.TextTertiary)
+          .fontSize(12.5)
+          .fontColor(this.cMute())
           .width('100%')
           .textAlign(TextAlign.Center)
           .padding({ top: 12, bottom: 12 })
@@ -765,28 +791,29 @@ struct TransferPage {
               Circle({ width: 8, height: 8 })
                 .fill(
                   item.status === 'success'
-                    ? AppColors.Success
-                    : (item.status === 'pending' ? AppColors.Warning : AppColors.Error)
+                    ? this.cLive()
+                    : (item.status === 'pending' ? this.cWarn() : this.cRed())
                 )
 
               Column({ space: 2 }) {
                 Row() {
                   Text(item.title)
-                    .fontSize(AppSizes.FontBody)
-                    .fontColor(AppColors.TextPrimary)
+                    .fontSize(13.5)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.cText())
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .layoutWeight(1)
                   Text(item.timeText)
                     .fontSize(11)
-                    .fontColor(AppColors.TextTertiary)
+                    .fontColor(this.cMute())
                     .margin({ left: 8 })
                 }
                 .width('100%')
 
                 Text(item.detail)
                   .fontSize(12)
-                  .fontColor(AppColors.TextSecondary)
+                  .fontColor(this.cSub())
                   .maxLines(2)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .width('100%')
@@ -795,9 +822,9 @@ struct TransferPage {
               .layoutWeight(1)
             }
             .width('100%')
-            .padding(AppSpacing.Medium)
-            .backgroundColor(AppColors.Background)
-            .borderRadius(AppSizes.RadiusMedium)
+            .padding(12)
+            .backgroundColor(this.cSoft())
+            .borderRadius(10)
             .border({ width: 1, color: AppColors.CardBorder })
           }, (item: TransferLogItem) => item.id)
         }

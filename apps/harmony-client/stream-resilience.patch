@@ -2,7 +2,7 @@ diff --git a/entry/src/main/ets/service/streaming/StreamLifecycleManager.ets b/e
 index 39afaf5..eda6496 100644
 --- a/entry/src/main/ets/service/streaming/StreamLifecycleManager.ets
 +++ b/entry/src/main/ets/service/streaming/StreamLifecycleManager.ets
-@@ -67,6 +67,13 @@ export class StreamLifecycleManager {
+@@ -67,6 +67,14 @@ export class StreamLifecycleManager {
    /** 后台期间收到的连接终止错误码（延迟到前台处理） */
    private pendingTerminationErrorCode: number | null = null;
  
@@ -17,7 +17,7 @@ index 39afaf5..eda6496 100644
    // ── 屏幕方向变化监听相关 ──
    private displayChangeCallback: ((displayId: number) => void) | null = null;
    private lastDisplayOrientation: boolean | null = null; // null=未初始化, true=横屏, false=竖屏
-@@ -442,6 +449,54 @@ export class StreamLifecycleManager {
+@@ -442,6 +450,63 @@ export class StreamLifecycleManager {
      });
    }
  
@@ -81,7 +81,7 @@ index 39afaf5..eda6496 100644
    // ==================== 连接终止 ====================
  
    /**
-@@ -475,15 +530,39 @@ export class StreamLifecycleManager {
+@@ -475,15 +540,38 @@ export class StreamLifecycleManager {
      // 应用在后台时连接断开：延迟处理，等回到前台时尝试重连
      if (this.wasInBackground) {
        Logger.info('StreamLifecycleManager', `[StreamPage] 后台期间连接断开，延迟处理 (errorCode=${errorCode})`);

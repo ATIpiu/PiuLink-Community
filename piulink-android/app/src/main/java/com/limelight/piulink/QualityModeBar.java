@@ -26,16 +26,16 @@ public final class QualityModeBar extends LinearLayout {
     public QualityModeBar(Context context, AttributeSet attrs) {
         super(context, attrs);
         setWillNotDraw(false);
-        pill.setColor(ContextCompat.getColor(context, R.color.piulink_blue));
-        ink = ContextCompat.getColor(context, R.color.piulink_on_accent);
+        pill.setColor(ContextCompat.getColor(context, R.color.piulink_surface));
+        ink = ContextCompat.getColor(context, R.color.piulink_blue);
         muted = ContextCompat.getColor(context, R.color.piulink_text_secondary);
-        maxRadius = 999 * getResources().getDisplayMetrics().density;
+        maxRadius = 7.5f * getResources().getDisplayMetrics().density;
         spring = new FluidMotion.PairSpring(this, this::place);
     }
 
     void useLightSurface() {
-        pill.setColor(ContextCompat.getColor(getContext(), R.color.piulink_blue));
-        ink = ContextCompat.getColor(getContext(), R.color.piulink_on_accent);
+        pill.setColor(ContextCompat.getColor(getContext(), R.color.piulink_surface));
+        ink = ContextCompat.getColor(getContext(), R.color.piulink_blue);
         muted = ContextCompat.getColor(getContext(), R.color.piulink_text_secondary);
     }
 

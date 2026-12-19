@@ -11,12 +11,12 @@
 
 | 平台 | 最新版本 | 角色定位 | 架构概况 | 状态标签 |
 | --- | --- | --- | --- | --- |
-| **Windows** (x64) | `0.2.328` | 控制端 + 被控端（单包一体化） | 纯 Rust（Matte UI 基于 Dioxus Desktop / Edge WebView2） | ✅ 正式支持（零 .NET 依赖） |
-| **macOS** (Apple Silicon / Intel) | `0.1.47` | 控制端 + 被控端（单包一体化） | .NET 8 + Avalonia + WKWebView；接收器 Moonlight Qt + 共享 Rust 引擎；Host 为 Rust + Swift/ObjC | ✅ 公开包可用（未签名 ZIP；部分高级特性预览） |
-| **Linux** (`amd64`，支持打包 `arm64`) | `0.2.9` | 控制端 + 被控端（`piulink-suite` 整合端） | 纯 Rust（GTK3 + WebKit2GTK 动态加载，Player 需 X11/XWayland） | ✅ 正式支持（DEB / 免 root 用户安装） |
-| **Android**（含平板 / Android TV） | `0.3.409` | **仅控制端** | 原生 Android + 纯 Rust 核心（`android-core`） | ✅ 正式支持（多设备真机已验收） |
-| **iOS / iPadOS** (ARM64) | `0.1.26` | **仅控制端** | Moonlight iOS 定制 + `PiuLinkCore.xcframework` | 🧪 公开预览（未签名 IPA，真机待验收） |
-| **HarmonyOS**（鸿蒙原生） | `0.1.27` | **仅控制端** | Moonlight Harmony 定制 + Rust 原生库 | 🧪 公开预览（未签名 HAP，模拟器已验，真机待验收） |
+| **Windows** (x64) | `0.2.329` | 控制端 + 被控端（单包一体化） | 纯 Rust（Matte UI 基于 Dioxus Desktop / Edge WebView2） | ✅ 正式支持（零 .NET 依赖） |
+| **macOS** (Apple Silicon / Intel) | `0.1.48` | 控制端 + 被控端（单包一体化） | 纯 Rust（`piulink-mac` + 原生 Cocoa / WKWebView / VideoToolbox / CoreAudio） | ✅ 公开包可用（未签名 ZIP，零 .NET/Qt 依赖） |
+| **Linux** (`amd64`，支持打包 `arm64`) | `0.2.10` | 控制端 + 被控端（`piulink-suite` 整合端） | 纯 Rust（GTK3 + WebKit2GTK 动态加载，Player 需 X11/XWayland） | ✅ 正式支持（DEB / 免 root 用户安装） |
+| **Android**（含平板 / Android TV） | `0.3.410` | **仅控制端** | 原生 Android + 纯 Rust 核心（`android-core`） | ✅ 正式支持（多设备真机已验收） |
+| **iOS / iPadOS** (ARM64) | `0.1.27` | **仅控制端** | Moonlight iOS 定制 + `PiuLinkCore.xcframework` | 🧪 公开预览（未签名 IPA，真机待验收） |
+| **HarmonyOS**（鸿蒙原生） | `0.1.28` | **仅控制端** | Moonlight Harmony 定制 + Rust 原生库 | 🧪 公开预览（未签名 HAP，模拟器已验，真机待验收） |
 
 > 状态标签说明：`✅ 正式支持` 已在主线可用并完成验证 · `🧪 公开预览` 已提供预览包但部分能力或真机验收仍在进行 · `⚠️ 部分支持` 仅限特定环境或子功能 · `🚧 占位/未实装` 界面已预留但尚未打通后端 · `❌ 暂不支持` 当前版本无此能力。
 

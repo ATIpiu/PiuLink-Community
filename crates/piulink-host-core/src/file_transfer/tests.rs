@@ -68,13 +68,13 @@ fn file_transfer_config_token_rotation_and_staging() {
 }
 
 #[test]
-fn register_paired_peer_preserves_existing_receiver_port_and_reports_directory_v1_false() {
+fn register_paired_peer_preserves_existing_receiver_port_and_reports_directory_v1_true() {
     let dir = temp_dir("pair-port");
     let mgr = FileTransferManager::new(dir.join("ft.json"), dir.join("staging"));
     let cfg0 = mgr.load_or_create().unwrap();
 
     let resp = FileTransferPairResponse::ready(&cfg0, "HOSTFP", Some(48013));
-    assert!(!resp.directory_v1);
+    assert!(resp.directory_v1);
     assert_eq!(resp.receiver_port, Some(48013));
 
     // First pair registers receiver port 48013.

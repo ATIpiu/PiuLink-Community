@@ -122,6 +122,13 @@ pub async fn try_map_port(
     .flatten()
 }
 
+fn bind_upnp_tokio_udp(local_ip: Ipv4Addr) -> Option<UdpSocket> {
+    let std_sock = std::net::UdpSocket::bind(SocketAddr::from((local_ip, 0))).ok()?;
+    crate::net_iface::disable_udp_connreset(&std_sock);
+    std_sock.set_nonblocking(true).ok()?;
+    UdpSocket::from_std(std_sock).ok()
+}
+
 async fn try_nat_pmp(gw: Ipv4Addr, local_ip: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
     try_nat_pmp_on_target(SocketAddr::new(IpAddr::V4(gw), 5351), local_ip, internal_port).await
 }
@@ -131,7 +138,7 @@ async fn try_nat_pmp_on_target(
     local_ip: Ipv4Addr,
     internal_port: u16,
 ) -> Option<UpnpLease> {
-    let sock = UdpSocket::bind(SocketAddr::from((local_ip, 0))).await.ok()?;
+    let sock = bind_upnp_tokio_udp(local_ip)?;
 
     // Pipeline external address request and UDP MAP request back-to-back on the
     // same socket so both replies arrive in a single RTT.
@@ -151,11 +158,19 @@ async fn try_nat_pmp_on_target(
     let mut got_ext_ip: Option<Ipv4Addr> = None;
     let mut got_ext_port: Option<u16> = None;
 
-    for _ in 0..8 {
-        let Ok(Ok((n, src))) =
-            tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
-        else {
+    for _ in 0..32 {
+        if tokio::time::Instant::now() >= deadline {
             break;
+        }
+        let (n, src) = match tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) if crate::net_iface::is_transient_udp_recv_error(&err) => {
+                if crate::net_iface::is_network_down_udp_error(&err) {
+                    tokio::time::sleep(crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF).await;
+                }
+                continue;
+            }
+            Ok(Err(_)) | Err(_) => break,
         };
         if src != target || n < 4 || buf[0] != 0 {
             continue;
@@ -199,7 +214,7 @@ async fn try_nat_pmp_on_target(
 }
 
 async fn try_pcp(gw: Ipv4Addr, local_ip: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
-    let sock = UdpSocket::bind(SocketAddr::from((local_ip, 0))).await.ok()?;
+    let sock = bind_upnp_tokio_udp(local_ip)?;
     let target = SocketAddr::new(IpAddr::V4(gw), 5351);
 
     let mut req = [0u8; 60];
@@ -222,11 +237,23 @@ async fn try_pcp(gw: Ipv4Addr, local_ip: Ipv4Addr, internal_port: u16) -> Option
     req[55] = 0xff;
 
     sock.send_to(&req, target).await.ok()?;
+    let deadline = tokio::time::Instant::now() + PCP_TIMEOUT;
     let mut resp = [0u8; 96];
-    let (n, src) = tokio::time::timeout(PCP_TIMEOUT, sock.recv_from(&mut resp))
-        .await
-        .ok()?
-        .ok()?;
+    let (n, src) = loop {
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        match tokio::time::timeout_at(deadline, sock.recv_from(&mut resp)).await {
+            Ok(Ok(pair)) => break pair,
+            Ok(Err(err)) if crate::net_iface::is_transient_udp_recv_error(&err) => {
+                if crate::net_iface::is_network_down_udp_error(&err) {
+                    tokio::time::sleep(crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF).await;
+                }
+                continue;
+            }
+            Ok(Err(_)) | Err(_) => return None,
+        }
+    };
     if src != target
         || n < 60
         || resp[0] != 2
@@ -344,6 +371,7 @@ fn try_upnp_igd(
     internal_port: u16,
 ) -> Option<UpnpLease> {
     let sock = std::net::UdpSocket::bind(SocketAddr::from((local_ip, 0))).ok()?;
+    crate::net_iface::disable_udp_connreset(&sock);
     let ssdp_targets = [SSDP_ST_IGD2, SSDP_ST_IGD1, SSDP_ST_ALL];
 
     // Send unicast M-SEARCH to the default gateway first to punch through host
@@ -367,7 +395,7 @@ fn try_upnp_igd(
     let mut buf = [0u8; 2048];
     let mut discoveries = Vec::new();
 
-    for _ in 0..32 {
+    while discoveries.len() < 32 {
         let deadline = collect_deadline.unwrap_or(initial_deadline);
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
@@ -376,8 +404,20 @@ fn try_upnp_igd(
             break;
         }
         sock.set_read_timeout(Some(remaining)).ok()?;
-        let Ok((n, src)) = sock.recv_from(&mut buf) else {
-            break;
+        let (n, src) = match sock.recv_from(&mut buf) {
+            Ok(pair) => pair,
+            Err(err)
+                if err.kind() != std::io::ErrorKind::TimedOut
+                    && err.kind() != std::io::ErrorKind::WouldBlock
+                    && crate::net_iface::is_transient_udp_recv_error(&err)
+                    && Instant::now() < deadline =>
+            {
+                if crate::net_iface::is_network_down_udp_error(&err) {
+                    std::thread::sleep(crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF);
+                }
+                continue;
+            }
+            Err(_) => break,
         };
         let IpAddr::V4(src_ip) = src.ip() else {
             continue;

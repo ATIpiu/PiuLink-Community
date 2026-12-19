@@ -146,7 +146,7 @@ impl DisplayRecoveryJournal {
     }
 
     pub fn acquire_lock(&self) -> std::io::Result<JournalLockGuard> {
-        acquire_journal_lock(&self.lock_path(), 40, std::time::Duration::from_millis(50))
+        acquire_journal_lock(&self.lock_path(), 200, std::time::Duration::from_millis(50))
     }
 
     pub fn try_acquire_lock(&self) -> std::io::Result<Option<JournalLockGuard>> {
@@ -196,8 +196,9 @@ impl DisplayRecoveryJournal {
         Ok(true)
     }
 
-    /// Archives a pending entry to `display-recovery-fault-<session_id>.json` and removes the active file.
-    fn archive_fault_unlocked(&self, entry: &DisplayRecoveryEntry) -> Result<PathBuf> {
+    /// Writes a diagnostic copy of `entry` to `display-recovery-fault-<session_id>.json`
+    /// without deleting the active `display-recovery.json`.
+    fn write_fault_snapshot_unlocked(&self, entry: &DisplayRecoveryEntry) -> Result<PathBuf> {
         let archive_path = self
             .path
             .with_file_name(format!("display-recovery-fault-{}.json", entry.session_id));
@@ -206,8 +207,74 @@ impl DisplayRecoveryJournal {
         }
         let bytes = serde_json::to_vec_pretty(entry)?;
         atomic_write(&archive_path, &bytes)?;
+        Ok(archive_path)
+    }
+
+    /// Archives a pending entry to `display-recovery-fault-<session_id>.json` and removes the active file.
+    fn archive_fault_unlocked(&self, entry: &DisplayRecoveryEntry) -> Result<PathBuf> {
+        let archive_path = self.write_fault_snapshot_unlocked(entry)?;
         self.clear_unlocked()?;
         Ok(archive_path)
+    }
+
+    /// If no active `display-recovery.json` exists, searches sibling `display-recovery-fault-*.json`
+    /// files for the most recent valid entry that recorded a non-empty physical display baseline,
+    /// restores it as the active pending journal (with `fault_attempts` reset to 0), and returns it.
+    pub fn restore_pending_from_recent_fault_with_physical(
+        &self,
+    ) -> Result<Option<DisplayRecoveryEntry>> {
+        let _lock = self.acquire_lock()?;
+        if let Some(existing) = self.load_pending_unlocked() {
+            return Ok(Some(existing));
+        }
+        let Some(parent) = self.path.parent() else {
+            return Ok(None);
+        };
+        let Ok(read_dir) = fs::read_dir(parent) else {
+            return Ok(None);
+        };
+        let mut best: Option<(Option<std::time::SystemTime>, DisplayRecoveryEntry)> = None;
+        for item in read_dir.flatten() {
+            let file_name = item.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !name.starts_with("display-recovery-fault-") || !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(item.path()) else {
+                continue;
+            };
+            let Ok(candidate) = serde_json::from_slice::<DisplayRecoveryEntry>(&bytes) else {
+                continue;
+            };
+            let has_physical = !candidate.physical_displays.is_empty()
+                || candidate.primary_monitor_path.is_some()
+                || !candidate.monitor_modes.is_empty();
+            if !has_physical {
+                continue;
+            }
+            let modified = item.metadata().and_then(|m| m.modified()).ok();
+            let replace = match &best {
+                None => true,
+                Some((best_mod, best_entry)) => {
+                    (modified, &candidate.started_at) > (*best_mod, &best_entry.started_at)
+                }
+            };
+            if replace {
+                best = Some((modified, candidate));
+            }
+        }
+        let Some((_, mut recovered)) = best else {
+            return Ok(None);
+        };
+        recovered.fault_attempts = 0;
+        self.save_unlocked(&recovered)?;
+        self.append_diag_line(&format!(
+            "RECOVERED_FROM_FAULT_ARCHIVE session={} primary={:?} phys={:?}",
+            recovered.session_id, recovered.primary_monitor_path, recovered.physical_displays,
+        ));
+        Ok(Some(recovered))
     }
 
     pub fn begin_session(
@@ -351,6 +418,7 @@ impl DisplayRecoveryJournal {
     }
 
     pub fn load_pending(&self) -> Option<DisplayRecoveryEntry> {
+        let _lock = self.acquire_lock().ok()?;
         self.load_pending_unlocked()
     }
 
@@ -414,12 +482,48 @@ impl DisplayRecoveryJournal {
             Vec::new()
         };
         let virtual_display_cleared = outcome.virtual_display_cleared;
+        let expects_physical = !entry.physical_displays.is_empty()
+            || entry.primary_monitor_path.is_some()
+            || !entry.monitor_modes.is_empty();
+        let awaiting_physical_restore = expects_physical && !outcome.physical_restored;
         let mut archived_path: Option<PathBuf> = None;
         if outcome.succeeded {
             self.clear_unlocked()?;
         } else {
-            entry.fault_attempts = entry.fault_attempts.saturating_add(1);
-            if entry.fault_attempts >= MAX_FAULT_ATTEMPTS {
+            let next_attempts = entry.fault_attempts.saturating_add(1);
+            if next_attempts >= MAX_FAULT_ATTEMPTS && awaiting_physical_restore {
+                // The user's physical display(s) are still powered off / asleep / KVM-switched
+                // away while the PC is on MttVDD or headless. NEVER delete `display-recovery.json`
+                // here or a subsequent connection could overwrite the baseline with `physical: []`.
+                let write_diag_copy = entry.fault_attempts < MAX_FAULT_ATTEMPTS;
+                entry.fault_attempts = MAX_FAULT_ATTEMPTS;
+                if write_diag_copy {
+                    match self.write_fault_snapshot_unlocked(&entry) {
+                        Ok(path) => {
+                            self.append_diag_line(&format!(
+                                "FAULT_SNAPSHOT_RETAINED session={} attempts={} path={}",
+                                entry.session_id,
+                                entry.fault_attempts,
+                                path.display()
+                            ));
+                        }
+                        Err(err) => {
+                            self.append_diag_line(&format!(
+                                "FAULT_SNAPSHOT_ERROR session={} error={err}",
+                                entry.session_id
+                            ));
+                        }
+                    }
+                }
+                if let Err(save_err) = self.save_unlocked(&entry) {
+                    self.append_diag_line(&format!(
+                        "SAVE_ERROR session={} attempts={} error={save_err}",
+                        entry.session_id, entry.fault_attempts
+                    ));
+                    return Err(save_err);
+                }
+            } else if next_attempts >= MAX_FAULT_ATTEMPTS {
+                entry.fault_attempts = next_attempts;
                 match self.archive_fault_unlocked(&entry) {
                     Ok(path) => {
                         self.append_diag_line(&format!(
@@ -444,12 +548,15 @@ impl DisplayRecoveryJournal {
                         }
                     }
                 }
-            } else if let Err(save_err) = self.save_unlocked(&entry) {
-                self.append_diag_line(&format!(
-                    "SAVE_ERROR session={} attempts={} error={save_err}",
-                    entry.session_id, entry.fault_attempts
-                ));
-                return Err(save_err);
+            } else {
+                entry.fault_attempts = next_attempts;
+                if let Err(save_err) = self.save_unlocked(&entry) {
+                    self.append_diag_line(&format!(
+                        "SAVE_ERROR session={} attempts={} error={save_err}",
+                        entry.session_id, entry.fault_attempts
+                    ));
+                    return Err(save_err);
+                }
             }
         }
         self.append_diag_line(&format!(
@@ -950,7 +1057,7 @@ mod tests {
     }
 
     #[test]
-    fn repair_desktop_archives_fault_journal_after_max_attempts() {
+    fn repair_desktop_archives_fault_journal_after_max_attempts_only_when_physical_is_safe() {
         let dir = std::env::temp_dir().join(format!(
             "piulink-fault-archive-{}",
             Uuid::new_v4().simple()
@@ -959,6 +1066,8 @@ mod tests {
         let path = dir.join("display-recovery.json");
         let journal = DisplayRecoveryJournal::new(path);
 
+        // 1. Physical display IS restored (or none expected), but virtual teardown keeps failing:
+        //    after MAX_FAULT_ATTEMPTS, journal archives and clears so future sessions aren't stuck.
         let entry = journal
             .begin_session_with_details(
                 vec![r"\\.\DISPLAY1".to_string()],
@@ -970,15 +1079,15 @@ mod tests {
             )
             .unwrap();
 
-        let fail_outcome = crate::display_topology::JournalRestoreOutcome {
+        let non_physical_fail = crate::display_topology::JournalRestoreOutcome {
             restored_windows: 0,
-            physical_restored: false,
+            physical_restored: true,
             virtual_display_cleared: false,
             succeeded: false,
         };
 
         for expected_attempt in 1..MAX_FAULT_ATTEMPTS {
-            let report = journal.repair_desktop_with(|_| fail_outcome).unwrap();
+            let report = journal.repair_desktop_with(|_| non_physical_fail).unwrap();
             assert!(!report.succeeded);
             let pending = journal
                 .load_pending()
@@ -986,14 +1095,135 @@ mod tests {
             assert_eq!(pending.fault_attempts, expected_attempt);
         }
 
-        let final_report = journal.repair_desktop_with(|_| fail_outcome).unwrap();
+        let final_report = journal.repair_desktop_with(|_| non_physical_fail).unwrap();
         assert!(!final_report.succeeded);
-        assert!(journal.load_pending().is_none(), "journal must be archived after max attempts");
+        assert!(
+            journal.load_pending().is_none(),
+            "journal must be archived after max attempts once physical display is already restored"
+        );
         let archive_path = dir.join(format!("display-recovery-fault-{}.json", entry.session_id));
         assert!(archive_path.exists(), "fault archive file must exist");
         let archived: DisplayRecoveryEntry =
             serde_json::from_slice(&fs::read(&archive_path).unwrap()).unwrap();
         assert_eq!(archived.fault_attempts, MAX_FAULT_ATTEMPTS);
+
+        // 2. Physical display expected (`DISPLAY1` / `primary_monitor_path`) AND NOT YET RESTORED
+        //    (`physical_restored: false`, e.g. monitor powered off or KVM-switched while on VDD):
+        //    MUST NOT delete `display-recovery.json` even after MAX_FAULT_ATTEMPTS+ retries!
+        let offline_entry = journal
+            .begin_session_with_hardware_details(
+                vec![r"\\.\DISPLAY1".to_string()],
+                true,
+                vec![],
+                Some(false),
+                vec![],
+                true,
+                Some(r"\\?\DISPLAY#DELA1B2#4&1234".to_string()),
+                vec![(r"\\?\DISPLAY#DELA1B2#4&1234".to_string(), 150)],
+                vec![],
+            )
+            .unwrap();
+        let physical_offline_fail = crate::display_topology::JournalRestoreOutcome {
+            restored_windows: 0,
+            physical_restored: false,
+            virtual_display_cleared: false,
+            succeeded: false,
+        };
+        for _ in 0..(MAX_FAULT_ATTEMPTS + 2) {
+            let report = journal
+                .repair_desktop_with(|_| physical_offline_fail)
+                .unwrap();
+            assert!(!report.succeeded);
+        }
+        let retained = journal
+            .load_pending()
+            .expect("journal MUST stay on disk while physical display restoration is still pending");
+        assert_eq!(retained.session_id, offline_entry.session_id);
+        assert_eq!(retained.fault_attempts, MAX_FAULT_ATTEMPTS);
+        let diag_snapshot = dir.join(format!(
+            "display-recovery-fault-{}.json",
+            offline_entry.session_id
+        ));
+        assert!(
+            diag_snapshot.exists(),
+            "diagnostic fault snapshot should still be written without deleting active journal"
+        );
+
+        // When the physical monitor wakes back up later, recovery completes and clears the journal.
+        let woke_report = journal
+            .repair_desktop_with(|_| crate::display_topology::JournalRestoreOutcome {
+                restored_windows: 0,
+                physical_restored: true,
+                virtual_display_cleared: true,
+                succeeded: true,
+            })
+            .unwrap();
+        assert!(woke_report.succeeded);
+        assert!(journal.load_pending().is_none());
+
+        // 3. `restore_pending_from_recent_fault_with_physical` rescues the physical baseline from
+        //    an archived fault file if `display-recovery.json` was missing.
+        let rescued = journal
+            .restore_pending_from_recent_fault_with_physical()
+            .unwrap()
+            .expect("should rescue recent fault archive containing physical displays");
+        assert_eq!(rescued.fault_attempts, 0);
+        assert!(!rescued.physical_displays.is_empty());
+        assert_eq!(journal.load_pending().unwrap().session_id, rescued.session_id);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_pending_serializes_with_active_journal_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-locked-load-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = DisplayRecoveryJournal::new(dir.join("display-recovery.json"));
+        journal
+            .begin_session(vec![r"\\.\DISPLAY1".to_string()], true, vec![])
+            .unwrap();
+
+        let journal_reader = journal.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let repair_thread = std::thread::spawn(move || {
+            journal
+                .repair_desktop_with(|_| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    crate::display_topology::JournalRestoreOutcome {
+                        restored_windows: 0,
+                        physical_restored: true,
+                        virtual_display_cleared: true,
+                        succeeded: true,
+                    }
+                })
+                .unwrap();
+        });
+        entered_rx.recv().unwrap();
+
+        let (read_done_tx, read_done_rx) = std::sync::mpsc::channel();
+        let reader_thread = std::thread::spawn(move || {
+            let pending = journal_reader.load_pending();
+            let _ = read_done_tx.send(pending);
+        });
+        // While `repair_desktop_with` holds the lock, `load_pending()` must block rather than read stale pre-clear JSON.
+        assert!(
+            read_done_rx
+                .recv_timeout(std::time::Duration::from_millis(80))
+                .is_err()
+        );
+        release_tx.send(()).unwrap();
+        repair_thread.join().unwrap();
+        reader_thread.join().unwrap();
+        let observed_after_repair = read_done_rx.recv().unwrap();
+        assert!(
+            observed_after_repair.is_none(),
+            "concurrent reader must observe post-repair cleared journal"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

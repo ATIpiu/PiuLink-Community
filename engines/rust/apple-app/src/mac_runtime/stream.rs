@@ -3,8 +3,8 @@ use super::host_ipc::append_disk_log;
 use super::paths::app_support_dir;
 use super::MacRuntime;
 use crate::client_companion::{
-    self, fetch_applist_via_stream, request_companion_lease, resolve_p2p_invite_client,
-    sync_companion_clipboard, LiveStreamIpc,
+    self, fetch_applist_via_stream, request_companion_lease, sync_companion_clipboard,
+    LiveStreamIpc,
 };
 use crate::state::{DeviceEntry, StreamSettingsState};
 use serde_json::{json, Value};
@@ -25,7 +25,71 @@ pub struct AccessAuthOutcome {
     pub host_fingerprint: String,
 }
 
+fn selected_raw_target(device: &DeviceEntry) -> &str {
+    device
+        .preferred_route_id
+        .as_deref()
+        .and_then(|rid| device.routes.iter().find(|r| r.id == rid))
+        .map(|r| r.address.as_str())
+        .or_else(|| {
+            device
+                .routes
+                .iter()
+                .find(|r| r.active)
+                .map(|r| r.address.as_str())
+        })
+        .unwrap_or(device.address.as_str())
+        .trim()
+}
+
 impl MacRuntime {
+    fn stop_stream_processes_only(&mut self) {
+        self.clipboard_cancel.store(true, Ordering::Release);
+        if let Some(mut ipc) = self.live_ipc.take() {
+            ipc.stop();
+        }
+        if let Some(mut p2p) = self.p2p_client_child.take() {
+            let _ = p2p.kill();
+            let _ = p2p.wait();
+        }
+        if let Some(mut child) = self.stream_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn resolve_device_endpoint(
+        &self,
+        device: &DeviceEntry,
+        configured_servers: Option<&[String]>,
+    ) -> Result<String, String> {
+        let raw_target = selected_raw_target(device);
+        if raw_target.is_empty() {
+            return Err("设备地址为空。".into());
+        }
+        if raw_target.starts_with("https://") || raw_target.starts_with("http://") {
+            let loaded;
+            let servers: &[String] = match configured_servers {
+                Some(s) => s,
+                None => {
+                    loaded = super::persistence::load_rendezvous_servers();
+                    &loaded
+                }
+            };
+            client_companion::redeem_invite_endpoint(
+                raw_target,
+                servers,
+                self.paths.direct_bin.as_deref(),
+                Some(&self.paths.stream_bin),
+            )
+        } else {
+            if is_self_host_address(raw_target) {
+                return Err("不能连接本机作为远程主机。".into());
+            }
+            Ok(raw_target.to_owned())
+        }
+    }
+
     pub fn send_host_files(&mut self, path_str: &str, is_dir: bool) -> Result<String, String> {
         let src = Path::new(path_str);
         if !src.exists() {
@@ -148,32 +212,13 @@ impl MacRuntime {
     }
 
     pub fn stop_stream(&mut self) {
-        self.clipboard_cancel.store(true, Ordering::Release);
-        if let Some(mut ipc) = self.live_ipc.take() {
-            ipc.stop();
-        }
-        if let Some(mut p2p) = self.p2p_client_child.take() {
-            let _ = p2p.kill();
-            let _ = p2p.wait();
-        }
-        if let Some(mut child) = self.stream_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.stop_stream_processes_only();
+        client_companion::stop_active_p2p_client_tunnel();
     }
 
     pub fn refresh_apps(&self, device: &DeviceEntry) -> Result<Vec<String>, String> {
-        let target = device
-            .routes
-            .iter()
-            .find(|r| r.active)
-            .map(|r| r.address.as_str())
-            .unwrap_or(device.address.as_str())
-            .trim();
-        if target.is_empty() {
-            return Err("设备地址为空。".into());
-        }
-        fetch_applist_via_stream(&self.paths.stream_bin, target)
+        let target = self.resolve_device_endpoint(device, None)?;
+        fetch_applist_via_stream(&self.paths.stream_bin, &target)
     }
 
     pub fn authorize_remote_companion(
@@ -197,23 +242,8 @@ impl MacRuntime {
                 self.paths.stream_bin.display()
             ));
         }
-        let raw_target = device
-            .routes
-            .iter()
-            .find(|r| r.active)
-            .map(|r| r.address.as_str())
-            .unwrap_or(device.address.as_str())
-            .trim();
-        if raw_target.is_empty() {
-            return Err("设备地址为空。".into());
-        }
-        if is_self_host_address(raw_target) {
-            return Err("不能连接本机作为远程主机。".into());
-        }
-        if raw_target.starts_with("https://") || raw_target.starts_with("http://") {
-            return Err("invite-target".into());
-        }
-        let host_only = extract_host_from_target(raw_target);
+        let resolved_target = self.resolve_device_endpoint(device, None)?;
+        let host_only = extract_host_from_target(&resolved_target);
         let mut cmd = Command::new(&self.paths.stream_bin);
         cmd.arg("--piulink-access-authorize")
             .arg(format_host_port(host_only, 48011))
@@ -278,6 +308,7 @@ impl MacRuntime {
                     let _ = p2p.kill();
                     let _ = p2p.wait();
                 }
+                client_companion::stop_active_p2p_client_tunnel();
                 let err = if status.success() {
                     None
                 } else {
@@ -310,20 +341,16 @@ impl MacRuntime {
         if !self.paths.stream_bin.exists() {
             return;
         }
-        let raw_target = device
-            .routes
-            .iter()
-            .find(|r| r.active)
-            .map(|r| r.address.as_str())
-            .unwrap_or(device.address.as_str())
-            .trim();
-        if raw_target.is_empty()
-            || raw_target.starts_with("https://")
-            || raw_target.starts_with("http://")
-        {
-            return;
-        }
-        let host_only = extract_host_from_target(raw_target);
+        let resolved_target = match self.resolve_device_endpoint(device, None) {
+            Ok(t) => t,
+            Err(err) => {
+                let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                g.approval_auth_result = Some(Err(err));
+                g.dirty = true;
+                return;
+            }
+        };
+        let host_only = extract_host_from_target(&resolved_target);
         let cancel = Arc::new(AtomicBool::new(false));
         self.approval_cancel = Arc::clone(&cancel);
         let Ok(mut child) = Command::new(&self.paths.stream_bin)
@@ -403,51 +430,23 @@ impl MacRuntime {
         configured_servers: &[String],
         launch_permit: Option<&str>,
     ) -> Result<(), String> {
-        self.stop_stream();
+        let raw_target = selected_raw_target(device);
+        let keep_invite = (raw_target.starts_with("https://") || raw_target.starts_with("http://"))
+            .then_some(raw_target);
+        self.stop_stream_processes_only();
+        client_companion::stop_active_p2p_client_tunnel_unless(keep_invite);
+
         if !self.paths.stream_bin.exists() {
             return Err(format!(
                 "未找到 PiuLinkStream：{}",
                 self.paths.stream_bin.display()
             ));
         }
-        let raw_target = device
-            .routes
-            .iter()
-            .find(|r| r.active)
-            .map(|r| r.address.as_str())
-            .unwrap_or(device.address.as_str())
-            .trim();
-        if raw_target.is_empty() {
-            return Err("设备地址为空。".into());
-        }
-        if is_self_host_address(raw_target) {
-            return Err("不能连接本机作为远程主机。".into());
-        }
-
-        let mut target = raw_target.to_owned();
-        if raw_target.starts_with("https://") || raw_target.starts_with("http://") {
-            if let (Some(frag), Some(direct)) = (raw_target.split('#').nth(1), self.paths.direct_bin.as_ref()) {
-                let parts: Vec<&str> = frag.split('.').collect();
-                if parts.len() >= 2 {
-                    let candidates = crate::state::build_candidate_rendezvous_servers(
-                        raw_target,
-                        configured_servers,
-                    );
-                    if let Ok(resolved) =
-                        resolve_p2p_invite_client(direct, candidates, parts[0], parts[1])
-                    {
-                        if let Some(first) = resolved.addresses.first() {
-                            target = first.clone();
-                        }
-                    }
-                }
-            }
-        }
-
         let app = app_name.trim();
         if app.is_empty() || app.starts_with('-') {
             return Err("请选择有效的应用。".into());
         }
+        let target = self.resolve_device_endpoint(device, Some(configured_servers))?;
 
         let host_only = extract_host_from_target(&target).to_owned();
         let req_disp = (!stream.display_id.is_empty()).then_some(stream.display_id.as_str());

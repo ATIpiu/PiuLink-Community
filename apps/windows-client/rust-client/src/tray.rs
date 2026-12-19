@@ -75,7 +75,7 @@ pub(crate) fn exit_requested() -> bool {
     EXIT_REQUESTED.load(Ordering::Acquire)
 }
 
-pub(crate) fn show_main_window(open_host: bool) {
+fn find_current_main_window() -> HWND {
     let mut target: HWND = null_mut();
     unsafe {
         EnumWindows(
@@ -83,6 +83,11 @@ pub(crate) fn show_main_window(open_host: bool) {
             (&mut target as *mut HWND) as isize,
         );
     }
+    target
+}
+
+pub(crate) fn show_main_window(open_host: bool) {
+    let target = find_current_main_window();
     if target.is_null() {
         return;
     }
@@ -108,9 +113,21 @@ fn close_main_window() {
             nid.hWnd = raw as HWND;
             nid.uID = TRAY_ICON_ID;
             Shell_NotifyIconW(NIM_DELETE, &nid);
+            PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
         }
     }
-    std::process::exit(0);
+    let target = find_current_main_window();
+    let posted = !target.is_null() && unsafe { PostMessageW(target, WM_CLOSE, 0, 0) != 0 };
+    if posted {
+        let _ = thread::Builder::new()
+            .name("piulink-exit-watchdog".into())
+            .spawn(|| {
+                thread::sleep(std::time::Duration::from_millis(2500));
+                std::process::exit(0);
+            });
+    } else {
+        std::process::exit(0);
+    }
 }
 
 fn run_tray_loop() {
@@ -782,13 +799,18 @@ unsafe extern "system" fn find_main_window(hwnd: HWND, lparam: LPARAM) -> i32 {
     if pid != std::process::id() {
         return 1;
     }
+    let has_marker = !windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(
+        hwnd,
+        windows_sys::w!("PiuLink.NativeController.Window"),
+    )
+    .is_null();
     let mut buf = [0u16; 64];
     let len = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
         hwnd,
         buf.as_mut_ptr(),
         buf.len() as i32,
     );
-    if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "PiuLink" {
+    if has_marker || (len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "PiuLink") {
         let out = lparam as *mut HWND;
         if !out.is_null() {
             *out = hwnd;

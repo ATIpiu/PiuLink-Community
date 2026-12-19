@@ -65,8 +65,8 @@
 -        return directSession ? @"127.0.0.1" : nil;
 +        return directSession ? [Utils addressAndPortToAddressPortString:@"127.0.0.1" port:PLGameStreamDedicatedHTTPPort] : nil;
 @@ -121 +122 @@
--            [addresses addObject:[hint containsString:@":"] ? [NSString stringWithFormat:@"[%@]", hint] : hint];
-+            [addresses addObjectsFromArray:[Utils gameStreamRoutesForAddress:hint preferLegacy:NO]];
+-            [addresses addObject:([hint hasPrefix:@"["] || [[hint componentsSeparatedByString:@":"] count] <= 2) ? hint : [NSString stringWithFormat:@"[%@]", hint]];
++            [addresses addObjectsFromArray:[Utils gameStreamRoutesForAddress:(([hint hasPrefix:@"["] || [[hint componentsSeparatedByString:@":"] count] <= 2) ? hint : [NSString stringWithFormat:@"[%@]", hint]) preferLegacy:NO]];
 @@ -169 +170,7 @@
 -            if ((n >> 24) != 127 && (n >> 24) != 0 && (n >> 24) < 224 && (n >> 16) != 0xa9fe) [result addObject:ip];
 +            if ((n >> 24) != 127 && (n >> 24) != 0 && (n >> 24) < 224 && (n >> 16) != 0xa9fe) {
