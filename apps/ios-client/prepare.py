@@ -264,9 +264,9 @@ def main():
         stream_vc = checkout / "Limelight/ViewControllers/StreamFrameViewController.m"
         vc_text = stream_vc.read_text(encoding="utf-8")
         if "PLRightDock.h" not in vc_text:
-            imports = '#import "PLRightDock.h"\n#import "PLVirtualWasd.h"\n'
+            imports = '#import "../PLRightDock.h"\n#import "../PLVirtualWasd.h"\n'
             if "PLStreamEngine.h" not in vc_text:
-                imports += '#import "PLStreamEngine.h"\n'
+                imports += '#import "../PLStreamEngine.h"\n'
             vc_text = imports + vc_text
             ivar_anchor = "    UIButton *_streamMenuHandle;"
             if ivar_anchor not in vc_text:
@@ -310,8 +310,10 @@ def main():
     };
     __weak typeof(self) weakWasdSelf = self;
     _virtualWasdView.onEditFinished = ^{
-        [weakWasdSelf->_rightDockView setAction:@"edit_wasd" active:NO];
-        [weakWasdSelf->_rightDockView setAction:@"virtual_wasd" active:weakWasdSelf->_virtualWasdView.config.visible];
+        typeof(self) strongWasdSelf = weakWasdSelf;
+        if (!strongWasdSelf) return;
+        [strongWasdSelf->_rightDockView setAction:@"edit_wasd" active:NO];
+        [strongWasdSelf->_rightDockView setAction:@"virtual_wasd" active:strongWasdSelf->_virtualWasdView.config.visible];
     };
     [self.view insertSubview:_virtualWasdView belowSubview:_streamMenuHandle];
 
@@ -510,10 +512,12 @@ def main():
     PLRightDockEditorViewController *editor = [[PLRightDockEditorViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     __weak typeof(self) weakSelf = self;
     editor.onSaved = ^{
-        [weakSelf->_rightDockView reloadButtons];
-        [weakSelf->_rightDockView setAction:@"game_look" active:weakSelf->_gameLookActive];
-        [weakSelf->_rightDockView setAction:@"virtual_wasd" active:weakSelf->_virtualWasdView.config.visible];
-        [weakSelf->_rightDockView setAction:@"edit_wasd" active:weakSelf->_virtualWasdView.editing];
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf->_rightDockView reloadButtons];
+        [strongSelf->_rightDockView setAction:@"game_look" active:strongSelf->_gameLookActive];
+        [strongSelf->_rightDockView setAction:@"virtual_wasd" active:strongSelf->_virtualWasdView.config.visible];
+        [strongSelf->_rightDockView setAction:@"edit_wasd" active:strongSelf->_virtualWasdView.editing];
     };
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:editor];
     [self presentViewController:nav animated:YES completion:nil];
