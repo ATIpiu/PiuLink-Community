@@ -7,6 +7,7 @@
     <string name="settings_quick_bitrate_auto">自動碼率</string>
     <string name="settings_quick_bitrate_fixed">固定碼率</string>
     <string name="settings_quick_smart_display">智慧超級螢幕</string>
+    <string name="settings_portrait_super_screen">超級螢幕優先直向（1440 × 2160）</string>
     <string name="settings_quick_resolution">解析度</string>
     <string name="settings_quick_fps">幀率</string>
     <string name="settings_quick_theme_dark">深色</string>

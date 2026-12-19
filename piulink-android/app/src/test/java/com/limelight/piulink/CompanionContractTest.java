@@ -9,6 +9,19 @@ import java.nio.file.Paths;
 import static org.junit.Assert.*;
 
 public class CompanionContractTest {
+    @Test public void superScreenPortraitRequiresExplicitPreferenceAndAdvertisedMode() {
+        DisplayInventoryClient.Mode landscape = new DisplayInventoryClient.Mode(2160, 1440, 90);
+        DisplayInventoryClient.Mode portrait = new DisplayInventoryClient.Mode(1440, 2160, 60);
+        java.util.List<DisplayInventoryClient.Mode> modes = java.util.Arrays.asList(landscape, portrait);
+        assertSame(portrait, MonitorSelection.selectPreferredVirtualMode("2160x1440", 90, modes, true));
+        assertSame(landscape, MonitorSelection.selectPreferredVirtualMode("2160x1440", 90, modes, false));
+        assertSame(landscape, MonitorSelection.selectPreferredVirtualMode("2160x1440", 90,
+                java.util.Collections.singletonList(landscape), true));
+        assertSame(portrait, MonitorSelection.selectPreferredVirtualMode("1440x2160", 60, modes, false));
+        assertNull(MonitorSelection.selectPreferredVirtualMode("1440x2160", 60,
+                java.util.Collections.emptyList(), true));
+    }
+
     @Test public void explicitMicrophoneBackendsRequirePairedHostSupport() throws Exception {
         JSONObject legacy = new JSONObject().put("active", true);
         assertNull(SessionInputHints.microphoneSupported(legacy, null));

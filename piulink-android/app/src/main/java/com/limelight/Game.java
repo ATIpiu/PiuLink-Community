@@ -548,7 +548,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             LimeLog.info("Using selected stream frame rate " + streamFps + " FPS");
         }
         tombstonePrefs = Game.this.getSharedPreferences("DecoderTombstone", 0);
-        // Enter landscape unless we're on a square screen
+        // Follow the negotiated desktop even on a landscape-native tablet.
         setPreferredOrientationForCurrentDisplay();
 
         if (prefConfig.stretchVideo || shouldIgnoreInsetsForResolution(prefConfig.width, prefConfig.height)) {
@@ -989,6 +989,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void setPreferredOrientationForCurrentDisplay() {
+        if (PreferenceConfiguration.usePortraitStream(prefConfig.width, prefConfig.height, television)) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT);
+            return;
+        }
         Display display = getWindowManager().getDefaultDisplay();
 
         // For semi-square displays, we use more complex logic to determine which orientation to use (if any)
@@ -1022,7 +1026,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             }
         }
         else {
-            // For regular displays, we always request landscape
+            // Keep the regular landscape policy for wide streams and TVs.
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE);
         }
     }
@@ -2992,8 +2996,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed() || width <= 0 || height <= 0 ||
                     (prefConfig.width == width && prefConfig.height == height)) return;
+            boolean orientationChanged = PreferenceConfiguration.usePortraitStream(prefConfig.width, prefConfig.height, television)
+                    != PreferenceConfiguration.usePortraitStream(width, height, television);
             prefConfig.width = width;
             prefConfig.height = height;
+            if (orientationChanged) setPreferredOrientationForCurrentDisplay();
             if (prefConfig.stretchVideo) streamView.getHolder().setFixedSize(width, height);
             else {
                 streamView.getHolder().setSizeFromLayout();

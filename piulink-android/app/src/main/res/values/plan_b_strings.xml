@@ -7,6 +7,7 @@
     <string name="settings_quick_bitrate_auto">Auto</string>
     <string name="settings_quick_bitrate_fixed">Fixed</string>
     <string name="settings_quick_smart_display">Smart Super Display</string>
+    <string name="settings_portrait_super_screen">Prefer portrait Super Screen (1440 × 2160)</string>
     <string name="settings_quick_resolution">Resolution</string>
     <string name="settings_quick_fps">Frame rate</string>
     <string name="settings_quick_theme_dark">Dark</string>

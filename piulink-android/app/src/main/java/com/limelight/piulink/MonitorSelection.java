@@ -42,6 +42,7 @@ public final class MonitorSelection {
     private static final String EXCLUSIVE_SUFFIX = ":exclusive";
     private static final String SUPER_SCREEN_SUFFIX = ":super_screen";
     private static final String PREFER_SUPER_SCREEN_SUFFIX = ":prefer_super_screen";
+    static final String PORTRAIT_SUPER_SCREEN = "prefer_portrait_super_screen";
     private static final int CAPTURE_LIVE = 1, PREPARE_TOPOLOGY = 2, TOGGLE_EXCLUSIVE = 3;
     private static final String SCALE_SUFFIX = ":windows_scale:";
 
@@ -751,7 +752,11 @@ public final class MonitorSelection {
                 if (inventory.supportsSessionDisplays && canPrepare) {
                     DisplayInventoryClient.Mode targetSuperMode =
                             preferredLiveSuperScreenMode(activity, superProfile, virtual, selection.streamMode);
-                    useSuperScreen = () -> panel.switchSuperScreen(true, virtual.deviceId, targetSuperMode, fallback);
+                    // A landscape decoder may not have reserved enough height for the portrait mode.
+                    // In that case the existing confirmed reconnect path can allocate a new decoder.
+                    useSuperScreen = targetSuperMode.height > targetSuperMode.width
+                            && !selection.streamMode.supports(targetSuperMode.width, targetSuperMode.height, targetSuperMode.fps)
+                            ? fallback : () -> panel.switchSuperScreen(true, virtual.deviceId, targetSuperMode, fallback);
                 } else {
                     useSuperScreen = fallback;
                 }
@@ -1187,6 +1192,11 @@ public final class MonitorSelection {
         return result;
     }
 
+    private static boolean preferPortrait(Activity activity) {
+        return android.preference.PreferenceManager.getDefaultSharedPreferences(activity)
+                .getBoolean(PORTRAIT_SUPER_SCREEN, false);
+    }
+
     private static DisplayInventoryClient.Mode preferredMode(Activity activity, String host, List<DisplayInventoryClient.Mode> modes) {
         String superProfile = displayProfile(baseDisplayProfile(host), true);
         SharedPreferences saved = preferences(activity);
@@ -1194,12 +1204,23 @@ public final class MonitorSelection {
                 saved.getString(key(superProfile) + RESOLUTION_SUFFIX, "1920x1080"));
         int fps = saved.getInt(key(host) + REFRESH_RATE_SUFFIX,
                 saved.getInt(key(superProfile) + REFRESH_RATE_SUFFIX, 60));
-        return selectPreferredVirtualMode(resolution, fps, modes);
+        return selectPreferredVirtualMode(resolution, fps, modes, preferPortrait(activity));
     }
 
     static DisplayInventoryClient.Mode selectPreferredVirtualMode(String resolution, int fps,
                                                                   List<DisplayInventoryClient.Mode> modes) {
+        return selectPreferredVirtualMode(resolution, fps, modes, false);
+    }
+
+    static DisplayInventoryClient.Mode selectPreferredVirtualMode(String resolution, int fps,
+                                                                  List<DisplayInventoryClient.Mode> modes,
+                                                                  boolean preferPortrait) {
         if (modes == null || modes.isEmpty()) return null;
+        if (preferPortrait) {
+            for (DisplayInventoryClient.Mode mode : modes) {
+                if (mode.width == 1440 && mode.height == 2160 && mode.fps == 60) return mode;
+            }
+        }
         for (DisplayInventoryClient.Mode mode : modes) {
             if (mode.resolution().equals(resolution) && mode.fps == fps) return mode;
         }
@@ -1977,7 +1998,9 @@ public final class MonitorSelection {
         }
         SharedPreferences.Editor editor = preferences(activity).edit();
         editor.putBoolean(key(host) + ":gather_windows", desiredGather(activity, host, selected));
-        if (display != null && display.isSuperScreenTarget() && width > 0 && height > 0 && fps > 0) {
+        // A temporary portrait preference must not overwrite this PC's remembered desktop mode.
+        if (display != null && display.isSuperScreenTarget() && width > 0 && height > 0 && fps > 0
+                && !(width == 1440 && height == 2160 && preferPortrait(activity))) {
             String superProfile = displayProfile(baseDisplayProfile(host), true);
             editor.putString(key(host) + RESOLUTION_SUFFIX, width + "x" + height)
                     .putInt(key(host) + REFRESH_RATE_SUFFIX, fps)

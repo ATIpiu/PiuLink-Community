@@ -77,6 +77,8 @@ public final class MobileSettingsOverview extends LinearLayout {
     private final View quality, presetRow;
     private final CheckBox smartDisplaySwitch;
     private final View smartDisplayRow;
+    private final CheckBox portraitSuperScreenSwitch;
+    private final View portraitSuperScreenRow;
     private final CheckBox autoBitrateSwitch;
     private final View autoBitrateRow;
     private final SeekBar bitrateSlider;
@@ -189,6 +191,10 @@ public final class MobileSettingsOverview extends LinearLayout {
         smartDisplaySwitch = addSwitchRow(studioCard, R.string.settings_quick_smart_display,
                 "checkbox_smart_display", true, true, smartRowOut);
         smartDisplayRow = smartRowOut[0];
+        View[] portraitRow = new View[1];
+        portraitSuperScreenSwitch = addSwitchRow(studioCard, R.string.settings_portrait_super_screen,
+                MonitorSelection.PORTRAIT_SUPER_SCREEN, false, true, portraitRow);
+        portraitSuperScreenRow = portraitRow[0];
 
         // Inline Resolution row (自适应 / 1080p / 2K / 4K)
         resWrap = new LinearLayout(activity);
@@ -511,6 +517,10 @@ public final class MobileSettingsOverview extends LinearLayout {
         smartDisplaySwitch.setChecked(smart);
         smartDisplayRow.setContentDescription(activity.getString(R.string.settings_quick_smart_display) + " · "
                 + activity.getString(smart ? R.string.settings_on_state : R.string.settings_off_state));
+        boolean portrait = store.getBoolean(MonitorSelection.PORTRAIT_SUPER_SCREEN, false);
+        portraitSuperScreenSwitch.setChecked(portrait);
+        portraitSuperScreenRow.setContentDescription(activity.getString(R.string.settings_portrait_super_screen) + " · "
+                + activity.getString(portrait ? R.string.settings_on_state : R.string.settings_off_state));
 
         autoBitrateSwitch.setChecked(prefs.autoBitrate);
         autoBitrateRow.setContentDescription(activity.getString(R.string.settings_quick_bitrate_auto) + " · "

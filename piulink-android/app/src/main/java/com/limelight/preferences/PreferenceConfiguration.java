@@ -202,6 +202,10 @@ public class PreferenceConfiguration {
     public boolean gamepadTouchpadAsMouse;
     public boolean gamepadMotionSensorsFallbackToDevice;
 
+    public static boolean usePortraitStream(int width, int height, boolean television) {
+        return !television && width > 0 && height > width;
+    }
+
     public static boolean isNativeResolution(int width, int height) {
         // It's not a native resolution if it matches an existing resolution option
         if (width == 640 && height == 360) {
