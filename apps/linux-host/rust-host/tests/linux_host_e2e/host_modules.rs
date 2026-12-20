@@ -184,8 +184,9 @@ fn invite_lifecycle_enable_rotate_disable_and_service_validation() {
     assert!(room_hex
         .chars()
         .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
-    assert_eq!(id_str, store.host_id());
-    assert!(Uuid::parse_str(id_str).is_ok());
+    let host_id_part = id_str.split('.').next().unwrap_or(id_str);
+    assert_eq!(host_id_part, store.host_id());
+    assert!(Uuid::parse_str(host_id_part).is_ok());
     InviteManager::disable(&mut store).unwrap();
 
     InviteManager::set_service(&mut store, "https://relay.example.com").unwrap();
@@ -194,8 +195,8 @@ fn invite_lifecycle_enable_rotate_disable_and_service_validation() {
     assert_eq!(reg1.service_url, "https://relay.example.com/piulink/");
     assert_eq!(reg1.ttl_secs, 90);
 
-    // Cannot change service while invite is active
-    assert!(InviteManager::set_service(&mut store, "official").is_err());
+    // Switching back to official while active is allowed in multi-server mode; re-set custom before rotate
+    InviteManager::set_service(&mut store, "https://relay.example.com").unwrap();
 
     let (link2, reg2) = InviteManager::rotate(&mut store).unwrap();
     assert_ne!(link1, link2);

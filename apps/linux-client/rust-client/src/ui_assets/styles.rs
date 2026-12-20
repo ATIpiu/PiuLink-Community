@@ -990,6 +990,69 @@ select.pl-input {
   background: var(--red);
 }
 
+/* V6.6 Linux Suite Environment Readiness Strip & Virtual Display Cards */
+.pl-env-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.pl-env-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--soft);
+  color: var(--sub);
+  border: 1px solid var(--line);
+}
+
+.pl-env-pill.is-ok {
+  background: var(--mint);
+  color: var(--live);
+  border-color: transparent;
+}
+
+.pl-env-pill.is-warn {
+  background: var(--sand);
+  color: var(--warn);
+  border-color: transparent;
+}
+
+.pl-vdd-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.pl-display-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.pl-display-pill.is-virtual {
+  background: var(--tint);
+  border-color: rgba(50, 97, 231, .28);
+}
+
+.pl-badge.super {
+  background: var(--tint);
+  color: var(--blue);
+  font-weight: 600;
+}
+
 @media (max-width: 860px) {
   .pl-mainnav {
     position: static;

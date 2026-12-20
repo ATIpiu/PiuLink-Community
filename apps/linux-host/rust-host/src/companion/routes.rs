@@ -12,7 +12,8 @@ use super::{
 };
 use crate::auto_unlock::{is_screen_locked, is_valid_credential, trigger_unlock, AutoUnlockController};
 use crate::display::{
-    build_companion_inventory, validate_selection, DisplayRestoreJournal, LinuxDisplay,
+    build_companion_inventory, create_virtual_display, remove_virtual_display, validate_selection,
+    virtual_display_status, DisplayRestoreJournal, LinuxDisplay,
 };
 use crate::host_state::{HostStateData, PairedDevice, FILE_TRANSFER_PORT};
 use crate::microphone::{
@@ -325,6 +326,63 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
             );
             let payload = serde_json::to_vec(&inv).unwrap_or_default();
             write_http_json(stream, 200, "OK", &payload)?;
+        }
+        ("GET", "/v1/displays/virtual") => {
+            let status = virtual_display_status();
+            let payload = serde_json::to_vec(&status).unwrap_or_default();
+            write_http_json(stream, 200, "OK", &payload)?;
+        }
+        ("POST", "/v1/displays/virtual/create") => {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+            let width = parsed
+                .get("width")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(1920);
+            let height = parsed
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(1080);
+            let fps = parsed
+                .get("fps")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(60);
+            match create_virtual_display(width, height, fps) {
+                Ok(status) => {
+                    let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                    let payload = serde_json::to_vec(&status).unwrap_or_default();
+                    write_http_json(stream, 200, "OK", &payload)?;
+                }
+                Err(err) => {
+                    let resp = serde_json::json!({ "error": err.to_string() });
+                    write_http_json(
+                        stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::to_vec(&resp).unwrap_or_default(),
+                    )?;
+                }
+            }
+        }
+        ("POST", "/v1/displays/virtual/remove") => {
+            match remove_virtual_display() {
+                Ok(status) => {
+                    let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                    let payload = serde_json::to_vec(&status).unwrap_or_default();
+                    write_http_json(stream, 200, "OK", &payload)?;
+                }
+                Err(err) => {
+                    let resp = serde_json::json!({ "error": err.to_string() });
+                    write_http_json(
+                        stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::to_vec(&resp).unwrap_or_default(),
+                    )?;
+                }
+            }
         }
         ("POST", "/v1/displays/select") => {
             let parsed: Result<DisplaySelectionRequest, _> = serde_json::from_slice(&body);
@@ -943,7 +1001,9 @@ fn pair_transfer_peer(
     };
 
     if let Ok(bytes) = serde_json::to_vec_pretty(&data) {
-        let _ = crate::host_state::write_atomic_private(path, &bytes);
+        if let Err(err) = crate::host_state::write_atomic_private(path, &bytes) {
+            eprintln!("[piulink-linux-host] transfer pair state write failed: {err}");
+        }
     }
     token
 }

@@ -68,6 +68,91 @@ pub(super) fn render_script_wiring() -> String {
       document.getElementById('host-detail-panel').style.display = 'none';
     }});
     document.getElementById('btn-refresh-sessions').addEventListener('click', refreshSessions);
+    document.getElementById('ctrl-privacy-screen').addEventListener('change', (e) => {{
+      const enabled = !!e.target.checked;
+      sendStreamControl(
+        {{ command: 'setPrivacyScreen', enabled }},
+        enabled
+          ? (CURRENT_LANG.startsWith('zh') ? '已开启隐私屏' : 'Privacy screen enabled')
+          : (CURRENT_LANG.startsWith('zh') ? '已关闭隐私屏' : 'Privacy screen disabled')
+      );
+    }});
+    document.getElementById('ctrl-lock-disconnect').addEventListener('change', (e) => {{
+      const enabled = !!e.target.checked;
+      sendStreamControl(
+        {{ command: 'setLockOnDisconnect', enabled }},
+        enabled
+          ? (CURRENT_LANG.startsWith('zh') ? '已启用断开后锁定主机' : 'Lock host on disconnect enabled')
+          : (CURRENT_LANG.startsWith('zh') ? '已关闭断开后锁定主机' : 'Lock host on disconnect disabled')
+      );
+    }});
+    document.getElementById('btn-ctrl-bitrate').addEventListener('click', () => {{
+      const kbps = Number(document.getElementById('ctrl-bitrate-select').value) || 20000;
+      sendStreamControl(
+        {{ command: 'setBitrateKbps', value: kbps }},
+        (CURRENT_LANG.startsWith('zh') ? '已调整码率至 ' : 'Bitrate set to ') + kbps + ' kbps'
+      );
+    }});
+    document.getElementById('btn-ctrl-mute').addEventListener('click', (e) => {{
+      e.currentTarget.classList.toggle('p-primary');
+      sendStreamControl({{ command: 'toggleMute' }}, CURRENT_LANG.startsWith('zh') ? '已切换静音状态' : 'Toggled mute');
+    }});
+    document.getElementById('btn-ctrl-view-only').addEventListener('click', (e) => {{
+      e.currentTarget.classList.toggle('p-primary');
+      sendStreamControl({{ command: 'toggleViewOnly' }}, CURRENT_LANG.startsWith('zh') ? '已切换仅观看模式' : 'Toggled view-only mode');
+    }});
+    document.getElementById('btn-ctrl-stats').addEventListener('click', () => {{
+      sendStreamControl({{ command: 'toggleStats' }}, CURRENT_LANG.startsWith('zh') ? '已切换性能 HUD' : 'Toggled stats HUD');
+    }});
+    document.getElementById('btn-ctrl-fullscreen').addEventListener('click', () => {{
+      sendStreamControl({{ command: 'toggleFullscreen' }}, CURRENT_LANG.startsWith('zh') ? '已切换全屏' : 'Toggled fullscreen');
+    }});
+    document.getElementById('btn-ctrl-files').addEventListener('click', async () => {{
+      const sid = activeControlSessionId();
+      const active = ACTIVE_SESSIONS.find(s => s.sessionId === sid) || ACTIVE_SESSIONS.find(s => s.running);
+      switchTab('files');
+      const sel = document.getElementById('file-target-host');
+      if (sel && active && active.hostUuid && Array.from(sel.options).some(o => o.value === active.hostUuid)) {{
+        sel.value = active.hostUuid;
+      }}
+      await loadRemoteRoots();
+    }});
+    document.getElementById('btn-ctrl-disconnect').addEventListener('click', async () => {{
+      await sendStreamControl({{ command: 'stop' }}, CURRENT_LANG.startsWith('zh') ? '已断开串流' : 'Disconnected stream');
+      await refreshSessions();
+    }});
+    document.querySelectorAll('[data-chord-cad]').forEach(btn => {{
+      btn.addEventListener('click', () => {{
+        sendStreamControl({{ command: 'sendCtrlAltDel' }}, 'Sent Ctrl+Alt+Del');
+      }});
+    }});
+    document.querySelectorAll('[data-chord-vk]').forEach(btn => {{
+      btn.addEventListener('click', () => {{
+        const vk = Number(btn.getAttribute('data-chord-vk')) || 0;
+        const modifiers = Number(btn.getAttribute('data-chord-mod')) || 0;
+        sendStreamControl({{ command: 'sendKeyChord', vk, modifiers }}, 'Sent ' + btn.textContent.trim());
+      }});
+    }});
+    document.getElementById('btn-sc-add').addEventListener('click', async () => {{
+      const vkSel = document.getElementById('sc-key-vk');
+      const vk = Number(vkSel.value) || 0;
+      const keyName = vkSel.options[vkSel.selectedIndex]?.textContent || '';
+      let modifiers = 0;
+      const parts = [];
+      if (document.getElementById('sc-mod-ctrl').checked) {{ modifiers |= 2; parts.push('Ctrl'); }}
+      if (document.getElementById('sc-mod-alt').checked) {{ modifiers |= 4; parts.push('Alt'); }}
+      if (document.getElementById('sc-mod-shift').checked) {{ modifiers |= 1; parts.push('Shift'); }}
+      if (document.getElementById('sc-mod-win').checked) {{ modifiers |= 8; parts.push('Win'); }}
+      parts.push(keyName);
+      const customLabel = document.getElementById('sc-label').value.trim();
+      const label = customLabel || parts.join('+');
+      try {{
+        await api('shortcuts', {{ action: 'add', label, vk, modifiers, keyName }});
+        document.getElementById('sc-label').value = '';
+        toast((CURRENT_LANG.startsWith('zh') ? '已保存自定义快捷键: ' : 'Saved custom shortcut: ') + label);
+        await refreshCustomShortcuts();
+      }} catch (e) {{ toast(e.message, true); }}
+    }});
     document.getElementById('btn-lh-refresh').addEventListener('click', refreshLocalHost);
     document.getElementById('btn-lh-start').addEventListener('click', async () => {{
       try {{ await api('local-host/start', {{}}); toast('Local host started'); await refreshLocalHost(); }} catch (e) {{ toast(e.message, true); }}
@@ -78,6 +163,32 @@ pub(super) fn render_script_wiring() -> String {
     document.querySelectorAll('[data-lh-mode]').forEach(b => b.addEventListener('click', async () => {{
       try {{ await api('local-host/mode', {{ mode: b.getAttribute('data-lh-mode') }}); toast('Mode updated'); await refreshLocalHost(); }} catch (e) {{ toast(e.message, true); }}
     }}));
+    const btnVddCreate = document.getElementById('btn-lh-vdd-create');
+    if (btnVddCreate) {{
+      btnVddCreate.addEventListener('click', async () => {{
+        const resSel = document.getElementById('lh-vdd-res');
+        const resolution = resSel ? resSel.value : '1920x1080@60';
+        btnVddCreate.disabled = true;
+        try {{
+          const r = await api('local-host/virtual-display', {{ action: 'create', resolution }});
+          toast((r && r.message) || '虚拟屏已创建');
+          await refreshLocalHost();
+        }} catch (e) {{ toast(e.message, true); }}
+        finally {{ btnVddCreate.disabled = false; }}
+      }});
+    }}
+    const btnVddRemove = document.getElementById('btn-lh-vdd-remove');
+    if (btnVddRemove) {{
+      btnVddRemove.addEventListener('click', async () => {{
+        btnVddRemove.disabled = true;
+        try {{
+          const r = await api('local-host/virtual-display', {{ action: 'remove' }});
+          toast((r && r.message) || '虚拟屏已移除');
+          await refreshLocalHost();
+        }} catch (e) {{ toast(e.message, true); }}
+        finally {{ btnVddRemove.disabled = false; }}
+      }});
+    }}
     document.getElementById('btn-lh-invite-enable').addEventListener('click', async () => {{
       try {{ await api('local-host/invite', {{ action: 'enable' }}); toast('Invite enabled'); await refreshLocalHost(); }} catch (e) {{ toast(e.message, true); }}
     }});
@@ -164,6 +275,37 @@ pub(super) fn render_script_wiring() -> String {
         document.getElementById('ssh-output').textContent = (res.stdout || '') + (res.stderr ? '\n[stderr]\n' + res.stderr : '');
       }} catch (e) {{ toast(e.message, true); }}
     }});
+    document.getElementById('btn-file-upload').addEventListener('click', async () => {{
+      const btn = document.getElementById('btn-file-upload');
+      const hostUuid = document.getElementById('file-target-host').value;
+      const localPath = document.getElementById('file-local-path').value.trim();
+      if (!localPath) {{
+        toast(CURRENT_LANG.startsWith('zh') ? '请先输入本地文件路径' : 'Please enter a local file path', true);
+        return;
+      }}
+      btn.disabled = true;
+      setFileTransferStatus(CURRENT_LANG.startsWith('zh') ? '正在通过 mTLS 上传文件…' : 'Uploading file over mTLS…');
+      try {{
+        const res = await api('files/upload', {{ hostUuid, localPath }});
+        const name = res.upload ? res.upload.fileName : localPath;
+        toast((CURRENT_LANG.startsWith('zh') ? '上传完成: ' : 'Uploaded: ') + name);
+        await refreshFiles();
+      }} catch (e) {{
+        toast(e.message, true);
+        await refreshFiles().catch(() => {{}});
+      }} finally {{
+        btn.disabled = false;
+        setFileTransferStatus('');
+      }}
+    }});
+    document.getElementById('btn-remote-roots').addEventListener('click', loadRemoteRoots);
+    document.getElementById('btn-remote-refresh').addEventListener('click', () => {{
+      if (REMOTE_BROWSE_PATH) loadRemoteDir(REMOTE_BROWSE_PATH);
+      else loadRemoteRoots();
+    }});
+    document.getElementById('btn-remote-up').addEventListener('click', () => {{
+      if (REMOTE_PARENT_PATH) loadRemoteDir(REMOTE_PARENT_PATH);
+    }});
     document.getElementById('btn-file-enqueue').addEventListener('click', async () => {{
       try {{
         await api('files/enqueue', {{
@@ -242,6 +384,22 @@ pub(super) fn render_script_wiring() -> String {
       }} catch (e) {{ toast(e.message, true); }}
     }});
     document.getElementById('btn-diag-refresh').addEventListener('click', refreshDiagnostics);
+    [
+      ['pref-smart-super-screen', 'smartSuperScreen'],
+      ['pref-privacy-screen', 'privacyScreen'],
+      ['pref-lock-on-disconnect', 'lockOnDisconnect'],
+      ['pref-capture-system-keys', 'captureSystemKeys'],
+    ].forEach(([elId, key]) => {{
+      const el = document.getElementById(elId);
+      if (el) {{
+        el.addEventListener('change', async () => {{
+          try {{
+            await api('ui-prefs', {{ [key]: !!el.checked }});
+            toast(isZh ? '偏好已保存' : 'Preference saved');
+          }} catch (e) {{ toast(e.message, true); }}
+        }});
+      }}
+    }});
 
     // ===== Linux Host First-Install Onboarding Wizard =====
     let obStep = 0;
@@ -422,7 +580,7 @@ pub(super) fn render_script_wiring() -> String {
     applyI18n();
     if (TOKEN) {{
       refreshHosts().catch(() => {{}});
-      if (!SMOKE_MODE && !VERIFY_ALL_BUTTONS) {{
+      if (!SMOKE && !VERIFY_ALL_BUTTONS) {{
         api('onboarding/status').then(r => {{
           if (r && r.firstInstallPending) openHostOnboarding(false);
         }}).catch(() => {{}});

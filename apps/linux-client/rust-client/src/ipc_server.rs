@@ -269,7 +269,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
         } else {
             serde_json::from_slice(&body).unwrap_or(Value::Null)
         };
-        match dispatch_api(method, api_path, &payload, state) {
+        match dispatch_api(method, api_path, query, &payload, state) {
             Ok(resp) => write_json(&mut stream, 200, &resp)?,
             Err(err) => {
                 crate::append_client_log(&format!("ipc error {api_path}: {err}"));
@@ -283,7 +283,71 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     Ok(())
 }
 
-fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) -> Result<Value> {
+fn resolve_transfer_target(
+    state: &ServerState,
+    body: &Value,
+    query: &str,
+) -> Result<(String, String, u16)> {
+    let companion_port = body
+        .get("companionPort")
+        .and_then(Value::as_u64)
+        .map(|p| p as u16)
+        .unwrap_or(DEFAULT_COMPANION_PORT);
+
+    if let Some(direct_host) = body
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if local_host::is_self_host_address(direct_host) {
+            anyhow::bail!("不能连接本机作为远程主机。");
+        }
+        let uuid = body
+            .get("hostUuid")
+            .and_then(Value::as_str)
+            .unwrap_or(direct_host)
+            .to_string();
+        return Ok((uuid, direct_host.to_string(), companion_port));
+    }
+
+    let query_uuid = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("hostUuid="))
+        .filter(|s| !s.is_empty());
+    let host_uuid = body
+        .get("hostUuid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(query_uuid);
+
+    let reg = load_registry(&state.paths)?;
+    let rec = if let Some(uuid) = host_uuid {
+        reg.get_by_uuid(uuid)
+            .ok_or_else(|| anyhow::anyhow!("host '{uuid}' not found"))?
+    } else {
+        reg.list()
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no saved host available for file transfer"))?
+    };
+    let host = rec
+        .preferred_address()
+        .ok_or_else(|| anyhow::anyhow!("host '{}' has no address", rec.name))?;
+    if local_host::is_self_host_address(host) {
+        anyhow::bail!("不能连接本机作为远程主机。");
+    }
+    Ok((rec.uuid.clone(), host.to_string(), companion_port))
+}
+
+fn dispatch_api(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &Value,
+    state: &ServerState,
+) -> Result<Value> {
     match path {
         "smoke-ack" => {
             let ack: SmokeAck = serde_json::from_value(body.clone())?;
@@ -312,6 +376,18 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                     .map(str::to_string)
                     .collect();
                 ui.rendezvous_servers = invite::normalize_rendezvous_servers_list(&list);
+            }
+            if let Some(v) = body.get("smartSuperScreen").and_then(Value::as_bool) {
+                ui.smart_super_screen = v;
+            }
+            if let Some(v) = body.get("privacyScreen").and_then(Value::as_bool) {
+                ui.privacy_screen = v;
+            }
+            if let Some(v) = body.get("lockOnDisconnect").and_then(Value::as_bool) {
+                ui.lock_on_disconnect = v;
+            }
+            if let Some(v) = body.get("captureSystemKeys").and_then(Value::as_bool) {
+                ui.capture_system_keys = v;
             }
             crate::save_ui_prefs(&state.paths, &ui)?;
             Ok(serde_json::to_value(ui)?)
@@ -632,7 +708,9 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
                 prepared_id.as_deref(),
                 Duration::from_secs(8),
             )?;
-            let session = state.players.launch(&cfg)?;
+            let session = state
+                .players
+                .launch_for_host(&cfg, Some(uuid.to_string()))?;
             Ok(serde_json::to_value(session)?)
         }
         "stream/sessions" => Ok(serde_json::to_value(state.players.list())?),
@@ -640,6 +718,108 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let id = body["sessionId"].as_str().unwrap_or("");
             let stopped = state.players.stop(id)?;
             Ok(json!({ "sessionId": id, "stopped": stopped }))
+        }
+        "stream/control" => {
+            let session_id = body
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let command = body
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("stream control command is required"))?;
+            match command {
+                "setPrivacyScreen"
+                | "setLockOnDisconnect"
+                | "sendKeyChord"
+                | "sendCtrlAltDel"
+                | "setBitrateKbps"
+                | "setDisplay"
+                | "toggleMute"
+                | "toggleViewOnly"
+                | "toggleStats"
+                | "toggleFullscreen"
+                | "stop" => {}
+                other => anyhow::bail!("unsupported stream control command: {other}"),
+            }
+            let mut msg = serde_json::Map::new();
+            msg.insert("protocolVersion".to_string(), json!(1));
+            msg.insert("command".to_string(), json!(command));
+            if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                msg.insert("enabled".to_string(), json!(enabled));
+            }
+            if let Some(value) = body.get("value").and_then(Value::as_i64) {
+                msg.insert("value".to_string(), json!(value));
+            }
+            if let Some(vk) = body.get("vk").and_then(Value::as_u64) {
+                msg.insert("vk".to_string(), json!(vk));
+            }
+            if let Some(modifiers) = body.get("modifiers").and_then(Value::as_u64) {
+                msg.insert("modifiers".to_string(), json!(modifiers));
+            }
+            let ipc_payload = Value::Object(msg);
+            let send_res = state
+                .players
+                .send_stream_ipc_command(session_id, &ipc_payload);
+            if command == "stop" {
+                if let Some(id) = session_id {
+                    let _ = state.players.stop(id);
+                } else if let Some(first) = state.players.list().into_iter().find(|s| s.running) {
+                    let _ = state.players.stop(&first.session_id);
+                }
+                return Ok(json!({ "ok": true, "command": command }));
+            }
+            send_res?;
+            Ok(json!({ "ok": true, "command": command }))
+        }
+        "shortcuts" => {
+            if method == "GET" || body.is_null() {
+                let shortcuts = crate::load_custom_shortcuts(&state.paths);
+                return Ok(json!({ "shortcuts": shortcuts }));
+            }
+            if let Some(arr) = body.get("shortcuts") {
+                let list: Vec<crate::CustomShortcut> = serde_json::from_value(arr.clone())?;
+                crate::save_custom_shortcuts(&state.paths, &list)?;
+                return Ok(json!({ "shortcuts": list }));
+            }
+            let action = body
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("add");
+            let mut shortcuts = crate::load_custom_shortcuts(&state.paths);
+            match action {
+                "add" => {
+                    let label = body["label"].as_str().unwrap_or("").trim();
+                    let vk = body["vk"].as_u64().unwrap_or(0) as u16;
+                    let modifiers = body["modifiers"].as_u64().unwrap_or(0) as u8;
+                    let key_name = body
+                        .get("keyName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if label.is_empty() || vk == 0 {
+                        anyhow::bail!("shortcut label and key (vk) are required");
+                    }
+                    shortcuts.push(crate::CustomShortcut {
+                        id: Uuid::new_v4().to_string(),
+                        label: label.to_string(),
+                        vk,
+                        modifiers,
+                        key_name,
+                    });
+                    crate::save_custom_shortcuts(&state.paths, &shortcuts)?;
+                }
+                "delete" | "remove" => {
+                    let id = body["id"].as_str().unwrap_or("");
+                    shortcuts.retain(|s| s.id != id);
+                    crate::save_custom_shortcuts(&state.paths, &shortcuts)?;
+                }
+                other => anyhow::bail!("unknown shortcuts action: {other}"),
+            }
+            Ok(json!({ "shortcuts": shortcuts }))
         }
         "local-host/status" => Ok(serde_json::to_value(local_host::inspect_local_host())?),
         "local-host/start" => local_host::start_local_host_service(),
@@ -672,6 +852,11 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let fp = body["fingerprint"].as_str().unwrap_or("");
             let trusted = body["trusted"].as_bool().unwrap_or(false);
             local_host::local_host_set_peer_trust(fp, trusted)
+        }
+        "local-host/virtual-display" => {
+            let action = body["action"].as_str().unwrap_or("status");
+            let resolution = body.get("resolution").and_then(Value::as_str);
+            local_host::local_host_virtual_display(action, resolution)
         }
         "ssh/list" => {
             let store = ssh::SshStore::load(&state.paths.ssh_file())?;
@@ -711,9 +896,139 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let res = ssh::run_ssh_command(prof, cmd)?;
             Ok(serde_json::to_value(res)?)
         }
-        "files/list" => {
+        "files/roots" => {
+            let (host_uuid, host, companion_port) = resolve_transfer_target(state, body, query)?;
+            let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let roots = companion::fetch_transfer_roots(
+                &host,
+                companion_port,
+                &identity,
+                Duration::from_secs(10),
+            )?;
+            Ok(json!({
+                "hostUuid": host_uuid,
+                "host": host,
+                "roots": roots,
+            }))
+        }
+        "files/queue" => {
             let store = files::FileTransferStore::load(&state.paths.files_file())?;
             Ok(serde_json::to_value(store)?)
+        }
+        "files/list" => {
+            if method == "POST"
+                && body
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|p| !p.is_empty())
+            {
+                let remote_path = body["path"].as_str().unwrap_or("").trim();
+                let (host_uuid, host, companion_port) =
+                    resolve_transfer_target(state, body, query)?;
+                let identity =
+                    gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+                let listed = companion::fetch_transfer_list(
+                    &host,
+                    companion_port,
+                    &identity,
+                    remote_path,
+                    Duration::from_secs(10),
+                )?;
+                return Ok(json!({
+                    "hostUuid": host_uuid,
+                    "host": host,
+                    "path": listed.path,
+                    "parent": listed.parent,
+                    "entries": listed.entries,
+                    "truncated": listed.truncated,
+                }));
+            }
+            let store = files::FileTransferStore::load(&state.paths.files_file())?;
+            Ok(serde_json::to_value(store)?)
+        }
+        "files/download" => {
+            let remote_path = body
+                .get("remotePath")
+                .or_else(|| body.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("remotePath is required"))?;
+            let (host_uuid, host, companion_port) = resolve_transfer_target(state, body, query)?;
+            let dest_dir = body
+                .get("destDir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(files::default_download_dir);
+            let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let downloaded = companion::download_transfer_file(
+                &host,
+                companion_port,
+                &identity,
+                remote_path,
+                &dest_dir,
+                Duration::from_secs(15),
+            )?;
+            let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
+            let item = store.record_receive(
+                &host_uuid,
+                &downloaded.file_name,
+                &PathBuf::from(&downloaded.local_path),
+                downloaded.size_bytes,
+            );
+            let _ = store.save(&state.paths.files_file());
+            Ok(json!({
+                "ok": true,
+                "download": downloaded,
+                "item": item,
+            }))
+        }
+        "files/upload" => {
+            let local_path_str = body
+                .get("localPath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("localPath is required"))?;
+            let local_path = PathBuf::from(local_path_str);
+            let (host_uuid, host, companion_port) = resolve_transfer_target(state, body, query)?;
+            let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
+            let item = store.enqueue_send(&host_uuid, &local_path)?;
+            store.mark_in_progress(&item.id);
+            let _ = store.save(&state.paths.files_file());
+
+            match companion::upload_transfer_file(
+                &host,
+                companion_port,
+                &identity,
+                &local_path,
+                Duration::from_secs(15),
+            ) {
+                Ok(uploaded) => {
+                    store.mark_completed(&item.id, uploaded.size_bytes);
+                    let _ = store.save(&state.paths.files_file());
+                    let updated = store
+                        .items
+                        .iter()
+                        .find(|i| i.id == item.id)
+                        .cloned()
+                        .unwrap_or(item);
+                    Ok(json!({
+                        "ok": true,
+                        "upload": uploaded,
+                        "item": updated,
+                    }))
+                }
+                Err(err) => {
+                    store.mark_failed(&item.id, err.to_string());
+                    let _ = store.save(&state.paths.files_file());
+                    Err(err)
+                }
+            }
         }
         "files/enqueue" => {
             let host_uuid = body["hostUuid"].as_str().unwrap_or("");

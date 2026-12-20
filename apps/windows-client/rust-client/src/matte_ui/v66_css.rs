@@ -254,6 +254,10 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     white-space: nowrap;
     transition: color .16s var(--v6-ease);
 }
+.v6-mainnav .v6-navbtn:focus:not(:focus-visible) {
+    outline: none !important;
+    box-shadow: none !important;
+}
 .v6-mainnav .v6-navbtn:hover {
     color: var(--v6-blue);
     background: transparent;
@@ -582,8 +586,8 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     background: linear-gradient(120deg, #102a5c 0%, #1d4696 52%, #295fd1 100%) !important;
     border: none !important;
     color: #ffffff !important;
-    padding: 24px 28px 26px !important;
-    min-height: 246px;
+    padding: 18px 24px 20px !important;
+    min-height: 184px;
     box-shadow: 0 8px 24px rgba(18, 54, 121, .16) !important;
     position: relative;
     overflow: hidden;
@@ -608,7 +612,7 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     flex-direction: column !important;
     justify-content: space-between !important;
     align-items: stretch !important;
-    gap: 18px !important;
+    gap: 10px !important;
     flex: 1;
     padding: 0 !important;
     margin: 0 !important;
@@ -726,74 +730,81 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     color: var(--v6-mute);
 }
 #piulink-demo .p-device-grid {
-    display: flex !important;
-    flex-direction: column !important;
-    gap: 0 !important;
-    background: var(--v6-paper) !important;
-    border: 1px solid var(--v6-line) !important;
-    border-radius: 18px !important;
-    box-shadow: var(--v6-shadow) !important;
-    padding: 4px 20px !important;
-}
-#piulink-demo .p-device-card {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 8px !important;
     background: transparent !important;
     border: none !important;
     border-radius: 0 !important;
     box-shadow: none !important;
-    padding: 0 !important;
+    padding: 0 2px 2px 0 !important;
+    max-height: 232px;
+    overflow-y: auto;
+    align-content: start;
+}
+#piulink-demo .p-device-card {
+    background: var(--v6-paper) !important;
+    border: 1px solid var(--v6-line) !important;
+    border-radius: 13px !important;
+    box-shadow: var(--v6-shadow) !important;
+    padding: 5px 8px 5px 10px !important;
     display: flex !important;
     align-items: center !important;
     justify-content: space-between !important;
-    gap: 12px !important;
-    min-height: 74px;
+    gap: 8px !important;
+    min-height: 52px;
+    transition: border-color .16s ease, box-shadow .16s ease, background-color .16s ease;
+}
+#piulink-demo .p-device-card:hover {
+    border-color: rgba(49, 95, 223, .32) !important;
 }
 #piulink-demo .p-device-card + .p-device-card {
     border-top: 1px solid var(--v6-line) !important;
 }
 #piulink-demo .p-device-main {
-    min-height: 64px;
-    padding: 10px 8px 10px 2px !important;
+    min-height: 40px;
+    padding: 3px 4px 3px 0 !important;
     background: transparent !important;
     border: none !important;
-    border-radius: 10px;
+    border-radius: 8px;
     flex: 1;
     min-width: 0;
     display: grid !important;
-    grid-template-columns: 38px minmax(0, 1.35fr) minmax(110px, 0.9fr);
+    grid-template-columns: 30px minmax(0, 1fr);
     align-items: center;
-    gap: 14px;
+    gap: 9px;
     text-align: left;
     color: var(--v6-text) !important;
     cursor: pointer;
 }
 #piulink-demo .p-device-main:hover {
-    background: var(--v6-hover) !important;
+    background: transparent !important;
 }
 .v6-dev-thumb {
-    width: 38px;
-    height: 30px;
-    border-radius: 8px;
+    width: 30px;
+    height: 24px;
+    border-radius: 7px;
     background: linear-gradient(135deg, #3261e7 0%, #6898ff 100%);
     color: #ffffff;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    box-shadow: 0 2px 6px rgba(49, 95, 223, .22);
+    box-shadow: 0 2px 5px rgba(49, 95, 223, .20);
     flex: none;
 }
 .v6-dev-thumb-sm {
-    width: 34px;
-    height: 26px;
-    border-radius: 7px;
+    width: 28px;
+    height: 22px;
+    border-radius: 6px;
 }
 .v6-dev-info {
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 1px;
 }
 #piulink-demo .p-device-name {
-    font-size: 14.5px;
+    font-size: 13px;
     font-weight: 620;
     color: var(--v6-text);
     white-space: nowrap;
@@ -801,47 +812,45 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     text-overflow: ellipsis;
 }
 .v6-dev-sub {
-    font-size: 12px;
+    font-size: 11px;
     color: var(--v6-mute);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
 }
 .v6-dev-status {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
+    display: none;
 }
 .v6-dev-status-top {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    font-size: 12.5px;
+    gap: 5px;
+    font-size: 11.5px;
     font-weight: 550;
     color: var(--v6-live);
 }
 .v6-dev-status-sub {
-    font-size: 12px;
+    font-size: 11px;
     color: var(--v6-mute);
 }
 .v6-dev-actions {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 3px;
     flex: none;
 }
 #piulink-demo .v6-dev-connect {
-    min-width: 58px;
-    height: 32px !important;
-    padding: 0 14px !important;
-    border-radius: 8px !important;
+    min-width: 48px;
+    height: 28px !important;
+    padding: 0 10px !important;
+    border-radius: 7px !important;
+    font-size: 12px !important;
     font-weight: 600 !important;
 }
 #piulink-demo .v6-dev-more {
-    width: 32px !important;
-    height: 32px !important;
-    border-radius: 8px !important;
+    width: 26px !important;
+    height: 26px !important;
+    border-radius: 7px !important;
     background: transparent !important;
     border: none !important;
     color: var(--v6-mute) !important;
