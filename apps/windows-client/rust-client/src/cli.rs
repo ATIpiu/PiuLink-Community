@@ -56,7 +56,8 @@ const HELP: &str = "PiuLink Client CLI for Windows
     Stream options override the saved profile for this run.
       --resolution WIDTHxHEIGHT   --fps NUMBER   --bitrate KBPS   --display-id ID
       --display-mode windowed|fullscreen|borderless
-      --auto-bitrate balanced|stable|quality";
+      --auto-bitrate balanced|stable|quality
+      --password PASSWORD   --password-stdin";
 const USAGE: &str = "Invalid command or arguments. Run piulink --help.";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_TARGET_BYTES: usize = 16 * 1024;
@@ -201,7 +202,7 @@ fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
             let current = profiles::configure(id, cancel, |saved| {
                 let settings = saved.stream_settings.clone().unwrap_or_default();
                 let display = saved.display_id.clone();
-                let (settings, display, _) = stream_options(settings, display, options)?;
+                let (settings, display, _, _, _) = stream_options(settings, display, options)?;
                 Ok((settings, display))
             })?;
             print_json(&json!({
@@ -446,8 +447,23 @@ fn play(
         .and_then(|device| device.stream_settings.clone())
         .unwrap_or_default();
     let display = saved.and_then(|device| device.display_id.clone());
-    let (settings, display, privacy) =
+    let (settings, display, privacy, cli_password, password_stdin) =
         stream_options(settings, display, options).map_err(Error::Usage)?;
+    if cli_password.is_some() && password_stdin {
+        return Err(Error::Usage(
+            "Use either --password or --password-stdin, not both.".into(),
+        ));
+    }
+    let password = if password_stdin {
+        let line = read_protected_line(io::stdin().lock(), 128)?
+            .ok_or_else(|| Error::Usage("No password provided on stdin.".into()))?;
+        if line.is_empty() {
+            return Err(Error::Usage("Password from stdin cannot be empty.".into()));
+        }
+        Some(line)
+    } else {
+        cli_password
+    };
     let route = if let Some(profile) = profile {
         devices::routes::resolve_for_stream(&profile.to_string(), cancel)?
     } else {
@@ -462,6 +478,7 @@ fn play(
     };
     let address = &route.address;
     let one_time_requested = AtomicBool::new(false);
+    let password_sent = AtomicBool::new(false);
     eprintln!("Streaming {app} from {address}. Close the window or press Ctrl+C to disconnect.");
     match stream::run(
         stream::StreamRequest {
@@ -490,7 +507,15 @@ fn play(
             },
         },
         cancel,
-        |prompt, sender| terminal_answer(prompt, sender, &one_time_requested),
+        |prompt, sender| {
+            terminal_answer(
+                prompt,
+                sender,
+                &one_time_requested,
+                password.as_ref().map(|p| p.as_str()),
+                &password_sent,
+            )
+        },
     )? {
         Reply::StreamClosed => Ok(()),
         Reply::Cancelled => Err(Error::Cancelled),
@@ -500,18 +525,41 @@ fn play(
     }
 }
 
-fn terminal_answer(prompt: Prompt, sender: mpsc::Sender<Answer>, one_time_requested: &AtomicBool) {
+fn terminal_answer(
+    prompt: Prompt,
+    sender: mpsc::Sender<Answer>,
+    one_time_requested: &AtomicBool,
+    password: Option<&str>,
+    password_sent: &AtomicBool,
+) {
+    let mut answer_password = None;
     let decision = match prompt.kind.as_str() {
         "compare" => {
             eprintln!("Verify this Host's identity in the PiuLink app before streaming from the command line.");
             "cancel"
         }
-        "authorize"
-            if prompt.status == "PasswordRequired"
-                && !one_time_requested.swap(true, Ordering::AcqRel) =>
-        {
-            eprintln!("Requesting one-time approval on the Host.");
-            "once"
+        "authorize" => {
+            if prompt.status.starts_with("PasswordRejected") {
+                eprintln!("Host rejected the provided password.");
+                "cancel"
+            } else if let Some(pwd) = password {
+                if (prompt.status == "Waiting" || prompt.status == "PasswordRequired")
+                    && !password_sent.swap(true, Ordering::AcqRel)
+                {
+                    eprintln!("Submitting password to Host.");
+                    answer_password = Some(pwd.to_owned());
+                    "password"
+                } else {
+                    "cancel"
+                }
+            } else if prompt.status == "PasswordRequired"
+                && !one_time_requested.swap(true, Ordering::AcqRel)
+            {
+                eprintln!("Requesting one-time approval on the Host.");
+                "once"
+            } else {
+                "cancel"
+            }
         }
         "clipboard" => "clipboard",
         _ => "cancel",
@@ -519,7 +567,7 @@ fn terminal_answer(prompt: Prompt, sender: mpsc::Sender<Answer>, one_time_reques
     let _ = sender.send(Answer {
         id: prompt.id,
         decision,
-        password: None,
+        password: answer_password,
         sequence: None,
         text: None,
         applied: false,
@@ -530,14 +578,22 @@ fn stream_options(
     mut settings: StreamSettings,
     mut display: Option<String>,
     options: &[&str],
-) -> Result<(StreamSettings, Option<String>, bool), String> {
+) -> Result<(StreamSettings, Option<String>, bool, Option<Zeroizing<String>>, bool), String> {
     let mut privacy = false;
-    let pairs = options.chunks_exact(2);
-    if !pairs.remainder().is_empty() {
-        return Err("Every stream option requires a value. Run piulink --help.".into());
-    }
-    for pair in pairs {
-        let (option, value) = (pair[0], pair[1]);
+    let mut password: Option<Zeroizing<String>> = None;
+    let mut password_stdin = false;
+    let mut i = 0;
+    while i < options.len() {
+        let option = options[i];
+        if option == "--password-stdin" {
+            password_stdin = true;
+            i += 1;
+            continue;
+        }
+        let Some(&value) = options.get(i + 1) else {
+            return Err("Every stream option requires a value. Run piulink --help.".into());
+        };
+        i += 2;
         match option {
             "--resolution" => settings.resolution = value.into(),
             "--fps" => settings.frames_per_second = number(value, option)?,
@@ -561,6 +617,12 @@ fn stream_options(
             "--vsync" => settings.enable_vsync = toggle(value)?,
             "--clipboard" => settings.share_clipboard = toggle(value)?,
             "--privacy" => privacy = toggle(value)?,
+            "--password" => {
+                if !(1..=128).contains(&value.encode_utf16().count()) {
+                    return Err("Password must be 1 to 128 UTF-16 code units.".into());
+                }
+                password = Some(Zeroizing::new(value.into()));
+            }
             _ => {
                 return Err(format!(
                     "Invalid stream option or value: {option}. Run piulink --help."
@@ -570,7 +632,7 @@ fn stream_options(
     }
     devices::validate_settings(&settings)?;
     settings.extras.validate()?;
-    Ok((settings, display, privacy))
+    Ok((settings, display, privacy, password, password_stdin))
 }
 
 fn toggle(value: &str) -> Result<bool, String> {
@@ -1186,7 +1248,7 @@ mod tests {
     fn options_preserve_profile_and_apply_ordered_overrides() {
         let mut saved = StreamSettings::default();
         saved.extras.gather_windows = true;
-        let (settings, display, privacy) = stream_options(
+        let (settings, display, privacy, password, password_stdin) = stream_options(
             saved,
             Some("physical".into()),
             &[
@@ -1196,6 +1258,7 @@ mod tests {
                 "stable",
                 "--privacy",
                 "on",
+                "--password-stdin",
             ],
         )
         .unwrap();
@@ -1203,6 +1266,12 @@ mod tests {
         assert!(settings.auto_bitrate && settings.extras.gather_windows && privacy);
         assert_eq!(settings.auto_bitrate_preference, "stable");
         assert_eq!(display.as_deref(), Some("physical"));
+        assert!(password.is_none());
+        assert!(password_stdin);
+        let (_, _, _, pwd, _) =
+            stream_options(StreamSettings::default(), None, &["--password", "12345678"]).unwrap();
+        assert_eq!(pwd.as_deref().map(String::as_str), Some("12345678"));
+        assert!(stream_options(StreamSettings::default(), None, &["--password", ""]).is_err());
         assert!(stream_options(StreamSettings::default(), None, &["--fps", "+30"]).is_err());
     }
 

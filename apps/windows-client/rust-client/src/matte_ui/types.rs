@@ -357,6 +357,7 @@ pub(super) enum UiEvent {
         codec_modes: Option<u32>,
         gamepad_modes: Vec<&'static str>,
         displays: Option<Vec<Display>>,
+        host_name: Option<String>,
     },
 }
 

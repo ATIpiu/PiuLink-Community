@@ -458,10 +458,24 @@ pub extern "C" fn pl_client_auto_bitrate_startup(
         (2, 2) => 20_000,
         // Unknown / public / P2P routes.
         (0, 1) => 8_000,
-        (0, 2) => 18_000,
+        (0, 2) => {
+            if pixels_per_second >= p4k {
+                40_000
+            } else if pixels_per_second >= p1440 {
+                28_000
+            } else if pixels_per_second >= p1080 {
+                20_000
+            } else {
+                14_000
+            }
+        }
         (0, _) => {
-            if pixels_per_second >= p1080 {
-                12_000
+            if pixels_per_second >= p4k {
+                28_000
+            } else if pixels_per_second >= p1440 {
+                20_000
+            } else if pixels_per_second >= p1080 {
+                14_000
             } else {
                 10_000
             }
@@ -581,7 +595,11 @@ mod tests {
         );
         assert_eq!(
             pl_client_auto_bitrate_startup(2560, 1440, 60, 0, 2, 45000),
-            18000
+            28000
+        );
+        assert_eq!(
+            pl_client_auto_bitrate_startup(2560, 1440, 60, 0, 0, 45000),
+            20000
         );
         assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 0, 45000), 15000);
         assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 1, 45000), 8000);

@@ -600,7 +600,7 @@ mod tests {
         );
         assert_eq!(
             startup_bitrate(&settings, mode, "2001:db8::2".parse().unwrap()),
-            18_000
+            20_000
         );
         settings.bitrate_kbps = 6_000;
         assert_eq!(

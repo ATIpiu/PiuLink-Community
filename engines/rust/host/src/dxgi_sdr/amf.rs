@@ -64,7 +64,10 @@ impl Default for Tuning {
             rate: "vbr_latency".to_owned(),
             coder: "auto".to_owned(),
             preanalysis: false,
-            vbaq: true,
+            // Default VBAQ off: under vbr_latency + low/moderate desktop bitrates on AMD
+            // GPUs (e.g. RX 6800 XT), VBAQ causes periodic 16x16/32x32 block pumping and
+            // flicker on static UI text. Opt in via PIULINK_CAPTURE_AMF_VBAQ=1 if desired.
+            vbaq: false,
             enforce_hrd: false,
             max_au_size: None,
         }
@@ -201,7 +204,9 @@ fn vbv_buffer_size(kbps: u32, numerator: u32, denominator: u32) -> i64 {
     let bps = i64::from(kbps) * 1000;
     let num = i64::from(numerator.max(1));
     let den = i64::from(denominator.max(1));
-    (bps.saturating_mul(den) / num).max(1)
+    let frame_budget = (bps.saturating_mul(den) / num).max(1);
+    let refresh_budget = (frame_budget.saturating_mul(4)).min((bps / 20).max(1));
+    frame_budget.max(refresh_budget)
 }
 
 const AMF_VARIANT_EMPTY: i32 = 0;
@@ -351,9 +356,10 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         unsafe {
             if !self.component.is_null() {
-                // AMFComponentVtbl: Terminate is slot 21 (after AMFPropertyStorageEx slots 13..=18, Init=19, ReInit=20).
+                // AMFComponentVtbl: AMFInterface(0..=2) + AMFPropertyStorage(3..=12) +
+                // AMFPropertyStorageEx(13..=16), so Init=17, ReInit=18, Terminate=19.
                 let term: unsafe extern "system" fn(*mut AmfObject) -> AmfResult =
-                    slot(self.component, 21);
+                    slot(self.component, 19);
                 let _ = term(self.component);
                 release(self.component);
             }
@@ -473,9 +479,10 @@ impl Encoder {
         let mut tuning = Tuning::from_env();
         encoder.configure_initial(settings, ten_bit, &tuning)?;
 
-        // AMFComponentVtbl: Init is slot 19 (AMFPropertyStorageEx has 6 methods: slots 13..=18).
+        // AMFComponentVtbl: AMFPropertyStorageEx has 4 methods (slots 13..=16),
+        // so AMFComponent::Init is slot 17.
         let init_comp: unsafe extern "system" fn(*mut AmfObject, i32, i32, i32) -> AmfResult =
-            unsafe { slot(encoder.component, 19) };
+            unsafe { slot(encoder.component, 17) };
         let mut res = unsafe {
             init_comp(
                 encoder.component,
@@ -630,8 +637,10 @@ impl Encoder {
                     if let Some(max_au) = tuning.max_au_size.filter(|&v| v >= 0) {
                         let _ = set_prop(c, &wide("HevcMaxAUSize"), AmfVariant::int64(i64::from(max_au)));
                     }
+                    // Native stream requests IDRs explicitly on startup/recovery; infinite GOP
+                    // (0) + GOPSPerIDR=0 avoids periodic blur flashes on static desktops.
                     let _ = set_prop(c, &wide("HevcGOPSize"), AmfVariant::int64(0));
-                    let _ = set_prop(c, &wide("HevcGOPSPerIDR"), AmfVariant::int64(1));
+                    let _ = set_prop(c, &wide("HevcGOPSPerIDR"), AmfVariant::int64(0));
                     let _ = set_prop(c, &wide("HevcHeaderInsertionMode"), AmfVariant::int64(2)); // IDR_ALIGNED
                     if ten_bit {
                         let _ = set_prop(c, &wide("HevcProfile"), AmfVariant::int64(AMF_HEVC_PROFILE_MAIN_10));
@@ -827,11 +836,12 @@ impl Encoder {
             force_idr_props(surface, self.codec);
         }
 
-        // AMFComponentVtbl: SubmitInput is slot 24, QueryOutput is slot 25.
+        // AMFComponentVtbl: Init=17, ReInit=18, Terminate=19, Drain=20, Flush=21,
+        // SubmitInput=22, QueryOutput=23, GetContext=24.
         let submit: unsafe extern "system" fn(*mut AmfObject, *mut AmfObject) -> AmfResult =
-            unsafe { slot(self.component, 24) };
+            unsafe { slot(self.component, 22) };
         let query: unsafe extern "system" fn(*mut AmfObject, *mut *mut AmfObject) -> AmfResult =
-            unsafe { slot(self.component, 25) };
+            unsafe { slot(self.component, 23) };
 
         let mut submitted = false;
         let mut drained_stale = false;
@@ -953,8 +963,12 @@ mod tests {
     }
 
     #[test]
-    fn vbv_buffer_size_matches_one_frame_at_target_bitrate() {
-        assert_eq!(vbv_buffer_size(60_000, 60, 1), 1_000_000);
-        assert_eq!(vbv_buffer_size(120_000, 120, 1), 1_000_000);
+    fn vbv_buffer_size_allows_headroom_without_starving_high_fps_streams() {
+        // 60 Mbps @ 60 fps: 1 frame = 1 Mb, capped at 50 ms = 3 Mb.
+        assert_eq!(vbv_buffer_size(60_000, 60, 1), 3_000_000);
+        // 120 Mbps @ 120 fps: 1 frame = 1 Mb, 4 frames = 4 Mb (<= 50 ms = 6 Mb).
+        assert_eq!(vbv_buffer_size(120_000, 120, 1), 4_000_000);
+        // 8 Mbps @ 160 fps: 1 frame = 50 kb, 4 frames = 200 kb (<= 50 ms = 400 kb).
+        assert_eq!(vbv_buffer_size(8_000, 160, 1), 200_000);
     }
 }

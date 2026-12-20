@@ -125,6 +125,60 @@ pub(crate) fn save_default_stream_settings(settings: &StreamSettings) -> Result<
     fs::write(&path, body).map_err(|e| format!("无法保存默认串流设置：{e}"))
 }
 
+pub(crate) fn profile_has_saved_settings(profile_id: Uuid) -> bool {
+    let Ok(repo) = Repository::local() else {
+        return false;
+    };
+    let Ok(profiles) = repo.load() else {
+        return false;
+    };
+    profiles
+        .iter()
+        .find(|p| p.id() == Some(profile_id))
+        .and_then(|p| p.device().ok())
+        .is_some_and(|d| d.stream_settings.is_some())
+}
+
+pub(crate) fn persist_live_stream_mode(
+    profile_id: Uuid,
+    width: u32,
+    height: u32,
+    fps: Option<u16>,
+    display_id: Option<&str>,
+) {
+    if !(640..=7680).contains(&width) || !(360..=4320).contains(&height) {
+        return;
+    }
+    let Ok(repo) = Repository::local() else {
+        return;
+    };
+    let cancel = AtomicBool::new(false);
+    let _ = repo.mutate(&cancel, |profiles| {
+        let Some(profile) = profiles
+            .iter_mut()
+            .find(|profile| profile.id() == Some(profile_id))
+        else {
+            return Ok(());
+        };
+        let mut settings = profile
+            .device()
+            .ok()
+            .and_then(|d| d.stream_settings)
+            .unwrap_or_else(load_default_stream_settings);
+        settings.resolution = format!("{width}x{height}");
+        if let Some(fps) = fps.filter(|fps| (15..=240).contains(fps)) {
+            settings.frames_per_second = fps;
+        }
+        if validate_settings(&settings).is_ok() {
+            profile.configure(&settings);
+        }
+        if let Some(disp) = display_id.filter(|d| !d.trim().is_empty() && !d.starts_with('-')) {
+            profile.set_display(Some(disp.to_owned()));
+        }
+        Ok(())
+    });
+}
+
 fn parse_valid_custom_port(text: &str) -> Option<u16> {
     let port = text.trim().parse::<u16>().ok()?;
     (MIN_CUSTOM_PORT..=MAX_CUSTOM_PORT).contains(&port).then_some(port)
@@ -751,17 +805,19 @@ pub(crate) fn validate_name(name: &str) -> Result<&str, String> {
 }
 
 pub(crate) fn validate_settings(settings: &StreamSettings) -> Result<(), String> {
-    let valid_dimension = |value: &str| {
-        matches!(value.parse::<u32>(), Ok(100..=99_999))
-            && value.bytes().all(|b| b.is_ascii_digit())
+    let valid_dimension = |value: &str, min: u32, max: u32| {
+        value.bytes().all(|b| b.is_ascii_digit())
             && !value.starts_with('0')
+            && matches!(value.parse::<u32>(), Ok(v) if (min..=max).contains(&v) && v % 2 == 0)
     };
     if !settings
         .resolution
         .split_once('x')
-        .is_some_and(|(width, height)| valid_dimension(width) && valid_dimension(height))
+        .is_some_and(|(width, height)| {
+            valid_dimension(width, 320, 8192) && valid_dimension(height, 240, 8192)
+        })
     {
-        return Err("分辨率请使用 WIDTHxHEIGHT 格式，例如 1920x1080。".into());
+        return Err("分辨率请使用偶数 WIDTHxHEIGHT 格式（宽 320–8192，高 240–8192），例如 1920x1080。".into());
     }
     if !(10..=480).contains(&settings.frames_per_second)
         || !(500..=500_000).contains(&settings.bitrate_kbps)

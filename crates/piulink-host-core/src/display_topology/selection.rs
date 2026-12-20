@@ -13,8 +13,11 @@ use anyhow::{bail, Context, Result};
 pub fn validate_selection_request(req: &DisplaySelectionRequest) -> Result<()> {
     match (req.width, req.height) {
         (Some(w), Some(h)) => {
-            if !(320..=16384).contains(&w) || !(320..=16384).contains(&h) {
+            if !(320..=8192).contains(&w) || !(240..=8192).contains(&h) {
                 bail!("Invalid display dimensions: {w}x{h}");
+            }
+            if w % 2 != 0 || h % 2 != 0 {
+                bail!("Invalid display dimensions (must be even): {w}x{h}");
             }
         }
         (Some(_), None) | (None, Some(_)) => {

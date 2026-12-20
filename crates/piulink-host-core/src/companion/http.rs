@@ -9,7 +9,7 @@ use super::inventory::{build_inventory_with_context, utc_rfc3339_plus_secs};
 use super::types::*;
 use crate::display_topology::{
     apply_display_selection, ensure_physical_display_not_undersized,
-    has_available_mttvdd_target, validate_selection_request,
+    has_available_mttvdd_target, has_known_physical_display, validate_selection_request,
     DisplaySelectionRequest, MANAGED_VIRTUAL_DISPLAY_ID,
 };
 use serde::Deserialize;
@@ -205,6 +205,7 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
             if !exclusive
                 && device_id_trimmed
                     .is_some_and(|id| id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID))
+                && has_known_physical_display()
             {
                 return write_json_response(
                     reader.into_inner(),
@@ -353,8 +354,11 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                             }),
                         );
                     }
-                    // MttVDD reads the mode table during PnP arrival.
+                    // MttVDD reads the mode table during PnP arrival, so write any custom mode first.
                     let _ = crate::virtual_devices::ensure_vdd_curated_settings();
+                    if let (Some(w), Some(h)) = (req.width, req.height) {
+                        let _ = crate::virtual_devices::ensure_vdd_custom_mode(w, h, req.refresh_rate);
+                    }
                     let _ = crate::stream_admin::virtual_display_enable(host_fp, &request_id, fp);
                     if !has_available_mttvdd_target() {
                         for _ in 0..30 {
@@ -569,25 +573,41 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     }
                     // Only restore desktop when no unexpired companion lease remains AND
                     // stream admin explicitly confirms idle (never treat admin poll errors as idle).
-                    let confirmed_idle = !has_active_lease
-                        && matches!(ctx.get_stream_state(), Ok(s) if !s.is_busy());
-                    if confirmed_idle {
-                        if let Some(_display_guard) = ctx.try_lock_session_displays() {
-                            if !ctx.has_active_lease() {
-                                *ctx.selected_display_id
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) = None;
-                                *ctx.exclusive_display
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) = false;
-                                *ctx.virtual_extension_active
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) = false;
-                                if let Some(r) = ctx.recovery.as_ref() {
-                                    let _ = r.repair_desktop();
+                    // Run off the HTTP handler thread so slow SetDisplayConfig / VDD teardown
+                    // never causes client lease-release timeouts or blocks the next display switch.
+                    if !has_active_lease {
+                        let ctx_bg = ctx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("piulink-lease-repair".to_string())
+                            .spawn(move || {
+                                if ctx_bg.has_active_lease() {
+                                    return;
                                 }
-                            }
-                        }
+                                let confirmed_idle =
+                                    matches!(ctx_bg.get_stream_state(), Ok(s) if !s.is_busy());
+                                if !confirmed_idle {
+                                    return;
+                                }
+                                if let Some(_display_guard) = ctx_bg.try_lock_session_displays() {
+                                    if !ctx_bg.has_active_lease() {
+                                        *ctx_bg
+                                            .selected_display_id
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = None;
+                                        *ctx_bg
+                                            .exclusive_display
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = false;
+                                        *ctx_bg
+                                            .virtual_extension_active
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = false;
+                                        if let Some(r) = ctx_bg.recovery.as_ref() {
+                                            let _ = r.repair_desktop();
+                                        }
+                                    }
+                                }
+                            });
                     }
                     true
                 }

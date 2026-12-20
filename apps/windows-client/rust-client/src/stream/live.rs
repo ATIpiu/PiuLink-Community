@@ -18,6 +18,7 @@ const LIMIT: usize = 128 * 1024;
 
 pub(super) struct Coordinator<'a> {
     lease: &'a Lease<'a>,
+    profile_id: Option<Uuid>,
     initial_attempted: bool,
     next: i32,
     entries: BTreeMap<i32, Entry>,
@@ -64,9 +65,10 @@ struct Capture<'a> {
 }
 
 impl<'a> Coordinator<'a> {
-    pub fn new(lease: &'a Lease<'a>) -> Self {
+    pub fn new(lease: &'a Lease<'a>, profile_id: Option<Uuid>) -> Self {
         Self {
             lease,
+            profile_id,
             initial_attempted: false,
             next: FIRST_TOKEN,
             entries: BTreeMap::new(),
@@ -245,6 +247,17 @@ impl<'a> Coordinator<'a> {
                     }) {
                         return Err("主机没有确认切换到所选显示器。".into());
                     }
+                    if let Some(profile_id) = self.profile_id {
+                        if let Some(enc) = change.encoded_video.filter(|m| m.encoded()) {
+                            crate::devices::persist_live_stream_mode(
+                                profile_id,
+                                enc.width,
+                                enc.height,
+                                Some(enc.fps),
+                                Some(id),
+                            );
+                        }
+                    }
                     return Ok(change
                         .encoded_video
                         .filter(|mode| mode.encoded())
@@ -256,7 +269,16 @@ impl<'a> Coordinator<'a> {
                         return Err(invalid());
                     }
                     if desktop.current == *mode && same_size(encoded, *mode) {
-                        return Ok(Some(encoded.fps));
+                        if let Some(profile_id) = self.profile_id {
+                        crate::devices::persist_live_stream_mode(
+                            profile_id,
+                            mode.width,
+                            mode.height,
+                            encoded.encoded().then_some(encoded.fps),
+                            None,
+                        );
+                    }
+                    return Ok(Some(encoded.fps));
                     }
                     let action = if state.capture_desktop.is_some() {
                         "resize-display-stream"
@@ -271,6 +293,15 @@ impl<'a> Coordinator<'a> {
                         || !same_size(encoded, *mode)
                     {
                         return Err("主机没有确认桌面与串流均已应用所选分辨率。".into());
+                    }
+                    if let Some(profile_id) = self.profile_id {
+                        crate::devices::persist_live_stream_mode(
+                            profile_id,
+                            mode.width,
+                            mode.height,
+                            encoded.encoded().then_some(encoded.fps),
+                            None,
+                        );
                     }
                     return Ok(Some(encoded.fps));
                 }
@@ -296,6 +327,15 @@ impl<'a> Coordinator<'a> {
         )?;
         if after.encoded_video != Some(target) {
             return Err("主机未确认串流分辨率与帧率。".into());
+        }
+        if let Some(profile_id) = self.profile_id {
+            crate::devices::persist_live_stream_mode(
+                profile_id,
+                target.width,
+                target.height,
+                Some(target.fps),
+                None,
+            );
         }
         Ok(Some(target.fps))
     }

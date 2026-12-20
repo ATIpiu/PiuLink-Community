@@ -375,7 +375,12 @@ fn run_stream(
     let inventory = Inventory::read(host, port, Instant::now() + Duration::from_secs(15), cancel)
         .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.control", format!("inventory: {err}")))?;
     let mut mode = mode;
-    if request.settings.resolution == "1920x1080" && request.settings.frames_per_second == 60 {
+    let needs_host_primary = request
+        .unlock_profile
+        .is_some_and(|id| !crate::devices::profile_has_saved_settings(id));
+    if needs_host_primary
+        || (request.settings.resolution == "1920x1080" && request.settings.frames_per_second == 60)
+    {
         if let Some(target) = inventory
             .displays
             .iter()
@@ -390,6 +395,17 @@ fn run_stream(
                         let rounded = rr.round() as u32;
                         if (30..=240).contains(&rounded) {
                             mode.fps = rounded as u16;
+                        }
+                    }
+                    if needs_host_primary {
+                        if let Some(profile_id) = request.unlock_profile {
+                            crate::devices::persist_live_stream_mode(
+                                profile_id,
+                                mode.width,
+                                mode.height,
+                                Some(mode.fps),
+                                Some(&target.device_id),
+                            );
                         }
                     }
                 }
@@ -515,7 +531,18 @@ fn playback(
         let stop = &stopped;
         let clipboard_thread = (settings.share_clipboard && !lease.id.is_empty())
             .then(|| scope.spawn(|| clipboard::sync(lease, prompts, stop)));
-        let control_thread = scope.spawn(move || control(pipe, lease, live, settings, foundation.as_ref(), stop));
+        let profile_id = request.unlock_profile;
+        let control_thread = scope.spawn(move || {
+            control(
+                pipe,
+                lease,
+                live,
+                settings,
+                profile_id,
+                foundation.as_ref(),
+                stop,
+            )
+        });
         if let Ok(host_id) = Uuid::parse_str(lease.host.host_id()) {
             (request.on_frame)(application.clone(), host_id);
         }
@@ -578,6 +605,7 @@ fn control(
     lease: &Lease<'_>,
     live: bool,
     settings: &StreamSettings,
+    profile_id: Option<Uuid>,
     foundation: Option<&microphone::foundation::Session>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
@@ -585,7 +613,7 @@ fn control(
         &json!({ "protocolVersion": 1, "command": "setContentAdaptive", "value": u8::from(settings.extras.content_adaptive) }),
         cancel,
     )?;
-    let mut coordinator = live.then(|| live::Coordinator::new(lease));
+    let mut coordinator = live.then(|| live::Coordinator::new(lease, profile_id));
     let stop_probing = AtomicBool::new(false);
     let demand_confirmed = AtomicBool::new(false);
     thread::scope(|scope| {

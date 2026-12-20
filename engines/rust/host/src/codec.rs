@@ -226,7 +226,7 @@ impl Backend {
                 let quality = amf.quality.unwrap_or("balanced");
                 let enforce_hrd = if amf.enforce_hrd.unwrap_or(false) { "true" } else { "false" };
                 let preencode = if amf.preanalysis.unwrap_or(false) { "true" } else { "false" };
-                let vbaq = if amf.vbaq.unwrap_or(true) { "true" } else { "false" };
+                let vbaq = if amf.vbaq.unwrap_or(false) { "true" } else { "false" };
                 let bufsize = format!("{}k", (kbps / fps.max(1)).max(1));
                 command.args([
                     "-usage",
@@ -1016,7 +1016,7 @@ mod option_tests {
             ("-coder", "cabac"),
             ("-profile:v", "high"),
             ("-latency", "1"),
-            ("-vbaq", "true"),
+            ("-vbaq", "false"),
             ("-preencode", "false"),
             ("-frame_skipping", "0"),
             ("-filler_data", "false"),
@@ -1032,7 +1032,7 @@ mod option_tests {
         assert!(has(&amf_hevc, "-gops_per_idr", "1"));
         assert!(has(&amf_hevc, "-header_insertion_mode", "idr"));
         assert!(has(&amf_hevc, "-level", "5.1"));
-        assert!(has(&amf_hevc, "-vbaq", "true"));
+        assert!(has(&amf_hevc, "-vbaq", "false"));
         assert!(has(&amf_hevc, "-async_depth", "1"));
         let amf_av1 = args(Backend::AmdVce, Codec::Av1);
         assert!(has(&amf_av1, "-latency", "lowest_latency"));
@@ -1064,7 +1064,7 @@ mod option_tests {
         assert!(has(&h264_args, "-usage", "ultralowlatency"));
         assert!(has(&h264_args, "-rc", "vbr_latency"));
         assert!(has(&h264_args, "-quality", "balanced"));
-        assert!(has(&h264_args, "-vbaq", "true"));
+        assert!(has(&h264_args, "-vbaq", "false"));
         assert!(has(&h264_args, "-profile:v", "high"));
         assert!(has(&h264_args, "-bufsize", "1000k"));
 

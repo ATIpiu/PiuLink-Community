@@ -15,7 +15,7 @@ const STATE_LIMIT: usize = 128 * 1024;
 const ERROR_LIMIT: usize = 4096;
 const CONTENT: &[(&str, &str)] = &[("Content-Type", "application/json; charset=utf-8")];
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Mode {
     pub width: u32,
     pub height: u32,
@@ -24,16 +24,16 @@ pub(super) struct Mode {
 
 impl Mode {
     pub fn parse(settings: &StreamSettings) -> Result<Self, String> {
-        let invalid = || "分辨率请使用 WIDTHxHEIGHT 格式，例如 1920x1080。".to_owned();
+        let invalid = || "分辨率请使用偶数 WIDTHxHEIGHT 格式（宽 320–8192，高 240–8192），例如 1920x1080。".to_owned();
         let (width, height) = settings.resolution.split_once('x').ok_or_else(invalid)?;
-        let dimension = |value: &str| {
+        let dimension = |value: &str, min: u32, max: u32| {
             if value.starts_with('0') || !value.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(invalid());
             }
             value
                 .parse::<u32>()
                 .ok()
-                .filter(|value| (100..=99999).contains(value))
+                .filter(|value| (min..=max).contains(value) && value % 2 == 0)
                 .ok_or_else(invalid)
         };
         if !(10..=480).contains(&settings.frames_per_second)
@@ -42,8 +42,8 @@ impl Mode {
             return Err("帧率须为 10–480，码率须为 500–500000 Kbps。".into());
         }
         Ok(Self {
-            width: dimension(width)?,
-            height: dimension(height)?,
+            width: dimension(width, 320, 8192)?,
+            height: dimension(height, 240, 8192)?,
             fps: settings.frames_per_second,
         })
     }
@@ -273,17 +273,19 @@ impl Inventory {
                 .is_some_and(|modes| modes.contains(&mode))
         };
         if privacy {
-            let mut displays = self
+            let displays: Vec<&Display> = self
                 .displays
                 .iter()
                 .filter(|display| display.exclusive_virtual())
-                .peekable();
-            if displays.peek().is_none() {
+                .collect();
+            if displays.is_empty() {
                 return Err("无法启用隐私屏。请先在对方电脑的屏幕设置中启用虚拟显示器。".into());
             }
-            return displays
+            return Ok(displays
+                .iter()
+                .copied()
                 .find(|display| supports(display))
-                .ok_or_else(|| "虚拟屏不支持当前分辨率或帧率，请在画面设置中调整后重试。".into());
+                .unwrap_or(displays[0]));
         }
         let display = match id.filter(|value| !value.is_empty()) {
             Some(id) => self
@@ -298,9 +300,6 @@ impl Inventory {
                 .or_else(|| self.displays.iter().find(|display| !display.is_virtual))
                 .unwrap_or(&self.displays[0]),
         };
-        if display.exclusive_virtual() && !supports(display) {
-            return Err("该虚拟屏幕不支持当前分辨率或帧率，请从 Host 提供的选项中选择。".into());
-        }
         Ok(display)
     }
 }
@@ -308,6 +307,38 @@ impl Inventory {
 impl Display {
     fn exclusive_virtual(&self) -> bool {
         self.is_virtual && self.supports_exclusive_capture.unwrap_or(true)
+    }
+
+    fn resolve_virtual_mode(&self, requested: Mode) -> Option<Mode> {
+        let Some(modes) = self.modes.as_ref().filter(|m| !m.is_empty()) else {
+            return Some(requested);
+        };
+        if modes.contains(&requested) {
+            return Some(requested);
+        }
+        let target_area = (requested.width as i128) * (requested.height as i128);
+        let target_aspect = (requested.width as f64) / (requested.height.max(1) as f64);
+        modes.iter().copied().min_by_key(|m| {
+            let exact_res = if m.width == requested.width && m.height == requested.height {
+                0u8
+            } else {
+                1u8
+            };
+            let aspect = (m.width as f64) / (m.height.max(1) as f64);
+            let aspect_diff_milli = ((aspect - target_aspect).abs() * 1000.0).round() as i64;
+            let area = (m.width as i128) * (m.height as i128);
+            let undersized = if area < target_area { 1u8 } else { 0u8 };
+            let area_diff = (area - target_area).unsigned_abs();
+            let fps_diff = (m.fps as i64 - requested.fps as i64).unsigned_abs();
+            (
+                exact_res,
+                aspect_diff_milli / 50,
+                undersized,
+                area_diff,
+                fps_diff,
+                std::cmp::Reverse(m.fps),
+            )
+        })
     }
 
     fn cli_json(&self) -> Value {
@@ -435,7 +466,11 @@ impl<'a> Lease<'a> {
                 device_id: &lease.display_id,
                 exclusive: lease.exclusive,
                 request_id: &lease.id,
-                virtual_mode: lease.exclusive.then_some(mode),
+                virtual_mode: if lease.exclusive {
+                    display.resolve_virtual_mode(mode)
+                } else {
+                    None
+                },
                 access_permit: permit,
                 gather_windows: gather.then_some(true),
                 scale_percent: (settings.extras.display_scale_percent != 0)
@@ -676,5 +711,77 @@ mod cli_tests {
         let err2 = check_response(&generic).unwrap_err();
         assert!(err2.contains("engine_restarting"));
         assert!(err2.contains("starting"));
+    }
+
+    #[test]
+    fn virtual_only_host_falls_back_instead_of_rejecting_default_mode() {
+        let inventory = Inventory::parse(
+            br#"{
+                "exclusiveDisplay": false,
+                "supportsSessionDisplays": true,
+                "displays": [{
+                    "captureIndex": 0,
+                    "deviceId": "2be77985-808d-4ab4-8d1a-4428aa45642c",
+                    "name": "Super Screen",
+                    "isPrimary": true,
+                    "isVirtual": true,
+                    "supportsExclusiveCapture": true,
+                    "width": 2560,
+                    "height": 1440,
+                    "modes": [
+                        {"width":1920,"height":1080,"fps":60},
+                        {"width":1920,"height":1080,"fps":165},
+                        {"width":2560,"height":1440,"fps":60},
+                        {"width":2800,"height":1260,"fps":60}
+                    ]
+                }],
+                "virtualResolutions": [{"width":1280,"height":720},{"width":1920,"height":1080}],
+                "virtualRefreshRates": [60,120,144]
+            }"#,
+        )
+        .unwrap();
+
+        let requested = Mode {
+            width: 1280,
+            height: 720,
+            fps: 60,
+        };
+        let picked = inventory.select(None, requested, false).expect("must not reject");
+        assert_eq!(
+            picked.resolve_virtual_mode(requested),
+            Some(Mode {
+                width: 1920,
+                height: 1080,
+                fps: 60
+            })
+        );
+        let picked_privacy = inventory
+            .select(None, requested, true)
+            .expect("privacy mode must also fall back");
+        assert_eq!(picked_privacy.device_id, "2be77985-808d-4ab4-8d1a-4428aa45642c");
+        assert_eq!(
+            picked.resolve_virtual_mode(Mode {
+                width: 2400,
+                height: 1080,
+                fps: 60
+            }),
+            Some(Mode {
+                width: 2800,
+                height: 1260,
+                fps: 60
+            })
+        );
+        assert_eq!(
+            picked.resolve_virtual_mode(Mode {
+                width: 1920,
+                height: 1080,
+                fps: 144
+            }),
+            Some(Mode {
+                width: 1920,
+                height: 1080,
+                fps: 165
+            })
+        );
     }
 }

@@ -736,3 +736,39 @@ fn window_placement_record_deserializes_legacy_json_without_extended_fields() {
     assert_eq!(rec.monitor_device_path, None);
     assert_eq!(rec.dpi, 0);
 }
+
+#[test]
+fn select_closest_virtual_fallback_mode_handles_unlisted_resolutions() {
+    let pc2025_vdd_modes = vec![
+        (1920, 1080, 60),
+        (1920, 1080, 120),
+        (1920, 1080, 165),
+        (2560, 1440, 60),
+        (2560, 1440, 100),
+        (2800, 1260, 60),
+        (3168, 1440, 60),
+        (3200, 1440, 60),
+        (3840, 2160, 60),
+    ];
+
+    // Exact resolution with unsupported fps -> nearest fps (higher preferred on near tie).
+    assert_eq!(
+        selection::select_closest_virtual_fallback_mode(&pc2025_vdd_modes, 1920, 1080, Some(144)),
+        Some((1920, 1080, 165))
+    );
+    // Missing 16:9 resolution (720p) -> closest 16:9 >= requested area (1080p@60).
+    assert_eq!(
+        selection::select_closest_virtual_fallback_mode(&pc2025_vdd_modes, 1280, 720, Some(60)),
+        Some((1920, 1080, 60))
+    );
+    // Phone ultrawide resolution (2400x1080, ~2.22 aspect) -> matches 2800x1260 (~2.22 aspect).
+    assert_eq!(
+        selection::select_closest_virtual_fallback_mode(&pc2025_vdd_modes, 2400, 1080, Some(60)),
+        Some((2800, 1260, 60))
+    );
+    // Empty modes -> None.
+    assert_eq!(
+        selection::select_closest_virtual_fallback_mode(&[], 1920, 1080, Some(60)),
+        None
+    );
+}
