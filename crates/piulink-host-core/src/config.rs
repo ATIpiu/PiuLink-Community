@@ -96,8 +96,8 @@ impl HostConfig {
         Self { root_dir }
     }
 
-    pub fn sunshine_conf_path(&self) -> PathBuf {
-        self.root_dir.join("sunshine.conf")
+    pub fn host_conf_path(&self) -> PathBuf {
+        self.root_dir.join("host.conf")
     }
 
     pub fn preferences_path(&self) -> PathBuf {
@@ -109,7 +109,7 @@ impl HostConfig {
     }
 
     pub fn get_configured_http_port(&self) -> u16 {
-        let path = self.sunshine_conf_path();
+        let path = self.host_conf_path();
         let Ok(content) = fs::read_to_string(&path) else {
             return DEFAULT_HTTP_PORT;
         };
@@ -139,7 +139,7 @@ impl HostConfig {
                 bail!("Port must be between {MIN_PORT} and {MAX_PORT}.");
             }
         }
-        let path = self.sunshine_conf_path();
+        let path = self.host_conf_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -313,7 +313,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let cfg = HostConfig::new(dir.clone());
         fs::write(
-            cfg.sunshine_conf_path(),
+            cfg.host_conf_path(),
             "port = 49000\n# comment\nport = 49123\nport = 99\n",
         )
         .unwrap();

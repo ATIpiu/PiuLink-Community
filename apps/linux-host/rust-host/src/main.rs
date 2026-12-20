@@ -23,11 +23,11 @@ use piulink_linux_host::invite::{
 };
 use piulink_linux_host::microphone::MicrophoneManager;
 use piulink_linux_host::ssh_approval::SshApprovalManager;
-use piulink_linux_host::sunshine_control::{
+use piulink_linux_host::host_control::{
     ensure_default_apps_file, find_binary_in_path, load_or_default_apps, read_session_mode,
     render_systemd_user_unit, resolve_stream_host_binary, validate_gamepad_mode,
     validate_headless_size, validate_on_off, write_session_mode, LifecycleAction,
-    SunshineController, SYSTEMD_USER_UNIT,
+    HostController, SYSTEMD_USER_UNIT,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -588,7 +588,7 @@ fn run() -> Result<()> {
     };
     let mut store = HostStateStore::open(paths.clone())?;
     let companion_port = opts.companion_port.unwrap_or(store.data().companion_port);
-    let sunshine = SunshineController::new(
+    let sunshine = HostController::new(
         paths.sunshine_conf_file(),
         paths.data_dir.join("engine-auth"),
     );
@@ -732,7 +732,7 @@ fn run() -> Result<()> {
                 },
                 "allowPublicDirect": store.data().allow_public_direct,
                 "inviteEnabled": InviteManager::status(&store).enabled,
-                "systemdRestartPlan": SunshineController::plan_systemd_action(LifecycleAction::Restart),
+                "systemdRestartPlan": HostController::plan_systemd_action(LifecycleAction::Restart),
                 "dataDirectory": paths.data_dir,
             });
             print_value(&report)?;

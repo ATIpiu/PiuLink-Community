@@ -10,7 +10,7 @@ use piulink_linux_host::host_state::{
 use piulink_linux_host::invite::{normalize_service_url, InviteManager, OFFICIAL_INVITE_SERVICE};
 use piulink_linux_host::microphone::{parse_pactl_short_sources, MicrophoneManager};
 use piulink_linux_host::ssh_approval::{compute_openssh_fingerprint, SshApprovalManager};
-use piulink_linux_host::sunshine_control::{LifecycleAction, SunshineConfig, SunshineController};
+use piulink_linux_host::host_control::{LifecycleAction, HostEngineConfig, HostController};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -258,11 +258,11 @@ fn ssh_approval_and_authorized_keys_crud() {
 #[test]
 fn sunshine_conf_port_persistence_and_lifecycle_planner() {
     let root = temp_root("sunshine");
-    let conf_path = root.join("sunshine.conf");
+    let conf_path = root.join("host.conf");
     let auth_path = root.join("engine-auth");
 
     std::fs::write(&conf_path, "# comment\nencoder = vaapi\nport = 48989\n").unwrap();
-    let ctrl = SunshineController::new(conf_path.clone(), auth_path);
+    let ctrl = HostController::new(conf_path.clone(), auth_path);
     let cfg = ctrl.read_config().unwrap();
     assert_eq!(cfg.get("encoder"), Some("vaapi"));
     assert_eq!(cfg.configured_port(), 48989);
@@ -270,7 +270,7 @@ fn sunshine_conf_port_persistence_and_lifecycle_planner() {
     let updated = ctrl.persist_port(Some(49200)).unwrap();
     assert_eq!(updated, 49200);
 
-    let reloaded = SunshineConfig::load(&conf_path).unwrap();
+    let reloaded = HostEngineConfig::load(&conf_path).unwrap();
     assert_eq!(reloaded.configured_port(), 49200);
     assert_eq!(reloaded.get("encoder"), Some("vaapi"));
 
@@ -280,7 +280,7 @@ fn sunshine_conf_port_persistence_and_lifecycle_planner() {
         ("piulink".to_string(), "secret123".to_string())
     );
 
-    let restart = SunshineController::plan_systemd_action(LifecycleAction::Restart);
+    let restart = HostController::plan_systemd_action(LifecycleAction::Restart);
     assert_eq!(restart.program, "systemctl");
     assert_eq!(restart.args, vec!["--user", "restart", "piulink-host.service"]);
 
@@ -328,17 +328,17 @@ fn sanitization_and_ssh_dedup_and_comment_preservation() {
     assert!(mic.set_devices("bad sink=name", "good_src").is_err());
     assert!(mic.set_devices("-leading-dash", "good_src").is_err());
 
-    // SunshineConfig preserves comments & rejects newline injection
-    let conf_path = root.join("sunshine.conf");
+    // HostEngineConfig preserves comments & rejects newline injection
+    let conf_path = root.join("host.conf");
     std::fs::write(&conf_path, "# keep this comment\nencoder = vaapi\nport = 48989\n").unwrap();
-    let ctrl = SunshineController::new(conf_path.clone(), root.join("engine-auth"));
+    let ctrl = HostController::new(conf_path.clone(), root.join("engine-auth"));
     ctrl.persist_port(Some(49300)).unwrap();
     let rendered = std::fs::read_to_string(&conf_path).unwrap();
     assert!(rendered.contains("# keep this comment"));
     assert!(rendered.contains("port = 49300"));
     assert!(ctrl.write_engine_auth("user\ninjected", "pass").is_err());
 
-    let mut cfg = SunshineConfig::default();
+    let mut cfg = HostEngineConfig::default();
     assert!(cfg.set("key", "val\ninjected").is_err());
 
     // gdbus parser rejects false positives

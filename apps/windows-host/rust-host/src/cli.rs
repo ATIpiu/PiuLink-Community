@@ -48,7 +48,7 @@ fn print_port_table(config: &HostConfig) {
     println!(
         "Base HTTP port: {} (config: {})",
         ports.http,
-        config.sunshine_conf_path().display()
+        config.host_conf_path().display()
     );
     println!("  TCP {:<5}  HTTPS pairing & control", ports.https);
     println!("  TCP {:<5}  HTTP discovery (/serverinfo)", ports.http);

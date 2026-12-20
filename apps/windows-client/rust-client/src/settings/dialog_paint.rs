@@ -582,7 +582,7 @@ ping_timeout = 15000
             "piulink-engine-conf-test-{}",
             uuid::Uuid::new_v4()
         ));
-        let conf_path = dir.join("sunshine.conf");
+        let conf_path = dir.join("host.conf");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&conf_path, existing).unwrap();
 

@@ -163,7 +163,7 @@ impl XdgPaths {
     }
 
     pub fn sunshine_conf_file(&self) -> PathBuf {
-        self.sunshine_dir.join("sunshine.conf")
+        self.sunshine_dir.join("host.conf")
     }
 
     pub fn display_journal_file(&self) -> PathBuf {

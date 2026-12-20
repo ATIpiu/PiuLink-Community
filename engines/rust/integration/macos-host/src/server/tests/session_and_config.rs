@@ -483,7 +483,7 @@ fn managed_ports_follow_profile_without_moving_companion_or_file_transfer() {
     };
     let ports = |options: Options| (options.port, options.companion_port, options.file_port);
     assert_eq!(ports(parse(&[])), (48989, 48011, Some(48012)));
-    fs::write(profile.path().join("sunshine.conf"),
+    fs::write(profile.path().join("host.conf"),
         "\u{feff}# port = 45600\nPORT = 48011\nport = 49989\n").unwrap();
     assert_eq!(ports(parse(&[])), (49989, 48011, Some(48012)));
     assert_eq!(ports(parse(&["--port", "47989", "--managed-ports"])), (47989, 48011, Some(48012)));

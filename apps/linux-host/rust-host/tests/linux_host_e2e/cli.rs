@@ -1,7 +1,7 @@
 use crate::common::temp_root;
 use piulink_client_app::CompanionInventory;
 use piulink_linux_host::invite::OFFICIAL_INVITE_SERVICE;
-use piulink_linux_host::sunshine_control::SunshineController;
+use piulink_linux_host::host_control::HostController;
 
 #[test]
 fn cli_binary_e2e_status_doctor_displays_port_invite_repair_ssh() {
@@ -168,12 +168,12 @@ fn cli_integrated_suite_commands_and_invite_service_policy() {
     assert!(!run_cli(&["microphone", "maybe"]).status.success());
 
     // 5. Credential storage never leaks via CLI args & retains existing engine-auth
-    let ctrl = SunshineController::new(root.join("config/sunshine/sunshine.conf"), root.join("engine-auth"));
+    let ctrl = HostController::new(root.join("config/sunshine/host.conf"), root.join("engine-auth"));
     ctrl.write_engine_auth("piulink", "retained-test-credential").unwrap();
     let (u, p) = ctrl.read_engine_auth().unwrap();
     assert_eq!(u, "piulink");
     assert_eq!(p, "retained-test-credential");
-    let plan = SunshineController::plan_stream_host_launch(
+    let plan = HostController::plan_stream_host_launch(
         "piulink-stream-host",
         &root.join("config/sunshine"),
         48989,

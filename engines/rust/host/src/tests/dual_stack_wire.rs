@@ -115,7 +115,7 @@ fn paired_and_unpaired_https_over_both_families() {
         certificate(&openssl, path, name, host);
     }
     fs::write(
-        path.join("sunshine.conf"),
+        path.join("host.conf"),
         "address_family=both\nencoder=software\n",
     )
     .unwrap();

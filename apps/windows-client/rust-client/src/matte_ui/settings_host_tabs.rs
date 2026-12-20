@@ -681,7 +681,7 @@ pub(super) fn render_host_network_tab(mut state: Signal<MatteUiState>) -> Elemen
                                         st.host_engine_cfg.clone()
                                     };
                                     match settings::save_host_engine_config(&cfg) {
-                                        Ok(()) => announce(state, "引擎传输调优已保存至 sunshine.conf"),
+                                        Ok(()) => announce(state, "引擎传输调优已保存至 host.conf"),
                                         Err(err) => {
                                             state.write().host_engine_error = err.clone();
                                             announce(state, format!("保存失败：{err}"));

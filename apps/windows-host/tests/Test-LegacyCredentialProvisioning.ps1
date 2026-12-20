@@ -9,7 +9,7 @@ $fixture = Join-Path ([IO.Path]::GetTempPath()) ("PiuLink credential test " + [G
 $configDir = Join-Path $fixture 'config'
 [void][IO.Directory]::CreateDirectory($configDir)
 try {
-    $config = Join-Path $configDir 'sunshine.conf'
+    $config = Join-Path $configDir 'host.conf'
     $pairedState = Join-Path $configDir 'sunshine_state.json'
     $originalState = '{"root":{"pairedDevices":[{"name":"fixture"}]}}'
     [IO.File]::WriteAllText($pairedState, $originalState)

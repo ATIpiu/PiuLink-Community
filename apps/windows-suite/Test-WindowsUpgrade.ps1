@@ -61,8 +61,8 @@ function Get-PairingFingerprints {
     }
     # The Rust Host can use built-in defaults. A machine used only as a Host
     # may also have no saved Windows Client identity or destinations yet.
-    $config = Join-Path $rustProfile 'sunshine.conf'
-    $result['sunshine.conf'] = if (Test-Path -LiteralPath $config) { (Get-FileHash -LiteralPath $config).Hash }
+    $config = Join-Path $rustProfile 'host.conf'
+    $result['host.conf'] = if (Test-Path -LiteralPath $config) { (Get-FileHash -LiteralPath $config).Hash }
     if (Test-Path -LiteralPath $qtSettings) {
         $settings = Get-Item -LiteralPath $qtSettings
         $client = [ordered]@{ certificate = $settings.GetValue('certificate'); key = $settings.GetValue('key') }

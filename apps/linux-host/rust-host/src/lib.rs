@@ -14,4 +14,4 @@ pub mod internal_media;
 pub mod invite;
 pub mod microphone;
 pub mod ssh_approval;
-pub mod sunshine_control;
+pub mod host_control;

@@ -2,7 +2,7 @@
 
 `piulink-stream-host.exe` 是一个独立的 Windows 串流 Host 开发程序。它接受原生客户端的主机信息查询和 PIN 配对，保存配对证书，并通过双向 TLS 提供已配置的应用列表。已配对客户端可启动桌面或配置的外部应用，由同一进程协商加密 RTSP、接受控制连接并发送视频。Windows 客户端已实播 AVC、HEVC 和 AV1 SDR。默认监听 Windows 回环地址。设置 PIULINK_BIND_ADDRESS 可选择本机的单个网卡地址，非回环监听强制启用设备授权和独占显示准备。独立回环 Host 的已配对客户端可通过 `/resume` 加入同一个桌面，沿用已经建立的显示和音频路由。外部应用支持启动它的配对身份在回环模式下并发续连。进程退出时停止全部附属串流。
 
-安装模式从 `sunshine.conf` 读取 `address_family` 和 `bind_address`，默认 IPv4，设置为 `both` 可监听 IPv4 和 IPv6。管理接口仅监听本机回环。
+安装模式从 `host.conf` 读取 `address_family` 和 `bind_address`，默认 IPv4，设置为 `both` 可监听 IPv4 和 IPv6。管理接口仅监听本机回环。
 
 非回环 HTTP 监听使用 Windows DNS-SD 发布局域网发现记录。记录使用 Host 的服务名和实际 HTTP 端口，退出时注销。
 

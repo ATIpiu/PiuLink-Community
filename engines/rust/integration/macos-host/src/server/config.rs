@@ -202,7 +202,7 @@ pub(super) fn valid_managed_port(port: u16) -> bool {
 }
 
 pub(super) fn configured_port(profile: &Path) -> u16 {
-    fs::read_to_string(profile.join("sunshine.conf"))
+    fs::read_to_string(profile.join("host.conf"))
         .ok()
         .and_then(|config| parse_configured_port(&config))
         .unwrap_or(DEFAULT_GAMESTREAM_PORT)

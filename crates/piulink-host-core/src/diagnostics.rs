@@ -73,7 +73,7 @@ impl HostDiagnosticsService {
             } else {
                 format!("Not listening on loopback port {}", ports.http)
             },
-            Some(format!("Config: {}", self.config.sunshine_conf_path().display())),
+            Some(format!("Config: {}", self.config.host_conf_path().display())),
         );
 
         let sunshine_endpoint = Some(ComponentHealth::new(

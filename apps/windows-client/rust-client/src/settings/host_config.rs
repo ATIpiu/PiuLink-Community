@@ -64,7 +64,7 @@ fn host_engine_config_path() -> Result<PathBuf, String> {
     Ok(PathBuf::from(local_app_data)
         .join("PiuLink")
         .join("RustHost")
-        .join("sunshine.conf"))
+        .join("host.conf"))
 }
 
 fn is_structured_conf_value(value: &str) -> bool {

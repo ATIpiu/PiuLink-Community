@@ -115,7 +115,7 @@ pub fn evaluate_host_onboarding_first_install(paths: &ClientPaths) -> bool {
 
     if !has_prior_state {
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            if home.join(".config/piulink-host/sunshine.conf").exists()
+            if home.join(".config/piulink-host/host.conf").exists()
                 || home.join(".local/share/piulink/logs/host.log").exists()
             {
                 has_prior_state = true;

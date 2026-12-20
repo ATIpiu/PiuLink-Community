@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 const MARKER: &str = "piulink-device-access.required";
 const PROFILE_FILES: [&str; 3] = ["host.pem", "host-key.pem", "state.json"];
-const LEGACY_SETTINGS: [&str; 2] = ["sunshine.conf", "apps.json"];
+const LEGACY_SETTINGS: [&str; 2] = ["host.conf", "apps.json"];
 const LEGACY_FILES: [&str; 3] = [
     "credentials/cacert.pem",
     "credentials/cakey.pem",
@@ -248,7 +248,7 @@ fn publish_into_existing_profile(
     publish: &impl Fn(&Path, &Path) -> Result<()>,
 ) -> Result<()> {
     // Preserve any settings already created in the existing profile directory (for example,
-    // sunshine.conf or prelogin-invite.json written by the UI on a clean install).
+    // host.conf or prelogin-invite.json written by the UI on a clean install).
     let mut moved: Vec<PathBuf> = Vec::new();
     for file in LEGACY_SETTINGS {
         let src = staged.join(file);
@@ -438,7 +438,7 @@ mod tests {
         let (cert, key) = windows::new_identity()?;
         fs::write(legacy.join(LEGACY_FILES[0]), &cert)?;
         fs::write(legacy.join(LEGACY_FILES[1]), key.as_bytes())?;
-        fs::write(legacy.join("sunshine.conf"), b"")?;
+        fs::write(legacy.join("host.conf"), b"")?;
         fs::write(legacy.join("apps.json"), b"{\"apps\":[]}")?;
 
         let saved_account = RefCell::new(None::<Account>);
@@ -534,7 +534,7 @@ mod tests {
         fs::write(legacy.join(LEGACY_FILES[0]), &cert)?;
         fs::write(legacy.join(LEGACY_FILES[1]), key.as_bytes())?;
         fs::write(legacy.join(LEGACY_FILES[2]), &record)?;
-        fs::write(legacy.join("sunshine.conf"), b"capture = wgc\n")?;
+        fs::write(legacy.join("host.conf"), b"capture = wgc\n")?;
         fs::write(legacy.join("apps.json"), b"{\"apps\":[]}")?;
         fixture.initialize(|| panic!("read vault"), |_| panic!("write vault"))?;
 
@@ -676,7 +676,7 @@ mod tests {
     fn existing_profile_without_identity_bootstraps_and_preserves_existing_files() -> Result<()> {
         let fixture = Fixture::new(true)?;
         fs::create_dir_all(&fixture.profile)?;
-        fs::write(fixture.profile.join("sunshine.conf"), b"port = 48989\n")?;
+        fs::write(fixture.profile.join("host.conf"), b"port = 48989\n")?;
         fs::write(fixture.profile.join("prelogin-invite.json"), b"{\"ok\":true}")?;
 
         let saved_account = RefCell::new(None::<Account>);
@@ -700,7 +700,7 @@ mod tests {
             &saved.password
         ));
         assert_eq!(
-            fs::read(fixture.profile.join("sunshine.conf"))?,
+            fs::read(fixture.profile.join("host.conf"))?,
             b"port = 48989\n"
         );
         assert_eq!(
@@ -714,7 +714,7 @@ mod tests {
     fn existing_profile_partial_publish_failure_rolls_back_identity_files() -> Result<()> {
         let fixture = Fixture::new(true)?;
         fs::create_dir_all(&fixture.profile)?;
-        fs::write(fixture.profile.join("sunshine.conf"), b"port = 48989\n")?;
+        fs::write(fixture.profile.join("host.conf"), b"port = 48989\n")?;
 
         let err = initialize(
             &fixture.profile,
@@ -737,7 +737,7 @@ mod tests {
             );
         }
         assert_eq!(
-            fs::read(fixture.profile.join("sunshine.conf"))?,
+            fs::read(fixture.profile.join("host.conf"))?,
             b"port = 48989\n"
         );
         Ok(())

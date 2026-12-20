@@ -10,7 +10,7 @@ hdiutil attach -nobrowse -readonly -mountpoint "$scratch/volume" sunshine.dmg <<
 binary=$(find "$scratch/volume" -path '*/Contents/MacOS/*' -type f -iname sunshine | head -1)
 test -x "$binary"
 export PIULINK_TEST_PASSWORD=$(openssl rand -hex 20)
-cat > "$scratch/state/sunshine.conf" <<EOF
+cat > "$scratch/state/host.conf" <<EOF
 min_log_level = 1
 sunshine_name = PiuLink Simulator Host
 origin_web_ui_allowed = pc
@@ -20,8 +20,8 @@ audio_sink = BlackHole 16ch
 file_state = $scratch/state/sunshine_state.json
 credentials_file = $scratch/state/sunshine_state.json
 EOF
-"$binary" "$scratch/state/sunshine.conf" --creds simtest "$PIULINK_TEST_PASSWORD"
-"$binary" "$scratch/state/sunshine.conf" > "$scratch/host.log" 2>&1 &
+"$binary" "$scratch/state/host.conf" --creds simtest "$PIULINK_TEST_PASSWORD"
+"$binary" "$scratch/state/host.conf" > "$scratch/host.log" 2>&1 &
 host_pid=$!
 # Keep the source device clock active across AVFoundation capture startup.
 sox --buffer 65536 -q -t coreaudio 'BlackHole 16ch' -n >"$scratch/source-clock.log" 2>&1 &

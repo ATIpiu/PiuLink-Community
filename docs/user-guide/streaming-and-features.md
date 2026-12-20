@@ -33,7 +33,7 @@
   - *安全与已配对设备*：已配对设备（设为信任 / 取消信任 / 断开 / 移除）、**访问密码管理**（8–128 字符，修改前若正被远控会强制先断开）、**锁屏无感唤醒代理**（默认 `true`）。
   - *音频、网络与驱动引擎*：音频路由（自动 / 5.1 / 7.1）、ViGEmBus 状态、**P2P 直连穿透**（默认 `false`，开启前强制设密码）、**开机自启**（默认 `true`）、整包版本与检查更新。
   - *输入权限与锁屏自解*：UIPI 特权窗口拦截探测、`48011` 锁屏自动解锁就绪状态。
-- **Tab 2：视频与编码**（读写 `%LOCALAPPDATA%\PiuLink\RustHost\sunshine.conf`）
+- **Tab 2：视频与编码**（读写 `%LOCALAPPDATA%\PiuLink\RustHost\host.conf`）
   - 采集方式（自动 / `wgc` / `ddx`）、编码器（自动 / `nvenc` / `amdvce` / `quicksync` / `software`）、HEVC 模式与 AV1 模式（自动 / `0 禁用` / `1 仅通告` / `2 启用(含HDR)` / `3 强制启用`）、指定显卡适配器、指定输出显示器。
   - **NVENC 调优**：预设（P1–P7）、两遍编码（`disabled` / `quarter_res` / `full_res`）、分片编码（`driver_decides` / `enabled` / `disabled`）、HAGS 实时优先（默认 `false`）。
   - **AMD AMF 调优**：画质（`balanced` / `quality` / `speed`）、延迟模式（`ultralowlatency` / `lowlatency` / `lowlatency_high_quality`）、码率控制（`vbr_latency` / `cbr` / `cqp` / `vbr_peak`）。

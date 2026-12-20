@@ -444,7 +444,7 @@ impl VideoSettings {
             None => {
                 if let Some(raw) = option(config, "capture") {
                     eprintln!(
-                        "Warning: ignoring unrecognized capture option {raw:?} in sunshine.conf; falling back to auto"
+                        "Warning: ignoring unrecognized capture option {raw:?} in host.conf; falling back to auto"
                     );
                 }
                 None

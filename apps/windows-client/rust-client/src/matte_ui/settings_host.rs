@@ -206,7 +206,7 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                     section { class: "sec-row",
                         div { class: "sec-meta",
                             h2 { "桌面采集与硬件编码" }
-                            p { "直接读写 Rust 串流引擎配置 (sunshine.conf)，优先调用独立显卡硬件编码器降低延迟，修改后重启引擎生效。" }
+                            p { "直接读写 Rust 串流引擎配置 (host.conf)，优先调用独立显卡硬件编码器降低延迟，修改后重启引擎生效。" }
                         }
                         div { class: "sec-card",
                             div { class: "v6-card-rows",
@@ -492,7 +492,7 @@ pub(super) fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Elem
                                                 match settings::save_host_engine_config(&cfg) {
                                                     Ok(()) => {
                                                         state.write().host_engine_error.clear();
-                                                        announce(state, "编码配置已保存至 sunshine.conf");
+                                                        announce(state, "编码配置已保存至 host.conf");
                                                     }
                                                     Err(err) => {
                                                         state.write().host_engine_error = err.clone();

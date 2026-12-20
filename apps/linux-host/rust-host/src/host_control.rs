@@ -1,4 +1,4 @@
-//! `sunshine.conf` / `piulink-stream-host` configuration persistence and
+//! `host.conf` / `piulink-stream-host` configuration persistence and
 //! systemd user service lifecycle control.
 
 use crate::host_state::{is_valid_custom_port, write_atomic_private, DEFAULT_HTTP_PORT};
@@ -27,10 +27,10 @@ pub struct ServiceCommandPlan {
     pub args: Vec<String>,
 }
 
-/// Parses and writes `sunshine.conf` (`key = value` lines) while preserving comments,
+/// Parses and writes `host.conf` (`key = value` lines) while preserving comments,
 /// blank lines, and unknown keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SunshineConfig {
+pub struct HostEngineConfig {
     entries: BTreeMap<String, String>,
     raw_lines: Vec<String>,
 }
@@ -39,7 +39,7 @@ fn contains_line_injection(s: &str) -> bool {
     s.contains('\r') || s.contains('\n') || s.contains('\0')
 }
 
-impl SunshineConfig {
+impl HostEngineConfig {
     pub fn parse(raw: &str) -> Self {
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let mut entries = BTreeMap::new();
@@ -66,7 +66,7 @@ impl SunshineConfig {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)
-            .with_context(|| format!("read sunshine.conf from {}", path.display()))?;
+            .with_context(|| format!("read host.conf from {}", path.display()))?;
         Ok(Self::parse(&raw))
     }
 
@@ -85,7 +85,7 @@ impl SunshineConfig {
             || contains_line_injection(&key)
             || contains_line_injection(&value)
         {
-            bail!("Invalid sunshine.conf key or value (control/newline characters are forbidden).");
+            bail!("Invalid host.conf key or value (control/newline characters are forbidden).");
         }
         let key_str = key_trim.to_string();
         let val_str = value.trim().to_string();
@@ -139,7 +139,7 @@ impl SunshineConfig {
         match port {
             Some(p) => {
                 if !is_valid_custom_port(p) {
-                    bail!("Invalid sunshine.conf port: {p}");
+                    bail!("Invalid host.conf port: {p}");
                 }
                 self.set("port", p.to_string())?;
             }
@@ -173,14 +173,14 @@ impl SunshineConfig {
     }
 }
 
-/// High-level controller for `sunshine.conf` and `piulink-stream-host` lifecycle.
+/// High-level controller for `host.conf` and `piulink-stream-host` lifecycle.
 #[derive(Debug, Clone)]
-pub struct SunshineController {
+pub struct HostController {
     conf_path: PathBuf,
     auth_path: PathBuf,
 }
 
-impl SunshineController {
+impl HostController {
     pub fn new(conf_path: PathBuf, auth_path: PathBuf) -> Self {
         Self {
             conf_path,
@@ -192,8 +192,8 @@ impl SunshineController {
         &self.conf_path
     }
 
-    pub fn read_config(&self) -> Result<SunshineConfig> {
-        SunshineConfig::load(&self.conf_path)
+    pub fn read_config(&self) -> Result<HostEngineConfig> {
+        HostEngineConfig::load(&self.conf_path)
     }
 
     pub fn persist_port(&self, port: Option<u16>) -> Result<u16> {
@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn parse_strips_utf8_bom_and_updates_port_in_place() {
-        let mut cfg = SunshineConfig::parse("\u{feff}port = 49123\n");
+        let mut cfg = HostEngineConfig::parse("\u{feff}port = 49123\n");
         assert_eq!(cfg.get("port"), Some("49123"));
 
         cfg.set("port", "49456").expect("update port in place");

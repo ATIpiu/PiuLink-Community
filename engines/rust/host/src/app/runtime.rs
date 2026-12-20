@@ -173,7 +173,7 @@ pub(crate) fn parse_configured_port(config: &str) -> Option<u16> {
 }
 
 fn configured_installed_port(profile: &std::path::Path) -> u16 {
-    std::fs::read_to_string(profile.join("sunshine.conf"))
+    std::fs::read_to_string(profile.join("host.conf"))
         .ok()
         .and_then(|text| parse_configured_port(&text))
         .unwrap_or(DEFAULT_INSTALLED_HTTP_PORT)
