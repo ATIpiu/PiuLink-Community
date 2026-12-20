@@ -29,6 +29,7 @@ public final class VirtualKeyOverlayController {
 
     private final Activity activity;
     private final FrameLayout container;
+    private final View zOrderAnchor;
     private final VirtualKeyInputDispatcher dispatcher;
     private final List<VirtualKeyItem> items = new ArrayList<>();
     private final List<View> controlViews = new ArrayList<>();
@@ -51,8 +52,19 @@ public final class VirtualKeyOverlayController {
     private boolean updatingSliders;
 
     public VirtualKeyOverlayController(Activity activity, FrameLayout container, VirtualKeyInputDispatcher.Sink sink) {
+        this(activity, container, null, sink);
+    }
+
+    /**
+     * When {@code zOrderAnchor} is a child inside {@code container} (e.g. {@code streamVideoStage}
+     * with {@code virtualKeysLayer} kept {@code GONE} as the anchor), virtual key views are added
+     * directly to {@code container} right below the anchor so Android's ViewGroup touch splitting
+     * lets other fingers hit {@code StreamView} simultaneously while holding the joystick or keys.
+     */
+    public VirtualKeyOverlayController(Activity activity, FrameLayout container, View zOrderAnchor, VirtualKeyInputDispatcher.Sink sink) {
         this.activity = activity;
         this.container = container;
+        this.zOrderAnchor = zOrderAnchor;
         this.dispatcher = new VirtualKeyInputDispatcher(sink);
         this.enabled = VirtualKeyLayoutStore.isEnabled(activity);
         this.opacity = VirtualKeyLayoutStore.getOpacity(activity);
@@ -151,9 +163,29 @@ public final class VirtualKeyOverlayController {
         dispatcher.releaseAll();
     }
 
+    private void addManagedView(View view, FrameLayout.LayoutParams lp) {
+        if (zOrderAnchor != null) {
+            int idx = container.indexOfChild(zOrderAnchor);
+            if (idx >= 0) {
+                container.addView(view, idx, lp);
+                return;
+            }
+        }
+        container.addView(view, lp);
+    }
+
     private void syncVisibility() {
         boolean visible = enabled && !hiddenForSystem;
-        container.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (zOrderAnchor == null) {
+            container.setVisibility(visible ? View.VISIBLE : View.GONE);
+            return;
+        }
+        for (View view : controlViews) {
+            view.setVisibility(visible ? View.VISIBLE : View.GONE);
+        }
+        if (editToolbarWrapper != null) {
+            editToolbarWrapper.setVisibility(visible && editMode ? View.VISIBLE : View.GONE);
+        }
     }
 
     private void rebuildViews() {
@@ -197,12 +229,19 @@ public final class VirtualKeyOverlayController {
             int sizePx = dp(item.sizeDp);
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(sizePx, sizePx);
             lp.gravity = Gravity.TOP | Gravity.START;
+            child.setVisibility(enabled && !hiddenForSystem ? View.VISIBLE : View.GONE);
             controlViews.add(child);
-            container.addView(child, lp);
+            addManagedView(child, lp);
         }
 
         if (editToolbarWrapper != null) {
-            editToolbarWrapper.bringToFront();
+            if (zOrderAnchor != null) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) editToolbarWrapper.getLayoutParams();
+                container.removeView(editToolbarWrapper);
+                addManagedView(editToolbarWrapper, lp);
+            } else {
+                editToolbarWrapper.bringToFront();
+            }
         }
         repositionAll();
         updateToolbarButtons();
@@ -401,7 +440,7 @@ public final class VirtualKeyOverlayController {
         lp.leftMargin = dp(12);
         lp.rightMargin = dp(12);
         editToolbarWrapper.setVisibility(View.GONE);
-        container.addView(editToolbarWrapper, lp);
+        addManagedView(editToolbarWrapper, lp);
     }
 
     private TextView sliderLabel() {

@@ -4210,12 +4210,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (television && !UiHelper.isTouchscreenClient(this)) {
             return;
         }
+        FrameLayout stage = findViewById(R.id.streamVideoStage);
         FrameLayout layer = findViewById(R.id.virtualKeysLayer);
-        if (layer == null) {
+        if (stage == null || layer == null) {
             return;
         }
+        // Keep the full-screen anchor GONE and mount controls directly in streamVideoStage
+        // so ViewGroup touch splitting lets a second finger swipe StreamView while holding the joystick.
+        layer.setVisibility(View.GONE);
         virtualKeyOverlay = new com.limelight.piulink.virtualkeys.VirtualKeyOverlayController(
                 this,
+                stage,
                 layer,
                 new com.limelight.piulink.virtualkeys.VirtualKeyInputDispatcher.Sink() {
                     @Override

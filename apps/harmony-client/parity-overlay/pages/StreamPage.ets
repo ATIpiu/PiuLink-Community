@@ -3886,7 +3886,7 @@ struct StreamPage {
           .offset({ x: this.xComponentOffsetX, y: this.xComponentOffsetY })
           .attributeModifier(this.aihdrModifier)
           .hitTestBehavior(this.viewModel.showController &&
-            (!this.touchPassthrough && !this.isDs5TouchMode(this.viewModel.touchMode))
+            (!this.touchPassthrough && !this.gameLookMode && !this.isDs5TouchMode(this.viewModel.touchMode))
             ? HitTestMode.None : HitTestMode.Default)
           .onTouch((event: TouchEvent) => {
             // 过滤鼠标源触摸事件：物理鼠标点击会同时触发 .onMouse 和 .onTouch，
@@ -3993,7 +3993,7 @@ struct StreamPage {
       if (this.viewModel.isConnected && this.viewModel.showController) {
         VirtualControllerOverlay({
           touchPassthrough: $touchPassthrough,
-          allowUnderlyingTouch: this.isDs5TouchMode(this.viewModel.touchMode),
+          allowUnderlyingTouch: this.gameLookMode || this.isDs5TouchMode(this.viewModel.touchMode),
           controllerScale: $controllerScaleValue,
           controllerOpacity: $controllerOpacityValue,
           onlyL3R3: this.viewModel.inputSettings?.onlyL3R3 ?? false,
