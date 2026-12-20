@@ -385,32 +385,23 @@ impl RemoteTerminalManager {
 
     pub fn delete_session(&self, id: &str, remove_history: bool) -> bool {
         let live = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.live_sessions.contains_key(id) && !st.history.contains_key(id) {
                 return false;
             }
-            st.live_sessions.get(id).cloned()
+            if remove_history {
+                st.history.remove(id);
+                st.live_sessions.remove(id)
+            } else {
+                st.live_sessions.get(id).cloned()
+            }
         };
 
         if let Some(live) = live {
             live.terminate();
-            if remove_history {
-                {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.live_sessions.remove(id);
-                    st.history.remove(id);
-                }
-                self.delete_transcript_file(id);
-                self.persist_history_index();
-            }
-            return true;
         }
 
         if remove_history {
-            {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.history.remove(id);
-            }
             self.delete_transcript_file(id);
             self.persist_history_index();
         }
@@ -484,12 +475,20 @@ impl RemoteTerminalManager {
 
     fn on_session_updated(&self, session: &LiveTerminalSession, persist_transcript: bool) {
         let info = session.get_info();
-        {
+        let still_tracked = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.history.insert(info.id.clone(), info.clone());
-            if info.status == "exited" {
-                st.live_sessions.remove(&info.id);
+            if !st.live_sessions.contains_key(&info.id) && !st.history.contains_key(&info.id) {
+                false
+            } else {
+                st.history.insert(info.id.clone(), info.clone());
+                if info.status == "exited" {
+                    st.live_sessions.remove(&info.id);
+                }
+                true
             }
+        };
+        if !still_tracked {
+            return;
         }
         if persist_transcript {
             self.write_transcript_tail(&info.id, &session.snapshot_transcript_tail());

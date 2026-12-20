@@ -57,7 +57,12 @@ async function listDevices() {
     const timer = setTimeout(() => { ws.close(); reject(new Error('Timeout listing devices')); }, 10000);
     ws.on('open', () => ws.send(JSON.stringify({ action: 'nodes' })));
     ws.on('message', (raw) => {
-      const msg = JSON.parse(raw.toString());
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
       if (msg.action === 'nodes') {
         clearTimeout(timer);
         ws.close();
@@ -305,7 +310,12 @@ function runDaemon(nodeId, shellType) {
     }
   });
   ctrlWs.on('message', (raw) => {
-    const msg = JSON.parse(raw.toString());
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
     if (msg.action === 'authcookie') {
       const tid = crypto.randomBytes(6).toString('hex');
       ctrlWs.send(JSON.stringify({
@@ -313,7 +323,7 @@ function runDaemon(nodeId, shellType) {
         nodeid: nodeId,
         type: 'tunnel',
         usage: 1,
-        value: `*/meshrelay.ashx?p=${proto}&nodeid=${nodeId}&id=${tid}&rauth=${msg.rcookie}`,
+        value: `*/meshrelay.ashx?p=${proto}&nodeid=${encodeURIComponent(nodeId)}&id=${tid}&rauth=${msg.rcookie}`,
         responseid: 'mc-shell'
       }));
       const tUrl = `${DEFAULT_URL}/meshrelay.ashx?browser=1&p=${proto}&nodeid=${encodeURIComponent(nodeId)}&id=${tid}&auth=${msg.cookie}`;
@@ -359,10 +369,26 @@ function runDaemon(nodeId, shellType) {
     }
   });
 
+  const MAX_BODY_BYTES = 4 * 1024 * 1024;
   const server = http.createServer((req, res) => {
     let body = '';
-    req.on('data', (c) => body += c);
+    let bodyBytes = 0;
+    let bodyTooLarge = false;
+    req.on('data', (c) => {
+      if (bodyTooLarge) return;
+      bodyBytes += Buffer.byteLength(c);
+      if (bodyBytes > MAX_BODY_BYTES) {
+        bodyTooLarge = true;
+        res.statusCode = 413;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ ok: false, error: 'Request body too large' }));
+        req.destroy();
+        return;
+      }
+      body += c;
+    });
     req.on('end', async () => {
+      if (bodyTooLarge) return;
       res.setHeader('Content-Type', 'application/json');
       if (req.url === '/status') {
         res.end(JSON.stringify({
@@ -408,7 +434,14 @@ function runDaemon(nodeId, shellType) {
         return;
       }
       if (req.url === '/exec') {
-        const parsed = JSON.parse(body || '{}');
+        let parsed;
+        try {
+          parsed = JSON.parse(body || '{}');
+        } catch {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ ok: false, error: 'Invalid JSON body' }));
+          return;
+        }
         const cmdText = parsed.command || '';
         const timeoutMs = parsed.timeoutMs || 15000;
         if (p2pReady) {
@@ -436,7 +469,14 @@ function runDaemon(nodeId, shellType) {
         return;
       }
       if (req.url === '/push') {
-        const parsed = JSON.parse(body || '{}');
+        let parsed;
+        try {
+          parsed = JSON.parse(body || '{}');
+        } catch {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ ok: false, error: 'Invalid JSON body' }));
+          return;
+        }
         const localPath = parsed.localPath;
         const remotePath = parsed.remotePath;
         if (!localPath || !remotePath || !fs.existsSync(localPath)) {
@@ -487,7 +527,14 @@ function runDaemon(nodeId, shellType) {
         return;
       }
       if (req.url === '/pull') {
-        const parsed = JSON.parse(body || '{}');
+        let parsed;
+        try {
+          parsed = JSON.parse(body || '{}');
+        } catch {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ ok: false, error: 'Invalid JSON body' }));
+          return;
+        }
         const remotePath = parsed.remotePath;
         const localPath = parsed.localPath;
         if (!remotePath || !localPath) {

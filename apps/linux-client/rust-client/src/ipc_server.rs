@@ -151,6 +151,10 @@ pub fn start_ipc_server_with_options(
                 break;
             }
             let Ok(stream) = incoming else {
+                // Back off briefly on transient accept errors (e.g. EMFILE) to avoid spinning a core.
+                if !shutdown_clone.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(25));
+                }
                 continue;
             };
             let st = state.clone();

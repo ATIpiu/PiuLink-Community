@@ -1,7 +1,7 @@
 use super::{
     desktop::DesktopLease,
     platform::WindowsSessionSettings,
-    rtsp::{await_first_byte, read_request_after_first_byte, reject_request, Request},
+    rtsp::{await_first_byte, parse_cseq, read_request_after_first_byte, reject_request, Request},
 };
 use crate::{
     audio_route::Route,
@@ -162,7 +162,7 @@ impl Transport {
                 Ok(request) => request,
                 Err(_) if stop.load(Ordering::Acquire) => break,
                 Err(e) => {
-                    reject_request(&mut socket, key, &mut outgoing, e);
+                    reject_request(&mut socket, key, &mut outgoing, None, e);
                     // The pinned Sunshine server closes this TCP connection after
                     // rejecting a malformed, oversized, truncated, or unauthenticated
                     // encrypted record. Keep the total read bounded by both the
@@ -180,7 +180,7 @@ impl Transport {
             let request = match Request::parse(&msg, &self.id) {
                 Ok(request) => request,
                 Err(e) => {
-                    reject_request(&mut socket, key, &mut outgoing, e);
+                    reject_request(&mut socket, key, &mut outgoing, parse_cseq(&msg), e);
                     break;
                 }
             };

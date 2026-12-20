@@ -517,12 +517,32 @@ async fn run_p2p_session(
             .map(|c| c.fingerprint.clone())
             .unwrap_or_default(),
     };
-    let quic_res = match role {
-        Role::Source => quic::connect(quic_sock, &peer_fingerprint, Duration::from_secs(30)).await,
-        Role::Host => {
-            let cert = host_cert.expect("host cert");
-            quic::accept(quic_sock, cert, Duration::from_secs(30)).await
+    if cancelled.load(Ordering::Acquire) {
+        send_task.abort();
+        recv_task.abort();
+        on_ready(Err("cancelled".into()));
+        return;
+    }
+    let quic_fut = async {
+        match role {
+            Role::Source => {
+                quic::connect(quic_sock, &peer_fingerprint, Duration::from_secs(30)).await
+            }
+            Role::Host => {
+                let cert = host_cert.expect("host cert");
+                quic::accept(quic_sock, cert, Duration::from_secs(30)).await
+            }
         }
+    };
+    let quic_res = tokio::select! {
+        biased;
+        _ = &mut stop_rx => {
+            send_task.abort();
+            recv_task.abort();
+            on_ready(Err("cancelled".into()));
+            return;
+        }
+        res = quic_fut => res,
     };
     let (endpoint, connection) = match quic_res {
         Ok(pair) => pair,

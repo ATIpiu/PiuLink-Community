@@ -1,5 +1,8 @@
 # Rust streaming core migration
 
+> [!NOTE]
+> **历史存档说明**：本文档记录了全端纯 Rust 迁移过程中的阶段性差分对比与验证历史。文中引用的 `engines/rust/tests/` 辅助脚本（如 `application_ids.py`、`annexb_reference.py`、`frame_header_reference.py`）已不在当前仓库中（目录已移除），仅保留作为历史复现记录。当前可运行的 Rust 测试请以根工作区 `Cargo.toml` 及各 crate 的 `cargo test` 为准。
+
 ## 当前迁移范围
 
 当前并行迁移 Windows Host、Windows Client 和 Android Client 的串流内核。沿用系统 SDK、编解码库和原生界面。Windows Host 通过常规 PiuLink 套件验收，升级、重启后用原配对的 Windows 客户端和平板连接。验收时核对 Sunshine 安装、服务及进程均已移除。

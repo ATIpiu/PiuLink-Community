@@ -21,7 +21,7 @@ mod legacy;
 mod tests;
 
 const CHANNEL_LIMIT: usize = 0x30;
-const KEEP_ALIVE: Duration = Duration::from_millis(500);
+const KEEP_ALIVE: Duration = Duration::from_millis(100);
 const CONTROL_TIMEOUT_LIMIT: u32 = 32;
 const CONTROL_TIMEOUT_MIN_MS: u32 = 15_000;
 const CONTROL_TIMEOUT_MAX_MS: u32 = 30_000;

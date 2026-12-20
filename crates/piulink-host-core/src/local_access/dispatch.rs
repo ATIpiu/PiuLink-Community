@@ -387,7 +387,13 @@ impl HostRuntimeState {
             }
             "fileTransferConfig" => match self.file_transfer.load_or_create() {
                 Ok(cfg) => {
-                    let staged = self.file_transfer.list_staged_files().unwrap_or_default();
+                    let staged = match self.file_transfer.list_staged_files() {
+            Ok(files) => files,
+            Err(err) => {
+                eprintln!("[piulink-host] failed to list staged files: {err:#}");
+                Vec::new()
+            }
+        };
                     let mut reply = WireReply::ok(self.snapshot_state(false, false, None, false));
                     reply.file_transfer = Some(RedactedFileTransferConfig::from(&cfg));
                     reply.staged_files = Some(staged);
@@ -853,7 +859,12 @@ impl HostRuntimeState {
                                             let (sent, _errs) =
                                                 send_file_to_paired_peers(&ft, &root_dir, &path);
                                             if sent == 0 {
-                                                let _ = ft.stage_file(&path);
+                                                if let Err(err) = ft.stage_file(&path) {
+                                                    eprintln!(
+                                                        "[piulink-host] failed to stage file {}: {err:#}",
+                                                        path.display()
+                                                    );
+                                                }
                                             }
                                         }
                                     }

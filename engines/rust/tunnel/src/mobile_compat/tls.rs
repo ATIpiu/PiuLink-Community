@@ -30,17 +30,26 @@ impl ServerCertVerifier for SpkiPinVerifier {
         _chain: &[CertificateDer<'_>],
         _: &ServerName<'_>,
         _: &[u8],
-        _: UnixTime,
+        now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
+        const CERT_CLOCK_SKEW_SECS: i64 = 300;
         let Ok((_, parsed)) = parse_x509_certificate(leaf.as_ref()) else {
             return Err(Error::InvalidCertificate(CertificateError::BadEncoding));
         };
         let actual = hex_upper(&Sha256::digest(parsed.public_key().raw));
-        if bool::from(actual.as_bytes().ct_eq(self.expected_spki_upper.as_bytes())) {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
+        if !bool::from(actual.as_bytes().ct_eq(self.expected_spki_upper.as_bytes())) {
+            return Err(Error::InvalidCertificate(CertificateError::UnknownIssuer));
         }
+        let now_secs = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+        let not_before = parsed.validity().not_before.timestamp();
+        let not_after = parsed.validity().not_after.timestamp();
+        if now_secs < not_before.saturating_sub(CERT_CLOCK_SKEW_SECS) {
+            return Err(Error::InvalidCertificate(CertificateError::NotValidYet));
+        }
+        if now_secs > not_after.saturating_add(CERT_CLOCK_SKEW_SECS) {
+            return Err(Error::InvalidCertificate(CertificateError::Expired));
+        }
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(

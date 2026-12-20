@@ -112,9 +112,14 @@ impl ClientIdentity {
 
         let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
             match expected_host_pin.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(pin) => Arc::new(PinnedHostCertVerifier {
-                    expected_sha256_upper: pin.to_ascii_uppercase(),
-                }),
+                Some(pin) => {
+                    if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        bail!("invalid expected host certificate SHA-256 pin");
+                    }
+                    Arc::new(PinnedHostCertVerifier {
+                        expected_sha256_upper: pin.to_ascii_uppercase(),
+                    })
+                }
                 None => Arc::new(SelfSignedHostVerifier),
             };
 
@@ -233,18 +238,24 @@ impl rustls::client::danger::ServerCertVerifier for PinnedHostCertVerifier {
     }
 }
 
+/// Fallback verifier for unpinned GameStream mTLS flows where the host uses a
+/// self-signed certificate and no pinned SHA-256 fingerprint is available yet.
+/// Callers that have a known host fingerprint MUST use `rustls_config_pinned(Some(pin))`.
 #[derive(Debug)]
 struct SelfSignedHostVerifier;
 
 impl rustls::client::danger::ServerCertVerifier for SelfSignedHostVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
         _intermediates: &[rustls::pki_types::CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref().is_empty() {
+            return Err(rustls::Error::General("empty server certificate".into()));
+        }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
@@ -412,7 +423,11 @@ fn https_get_mtls(
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
 
-    let cfg = identity.rustls_config()?;
+    let pinned_env = std::env::var("PIULINK_HOST_PIN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let cfg = identity.rustls_config_pinned(pinned_env.as_deref())?;
     let server_name = ServerName::try_from(host.to_string())
         .or_else(|_| ServerName::try_from("localhost".to_string()))
         .map_err(|e| anyhow::anyhow!("invalid TLS server name: {e}"))?;
@@ -759,7 +774,8 @@ pub fn prepare_companion_display(
     identity: &ClientIdentity,
     timeout: Duration,
 ) -> Result<String> {
-    let tls_cfg = identity.rustls_config()?;
+    let host_pin = read_companion_host_pin(host, companion_port, timeout)?;
+    let tls_cfg = identity.rustls_config_pinned(Some(&host_pin))?;
     let tcp = connect_with_timeout(host, companion_port, timeout)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;

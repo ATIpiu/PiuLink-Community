@@ -387,7 +387,7 @@ impl MacRuntime {
             g.awdl_paused = false;
             g.awdl_keep_down.store(false, Ordering::Release);
             g.ready = false;
-            g.pending_req = None;
+            g.pending_reqs.clear();
             g.pending_approval = None;
             g.dirty = true;
             (s, c, was_paused)

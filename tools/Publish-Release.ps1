@@ -129,7 +129,7 @@ function Resolve-AndroidVersion {
     $gradle = Join-Path $RepoRoot 'piulink-android\app\build.gradle'
     $raw = Get-Content -LiteralPath $gradle -Raw
     $name = if ($raw -match 'versionName\s+"([^"]+)"') { $Matches[1] } else { throw 'Cannot parse Android versionName.' }
-    $code = if ($raw -match 'versionCode\s*=\s*(\d+)') { $Matches[1] } else { '' }
+    $code = if ($raw -match 'versionCode\s*=\s*(\d+)') { $Matches[1] } else { throw 'Cannot parse Android versionCode.' }
     return @{ Name = $name; Code = $code }
 }
 
@@ -378,7 +378,8 @@ function Complete-WindowsSuiteBundle(
 }
 
 function Start-LinuxSuiteJob([string]$StageDir, [string]$LinuxVersion, [string]$RemoteHost, [string]$RemoteDir) {
-    $syncTgz = Join-Path ([IO.Path]::GetTempPath()) "piulink-linux-sync-$LinuxVersion.tar.gz"
+    $runId = "{0}-{1}-{2}" -f $LinuxVersion, (Get-Date -Format 'yyyyMMddHHmmss'), $PID
+    $syncTgz = Join-Path ([IO.Path]::GetTempPath()) "piulink-linux-sync-$runId.tar.gz"
     Remove-Item -LiteralPath $syncTgz -Force -ErrorAction SilentlyContinue
     Push-Location $RepoRoot
     try {
@@ -391,22 +392,31 @@ function Start-LinuxSuiteJob([string]$StageDir, [string]$LinuxVersion, [string]$
     }
 
     return Start-Job -ScriptBlock {
-        param($syncTgz, $stageDir, $linuxVer, $remoteHost, $remoteDir, $pathEnv)
+        param($syncTgz, $stageDir, $linuxVer, $remoteHost, $remoteDir, $runId, $pathEnv)
         $ErrorActionPreference = 'Stop'
         $env:PATH = $pathEnv
+        function Quote-Posix([string]$Value) {
+            return "'" + ($Value -replace "'", "'\''") + "'"
+        }
         try {
-            $remoteTgz = "/tmp/piulink-linux-sync-$linuxVer.tar.gz"
+            $remoteTgz = "/tmp/piulink-linux-sync-$runId.tar.gz"
+            $remoteWorkDir = "$($remoteDir.TrimEnd('/'))/build-$runId"
             & scp -q $syncTgz "${remoteHost}:$remoteTgz"
             if ($LASTEXITCODE -ne 0) { throw 'scp Linux source archive failed.' }
 
             $debName = "piulink-suite_${linuxVer}_amd64.deb"
+            $qRemoteWorkDir = Quote-Posix $remoteWorkDir
+            $qRemoteTgz = Quote-Posix $remoteTgz
+            $qLinuxVer = Quote-Posix $linuxVer
+            $qDebPath = Quote-Posix "target/suite-dist/$debName"
             $remoteScript = @"
 set -euo pipefail
 export PATH="`$HOME/.cargo/bin:`$PATH"
-mkdir -p $remoteDir
-tar -xzf $remoteTgz -C $remoteDir
-rm -f $remoteTgz
-cd $remoteDir
+trap 'rm -f $qRemoteTgz' EXIT
+mkdir -p $qRemoteWorkDir
+tar -xzf $qRemoteTgz -C $qRemoteWorkDir
+rm -f $qRemoteTgz
+cd $qRemoteWorkDir
 cargo build --release --manifest-path apps/linux-suite/rust-suite/Cargo.toml --bins
 cargo build --release --manifest-path apps/linux-host/rust-host/Cargo.toml --bins
 cargo build --release --manifest-path apps/linux-client/rust-client/Cargo.toml --bins
@@ -414,20 +424,20 @@ cargo build --release --manifest-path engines/rust/host/Cargo.toml --bin piulink
 cargo build --release --manifest-path engines/rust/integration/linux-player/Cargo.toml --bin piulink-linux-player
 mkdir -p target/suite-bin target/suite-dist
 cp -f target/release/piulink-suite target/release/piulink-linux-host target/release/piulink-linux-client target/release/piulink-stream-host target/release/piulink-linux-player target/suite-bin/
-./target/suite-bin/piulink-suite package-deb --bin-dir target/suite-bin --out target/suite-dist --version $linuxVer
-ls -lh target/suite-dist/$debName
+./target/suite-bin/piulink-suite package-deb --bin-dir target/suite-bin --out target/suite-dist --version $qLinuxVer
+ls -lh $qDebPath
 "@
             & ssh $remoteHost ($remoteScript -replace "`r", '')
             if ($LASTEXITCODE -ne 0) { throw 'Remote Linux Suite build failed.' }
 
             $localDeb = Join-Path $stageDir $debName
-            & scp -q "${remoteHost}:$remoteDir/target/suite-dist/$debName" $localDeb
+            & scp -q "${remoteHost}:$remoteWorkDir/target/suite-dist/$debName" $localDeb
             if ($LASTEXITCODE -ne 0) { throw 'scp Linux DEB back failed.' }
             return $localDeb
         } finally {
             Remove-Item -LiteralPath $syncTgz -Force -ErrorAction SilentlyContinue
         }
-    } -ArgumentList $syncTgz, $StageDir, $LinuxVersion, $RemoteHost, $RemoteDir, $env:PATH
+    } -ArgumentList $syncTgz, $StageDir, $LinuxVersion, $RemoteHost, $RemoteDir, $runId, $env:PATH
 }
 
 function Build-AndroidRelease([string]$StageDir, [string]$AndroidVersion, [string]$SigningDir) {
@@ -453,6 +463,9 @@ function Build-AndroidRelease([string]$StageDir, [string]$AndroidVersion, [strin
         if ($LASTEXITCODE -ne 0) { throw 'Android arm64-v8a verification failed.' }
 
         $nm = Find-LlvmNm $androidRoot
+        if (-not $nm) {
+            Write-Warning "Fast-fail JNI export check skipped: llvm-nm not found for $androidRoot."
+        }
         if ($nm) {
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             $zip = [System.IO.Compression.ZipFile]::OpenRead($armDst)
@@ -490,13 +503,21 @@ function Start-GitHubReleaseJob([string]$Tag, [string]$Title, [string[]]$Files, 
         $ErrorActionPreference = 'Stop'
         $env:PATH = $pathEnv
         Set-Location $repoRoot
+        $sumsDir = Join-Path ([IO.Path]::GetTempPath()) ("piulink-sha-" + $tag)
+        New-Item -ItemType Directory -Force -Path $sumsDir | Out-Null
+        $sumsPath = Join-Path $sumsDir 'SHA256SUMS.txt'
+        $sumLines = foreach ($f in $files) {
+            "$((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()) *$(Split-Path -Leaf $f)"
+        }
+        [IO.File]::WriteAllLines($sumsPath, @($sumLines))
+        $uploadFiles = @($files) + $sumsPath
         $existing = & gh release view $tag -R ATIpiu/PiuLink-Community --json tagName 2>$null
         if ($LASTEXITCODE -eq 0 -and $existing) {
-            & gh release upload $tag @files -R ATIpiu/PiuLink-Community --clobber
+            & gh release upload $tag @uploadFiles -R ATIpiu/PiuLink-Community --clobber
         } elseif ($bodyFile -and (Test-Path -LiteralPath $bodyFile -PathType Leaf)) {
-            & gh release create $tag @files -R ATIpiu/PiuLink-Community --target main --title $title --notes-file $bodyFile
+            & gh release create $tag @uploadFiles -R ATIpiu/PiuLink-Community --target main --title $title --notes-file $bodyFile
         } else {
-            & gh release create $tag @files -R ATIpiu/PiuLink-Community --target main --title $title --generate-notes
+            & gh release create $tag @uploadFiles -R ATIpiu/PiuLink-Community --target main --title $title --generate-notes
         }
         if ($LASTEXITCODE -ne 0) { throw "GitHub Release operation failed for $tag." }
     } -ArgumentList $RepoRoot, $Tag, $Title, $Files, $BodyFile, $env:PATH

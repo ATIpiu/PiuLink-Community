@@ -170,7 +170,15 @@ impl SocketPool {
                             }
                         }
                     }
-                    Err(_) => break,
+                    Err(err) => match crate::net_iface::classify_udp_recv_error(&err) {
+                        crate::net_iface::UdpRecvErrorClass::Transient => continue,
+                        crate::net_iface::UdpRecvErrorClass::NetworkDown => {
+                            tokio::time::sleep(crate::net_iface::UDP_RECV_NETWORK_DOWN_BACKOFF)
+                                .await;
+                            continue;
+                        }
+                        crate::net_iface::UdpRecvErrorClass::Fatal => break,
+                    },
                 }
             }
         });

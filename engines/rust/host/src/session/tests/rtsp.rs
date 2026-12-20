@@ -84,7 +84,7 @@ fn repeated_partial_header_reads_share_one_total_deadline() {
         )
         .is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
-        send_bad_request(&mut socket, &server_key, &mut outgoing).unwrap();
+        send_bad_request(&mut socket, &server_key, &mut outgoing, None).unwrap();
     });
     let mut client = TcpStream::connect(address).unwrap();
     client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
@@ -223,7 +223,7 @@ fn negotiated_rtsp_session_reports_capabilities_and_recovers_from_a_rejected_off
             assert!(rtsp_record::open(&key, true, &mut error));
             assert_eq!(
                 &error[rtsp_record::HEADER..],
-                b"RTSP/1.0 400 BAD REQUEST\r\n\r\n"
+                b"RTSP/1.0 400 BAD REQUEST\r\nCSeq: 1\r\n\r\n"
             );
             let mut seq = 1u32;
             let mut request = |method: &str, target: &str, body: &str, code: &str| {

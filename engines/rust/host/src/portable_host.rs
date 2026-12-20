@@ -148,7 +148,9 @@ impl UdpVideoPacer {
 
 struct PortableSession {
     owner: Vec<u8>,
-    stream: PortableStream,
+    key: [u8; 16],
+    stopped: Arc<AtomicBool>,
+    stream: Arc<Mutex<PortableStream>>,
 }
 
 const PORTABLE_MAX_CONNECTIONS: usize = 32;
@@ -241,7 +243,7 @@ impl PortableHost {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|s| !s.stream.stopped.load(Ordering::Acquire));
+            .is_some_and(|s| !s.stopped.load(Ordering::Acquire));
         let current = if busy { Self::desktop_id() } else { 0 };
         let state = if busy {
             "SUNSHINE_SERVER_BUSY"
@@ -465,7 +467,7 @@ impl PortableHost {
                 let (ri_key, ri_key_id) = session_key(&q).context("invalid session key")?;
                 let mut pending = self.pending_session.lock().unwrap();
                 let owner = owner_der.context("missing authenticated owner")?;
-                if pending.as_ref().is_some_and(|p| !p.stream.stopped.load(Ordering::Acquire)
+                if pending.as_ref().is_some_and(|p| !p.stopped.load(Ordering::Acquire)
                     && p.owner != owner) {
                     (409, "<root status_code=\"409\" status_message=\"session busy\"/>".into())
                 } else if !self.reserve_session_key(&ri_key) {
@@ -473,7 +475,14 @@ impl PortableHost {
                 } else {
                 drop(pending.take());
                 let stream = PortableStream::new(&self.network, local, peer, self.port, ri_key, ri_key_id)?;
-                *pending = Some(PortableSession { owner: owner.to_vec(), stream });
+                let key = stream.key;
+                let stopped = stream.stopped.clone();
+                *pending = Some(PortableSession {
+                    owner: owner.to_vec(),
+                    key,
+                    stopped,
+                    stream: Arc::new(Mutex::new(stream)),
+                });
                 let rtsp_port = self.port + 21;
                 let field = if path == "/resume" { "resume" } else { "gamesession" };
                 let host_fmt = format_rtsp_authority(local, rtsp_port);
@@ -488,7 +497,7 @@ impl PortableHost {
             "/cancel" if authenticated => {
                 let mut pending = self.pending_session.lock().unwrap();
                 if pending.as_ref().is_some_and(|p| p.owner.as_slice() != owner_der.unwrap_or_default()
-                    && !p.stream.stopped.load(Ordering::Acquire)) {
+                    && !p.stopped.load(Ordering::Acquire)) {
                     (403, String::new())
                 } else {
                     drop(pending.take());
@@ -589,15 +598,14 @@ impl PortableHost {
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
         let peer = stream.peer_addr()?;
         let mut stream = DeadlineStream::new(stream, Instant::now() + Duration::from_secs(15), None);
-        let key = self
-            .pending_session
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|p| p.stream.permits(peer))
-            .context("no pending RTSP session")?
-            .stream
-            .key;
+        let (key, session_stream) = {
+            let pending = self.pending_session.lock().unwrap();
+            let p = pending.as_ref().context("no pending RTSP session")?;
+            (p.key, Arc::clone(&p.stream))
+        };
+        if !session_stream.lock().unwrap().permits(peer) {
+            anyhow::bail!("no pending RTSP session");
+        }
         loop {
             let mut hdr = [0; rtsp_record::HEADER];
             match stream.read_exact(&mut hdr) {
@@ -620,15 +628,20 @@ impl PortableHost {
             let client_close = request
                 .lines()
                 .any(|l| l.eq_ignore_ascii_case("Connection: close"));
+            let still_active = self
+                .pending_session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(&p.stream, &session_stream));
+            ensure!(still_active, "session closed");
             let (outgoing, reply) = {
-                let mut sessions = self.pending_session.lock().unwrap();
-                let session = sessions
-                    .as_mut()
-                    .filter(|p| p.stream.key == key && p.stream.permits(peer))
-                    .context("session closed")?;
-                session
-                    .stream
-                    .request(seq, &request, self.platform.as_ref())?
+                let mut stream_guard = session_stream.lock().unwrap();
+                ensure!(
+                    stream_guard.key == key && stream_guard.permits(peer),
+                    "session closed"
+                );
+                stream_guard.request(seq, &request, self.platform.as_ref())?
             };
             let mut record = vec![0; rtsp_record::HEADER];
             record.extend_from_slice(reply.as_bytes());
@@ -982,9 +995,12 @@ mod tests {
         let local = addr;
         let stream =
             PortableStream::new(&host.network, local, local, host.port, key, 1).unwrap();
+        let stopped = stream.stopped.clone();
         *host.pending_session.lock().unwrap() = Some(PortableSession {
             owner: b"owner".to_vec(),
-            stream,
+            key: stream.key,
+            stopped,
+            stream: Arc::new(Mutex::new(stream)),
         });
 
         let client = thread::spawn(move || {

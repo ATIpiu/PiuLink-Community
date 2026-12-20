@@ -42,6 +42,10 @@ public final class MonitorSelection {
     private static final String EXCLUSIVE_SUFFIX = ":exclusive";
     private static final String SUPER_SCREEN_SUFFIX = ":super_screen";
     private static final String PREFER_SUPER_SCREEN_SUFFIX = ":prefer_super_screen";
+    private static final String DISPLAY_MODE_SUFFIX = ":prefer_display_mode";
+    public static final String DISPLAY_MODE_PHYSICAL = "physical";
+    public static final String DISPLAY_MODE_SUPER = "super";
+    public static final String DISPLAY_MODE_VIRTUAL_EXT = "virtual_extension";
     static final String PORTRAIT_SUPER_SCREEN = "prefer_portrait_super_screen";
     private static final int CAPTURE_LIVE = 1, PREPARE_TOPOLOGY = 2, TOGGLE_EXCLUSIVE = 3;
     private static final String SCALE_SUFFIX = ":windows_scale:";
@@ -142,17 +146,39 @@ public final class MonitorSelection {
         return draft == null ? gathersWindows(activity, host) : draft;
     }
 
+    public static String getPreferredDisplayMode(android.content.Context context, String host) {
+        if (context == null || host == null || host.isEmpty()) return DISPLAY_MODE_PHYSICAL;
+        SharedPreferences prefs = context.getSharedPreferences(PREFERENCES, 0);
+        String base = key(baseDisplayProfile(host));
+        String mode = prefs.getString(base + DISPLAY_MODE_SUFFIX, null);
+        if (DISPLAY_MODE_SUPER.equals(mode) || DISPLAY_MODE_VIRTUAL_EXT.equals(mode) || DISPLAY_MODE_PHYSICAL.equals(mode)) {
+            return mode;
+        }
+        return prefs.getBoolean(base + PREFER_SUPER_SCREEN_SUFFIX, false)
+                ? DISPLAY_MODE_SUPER : DISPLAY_MODE_PHYSICAL;
+    }
+
+    public static void setPreferredDisplayMode(android.content.Context context, String host, String mode) {
+        if (context == null || host == null || host.isEmpty()) return;
+        String normalized = DISPLAY_MODE_SUPER.equals(mode) ? DISPLAY_MODE_SUPER
+                : (DISPLAY_MODE_VIRTUAL_EXT.equals(mode) ? DISPLAY_MODE_VIRTUAL_EXT : DISPLAY_MODE_PHYSICAL);
+        String base = key(baseDisplayProfile(host));
+        context.getSharedPreferences(PREFERENCES, 0).edit()
+                .putString(base + DISPLAY_MODE_SUFFIX, normalized)
+                .putBoolean(base + PREFER_SUPER_SCREEN_SUFFIX, DISPLAY_MODE_SUPER.equals(normalized))
+                .apply();
+    }
+
+    public static boolean isVirtualExtensionPreferred(android.content.Context context, String host) {
+        return DISPLAY_MODE_VIRTUAL_EXT.equals(getPreferredDisplayMode(context, host));
+    }
+
     public static boolean isSuperScreenPreferred(android.content.Context context, String host) {
-        if (context == null || host == null || host.isEmpty()) return false;
-        return context.getSharedPreferences(PREFERENCES, 0)
-                .getBoolean(key(baseDisplayProfile(host)) + PREFER_SUPER_SCREEN_SUFFIX, false);
+        return DISPLAY_MODE_SUPER.equals(getPreferredDisplayMode(context, host));
     }
 
     public static void setSuperScreenPreferred(android.content.Context context, String host, boolean preferred) {
-        if (context == null || host == null || host.isEmpty()) return;
-        context.getSharedPreferences(PREFERENCES, 0).edit()
-                .putBoolean(key(baseDisplayProfile(host)) + PREFER_SUPER_SCREEN_SUFFIX, preferred)
-                .apply();
+        setPreferredDisplayMode(context, host, preferred ? DISPLAY_MODE_SUPER : DISPLAY_MODE_PHYSICAL);
     }
 
     /** Reuse the last stable device ID; only ask again if that display disappeared. */
@@ -176,12 +202,17 @@ public final class MonitorSelection {
                 () -> cancelReconnect(activity));
         ((GuardedSelection) selected).progress = loading;
         new Thread(() -> {
-            com.limelight.piulink.access.DeviceAccessFlow.warmLaunchPermit(
-                    activity, baseDisplayProfile(host), address);
+            final String baseHost = baseDisplayProfile(host);
+            Thread warmPermit = new Thread(
+                    () -> com.limelight.piulink.access.DeviceAccessFlow.warmLaunchPermit(
+                            activity, baseHost, address),
+                    "PiuLink warm permit");
+            warmPermit.setDaemon(true);
+            warmPermit.start();
             long inventoryStarted = android.os.SystemClock.elapsedRealtime();
             DisplayInventoryClient.Inventory inventory;
             try {
-                inventory = DisplayInventoryClient.fetchCached(activity, baseDisplayProfile(host), address);
+                inventory = DisplayInventoryClient.fetchCached(activity, baseHost, address);
                 LimeLog.info("PiuLink launch inventory ready in " +
                         (android.os.SystemClock.elapsedRealtime() - inventoryStarted) + " ms");
             }
@@ -198,11 +229,36 @@ public final class MonitorSelection {
                 });
                 return;
             }
+            String saved = preferences(activity).getString(key(host) + DEVICE_SUFFIX, "");
+            boolean effectiveVirtualApp = virtualApp;
+            DisplayInventoryClient.Display target = DisplayInventoryClient.defaultDisplay(inventory, saved, effectiveVirtualApp);
+            if (target != null && !activity.isFinishing() && !activity.isDestroyed() && isCurrent(activity, selected)) {
+                int width = 0, height = 0, fps = 0;
+                boolean needVirtualPicker = false;
+                if (effectiveVirtualApp && target.virtual) {
+                    DisplayInventoryClient.Mode mode = preferredMode(activity, host, supportedModes(activity, target));
+                    if (mode == null && !target.managedVirtual) {
+                        needVirtualPicker = true;
+                    } else if (mode != null) {
+                        width = mode.width;
+                        height = mode.height;
+                        fps = mode.fps;
+                    }
+                } else {
+                    DisplayInventoryClient.Mode mode = physicalMode(activity, host, address, target);
+                    width = mode.width; height = mode.height; fps = mode.fps;
+                }
+                if (!needVirtualPicker) {
+                    boolean exclusive = target.supportsExclusiveCapture && (target.virtual ? effectiveVirtualApp :
+                            !isVirtualSelected(activity, host) && usesPhysicalDisplayExclusively(activity, host));
+                    int scalePercent = preferredScale(activity, host, target);
+                    prepareAndAccept(activity, host, address, selected, target, exclusive,
+                            width, height, fps, scalePercent);
+                    return;
+                }
+            }
             activity.runOnUiThread(() -> {
                 if (activity.isFinishing() || activity.isDestroyed() || !isCurrent(activity, selected)) { loading.dismiss(); return; }
-                String saved = preferences(activity).getString(key(host) + DEVICE_SUFFIX, "");
-                boolean effectiveVirtualApp = virtualApp;
-                DisplayInventoryClient.Display target = DisplayInventoryClient.defaultDisplay(inventory, saved, effectiveVirtualApp);
                 if (target == null && effectiveVirtualApp) {
                     loading.dismiss();
                     cancelReconnect(activity);
@@ -341,6 +397,51 @@ public final class MonitorSelection {
                                                boolean superScreen, String sessionId, CaptureChanged captureChanged) {
         if (activity == null || superScreen || hostUuid == null || hostUuid.isEmpty() ||
                 address == null || address.isEmpty() || sessionId == null || sessionId.isEmpty()) {
+            return;
+        }
+        if (isVirtualExtensionPreferred(activity, hostUuid)) {
+            new Thread(() -> {
+                for (int attempt = 0; attempt < 8; attempt++) {
+                    if (activity.isFinishing() || activity.isDestroyed()) return;
+                    if (attempt > 0) {
+                        try { Thread.sleep(380); } catch (InterruptedException interrupted) { return; }
+                    }
+                    try {
+                        org.json.JSONObject result = DisplayInventoryClient.sessionDisplays(
+                                activity, address, sessionId, "extend-virtual", null, -1, false, null);
+                        org.json.JSONObject ext = result.optJSONObject("virtualExtension");
+                        if (ext != null && ext.optBoolean("active")) {
+                            String vKey = SessionDisplayControls.findVirtualCaptureKey(result);
+                            if (vKey != null && !vKey.isEmpty()) {
+                                org.json.JSONObject switched = DisplayInventoryClient.sessionDisplays(
+                                        activity, address, sessionId, "capture", vKey, -1, false, null);
+                                org.json.JSONObject video = switched.optJSONObject("encodedVideo");
+                                if (captureChanged != null && video != null && video.optInt("width") > 0 && video.optInt("height") > 0) {
+                                    final int vw = video.optInt("width");
+                                    final int vh = video.optInt("height");
+                                    activity.runOnUiThread(() -> {
+                                        if (!activity.isFinishing() && !activity.isDestroyed()) {
+                                            captureChanged.move(vw, vh);
+                                        }
+                                    });
+                                }
+                            }
+                            com.limelight.LimeLog.info("MonitorSelection restored extended virtual display");
+                            return;
+                        }
+                        if (ext != null && !ext.optBoolean("available")) {
+                            return;
+                        }
+                    } catch (DisplayInventoryClient.SessionError error) {
+                        if ("unsupported".equals(error.reason) || "invalid_request".equals(error.reason)) {
+                            return;
+                        }
+                        com.limelight.LimeLog.warning("MonitorSelection restore virtual extension error: " + error.reason);
+                    } catch (Exception failure) {
+                        com.limelight.LimeLog.warning("MonitorSelection restore virtual extension retry: " + failure.getMessage());
+                    }
+                }
+            }, "PiuLink restore virtual extension").start();
             return;
         }
         SharedPreferences saved = preferences(activity);
@@ -682,11 +783,15 @@ public final class MonitorSelection {
                 }
                 selection.captureChanged.move(acknowledged.width, acknowledged.height);
                 if (remember) {
+                    String nextMode = acknowledged.virtual
+                            ? (isSuperScreenProfile(host) ? DISPLAY_MODE_SUPER : DISPLAY_MODE_VIRTUAL_EXT)
+                            : DISPLAY_MODE_PHYSICAL;
                     preferences(activity).edit().putString(key(host) + DEVICE_SUFFIX, acknowledged.deviceId)
                             .putBoolean(key(host) + ":virtual", acknowledged.virtual)
                             .putBoolean(key(host) + EXCLUSIVE_SUFFIX, false)
+                            .putString(key(baseDisplayProfile(host)) + DISPLAY_MODE_SUFFIX, nextMode)
                             .putBoolean(key(baseDisplayProfile(host)) + PREFER_SUPER_SCREEN_SUFFIX,
-                                    acknowledged.virtual && isSuperScreenProfile(host))
+                                    DISPLAY_MODE_SUPER.equals(nextMode))
                             .apply();
                 }
                 android.widget.Toast.makeText(activity, acknowledged.name, android.widget.Toast.LENGTH_SHORT).show();
@@ -732,7 +837,7 @@ public final class MonitorSelection {
                 selection.streamMode.superScreenSwitched(superScreen, width, height, fps);
             }
         };
-        return SessionDisplayControls.open(activity, address, selection.session, streamMode, (panel, inventory) -> {
+        return SessionDisplayControls.open(activity, physicalProfile, address, selection.session, streamMode, (panel, inventory) -> {
             String activeProfile = liveSuperScreen[0] ? superProfile : physicalProfile;
             int currentIndex = currentScreen(activity, activeProfile, inventory.displays);
             DisplayInventoryClient.Display current = currentIndex < 0 ? null : inventory.displays.get(currentIndex);
@@ -775,7 +880,10 @@ public final class MonitorSelection {
                 }
             }
             panel.addSuperScreen(superScreen, virtual != null, useSuperScreen);
-            panel.addVirtualExtension(inventory, target -> switchTo(activity, activeProfile, selection, target, panel::refresh, false));
+            panel.addVirtualExtension(inventory, target -> {
+                setPreferredDisplayMode(activity, physicalProfile, DISPLAY_MODE_VIRTUAL_EXT);
+                switchTo(activity, activeProfile, selection, target, panel::refresh, false);
+            });
 
             for (DisplayInventoryClient.Display display : inventory.displays) {
                 if (display.isSuperScreenTarget()) continue;
@@ -796,6 +904,8 @@ public final class MonitorSelection {
                                             .putString(key(physicalProfile) + DEVICE_SUFFIX, display.deviceId)
                                             .putBoolean(key(physicalProfile) + ":virtual", false)
                                             .putBoolean(key(physicalProfile) + EXCLUSIVE_SUFFIX, false)
+                                            .putString(key(baseDisplayProfile(physicalProfile)) + DISPLAY_MODE_SUFFIX, DISPLAY_MODE_PHYSICAL)
+                                            .putBoolean(key(baseDisplayProfile(physicalProfile)) + PREFER_SUPER_SCREEN_SUFFIX, false)
                                             .apply();
                                     panel.switchSuperScreen(false, display.deviceId, savedPhysMode, fallback);
                                 };
@@ -820,42 +930,26 @@ public final class MonitorSelection {
         if (selection == null || selection.streamMode == null) return true;
         PreferenceConfiguration prefs = PreferenceConfiguration.readPreferences(activity);
         int prefFps = prefs.fps > 0 ? prefs.fps : 60;
+        // Host live_switch_capture scales any landscape physical monitor (e.g. 4K/2K)
+        // seamlessly into the active stream encoder dimensions without reconnecting.
+        // Only fall back to a confirmed reconnect when the target is portrait and exceeds
+        // the current decoder's vertical capacity.
+        int targetW = 0;
+        int targetH = 0;
+        int targetFps = prefFps;
         if (savedPhysMode != null && savedPhysMode.width > 0 && savedPhysMode.height > 0) {
-            int fps = savedPhysMode.fps > 0 ? savedPhysMode.fps
-                    : (targetDisplay != null && targetDisplay.refreshRate > 0 ? targetDisplay.refreshRate : prefFps);
-            return selection.streamMode.supports(savedPhysMode.width, savedPhysMode.height, fps > 0 ? fps : 60);
+            targetW = savedPhysMode.width;
+            targetH = savedPhysMode.height;
+            if (savedPhysMode.fps > 0) targetFps = savedPhysMode.fps;
+        } else if (targetDisplay != null && targetDisplay.width > 0 && targetDisplay.height > 0) {
+            targetW = targetDisplay.width;
+            targetH = targetDisplay.height;
+            if (targetDisplay.refreshRate > 0) targetFps = targetDisplay.refreshRate;
         }
-        if (targetDisplay != null && targetDisplay.width > 0 && targetDisplay.height > 0) {
-            int fps = targetDisplay.refreshRate > 0 ? targetDisplay.refreshRate : prefFps;
-            return selection.streamMode.supports(targetDisplay.width, targetDisplay.height, fps > 0 ? fps : 60);
+        if (targetH > targetW && targetW > 0) {
+            return selection.streamMode.supports(targetW, targetH, targetFps > 0 ? targetFps : 60);
         }
-        if (targetDisplay != null && targetDisplay.modes != null && !targetDisplay.modes.isEmpty()) {
-            int maxW = 0;
-            int maxH = 0;
-            int maxFps = prefFps;
-            for (DisplayInventoryClient.Mode m : targetDisplay.modes) {
-                if ((long) m.width * m.height > (long) maxW * maxH) {
-                    maxW = m.width;
-                    maxH = m.height;
-                    if (m.fps > 0) maxFps = m.fps;
-                }
-            }
-            if (maxW > 0 && maxH > 0) {
-                return selection.streamMode.supports(maxW, maxH, Math.min(maxFps, prefFps));
-            }
-        }
-        boolean portraitInitialized = (currentDisplay != null && currentDisplay.height > currentDisplay.width)
-                || (prefs.height > prefs.width);
-        if (portraitInitialized) {
-            // Detached physical monitor dimensions are unknown; verify the active portrait decoder
-            // can handle landscape 1080p/2K/4K without overflowing MediaCodec KEY_MAX_WIDTH.
-            return selection.streamMode.supports(1920, 1080, prefFps)
-                    && selection.streamMode.supports(2560, 1440, prefFps)
-                    && selection.streamMode.supports(3840, 2160, prefFps);
-        }
-        int checkW = Math.max(1920, Math.max(prefs.width, prefs.height));
-        int checkH = Math.max(1080, Math.min(prefs.width, prefs.height));
-        return selection.streamMode.supports(checkW, checkH, prefFps);
+        return true;
     }
 
     private static DisplayInventoryClient.Mode savedPhysicalSessionMode(Activity activity, String physicalProfile) {
@@ -1557,9 +1651,11 @@ public final class MonitorSelection {
                         // display accepts a Host-side desktop mode; physical displays keep
                         // their Windows mode even when they are the only active display.
                         if (permit == null) {
+                            long permitStarted = android.os.SystemClock.elapsedRealtime();
                             permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(activity, uuid,
                                     hostAddress, accessPassword, askOwner);
                             permitIssued = android.os.SystemClock.elapsedRealtime();
+                            LimeLog.info("PiuLink launch permit ready in " + (permitIssued - permitStarted) + " ms");
                         }
                         if (guarded.confirmedRunningAppId > 0 && guarded.takeover != null) {
                             int expectedApp = guarded.confirmedRunningAppId;
@@ -1567,12 +1663,15 @@ public final class MonitorSelection {
                             guarded.takeoverOffered = true;
                             endExistingStream(activity, selected, preparing, guarded.takeover.call(), expectedApp);
                         }
+                        long selectStarted = android.os.SystemClock.elapsedRealtime();
                         DisplayInventoryClient.select(activity, uuid, hostAddress,
                                 display == null ? null : display.deviceId, exclusive,
                                 display != null && exclusive ? activeWidth : 0,
                                 display != null && exclusive ? activeHeight : 0,
                                 display != null && !display.virtual && !exclusive &&
                                         desiredGather(activity, hostId, selected), scalePercent, activeFps, lease.requestId, permit);
+                        LimeLog.info("PiuLink display select ready in " +
+                                (android.os.SystemClock.elapsedRealtime() - selectStarted) + " ms");
                         if (!isCurrent(activity, selected)) {
                             release(activity, lease.hostId, hostAddress, lease.requestId);
                             throw new java.io.IOException("Display request cancelled");
@@ -2062,6 +2161,7 @@ public final class MonitorSelection {
         if (display == null) {
             editor.remove(key(host)).remove(key(host) + DEVICE_SUFFIX).remove(key(host) + ":virtual")
                     .remove(key(host) + ":label").remove(key(host) + ":exclusive")
+                    .remove(key(baseDisplayProfile(host)) + DISPLAY_MODE_SUFFIX)
                     .remove(key(baseDisplayProfile(host)) + PREFER_SUPER_SCREEN_SUFFIX);
             editor.apply();
             selected.accept(-1, 0, 0, 0, preparedId);
@@ -2071,13 +2171,18 @@ public final class MonitorSelection {
             } else {
                 editor.remove(scaleKey(host, display.deviceId));
             }
+            boolean isSuperMode = display.virtual && exclusive;
             editor.remove(key(host)).remove(key(host) + ":label")
                     .putString(key(host) + DEVICE_SUFFIX, display.deviceId)
                     .putBoolean(key(host) + ":virtual", display.virtual)
                     .putBoolean(key(host) + EXCLUSIVE_SUFFIX, exclusive)
-                    .putBoolean(key(baseDisplayProfile(host)) + PREFER_SUPER_SCREEN_SUFFIX,
-                            display.virtual && exclusive)
-                    .apply();
+                    .putBoolean(key(baseDisplayProfile(host)) + PREFER_SUPER_SCREEN_SUFFIX, isSuperMode);
+            if (isSuperMode) {
+                editor.putString(key(baseDisplayProfile(host)) + DISPLAY_MODE_SUFFIX, DISPLAY_MODE_SUPER);
+            } else if (!isVirtualExtensionPreferred(activity, host)) {
+                editor.putString(key(baseDisplayProfile(host)) + DISPLAY_MODE_SUFFIX, DISPLAY_MODE_PHYSICAL);
+            }
+            editor.apply();
             int effectiveFps = fps > 0 ? fps : (exclusive && width > 0 ? 60 : 0);
             selected.accept(display.captureIndex, width, height, effectiveFps, preparedId);
         }

@@ -120,6 +120,20 @@ pub(super) fn drain_control_commands<C: ControlCommandSink>(
     (flushed, send_fatal)
 }
 
+const IDLE_POLL_FAST: Duration = Duration::from_micros(250);
+const IDLE_POLL_MID: Duration = Duration::from_millis(1);
+const IDLE_POLL_MAX: Duration = Duration::from_millis(4);
+
+fn adaptive_idle_poll(idle_streak: u32) -> Duration {
+    if idle_streak < 8 {
+        IDLE_POLL_FAST
+    } else if idle_streak < 24 {
+        IDLE_POLL_MID
+    } else {
+        IDLE_POLL_MAX
+    }
+}
+
 pub(super) fn run_control_loop(
     control: &mut ControlStream,
     cmd_rx: CommandReceiver,
@@ -135,6 +149,7 @@ pub(super) fn run_control_loop(
     let mut sending_text: Option<(String, usize)> = None;
     let mut manual_op1_seen = false;
     let mut manual_op2_inflight = 0usize;
+    let mut idle_streak: u32 = 0;
     while !stopped.load(Ordering::Acquire) {
         let seen = telemetry.video_frames_seen.load(Ordering::Relaxed);
         let decoded = telemetry.video_frames_decoded.load(Ordering::Acquire);
@@ -159,9 +174,12 @@ pub(super) fn run_control_loop(
         }
 
         let mut remote_terminated = if send_fatal { Some(-1) } else { None };
+        let mut had_incoming = false;
         if remote_terminated.is_none()
             && control
-                .service(|ev| match ev {
+                .service(|ev| {
+                    had_incoming = true;
+                    match ev {
                     IncomingControl::Rumble {
                         controller,
                         low,
@@ -203,6 +221,7 @@ pub(super) fn run_control_loop(
                     IncomingControl::Terminated(code) => {
                         remote_terminated = Some(code);
                     }
+                    }
                 })
                 .is_err()
         {
@@ -229,6 +248,7 @@ pub(super) fn run_control_loop(
             last_rtt_update = Instant::now();
         }
 
+        let mut bitrate_sent = false;
         if seen > 0 || decoded > 0 {
             if let Some(rate) = &mut live_bitrate {
                 let sample = telemetry.bitrate_sample.as_ref()
@@ -238,7 +258,10 @@ pub(super) fn run_control_loop(
                     rate.poll(started.elapsed().as_millis() as i64, sample, rtt.max(0))
                 {
                     match control.send_piulink_control(op, value) {
-                        Ok(()) => control.flush(),
+                        Ok(()) => {
+                            bitrate_sent = true;
+                            control.flush();
+                        }
                         Err(err) => {
                             rate.cancel_pending();
                             if is_fatal_control_send_error(&err) {
@@ -258,9 +281,23 @@ pub(super) fn run_control_loop(
             }
         }
 
-        if sending_text.is_some() { continue; }
-        match cmd_rx.receiver.recv_timeout(Duration::from_micros(250)) {
-            Ok(cmd) => pending_cmd = Some(cmd),
+        if sending_text.is_some() {
+            idle_streak = 0;
+            continue;
+        }
+        if flushed || had_incoming || bitrate_sent {
+            idle_streak = 0;
+        } else {
+            idle_streak = idle_streak.saturating_add(1);
+        }
+        match cmd_rx
+            .receiver
+            .recv_timeout(adaptive_idle_poll(idle_streak))
+        {
+            Ok(cmd) => {
+                idle_streak = 0;
+                pending_cmd = Some(cmd);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }

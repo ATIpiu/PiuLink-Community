@@ -1023,9 +1023,9 @@ void handleIncomingJsonLine(NSData* lineData) {
                 if ([dict[@"micAvailable"] isKindOfClass:[NSNumber class]])
                     gUiState.micAvailable = [dict[@"micAvailable"] boolValue];
                 if ([dict[@"mic"] isKindOfClass:[NSString class]])
-                    gUiState.mic = [dict[@"mic"] UTF8String];
+                    gUiState.mic = [dict[@"mic"] UTF8String] ?: "";
                 if ([dict[@"micDetail"] isKindOfClass:[NSString class]])
-                    gUiState.micDetail = [dict[@"micDetail"] UTF8String];
+                    gUiState.micDetail = [dict[@"micDetail"] UTF8String] ?: "";
                 if ([dict[@"hud"] isKindOfClass:[NSNumber class]])
                     gUiState.hud = [dict[@"hud"] boolValue];
                 if ([dict[@"localCursor"] isKindOfClass:[NSNumber class]])
@@ -1044,9 +1044,9 @@ void handleIncomingJsonLine(NSData* lineData) {
                 if ([dict[@"ceilingKbps"] isKindOfClass:[NSNumber class]])
                     gUiState.ceilingKbps = [dict[@"ceilingKbps"] intValue];
                 if ([dict[@"bitrateStatus"] isKindOfClass:[NSString class]])
-                    gUiState.bitrateStatus = [dict[@"bitrateStatus"] UTF8String];
+                    gUiState.bitrateStatus = [dict[@"bitrateStatus"] UTF8String] ?: "";
                 if ([dict[@"displayStatus"] isKindOfClass:[NSString class]])
-                    gUiState.displayStatus = [dict[@"displayStatus"] UTF8String];
+                    gUiState.displayStatus = [dict[@"displayStatus"] UTF8String] ?: "";
                 syncRustStateLocked();
             }
             if (hasMuted) applyEngineAudioMute(mutedValue);
@@ -1066,8 +1066,8 @@ void handleIncomingJsonLine(NSData* lineData) {
                         if (![entry isKindOfClass:[NSDictionary class]]) continue;
                         NSDictionary* d = static_cast<NSDictionary*>(entry);
                         MacDisplayItem item;
-                        if ([d[@"key"] isKindOfClass:[NSString class]]) item.key = [d[@"key"] UTF8String];
-                        if ([d[@"name"] isKindOfClass:[NSString class]]) item.name = [d[@"name"] UTF8String];
+                        if ([d[@"key"] isKindOfClass:[NSString class]]) item.key = [d[@"key"] UTF8String] ?: "";
+                        if ([d[@"name"] isKindOfClass:[NSString class]]) item.name = [d[@"name"] UTF8String] ?: "";
                         if ([d[@"virtual"] isKindOfClass:[NSNumber class]]) item.isVirtual = [d[@"virtual"] boolValue];
                         if ([d[@"capture"] isKindOfClass:[NSNumber class]]) item.isCapture = [d[@"capture"] boolValue];
                         if ([d[@"active"] isKindOfClass:[NSNumber class]]) item.isActive = [d[@"active"] boolValue];
@@ -1080,7 +1080,7 @@ void handleIncomingJsonLine(NSData* lineData) {
                 if ([res isKindOfClass:[NSArray class]]) {
                     for (id r in res) {
                         if ([r isKindOfClass:[NSString class]]) {
-                            gUiState.resolutions.emplace_back([r UTF8String]);
+                            gUiState.resolutions.emplace_back([r UTF8String] ?: "");
                         }
                     }
                 }
@@ -2563,14 +2563,15 @@ void ipcLoop() {
 - (void)menuDidClose:(NSMenu*)menu {
     (void)menu;
     self.menuCurrentlyOpen = NO;
+    self.chromeCursorOverride = NO;
     self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 2.5;
-    [self restoreHiddenCursorIfNeeded];
+    [self restoreCursorAfterChromeIfNeeded];
     wakeCocoaEventLoop();
 }
 
 - (void)onOpenMenu:(NSView*)anchorView {
     self.chromeCursorOverride = YES;
-    SDL_ShowCursor(SDL_ENABLE);
+    [self revealCursorForChrome];
     MacStreamUiState snapshot;
     {
         std::lock_guard<std::mutex> lock(gStateMutex);

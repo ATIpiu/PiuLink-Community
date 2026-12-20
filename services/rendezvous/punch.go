@@ -538,15 +538,18 @@ func (s *punchState) serveV3(w http.ResponseWriter, r *http.Request, key string,
 			w.WriteHeader(403)
 			return
 		}
-		if len(c.v3Events[role]) >= maxV3Events {
-			w.WriteHeader(http.StatusTooManyRequests)
-			return
+		var seq uint32 = 1
+		if n := len(c.v3Events[role]); n > 0 {
+			seq = c.v3Events[role][n-1].Seq + 1
 		}
-		seq := uint32(len(c.v3Events[role]) + 1)
 		ev := signalEvent{
 			Seq:        seq,
 			ServerTime: now.UnixMilli(),
 			Payload:    append(json.RawMessage(nil), trimmed...),
+		}
+		if len(c.v3Events[role]) >= maxV3Events {
+			drop := len(c.v3Events[role]) - maxV3Events + 1
+			c.v3Events[role] = append([]signalEvent(nil), c.v3Events[role][drop:]...)
 		}
 		c.v3Events[role] = append(c.v3Events[role], ev)
 		c.v3Seen[role] = true

@@ -9,7 +9,7 @@ use std::{
 
 mod enet;
 
-const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(8);
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(250);
 const MAX_MESSAGE: usize = 128 * 1024;
 const DATE: (&str, &str) = ("If-Modified-Since", "Thu, 01 Jan 1970 00:00:00 GMT");
@@ -215,7 +215,7 @@ pub(crate) fn negotiate_with_microphone(request: &SetupRequest<'_>, stopped: &At
             "GameStream versions before generation 5 are unsupported",
         ));
     }
-    let legacy_enet = (5..=7).contains(&major) && patch < 404;
+    let legacy_enet = (major, minor, patch) < (7, 1, 404);
     if request.width == 0
         || request.width > 8192
         || request.height == 0
@@ -638,11 +638,11 @@ impl Response {
             }
             response.fields.push((name, value.trim().to_owned()));
         }
-        if response
-            .get("cseq")
-            .and_then(|value| value.parse::<u32>().ok())
-            != Some(sequence)
-        {
+        if let Some(raw_cseq) = response.get("cseq") {
+            if raw_cseq.parse::<u32>().ok() != Some(sequence) {
+                return Err(invalid("RTSP response sequence does not match the request"));
+            }
+        } else if status == 200 {
             return Err(invalid("RTSP response sequence does not match the request"));
         }
         Ok((response, &message[end + 4..]))

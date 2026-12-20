@@ -273,6 +273,7 @@ impl D3dPresenter {
                 .ok_or_else(|| Error::from(E_UNEXPECTED))?;
             unsafe {
                 if target != inner.size {
+                    inner.renderer.clear_rtv_cache();
                     inner.chain.ResizeBuffers(
                         0,
                         target.0,
@@ -549,6 +550,7 @@ struct VideoProcessor {
     sampler: ID3D11SamplerState,
     color: VideoColor,
     inputs: Option<InputTextures>,
+    cached_rtv: Option<(usize, ID3D11RenderTargetView)>,
 }
 
 struct InputTextures {
@@ -601,7 +603,12 @@ impl VideoProcessor {
             sampler,
             color,
             inputs: None,
+            cached_rtv: None,
         })
+    }
+
+    fn clear_rtv_cache(&mut self) {
+        self.cached_rtv = None;
     }
 
     unsafe fn blit(
@@ -646,10 +653,19 @@ impl VideoProcessor {
             )?;
         }
 
-        let mut rtv = None;
-        self.device
-            .CreateRenderTargetView(destination, None, Some(&mut rtv))?;
-        let rtv = rtv.ok_or_else(|| Error::from(E_UNEXPECTED))?;
+        let key = destination.as_raw() as usize;
+        let rtv = match &self.cached_rtv {
+            Some((cached_key, cached_rtv)) if *cached_key == key => cached_rtv.clone(),
+            _ => {
+                let mut rtv = None;
+                self.device
+                    .CreateRenderTargetView(destination, None, Some(&mut rtv))?;
+                let rtv = rtv.ok_or_else(|| Error::from(E_UNEXPECTED))?;
+                // The RTV holds a strong COM reference to `destination`, so `key` cannot be reused while cached.
+                self.cached_rtv = Some((key, rtv.clone()));
+                rtv
+            }
+        };
 
         let viewport = D3D11_VIEWPORT {
             TopLeftX: 0.0,

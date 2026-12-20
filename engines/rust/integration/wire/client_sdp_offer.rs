@@ -157,11 +157,12 @@ fn build(c: &Configuration, address: &str, style: OfferStyle) -> io::Result<(Sdp
         sdp.attr(name, number)?;
     }
 
-    let mut bitrate = (f64::from(c.bitrate) * 0.80) as i32;
+    let configured_bitrate = c.bitrate.max(0);
+    let mut bitrate = (f64::from(configured_bitrate) * 0.80) as i32;
     if !c.local && bitrate > 500 {
         bitrate -= 500;
     }
-    bitrate = bitrate.min(100_000);
+    bitrate = bitrate.clamp(0, 100_000);
     if major >= 5 {
         for key in [
             "x-nv-video[0].initialBitrateKbps",
@@ -172,7 +173,7 @@ fn build(c: &Configuration, address: &str, style: OfferStyle) -> io::Result<(Sdp
             sdp.attr(key, bitrate)?;
         }
         if sunshine {
-            sdp.attr("x-ml-video.configuredBitrateKbps", c.bitrate as u32)?;
+            sdp.attr("x-ml-video.configuredBitrateKbps", configured_bitrate as u32)?;
         }
     } else {
         if !c.local {

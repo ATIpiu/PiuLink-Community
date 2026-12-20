@@ -516,7 +516,20 @@ fn find_agent_consent_dialogs(pids: &HashSet<u32>) -> Vec<HWND> {
             let w = rc.right - rc.left;
             let h = rc.bottom - rc.top;
             if w >= 200 && h >= 100 {
-                ctx.found.push(hwnd);
+                let mut cls = [0u16; 64];
+                let clen = GetClassNameW(hwnd, &mut cls);
+                let cls_name = String::from_utf16_lossy(&cls[..clen.max(0) as usize]);
+                if cls_name.eq_ignore_ascii_case("ConsoleWindowClass") {
+                    return true.into();
+                }
+                let is_std_dialog = cls_name == "#32770";
+                let has_consent_btn =
+                    find_dialog_button(hwnd, true).is_some() || find_dialog_button(hwnd, false).is_some();
+                if is_std_dialog && has_consent_btn {
+                    ctx.found.push(hwnd);
+                } else if !is_std_dialog && has_consent_btn && !read_dialog_prompt(hwnd).is_empty() {
+                    ctx.found.push(hwnd);
+                }
             }
         }
         true.into()

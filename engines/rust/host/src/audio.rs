@@ -8,7 +8,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -26,9 +26,174 @@ use windows::{
 };
 use zeroize::Zeroizing;
 
+pub(crate) fn clone_route(route: &crate::audio_route::Route) -> crate::audio_route::Route {
+    crate::audio_route::Route {
+        sinks: route.sinks.clone(),
+        local_playback: route.local_playback,
+        continuous: route.continuous,
+        ownership: route.ownership.clone(),
+    }
+}
+
+struct EndpointGuard {
+    endpoint: Option<crate::media_udp::Endpoint>,
+    slot: Arc<Mutex<Option<crate::media_udp::Endpoint>>>,
+}
+
+impl EndpointGuard {
+    fn new(
+        endpoint: crate::media_udp::Endpoint,
+        slot: Arc<Mutex<Option<crate::media_udp::Endpoint>>>,
+    ) -> Self {
+        Self {
+            endpoint: Some(endpoint),
+            slot,
+        }
+    }
+
+    fn as_ref(&self) -> &crate::media_udp::Endpoint {
+        self.endpoint
+            .as_ref()
+            .expect("endpoint present while worker is active")
+    }
+}
+
+impl Drop for EndpointGuard {
+    fn drop(&mut self) {
+        if let Some(endpoint) = self.endpoint.take() {
+            if let Ok(mut guard) = self.slot.lock() {
+                *guard = Some(endpoint);
+            }
+        }
+    }
+}
+
 pub struct Worker {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<Result<()>>>,
+}
+
+pub struct RecoverableWorker {
+    inner: Worker,
+    endpoint_slot: Arc<Mutex<Option<crate::media_udp::Endpoint>>>,
+    learned_addr: Arc<Mutex<Option<SocketAddr>>>,
+    started_at: Instant,
+}
+
+impl RecoverableWorker {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        endpoint: crate::media_udp::Endpoint,
+        key: &[u8; 16],
+        key_id: u32,
+        ms: u32,
+        bitrate: i32,
+        layout: AudioLayout,
+        route: crate::audio_route::Route,
+        qos: bool,
+        deadline: crate::session_timeout::Deadline,
+        known_addr: Option<SocketAddr>,
+    ) -> std::result::Result<Self, (crate::media_udp::Endpoint, anyhow::Error)> {
+        let secret = Zeroizing::new(*key);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let endpoint_slot = Arc::new(Mutex::new(None));
+        let learned_addr = Arc::new(Mutex::new(known_addr));
+        let worker_addr = learned_addr.clone();
+        let started_at = Instant::now();
+        let worker_guard = EndpointGuard::new(endpoint, endpoint_slot.clone());
+        let handle = thread::Builder::new().name("piulink-audio".into()).spawn(move || {
+            let guard = worker_guard;
+            let ep = guard.as_ref();
+            let addr = match known_addr {
+                Some(addr) => addr,
+                None => loop {
+                    if worker_stop.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let Some(timeout) = endpoint_poll_timeout(deadline, Instant::now()) else {
+                        bail!("audio endpoint timed out");
+                    };
+                    match ep.wait(timeout)? {
+                        Some(addr) => {
+                            ensure!(!deadline.expired(), "audio endpoint timed out");
+                            if let Ok(mut slot) = worker_addr.lock() {
+                                *slot = Some(addr);
+                            }
+                            break addr;
+                        }
+                        None => continue,
+                    }
+                },
+            };
+            let socket = ep.socket();
+            let _flow = crate::traffic_qos::Flow::enable(
+                socket,
+                addr,
+                crate::traffic_qos::Traffic::Audio,
+                qos,
+            );
+            transmit(
+                socket,
+                addr,
+                &secret,
+                key_id,
+                ms,
+                bitrate,
+                layout,
+                route,
+                &worker_stop,
+            )
+        });
+        match handle {
+            Ok(handle) => Ok(Self {
+                inner: Worker {
+                    stop,
+                    handle: Some(handle),
+                },
+                endpoint_slot,
+                learned_addr,
+                started_at,
+            }),
+            Err(error) => {
+                // `EndpointGuard` was constructed before `spawn`, so dropping the
+                // unstarted closure returns `endpoint` to `endpoint_slot`.
+                let ep = endpoint_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take());
+                match ep {
+                    Some(ep) => Err((ep, error.into())),
+                    None => unreachable!("EndpointGuard returns endpoint when spawn closure drops"),
+                }
+            }
+        }
+    }
+
+    pub fn started_at(&self) -> Instant {
+        self.started_at
+    }
+
+    pub fn check(&mut self) -> Result<()> {
+        self.inner.check()
+    }
+
+    /// Retrieves the worker's `Endpoint` and last learned client address after the worker
+    /// thread has finished (normal exit, error, or panic). Call after `check()` returns `Err`.
+    pub fn take_recovered(&mut self) -> (Option<crate::media_udp::Endpoint>, Option<SocketAddr>) {
+        if let Some(handle) = self.inner.handle.take() {
+            self.inner.stop.store(true, Ordering::Release);
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+        let endpoint = self
+            .endpoint_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let addr = self.learned_addr.lock().ok().and_then(|slot| *slot);
+        (endpoint, addr)
+    }
 }
 
 impl Worker {
@@ -279,6 +444,54 @@ mod timeout_tests {
         let fatal = send_audio_udp_with(|| Err(io::Error::from(io::ErrorKind::InvalidInput)))
             .unwrap_err();
         assert_eq!(fatal.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn endpoint_guard_returns_endpoint_on_error_and_panic_and_preserves_learned_addr() {
+        let network = crate::media_udp::MediaUdp::default();
+        let host: crate::listener::HostAddress = "127.0.0.1".parse().unwrap();
+        let ep = network
+            .subscribe(host.with_port(0), host, *b"audio-recover-01", true)
+            .unwrap();
+        let fixed = ep.socket().local_addr().unwrap();
+        let slot = Arc::new(Mutex::new(None));
+        let learned = Arc::new(Mutex::new(None));
+        let fake_client: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+
+        let worker_guard = EndpointGuard::new(ep, slot.clone());
+        let worker_learned = learned.clone();
+        let handle = thread::spawn(move || -> Result<()> {
+            let _guard = worker_guard;
+            *worker_learned.lock().unwrap() = Some(fake_client);
+            panic!("simulated audio worker panic");
+        });
+        let mut recoverable = RecoverableWorker {
+            inner: Worker {
+                stop: Arc::new(AtomicBool::new(false)),
+                handle: Some(handle),
+            },
+            endpoint_slot: slot,
+            learned_addr: learned,
+            started_at: Instant::now(),
+        };
+        while !recoverable.inner.handle.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        assert!(recoverable.check().is_err());
+        let (recovered_ep, recovered_addr) = recoverable.take_recovered();
+        let recovered_ep = recovered_ep.expect("endpoint must be returned after panic");
+        assert_eq!(recovered_ep.socket().local_addr().unwrap(), fixed);
+        assert_eq!(recovered_addr, Some(fake_client));
+
+        // While recovered endpoint is alive, duplicate cookie subscription is rejected.
+        assert!(network
+            .subscribe(fixed, host, *b"audio-recover-01", true)
+            .is_err());
+        // Dropping the recovered endpoint unregisters the cookie cleanly.
+        drop(recovered_ep);
+        let _rebound = network
+            .subscribe(fixed, host, *b"audio-recover-01", true)
+            .unwrap();
     }
 }
 impl Drop for Worker {

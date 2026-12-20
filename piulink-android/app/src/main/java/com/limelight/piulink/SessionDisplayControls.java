@@ -35,7 +35,7 @@ import java.util.concurrent.Executors;
 public final class SessionDisplayControls {
     private static final long REFRESH_INTERVAL_MS = 5000;
     private final Activity activity;
-    private final String host, session;
+    private final String host, profileKey, session;
     private final LinearLayout panel, content;
     private final TextView status;
     private final LinearLayout targets, displayPage, modeSegmentHost, secondarySection, secondaryCard;
@@ -66,6 +66,7 @@ public final class SessionDisplayControls {
     private DisplayInventoryClient.Inventory inventory;
     private JSONArray liveOutputs;
     private JSONObject virtualExtension;
+    private Boolean hostSuperScreenActive;
     private final java.util.Set<String> shownKeys = new java.util.HashSet<>();
 
     interface CaptureOptions {
@@ -74,14 +75,20 @@ public final class SessionDisplayControls {
 
     static SessionDisplayControls open(Activity activity, String host, String session,
             MonitorSelection.StreamMode streamMode, CaptureOptions captureOptions, LinearLayout parent) {
-        SessionDisplayControls controls = new SessionDisplayControls(activity, host, session, streamMode, captureOptions, parent);
+        return open(activity, null, host, session, streamMode, captureOptions, parent);
+    }
+
+    static SessionDisplayControls open(Activity activity, String profileKey, String host, String session,
+            MonitorSelection.StreamMode streamMode, CaptureOptions captureOptions, LinearLayout parent) {
+        SessionDisplayControls controls = new SessionDisplayControls(activity, profileKey, host, session, streamMode, captureOptions, parent);
         controls.refresh();
         return controls;
     }
 
-    private SessionDisplayControls(Activity activity, String host, String session,
+    private SessionDisplayControls(Activity activity, String profileKey, String host, String session,
             MonitorSelection.StreamMode streamMode, CaptureOptions captureOptions, LinearLayout parent) {
         this.activity = activity;
+        this.profileKey = profileKey;
         this.host = host;
         this.session = session;
         this.captureOptions = captureOptions;
@@ -351,11 +358,12 @@ public final class SessionDisplayControls {
         trackBg.setStroke(Math.max(1, dp(1)), ContextCompat.getColor(activity, R.color.plan_b_stream_bento_rim));
         track.setBackground(trackBg);
 
-        boolean physicalSelected = !modeSuperActive && !modeVirtualActive && modePhysicalActive;
-        boolean superSelected = modeSuperActive && !modeVirtualActive;
-        boolean virtualSelected = modeVirtualActive;
+        boolean superActive = hostSuperScreenActive != null ? hostSuperScreenActive : modeSuperActive;
+        boolean superSelected = superActive;
+        boolean virtualSelected = !superActive && modeVirtualActive;
+        boolean physicalSelected = !superActive && !modeVirtualActive && modePhysicalActive;
 
-        Runnable physicalClick = physicalSelected ? null : (modePhysicalSelect != null ? modePhysicalSelect : (modeSuperActive ? modeSuperSelect : null));
+        Runnable physicalClick = physicalSelected ? null : (modePhysicalSelect != null ? modePhysicalSelect : (superActive ? modeSuperSelect : null));
         Runnable superClick = superSelected ? null : (modeSuperAvailable ? modeSuperSelect : null);
         Runnable virtualClick = virtualSelected ? null : (modeVirtualAvailable ? modeVirtualSelect : null);
 
@@ -493,8 +501,9 @@ public final class SessionDisplayControls {
         boolean active = virtualExtension.optBoolean("active");
         if (!active && !virtualExtension.optBoolean("available")) return;
 
-        boolean capture = virtualExtension.optBoolean("capture");
-        boolean isClosing = active || capture;
+        boolean superActive = hostSuperScreenActive != null ? hostSuperScreenActive : modeSuperActive;
+        boolean capture = !superActive && virtualExtension.optBoolean("capture");
+        boolean isClosing = !superActive && (active || capture);
         String title = activity.getString(R.string.stream_virtual_extension);
         String detail = activity.getString(R.string.stream_virtual_extension_explained);
         Runnable toggle = () -> request(isClosing ? "close-virtual-extension" : "extend-virtual", null, -1,
@@ -734,8 +743,6 @@ public final class SessionDisplayControls {
             DisplayInventoryClient.Mode mode, Runnable fallbackUnsupported) {
         boolean resizing = "resize-display-stream".equals(action) || "resize-stream".equals(action);
         boolean switchingSuper = "enter-super-screen".equals(action) || "exit-super-screen".equals(action);
-        boolean closingVirtual = "close-virtual-extension".equals(action);
-        boolean hadVirtualCapture = virtualExtension != null && virtualExtension.optBoolean("capture");
         String revision = resizing
                 ? com.limelight.preferences.PreferenceConfiguration.displaySettingsRevision(activity) : null;
         if (requesting || !visible()) return;
@@ -768,6 +775,7 @@ public final class SessionDisplayControls {
         requests.execute(() -> {
             try {
                 JSONObject result = DisplayInventoryClient.sessionDisplays(activity, host, session, action, key, count, automatic, mode);
+                JSONObject renderedResult = result;
                 if ("stream-mode".equals(action)) {
                     JSONObject video = result.optJSONObject("encodedVideo");
                     if (video == null || video.optInt("fps") != mode.fps || video.optInt("width") != mode.width ||
@@ -777,22 +785,31 @@ public final class SessionDisplayControls {
                     });
                 } else if (switchingSuper) {
                     boolean enabledSuper = "enter-super-screen".equals(action);
+                    if (profileKey != null && !profileKey.isEmpty()) {
+                        MonitorSelection.setSuperScreenPreferred(activity, profileKey, enabledSuper);
+                    }
                     DisplayInventoryClient.Mode switched = DisplayInventoryClient.confirmedSessionSwitchMode(result, enabledSuper);
                     activity.runOnUiThread(() -> {
                         if (!activity.isFinishing() && !activity.isDestroyed()) {
                             streamMode.superScreenSwitched(enabledSuper, switched.width, switched.height, switched.fps);
                         }
                     });
-                } else if (closingVirtual && hadVirtualCapture) {
-                    try {
-                        DisplayInventoryClient.Mode switched = DisplayInventoryClient.confirmedSessionSwitchMode(result, false);
-                        activity.runOnUiThread(() -> {
-                            if (!activity.isFinishing() && !activity.isDestroyed()) {
-                                streamMode.superScreenSwitched(false, switched.width, switched.height, switched.fps);
+                } else if ("extend-virtual".equals(action) || "close-virtual-extension".equals(action)) {
+                    if (profileKey != null && !profileKey.isEmpty()) {
+                        MonitorSelection.setPreferredDisplayMode(activity, profileKey,
+                                "extend-virtual".equals(action)
+                                        ? MonitorSelection.DISPLAY_MODE_VIRTUAL_EXT
+                                        : MonitorSelection.DISPLAY_MODE_PHYSICAL);
+                    }
+                    if ("extend-virtual".equals(action)) {
+                        JSONObject ext = result.optJSONObject("virtualExtension");
+                        if (ext != null && ext.optBoolean("active") && !ext.optBoolean("capture")) {
+                            String vKey = findVirtualCaptureKey(result);
+                            if (vKey != null && !vKey.isEmpty()) {
+                                renderedResult = DisplayInventoryClient.sessionDisplays(
+                                        activity, host, session, "capture", vKey, -1, false, null);
                             }
-                        });
-                    } catch (DisplayInventoryClient.SessionError ignored) {
-                        // Capture may already have been on a physical display with no mode change.
+                        }
                     }
                 } else if (resizing) {
                     boolean virtual = isVirtualDesktopResult(result, key);
@@ -803,7 +820,8 @@ public final class SessionDisplayControls {
                             streamMode.resolutionApplied(desktop, virtual, revision);
                     });
                 }
-                activity.runOnUiThread(() -> { if (isOpen() && number == requestNumber) render(result); });
+                final JSONObject uiResult = renderedResult;
+                activity.runOnUiThread(() -> { if (isOpen() && number == requestNumber) render(uiResult); });
             } catch (Exception error) {
                 String reason = error instanceof DisplayInventoryClient.SessionError
                         ? ((DisplayInventoryClient.SessionError) error).reason : "";
@@ -835,6 +853,21 @@ public final class SessionDisplayControls {
                 });
             }
         });
+    }
+
+    static String findVirtualCaptureKey(JSONObject result) {
+        if (result == null) return null;
+        JSONArray outputs = result.optJSONArray("outputs");
+        if (outputs == null) return null;
+        for (int i = 0; i < outputs.length(); i++) {
+            JSONObject output = outputs.optJSONObject(i);
+            if (output != null && output.optBoolean("virtual") && output.optBoolean("active")
+                    && output.optBoolean("captureAllowed", true)) {
+                String k = output.optString("key");
+                if (k != null && !k.isEmpty()) return k;
+            }
+        }
+        return null;
     }
 
     static boolean isVirtualDesktopResult(JSONObject result, String key) {
@@ -886,6 +919,9 @@ public final class SessionDisplayControls {
         content.removeAllViews();
         liveOutputs = outputs;
         virtualExtension = state.optJSONObject("virtualExtension");
+        hostSuperScreenActive = state.has("superScreenActive")
+                ? state.optBoolean("superScreenActive")
+                : null;
         boolean captured = canManageOutputs();
         if (inventory != null) renderTargets(inventory);
         if (!captured) label(activity.getString(R.string.screen_capture_unknown));

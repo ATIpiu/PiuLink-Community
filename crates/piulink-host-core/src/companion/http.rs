@@ -546,22 +546,38 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
             };
             let owner = peer_fp.unwrap_or("unknown").to_string();
             let now = Instant::now();
-            let mut guard = ctx.lease.lock().unwrap_or_else(|e| e.into_inner());
             let ok = match req.action.as_str() {
                 "acquire" | "renew" | "switch" | "keepalive" | "commit" => {
-                    let conflict = guard
-                        .as_ref()
-                        .is_some_and(|l| l.expires_at > now && l.owner != owner);
-                    if conflict {
+                    let reserved_expires_at = now + DISPLAY_LEASE_TTL;
+                    let (acquired, prev_lease) = {
+                        let mut guard = ctx.lease.lock().unwrap_or_else(|e| e.into_inner());
+                        let conflict = guard
+                            .as_ref()
+                            .is_some_and(|l| l.expires_at > now && l.owner != owner);
+                        if conflict {
+                            (false, None)
+                        } else {
+                            let prev = guard.replace(ActiveDisplayLease {
+                                owner: owner.clone(),
+                                expires_at: reserved_expires_at,
+                            });
+                            (true, prev)
+                        }
+                    };
+                    if !acquired {
                         false
                     } else {
-                        *guard = Some(ActiveDisplayLease {
-                            owner: owner.clone(),
-                            expires_at: now + DISPLAY_LEASE_TTL,
-                        });
                         if let Some(fp) = peer_fp {
                             if let Err(err) = ctx.arm_stream_launch(&req.request_id, fp, peer_ip) {
-                                *guard = None;
+                                {
+                                    let mut guard =
+                                        ctx.lease.lock().unwrap_or_else(|e| e.into_inner());
+                                    if guard.as_ref().is_some_and(|l| {
+                                        l.owner == owner && l.expires_at == reserved_expires_at
+                                    }) {
+                                        *guard = prev_lease;
+                                    }
+                                }
                                 let detail = err.to_string();
                                 let status = if detail.contains("409") { 409 } else { 503 };
                                 return write_json_response(
@@ -578,6 +594,7 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     }
                 }
                 "release" | "abort" => {
+                    let mut guard = ctx.lease.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.as_ref().is_some_and(|l| l.owner == owner) {
                         *guard = None;
                     }
@@ -658,9 +675,9 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
             handle_displays_clipboard_route(ctx, method, reader, content_length)
         }
         ("GET", "/v1/microphone") => handle_microphone_route(ctx, reader, paired_tls, &headers),
-        ("GET", "/v1/ssh") => handle_ssh_route(ctx, reader, paired_tls, peer_ip),
+        ("GET", "/v1/ssh") => handle_ssh_route(ctx, reader, paired_tls, peer_ip, &headers),
         ("POST", "/v1/ssh/authorize") => {
-            handle_ssh_authorize_route(ctx, reader, content_length, paired_tls, peer_ip)
+            handle_ssh_authorize_route(ctx, reader, content_length, paired_tls, peer_ip, &headers)
         }
         ("POST", "/v1/transfer/pair") => {
             handle_transfer_pair_route(ctx, reader, content_length, paired_tls, peer_ip, peer_fp)

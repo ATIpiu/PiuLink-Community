@@ -226,7 +226,7 @@ $layerRules = @{
             'piulink-client-core', 'piulink-wire', 'piulink-tunnel', 'piulink-client-engine',
             'piulink-stream-host', 'piulink-windows-player', 'piulink-macos-capture',
             'piulink-web-host', 'piulink-file-transfer', 'moonlight-core', 'piulink-stream-core',
-            'piulink-windows-client', 'piulink-linux-sender',
+            'piulink-windows-client',
             'tokio', 'windows', 'windows-sys'
         )
     }
@@ -237,7 +237,7 @@ $layerRules = @{
             'piulink-stream-host', 'piulink-client-engine', 'piulink-tunnel', 'piulink-wire',
             'piulink-windows-player', 'piulink-macos-capture', 'piulink-web-host',
             'piulink-file-transfer', 'moonlight-core', 'piulink-stream-core',
-            'piulink-windows-client', 'piulink-linux-sender',
+            'piulink-windows-client',
             'tokio', 'windows', 'windows-sys'
         )
     }
@@ -248,7 +248,7 @@ $layerRules = @{
         Forbidden = @(
             'piulink-stream-host', 'piulink-client-engine', 'piulink-windows-player',
             'piulink-macos-capture', 'piulink-web-host', 'piulink-file-transfer',
-            'moonlight-core', 'piulink-stream-core', 'piulink-windows-client', 'piulink-linux-sender',
+            'moonlight-core', 'piulink-stream-core', 'piulink-windows-client',
             'tokio', 'windows', 'windows-sys'
         )
         ScopedForbidden = @{
@@ -262,7 +262,7 @@ $layerRules = @{
             'piulink-stream-host', 'piulink-client-engine', 'piulink-windows-player',
             'piulink-macos-capture', 'piulink-web-host', 'piulink-file-transfer',
             'moonlight-core', 'piulink-stream-core', 'piulink-wire',
-            'piulink-windows-client', 'piulink-linux-sender'
+            'piulink-windows-client'
         )
     }
 
@@ -271,7 +271,7 @@ $layerRules = @{
         Forbidden = @(
             'piulink-stream-host', 'piulink-windows-player', 'piulink-macos-capture',
             'piulink-web-host', 'piulink-file-transfer', 'moonlight-core', 'piulink-stream-core',
-            'piulink-windows-client', 'piulink-linux-sender',
+            'piulink-windows-client',
             'windows', 'windows-sys'
         )
     }
@@ -288,7 +288,7 @@ $layerRules = @{
     'piulink-windows-player' = @{
         Forbidden = @(
             'piulink-stream-host', 'piulink-macos-capture', 'piulink-web-host',
-            'moonlight-core', 'piulink-stream-core', 'piulink-linux-sender'
+            'moonlight-core', 'piulink-stream-core'
         )
     }
 
@@ -333,7 +333,7 @@ $layerRules = @{
             'piulink-stream-host', 'piulink-client-engine', 'piulink-tunnel',
             'piulink-wire', 'piulink-client-core', 'piulink-windows-player',
             'piulink-macos-capture', 'piulink-web-host', 'moonlight-core',
-            'piulink-stream-core', 'piulink-windows-client', 'piulink-linux-sender',
+            'piulink-stream-core', 'piulink-windows-client',
             'tokio', 'windows'
         )
     }

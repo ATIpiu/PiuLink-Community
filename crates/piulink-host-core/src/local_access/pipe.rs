@@ -14,6 +14,55 @@ pub fn full_pipe_path(pipe_name: &str) -> String {
     }
 }
 
+#[cfg(windows)]
+fn read_exact_with_deadline(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    mut buf: &mut [u8],
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    use std::ptr::null_mut;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_BROKEN_PIPE, ERROR_NO_DATA};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    while !buf.is_empty() {
+        let mut avail = 0u32;
+        let peek_ok = unsafe {
+            PeekNamedPipe(handle, null_mut(), 0, null_mut(), &mut avail, null_mut())
+        };
+        if peek_ok == 0 {
+            let code = unsafe { GetLastError() };
+            if code == ERROR_BROKEN_PIPE || code == ERROR_NO_DATA {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            return Err(std::io::Error::from_raw_os_error(code as i32));
+        }
+        if avail == 0 {
+            if Instant::now() >= deadline {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let to_read = (buf.len() as u32).min(avail);
+        let mut read = 0u32;
+        let ok = unsafe { ReadFile(handle, buf.as_mut_ptr(), to_read, &mut read, null_mut()) };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            if code == ERROR_BROKEN_PIPE || code == ERROR_NO_DATA {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            return Err(std::io::Error::from_raw_os_error(code as i32));
+        }
+        if read == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[read as usize..];
+    }
+    Ok(())
+}
+
 /// Real Windows Named Pipe server implementing `LocalAccessServer`.
 #[cfg(windows)]
 pub struct LocalAccessServer {
@@ -49,8 +98,7 @@ impl LocalAccessServer {
         use std::ptr::null_mut;
         use std::time::{Duration, Instant};
         use windows_sys::Win32::Foundation::{
-            GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
-            HANDLE, INVALID_HANDLE_VALUE,
+            GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
         };
         use windows_sys::Win32::Security::Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -60,11 +108,11 @@ impl LocalAccessServer {
             GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
         };
         use windows_sys::Win32::Storage::FileSystem::{
-            FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
+            FlushFileBuffers, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_ACCESS_DUPLEX, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
         };
         use windows_sys::Win32::System::Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe,
+            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe,
             PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
         };
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -157,50 +205,6 @@ impl LocalAccessServer {
                 bail!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed");
             }
             Ok(LocalMem(sd))
-        }
-
-        fn read_exact_with_deadline(
-            handle: HANDLE,
-            mut buf: &mut [u8],
-            deadline: Instant,
-        ) -> std::io::Result<()> {
-            while !buf.is_empty() {
-                let mut avail = 0u32;
-                let peek_ok = unsafe {
-                    PeekNamedPipe(handle, null_mut(), 0, null_mut(), &mut avail, null_mut())
-                };
-                if peek_ok == 0 {
-                    let code = unsafe { GetLastError() };
-                    if code == ERROR_BROKEN_PIPE || code == ERROR_NO_DATA {
-                        return Err(std::io::ErrorKind::UnexpectedEof.into());
-                    }
-                    return Err(std::io::Error::from_raw_os_error(code as i32));
-                }
-                if avail == 0 {
-                    if Instant::now() >= deadline {
-                        return Err(std::io::ErrorKind::TimedOut.into());
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                let to_read = (buf.len() as u32).min(avail);
-                let mut read = 0u32;
-                let ok = unsafe {
-                    ReadFile(handle, buf.as_mut_ptr(), to_read, &mut read, null_mut())
-                };
-                if ok == 0 {
-                    let code = unsafe { GetLastError() };
-                    if code == ERROR_BROKEN_PIPE || code == ERROR_NO_DATA {
-                        return Err(std::io::ErrorKind::UnexpectedEof.into());
-                    }
-                    return Err(std::io::Error::from_raw_os_error(code as i32));
-                }
-                if read == 0 {
-                    return Err(std::io::ErrorKind::UnexpectedEof.into());
-                }
-                buf = &mut buf[read as usize..];
-            }
-            Ok(())
         }
 
         fn write_all_handle(handle: HANDLE, mut buf: &[u8]) -> std::io::Result<()> {
@@ -298,10 +302,28 @@ impl LocalAccessServer {
                         .is_ok()
                         {
                             match serde_json::from_slice::<WireRequest>(&req_bytes) {
-                                Ok(req) => match state.lock() {
-                                    Ok(mut guard) => guard.handle_request(req),
-                                    Err(_) => WireReply::err("Host state lock poisoned."),
-                                },
+                                Ok(req) => {
+                                    let lock_deadline = Instant::now() + CONNECTION_READ_TIMEOUT;
+                                    loop {
+                                        if stop.load(Ordering::SeqCst) {
+                                            break WireReply::err("Host is shutting down.");
+                                        }
+                                        match state.try_lock() {
+                                            Ok(mut guard) => break guard.handle_request(req),
+                                            Err(std::sync::TryLockError::Poisoned(_)) => {
+                                                break WireReply::err("Host state lock poisoned.");
+                                            }
+                                            Err(std::sync::TryLockError::WouldBlock) => {
+                                                if Instant::now() >= lock_deadline {
+                                                    break WireReply::err(
+                                                        "Host is busy handling another request.",
+                                                    );
+                                                }
+                                                std::thread::sleep(Duration::from_millis(5));
+                                            }
+                                        }
+                                    }
+                                }
                                 Err(err) => {
                                     WireReply::err(format!("Invalid JSON request: {err}"))
                                 }
@@ -352,8 +374,9 @@ pub struct LocalAccessClient;
 impl LocalAccessClient {
     pub fn send(pipe_name: &str, request: &WireRequest, timeout_ms: u32) -> Result<WireReply> {
         use std::fs::OpenOptions;
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
         use std::time::{Duration, Instant};
         use windows_sys::Win32::Storage::FileSystem::{
             SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
@@ -389,13 +412,15 @@ impl LocalAccessClient {
         pipe.flush()?;
 
         let mut len_buf = [0u8; 4];
-        pipe.read_exact(&mut len_buf)?;
+        read_exact_with_deadline(pipe.as_raw_handle(), &mut len_buf, deadline)
+            .map_err(|err| anyhow!("Timed out or failed reading LocalAccess reply length: {err}"))?;
         let len = u32::from_le_bytes(len_buf) as usize;
         if !(1..=MAX_REPLY_BYTES).contains(&len) {
             bail!("Invalid reply length {len}");
         }
         let mut resp_buf = vec![0u8; len];
-        pipe.read_exact(&mut resp_buf)?;
+        read_exact_with_deadline(pipe.as_raw_handle(), &mut resp_buf, deadline)
+            .map_err(|err| anyhow!("Timed out or failed reading LocalAccess reply body: {err}"))?;
         let reply: WireReply = serde_json::from_slice(&resp_buf)?;
         Ok(reply)
     }
