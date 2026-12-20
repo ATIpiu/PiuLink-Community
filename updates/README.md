@@ -10,7 +10,7 @@ Android 直接复用本机已安装的正式 APK。Windows、macOS 和 Linux 会
 
 将正式命名的安装包上传至 GitHub Release，然后发布。默认分支的 release-catalog 工作流读取 GitHub 提供的资产 SHA-256，生成分块索引，按各渠道独立推进版本。已有发布若后补资产，可从 Actions 手动运行并指定原 Tag。可以用 `python3 tools/update-release-catalog.py TAG` 本地复核。发布后保持同一版本的文件内容固定。
 
-`updates/channels.json` 记录 17 个渠道的目标文件及哈希，并由离线 Ed25519 私钥签名生成 `updates/channels.json.sig`（客户端内置对应公钥强制验签，且元数据仅从官方源与 GitHub Raw 拉取，不经过第三方代理）。索引用散列命名，保证正在下载的客户端仍能取得原索引。更新器从公开的 GitHub Release 文件（或经 SHA-256 校验的镜像加速通道）请求缺失的字节区间，网络不支持分段时可下载完整包。升级首次具有此入口的旧版本，需要从 GitHub 下载安装一次。
+`updates/channels.json` 记录 21 个渠道的目标文件及哈希，并由离线 Ed25519 私钥签名生成 `updates/channels.json.sig`（客户端内置对应公钥强制验签，且元数据仅从官方源与 GitHub Raw 拉取，不经过第三方代理）。索引用散列命名，保证正在下载的客户端仍能取得原索引。更新器从公开的 GitHub Release 文件（或经 SHA-256 校验的镜像加速通道）请求缺失的字节区间，网络不支持分段时可下载完整包。升级首次具有此入口的旧版本，需要从 GitHub 下载安装一次。
 
 ### 更新清单签名
 
