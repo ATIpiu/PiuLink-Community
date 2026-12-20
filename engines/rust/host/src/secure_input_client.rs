@@ -45,6 +45,19 @@ pub(crate) fn configured() -> bool {
     CLIENT.get().is_some()
 }
 
+/// Drop any cached broker pipe so the next request reconnects to the current
+/// broker instance. The service re-anchors (replaces) the secure input broker
+/// after pre-login adoption; a cached handle to the old broker would otherwise
+/// make the first auto-unlock keypress fail with a stale pipe error.
+pub(crate) fn reset_connection() {
+    if let Some(client) = CLIENT.get() {
+        if let Ok(mut guard) = client.lock() {
+            guard.pipe = None;
+            guard.supports_sequence = false;
+        }
+    }
+}
+
 pub(crate) fn inject_winlogon(events: &[INPUT]) -> anyhow::Result<usize> {
     Ok(inject_batch(events, true)?.unwrap_or(0))
 }

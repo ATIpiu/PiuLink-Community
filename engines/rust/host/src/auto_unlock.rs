@@ -118,13 +118,14 @@ fn run_sequence(credential: Zeroizing<String>) {
             return;
         }
         eprintln!("Auto-unlock: starting unlock sequence (attempt {})", attempt + 1);
+        crate::secure_input_client::reset_connection();
         crate::display_power::wake();
         let _ = crate::secure_input_client::wake_display();
         thread::sleep(Duration::from_millis(if attempt == 0 { 500 } else { 700 }));
         if !can_auto_unlock() {
             return;
         }
-        if let Err(err) = crate::input::send_secure_vk(0x20) {
+        if let Err(err) = crate::input::send_desktop_vk(0x20) {
             eprintln!("Auto-unlock curtain dismiss could not be delivered: {err}");
             return;
         }
