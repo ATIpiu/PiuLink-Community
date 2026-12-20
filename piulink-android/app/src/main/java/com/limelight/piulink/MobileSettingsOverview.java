@@ -399,6 +399,14 @@ public final class MobileSettingsOverview extends LinearLayout {
         localCursorSwitch = addSwitchRow(inputCard, R.string.title_checkbox_local_cursor,
                 "checkbox_local_cursor", true, true, cursorRowOut);
         localCursorRow = cursorRowOut[0];
+        addActionRow(inputCard, R.string.stream_gesture_guide_title, false, true, () -> {
+            boolean trackpad = PreferenceManager.getDefaultSharedPreferences(activity)
+                    .getBoolean("checkbox_touchscreen_trackpad", true);
+            StreamGesturesGuideDialog.show(activity, trackpad);
+        });
+        addSwitchRow(inputCard, R.string.drawer_shortcuts, StreamLayout.BAR, true, true, null);
+        addSwitchRow(inputCard, R.string.use_pc_keyboard, StreamLayout.PC, false, true, null);
+        addSwitchRow(inputCard, R.string.stream_handle_auto_dim, StreamLayout.HANDLE_AUTO_DIM, true, true, null);
         touchValue = addSectionRow(inputCard, R.string.settings_row_touch_pointer, 3, true, open, sections);
         addActionRow(inputCard, R.string.settings_row_shortcuts_mapping, false, true,
                 () -> new KeyMappingEditor(activity).show());

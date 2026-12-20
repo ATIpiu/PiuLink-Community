@@ -1,0 +1,295 @@
+package com.limelight.piulink.transfer;
+
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.net.Network;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
+
+import com.limelight.binding.PlatformBinding;
+import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.NvHTTP;
+import com.limelight.piulink.access.DeviceAccessFlow;
+import com.limelight.utils.NetHelper;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+
+import javax.net.ssl.HttpsURLConnection;
+
+/**
+ * Companion mTLS client for browsing remote PC directories and downloading files to Android.
+ */
+public final class RemoteFileBrowserClient {
+    public static final class RootItem {
+        public final String label;
+        public final String path;
+        public final String kind;
+
+        public RootItem(String label, String path, String kind) {
+            this.label = label;
+            this.path = path;
+            this.kind = kind;
+        }
+    }
+
+    public static final class FileEntry {
+        public final String name;
+        public final String path;
+        public final boolean isDir;
+        public final long size;
+        public final long modifiedMs;
+
+        public FileEntry(String name, String path, boolean isDir, long size, long modifiedMs) {
+            this.name = name;
+            this.path = path;
+            this.isDir = isDir;
+            this.size = size;
+            this.modifiedMs = modifiedMs;
+        }
+    }
+
+    public static final class DirectoryListing {
+        public final String path;
+        public final String parent;
+        public final List<FileEntry> entries;
+        public final boolean truncated;
+
+        public DirectoryListing(String path, String parent, List<FileEntry> entries, boolean truncated) {
+            this.path = path;
+            this.parent = parent;
+            this.entries = entries;
+            this.truncated = truncated;
+        }
+    }
+
+    public interface DownloadProgress {
+        void onProgress(long receivedBytes, long totalBytes);
+    }
+
+    private RemoteFileBrowserClient() {}
+
+    public static List<RootItem> listRoots(Context context, String host, ComputerDetails computer) throws Exception {
+        JSONObject res = requestJson(context, host, computer, "GET", "/v1/transfer/roots", null);
+        JSONArray arr = res.optJSONArray("roots");
+        List<RootItem> roots = new ArrayList<>();
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                roots.add(new RootItem(
+                        o.optString("label", o.optString("path", "")),
+                        o.optString("path", ""),
+                        o.optString("kind", "dir")));
+            }
+        }
+        return roots;
+    }
+
+    public static DirectoryListing listDirectory(Context context, String host, ComputerDetails computer, String path) throws Exception {
+        JSONObject req = new JSONObject().put("path", path);
+        JSONObject res = requestJson(context, host, computer, "POST", "/v1/transfer/list", req);
+        String resolvedPath = res.optString("path", path);
+        String parent = res.isNull("parent") ? null : res.optString("parent", null);
+        boolean truncated = res.optBoolean("truncated", false);
+        JSONArray arr = res.optJSONArray("entries");
+        List<FileEntry> entries = new ArrayList<>();
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                entries.add(new FileEntry(
+                        o.optString("name", ""),
+                        o.optString("path", ""),
+                        o.optBoolean("isDir", false),
+                        o.optLong("size", 0),
+                        o.optLong("modifiedMs", 0)));
+            }
+        }
+        return new DirectoryListing(resolvedPath, parent, entries, truncated);
+    }
+
+    public static String downloadToDownloads(
+            Context context,
+            String host,
+            ComputerDetails computer,
+            String remotePath,
+            String fileName,
+            DownloadProgress progress
+    ) throws Exception {
+        HttpsURLConnection conn = openCompanionConnection(context, host, computer, "POST", "/v1/transfer/download", 120000);
+        try {
+            byte[] body = new JSONObject().put("path", remotePath).toString().getBytes(StandardCharsets.UTF_8);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setFixedLengthStreamingMode(body.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(body);
+            }
+            int code = conn.getResponseCode();
+            if (code == 404) {
+                throw new IOException("电脑端版本较旧或文件不存在，请更新电脑端 PiuLink Host");
+            }
+            if (code != 200) {
+                throw new IOException("下载失败 (HTTP " + code + ")");
+            }
+            long total = Build.VERSION.SDK_INT >= 24 ? conn.getContentLengthLong() : conn.getContentLength();
+            String safeName = sanitizeFilename(fileName);
+            String savedLabel;
+            OutputStream destStream = null;
+            Uri createdUri = null;
+            File destFile = null;
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentResolver resolver = context.getContentResolver();
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/PiuLink");
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
+                    createdUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (createdUri == null) throw new IOException("无法在下载目录创建文件");
+                    destStream = resolver.openOutputStream(createdUri);
+                    if (destStream == null) throw new IOException("无法写入下载目录");
+                    savedLabel = "Download/PiuLink/" + safeName;
+                } else {
+                    File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "PiuLink");
+                    if (!dir.exists() && !dir.mkdirs()) {
+                        dir = new File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "PiuLink");
+                        //noinspection ResultOfMethodCallIgnored
+                        dir.mkdirs();
+                    }
+                    destFile = uniqueFile(dir, safeName);
+                    destStream = new BufferedOutputStream(new FileOutputStream(destFile), 65536);
+                    savedLabel = destFile.getAbsolutePath();
+                }
+
+                try (InputStream in = conn.getInputStream(); OutputStream out = destStream) {
+                    byte[] buf = new byte[65536];
+                    long received = 0;
+                    long lastNotify = 0;
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                        received += n;
+                        long now = android.os.SystemClock.elapsedRealtime();
+                        if (progress != null && now - lastNotify >= 150) {
+                            lastNotify = now;
+                            progress.onProgress(received, total);
+                        }
+                    }
+                    out.flush();
+                    if (progress != null) progress.onProgress(received, total > 0 ? total : received);
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && createdUri != null) {
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.Downloads.IS_PENDING, 0);
+                    context.getContentResolver().update(createdUri, done, null, null);
+                }
+                return savedLabel;
+            } catch (Exception e) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && createdUri != null) {
+                    try { context.getContentResolver().delete(createdUri, null, null); } catch (Exception ignored) {}
+                } else if (destFile != null && destFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    destFile.delete();
+                }
+                throw e;
+            }
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static JSONObject requestJson(
+            Context context, String host, ComputerDetails computer, String method, String path, JSONObject payload
+    ) throws Exception {
+        HttpsURLConnection conn = openCompanionConnection(context, host, computer, method, path, 15000);
+        try {
+            if (payload != null) {
+                byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                conn.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream out = conn.getOutputStream()) {
+                    out.write(bytes);
+                }
+            }
+            int code = conn.getResponseCode();
+            if (code == 404) {
+                throw new IOException("电脑端暂不支持远程浏览文件，请更新电脑端 PiuLink Host");
+            }
+            if (code != 200) {
+                throw new IOException("请求失败 (HTTP " + code + ")");
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (InputStream in = conn.getInputStream()) {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    if (out.size() + n > 4 * 1024 * 1024) throw new IOException("目录响应过大");
+                    out.write(buf, 0, n);
+                }
+            }
+            return new JSONObject(out.toString("UTF-8"));
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static HttpsURLConnection openCompanionConnection(
+            Context context, String host, ComputerDetails computer, String method, String path, int readTimeoutMs
+    ) throws Exception {
+        if (computer == null || computer.serverCert == null) {
+            throw new IOException("未找到电脑配对证书");
+        }
+        String cleanHost = NetHelper.stripIpv6Zone(host);
+        String authorityHost = NetHelper.formatAuthorityHost(cleanHost);
+        int companionPort = DeviceAccessFlow.companionPort(context, computer.uuid, cleanHost);
+        URL url = new URL("https://" + authorityHost + ":" + companionPort + path);
+        Network network = NetHelper.getBindableLocalNetworkForAddress(context, cleanHost);
+        HttpsURLConnection conn = (HttpsURLConnection) (network == null ? url.openConnection() : network.openConnection(url));
+        new NvHTTP(new ComputerDetails.AddressTuple(cleanHost, companionPort), 0, "",
+                computer.serverCert, PlatformBinding.getCryptoProvider(context))
+                .configurePairedCompanion(conn);
+        conn.setInstanceFollowRedirects(false);
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(readTimeoutMs);
+        conn.setRequestMethod(method);
+        return conn;
+    }
+
+    private static String sanitizeFilename(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "download.bin";
+        String cleaned = raw.trim().replaceAll("[\\\\/:*?\"<>|]", "_");
+        return cleaned.isEmpty() ? "download.bin" : cleaned;
+    }
+
+    private static File uniqueFile(File dir, String name) {
+        File f = new File(dir, name);
+        if (!f.exists()) return f;
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        for (int i = 2; i < 1000; i++) {
+            File next = new File(dir, stem + " (" + i + ")" + ext);
+            if (!next.exists()) return next;
+        }
+        return new File(dir, stem + "_" + System.currentTimeMillis() + ext);
+    }
+}

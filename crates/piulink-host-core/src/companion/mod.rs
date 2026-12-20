@@ -11,6 +11,7 @@ mod enumeration;
 mod http;
 mod http_aux;
 mod http_display_session;
+mod http_files;
 mod inventory;
 mod server;
 mod tls_access;

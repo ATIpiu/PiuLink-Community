@@ -5,6 +5,9 @@ use super::http_aux::{
     handle_ssh_route, handle_transfer_pair_route,
 };
 use super::http_display_session::handle_displays_session_route;
+use super::http_files::{
+    handle_transfer_download_route, handle_transfer_list_route, handle_transfer_roots_route,
+};
 use super::inventory::{build_inventory_with_context, utc_rfc3339_plus_secs};
 use super::types::*;
 use crate::display_topology::{
@@ -340,10 +343,26 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     // Snapshot clean physical display topology (primary monitor, DPI scales,
                     // modes, windows) BEFORE enabling MttVDD so PnP arrival cannot pollute
                     // the recovery baseline recorded by `apply_display_selection`.
-                    if let Err(err) = crate::display_topology::snapshot_super_screen_recovery_if_missing(
-                        ctx.recovery.as_ref(),
-                        Some(false),
-                    ) {
+                    // Only mark `super_screen_active = true` when the request explicitly
+                    // asks for exclusive Super Screen; non-exclusive virtual display
+                    // requests (extended virtual display) must keep `super_screen_active = false`.
+                    let is_exclusive_request = req.exclusive_display == Some(true);
+                    let snap_res = if is_exclusive_request {
+                        crate::display_topology::snapshot_super_screen_recovery_if_missing(
+                            ctx.recovery.as_ref(),
+                            Some(false),
+                        )
+                    } else {
+                        match crate::display_topology::snapshot_physical_recovery_if_missing_checked(
+                            ctx.recovery.as_ref(),
+                        ) {
+                            crate::display_topology::PhysicalRecoverySnapshotOutcome::Failed(msg) => {
+                                Err(anyhow::anyhow!(msg))
+                            }
+                            _ => Ok(()),
+                        }
+                    };
+                    if let Err(err) = snap_res {
                         let _ = crate::stream_admin::abort_stream_prepared(host_fp, &request_id, fp);
                         return write_json_response(
                             reader.into_inner(),
@@ -645,6 +664,13 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
         }
         ("POST", "/v1/transfer/pair") => {
             handle_transfer_pair_route(ctx, reader, content_length, paired_tls, peer_ip, peer_fp)
+        }
+        ("GET", "/v1/transfer/roots") => handle_transfer_roots_route(ctx, reader, paired_tls),
+        ("POST", "/v1/transfer/list") => {
+            handle_transfer_list_route(reader, content_length, paired_tls)
+        }
+        ("POST", "/v1/transfer/download") => {
+            handle_transfer_download_route(reader, content_length, paired_tls)
         }
         _ => write_json_response(
             reader.into_inner(),

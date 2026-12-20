@@ -229,6 +229,13 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                     onclick: move |_| { state.write().set_host_tab(HostSettingsTab::Network); },
                                     "网络与传输"
                                 }
+                                button {
+                                    r#type: "button",
+                                    "data-act": "host-tab-files",
+                                    class: if host_tab == HostSettingsTab::FilesService { "is-on" } else { "" },
+                                    onclick: move |_| { state.write().set_host_tab(HostSettingsTab::FilesService); },
+                                    "文件与服务"
+                                }
                             } else {
                                 button {
                                     r#type: "button",

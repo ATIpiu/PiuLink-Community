@@ -49,10 +49,10 @@
     <string name="stream_section_network">Network &amp; Diagnostics</string>
     <string name="stream_section_bitrate">Bitrate &amp; Advanced</string>
     <string name="stream_section_session_pip">PiP &amp; Background</string>
-    <string name="stream_host_screen_off">Turn off host screen</string>
-    <string name="stream_toast_host_screen_off">Host screen · Off</string>
-    <string name="stream_toast_host_screen_on">Host screen · Restored</string>
-    <string name="stream_toast_host_screen_off_unsupported">Host screen off is not supported by this host</string>
+    <string name="stream_host_screen_off">Privacy screen (hide host)</string>
+    <string name="stream_toast_host_screen_off">Privacy screen · On</string>
+    <string name="stream_toast_host_screen_on">Privacy screen · Off</string>
+    <string name="stream_toast_host_screen_off_unsupported">Privacy screen is not supported by this host</string>
     <string name="stream_lock_on_disconnect">Lock host on disconnect</string>
     <string name="stream_toast_lock_on_disconnect_on">Lock host on disconnect · On</string>
     <string name="stream_toast_lock_on_disconnect_off">Lock host on disconnect · Off</string>
@@ -67,4 +67,10 @@
     <string name="stream_display_mode_physical">Physical</string>
     <string name="stream_display_mode_super">Super Screen</string>
     <string name="stream_display_mode_virtual">Virtual ext.</string>
+    <string name="stream_orientation_title">Screen orientation</string>
+    <string name="stream_handle_auto_dim">Auto-dim floating buttons</string>
+    <string name="stream_hide_left_handle">Hide left menu button</string>
+    <string name="stream_hide_right_dock">Hide right keyboard dock</string>
+    <string name="stream_gesture_guide_title">Touch gestures guide</string>
+    <string name="stream_file_transfer_title">File transfer (Upload / Download)</string>
 </resources>

@@ -49,10 +49,10 @@
     <string name="stream_section_network">网络与监控</string>
     <string name="stream_section_bitrate">码率与高级</string>
     <string name="stream_section_session_pip">画中画与后台</string>
-    <string name="stream_host_screen_off">被控端息屏</string>
-    <string name="stream_toast_host_screen_off">被控端息屏 · 已开启</string>
-    <string name="stream_toast_host_screen_on">被控端息屏 · 已关闭</string>
-    <string name="stream_toast_host_screen_off_unsupported">当前主机暂不支持被控端息屏</string>
+    <string name="stream_host_screen_off">隐私屏（隐藏被控端）</string>
+    <string name="stream_toast_host_screen_off">隐私屏 · 已开启</string>
+    <string name="stream_toast_host_screen_on">隐私屏 · 已关闭</string>
+    <string name="stream_toast_host_screen_off_unsupported">当前主机暂不支持隐私屏</string>
     <string name="stream_lock_on_disconnect">断开后锁定主机</string>
     <string name="stream_toast_lock_on_disconnect_on">断开后锁定主机 · 已开启</string>
     <string name="stream_toast_lock_on_disconnect_off">断开后锁定主机 · 已关闭</string>
@@ -67,4 +67,10 @@
     <string name="stream_display_mode_physical">物理屏</string>
     <string name="stream_display_mode_super">超级屏</string>
     <string name="stream_display_mode_virtual">附加虚拟屏</string>
+    <string name="stream_orientation_title">屏幕方向</string>
+    <string name="stream_handle_auto_dim">悬浮按钮闲置半透明</string>
+    <string name="stream_hide_left_handle">隐藏左侧悬浮球</string>
+    <string name="stream_hide_right_dock">隐藏右侧键盘悬浮条</string>
+    <string name="stream_gesture_guide_title">触控手势说明</string>
+    <string name="stream_file_transfer_title">文件传输（上传 / 从电脑下载）</string>
 </resources>
