@@ -86,7 +86,7 @@ node assist/mc-shell.js exec "Get-Service *piu* | Format-Table Name,Status,Start
 node assist/mc-shell.js exec "Get-Process *piu* -ErrorAction SilentlyContinue | Select-Object Name,Id,Path"
 
 # Active TCP/UDP listeners (control, streaming, tunnel/ICE ports)
-node assist/mc-shell.js exec "Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { `$_.LocalPort -in 47984,47989,48010 -or `$_.OwningProcess -in (Get-Process *piu* -ErrorAction SilentlyContinue).Id } | Format-Table LocalAddress,LocalPort,OwningProcess -AutoSize"
+node assist/mc-shell.js exec "Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { `$_.LocalPort -in 48984,48989,49010,48011,48012 -or `$_.OwningProcess -in (Get-Process *piu* -ErrorAction SilentlyContinue).Id } | Format-Table LocalAddress,LocalPort,OwningProcess -AutoSize"
 node assist/mc-shell.js exec "Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Where-Object { `$_.OwningProcess -in (Get-Process *piu* -ErrorAction SilentlyContinue).Id } | Format-Table LocalAddress,LocalPort,OwningProcess -AutoSize"
 ```
 

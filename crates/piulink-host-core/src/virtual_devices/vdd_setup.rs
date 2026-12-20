@@ -328,7 +328,6 @@ pub(super) fn commit_piulink_virtual_display() {
     }
 }
 
-/// 1:1 port of C# `VirtualDisplaySetup.Install`:
 /// Creates `ROOT\DISPLAY\PIULINK` (`ROOT\MttVDD`), installs `MttVDD.inf` via `DiInstallDevice`,
 /// sets `SPDRP_FRIENDLYNAME = "PiuLink Virtual Display"`, provisions `vdd_settings.xml`,
 /// and disables the adapter persistently until streaming/Super Screen enables it.

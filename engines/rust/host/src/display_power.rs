@@ -6,12 +6,21 @@ use std::{
     sync::mpsc,
     thread::{self, JoinHandle},
 };
+use windows::Win32::Foundation::HWND as WinHwnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
+    RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_MOUSE, MOD_ALT,
+    MOD_CONTROL, MOD_NOREPEAT, MOUSEEVENTF_MOVE, MOUSEINPUT,
 };
+use windows_sys::core::BOOL;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{BeginPaint, EndPaint, FillRect, GetStockObject, UpdateWindow, BLACK_BRUSH, PAINTSTRUCT},
+    Graphics::Gdi::{
+        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse,
+        EndPaint, EnumDisplayMonitors, FillRect, RoundRect, SelectObject, SetBkMode, SetTextColor,
+        UpdateWindow, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE,
+        DT_VCENTER, DT_WORDBREAK, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HDC, HMONITOR,
+        InvalidateRect, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    },
     System::{
         LibraryLoader::GetModuleHandleW,
         Power::{
@@ -20,15 +29,15 @@ use windows_sys::Win32::{
     },
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW, GetSystemMetrics, IsWindow, IsWindowVisible, KillTimer, PostMessageW,
-        PostQuitMessage, RegisterClassW, SendNotifyMessageW, SetLayeredWindowAttributes, SetTimer,
-        SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, HTTRANSPARENT,
-        HWND_BROADCAST, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, SC_MONITORPOWER,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE,
-        WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_SYSCOMMAND,
-        WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        GetMessageW, GetSystemMetrics, GetWindowRect, IsWindow, IsWindowVisible, KillTimer,
+        PostMessageW, PostQuitMessage, RegisterClassW, SendNotifyMessageW,
+        SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+        TranslateMessage, HTTRANSPARENT, HWND_BROADCAST, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE,
+        MSG, SC_MONITORPOWER, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+        WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_MOUSEACTIVATE,
+        WM_NCHITTEST, WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     },
 };
 
@@ -86,6 +95,33 @@ const BLANKER_CLASS: &[u16] = &[
 ];
 const BLANKER_TIMER_ID: usize = 1;
 const BLANKER_TIMER_MS: u32 = 1000;
+const BLANKER_UNLOCK_HOTKEY_ID: i32 = 1;
+
+const PRIVACY_BG_COLOR: u32 = 0x0014_100C; // RGB(12, 16, 20)
+const PRIVACY_CARD_COLOR: u32 = 0x0024_1D17; // RGB(23, 29, 36)
+const PRIVACY_BORDER_COLOR: u32 = 0x0046_392F; // RGB(47, 57, 70)
+const PRIVACY_ACCENT_COLOR: u32 = 0x00F5_A538; // RGB(56, 165, 245)
+const PRIVACY_TITLE_COLOR: u32 = 0x00FA_F7F4; // RGB(244, 247, 250)
+const PRIVACY_SUBTITLE_COLOR: u32 = 0x00C4_B8AE; // RGB(174, 184, 196)
+const PRIVACY_HINT_COLOR: u32 = 0x0096_887C; // RGB(124, 136, 150)
+
+fn to_wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn monitor_rect_to_client(monitor: RECT, origin_x: i32, origin_y: i32) -> RECT {
+    RECT {
+        left: monitor.left - origin_x,
+        top: monitor.top - origin_y,
+        right: monitor.right - origin_x,
+        bottom: monitor.bottom - origin_y,
+    }
+}
+
+fn compute_privacy_scale(width: i32, height: i32) -> f32 {
+    let min_side = width.min(height).max(1) as f32;
+    (min_side / 1080.0).clamp(0.6, 2.2)
+}
 
 unsafe fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
     let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -93,6 +129,166 @@ unsafe fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
     let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
     let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
     (x, y, w, h)
+}
+
+unsafe extern "system" fn collect_monitor_rect(
+    _hmon: HMONITOR,
+    _hdc: HDC,
+    rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    if !rect.is_null() && lparam != 0 {
+        let out = &mut *(lparam as *mut Vec<RECT>);
+        out.push(*rect);
+    }
+    1
+}
+
+unsafe fn collect_client_monitor_rects(hwnd: HWND, fallback: RECT) -> Vec<RECT> {
+    let mut win_rect: RECT = std::mem::zeroed();
+    if GetWindowRect(hwnd, &mut win_rect) == 0 {
+        return vec![fallback];
+    }
+    let mut raw: Vec<RECT> = Vec::new();
+    let _ = EnumDisplayMonitors(
+        null_mut(),
+        null(),
+        Some(collect_monitor_rect),
+        (&mut raw as *mut Vec<RECT>) as LPARAM,
+    );
+    if raw.is_empty() {
+        return vec![fallback];
+    }
+    raw.into_iter()
+        .map(|r| monitor_rect_to_client(r, win_rect.left, win_rect.top))
+        .collect()
+}
+
+unsafe fn create_privacy_font(height_px: i32, weight: i32) -> windows_sys::Win32::Graphics::Gdi::HFONT {
+    let face = to_wide_null("Microsoft YaHei UI");
+    CreateFontW(
+        -height_px.max(10),
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.into(),
+        0,
+        0,
+        CLEARTYPE_QUALITY.into(),
+        (DEFAULT_PITCH | FF_SWISS).into(),
+        face.as_ptr(),
+    )
+}
+
+unsafe fn draw_privacy_card(hdc: HDC, area: RECT) {
+    let width = area.right - area.left;
+    let height = area.bottom - area.top;
+    if width < 160 || height < 120 {
+        return;
+    }
+
+    let scale = compute_privacy_scale(width, height);
+    let card_w = ((560.0 * scale) as i32).min(width - 48).max(260);
+    let card_h = ((270.0 * scale) as i32).min(height - 48).max(160);
+    let cx = area.left + width / 2;
+    let cy = area.top + height / 2;
+    let card = RECT {
+        left: cx - card_w / 2,
+        top: cy - card_h / 2,
+        right: cx + card_w / 2,
+        bottom: cy + card_h / 2,
+    };
+
+    let card_brush = CreateSolidBrush(PRIVACY_CARD_COLOR);
+    let border_pen = CreatePen(PS_SOLID, (1.5 * scale).round().max(1.0) as i32, PRIVACY_BORDER_COLOR);
+    let old_brush = SelectObject(hdc, card_brush);
+    let old_pen = SelectObject(hdc, border_pen);
+    let radius = (22.0 * scale).round() as i32;
+    let _ = RoundRect(hdc, card.left, card.top, card.right, card.bottom, radius, radius);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(card_brush);
+    let _ = DeleteObject(border_pen);
+
+    // Subtle status indicator dot above the title.
+    let dot_r = (8.0 * scale).round().max(4.0) as i32;
+    let dot_cy = card.top + (50.0 * scale).round() as i32;
+    let dot_brush = CreateSolidBrush(PRIVACY_ACCENT_COLOR);
+    let dot_pen = CreatePen(PS_SOLID, 1, PRIVACY_ACCENT_COLOR);
+    let prev_b = SelectObject(hdc, dot_brush);
+    let prev_p = SelectObject(hdc, dot_pen);
+    let _ = Ellipse(hdc, cx - dot_r, dot_cy - dot_r, cx + dot_r, dot_cy + dot_r);
+    SelectObject(hdc, prev_b);
+    SelectObject(hdc, prev_p);
+    let _ = DeleteObject(dot_brush);
+    let _ = DeleteObject(dot_pen);
+
+    let _ = SetBkMode(hdc, TRANSPARENT as i32);
+
+    let pad_x = (32.0 * scale).round() as i32;
+    let title_font = create_privacy_font((34.0 * scale).round() as i32, FW_SEMIBOLD as i32);
+    let prev_font = SelectObject(hdc, title_font);
+    let _ = SetTextColor(hdc, PRIVACY_TITLE_COLOR);
+    let mut title_rect = RECT {
+        left: card.left + pad_x,
+        top: card.top + (78.0 * scale).round() as i32,
+        right: card.right - pad_x,
+        bottom: card.top + (134.0 * scale).round() as i32,
+    };
+    let mut title_w: Vec<u16> = "正在被远控中".encode_utf16().collect();
+    let _ = DrawTextW(
+        hdc,
+        title_w.as_mut_ptr(),
+        title_w.len() as i32,
+        &mut title_rect,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    let _ = DeleteObject(title_font);
+
+    let sub_font = create_privacy_font((17.0 * scale).round() as i32, FW_NORMAL as i32);
+    SelectObject(hdc, sub_font);
+    let _ = SetTextColor(hdc, PRIVACY_SUBTITLE_COLOR);
+    let mut sub_rect = RECT {
+        left: card.left + pad_x,
+        top: card.top + (142.0 * scale).round() as i32,
+        right: card.right - pad_x,
+        bottom: card.top + (200.0 * scale).round() as i32,
+    };
+    let mut sub_w: Vec<u16> = "PiuLink 隐私屏已开启，画面已隐藏，远程操作正常进行中"
+        .encode_utf16()
+        .collect();
+    let _ = DrawTextW(
+        hdc,
+        sub_w.as_mut_ptr(),
+        sub_w.len() as i32,
+        &mut sub_rect,
+        DT_CENTER | DT_WORDBREAK,
+    );
+    let _ = DeleteObject(sub_font);
+
+    let hint_font = create_privacy_font((14.0 * scale).round() as i32, FW_NORMAL as i32);
+    SelectObject(hdc, hint_font);
+    let _ = SetTextColor(hdc, PRIVACY_HINT_COLOR);
+    let mut hint_rect = RECT {
+        left: card.left + pad_x,
+        top: card.bottom - (56.0 * scale).round() as i32,
+        right: card.right - pad_x,
+        bottom: card.bottom - (22.0 * scale).round() as i32,
+    };
+    let mut hint_w: Vec<u16> = "本地紧急解除：Ctrl + Alt + P".encode_utf16().collect();
+    let _ = DrawTextW(
+        hdc,
+        hint_w.as_mut_ptr(),
+        hint_w.len() as i32,
+        &mut hint_rect,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    SelectObject(hdc, prev_font);
+    let _ = DeleteObject(hint_font);
 }
 
 unsafe extern "system" fn blanker_wndproc(
@@ -109,7 +305,12 @@ unsafe extern "system" fn blanker_wndproc(
             if !hdc.is_null() {
                 let mut rect: RECT = std::mem::zeroed();
                 if GetClientRect(hwnd, &mut rect) != 0 {
-                    FillRect(hdc, &rect, GetStockObject(BLACK_BRUSH));
+                    let bg_brush = CreateSolidBrush(PRIVACY_BG_COLOR);
+                    FillRect(hdc, &rect, bg_brush);
+                    let _ = DeleteObject(bg_brush);
+                    for area in collect_client_monitor_rects(hwnd, rect) {
+                        draw_privacy_card(hdc, area);
+                    }
                 }
                 EndPaint(hwnd, &ps);
             }
@@ -117,13 +318,30 @@ unsafe extern "system" fn blanker_wndproc(
         }
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_HOTKEY => {
+            if wparam as i32 == BLANKER_UNLOCK_HOTKEY_ID {
+                eprintln!("Host screen blanker: dismissed by local hotkey Ctrl+Alt+P");
+                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            0
+        }
         WM_TIMER => {
             let (x, y, w, h) = virtual_screen_bounds();
+            let mut cur: RECT = std::mem::zeroed();
+            let resized = GetWindowRect(hwnd, &mut cur) == 0
+                || cur.left != x
+                || cur.top != y
+                || (cur.right - cur.left) != w
+                || (cur.bottom - cur.top) != h;
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if resized {
+                let _ = InvalidateRect(hwnd, null(), 1);
+            }
             0
         }
         WM_CLOSE => {
             let _ = KillTimer(hwnd, BLANKER_TIMER_ID);
+            let _ = UnregisterHotKey(Some(WinHwnd(hwnd)), BLANKER_UNLOCK_HOTKEY_ID);
             let _ = DestroyWindow(hwnd);
             0
         }
@@ -196,7 +414,7 @@ impl HostScreenBlanker {
                         hInstance: hinstance,
                         hIcon: null_mut(),
                         hCursor: null_mut(),
-                        hbrBackground: GetStockObject(BLACK_BRUSH),
+                        hbrBackground: null_mut(),
                         lpszMenuName: null(),
                         lpszClassName: BLANKER_CLASS.as_ptr(),
                     };
@@ -257,6 +475,14 @@ impl HostScreenBlanker {
                         return;
                     }
                     let _ = UpdateWindow(hwnd);
+                    if let Err(err) = RegisterHotKey(
+                        Some(WinHwnd(hwnd)),
+                        BLANKER_UNLOCK_HOTKEY_ID,
+                        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                        b'P' as u32,
+                    ) {
+                        eprintln!("Host screen blanker: RegisterHotKey(Ctrl+Alt+P) failed: {err}");
+                    }
                     if SetTimer(hwnd, BLANKER_TIMER_ID, BLANKER_TIMER_MS, None) == 0 {
                         eprintln!("Host screen blanker: SetTimer failed (topmost refresh disabled)");
                     }
@@ -339,6 +565,39 @@ mod tests {
         assert_eq!(screen_off_ack(false, true), 1);
         assert_eq!(screen_off_ack(true, false), 0);
         assert_eq!(screen_off_ack(false, false), 0);
+    }
+
+    #[test]
+    fn privacy_scale_clamps_for_small_and_4k_displays() {
+        assert!((compute_privacy_scale(1920, 1080) - 1.0).abs() < 0.01);
+        assert!((compute_privacy_scale(3840, 2160) - 2.0).abs() < 0.01);
+        assert_eq!(compute_privacy_scale(640, 480), 0.6);
+        assert_eq!(compute_privacy_scale(7680, 4320), 2.2);
+    }
+
+    #[test]
+    fn monitor_rect_converts_negative_virtual_origin_to_client_coords() {
+        let secondary = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let converted = monitor_rect_to_client(secondary, -1920, 0);
+        assert_eq!(converted.left, 0);
+        assert_eq!(converted.top, 0);
+        assert_eq!(converted.right, 1920);
+        assert_eq!(converted.bottom, 1080);
+
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let converted_primary = monitor_rect_to_client(primary, -1920, 0);
+        assert_eq!(converted_primary.left, 1920);
+        assert_eq!(converted_primary.right, 4480);
     }
 
     #[test]

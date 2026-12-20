@@ -53,7 +53,7 @@ fn run_self_test() -> Result<(), String> {
         }
     }
     println!(
-        "piulink-mac (pure Rust, zero C#) self-test PASSED: HTML={} bytes",
+        "piulink-mac self-test PASSED: HTML={} bytes",
         html.len()
     );
     Ok(())

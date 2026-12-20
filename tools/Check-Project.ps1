@@ -7,10 +7,6 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-function Invoke-DotNet([string[]]$Arguments) {
-    & dotnet @Arguments
-    if ($LASTEXITCODE -ne 0) { throw "dotnet failed ($LASTEXITCODE): $($Arguments -join ' ')" }
-}
 Push-Location $repo
 try {
     foreach ($path in @('apps/macos-client/installers/Build-Mac.ps1', 'apps/windows-host/rust-host/Cargo.toml', 'crates/piulink-host-core/Cargo.toml', 'docs/README.md')) {

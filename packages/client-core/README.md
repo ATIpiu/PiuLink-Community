@@ -1,20 +1,19 @@
-# PiuLink Client Core
+# PiuLink Client Core (Shared Native Helpers)
 
-Windows 与 Mac 共用的 .NET 8 库，不依赖 WPF、Avalonia 或 Android。
+本目录存放供多个客户端共享的原生跨平台辅助模块（已不再包含旧版 .NET 8 `PiuLink.Client.Core` 库与测试工程）。
 
 ```text
-src/PiuLink.Client.Core/
-  Models/       主机与串流配置
-  Networking/   地址解析、可达性探测
-  Storage/      原子保存的本地主机列表
-  Streaming/    Moonlight 命令参数、进程生命周期与输出限额
-tests/PiuLink.Client.Core.Tests/
+packages/client-core/
+  key-mapping/   统一键位映射目录、编辑界面与 C/QML 实现
+  qt-access/     macOS / iOS 设备授权与密钥签名原生扩展（C++ / Objective-C / Objective-C++）
 ```
 
-从仓库根目录执行：
+## 调用方
 
-```powershell
-dotnet run --project packages/client-core/tests/PiuLink.Client.Core.Tests -c Release
-```
+- **`key-mapping/`**：被 `apps/harmony-client/prepare-key-mapping.py`、`apps/ios-client/prepare-key-mapping.py` 与 `apps/macos-client/installers/build-engine.py`（通过 `prepare-qt.py`）引用。
+- **`qt-access/`**：被 `apps/ios-client/prepare.py`（复用 `PLAppleDeviceKey.*`）与 `apps/macos-client/installers/build-engine.py`（通过 `prepare.py`）引用。
 
-程序集和命名空间保持 `PiuLink.Client.Core`。平台 UI 和平台专用逻辑由应用持有；此库不应反向引用 `apps/`。测试为控制台程序，需用 `dotnet run`，不能把 `dotnet test` 的零测试输出当作验证通过。
+## 说明
+
+- 核心纯 Rust 串流与直连逻辑已统一位于 `engines/rust/client-core`、`engines/rust/client-engine`、`engines/rust/tunnel` 和 `engines/rust/integration/*`。
+- 请勿在本目录重新引入 .NET 工程或反向引用 `apps/`。

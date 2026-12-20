@@ -33,7 +33,7 @@ impl WakeOnLanStatus {
     }
 }
 
-/// Verified parity with `PiuLink.Host.Core.WakeOnLan.WakeOnLanService.ParseWakeArmedDevices`.
+/// Parses `powercfg /devicequery wake_armed` output into unique adapter names.
 pub fn parse_wake_armed_devices(output: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut result = Vec::new();

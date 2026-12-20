@@ -57,8 +57,8 @@ $hostCli = "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe"
 When running directly from a source checkout:
 
 ```powershell
-# Host CLI
-dotnet run --project apps/windows-host/src/PiuLink.Host.Cli -c Release -- check --json
+# Host CLI (pure Rust)
+cargo run --manifest-path apps/windows-host/rust-host/Cargo.toml --release --bin piulink-host -- check --json
 # Client CLI
 cargo run --manifest-path apps/windows-client/rust-client/Cargo.toml --release --bin piulink -- diagnose --json
 ```
@@ -83,9 +83,6 @@ Run only the probes relevant to the reported symptom first, without modifying co
   & $hostCli status --json
   & $hostCli service status --json
   & $hostCli port
-  & $hostCli displays --json     # when black screen / virtual display issue occurs
-  & $hostCli audio --json        # when audio / virtual sound device issue occurs
-  & $hostCli tunnel --json       # when P2P / STUN / ICE issue occurs
   & $hostCli stream-stats --json # when stuttering / encode errors occur
   ```
 - **Targeted reachability & paired-host inspection** (replace `<host>` locally only for diagnosis; never echo private IPs/hostnames into uploaded reports):
@@ -171,8 +168,8 @@ When troubleshooting connection, pairing, P2P/tunnel, or streaming failures:
 3. **Cross-check cause vs. symptom**:
    - Client shows `connect.*` with `reason: timeout|refused|offline` + Host has `Listeners` not listening or firewall blocked → Host port/firewall/service issue.
    - Client shows `connect.*` with `reason: tls|rejected` + Host shows healthy listeners → pairing certificate mismatch/revocation; re-pair in PiuLink UI.
-   - Both sides show P2P/ICE/STUN errors → NAT/UDP restriction; check `tunnel --json` on both sides.
-   - Host shows encoder/display errors while Client shows black screen or decoder stall → Host GPU/virtual display topology issue (`displays --json` / `repair-desktop`).
+   - Both sides show P2P/ICE/STUN errors → NAT/UDP restriction; check `piulink tunnel --json` and Host `check --json`.
+   - Host shows encoder/display errors while Client shows black screen or decoder stall → Host GPU/virtual display topology issue (`piulink-host doctor` / `repair-desktop`).
 4. **Check version skew**: Compare `platform` and `version` across both reports to catch protocol or compatibility mismatches.
 
 ## Step 3 — Decision Tree for Root Cause
@@ -186,9 +183,9 @@ When troubleshooting connection, pairing, P2P/tunnel, or streaming failures:
 | `piulink probe <host>` returns exit `2` (`isReachable: false`) | Wrong base port (`48989` vs custom), LAN/Tailscale unreachable, or Host firewall blocking incoming TCP | Compare `piulink-host port` on Host vs Client custom port setting |
 | Recent `connect.*` event `reason` (`tls`, `rejected`, `timeout`, `refused`, `offline`) | `tls`/`rejected`: unverified or revoked pairing -> re-pair in PiuLink UI. `timeout`/`refused`/`offline`: host asleep, wrong port, or firewall | Guide user through exact corrective step; cross-check Host receipt if unclear |
 | Stuck active stream on Host | Previous session did not tear down cleanly | Run `piulink-host end-stream` |
-| Black screen / stuck virtual display after disconnect | Display topology not restored cleanly | Inspect `piulink-host displays --json` then run `piulink-host repair-desktop` |
-| No audio / virtual sound device missing | Audio output or virtual audio device not ready | Run `piulink-host audio --json` to inspect active sound devices |
-| P2P / direct tunnel connection fails | UDP socket bind blocked or STUN/ICE unreachable | Run `piulink tunnel --json` and `piulink-host tunnel --json` (or compare both receipts) |
+| Black screen / stuck virtual display after disconnect | Display topology not restored cleanly | Run `piulink-host doctor` then `piulink-host repair-desktop` |
+| No audio / virtual sound device missing | Audio output or virtual audio device not ready | Check Host audio output device & virtual mic driver in Host settings and `piulink-host doctor` |
+| P2P / direct tunnel connection fails | UDP socket bind blocked or STUN/ICE unreachable | Run `piulink tunnel --json` on the client and `piulink-host check --json` on the host (or compare both receipts) |
 | Stuttering / frame drops / encode-decode errors | Hardware encoder/decoder fallback or bitrate/RTT spike | Run `piulink stream-stats --json` and `piulink-host stream-stats --json` |
 | Diagnostic log upload fails with `HTTP 400` (`invalid_payload: ...`) | Payload violates `POST /piulink/v1/diagnostics` schema: unknown top-level field, unsupported `platform` (e.g. older HarmonyOS/client build), non-whitelisted `events[].code`, `reason`/`symbol` on disallowed event codes in older builds, `description > 500` runes, or UTF-8 body `> 32768` bytes (`> 16384` bytes on legacy collectors) | Run `upload-logs --dry-run --json` to inspect the exact payload and read the server's `invalid_payload: ...` detail; ensure no unknown top-level fields, keep `description` concise (`<= 500` chars), and update older clients/collectors to a fixed release |
 

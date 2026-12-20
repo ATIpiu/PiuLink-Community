@@ -43,7 +43,7 @@ Android 用实体 M367FC 从设置发起，经过系统单次安装确认升级�
 
 发布新的 Windows 整合版前，先运行 `apps/windows-suite/Test-WindowsSuite.ps1` 检查整合包里的 Host 和 Client MSI。公开预览的 Host MSI 必须把 `piulink-device-access.required` 安装到引擎目录。实机升级后，在 Host 的「允许连接与配对」检查扫码和公网直连入口，并从 Android 平板的已有电脑卡片打开桌面。
 
-分块更新用已发布的上一版及至少一个中间隔版的整合 EXE，与候选 EXE 一起验证。将官方 SHA-256 核验过的旧包写入如下 JSON，再从 `packages/direct-tunnel` 运行 PowerShell 命令。
+分块更新用已发布的上一版及至少一个中间隔版的整合 EXE，与候选 EXE 一起验证。现行纯 Rust 更新索引工具位于 `engines/rust/tunnel/`（原 Go 目录 `packages/direct-tunnel` 已移除）。以下保留 2026-11-27 早期验证时的配置样例与命令记录：
 
 ```json
 {
@@ -57,8 +57,9 @@ Android 用实体 M367FC 从设置发起，经过系统单次安装确认升级�
 ```
 
 ```powershell
-$env:PIULINK_WINDOWS_UPGRADE_TEST = 'C:/release/windows-upgrades.json'
-go test ./updates -run '^TestWindowsReleaseUpgrade$' -v -count=1
+# 历史 Go 验证命令（已退役，仅留作当时测试记录）：
+# $env:PIULINK_WINDOWS_UPGRADE_TEST = 'C:/release/windows-upgrades.json'
+# go test ./updates -run '^TestWindowsReleaseUpgrade$' -v -count=1
 ```
 
 测试同时检查无旧包和 HTTP 全量返回。每条路径的重建结果都必须匹配候选包的 SHA-256，并记录实际下载字节和复用字节。跨压缩布局后若复用很少，记录该版本的实际下载量。

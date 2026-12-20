@@ -59,7 +59,7 @@ pub fn compute_dpi_scale_info(
     }
 }
 
-/// Selects the closest refresh rate mode for a given resolution, matching C# `SelectClosestRefreshMode`.
+/// Selects the closest refresh rate mode for a given resolution.
 pub fn select_closest_refresh_mode(
     candidates: &[(u32, u32, u32)],
     desired_fps: u32,
@@ -108,6 +108,8 @@ pub fn capture_physical_monitor_modes(displays: &[CompanionDisplay]) -> Vec<Save
                 width: d.width,
                 height: d.height,
                 refresh_rate: d.refresh_rate,
+                position_x: None,
+                position_y: None,
             })
             .collect()
     }
@@ -266,6 +268,7 @@ pub fn ensure_physical_display_not_undersized(
 pub(super) fn restore_saved_monitor_modes_impl(monitor_modes: &[SavedMonitorMode]) -> bool {
     let mut any_changed = false;
     let mut all_ok = true;
+    let mut desired_positions: Vec<(String, i32, i32)> = Vec::new();
     for saved in monitor_modes {
         if saved.width == 0 || saved.height == 0 {
             continue;
@@ -297,6 +300,10 @@ pub(super) fn restore_saved_monitor_modes_impl(monitor_modes: &[SavedMonitorMode
             continue;
         };
 
+        if let (Some(px), Some(py)) = (saved.position_x, saved.position_y) {
+            desired_positions.push((win_name.clone(), px, py));
+        }
+
         if let Ok(cur) = capture_desktop_mode(&win_name) {
             if mode_already_matches(cur.width, cur.height, cur.fps, saved) {
                 continue;
@@ -309,6 +316,9 @@ pub(super) fn restore_saved_monitor_modes_impl(monitor_modes: &[SavedMonitorMode
         } else {
             all_ok = false;
         }
+    }
+    if !desired_positions.is_empty() && !win32_dc::set_display_positions_impl(&desired_positions) {
+        all_ok = false;
     }
     if any_changed {
         std::thread::sleep(std::time::Duration::from_millis(200));

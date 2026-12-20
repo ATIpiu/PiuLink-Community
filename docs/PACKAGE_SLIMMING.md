@@ -34,8 +34,8 @@
 4. **Linux（[Linux 整合版说明](../apps/linux-suite/README.md) / [build-linux-deb.py](../tools/build-linux-deb.py)）**
    - 纯 Rust 整合版单包 DEB（`piulink-suite_*_amd64.deb`）启用 `opt-level = "s"` / `lto = "thin"` / `strip` 与 `dpkg-deb -z9` 压缩，零 .NET / Qt 运行时依赖，`0.2.1` 实测降至 **3.04 MiB**。
 
-5. **HarmonyOS（历史归档）**
-   - HarmonyOS 客户端源码已从当前纯 Rust 主线移出；历史构建基线（`0.1.19` 31.57 MiB）可在历史分支查阅。
+5. **HarmonyOS（`apps/harmony-client/`，公开预览）**
+   - 鸿蒙原生控制端仍保留在仓库 `apps/harmony-client/` 并发布未签名 HAP 预览包（`0.1.28`）。历史构建基线（`0.1.19`）为 31.57 MiB。
 
 6. **Android（[build.gradle](../piulink-android/app/build.gradle) / [android-core Cargo.toml](../engines/rust/integration/android-core/Cargo.toml)）**
    - 默认提供仅含 `arm64-v8a` 的精简 APK 并保持 `minifyEnabled true`、`shrinkResources true`；`android-core` 开启 `opt-level = "s"`、`lto = "thin"`、`codegen-units = 1`、`strip = "debuginfo"`，`0.3.374` 实测分别降至 **7.94 MiB** (`arm64-v8a`) 与 **22.79 MiB** (`universal`)。

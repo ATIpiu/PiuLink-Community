@@ -1,7 +1,4 @@
 //! Pure-Rust P2P Direct Invite rendezvous poller and `piulink-direct.exe` spawner.
-//!
-//! Protocol parity with `apps/windows-host/src/PiuLink.Host/Services/DirectInviteHost.cs`
-//! and `packages/rendezvous/HostInvite.cs`.
 
 use crate::access_authority::{compute_invite_room, DeviceAccessAuthority};
 use crate::config::HostConfig;
@@ -288,7 +285,7 @@ fn try_offer_fingerprint(cert_b64: &str) -> Option<String> {
     Some(digest.iter().map(|b| format!("{b:02X}")).collect())
 }
 
-/// Verifies the client's RSA-PKCS1v15-SHA256 signature on `offer` (matching `DirectInviteHost.cs`)
+/// Verifies the client's RSA-PKCS1v15-SHA256 signature on `offer`
 /// and decrypts `offer.wrapped` via RSA-OAEP-SHA256 using the Host's private key.
 pub fn verify_and_unwrap_offer(
     offer: &Offer,

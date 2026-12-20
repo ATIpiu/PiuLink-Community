@@ -1,7 +1,6 @@
 //! Pure-Rust Windows Service Control Manager (SCM) & Session Guardian.
 //!
-//! Replaces C# `SunshineSessionGuardian.cs` and SCM service queries with direct
-//! `advapi32` calls (`OpenSCManagerW`, `OpenServiceW`, `QueryServiceStatusEx`,
+//! Uses direct `advapi32` calls (`OpenSCManagerW`, `OpenServiceW`, `QueryServiceStatusEx`,
 //! `StartServiceW`, `ControlService`).
 
 use anyhow::{bail, Result};

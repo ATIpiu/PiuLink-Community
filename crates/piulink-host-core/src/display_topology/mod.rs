@@ -1,7 +1,6 @@
 //! Pure-Rust Win32 Display Topology, Window Placement, and Desktop Recovery.
 //!
-//! Replaces C# `DisplayTopologyService.cs` and `WindowPlacementService.cs` with
-//! direct Win32 GDI / User32 calls (`EnumDisplayDevicesW`, `EnumDisplaySettingsW`,
+//! Uses direct Win32 GDI / User32 calls (`EnumDisplayDevicesW`, `EnumDisplaySettingsW`,
 //! `ChangeDisplaySettingsExW`, `EnumWindows`, `GetWindowPlacement`, `SetWindowPlacement`,
 //! `GetWindowRect`, `SetWindowPos` with async flags and PID/TID/class identity checks).
 
@@ -14,7 +13,7 @@ mod selection;
 mod super_screen;
 mod types;
 #[cfg(windows)]
-mod win32_dc;
+pub(crate) mod win32_dc;
 
 #[cfg(test)]
 mod tests;

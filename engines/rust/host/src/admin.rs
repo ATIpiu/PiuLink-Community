@@ -1181,7 +1181,7 @@ mod tests {
             .is_some());
     }
     #[test]
-    fn accepts_chunked_dotnet_json_and_checks_body_limits() {
+    fn accepts_chunked_json_and_checks_body_limits() {
         assert_eq!(
             &*read_body(&mut &b"2\r\n{}\r\n0\r\n\r\n"[..], None, Some("chunked")).unwrap(),
             b"{}"

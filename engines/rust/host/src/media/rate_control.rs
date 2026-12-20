@@ -233,12 +233,10 @@ mod tests {
         live.initialized(Some("DISPLAY-1"), mode, None, None, None);
         assert!(live.bitrate().unwrap() > 0);
 
-        let mut rc = RateControl {
-            capabilities_requested: true,
-            bitrate_requested: true,
-            pending: VecDeque::from([RateRequest::Manual(12_000), RateRequest::Adaptive(true)]),
-            ..Default::default()
-        };
+        let mut rc = RateControl::default();
+        rc.capabilities_requested = true;
+        rc.bitrate_requested = true;
+        rc.pending = VecDeque::from([RateRequest::Manual(12_000), RateRequest::Adaptive(true)]);
         let mut replies = Vec::new();
         rc.poll_with_reply(&live, false, |_, op, val| {
             replies.push((op, val));
@@ -263,11 +261,9 @@ mod tests {
         let expected_kbps = mode.bitrate_kbps;
         live.initialized(Some("DISPLAY-1"), mode, None, None, None);
 
-        let mut rc = RateControl {
-            capabilities_requested: true,
-            bitrate_requested: true,
-            ..Default::default()
-        };
+        let mut rc = RateControl::default();
+        rc.capabilities_requested = true;
+        rc.bitrate_requested = true;
         let mut replies = Vec::new();
         rc.poll_with_reply(&live, true, |_, op, val| {
             replies.push((op, val));

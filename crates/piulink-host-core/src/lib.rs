@@ -1,5 +1,5 @@
-//! Pure-Rust Windows Host Core services (migrated from C# `PiuLink.Host.Core`
-//! and `PiuLink.ShareTarget` with `rust-anything` parity gates).
+//! Pure-Rust Windows Host Core services (display topology, companion server,
+//! file transfer, direct invite, diagnostics, service control, and virtual devices).
 
 pub mod access_authority;
 pub mod clipboard;

@@ -1,4 +1,4 @@
-//! Core host diagnostic and status models (ported from `PiuLink.Host.Core/Models/`).
+//! Core host diagnostic and status models.
 
 use serde::{Deserialize, Serialize};
 

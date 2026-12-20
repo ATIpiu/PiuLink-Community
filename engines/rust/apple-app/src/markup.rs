@@ -883,7 +883,7 @@ function renderRendezvousServersFields() {\n\
     Ok(out)
 }
 
-/// Builds the complete macOS Matte Glass HTML document purely in Rust (zero C#).
+/// Builds the complete macOS Matte Glass HTML document in Rust.
 pub fn build_macos_matte_html() -> Result<String, &'static str> {
     let theme = build_canonical_theme()?;
     let icons = build_canonical_icons();

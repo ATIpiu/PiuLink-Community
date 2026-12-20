@@ -36,7 +36,7 @@ fn instance_label(name: &str) -> String {
         }
     }
     if label.is_empty() {
-        return "Sunshine".into();
+        return "PiuLink".into();
     }
     label
 }
@@ -49,7 +49,7 @@ fn machine_dns_name() -> String {
     let mut hostname = [0; 256];
     // Startup binds the HTTP listener before starting the DNS-SD worker.
     if unsafe { GetHostNameW(hostname.as_mut_ptr(), hostname.len() as i32) } == SOCKET_ERROR {
-        return "Sunshine".into();
+        return "PiuLink".into();
     }
     let len = hostname
         .iter()
@@ -65,7 +65,7 @@ fn socket_ip(addr: SocketAddr) -> IpAddr {
     }
 }
 
-/// A wildcard preserves Sunshine's all-interface discovery. A concrete bind
+/// A wildcard enables all-interface discovery. A concrete bind
 /// advertises only the configured address and its Windows interface.
 fn publication_address(addr: SocketAddr) -> io::Result<(Option<IpAddr>, u32)> {
     let ip = socket_ip(addr);

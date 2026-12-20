@@ -29,7 +29,7 @@ pub struct AuthenticodeVerificationResult {
     pub message: String,
 }
 
-/// Verified parity with `PiuLink.Host.Core.Install.AuthenticodeVerifier.Verify`.
+/// Verifies a file's Windows Authenticode signature against expected subject and thumbprint.
 pub fn verify_authenticode(
     file_path: &str,
     expected_subject: &str,

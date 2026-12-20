@@ -1,19 +1,9 @@
 name: Sync Support Code Knowledge
 
+# Note: `services/piulink-support/` was moved out of this repository to the
+# standalone sibling repo `../piulink-support` (see `tools/Sync-SupportKnowledge.ps1`).
+# Keep this workflow manual-only so pushes do not fail on the missing in-repo path.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'apps/**'
-      - 'engines/rust/**'
-      - 'crates/**'
-      - 'packages/**'
-      - 'piulink-android/app/src/main/**'
-      - 'services/diagnostics/**'
-      - 'services/rendezvous/**'
-      - 'services/piulink-support/knowledge/**'
-      - 'services/piulink-support/scripts/build_code_index.py'
-      - '.github/workflows/sync-code-knowledge.yml'
   workflow_dispatch:
 
 jobs:

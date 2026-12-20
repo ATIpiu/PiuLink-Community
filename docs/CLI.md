@@ -39,7 +39,7 @@ $hostCli = "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe"
 
 ## 主机
 
-在运行 Host 的电脑上，以设置过 Sunshine 安全控制的 Windows 用户运行命令。
+在运行 Host 的电脑上，以安装并配置了 PiuLink 被控端的 Windows 用户运行命令。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -47,7 +47,7 @@ $hostCli = "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe"
 | `check [--json] [--upload] [--dry-run] [--yes]` | 运行无状态完整连接自检（端口、监听、服务与设备状态），加 `--upload --dry-run` 本地生成脱敏预览，经确认后上传。 |
 | `upload-logs [--json] [--dry-run] [--yes] [--description TEXT]` | 无状态预览仅含应用信息的脱敏主机诊断报告，经用户确认后上传。 |
 | `status [--json]` | 查看发布应用数、配对客户端数、当前活动串流与保留应用状态。 |
-| `end-stream` | 结束当前 Sunshine 应用和串流。 |
+| `end-stream` | 结束当前 PiuLink 应用和串流。 |
 | `repair-desktop` | 调用 Host 的桌面恢复流程。 |
 
 ```powershell
@@ -83,7 +83,7 @@ $hostCli = "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe"
 ## 从源码运行
 
 ```powershell
-dotnet run --project apps/windows-host/src/PiuLink.Host.Cli -c Release -- status --json
+cargo run --manifest-path apps/windows-host/rust-host/Cargo.toml --release --bin piulink-host -- status
 cargo run --manifest-path apps/windows-client/rust-client/Cargo.toml --release --bin piulink -- hosts --json
 ```
 

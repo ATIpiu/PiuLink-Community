@@ -473,7 +473,7 @@
 | L79 | var proceed = new Button | 程序创建或注册 |
 | L87 | proceed.Click += (_, _) => | 程序创建或注册 |
 
-[查看源码](../packages/windows-ui/DesktopDialog.cs)
+已下线（原 C#：`packages/windows-ui/DesktopDialog.cs`，已随纯 Rust 迁移移除）
 
 ### PiuLinkTheme.xaml
 
@@ -485,7 +485,7 @@
 | RepeatButton | 模板或运行时标签 | Command=ScrollBar.PageUpCommand |
 | RepeatButton | 模板或运行时标签 | Command=ScrollBar.PageDownCommand |
 
-[查看源码](../packages/windows-ui/PiuLinkTheme.xaml)
+已下线（原 C#：`packages/windows-ui/PiuLinkTheme.xaml`，已随纯 Rust 迁移移除）
 
 ## 其他端
 

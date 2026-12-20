@@ -1,7 +1,4 @@
 //! Pure-Rust Win32 Clipboard integration (`CF_UNICODETEXT`).
-//!
-//! Replaces C# WPF `Clipboard.SetText` / `DisplayCompanionServer.HandleSessionClipboardAsync`
-//! without any .NET or WPF dependency.
 
 use anyhow::{bail, Result};
 
