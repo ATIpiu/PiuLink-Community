@@ -199,11 +199,37 @@ pub(super) fn render_script_wiring() -> String {
         toast(isZh ? '已恢复默认打洞服务器' : 'Default rendezvous servers restored');
       }} catch (e) {{ toast(e.message, true); }}
     }});
+    const resPresetEl = document.getElementById('pref-res-preset');
+    const prefWEl = document.getElementById('pref-width');
+    const prefHEl = document.getElementById('pref-height');
+    const syncResPreset = () => {{
+      if (!resPresetEl || !prefWEl || !prefHEl) return;
+      const val = `${{Number(prefWEl.value)}}x${{Number(prefHEl.value)}}`;
+      const matched = Array.from(resPresetEl.options).some(o => o.value === val);
+      resPresetEl.value = matched ? val : 'custom';
+    }};
+    if (resPresetEl) {{
+      resPresetEl.addEventListener('change', () => {{
+        if (resPresetEl.value !== 'custom') {{
+          const [w, h] = resPresetEl.value.split('x');
+          if (prefWEl) prefWEl.value = w;
+          if (prefHEl) prefHEl.value = h;
+        }}
+      }});
+    }}
+    if (prefWEl) prefWEl.addEventListener('input', syncResPreset);
+    if (prefHEl) prefHEl.addEventListener('input', syncResPreset);
     document.getElementById('btn-prefs-save').addEventListener('click', async () => {{
+      const w = Number(document.getElementById('pref-width').value);
+      const h = Number(document.getElementById('pref-height').value);
+      if (!Number.isInteger(w) || !Number.isInteger(h) || w < 320 || w > 8192 || h < 240 || h > 8192 || w % 2 !== 0 || h % 2 !== 0) {{
+        toast(isZh ? '分辨率须为偶数宽高（宽 320–8192，高 240–8192）' : 'Resolution must be even integers (W 320–8192, H 240–8192)', true);
+        return;
+      }}
       try {{
         await api('prefs/save', {{
-          width: Number(document.getElementById('pref-width').value),
-          height: Number(document.getElementById('pref-height').value),
+          width: w,
+          height: h,
           fps: Number(document.getElementById('pref-fps').value),
           bitrateKbps: Number(document.getElementById('pref-bitrate').value),
           codec: document.getElementById('pref-codec').value,
@@ -211,6 +237,7 @@ pub(super) fn render_script_wiring() -> String {
           framePacing: document.getElementById('pref-pacing').value,
           hdrEnabled: document.getElementById('pref-hdr').checked
         }});
+        syncResPreset();
         toast('Stream preferences saved');
       }} catch (e) {{ toast(e.message, true); }}
     }});

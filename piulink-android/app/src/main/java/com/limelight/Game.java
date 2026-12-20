@@ -3492,6 +3492,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         LinearLayout dock = findViewById(R.id.streamQuickDock);
         if (dock != null) {
             populateRightDock(dock);
+            boolean showRightDock = StreamLayout.rightDockEnabled(layoutPrefs);
+            if (usesBottomShortcuts()) {
+                dock.setVisibility(showRightDock ? View.VISIBLE : View.GONE);
+            } else {
+                boolean railAvailable = prefConfig.shortcutRailEnabled
+                        && !ShortcutRailConfiguration.orderedSelection(prefConfig.shortcutRailActions).isEmpty();
+                dock.setVisibility(showRightDock && railAvailable && !shortcutRailOpen ? View.VISIBLE : View.GONE);
+            }
         }
     }
 
@@ -3753,7 +3761,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (usesBottomShortcuts()) {
             shortcutRail.setVisibility(View.GONE);
             if (shortcutRailTrigger != null) shortcutRailTrigger.setVisibility(View.GONE);
-            if (dock != null) dock.setVisibility(View.VISIBLE);
+            if (dock != null) dock.setVisibility(StreamLayout.rightDockEnabled(layoutPrefs) ? View.VISIBLE : View.GONE);
             return;
         }
 
@@ -6028,9 +6036,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void restoreShortcutRailVisibility() {
+        boolean showRightDock = StreamLayout.rightDockEnabled(layoutPrefs);
         if (usesBottomShortcuts()) {
             View dock = findViewById(R.id.streamQuickDock);
-            if (dock != null) dock.setVisibility(View.VISIBLE);
+            if (dock != null) dock.setVisibility(showRightDock ? View.VISIBLE : View.GONE);
             return;
         }
         if (shortcutRail == null || shortcutRailHandle == null ||
@@ -6041,7 +6050,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         shortcutRail.setVisibility(shortcutRailOpen ? View.VISIBLE : View.GONE);
         shortcutRail.setTranslationX(0);
-        shortcutRailHandle.setVisibility(shortcutRailOpen ? View.GONE : View.VISIBLE);
+        shortcutRailHandle.setVisibility(shortcutRailOpen || !showRightDock ? View.GONE : View.VISIBLE);
     }
 
     private byte getLiTouchTypeFromEvent(MotionEvent event) {

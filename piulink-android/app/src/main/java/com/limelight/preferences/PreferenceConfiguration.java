@@ -280,12 +280,49 @@ public class PreferenceConfiguration {
         }
     }
 
+    public static int[] parseResolutionString(String resString) {
+        if (resString == null) {
+            return null;
+        }
+        String trimmed = resString.trim();
+        int sep = trimmed.indexOf('x');
+        if (sep <= 0 || sep != trimmed.lastIndexOf('x') || sep >= trimmed.length() - 1) {
+            return null;
+        }
+        try {
+            int w = Integer.parseInt(trimmed.substring(0, sep).trim());
+            int h = Integer.parseInt(trimmed.substring(sep + 1).trim());
+            if (w < 320 || w > 8192 || h < 240 || h > 8192 || (w & 1) != 0 || (h & 1) != 0) {
+                return null;
+            }
+            return new int[] { w, h };
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
     private static int getWidthFromResolutionString(String resString) {
-        return Integer.parseInt(resString.split("x")[0]);
+        int[] parsed = parseResolutionString(resString);
+        if (parsed != null) {
+            return parsed[0];
+        }
+        try {
+            return Math.max(320, Math.min(8192, Integer.parseInt(resString.split("x")[0].trim()) & ~1));
+        } catch (Exception ignored) {
+            return 1920;
+        }
     }
 
     private static int getHeightFromResolutionString(String resString) {
-        return Integer.parseInt(resString.split("x")[1]);
+        int[] parsed = parseResolutionString(resString);
+        if (parsed != null) {
+            return parsed[1];
+        }
+        try {
+            return Math.max(240, Math.min(8192, Integer.parseInt(resString.split("x")[1].trim()) & ~1));
+        } catch (Exception ignored) {
+            return 1080;
+        }
     }
 
     private static int roundDownToEven(int value) {

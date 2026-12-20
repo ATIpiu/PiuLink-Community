@@ -41,6 +41,7 @@ public final class StreamLayoutSettings {
                 toggle(group, StreamLayout.FUNCTION_ROW, R.string.layout_function_row, true);
                 toggle(group, StreamLayout.LOCK_MODS, R.string.layout_lock_mods, false);
             } else if (i == 3) {
+                toggle(group, StreamLayout.RIGHT_DOCK, R.string.stream_right_dock_visible, true);
                 Preference dockButtons = new Preference(context);
                 dockButtons.setKey(StreamRightDockConfig.PREF_KEY);
                 dockButtons.setTitle(StreamRightDockConfig.isChinese(context) ? "右侧按钮自定义" : "Customize right buttons");
@@ -113,6 +114,7 @@ public final class StreamLayoutSettings {
                             if (item instanceof CheckBoxPreference) {
                                 String key = item.getKey();
                                 boolean fallback = key.equals(StreamLayout.FUNCTION_ROW) ||
+                                        key.equals(StreamLayout.RIGHT_DOCK) ||
                                         (key.equals(StreamLayout.BAR) && StreamLayout.barEnabled(prefs));
                                 ((CheckBoxPreference)item).setChecked(prefs.getBoolean(key, fallback));
                             }

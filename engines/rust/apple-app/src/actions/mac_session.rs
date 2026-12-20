@@ -310,7 +310,18 @@ impl AppleAppController {
                         self.state.stream.engine_path = p;
                     }
                     if let Some(v) = read_str("resolution") {
-                        self.state.stream.resolution = v;
+                        let trimmed = v.trim();
+                        if let Some((w_s, h_s)) = trimmed.split_once('x') {
+                            if let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>()) {
+                                if (320..=8192).contains(&w)
+                                    && (240..=8192).contains(&h)
+                                    && w % 2 == 0
+                                    && h % 2 == 0
+                                {
+                                    self.state.stream.resolution = format!("{w}x{h}");
+                                }
+                            }
+                        }
                     }
                     if let Some(v) = read_str("fps") {
                         self.state.stream.fps = v;

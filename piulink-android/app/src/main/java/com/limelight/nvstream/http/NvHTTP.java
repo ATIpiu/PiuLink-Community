@@ -873,10 +873,15 @@ public class NvHTTP {
             String msg = cur.getMessage();
             if (msg != null && (msg.contains("TLSV1_ALERT_UNKNOWN_CA")
                     || msg.contains("TLSV1_ALERT_BAD_CERTIFICATE")
-                    || msg.contains("BAD_CERTIFICATE"))) {
+                    || msg.contains("BAD_CERTIFICATE")
+                    || msg.contains("CERTIFICATE_UNKNOWN")
+                    || msg.contains("certificate_unknown"))) {
                 return true;
             }
-            if (cur instanceof SSLHandshakeException && msg != null && msg.contains("certificate")) {
+            if (cur instanceof SSLHandshakeException && msg != null
+                    && (msg.contains("TLSV1_ALERT_UNKNOWN_CA")
+                        || msg.contains("TLSV1_ALERT_BAD_CERTIFICATE")
+                        || msg.contains("certificate_unknown"))) {
                 return true;
             }
         }

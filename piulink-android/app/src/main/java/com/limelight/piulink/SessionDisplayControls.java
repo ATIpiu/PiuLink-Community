@@ -502,7 +502,7 @@ public final class SessionDisplayControls {
                         : R.string.stream_virtual_extension_opening));
         modeVirtualActive = capture;
         modeVirtualAvailable = true;
-        modeVirtualSelect = toggle;
+        modeVirtualSelect = active && !capture ? null : toggle;
         addScreenRow(title, detail, null, capture, isClosing ? R.string.stream_virtual_extension_close
                 : R.string.stream_virtual_extension_open, toggle, false);
 
@@ -512,10 +512,12 @@ public final class SessionDisplayControls {
         for (DisplayInventoryClient.Display display : inventory.displays) {
             if (!display.virtual || !display.isActive() || !display.deviceId.equalsIgnoreCase(deviceId)) continue;
             if (!canCapture(inventory, display, DisplayInventoryClient.findSessionOutput(inventory, display, liveOutputs), liveOutputs)) break;
+            Runnable switchCapture = () -> onCapture.accept(display);
+            modeVirtualSelect = switchCapture;
             Button captureButton = new Button(activity);
             styleAction(captureButton, R.drawable.ic_computer);
             captureButton.setText(R.string.stream_virtual_extension_switch);
-            captureButton.setOnClickListener(v -> runTarget(() -> onCapture.accept(display)));
+            captureButton.setOnClickListener(v -> runTarget(switchCapture));
             targets.addView(captureButton, new LinearLayout.LayoutParams(-1, -2));
             break;
         }

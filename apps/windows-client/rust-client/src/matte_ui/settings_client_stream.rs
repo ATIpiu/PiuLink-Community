@@ -8,6 +8,7 @@ use super::state::*;
 use super::types::*;
 
 const AUTO_SELECT_SENTINEL: &str = "__auto__";
+const CUSTOM_RES_SENTINEL: &str = "__custom_res__";
 
 fn select_value(value: &str) -> &str {
     if value.is_empty() {
@@ -26,6 +27,10 @@ fn from_select_value(value: String) -> String {
 }
 
 pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Element {
+    let mut custom_res_open = use_signal(|| false);
+    let mut custom_res_w = use_signal(|| String::new());
+    let mut custom_res_h = use_signal(|| String::new());
+    let mut custom_res_err = use_signal(|| None::<String>);
     let s = state.read();
     let dev = s.selected_device().cloned();
     let privacy_device = dev.as_ref().map(|d| d.target().to_owned());
@@ -117,13 +122,93 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                             span { "分辨率" }
                             select {
                                 class: "p-field",
-                                value: "{stgs.resolution}",
+                                value: if *custom_res_open.read() { CUSTOM_RES_SENTINEL.to_string() } else { stgs.resolution.clone() },
                                 onchange: move |e| {
-                                    state.write().draft_settings.resolution = e.value();
-                                    persist_draft_settings(state);
+                                    let val = e.value();
+                                    if val == CUSTOM_RES_SENTINEL {
+                                        let cur = state.read().draft_settings.resolution.clone();
+                                        if let Some((w, h)) = cur.split_once('x') {
+                                            custom_res_w.set(w.to_string());
+                                            custom_res_h.set(h.to_string());
+                                        }
+                                        custom_res_err.set(None);
+                                        custom_res_open.set(true);
+                                    } else {
+                                        custom_res_open.set(false);
+                                        custom_res_err.set(None);
+                                        state.write().draft_settings.resolution = val;
+                                        persist_draft_settings(state);
+                                    }
                                 },
                                 for res_opt in display_caps.resolutions.iter() {
-                                    option { value: "{res_opt}", selected: stgs.resolution == *res_opt, "{res_opt}" }
+                                    option { value: "{res_opt}", selected: !*custom_res_open.read() && stgs.resolution == *res_opt, "{res_opt}" }
+                                }
+                                option { value: CUSTOM_RES_SENTINEL, selected: *custom_res_open.read(), "自定义…" }
+                            }
+                        }
+                        if *custom_res_open.read() {
+                            div { class: "v6-field-block", style: "display: flex; flex-direction: column; gap: 6px; padding-top: 4px;",
+                                div { style: "display: flex; align-items: center; gap: 8px; justify-content: flex-end;",
+                                    input {
+                                        class: "p-field",
+                                        r#type: "number",
+                                        style: "width: 96px;",
+                                        min: "320",
+                                        max: "8192",
+                                        step: "2",
+                                        placeholder: "宽",
+                                        value: "{custom_res_w}",
+                                        oninput: move |e| {
+                                            custom_res_w.set(e.value());
+                                            custom_res_err.set(None);
+                                        },
+                                    }
+                                    span { class: "p-note", "×" }
+                                    input {
+                                        class: "p-field",
+                                        r#type: "number",
+                                        style: "width: 96px;",
+                                        min: "240",
+                                        max: "8192",
+                                        step: "2",
+                                        placeholder: "高",
+                                        value: "{custom_res_h}",
+                                        oninput: move |e| {
+                                            custom_res_h.set(e.value());
+                                            custom_res_err.set(None);
+                                        },
+                                    }
+                                    button {
+                                        class: "p-btn p-btn-secondary",
+                                        r#type: "button",
+                                        onclick: move |_| {
+                                            let w_raw = custom_res_w.read().trim().to_string();
+                                            let h_raw = custom_res_h.read().trim().to_string();
+                                            let parsed_w = w_raw.parse::<u32>().ok();
+                                            let parsed_h = h_raw.parse::<u32>().ok();
+                                            match (parsed_w, parsed_h) {
+                                                (Some(w), Some(h))
+                                                    if (320..=8192).contains(&w)
+                                                        && (240..=8192).contains(&h)
+                                                        && w % 2 == 0
+                                                        && h % 2 == 0 =>
+                                                {
+                                                    let formatted = format!("{w}x{h}");
+                                                    state.write().draft_settings.resolution = formatted;
+                                                    persist_draft_settings(state);
+                                                    custom_res_err.set(None);
+                                                    custom_res_open.set(false);
+                                                }
+                                                _ => {
+                                                    custom_res_err.set(Some("请输入偶数宽高（宽 320–8192，高 240–8192），例如 2880 × 1800。".to_string()));
+                                                }
+                                            }
+                                        },
+                                        "应用"
+                                    }
+                                }
+                                if let Some(err) = custom_res_err.read().as_ref() {
+                                    p { class: "p-note", style: "margin: 0; color: #ef4444; text-align: right;", "{err}" }
                                 }
                             }
                         }

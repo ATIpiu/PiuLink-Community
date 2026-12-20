@@ -76,13 +76,36 @@ public class VideoRenderWatchdogTest {
         assertEquals(-1L, watchdog.getEffectiveRenderAgeMs(6_500L));
         assertEquals(-1L, watchdog.getLastConfirmedRenderAgeMs(6_500L));
 
-        // New decoder submissions do not immediately false-trigger stall before first callback.
-        assertTrue(watchdog.noteFrameSubmitted(6_600L));
+        // New decoder submissions do not immediately false-trigger stall before first callback,
+        // while still not clearing stall recovery until OnFrameRenderedListener fires again.
+        assertFalse(watchdog.noteFrameSubmitted(6_600L));
         assertEquals(16L, watchdog.getEffectiveRenderAgeMs(6_616L));
 
         // Once the rebuilt decoder's re-bound listener fires, callback clock resumes.
         watchdog.noteFrameRendered(6_632L);
         assertTrue(watchdog.isRenderCallbackObserved());
         assertEquals(8L, watchdog.getEffectiveRenderAgeMs(6_640L));
+    }
+
+    @Test
+    public void detectsStallWhenCallbackNeverResumesAfterDecoderReset() {
+        VideoRenderWatchdog watchdog = new VideoRenderWatchdog(true);
+
+        // Device previously proved it delivers OnFrameRenderedListener callbacks.
+        watchdog.noteFrameSubmitted(1_000L);
+        watchdog.noteFrameRendered(1_016L);
+
+        // Decoder resets and submits buffers continuously, but callbacks never resume.
+        watchdog.reset();
+        for (long t = 2_000L; t <= 7_500L; t += 16L) {
+            assertFalse(
+                    "Submission after reset must not clear stall recovery on callback-capable session",
+                    watchdog.noteFrameSubmitted(t)
+            );
+        }
+
+        long effectiveAgeMs = watchdog.getEffectiveRenderAgeMs(7_500L);
+        assertTrue("Effective render age after reset without callback must reach 5000ms threshold, got " + effectiveAgeMs,
+                effectiveAgeMs >= 5_000L);
     }
 }

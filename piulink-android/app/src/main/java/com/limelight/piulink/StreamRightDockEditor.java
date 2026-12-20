@@ -60,6 +60,14 @@ public final class StreamRightDockEditor {
         hintLp.bottomMargin = dp(context, 10);
         root.addView(hint, hintLp);
 
+        CheckBox showDockToggle = new CheckBox(context);
+        showDockToggle.setChecked(StreamLayout.rightDockEnabled(prefs));
+        showDockToggle.setText(zh ? "显示右侧悬浮按钮（含屏幕键盘）" : "Show right-side buttons (incl. keyboard)");
+        showDockToggle.setTextColor(ContextCompat.getColor(context, R.color.piulink_text_primary));
+        LinearLayout.LayoutParams toggleLp = new LinearLayout.LayoutParams(-1, -2);
+        toggleLp.bottomMargin = dp(context, 10);
+        root.addView(showDockToggle, toggleLp);
+
         LinearLayout listContainer = new LinearLayout(context);
         listContainer.setOrientation(LinearLayout.VERTICAL);
         root.addView(listContainer, new LinearLayout.LayoutParams(-1, -2));
@@ -182,10 +190,12 @@ public final class StreamRightDockEditor {
                 .setView(scroll)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setNeutralButton(zh ? "恢复默认" : "Reset", (d, w) -> {
+                    prefs.edit().putBoolean(StreamLayout.RIGHT_DOCK, true).apply();
                     StreamRightDockConfig.save(prefs, StreamRightDockConfig.defaults());
                     if (onChanged != null) onChanged.run();
                 })
                 .setPositiveButton(android.R.string.ok, (d, w) -> {
+                    prefs.edit().putBoolean(StreamLayout.RIGHT_DOCK, showDockToggle.isChecked()).apply();
                     StreamRightDockConfig.save(prefs, working);
                     if (onChanged != null) onChanged.run();
                 })

@@ -76,23 +76,60 @@ $obj | ConvertTo-Json -Compress
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = cmd.output();
+    let output = match cmd.output() {
+        Ok(output) => output,
+        Err(err) => {
+            return AuthenticodeVerificationResult {
+                is_valid: false,
+                signer_subject: None,
+                signer_thumbprint: None,
+                message: format!(
+                    "Failed to launch Windows PowerShell for Authenticode verification: {err}"
+                ),
+            };
+        }
+    };
 
-    let Ok(output) = output else {
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let snippet: String = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("no error output")
+            .chars()
+            .take(180)
+            .collect();
         return AuthenticodeVerificationResult {
             is_valid: false,
             signer_subject: None,
             signer_thumbprint: None,
-            message: "Windows rejected the Authenticode signature (0x800B0100).".to_string(),
+            message: format!(
+                "Authenticode verification tool exited with code {code}: {snippet}"
+            ),
         };
-    };
+    }
 
-    let parsed: Option<Value> = output.status.success()
-        .then(|| serde_json::from_slice(&output.stdout).ok())
-        .flatten();
+    let parsed: Value = match serde_json::from_slice(&output.stdout) {
+        Ok(value) => value,
+        Err(err) => {
+            return AuthenticodeVerificationResult {
+                is_valid: false,
+                signer_subject: None,
+                signer_thumbprint: None,
+                message: format!(
+                    "Authenticode verification returned unreadable output: {err}"
+                ),
+            };
+        }
+    };
     let status = parsed
-        .as_ref()
-        .and_then(|v| v.get("Status"))
+        .get("Status")
         .and_then(Value::as_str)
         .unwrap_or("UnknownError");
 
@@ -101,18 +138,14 @@ $obj | ConvertTo-Json -Compress
             is_valid: false,
             signer_subject: None,
             signer_thumbprint: None,
-            message: "Windows rejected the Authenticode signature (0x800B0100).".to_string(),
+            message: format!(
+                "Windows rejected the Authenticode signature (0x800B0100, status: {status})."
+            ),
         };
     }
 
-    let subject = parsed
-        .as_ref()
-        .and_then(|v| v.get("Subject"))
-        .and_then(Value::as_str);
-    let thumbprint = parsed
-        .as_ref()
-        .and_then(|v| v.get("Thumbprint"))
-        .and_then(Value::as_str);
+    let subject = parsed.get("Subject").and_then(Value::as_str);
+    let thumbprint = parsed.get("Thumbprint").and_then(Value::as_str);
 
     let (Some(subject), Some(thumbprint)) = (subject, thumbprint) else {
         return AuthenticodeVerificationResult {

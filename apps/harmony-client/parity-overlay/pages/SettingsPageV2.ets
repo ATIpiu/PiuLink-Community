@@ -1260,6 +1260,15 @@ struct SettingsPageV2 {
                 }
               },
               {
+                title: '远程分辨率',
+                isRemoteChild: true,
+                subtitle: this.remoteResolution === '' ? '跟随全局 · ' + this.resolution :
+                  this.remoteResolution,
+                type: 'select',
+                visible: this.remoteStreamEnabled,
+                action: () => this.showResolutionPicker(true)
+              },
+              {
                 title: '远程帧率',
                 isRemoteChild: true,
                 subtitle: this.remoteFps === '' ? '跟随全局 · ' + this.formatFps(this.fps) :
@@ -3855,12 +3864,12 @@ struct SettingsPageV2 {
     const height = parseInt(match[2]);
 
     // 验证范围
-    if (width < 320 || width > 7680) {
-      this.showToast('宽度必须在 320-7680 之间');
+    if (width < 320 || width > 8192) {
+      this.showToast('宽度必须在 320-8192 之间');
       return false;
     }
-    if (height < 240 || height > 4320) {
-      this.showToast('高度必须在 240-4320 之间');
+    if (height < 240 || height > 8192) {
+      this.showToast('高度必须在 240-8192 之间');
       return false;
     }
     

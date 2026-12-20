@@ -51,9 +51,8 @@ impl Mode {
     }
 
     pub(super) fn supported(self) -> bool {
-        let within_4k = ((64..=3840).contains(&self.width) && (64..=2160).contains(&self.height))
-            || ((64..=2160).contains(&self.width) && (64..=3840).contains(&self.height));
-        within_4k && self.width % 2 == 0 && self.height % 2 == 0 && (1..=240).contains(&self.fps)
+        let within_8k = (64..=8192).contains(&self.width) && (64..=8192).contains(&self.height);
+        within_8k && self.width % 2 == 0 && self.height % 2 == 0 && (1..=240).contains(&self.fps)
     }
 
     pub(super) fn negotiate(self, body: &str, codecs: CodecSupport) -> Result<Offer, u16> {

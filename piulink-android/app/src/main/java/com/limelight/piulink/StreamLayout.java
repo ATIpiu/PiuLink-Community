@@ -32,6 +32,7 @@ public enum StreamLayout {
     public static final String HIDE_BAR = "stream.layout.hideBarWithKeyboard";
     public static final String FUNCTION_ROW = "stream.layout.functionRow";
     public static final String LOCK_MODS = "stream.layout.lockModifiers";
+    public static final String RIGHT_DOCK = "stream.layout.rightDockVisible";
 
     final int group, min, max, standard;
     final String unit;
@@ -53,5 +54,9 @@ public enum StreamLayout {
 
     public static boolean barEnabled(SharedPreferences prefs) {
         return prefs.getBoolean(BAR, !"off".equals(prefs.getString("bottom_shortcut_mode", "auto")));
+    }
+
+    public static boolean rightDockEnabled(SharedPreferences prefs) {
+        return prefs.getBoolean(RIGHT_DOCK, true);
     }
 }

@@ -234,7 +234,7 @@ public final class MobileSettingsOverview extends LinearLayout {
         }
         Button resMore = createSegmentButton(activity.getString(R.string.settings_quick_more));
         resMore.setTextColor(ContextCompat.getColor(activity, R.color.piulink_blue));
-        resMore.setOnClickListener(v -> open.accept(0));
+        resMore.setOnClickListener(v -> showCustomResolutionDialog());
         resTrack.addView(resMore, new LayoutParams(-2, -2));
         resScroll.addView(resTrack);
         resWrap.addView(resScroll, new LayoutParams(-2, -2));
@@ -974,6 +974,59 @@ public final class MobileSettingsOverview extends LinearLayout {
         LayoutParams trackLp = new LayoutParams(-2, -2);
         trackLp.topMargin = stacked ? dp(6) : 0;
         trackView.setLayoutParams(trackLp);
+    }
+
+    private void showCustomResolutionDialog() {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
+        String cur = prefs.getString("list_resolution", "1920x1080");
+        int[] parsed = PreferenceConfiguration.parseResolutionString(cur);
+        int initW = parsed != null ? parsed[0] : 1920;
+        int initH = parsed != null ? parsed[1] : 1080;
+
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(dp(20), dp(16), dp(20), dp(8));
+
+        android.widget.EditText wInput = new android.widget.EditText(activity);
+        wInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        wInput.setHint("320–8192");
+        wInput.setText(String.valueOf(initW));
+        wInput.setGravity(Gravity.CENTER);
+
+        TextView times = label(16f, R.color.piulink_text_secondary);
+        times.setText("  ×  ");
+
+        android.widget.EditText hInput = new android.widget.EditText(activity);
+        hInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        hInput.setHint("240–8192");
+        hInput.setText(String.valueOf(initH));
+        hInput.setGravity(Gravity.CENTER);
+
+        box.addView(wInput, new LayoutParams(0, -2, 1f));
+        box.addView(times, new LayoutParams(-2, -2));
+        box.addView(hInput, new LayoutParams(0, -2, 1f));
+
+        new android.app.AlertDialog.Builder(activity)
+                .setTitle("自定义分辨率")
+                .setMessage("输入偶数宽高（宽 320–8192，高 240–8192）")
+                .setView(box)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (d, which) -> {
+                    String candidate = wInput.getText().toString().trim() + "x" + hInput.getText().toString().trim();
+                    if (PreferenceConfiguration.parseResolutionString(candidate) == null) {
+                        android.widget.Toast.makeText(activity,
+                                "请输入偶数宽高（宽 320–8192，高 240–8192）",
+                                android.widget.Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    prefs.edit()
+                            .putBoolean("checkbox_smart_display", false)
+                            .putString("list_resolution", candidate)
+                            .apply();
+                    refresh(true);
+                })
+                .show();
     }
 
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }

@@ -130,6 +130,18 @@ pub(super) fn stream_trace_enabled() -> bool {
     stream_trace_flag_path().is_some_and(|p| p.exists())
 }
 
+const STREAM_TRACE_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+pub(super) fn rotate_stream_trace_if_needed(path: &std::path::Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() >= STREAM_TRACE_MAX_BYTES {
+            let rotated = path.with_extension("jsonl.1");
+            let _ = std::fs::remove_file(&rotated);
+            let _ = std::fs::rename(path, &rotated);
+        }
+    }
+}
+
 pub(super) fn log_stream_trace(event: &str, data: serde_json::Value) {
     if !stream_trace_enabled() {
         return;
@@ -140,6 +152,7 @@ pub(super) fn log_stream_trace(event: &str, data: serde_json::Value) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    rotate_stream_trace_if_needed(&path);
     let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

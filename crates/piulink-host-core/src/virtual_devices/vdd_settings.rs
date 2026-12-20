@@ -151,9 +151,10 @@ pub fn ensure_vdd_resolution_in_xml(
         let res_slice = &xml[res_start..res_end];
         let w_tag = format!("<width>{width}</width>");
         let h_tag = format!("<height>{height}</height>");
+        let fps_tag = format!("<refresh_rate>{target_fps}</refresh_rate>");
         let already_present = res_slice
             .split("</resolution>")
-            .any(|block| block.contains(&w_tag) && block.contains(&h_tag));
+            .any(|block| block.contains(&w_tag) && block.contains(&h_tag) && block.contains(&fps_tag));
         if !already_present {
             let entry = format!(
                 "  <resolution>\n      <width>{width}</width>\n      <height>{height}</height>\n      <refresh_rate>{target_fps}</refresh_rate>\n    </resolution>\n  "
@@ -190,8 +191,11 @@ fn ensure_curated_modes(xml_path: &Path) -> Result<bool> {
     let mut any_changed = false;
     for (w, h) in [
         (1920, 1080),
+        (1920, 1200),
         (2560, 1440),
         (2560, 1600),
+        (2880, 1800),
+        (3440, 1440),
         (3840, 2160),
         (1440, 2160),
         (1280, 720),

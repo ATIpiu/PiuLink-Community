@@ -622,6 +622,9 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 };
                 // Prepare modes before either the admin or local path starts the driver.
                 let _ = crate::virtual_devices::ensure_vdd_curated_settings();
+                if let (Some(w), Some(h)) = (cmd.width, cmd.height) {
+                    let _ = crate::virtual_devices::ensure_vdd_custom_mode(w, h, cmd.fps);
+                }
                 let admin_enabled = peer_fp.is_some_and(|fp| {
                     crate::stream_admin::virtual_display_enable(
                         host_fp,

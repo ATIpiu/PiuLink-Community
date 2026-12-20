@@ -1235,10 +1235,11 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
                 com.limelight.nvstream.http.ComputerDetails.AddressTuple endpoint =
                         ServerHelper.getCurrentAddressFromComputer(computer);
-                if (endpoint != null && endpoint.address != null) {
-                    com.limelight.piulink.MonitorSelection.warmInventory(PcView.this, computer.uuid, endpoint.address);
+                final String endpointAddress = (endpoint != null && endpoint.address != null) ? endpoint.address : null;
+                if (endpointAddress != null) {
+                    com.limelight.piulink.MonitorSelection.warmInventory(PcView.this, computer.uuid, endpointAddress);
                     com.limelight.piulink.access.DeviceAccessFlow.warmLaunchPermit(
-                            PcView.this, computer.uuid, endpoint.address);
+                            PcView.this, computer.uuid, endpointAddress);
                 }
                 if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
                 int runningId = computer.runningGameId;
@@ -1268,7 +1269,21 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 } catch (Exception ignored) {
                 }
                 if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
-                if (apps == null) {
+                if (apps != null && endpointAddress != null) {
+                    String warmRejection = com.limelight.piulink.access.DeviceAccessFlow
+                            .awaitWarmAuthRejection(computer.uuid, endpointAddress, 1200L);
+                    if (warmRejection != null) {
+                        LimeLog.warning("launchDesktopDirectly blocked cached applist due to auth rejection: " + warmRejection);
+                        com.limelight.utils.CacheHelper.deleteCacheFile(getCacheDir(), "applist", computer.uuid);
+                        com.limelight.piulink.access.DeviceAccessFlow.clearWarmAuthRejection(computer.uuid);
+                        com.limelight.piulink.access.DeviceAccessFlow.clearPermit(computer.uuid);
+                        apps = null;
+                        certRejected = true;
+                        errorText = getString(R.string.pair_cert_rejected);
+                    }
+                }
+                if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
+                if (apps == null && !certRejected) {
                     com.limelight.nvstream.http.NvHTTP http = new com.limelight.nvstream.http.NvHTTP(
                             endpoint,
                             computer.httpsPort, binder.getUniqueId(), computer.serverCert,
@@ -1297,13 +1312,15 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                     target = AppView.findPublishedDesktop(apps, AppView.readHiddenAppIds(this, computer.uuid));
                     choosePublishedApp = target == null;
                 }
-                if (target == null) {
+                if (target == null && !certRejected) {
                     errorText = getString(R.string.pc_desktop_unavailable);
                 }
             } catch (Exception e) {
                 if (currentThread.isInterrupted() || directLaunchGeneration != launchGeneration) return;
                 LimeLog.warning("launchDesktopDirectly failed: " + e.getMessage());
                 if (com.limelight.nvstream.http.NvHTTP.isClientCertRejected(e)) {
+                    com.limelight.utils.CacheHelper.deleteCacheFile(getCacheDir(), "applist", computer.uuid);
+                    com.limelight.piulink.access.DeviceAccessFlow.clearPermit(computer.uuid);
                     certRejected = true;
                     errorText = getString(R.string.pair_cert_rejected);
                 } else {
@@ -1851,6 +1868,25 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 if (pendingAccessPc != null && approvalAuthThread == null) {
                     startMatteOwnerApproval(pendingAccessPc, accessSessionId, confirmedAccessPin);
                 }
+            }
+
+            private String lastCertRepairUuid;
+            private long lastCertRepairAtMs;
+
+            @Override
+            public void onClientCertRejected(ComputerDetails pc) {
+                if (pc == null || !inForeground || isFinishing() || isDestroyed()) return;
+                if (pairingInProgress || openingLibrary || pendingAccessPc != null) return;
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (pc.uuid != null && pc.uuid.equalsIgnoreCase(lastCertRepairUuid) && (now - lastCertRepairAtMs) < 15_000L) {
+                    return;
+                }
+                lastCertRepairUuid = pc.uuid;
+                lastCertRepairAtMs = now;
+                com.limelight.utils.CacheHelper.deleteCacheFile(getCacheDir(), "applist", pc.uuid);
+                com.limelight.piulink.access.DeviceAccessFlow.clearPermit(pc.uuid);
+                Toast.makeText(PcView.this, R.string.pair_cert_rejected_repairing, Toast.LENGTH_LONG).show();
+                doPair(pc);
             }
 
             @Override

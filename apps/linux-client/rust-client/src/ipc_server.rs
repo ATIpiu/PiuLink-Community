@@ -722,10 +722,10 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
         "prefs/save" => {
             let mut prefs = load_prefs(&state.paths)?;
             if let Some(v) = body.get("width").and_then(Value::as_u64) {
-                prefs.width = v as u32;
+                prefs.width = u32::try_from(v).map_err(|_| anyhow::anyhow!("width out of range"))?;
             }
             if let Some(v) = body.get("height").and_then(Value::as_u64) {
-                prefs.height = v as u32;
+                prefs.height = u32::try_from(v).map_err(|_| anyhow::anyhow!("height out of range"))?;
             }
             if let Some(v) = body.get("fps").and_then(Value::as_u64) {
                 prefs.fps = v as u32;

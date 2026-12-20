@@ -63,7 +63,7 @@ pub(super) fn check(
 ) -> Result<Option<Release>, String> {
     let installed = version(&installation.version).ok_or("整合版版本记录无效，请检查安装。")?;
     // Never fetch update metadata (`channels.json` / `.sig`) through third-party proxies.
-    fallback_chain(&[OFFICIAL_IP, OFFICIAL, RAW], |origin| {
+    fallback_chain(&[OFFICIAL, OFFICIAL_IP, RAW], |origin| {
         let data = metadata(&format!("{origin}channels.json"), 256 << 10, cancelled)?;
         let sig = metadata(&format!("{origin}channels.json.sig"), 256, cancelled)?;
         piulink_tunnel::updates::verify_catalog_signature(&data, &sig)

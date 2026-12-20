@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, BM_CLICK,
     CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDNO, IDOK, IDYES,
     LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_SHOW,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW,
     WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -299,12 +299,19 @@ impl ConsentWatcher {
             if auto_allow {
                 // Run cross-process hide + click off the UI thread so slow/closing
                 // MeshAgent dialogs can never freeze the main window ("Not Responding").
+                // Re-verify the target HWND still belongs to the agent process tree
+                // before sending any click to avoid HWND reuse / TOCTOU races.
                 std::thread::spawn(move || {
                     let target = HWND(raw as *mut std::ffi::c_void);
+                    if !is_hwnd_in_process_tree(target, root_pid) {
+                        return;
+                    }
                     hide_legacy_dialog(target);
                     respond_legacy_dialog(target, true);
                     std::thread::sleep(std::time::Duration::from_millis(150));
-                    if unsafe { IsWindow(Some(target)).as_bool() } {
+                    if is_hwnd_in_process_tree(target, root_pid)
+                        && unsafe { IsWindowVisible(target).as_bool() }
+                    {
                         respond_legacy_dialog(target, true);
                     }
                 });
@@ -474,6 +481,21 @@ fn collect_process_tree(root_pid: u32) -> HashSet<u32> {
     pids
 }
 
+fn is_hwnd_in_process_tree(hwnd: HWND, root_pid: u32) -> bool {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let pids = collect_process_tree(root_pid);
+        pids.contains(&pid)
+    }
+}
+
 fn find_agent_consent_dialogs(pids: &HashSet<u32>) -> Vec<HWND> {
     struct SearchCtx<'a> {
         pids: &'a HashSet<u32>,
@@ -608,6 +630,7 @@ fn respond_legacy_dialog(dlg: HWND, allow: bool) {
 
 fn hide_legacy_dialog(dlg: HWND) {
     unsafe {
+        let _ = ShowWindow(dlg, SW_HIDE);
         let ex = GetWindowLongPtrW(dlg, GWL_EXSTYLE);
         let _ = SetWindowLongPtrW(
             dlg,

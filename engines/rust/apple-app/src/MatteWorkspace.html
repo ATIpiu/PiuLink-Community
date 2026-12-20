@@ -704,7 +704,8 @@ function settings() {
     const curDeadzone = s.gamepadDeadzonePercent ?? 7;
     body = group('画面与码率',
       '<p class="p-note" style="margin-top:0">'+ (state.selected?'当前配置设备：'+esc(state.selected.name):'先保存一台设备后可持久化该设备的串流参数。')+'</p>'+
-      choice('resolution','分辨率',s.resolution,['1280x720','1920x1080','1920x1200','2560x1440','2560x1600','3440x1440','3840x2160'])+
+      choice('resolution','分辨率',s.resolution,['1280x720','1920x1080','1920x1200','2560x1440','2560x1600','2880x1800','3440x1440','3840x2160'])+
+      '<div class="p-setting-row"><span>自定义分辨率</span><div class="p-inline-actions" style="gap:6px"><input class="p-field" id="p-custom-res-w" type="number" min="320" max="8192" step="2" placeholder="宽" value="'+esc((String(s.resolution||'1920x1080').split('x')[0]||'1920'))+'" style="width:82px"><span>×</span><input class="p-field" id="p-custom-res-h" type="number" min="240" max="8192" step="2" placeholder="高" value="'+esc((String(s.resolution||'1920x1080').split('x')[1]||'1080'))+'" style="width:82px"><button type="button" class="p-btn p-secondary p-compact-pill" data-action="apply-custom-res">应用</button></div></div>'+
       choice('fps','目标帧率',s.fps,[30,60,90,120,144,165].map(fps=>[fps,fps+' FPS']))+
       choice('bitrate','视频码率',s.bitrate,[10000,20000,40000,80000].map(kbps=>[kbps,kbps/1000+' Mbps']))+
       choice('bitrateMode','码率模式',s.bitrateMode,[['fixed','固定'],['balanced','均衡'],['quality','画质优先'],['stable','稳定优先']])+
@@ -868,6 +869,7 @@ function liveStreamModal() {
     '<p class="p-note" style="margin-top:0">' + esc(ls.displayDetail || '正在读取主机画面…') + '</p>' +
     '<div class="p-inline-actions" style="flex-wrap:wrap;margin-bottom:8px">' +
       '<select class="p-field" id="p-live-res" style="width:auto" ' + liveDisabled + '>' + resList.map(r => '<option value="' + esc(r) + '"' + (r === selRes ? ' selected' : '') + '>' + esc(r) + '</option>').join('') + '</select>' +
+      '<input class="p-field" id="p-live-custom-res" type="text" placeholder="自定义如 2880x1800" style="width:140px" ' + liveDisabled + '>' +
       '<select class="p-field" id="p-live-fps" style="width:auto" ' + liveDisabled + '>' + fpsList.map(f => '<option value="' + f + '"' + (f === selFps ? ' selected' : '') + '>' + f + ' FPS</option>').join('') + '</select>' +
       '<button type="button" class="p-btn p-primary p-compact-pill" data-action="live-apply-mode" ' + liveDisabled + '>应用画面</button>' +
       '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="refresh" ' + liveDisabled + '>刷新列表</button>' +
@@ -1367,7 +1369,8 @@ document.addEventListener('click', event => {
   if(action==='app-filter') { filter=button.dataset.filter;modal();return; }
   if(action==='save-settings') { msg(action,{draft:streamDraft});return; }
   if(action==='live-cmd') { msg('live-command',{cmd:button.dataset.cmd,value:button.dataset.val});return; }
-  if(action==='live-apply-mode') { const res=$('#p-live-res')?.value||'1920x1080'; const fps=$('#p-live-fps')?.value||'60'; liveResDraft=''; liveFpsDraft=''; msg('live-command',{cmd:'set-mode',value:res+'@'+fps,fps:Number(fps)});return; }
+  if(action==='apply-custom-res') { const w=Number(($('#p-custom-res-w')?.value||'').trim()); const h=Number(($('#p-custom-res-h')?.value||'').trim()); if(!Number.isInteger(w)||!Number.isInteger(h)||w<320||w>8192||h<240||h>8192||w%2!==0||h%2!==0){ alert('请输入偶数宽高（宽 320–8192，高 240–8192），例如 2880x1800。'); return; } const val=w+'x'+h; state.settings.resolution=val; saveSetting('resolution',val); render(); return; }
+  if(action==='live-apply-mode') { const customRaw=($('#p-live-custom-res')?.value||'').trim().toLowerCase(); const res=customRaw||$('#p-live-res')?.value||'1920x1080'; const parts=res.split('x'); const rw=Number(parts[0]),rh=Number(parts[1]); if(parts.length!==2||!Number.isInteger(rw)||!Number.isInteger(rh)||rw<320||rw>8192||rh<240||rh>8192||rw%2!==0||rh%2!==0){ alert('请输入偶数宽高（宽 320–8192，高 240–8192），例如 2880x1800。'); return; } const fps=$('#p-live-fps')?.value||'60'; liveResDraft=''; liveFpsDraft=''; msg('live-command',{cmd:'set-mode',value:rw+'x'+rh+'@'+fps,fps:Number(fps)});return; }
   if(action==='host-paired-toggle') { msg(action,{id:button.dataset.id,enabled:button.dataset.enabled==='1'});return; }
   if(action==='host-paired-trust') {
     const targetId = button.dataset.id || '';

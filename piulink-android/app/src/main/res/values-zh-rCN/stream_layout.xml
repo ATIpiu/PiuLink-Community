@@ -6,6 +6,7 @@
     <string name="layout_hide_bar">展开键盘时收起快捷键栏</string>
     <string name="layout_function_row">显示功能键行（F1–F12）</string>
     <string name="layout_lock_mods">锁定组合键，再点一次取消</string>
+    <string name="stream_right_dock_visible">显示右侧悬浮按钮（含屏幕键盘）</string>
     <string name="layout_reverse_dock">将屏幕按钮排在键盘上方</string>
     <string name="layout_total_height">含间距总高度约 %1$d dp</string>
     <string name="layout_default">默认值</string>

@@ -90,10 +90,17 @@
     DataManager *data = [DataManager new];
     TemporarySettings *prefs = [data getSettings];
     if ([key isEqualToString:@"list_resolution"]) {
-        if (![@[@"1280x720", @"1920x1080", @"2560x1440", @"3840x2160"] containsObject:stringValue]) return;
-        NSArray *parts = [stringValue componentsSeparatedByString:@"x"];
-        prefs.width = @([parts[0] integerValue]);
-        prefs.height = @([parts[1] integerValue]);
+        NSArray *parts = [[stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] componentsSeparatedByString:@"x"];
+        if (parts.count != 2) return;
+        NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+        if ([parts[0] length] == 0 || [parts[1] length] == 0 ||
+            [parts[0] rangeOfCharacterFromSet:nonDigits].location != NSNotFound ||
+            [parts[1] rangeOfCharacterFromSet:nonDigits].location != NSNotFound) return;
+        NSInteger w = [parts[0] integerValue];
+        NSInteger h = [parts[1] integerValue];
+        if (w < 320 || w > 8192 || h < 240 || h > 8192 || (w % 2) != 0 || (h % 2) != 0) return;
+        prefs.width = @(w);
+        prefs.height = @(h);
     } else if ([key isEqualToString:@"list_fps"]) {
         if (![@[@"30", @"60", @"90", @"120"] containsObject:stringValue]) return;
         prefs.framerate = @(MIN(stringValue.integerValue, UIScreen.mainScreen.maximumFramesPerSecond));

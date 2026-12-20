@@ -65,12 +65,12 @@ piulink.exe skill status
 /Applications/PiuLink.app/Contents/MacOS/piulink-mac --probe-host <IP>
 ```
 
-### 4. Linux CLI（`piulink-linux` & `piulink-linux-host`）
+### 4. Linux CLI（`piulink-linux-client` & `piulink-linux-host`）
 ```bash
-piulink-linux diagnose
-piulink-linux probe
-piulink-linux displays
-piulink-linux local-host status
+piulink-linux-client diagnose
+piulink-linux-client probe <主机IP或域名>
+piulink-linux-client displays <主机IP或域名>
+piulink-linux-client local-host status
 piulink-linux-host access-password status
 piulink-linux-host set-port 48989
 ```

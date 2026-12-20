@@ -2612,10 +2612,18 @@ function renderModal() {
         <div class="p-modal-group">
           <div class="p-setting-row">
             <div><div>目标分辨率</div></div>
-            <select onchange="setPref('list_resolution', this.value)">
+            <select id="q-res-select" onchange="onQualityResSelect(this.value)">
               ${resOptions.map(v => `<option value="${esc(v)}" ${curRes===v?'selected':''}>${esc(v)}${presetRes.includes(v)?'':' (自定义)'}</option>`).join('')}
+              <option value="__custom__">自定义…</option>
             </select>
           </div>
+          <div id="q-res-custom-row" class="p-setting-row" style="display:none;gap:8px;align-items:center;justify-content:flex-end;">
+            <input id="q-res-w" type="number" min="320" max="8192" step="2" placeholder="宽" style="width:84px;padding:6px 8px;border-radius:10px;border:1px solid rgba(15,23,42,.16);" />
+            <span>×</span>
+            <input id="q-res-h" type="number" min="240" max="8192" step="2" placeholder="高" style="width:84px;padding:6px 8px;border-radius:10px;border:1px solid rgba(15,23,42,.16);" />
+            <button class="p-mini-btn" type="button" onclick="applyQualityCustomRes()">应用</button>
+          </div>
+          <div id="q-res-custom-err" style="display:none;color:#dc2626;font-size:12px;padding:0 16px 8px;text-align:right;"></div>
           <div class="p-setting-row">
             <div><div>帧率</div></div>
             <select onchange="setPref('list_fps', this.value)">
@@ -2761,6 +2769,44 @@ document.addEventListener('click', function (e) {
     }
   }
 });
+
+function onQualityResSelect(val) {
+  const row = document.getElementById('q-res-custom-row');
+  const err = document.getElementById('q-res-custom-err');
+  if (val === '__custom__') {
+    const parts = String(state.settings.resolution || '1920x1080').split('x');
+    const wEl = document.getElementById('q-res-w');
+    const hEl = document.getElementById('q-res-h');
+    if (wEl) wEl.value = parts[0] || '1920';
+    if (hEl) hEl.value = parts[1] || '1080';
+    if (err) { err.style.display = 'none'; err.textContent = ''; }
+    if (row) row.style.display = 'flex';
+  } else {
+    if (row) row.style.display = 'none';
+    if (err) { err.style.display = 'none'; err.textContent = ''; }
+    setPref('list_resolution', val);
+  }
+}
+
+function applyQualityCustomRes() {
+  const wEl = document.getElementById('q-res-w');
+  const hEl = document.getElementById('q-res-h');
+  const err = document.getElementById('q-res-custom-err');
+  const w = Number((wEl && wEl.value || '').trim());
+  const h = Number((hEl && hEl.value || '').trim());
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w < 320 || w > 8192 || h < 240 || h > 8192 || w % 2 !== 0 || h % 2 !== 0) {
+    if (err) {
+      err.textContent = '请输入偶数宽高（宽 320–8192，高 240–8192），例如 2880 × 1800。';
+      err.style.display = 'block';
+    }
+    return;
+  }
+  const value = `${w}x${h}`;
+  if (err) { err.style.display = 'none'; err.textContent = ''; }
+  setPref('checkbox_smart_display', false);
+  setPref('list_resolution', value);
+  renderModal();
+}
 
 document.getElementById('brand-logo').innerHTML = PIULINK_MARK;
 document.getElementById('ico-top-plus').innerHTML = ico('plus', 17);

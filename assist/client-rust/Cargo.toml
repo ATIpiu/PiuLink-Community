@@ -8,6 +8,11 @@ publish = false
 [workspace]
 
 [dependencies]
+piulink-tunnel = { path = "../../engines/rust/tunnel" }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

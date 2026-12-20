@@ -251,9 +251,9 @@ impl Host {
                 if !verify_session()? {
                     return Ok(error(403, "session_required"));
                 }
-                if resizing_desktop.is_some()
+                if resizing_desktop == Some(DisplayKind::Virtual)
                     && !desktop.as_ref().is_some_and(|(kind, desktop)| {
-                        Some(*kind) == resizing_desktop
+                        *kind == DisplayKind::Virtual
                             && desktop.current.width == target.width
                             && desktop.current.height == target.height
                     })

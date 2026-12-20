@@ -3,6 +3,7 @@
 mod agent;
 mod consent;
 mod gdi;
+mod local_service;
 mod theme;
 
 use std::mem::size_of;
@@ -88,6 +89,7 @@ struct AppState {
     machine: String,
     is_admin: bool,
     conn_state: ConnectionState,
+    user_consented: bool,
     status_detail: String,
     agent: AgentController,
     consent_watcher: ConsentWatcher,
@@ -105,6 +107,7 @@ impl AppState {
             machine: machine_name(),
             is_admin: is_administrator(),
             conn_state: ConnectionState::Idle,
+            user_consented: false,
             status_detail: "服务器：47.93.41.226（TLS 1.3 加密通道）".to_string(),
             agent: AgentController::new(),
             consent_watcher: ConsentWatcher::new(hinstance, dpi),
@@ -205,12 +208,14 @@ impl AppState {
             return;
         }
         self.conn_state = ConnectionState::Connecting;
+        self.user_consented = true;
         self.status_detail = "正在初始化临时客户端并连接 47.93.41.226...".to_string();
         self.invalidate();
 
         if let Err(err) = self.agent.start(self.hwnd) {
             self.agent.cleanup();
             self.conn_state = ConnectionState::Error;
+            self.user_consented = false;
             self.status_detail = err.clone();
             self.modal = Some(ModalKind::Error {
                 title: "启动远程协助失败".to_string(),
@@ -235,6 +240,7 @@ impl AppState {
     }
 
     fn perform_cleanup_and_close(&mut self) {
+        self.user_consented = false;
         self.consent_watcher.close_active();
         self.agent.cleanup();
         unsafe {
@@ -777,7 +783,7 @@ unsafe extern "system" fn wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         }
         enable_immersive_dark_mode(hwnd);
-        let _ = SetTimer(Some(hwnd), TIMER_CONSENT_POLL, 80, None);
+        let _ = SetTimer(Some(hwnd), TIMER_CONSENT_POLL, 25, None);
         return LRESULT(0);
     }
 
@@ -926,6 +932,7 @@ unsafe extern "system" fn wnd_proc(
                 let exit_code = lparam.0 as i32;
                 state.agent.cleanup();
                 state.conn_state = ConnectionState::Disconnected;
+                state.user_consented = false;
                 state.status_detail = if exit_code == 0 {
                     "协助通道已关闭，未保留任何后台驻留。".to_string()
                 } else {
@@ -937,7 +944,11 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_CONSENT_POLL {
-                let auto_allow = state.is_admin || state.conn_state != ConnectionState::Disconnected;
+                let auto_allow = state.user_consented
+                    && matches!(
+                        state.conn_state,
+                        ConnectionState::Connecting | ConnectionState::Connected
+                    );
                 state.consent_watcher.poll(state.agent.child_pid(), auto_allow);
             }
             LRESULT(0)

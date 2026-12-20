@@ -5,10 +5,10 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
@@ -56,11 +56,16 @@ pub struct ActiveStreamSession {
     pub fps: u16,
     pub codec: String,
     pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 struct ManagedChild {
     meta: ActiveStreamSession,
     child: Child,
+    stderr_tail: Arc<Mutex<Vec<String>>>,
 }
 
 #[derive(Default)]
@@ -127,9 +132,29 @@ impl PlayerManager {
             .arg("--stdin-config")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("spawn {}", player_bin.display()))?;
+
+        let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail_ref = Arc::clone(&stderr_tail);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let sanitized: String = trimmed.chars().take(240).collect();
+                    let mut buf = tail_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    if buf.len() >= 12 {
+                        buf.remove(0);
+                    }
+                    buf.push(sanitized);
+                }
+            });
+        }
 
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(&payload)?;
@@ -148,6 +173,8 @@ impl PlayerManager {
             fps: config.fps,
             codec: config.codec.clone(),
             running: true,
+            exit_code: None,
+            last_error: None,
         };
 
         let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -156,6 +183,7 @@ impl PlayerManager {
             ManagedChild {
                 meta: meta.clone(),
                 child,
+                stderr_tail,
             },
         );
         Ok(meta)
@@ -166,8 +194,21 @@ impl PlayerManager {
         let mut out = Vec::with_capacity(guard.len());
         for entry in guard.values_mut() {
             if entry.meta.running {
-                if let Ok(Some(_)) = entry.child.try_wait() {
+                if let Ok(Some(status)) = entry.child.try_wait() {
                     entry.meta.running = false;
+                    entry.meta.exit_code = status.code();
+                    let tail = entry.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+                    if !tail.is_empty() {
+                        entry.meta.last_error = Some(tail.join(" | "));
+                    } else if !status.success() {
+                        entry.meta.last_error = Some(format!(
+                            "player exited with status {}",
+                            status
+                                .code()
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "unknown".to_string())
+                        ));
+                    }
                 }
             }
             out.push(entry.meta.clone());

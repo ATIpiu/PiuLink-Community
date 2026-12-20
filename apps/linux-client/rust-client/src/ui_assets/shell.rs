@@ -165,9 +165,20 @@ pub(super) fn render_shell_html(
                       <small data-i18n="prefResolutionHint">连接远端主机时的默认视频流分辨率</small>
                     </div>
                     <div class="pl-srow-widget">
-                      <input id="pref-width" class="pl-input" type="number" value="1920" aria-label="Width" />
+                      <select id="pref-res-preset" class="pl-select" aria-label="Resolution preset">
+                        <option value="custom">自定义</option>
+                        <option value="1280x720">1280×720</option>
+                        <option value="1920x1080">1920×1080</option>
+                        <option value="1920x1200">1920×1200</option>
+                        <option value="2560x1440">2560×1440</option>
+                        <option value="2560x1600">2560×1600</option>
+                        <option value="2880x1800">2880×1800</option>
+                        <option value="3440x1440">3440×1440</option>
+                        <option value="3840x2160">3840×2160</option>
+                      </select>
+                      <input id="pref-width" class="pl-input" type="number" min="320" max="8192" step="2" value="1920" aria-label="Width" />
                       <span class="pl-muted">×</span>
-                      <input id="pref-height" class="pl-input" type="number" value="1080" aria-label="Height" />
+                      <input id="pref-height" class="pl-input" type="number" min="240" max="8192" step="2" value="1080" aria-label="Height" />
                     </div>
                   </div>
                   <div class="pl-srow">

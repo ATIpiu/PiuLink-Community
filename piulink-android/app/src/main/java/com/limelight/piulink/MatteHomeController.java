@@ -82,6 +82,7 @@ public final class MatteHomeController {
         void cancelPairing();
         void submitAccessPassword(String password);
         void requestOwnerApproval();
+        void onClientCertRejected(ComputerDetails pc);
         void onComputersSynced();
     }
 
@@ -598,6 +599,7 @@ public final class MatteHomeController {
                         JSONObject res = new JSONObject();
                         JSONArray items = new JSONArray();
                         String error = "";
+                        boolean certRejected = false;
                         try {
                             res.put("uuid", reqUuid);
                             if (!hasPcAndBinder) {
@@ -617,7 +619,10 @@ public final class MatteHomeController {
                         } catch (Exception e) {
                             LimeLog.warning("MatteHomeController.loadApps failed: " + e.getMessage());
                             if (NvHTTP.isClientCertRejected(e)) {
+                                certRejected = true;
                                 error = activity.getString(R.string.pair_cert_rejected);
+                                com.limelight.utils.CacheHelper.deleteCacheFile(activity.getCacheDir(), "applist", pcUuid);
+                                com.limelight.piulink.access.DeviceAccessFlow.clearPermit(pcUuid);
                             } else {
                                 error = e.getLocalizedMessage() != null && !e.getLocalizedMessage().isEmpty()
                                         ? e.getLocalizedMessage()
@@ -630,9 +635,13 @@ public final class MatteHomeController {
                         } catch (JSONException ignored) {
                         }
                         final String payload = res.toString();
+                        final boolean shouldTriggerRepair = certRejected && pc != null;
                         runOnUi(() -> {
                             if (pageLoaded) {
                                 evalJs("if(window.onAppsLoaded)window.onAppsLoaded(" + jsQuote(payload) + ");");
+                            }
+                            if (shouldTriggerRepair) {
+                                callbacks.onClientCertRejected(pc);
                             }
                         });
                     });

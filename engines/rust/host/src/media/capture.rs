@@ -570,9 +570,9 @@ impl Capture {
             command.args(["-pix_fmt", format]);
         }
         // Non-native FFmpeg encoders cannot insert on-demand IDRs without a full
-        // process restart; use a 0.5s GOP (min 15 frames) to halve packet-loss
-        // recovery stalls while keeping keyframe overhead modest.
-        let ffmpeg_gop = (m.fps / 2).max(15);
+        // process restart; use a 0.5s GOP (min 15 frames, capped at 1s for low fps)
+        // to halve packet-loss recovery stalls without lengthening low-fps recovery.
+        let ffmpeg_gop = (m.fps / 2).max(15).min(m.fps.max(1));
         command.args([
             "-color_range",
             &metadata.range.to_string(),

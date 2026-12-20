@@ -5,6 +5,8 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
+const zlib = require('zlib');
+const readline = require('readline');
 const { spawn } = require('child_process');
 
 let WebSocket;
@@ -100,6 +102,47 @@ function httpRequest(method, reqPath, body) {
   });
 }
 
+function findPiulinkDirectBin() {
+  const candidates = [
+    process.env.PIULINK_DIRECT_BIN,
+    path.resolve(__dirname, '..', 'work', '.rust-target-cache', 'tunnel', 'release', 'piulink-direct.exe'),
+    path.resolve(__dirname, '..', 'target', 'release', 'piulink-direct.exe'),
+  ].filter(Boolean);
+  return candidates.find((p) => fs.existsSync(p)) || null;
+}
+
+function p2pHttp(port, token, method, reqPath, bodyBuf, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const headers = { Authorization: `Bearer ${token}` };
+    if (bodyBuf) headers['Content-Length'] = Buffer.byteLength(bodyBuf);
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: reqPath,
+      method,
+      headers,
+      timeout: timeoutMs,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        resolve({ status: res.statusCode, headers: res.headers, buf });
+      });
+    });
+    req.on('timeout', () => { req.destroy(new Error('P2P HTTP timeout')); });
+    req.on('error', reject);
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
+function sha256File(filePath) {
+  const h = crypto.createHash('sha256');
+  h.update(fs.readFileSync(filePath));
+  return h.digest('hex');
+}
+
 function runDaemon(nodeId, shellType) {
   const proto = shellType === 'cmd' ? 1 : 6;
   let outputBuf = '';
@@ -108,6 +151,142 @@ function runDaemon(nodeId, shellType) {
   let closeReason = '';
   let tws = null;
   let ctrlWs = null;
+  let relayQueue = Promise.resolve();
+
+  let p2pReady = false;
+  let p2pPort = 0;
+  let p2pToken = '';
+  let p2pPeer = null;
+  let p2pState = 'idle';
+  let p2pChild = null;
+  let p2pStarted = false;
+
+  function execOverRelay(cmdText, timeoutMs = 15000) {
+    const run = () => new Promise(async (resolve, reject) => {
+      if (!tunnelReady || tunnelClosed || !tws) {
+        return reject(new Error(closeReason || 'Tunnel not ready'));
+      }
+      const marker = '__PIULINK_DONE_' + crypto.randomBytes(4).toString('hex') + '__';
+      outputBuf = '';
+      const wrapped = shellType === 'cmd'
+        ? `${cmdText}\r\necho ${marker}\r\n`
+        : `${cmdText}\r\nWrite-Output "${marker}"\r\n`;
+      tws.send(Buffer.from(wrapped, 'utf8'));
+
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        if (tunnelClosed) break;
+        const plain = outputBuf.replace(/\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07/g, '');
+        const lines = plain.split(/\r?\n/);
+        const doneLineIdx = lines.findIndex((l) => l.trim() === marker);
+        if (doneLineIdx >= 0) {
+          const clean = lines.slice(0, doneLineIdx).join('\n');
+          outputBuf = '';
+          return resolve({ ok: true, output: clean, transport: 'relay' });
+        }
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      const partial = outputBuf;
+      outputBuf = '';
+      resolve({ ok: !tunnelClosed, timeout: !tunnelClosed, closed: tunnelClosed, output: partial, transport: 'relay' });
+    });
+    const next = relayQueue.then(run, run);
+    relayQueue = next.catch(() => {});
+    return next;
+  }
+
+  async function startP2pUpgrade() {
+    if (p2pStarted || shellType !== 'ps') return;
+    p2pStarted = true;
+    const directBin = findPiulinkDirectBin();
+    if (!directBin) {
+      p2pState = 'no-direct-bin';
+      return;
+    }
+    p2pState = 'probing';
+    try {
+      const probeCmd = `$f = Get-ChildItem "$env:TEMP\\PiuLinkAssist-*\\p2p.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if ($f) { Get-Content $f.FullName -Raw }`;
+      const probeRes = await execOverRelay(probeCmd, 8000);
+      const rawJson = (probeRes.output || '').split(/\r?\n/).map((s) => s.trim()).find((s) => s.startsWith('{') && s.endsWith('}'));
+      if (!rawJson) {
+        p2pState = 'remote-no-p2p-service';
+        return;
+      }
+      const desc = JSON.parse(rawJson);
+      if (!desc.port || !desc.token) {
+        p2pState = 'invalid-descriptor';
+        return;
+      }
+      p2pState = 'punching';
+      const child = spawn(directBin, ['--assist-p2p'], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      p2pChild = child;
+      const rl = readline.createInterface({ input: child.stdout });
+      const nextMsg = () => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('P2P helper timeout')), 15000);
+        rl.once('line', (line) => {
+          clearTimeout(timer);
+          try { resolve(JSON.parse(line)); }
+          catch (e) { reject(e); }
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`P2P helper exited (${code})`));
+        });
+      });
+
+      const localOffer = await nextMsg();
+      if (localOffer.type !== 'offer') {
+        throw new Error('Expected local offer');
+      }
+      const offerPayload = Buffer.from(JSON.stringify({
+        candidates: localOffer.candidates,
+        fingerprint: localOffer.fingerprint,
+        secret: localOffer.secret,
+      })).toString('base64');
+
+      const startCmd = `$b = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${offerPayload}')); Invoke-RestMethod -Uri "http://127.0.0.1:${desc.port}/p2p/start" -Method Post -Headers @{Authorization="Bearer ${desc.token}"} -ContentType "application/json" -Body $b | ConvertTo-Json -Compress`;
+      const startRes = await execOverRelay(startCmd, 12000);
+      const replyLine = (startRes.output || '').split(/\r?\n/).map((s) => s.trim()).find((s) => s.startsWith('{') && s.endsWith('}'));
+      if (!replyLine) {
+        throw new Error('No /p2p/start reply');
+      }
+      const peerOffer = JSON.parse(replyLine);
+      if (!peerOffer.ok) {
+        throw new Error(peerOffer.error || 'Remote /p2p/start failed');
+      }
+      child.stdin.write(JSON.stringify({
+        candidates: peerOffer.candidates,
+        fingerprint: peerOffer.fingerprint,
+        secret: localOffer.secret,
+      }) + '\n');
+
+      const readyMsg = await nextMsg();
+      if (readyMsg.type !== 'ready' || !readyMsg.localPort) {
+        throw new Error('P2P did not become ready');
+      }
+      const health = await p2pHttp(readyMsg.localPort, desc.token, 'GET', '/health', null, 3000);
+      if (health.status !== 200) {
+        throw new Error(`P2P health HTTP ${health.status}`);
+      }
+      p2pPort = readyMsg.localPort;
+      p2pToken = desc.token;
+      p2pPeer = readyMsg.peer || null;
+      p2pReady = true;
+      p2pState = 'connected';
+      child.on('exit', () => {
+        p2pReady = false;
+        p2pState = 'disconnected';
+      });
+    } catch (e) {
+      p2pReady = false;
+      p2pState = 'fallback-relay: ' + (e && e.message ? e.message : String(e));
+      try { if (p2pChild) p2pChild.kill(); } catch {}
+      p2pChild = null;
+    }
+  }
 
   ctrlWs = new WebSocket(DEFAULT_URL + '/control.ashx', {
     headers: { 'x-meshauth': authHeader() },
@@ -159,8 +338,12 @@ function runDaemon(nodeId, shellType) {
           } catch {}
           return;
         }
+        const wasReady = tunnelReady;
         tunnelReady = true;
         outputBuf += s;
+        if (!wasReady) {
+          setTimeout(() => { startP2pUpgrade().catch(() => {}); }, 200);
+        }
       });
       tws.on('close', () => {
         tunnelClosed = true;
@@ -182,10 +365,19 @@ function runDaemon(nodeId, shellType) {
     req.on('end', async () => {
       res.setHeader('Content-Type', 'application/json');
       if (req.url === '/status') {
-        res.end(JSON.stringify({ ready: tunnelReady, closed: tunnelClosed, reason: closeReason, shell: shellType }));
+        res.end(JSON.stringify({
+          ready: tunnelReady,
+          closed: tunnelClosed,
+          reason: closeReason,
+          shell: shellType,
+          transport: p2pReady ? 'p2p' : 'relay',
+          p2pState,
+          p2pPeer
+        }));
         return;
       }
       if (req.url === '/close') {
+        try { if (p2pChild) p2pChild.kill(); } catch {}
         try { if (tws) tws.close(); } catch {}
         try { if (ctrlWs) ctrlWs.close(); } catch {}
         res.end(JSON.stringify({ ok: true }));
@@ -193,6 +385,16 @@ function runDaemon(nodeId, shellType) {
         return;
       }
       if (req.url === '/interrupt') {
+        if (p2pReady) {
+          try {
+            await p2pHttp(p2pPort, p2pToken, 'POST', '/interrupt', Buffer.from('{}'), 5000);
+            res.end(JSON.stringify({ ok: true, output: '', transport: 'p2p' }));
+            return;
+          } catch {
+            p2pReady = false;
+            p2pState = 'fallback-relay';
+          }
+        }
         if (!tunnelReady || tunnelClosed || !tws) {
           res.statusCode = 409;
           res.end(JSON.stringify({ ok: false, error: closeReason || 'Tunnel not ready' }));
@@ -202,42 +404,134 @@ function runDaemon(nodeId, shellType) {
         await new Promise((r) => setTimeout(r, 600));
         const out = outputBuf;
         outputBuf = '';
-        res.end(JSON.stringify({ ok: true, output: out }));
+        res.end(JSON.stringify({ ok: true, output: out, transport: 'relay' }));
         return;
       }
       if (req.url === '/exec') {
-        if (!tunnelReady || tunnelClosed || !tws) {
-          res.statusCode = 409;
-          res.end(JSON.stringify({ ok: false, error: closeReason || 'Tunnel not ready' }));
-          return;
-        }
         const parsed = JSON.parse(body || '{}');
         const cmdText = parsed.command || '';
         const timeoutMs = parsed.timeoutMs || 15000;
-        const marker = '__PIULINK_DONE_' + crypto.randomBytes(4).toString('hex') + '__';
-        outputBuf = '';
-        const wrapped = shellType === 'cmd'
-          ? `${cmdText}\r\necho ${marker}\r\n`
-          : `${cmdText}\r\nWrite-Output "${marker}"\r\n`;
-        tws.send(Buffer.from(wrapped, 'utf8'));
-
-        const start = Date.now();
-        while (Date.now() - start < timeoutMs) {
-          if (tunnelClosed) break;
-          const plain = outputBuf.replace(/\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07/g, '');
-          const lines = plain.split(/\r?\n/);
-          const doneLineIdx = lines.findIndex((l) => l.trim() === marker);
-          if (doneLineIdx >= 0) {
-            const clean = lines.slice(0, doneLineIdx).join('\n');
-            outputBuf = '';
-            res.end(JSON.stringify({ ok: true, output: clean }));
-            return;
+        if (p2pReady) {
+          try {
+            const payload = Buffer.from(JSON.stringify({ command: cmdText, timeout_ms: timeoutMs }));
+            const p2pRes = await p2pHttp(p2pPort, p2pToken, 'POST', '/exec', payload, timeoutMs + 3000);
+            if (p2pRes.status === 200) {
+              const j = JSON.parse(p2pRes.buf.toString('utf8'));
+              j.transport = 'p2p';
+              res.end(JSON.stringify(j));
+              return;
+            }
+          } catch {
+            p2pReady = false;
+            p2pState = 'fallback-relay';
           }
-          await new Promise((r) => setTimeout(r, 150));
         }
-        const partial = outputBuf;
-        outputBuf = '';
-        res.end(JSON.stringify({ ok: !tunnelClosed, timeout: !tunnelClosed, closed: tunnelClosed, output: partial }));
+        try {
+          const r = await execOverRelay(cmdText, timeoutMs);
+          res.end(JSON.stringify(r));
+        } catch (e) {
+          res.statusCode = 409;
+          res.end(JSON.stringify({ ok: false, error: e.message }));
+        }
+        return;
+      }
+      if (req.url === '/push') {
+        const parsed = JSON.parse(body || '{}');
+        const localPath = parsed.localPath;
+        const remotePath = parsed.remotePath;
+        if (!localPath || !remotePath || !fs.existsSync(localPath)) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ ok: false, error: 'Invalid localPath or remotePath' }));
+          return;
+        }
+        const localSha = sha256File(localPath);
+        if (p2pReady) {
+          try {
+            const fileBuf = fs.readFileSync(localPath);
+            const upRes = await p2pHttp(
+              p2pPort,
+              p2pToken,
+              'POST',
+              `/upload?path=${encodeURIComponent(remotePath)}`,
+              fileBuf,
+              120000
+            );
+            const j = JSON.parse(upRes.buf.toString('utf8'));
+            if (upRes.status === 200 && j.ok && j.sha256 === localSha) {
+              res.end(JSON.stringify({ ok: true, transport: 'p2p', bytes: j.bytes, sha256: j.sha256 }));
+              return;
+            }
+            throw new Error(j.error || `upload status ${upRes.status}`);
+          } catch {
+            p2pReady = false;
+            p2pState = 'fallback-relay';
+          }
+        }
+        try {
+          const gz = zlib.gzipSync(fs.readFileSync(localPath));
+          const b64 = gz.toString('base64');
+          const tmpB64 = `$env:TEMP\\pl_push_${crypto.randomBytes(4).toString('hex')}.gz.b64`;
+          await execOverRelay(`$d = Split-Path -Parent '${remotePath}'; if ($d) { New-Item -ItemType Directory -Force -Path $d | Out-Null }; Set-Content -NoNewline -Path "${tmpB64}" -Value ""`, 10000);
+          for (let i = 0; i < b64.length; i += 6000) {
+            const chunk = b64.slice(i, i + 6000);
+            await execOverRelay(`Add-Content -NoNewline -Path "${tmpB64}" -Value '${chunk}'`, 15000);
+          }
+          const finishCmd = `$raw = [Convert]::FromBase64String((Get-Content -Raw "${tmpB64}")); Remove-Item -Force "${tmpB64}" -ErrorAction SilentlyContinue; $ms = New-Object IO.MemoryStream(,$raw); $gz = New-Object IO.Compression.GzipStream($ms,[IO.Compression.CompressionMode]::Decompress); $fs = [IO.File]::Create('${remotePath}'); $gz.CopyTo($fs); $fs.Close(); $gz.Close(); $ms.Close(); (Get-FileHash '${remotePath}' -Algorithm SHA256).Hash.ToLowerInvariant()`;
+          const fRes = await execOverRelay(finishCmd, 30000);
+          const remoteSha = (fRes.output || '').trim().split(/\r?\n/).pop().trim();
+          res.end(JSON.stringify({ ok: remoteSha === localSha, transport: 'relay', bytes: fs.statSync(localPath).size, sha256: remoteSha }));
+        } catch (e) {
+          res.statusCode = 500;
+          res.end(JSON.stringify({ ok: false, error: e.message }));
+        }
+        return;
+      }
+      if (req.url === '/pull') {
+        const parsed = JSON.parse(body || '{}');
+        const remotePath = parsed.remotePath;
+        const localPath = parsed.localPath;
+        if (!remotePath || !localPath) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ ok: false, error: 'Missing remotePath or localPath' }));
+          return;
+        }
+        if (p2pReady) {
+          try {
+            const dlRes = await p2pHttp(
+              p2pPort,
+              p2pToken,
+              'GET',
+              `/download?path=${encodeURIComponent(remotePath)}`,
+              null,
+              120000
+            );
+            if (dlRes.status === 200) {
+              fs.mkdirSync(path.dirname(path.resolve(localPath)), { recursive: true });
+              fs.writeFileSync(localPath, dlRes.buf);
+              const localSha = sha256File(localPath);
+              const remoteSha = (dlRes.headers['x-sha256'] || '').toLowerCase();
+              if (!remoteSha || remoteSha === localSha) {
+                res.end(JSON.stringify({ ok: true, transport: 'p2p', bytes: dlRes.buf.length, sha256: localSha }));
+                return;
+              }
+            }
+          } catch {
+            p2pReady = false;
+            p2pState = 'fallback-relay';
+          }
+        }
+        try {
+          const pullCmd = `$b = [IO.File]::ReadAllBytes('${remotePath}'); $ms = New-Object IO.MemoryStream; $gz = New-Object IO.Compression.GzipStream($ms,[IO.Compression.CompressionMode]::Compress,$true); $gz.Write($b,0,$b.Length); $gz.Close(); [Convert]::ToBase64String($ms.ToArray())`;
+          const pRes = await execOverRelay(pullCmd, 60000);
+          const b64 = (pRes.output || '').replace(/\s+/g, '');
+          const raw = zlib.gunzipSync(Buffer.from(b64, 'base64'));
+          fs.mkdirSync(path.dirname(path.resolve(localPath)), { recursive: true });
+          fs.writeFileSync(localPath, raw);
+          res.end(JSON.stringify({ ok: true, transport: 'relay', bytes: raw.length, sha256: sha256File(localPath) }));
+        } catch (e) {
+          res.statusCode = 500;
+          res.end(JSON.stringify({ ok: false, error: e.message }));
+        }
         return;
       }
       res.statusCode = 404;
@@ -276,7 +570,14 @@ async function main() {
       try {
         const st = await httpRequest('GET', '/status');
         if (st.json && st.json.ready) {
-          console.log(JSON.stringify({ ok: true, shell: st.json.shell, status: 'OPENED' }));
+          console.log(JSON.stringify({
+            ok: true,
+            shell: st.json.shell,
+            status: 'OPENED',
+            transport: st.json.transport || 'relay',
+            p2pState: st.json.p2pState,
+            p2pPeer: st.json.p2pPeer || null
+          }));
           return;
         }
         if (st.json && st.json.closed) {
@@ -321,6 +622,29 @@ async function main() {
     console.log(JSON.stringify({ ok: false, status: 'TIMEOUT_WAITING_FOR_CONSENT' }));
     process.exit(1);
   }
+  if (cmd === 'status') {
+    const st = await httpRequest('GET', '/status');
+    console.log(JSON.stringify(st.json || st));
+    return;
+  }
+  if (cmd === 'push') {
+    const localPath = opts._[0] || opts.local;
+    const remotePath = opts._[1] || opts.remote;
+    if (!localPath || !remotePath) { console.error('Usage: node mc-shell.js push <local> <remote>'); process.exit(1); }
+    const res = await httpRequest('POST', '/push', { localPath, remotePath });
+    console.log(JSON.stringify(res.json || res));
+    if (!res.json || !res.json.ok) process.exit(1);
+    return;
+  }
+  if (cmd === 'pull') {
+    const remotePath = opts._[0] || opts.remote;
+    const localPath = opts._[1] || opts.local;
+    if (!remotePath || !localPath) { console.error('Usage: node mc-shell.js pull <remote> <local>'); process.exit(1); }
+    const res = await httpRequest('POST', '/pull', { remotePath, localPath });
+    console.log(JSON.stringify(res.json || res));
+    if (!res.json || !res.json.ok) process.exit(1);
+    return;
+  }
   if (cmd === 'exec') {
     const command = opts._[0] || opts.cmd;
     if (!command) { console.error('Missing command'); process.exit(1); }
@@ -347,7 +671,7 @@ async function main() {
     }
     return;
   }
-  console.log('Usage: node mc-shell.js <devices|open|exec|interrupt|close>');
+  console.log('Usage: node mc-shell.js <devices|open|status|exec|push|pull|interrupt|close>');
 }
 
 main().catch((e) => { console.error(e.message); process.exit(1); });

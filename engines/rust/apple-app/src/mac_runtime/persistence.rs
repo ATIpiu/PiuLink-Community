@@ -23,7 +23,7 @@ pub fn evaluate_host_onboarding_first_install() -> bool {
     let host_dir = host_profile_dir();
     let has_prior_state = hosts_json_path().exists()
         || rendezvous_servers_json_path().exists()
-        || host_dir.join("sunshine.conf").exists()
+        || host_dir.join("host.conf").exists()
         || host_dir.join("device-access.json").exists()
         || host_dir.join("device_access.json").exists();
 
@@ -103,7 +103,7 @@ pub fn save_rendezvous_servers(servers: &[String]) -> Result<(), String> {
 }
 
 pub fn read_host_port(profile: &Path) -> u16 {
-    let path = profile.join("sunshine.conf");
+    let path = profile.join("host.conf");
     let Ok(contents) = fs::read_to_string(path) else {
         return 48989;
     };
@@ -123,10 +123,10 @@ pub fn read_host_port(profile: &Path) -> u16 {
 }
 
 pub fn write_host_port(profile: &Path, port: Option<u16>) -> Result<(), String> {
-    let path = profile.join("sunshine.conf");
+    let path = profile.join("host.conf");
     let mut lines: Vec<String> = if path.exists() {
         fs::read_to_string(&path)
-            .map_err(|e| format!("read sunshine.conf failed: {e}"))?
+            .map_err(|e| format!("read host.conf failed: {e}"))?
             .lines()
             .filter(|line| {
                 let t = line.trim_start_matches('\u{feff}').trim();
@@ -165,10 +165,22 @@ pub fn load_hosts_json(state: &mut AppleAppState) {
     };
 
     let mut devices = Vec::new();
+    let mut restored_stream = false;
     for item in items {
         let Some(obj) = item.as_object() else {
             continue;
         };
+        if !restored_stream {
+            if let Some(ss) = obj.get("streamSettings").and_then(Value::as_object) {
+                apply_stream_settings_json(&mut state.stream, ss);
+                if let Some(did) = obj.get("displayId").and_then(Value::as_str) {
+                    if !did.is_empty() {
+                        state.stream.display_id = did.to_owned();
+                    }
+                }
+                restored_stream = true;
+            }
+        }
         let id = obj.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
         let host_name = obj.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
         let address = obj.get("address").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -195,7 +207,68 @@ pub fn load_hosts_json(state: &mut AppleAppState) {
         let preferred_route_id = obj
             .get("preferredRouteId")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let mut routes: Vec<RouteEntry> = obj
+            .get("routes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        let r = v.as_object()?;
+                        let rid = r.get("id").and_then(Value::as_str)?.trim().to_owned();
+                        let raddr = r.get("address").and_then(Value::as_str)?.trim().to_owned();
+                        if rid.is_empty() || raddr.is_empty() {
+                            return None;
+                        }
+                        let label = r
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .unwrap_or("线路")
+                            .to_owned();
+                        let detail = r
+                            .get("detail")
+                            .and_then(Value::as_str)
+                            .unwrap_or("保存的线路")
+                            .to_owned();
+                        let active = r.get("active").and_then(Value::as_bool).unwrap_or(false);
+                        let invite = r.get("invite").and_then(Value::as_bool).unwrap_or(false);
+                        let use_p2p = r.get("useP2p").and_then(Value::as_bool).unwrap_or(false);
+                        Some(RouteEntry {
+                            id: rid,
+                            label,
+                            address: raddr,
+                            detail,
+                            active,
+                            invite,
+                            use_p2p,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if routes.is_empty() {
+            routes.push(RouteEntry {
+                id: "direct".into(),
+                label: "直连".into(),
+                address: address.clone(),
+                detail: "保存的地址".into(),
+                active: true,
+                invite: false,
+                use_p2p: false,
+            });
+        }
+        let valid_preferred = preferred_route_id
+            .filter(|pid| routes.iter().any(|r| &r.id == pid));
+        if let Some(ref pid) = valid_preferred {
+            for r in &mut routes {
+                r.active = &r.id == pid;
+            }
+        } else if !routes.iter().any(|r| r.active) {
+            if let Some(first) = routes.first_mut() {
+                first.active = true;
+            }
+        }
         let apps = obj
             .get("recentApplications")
             .and_then(Value::as_array)
@@ -231,16 +304,8 @@ pub fn load_hosts_json(state: &mut AppleAppState) {
             mac_address,
             invite_link,
             access_marker: false,
-            preferred_route_id,
-            routes: vec![RouteEntry {
-                id: "direct".into(),
-                label: "直连".into(),
-                address,
-                detail: "保存的地址".into(),
-                active: true,
-                invite: false,
-                use_p2p: false,
-            }],
+            preferred_route_id: valid_preferred,
+            routes,
             history,
             apps,
         });
@@ -343,6 +408,33 @@ pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
         obj.insert("isFavorite".into(), json!(dev.favorite));
         obj.insert("appAuthorizationRequired".into(), json!(dev.authorization_required));
         obj.insert("recentApplications".into(), json!(dev.apps));
+        match dev.preferred_route_id.as_deref() {
+            Some(pid) if !pid.is_empty() => {
+                obj.insert("preferredRouteId".into(), json!(pid));
+            }
+            _ => {
+                obj.remove("preferredRouteId");
+            }
+        }
+        obj.insert(
+            "routes".into(),
+            Value::Array(
+                dev.routes
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "id": r.id,
+                            "label": r.label,
+                            "address": r.address,
+                            "detail": r.detail,
+                            "active": r.active,
+                            "invite": r.invite,
+                            "useP2p": r.use_p2p,
+                        })
+                    })
+                    .collect(),
+            ),
+        );
         if !stream.display_id.is_empty() {
             obj.insert("displayId".into(), json!(stream.display_id));
         }
@@ -386,11 +478,118 @@ pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
 
     if let Ok(serialized) = serde_json::to_string_pretty(&Value::Array(out_arr)) {
         let tmp = parent.join(format!(".hosts.{}.tmp", Uuid::new_v4().simple()));
-        if fs::write(&tmp, serialized).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-        } else {
+        if let Err(err) = fs::write(&tmp, serialized) {
+            eprintln!("[piulink-mac] failed to write temp hosts.json: {err}");
+            let _ = fs::remove_file(&tmp);
+            return;
+        }
+        if let Err(err) = fs::rename(&tmp, &path) {
+            eprintln!("[piulink-mac] failed to replace hosts.json: {err}");
             let _ = fs::remove_file(&tmp);
         }
+    }
+}
+
+fn apply_stream_settings_json(stream: &mut StreamSettingsState, ss: &Map<String, Value>) {
+    if let Some(v) = ss.get("resolution").and_then(Value::as_str) {
+        if !v.is_empty() {
+            stream.resolution = v.to_owned();
+        }
+    }
+    if let Some(v) = ss.get("framesPerSecond").and_then(Value::as_u64) {
+        if v > 0 {
+            stream.fps = v.to_string();
+        }
+    }
+    if let Some(v) = ss.get("bitrateKbps").and_then(Value::as_u64) {
+        if v > 0 {
+            stream.bitrate = v as u32;
+        }
+    }
+    if let Some(v) = ss.get("displayMode").and_then(Value::as_str) {
+        if !v.is_empty() {
+            stream.display_mode = v.to_owned();
+        }
+    }
+    if let Some(v) = ss.get("videoCodec").and_then(Value::as_str) {
+        if !v.is_empty() {
+            stream.codec = v.to_owned();
+        }
+    }
+    if let Some(v) = ss.get("enableHdr").and_then(Value::as_bool) {
+        stream.hdr = v;
+    }
+    if let Some(v) = ss.get("desktopMouseMode").and_then(Value::as_bool) {
+        stream.desktop_mouse = v;
+    }
+    if let Some(v) = ss.get("gatherWindows").and_then(Value::as_bool) {
+        stream.gather_windows = v;
+    }
+    if let Some(v) = ss.get("contentAdaptive").and_then(Value::as_bool) {
+        stream.content_adaptive = v;
+    }
+    if let Some(v) = ss.get("enableVsync").and_then(Value::as_bool) {
+        stream.vsync = v;
+    }
+    if let Some(v) = ss.get("framePacing").and_then(Value::as_bool) {
+        stream.frame_pacing = v;
+    }
+    if let Some(v) = ss.get("audioConfiguration").and_then(Value::as_str) {
+        if !v.is_empty() {
+            stream.audio_mode = v.to_owned();
+        }
+    }
+    if let Some(v) = ss.get("multiController").and_then(Value::as_bool) {
+        stream.multiple_gamepads = v;
+    }
+    if let Some(v) = ss.get("playAudioOnHost").and_then(Value::as_bool) {
+        stream.audio_on_host = v;
+    }
+    if let Some(v) = ss.get("muteOnFocusLoss").and_then(Value::as_bool) {
+        stream.mute_on_blur = v;
+    }
+    if let Some(v) = ss.get("backgroundGamepad").and_then(Value::as_bool) {
+        stream.background_gamepad = v;
+    }
+    if let Some(v) = ss.get("swapGamepadFaceButtons").and_then(Value::as_bool) {
+        stream.swap_gamepad_face_buttons = v;
+    }
+    if let Some(v) = ss.get("enableYuv444").and_then(Value::as_bool) {
+        stream.yuv444 = v;
+    }
+    if let Some(v) = ss.get("captureSystemKeys").and_then(Value::as_bool) {
+        stream.capture_system_keys = v;
+    }
+    if let Some(v) = ss.get("colorRange").and_then(Value::as_str) {
+        if !v.is_empty() {
+            stream.color_range = v.to_owned();
+        }
+    }
+    if let Some(v) = ss.get("gamepadDeadzonePercent").and_then(Value::as_u64) {
+        stream.gamepad_deadzone_percent = v as u32;
+    }
+    if let Some(v) = ss.get("displayScalePercent").and_then(Value::as_u64) {
+        stream.display_scale_percent = v as u32;
+    }
+    if let Some(v) = ss.get("shareClipboard").and_then(Value::as_bool) {
+        stream.share_clipboard = v;
+    }
+    if let Some(v) = ss.get("autoBitratePreference").and_then(Value::as_str) {
+        if !v.is_empty() {
+            stream.bitrate_mode = v.to_owned();
+        }
+    }
+    if let Some(v) = ss.get("holdQualityOnLoss").and_then(Value::as_bool) {
+        stream.hold_quality_on_loss = v;
+    }
+    if let Some(v) = ss.get("hostGamepad").and_then(Value::as_bool) {
+        stream.host_gamepad = v;
+    }
+    if let Some(v) = ss.get("hostMicrophone").and_then(Value::as_bool) {
+        stream.host_microphone = v;
+    }
+    if let Some(v) = ss.get("macSharedRustReceiver").and_then(Value::as_bool) {
+        stream.shared_rust = v;
     }
 }
 

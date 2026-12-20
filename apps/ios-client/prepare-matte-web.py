@@ -179,7 +179,14 @@ function openModal(kind) {''', 1)
         </div>
         <div class="p-flat-card">
           <div class="p-flat-card-label">分辨率</div>
-          ${pillRow([['1920x1080','自适应'],['2560x1440','2K'],['3840x2160','4K']], curRes, 'setIosResolution')}
+          ${pillRow([['1920x1080','自适应'],['2560x1440','2K'],['3840x2160','4K'],['__custom__','自定义']], ['1920x1080','2560x1440','3840x2160'].includes(curRes) ? curRes : '__custom__', 'setIosResolution')}
+          <div id="ios-custom-res-row" style="display:${['1920x1080','2560x1440','3840x2160'].includes(curRes)?'none':'flex'};gap:8px;align-items:center;margin-top:8px;">
+            <input id="ios-custom-res-w" type="number" min="320" max="8192" step="2" value="${esc((curRes.split('x')[0]||'1920'))}" placeholder="宽" style="width:82px;padding:6px 8px;border-radius:10px;border:1px solid rgba(15,23,42,.16);" />
+            <span>×</span>
+            <input id="ios-custom-res-h" type="number" min="240" max="8192" step="2" value="${esc((curRes.split('x')[1]||'1080'))}" placeholder="高" style="width:82px;padding:6px 8px;border-radius:10px;border:1px solid rgba(15,23,42,.16);" />
+            <button type="button" class="p-flat-pill-btn active" onclick="applyIosCustomResolution()">应用</button>
+          </div>
+          <div id="ios-custom-res-err" style="display:none;color:#dc2626;font-size:12px;margin-top:4px;"></div>
         </div>
         <div class="p-flat-card">
           <div class="p-flat-card-label">帧率</div>
@@ -312,8 +319,32 @@ function openModal(kind) {''', 1)
 """
     ios_submodals_block = """}
 function setIosResolution(val) {
+  if (val === '__custom__') {
+    const row = document.getElementById('ios-custom-res-row');
+    if (row) row.style.display = 'flex';
+    return;
+  }
   state.settings.resolution = val;
   setPref('list_resolution', val);
+  renderModal();
+}
+function applyIosCustomResolution() {
+  const wEl = document.getElementById('ios-custom-res-w');
+  const hEl = document.getElementById('ios-custom-res-h');
+  const err = document.getElementById('ios-custom-res-err');
+  const w = Number((wEl && wEl.value || '').trim());
+  const h = Number((hEl && hEl.value || '').trim());
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w < 320 || w > 8192 || h < 240 || h > 8192 || w % 2 !== 0 || h % 2 !== 0) {
+    if (err) {
+      err.textContent = '请输入偶数宽高（宽 320–8192，高 240–8192）';
+      err.style.display = 'block';
+    }
+    return;
+  }
+  const value = w + 'x' + h;
+  if (err) { err.style.display = 'none'; err.textContent = ''; }
+  state.settings.resolution = value;
+  setPref('list_resolution', value);
   renderModal();
 }
 function setIosFps(val) {

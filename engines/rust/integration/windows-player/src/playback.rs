@@ -32,24 +32,36 @@ const DECODE_QUEUE_CAPACITY: usize = 8;
 const NO_DECODED_FRAME_MS: u64 = u64::MAX;
 
 fn trace_playback_event(event: &str, detail: &str) {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *ENABLED.get_or_init(|| {
-        if std::env::var("PIULINK_STREAM_TRACE")
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+    const RECHECK_MS: u64 = 2000;
+    const MAX_TRACE_BYTES: u64 = 10 * 1024 * 1024;
+
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_CHECK_MS.load(Ordering::Relaxed);
+    let enabled = if last == 0 || ts_ms.saturating_sub(last) >= RECHECK_MS {
+        LAST_CHECK_MS.store(ts_ms, Ordering::Relaxed);
+        let now_enabled = std::env::var("PIULINK_STREAM_TRACE")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
-        {
-            return true;
-        }
-        std::env::var_os("LOCALAPPDATA")
-            .map(|base| {
-                std::path::PathBuf::from(base)
-                    .join("ATIPiu Labs")
-                    .join("PiuLink Client")
-                    .join("debug-trace.flag")
-                    .exists()
-            })
-            .unwrap_or(false)
-    });
+            || std::env::var_os("LOCALAPPDATA")
+                .map(|base| {
+                    std::path::PathBuf::from(base)
+                        .join("ATIPiu Labs")
+                        .join("PiuLink Client")
+                        .join("debug-trace.flag")
+                        .exists()
+                })
+                .unwrap_or(false);
+        ENABLED.store(now_enabled, Ordering::Relaxed);
+        now_enabled
+    } else {
+        ENABLED.load(Ordering::Relaxed)
+    };
     if !enabled {
         return;
     }
@@ -64,10 +76,13 @@ fn trace_playback_event(event: &str, detail: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let ts_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() >= MAX_TRACE_BYTES {
+            let rotated = path.with_extension("jsonl.1");
+            let _ = std::fs::remove_file(&rotated);
+            let _ = std::fs::rename(&path, &rotated);
+        }
+    }
     let line = serde_json::json!({
         "tsMs": ts_ms,
         "event": event,
@@ -1721,6 +1736,28 @@ mod tests {
             EnqueueDecode::DroppedNeedKeyframe
         );
         assert!(started.elapsed() < Duration::from_millis(200));
+
+        // Slot freed during grace window: non-IDR frame is preserved instead of dropped.
+        let consumer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+            let popped = rx.recv().unwrap();
+            (rx, popped)
+        });
+        assert_eq!(
+            enqueue_decode_unit(
+                &tx,
+                DecodeUnit {
+                    bytes: vec![98],
+                    timestamp: 98,
+                    keyframe: false,
+                },
+                &stopped,
+                &local_stop,
+            ),
+            EnqueueDecode::Queued
+        );
+        let (rx, popped) = consumer.join().unwrap();
+        assert_eq!(popped.timestamp, 0);
 
         // Full queue + stop flag: IDR returns promptly instead of sleeping 20ms.
         local_stop.store(true, Ordering::Release);

@@ -14,7 +14,9 @@ final class VideoRenderWatchdog {
     private final boolean renderCallbackSupported;
     private volatile long lastSubmittedFrameAtMs;
     private volatile long lastConfirmedRenderAtMs;
+    private volatile long resetAtMs;
     private volatile boolean renderCallbackObserved;
+    private volatile boolean sessionRenderCallbackEverObserved;
 
     VideoRenderWatchdog(boolean renderCallbackSupported) {
         this.renderCallbackSupported = renderCallbackSupported;
@@ -23,7 +25,11 @@ final class VideoRenderWatchdog {
     void reset() {
         lastSubmittedFrameAtMs = 0L;
         lastConfirmedRenderAtMs = 0L;
+        resetAtMs = 0L;
         renderCallbackObserved = false;
+        // Preserve sessionRenderCallbackEverObserved across decoder resets so a codec/Surface
+        // that previously delivered OnFrameRenderedListener callbacks cannot permanently hide
+        // a black screen by continuing to submit output buffers after reset without rendering.
     }
 
     /**
@@ -34,7 +40,10 @@ final class VideoRenderWatchdog {
      */
     boolean noteFrameSubmitted(long nowMs) {
         lastSubmittedFrameAtMs = nowMs;
-        return !renderCallbackSupported || !renderCallbackObserved;
+        if (resetAtMs == 0L && sessionRenderCallbackEverObserved && !renderCallbackObserved) {
+            resetAtMs = nowMs;
+        }
+        return !renderCallbackSupported || !sessionRenderCallbackEverObserved;
     }
 
     /**
@@ -43,6 +52,7 @@ final class VideoRenderWatchdog {
     void noteFrameRendered(long nowMs) {
         lastConfirmedRenderAtMs = nowMs;
         renderCallbackObserved = true;
+        sessionRenderCallbackEverObserved = true;
     }
 
     boolean isRenderCallbackObserved() {
@@ -62,6 +72,10 @@ final class VideoRenderWatchdog {
     long getEffectiveRenderAgeMs(long nowMs) {
         if (renderCallbackSupported && renderCallbackObserved) {
             return getLastConfirmedRenderAgeMs(nowMs);
+        }
+        if (renderCallbackSupported && sessionRenderCallbackEverObserved) {
+            long start = resetAtMs;
+            return start == 0L ? getLastSubmittedFrameAgeMs(nowMs) : Math.max(0L, nowMs - start);
         }
         return getLastSubmittedFrameAgeMs(nowMs);
     }

@@ -6,6 +6,7 @@
     <string name="layout_hide_bar">Hide shortcuts while the keyboard is open</string>
     <string name="layout_function_row">Show function row (F1–F12)</string>
     <string name="layout_lock_mods">Keep modifier keys selected until tapped again</string>
+    <string name="stream_right_dock_visible">Show right-side floating buttons (incl. keyboard)</string>
     <string name="layout_reverse_dock">Place screen button above keyboard</string>
     <string name="layout_total_height">Total height including spacing: %1$d dp</string>
     <string name="layout_default">Default</string>

@@ -26,6 +26,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_HIDE, WM_APP};
 
+use crate::local_service::LocalAssistService;
 pub const WM_APP_CONNECTED: u32 = WM_APP + 1;
 pub const WM_APP_EXITED: u32 = WM_APP + 2;
 
@@ -65,6 +66,7 @@ pub struct AgentController {
     child_process: Option<HANDLE>,
     child_pid: Option<u32>,
     job_object: Option<HANDLE>,
+    local_service: Option<LocalAssistService>,
     generation: u64,
 }
 
@@ -75,6 +77,7 @@ impl AgentController {
             child_process: None,
             child_pid: None,
             job_object: None,
+            local_service: None,
             generation: 0,
         }
     }
@@ -173,10 +176,11 @@ impl AgentController {
             .is_ok()
         };
 
-        self.temp_dir = Some(temp_dir);
+        self.temp_dir = Some(temp_dir.clone());
         self.child_process = Some(pi.hProcess);
         self.child_pid = Some(pi.dwProcessId);
         self.job_object = job;
+        self.local_service = LocalAssistService::start(&temp_dir).ok();
 
         if dup_ok {
             let hwnd_raw = hwnd.0 as isize;
@@ -215,6 +219,9 @@ impl AgentController {
 
     pub fn cleanup(&mut self) {
         self.child_pid = None;
+        if let Some(mut svc) = self.local_service.take() {
+            svc.stop();
+        }
         if let Some(h) = self.child_process.take() {
             unsafe {
                 let _ = TerminateProcess(h, 1);
