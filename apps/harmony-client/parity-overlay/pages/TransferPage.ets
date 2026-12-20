@@ -12,7 +12,9 @@ import { AppColors, AppShadows, AppSizes, AppSpacing } from '../common/Theme';
 import {
   DEFAULT_COMPANION_PORT,
   HostCompanionService,
-  TransferPairResponse
+  TransferFileEntry,
+  TransferPairResponse,
+  TransferRootEntry
 } from '../service/HostCompanionService';
 import { PreferencesUtil } from '../utils/PreferencesUtil';
 import { StringUtil } from '../utils/StringUtil';
@@ -112,6 +114,16 @@ struct TransferPage {
   @State transferLogs: TransferLogItem[] = [];
   @State private isDarkMode: boolean = false;
 
+  // 远程电脑目录浏览与下载状态
+  @State remoteRoots: TransferRootEntry[] = [];
+  @State remoteCurrentPath: string = '';
+  @State remoteParentPath: string = '';
+  @State remoteEntries: TransferFileEntry[] = [];
+  @State isLoadingRemoteDir: boolean = false;
+  @State remoteBrowserMessage: string = '点击刷新浏览远程电脑文件';
+  @State downloadingRemotePath: string = '';
+  @State downloadProgressLabel: string = '';
+
   private clipboardSeq: number = 1;
   private sessionId: string = StringUtil.generateUUID();
 
@@ -192,6 +204,113 @@ struct TransferPage {
       this.savedToken = '';
     }
     await this.checkOrRequestPairing(true);
+    await this.loadRemoteRoots();
+  }
+
+  private async loadRemoteRoots(): Promise<void> {
+    if (!this.host) {
+      return;
+    }
+    this.isLoadingRemoteDir = true;
+    this.remoteBrowserMessage = '正在获取远程电脑目录...';
+    try {
+      const roots = await HostCompanionService.listTransferRoots(this.host, this.companionPort, this.serverCert);
+      this.remoteRoots = roots;
+      if (roots.length > 0) {
+        await this.openRemoteDirectory(roots[0].path);
+      } else {
+        this.remoteEntries = [];
+        this.remoteBrowserMessage = '未获取到电脑目录，请确认主机已配对并在线';
+      }
+    } catch (err) {
+      this.remoteBrowserMessage = `获取目录失败: ${(err as Error).message}`;
+    } finally {
+      this.isLoadingRemoteDir = false;
+    }
+  }
+
+  private async openRemoteDirectory(remotePath: string): Promise<void> {
+    if (!this.host || !remotePath) {
+      return;
+    }
+    this.isLoadingRemoteDir = true;
+    this.remoteBrowserMessage = '';
+    try {
+      const res = await HostCompanionService.listTransferDirectory(
+        this.host,
+        this.companionPort,
+        remotePath,
+        this.serverCert
+      );
+      if (!res) {
+        this.remoteBrowserMessage = '读取远程目录失败';
+        return;
+      }
+      if (res.error) {
+        this.remoteBrowserMessage = `无法打开目录: ${res.error}`;
+        return;
+      }
+      this.remoteCurrentPath = res.path;
+      this.remoteParentPath = res.parent || '';
+      this.remoteEntries = res.entries;
+      if (res.entries.length === 0) {
+        this.remoteBrowserMessage = '当前文件夹为空';
+      }
+    } catch (err) {
+      this.remoteBrowserMessage = `读取目录异常: ${(err as Error).message}`;
+    } finally {
+      this.isLoadingRemoteDir = false;
+    }
+  }
+
+  private async downloadRemoteFile(entry: TransferFileEntry): Promise<void> {
+    if (this.downloadingRemotePath || !this.host) {
+      return;
+    }
+    this.downloadingRemotePath = entry.path;
+    this.downloadProgressLabel = `正在下载 ${entry.name}...`;
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const downloadDir = `${ctx.filesDir}/downloads`;
+      try {
+        fileIo.mkdirSync(downloadDir, true);
+      } catch (_e) {
+        // 已存在
+      }
+      const safeName = entry.name.replace(/[\\/:*?"<>|]/g, '_').trim() || 'download.bin';
+      const destPath = `${downloadDir}/${safeName}`;
+      const result = await HostCompanionService.downloadTransferFile(
+        this.host,
+        this.companionPort,
+        entry.path,
+        destPath,
+        this.serverCert,
+        (received: number, total: number) => {
+          if (total > 0) {
+            const pct = Math.min(100, Math.round((received / total) * 100));
+            this.downloadProgressLabel = `正在下载 ${entry.name} (${pct}%)`;
+          } else {
+            this.downloadProgressLabel = `正在下载 ${entry.name} (${formatByteSize(received)})`;
+          }
+        }
+      );
+      if (result.ok) {
+        const sizeStr = formatByteSize(result.bytesWritten ?? entry.size);
+        ToastQueue.show({ message: `已下载 ${safeName} (${sizeStr})`, duration: 2200 });
+        this.appendLog('file', `下载: ${safeName}`, `${sizeStr} · 已保存到 ${destPath}`, 'success');
+      } else {
+        const errText = result.error || '未知错误';
+        ToastQueue.show({ message: `下载失败: ${errText}`, duration: 2400 });
+        this.appendLog('file', `下载失败: ${entry.name}`, errText, 'error');
+      }
+    } catch (err) {
+      const msg = (err as Error).message || '下载异常';
+      ToastQueue.show({ message: `下载失败: ${msg}`, duration: 2400 });
+      this.appendLog('file', `下载失败: ${entry.name}`, msg, 'error');
+    } finally {
+      this.downloadingRemotePath = '';
+      this.downloadProgressLabel = '';
+    }
   }
 
   private async checkOrRequestPairing(refreshOnly: boolean): Promise<void> {
@@ -428,6 +547,7 @@ struct TransferPage {
         Scroll() {
           Column({ space: 14 }) {
             this.PairingStatusCard()
+            this.RemoteBrowserCard()
             this.SendTextCard()
             this.SendFileCard()
             this.TransferLogCard()
@@ -576,6 +696,161 @@ struct TransferPage {
         .onClick(() => {
           this.checkOrRequestPairing(false);
         })
+      }
+    }
+    .width('100%')
+    .padding(16)
+    .backgroundColor(this.cPaper())
+    .borderRadius(16)
+    .border({ width: 1, color: this.cLine() })
+  }
+
+  @Builder
+  RemoteBrowserCard() {
+    Column({ space: 12 }) {
+      Row() {
+        Row({ space: 8 }) {
+          Image($r('app.media.ic_list'))
+            .width(18)
+            .height(18)
+            .fillColor(this.cBlue())
+          Text('从电脑浏览与下载')
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.cText())
+        }
+
+        Blank()
+
+        Button(this.isLoadingRemoteDir ? '加载中...' : '刷新')
+          .height(30)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.cBlue())
+          .backgroundColor(this.cTint())
+          .borderRadius(8)
+          .padding({ left: 10, right: 10 })
+          .enabled(!this.isLoadingRemoteDir)
+          .onClick(() => {
+            if (this.remoteCurrentPath) {
+              this.openRemoteDirectory(this.remoteCurrentPath).catch(() => {});
+            } else {
+              this.loadRemoteRoots().catch(() => {});
+            }
+          })
+      }
+      .width('100%')
+
+      if (this.remoteRoots.length > 0) {
+        Scroll() {
+          Row({ space: 6 }) {
+            ForEach(this.remoteRoots, (root: TransferRootEntry) => {
+              Text(root.label)
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.remoteCurrentPath === root.path ? '#FFFFFF' : this.cBlue())
+                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                .borderRadius(8)
+                .backgroundColor(this.remoteCurrentPath === root.path ? '#3261E7' : this.cTint())
+                .onClick(() => {
+                  this.openRemoteDirectory(root.path).catch(() => {});
+                })
+            }, (root: TransferRootEntry) => root.path)
+          }
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+      }
+
+      Row({ space: 8 }) {
+        if (this.remoteParentPath) {
+          Button('‹ 上级')
+            .height(28)
+            .fontSize(12)
+            .fontColor(this.cText())
+            .backgroundColor(this.cSoft())
+            .borderRadius(8)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => {
+              this.openRemoteDirectory(this.remoteParentPath).catch(() => {});
+            })
+        }
+        Text(this.remoteCurrentPath || '请选择电脑目录')
+          .fontSize(12)
+          .fontFamily('monospace')
+          .fontColor(this.cSub())
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+      }
+      .width('100%')
+
+      if (this.downloadProgressLabel) {
+        Text(this.downloadProgressLabel)
+          .fontSize(12)
+          .fontColor(this.cLive())
+          .width('100%')
+      }
+
+      if (this.isLoadingRemoteDir) {
+        Row({ space: 8 }) {
+          LoadingProgress().width(18).height(18).color(this.cBlue())
+          Text('正在读取电脑目录...').fontSize(12.5).fontColor(this.cSub())
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.Center)
+        .padding({ top: 12, bottom: 12 })
+      } else if (this.remoteEntries.length === 0) {
+        Text(this.remoteBrowserMessage || '暂无文件')
+          .fontSize(12.5)
+          .fontColor(this.cMute())
+          .width('100%')
+          .textAlign(TextAlign.Center)
+          .padding({ top: 12, bottom: 12 })
+      } else {
+        Column({ space: 6 }) {
+          ForEach(this.remoteEntries, (entry: TransferFileEntry) => {
+            Row({ space: 10 }) {
+              Text(entry.isDir ? '📁' : '📄')
+                .fontSize(16)
+              Column({ space: 2 }) {
+                Text(entry.name)
+                  .fontSize(13.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.cText())
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(entry.isDir ? '文件夹' : formatByteSize(entry.size))
+                  .fontSize(11.5)
+                  .fontColor(this.cSub())
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Text(entry.isDir ? '打开 ›' : (this.downloadingRemotePath === entry.path ? '下载中...' : '下载'))
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(entry.isDir ? this.cBlue() : this.cLive())
+                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                .borderRadius(8)
+                .backgroundColor(entry.isDir ? this.cTint() : this.cMint())
+            }
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+            .backgroundColor(this.cSoft())
+            .borderRadius(10)
+            .border({ width: 1, color: this.cLine() })
+            .onClick(() => {
+              if (entry.isDir) {
+                this.openRemoteDirectory(entry.path).catch(() => {});
+              } else {
+                this.downloadRemoteFile(entry).catch(() => {});
+              }
+            })
+          }, (entry: TransferFileEntry) => entry.path)
+        }
+        .width('100%')
       }
     }
     .width('100%')

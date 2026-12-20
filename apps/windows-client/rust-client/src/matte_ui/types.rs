@@ -33,6 +33,7 @@ pub(super) static FULL_MATTE_CSS: std::sync::LazyLock<String> = std::sync::LazyL
          .p-auth-pwd-row{display:flex;flex-direction:column;gap:8px}\n",
     );
     css.push_str(super::v66_css::V66_DESIGN_CSS);
+    css.push_str(super::ai_drawer::AI_DRAWER_CSS);
     css
 });
 
@@ -328,6 +329,16 @@ pub(super) enum UiEvent {
         detail: String,
         status: TransferStatus,
     },
+    RemoteRootsLoaded {
+        serial: u64,
+        target: String,
+        result: Result<Vec<crate::native_files::RemoteRootEntry>, String>,
+    },
+    RemoteDirLoaded {
+        serial: u64,
+        target: String,
+        result: Result<crate::native_files::RemoteDirectoryListing, String>,
+    },
     ReceiverStarted {
         request: Arc<AtomicBool>,
         device_name: String,
@@ -359,6 +370,16 @@ pub(super) enum UiEvent {
         gamepad_modes: Vec<&'static str>,
         displays: Option<Vec<Display>>,
         host_name: Option<String>,
+    },
+    AiBackendsProbed(crate::ai_assist::ProbeReport),
+    AiTurnFinished {
+        serial: u64,
+        result: Result<crate::ai_assist::AssistTurnResponse, String>,
+    },
+    AiCommandExecuted {
+        msg_id: u64,
+        cmd: String,
+        result: Result<crate::ai_assist::CommandExecutionResult, String>,
     },
 }
 

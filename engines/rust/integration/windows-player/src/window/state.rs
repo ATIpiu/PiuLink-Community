@@ -351,6 +351,7 @@ pub(super) struct Controls {
     pub(super) focused: AtomicBool,
     pub(super) microphone: Option<Mutex<MicrophoneStatus>>,
     pub(super) microphone_intent: AtomicI32,
+    pub(super) file_transfer_intent: AtomicBool,
     pub(super) foundation_microphone: bool,
     pub(super) microphone_port: AtomicU16,
 }
@@ -402,6 +403,7 @@ pub(super) fn new_state(
                 .is_some_and(|value| value == "1" || value == "foundation"))
         .then(Mutex::default),
         microphone_intent: AtomicI32::new(0),
+        file_transfer_intent: AtomicBool::new(false),
         foundation_microphone: std::env::var_os("PIULINK_SESSION_MICROPHONE")
             .is_some_and(|value| value == "foundation"),
         microphone_port: AtomicU16::new(0),

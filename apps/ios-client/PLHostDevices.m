@@ -502,8 +502,12 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
         dispatch_async(dispatch_get_main_queue(), ^{
             UIViewController *vc = presenter;
             if (capture != self->_current) return;
-            if (!backends.count || !vc.viewIfLoaded.window || vc.presentedViewController) {
+            if (!backends.count || !vc.viewIfLoaded.window) {
                 [self finish:capture message:@"主机未确认麦克风，点按重试"]; return;
+            }
+            UIViewController *targetVC = vc;
+            while (targetVC.presentedViewController && !targetVC.presentedViewController.isBeingDismissed) {
+                targetVC = targetVC.presentedViewController;
             }
             NSDictionary *titles = @{@"auto":@"主机默认", @"wasapi":@"Windows 虚拟音频", @"usbip":@"USB/IP 麦克风"};
             UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"将本机麦克风共享给主机"
@@ -522,7 +526,21 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
                 }]];
             }
             [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) { [self stop]; }]];
-            [vc presentViewController:sheet animated:YES completion:nil];
+            if (targetVC.presentedViewController && targetVC.presentedViewController.isBeingDismissed) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (capture != self->_current) return;
+                    UIViewController *hostVC = vc;
+                    while (hostVC.presentedViewController && !hostVC.presentedViewController.isBeingDismissed) {
+                        hostVC = hostVC.presentedViewController;
+                    }
+                    if (!hostVC.viewIfLoaded.window || hostVC.presentedViewController) {
+                        [self finish:capture message:@"主机未确认麦克风，点按重试"]; return;
+                    }
+                    [hostVC presentViewController:sheet animated:YES completion:nil];
+                });
+            } else {
+                [targetVC presentViewController:sheet animated:YES completion:nil];
+            }
         });
     });
 }

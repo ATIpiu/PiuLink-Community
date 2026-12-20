@@ -80,14 +80,7 @@ impl Player {
                 "PIULINK_SESSION_RECONNECT",
                 if auto_reconnect { "1" } else { "0" },
             )
-            .env(
-                "PIULINK_SESSION_MICROPHONE",
-                if parameters.lease_id.is_empty() {
-                    "foundation"
-                } else {
-                    "1"
-                },
-            )
+            .env("PIULINK_SESSION_MICROPHONE", "1")
             .env(
                 "PIULINK_SESSION_DISPLAY_CONTROL",
                 if live { "1" } else { "0" },

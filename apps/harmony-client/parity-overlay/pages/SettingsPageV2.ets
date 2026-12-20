@@ -39,6 +39,7 @@ import { AutoUnlockService } from '../service/AutoUnlockService';
 import { DiagnosticUpload } from '../service/DiagnosticUpload';
 import { OptionPickerDialog, OptionPickerDialogConfig, OptionItem as DialogOptionItem } from '../components/dialogs/OptionPickerDialog';
 import { MultiOptionPickerDialog, MultiOptionPickerDialogConfig, MultiOptionItem as DialogMultiOptionItem } from '../components/dialogs/MultiOptionPickerDialog';
+import { TouchGesturesGuideDialog } from '../components/dialogs/TouchGesturesGuideDialog';
 import { BackgroundImageUtil, BackgroundImageType } from '../utils/BackgroundImageUtil';
 import { InputInterceptorService } from '../service/input/InputInterceptorService';
 import { GamepadManager } from '../service/input/GamepadManager';
@@ -215,7 +216,7 @@ struct SettingsPageV2 {
   @State enableSpatializer: boolean = false;
   @State controlOnly: boolean = false;
   @State enableMic: boolean = false;
-  @State private usbMicrophone: boolean = false;
+  @State private usbMicrophone: boolean = true;
   @State private nativeDualSense: boolean = false;
   @State micBitrate: number = 64;
   @State audioCompatMode: boolean = false;
@@ -629,7 +630,7 @@ struct SettingsPageV2 {
       this.enableLocalAudio = await this.loadBoolean(SettingsKeys.ENABLE_LOCAL_AUDIO, false);
       this.enableSpatializer = await this.loadBoolean(SettingsKeys.ENABLE_SPATIALIZER, false);
       this.controlOnly = await this.loadBoolean(SettingsKeys.CONTROL_ONLY, false);
-      this.usbMicrophone = await this.loadBoolean('piulink.usbMicrophone', false);
+      this.usbMicrophone = await this.loadBoolean('piulink.usbMicrophone', true);
       this.nativeDualSense = await this.loadBoolean('piulink.nativeDualSense', false);
       this.enableMic = await this.loadBoolean(SettingsKeys.ENABLE_MIC, false);
       this.micBitrate = await PreferencesUtil.get<number>(SettingsKeys.MIC_BITRATE, 64);
@@ -1758,6 +1759,20 @@ struct SettingsPageV2 {
                 }
               },
               {
+                title: '触控手势说明',
+                subtitle: '查看触控板模式与直接触控模式的全部手势',
+                type: 'select',
+                action: () => {
+                  const dialog = new CustomDialogController({
+                    builder: TouchGesturesGuideDialog({}),
+                    autoCancel: true,
+                    customStyle: true,
+                    alignment: DialogAlignment.Center
+                  });
+                  dialog.open();
+                }
+              },
+              {
                 title: '双击拖动',
                 subtitle: '双击并按住可拖动',
                 type: 'toggle',
@@ -1943,8 +1958,8 @@ struct SettingsPageV2 {
                 }
               },
               {
-                title: 'Windows USB/IP 麦克风',
-                subtitle: '连接后在串流菜单中手动开启，需要主机驱动和录音权限',
+                title: '主机虚拟麦克风（WASAPI / USB/IP）',
+                subtitle: '连接后在串流菜单中手动开启，自动适配 WASAPI 或 USB/IP 后端',
                 type: 'toggle',
                 value: this.usbMicrophone,
                 action: () => {
@@ -5262,7 +5277,7 @@ struct PrivacyPolicyDialog {
       .padding({ left: 20, right: 20, top: 20, bottom: 12 })
 
       // 概述
-      Text('Moonlight V+ 尊重并保护您的隐私。以下是我们的隐私政策摘要：')
+      Text('PiuLink 尊重并保护您的隐私。以下是我们的隐私政策摘要：')
         .fontSize(14)
         .fontColor(AppColors.TextSecondary)
         .padding({ left: 20, right: 20, bottom: 12 })

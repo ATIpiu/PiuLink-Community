@@ -1,4 +1,7 @@
 use dioxus::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use uuid::Uuid;
 
 use crate::commands::Action;
 
@@ -9,6 +12,101 @@ use super::types::*;
 
 const AUTO_SELECT_SENTINEL: &str = "__auto__";
 const CUSTOM_RES_SENTINEL: &str = "__custom_res__";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct CustomShortcut {
+    id: String,
+    label: String,
+    vk: u8,
+    modifiers: u8,
+}
+
+const SHORTCUT_KEY_OPTIONS: &[(u8, &str)] = &[
+    (0x41, "A"), (0x42, "B"), (0x43, "C"), (0x44, "D"), (0x45, "E"), (0x46, "F"),
+    (0x47, "G"), (0x48, "H"), (0x49, "I"), (0x4A, "J"), (0x4B, "K"), (0x4C, "L"),
+    (0x4D, "M"), (0x4E, "N"), (0x4F, "O"), (0x50, "P"), (0x51, "Q"), (0x52, "R"),
+    (0x53, "S"), (0x54, "T"), (0x55, "U"), (0x56, "V"), (0x57, "W"), (0x58, "X"),
+    (0x59, "Y"), (0x5A, "Z"),
+    (0x30, "0"), (0x31, "1"), (0x32, "2"), (0x33, "3"), (0x34, "4"),
+    (0x35, "5"), (0x36, "6"), (0x37, "7"), (0x38, "8"), (0x39, "9"),
+    (0x70, "F1"), (0x71, "F2"), (0x72, "F3"), (0x73, "F4"), (0x74, "F5"), (0x75, "F6"),
+    (0x76, "F7"), (0x77, "F8"), (0x78, "F9"), (0x79, "F10"), (0x7A, "F11"), (0x7B, "F12"),
+    (0x09, "Tab"), (0x1B, "Esc"), (0x0D, "Enter"), (0x20, "Space"),
+    (0x08, "Backspace"), (0x2E, "Delete"), (0x2D, "Insert"),
+    (0x24, "Home"), (0x23, "End"), (0x21, "PageUp"), (0x22, "PageDown"),
+    (0x2C, "PrintScreen"), (0x26, "Up"), (0x28, "Down"), (0x25, "Left"), (0x27, "Right"),
+];
+
+fn custom_shortcuts_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        PathBuf::from(base)
+            .join("PiuLink")
+            .join("Client")
+            .join("custom_shortcuts.json")
+    })
+}
+
+fn load_custom_shortcuts() -> Vec<CustomShortcut> {
+    let Some(path) = custom_shortcuts_path() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<CustomShortcut>>(&text)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|item| !item.label.trim().is_empty() && item.vk != 0)
+        .collect()
+}
+
+fn save_custom_shortcuts(items: &[CustomShortcut]) -> Result<(), String> {
+    let Some(path) = custom_shortcuts_path() else {
+        return Err("无法定位本机配置目录。".into());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("无法创建配置目录（{err}）。"))?;
+    }
+    let body = serde_json::to_string_pretty(items)
+        .map_err(|err| format!("无法编码快捷组合键（{err}）。"))?;
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, &body).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(&path, &body)
+                .map_err(|err| format!("无法保存快捷组合键（{err}）。"))?;
+        }
+    } else {
+        std::fs::write(&path, &body)
+            .map_err(|err| format!("无法保存快捷组合键（{err}）。"))?;
+    }
+    Ok(())
+}
+
+fn format_shortcut_combo(vk: u8, modifiers: u8) -> String {
+    let mut parts = Vec::new();
+    if modifiers & 0x02 != 0 {
+        parts.push("Ctrl");
+    }
+    if modifiers & 0x04 != 0 {
+        parts.push("Alt");
+    }
+    if modifiers & 0x01 != 0 {
+        parts.push("Shift");
+    }
+    if modifiers & 0x08 != 0 {
+        parts.push("Win");
+    }
+    let key_name = SHORTCUT_KEY_OPTIONS
+        .iter()
+        .find(|(code, _)| *code == vk)
+        .map(|(_, name)| (*name).to_string())
+        .unwrap_or_else(|| format!("VK 0x{vk:02X}"));
+    parts.push(&key_name);
+    parts.join("+")
+}
 
 fn select_value(value: &str) -> &str {
     if value.is_empty() {
@@ -554,6 +652,14 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
 }
 
 pub(super) fn render_client_input_tab(mut state: Signal<MatteUiState>) -> Element {
+    let mut shortcuts = use_signal(load_custom_shortcuts);
+    let mut new_sc_label = use_signal(String::new);
+    let mut new_sc_ctrl = use_signal(|| true);
+    let mut new_sc_alt = use_signal(|| false);
+    let mut new_sc_shift = use_signal(|| false);
+    let mut new_sc_win = use_signal(|| false);
+    let mut new_sc_vk = use_signal(|| 0x53u8);
+    let mut new_sc_err = use_signal(String::new);
     let s = state.read();
     let dev = s.selected_device().cloned();
     let gamepad_modes = dev
@@ -788,6 +894,157 @@ pub(super) fn render_client_input_tab(mut state: Signal<MatteUiState>) -> Elemen
                                     state.write().draft_settings.extras.show_virtual_gamepad = e.checked();
                                     persist_draft_settings(state);
                                 },
+                            }
+                        }
+                    }
+                }
+            }
+
+            section { class: "sec-row",
+                div { class: "sec-meta",
+                    h2 { "自定义快捷组合键" }
+                    p { "添加到串流窗口「快捷组合键」菜单，一键向远端电脑发送常用组合热键。" }
+                }
+                div { class: "sec-card",
+                    div { class: "v6-card-rows",
+                        {
+                            let list = shortcuts.read().clone();
+                            rsx! {
+                                if list.is_empty() {
+                                    div { class: "v6-field-block",
+                                        p { class: "p-note", style: "margin: 0;", "暂未添加自定义快捷组合键（已内置 Ctrl+Alt+Del、Win+L、Alt+Tab 等常用热键）。" }
+                                    }
+                                } else {
+                                    for item in list {
+                                        {
+                                            let id_to_remove = item.id.clone();
+                                            let combo = format_shortcut_combo(item.vk, item.modifiers);
+                                            rsx! {
+                                                div { class: "p-setting-row",
+                                                    span {
+                                                        "{item.label}"
+                                                        small { "{combo}" }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "p-btn p-ghost v6-sm",
+                                                        onclick: move |_| {
+                                                            let mut next = shortcuts.read().clone();
+                                                            next.retain(|sc| sc.id != id_to_remove);
+                                                            match save_custom_shortcuts(&next) {
+                                                                Ok(()) => {
+                                                                    shortcuts.set(next);
+                                                                    announce(state, "已删除快捷组合键");
+                                                                }
+                                                                Err(err) => new_sc_err.set(err),
+                                                            }
+                                                        },
+                                                        "删除"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "v6-field-block", style: "display: flex; flex-direction: column; gap: 8px; padding-top: 6px;",
+                            input {
+                                class: "p-field",
+                                placeholder: "快捷键名称（如：截图、切换输入法）",
+                                value: "{new_sc_label}",
+                                oninput: move |e| {
+                                    new_sc_label.set(e.value());
+                                    new_sc_err.set(String::new());
+                                },
+                            }
+                            div { style: "display: flex; align-items: center; gap: 10px; flex-wrap: wrap;",
+                                label { style: "display: inline-flex; align-items: center; gap: 4px; font-size: 13px;",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: *new_sc_ctrl.read(),
+                                        onchange: move |e| new_sc_ctrl.set(e.checked()),
+                                    }
+                                    "Ctrl"
+                                }
+                                label { style: "display: inline-flex; align-items: center; gap: 4px; font-size: 13px;",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: *new_sc_alt.read(),
+                                        onchange: move |e| new_sc_alt.set(e.checked()),
+                                    }
+                                    "Alt"
+                                }
+                                label { style: "display: inline-flex; align-items: center; gap: 4px; font-size: 13px;",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: *new_sc_shift.read(),
+                                        onchange: move |e| new_sc_shift.set(e.checked()),
+                                    }
+                                    "Shift"
+                                }
+                                label { style: "display: inline-flex; align-items: center; gap: 4px; font-size: 13px;",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: *new_sc_win.read(),
+                                        onchange: move |e| new_sc_win.set(e.checked()),
+                                    }
+                                    "Win"
+                                }
+                                select {
+                                    class: "p-field",
+                                    style: "width: 120px;",
+                                    value: "{new_sc_vk}",
+                                    onchange: move |e| {
+                                        if let Ok(vk) = e.value().parse::<u8>() {
+                                            new_sc_vk.set(vk);
+                                        }
+                                    },
+                                    for (vk, name) in SHORTCUT_KEY_OPTIONS.iter().copied() {
+                                        option { value: "{vk}", selected: *new_sc_vk.read() == vk, "{name}" }
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-tint v6-sm",
+                                    onclick: move |_| {
+                                        let vk = *new_sc_vk.read();
+                                        let modifiers = u8::from(*new_sc_shift.read())
+                                            | (u8::from(*new_sc_ctrl.read()) << 1)
+                                            | (u8::from(*new_sc_alt.read()) << 2)
+                                            | (u8::from(*new_sc_win.read()) << 3);
+                                        let raw_label = new_sc_label.read().trim().to_string();
+                                        let label = if raw_label.is_empty() {
+                                            format_shortcut_combo(vk, modifiers)
+                                        } else {
+                                            raw_label
+                                        };
+                                        let mut next = shortcuts.read().clone();
+                                        if next.len() >= 32 {
+                                            new_sc_err.set("最多支持保存 32 个自定义快捷组合键。".into());
+                                            return;
+                                        }
+                                        next.push(CustomShortcut {
+                                            id: Uuid::new_v4().to_string(),
+                                            label: label.clone(),
+                                            vk,
+                                            modifiers,
+                                        });
+                                        match save_custom_shortcuts(&next) {
+                                            Ok(()) => {
+                                                shortcuts.set(next);
+                                                new_sc_label.set(String::new());
+                                                new_sc_err.set(String::new());
+                                                announce(state, format!("已添加快捷组合键：{label}"));
+                                            }
+                                            Err(err) => new_sc_err.set(err),
+                                        }
+                                    },
+                                    "添加快捷键"
+                                }
+                            }
+                            if !new_sc_err.read().is_empty() {
+                                p { class: "p-form-error", "{new_sc_err}" }
                             }
                         }
                     }

@@ -5,10 +5,12 @@
 package com.limelight.binding.input.virtual_controller;
 
 import android.content.Context;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.DisplayMetrics;
+import android.view.DisplayCutout;
 import android.view.View;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.Toast;
@@ -57,6 +59,20 @@ public class VirtualController {
     };
 
     private FrameLayout frame_layout = null;
+    private int bottomSafeClearancePx = 0;
+    private int lastLayoutWidth = -1;
+    private int lastLayoutHeight = -1;
+    private int lastBottomClearance = -1;
+    private boolean hidden = false;
+    private final Runnable pendingRefreshRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (currentMode == ControllerMode.Active && frame_layout != null &&
+                    frame_layout.getWidth() > 0 && frame_layout.getHeight() > 0) {
+                refreshLayout();
+            }
+        }
+    };
 
     ControllerMode currentMode = ControllerMode.Active;
     ControllerInputContext inputContext = new ControllerInputContext();
@@ -72,36 +88,171 @@ public class VirtualController {
         this.handler = new Handler(Looper.getMainLooper());
 
         buttonConfigure = new Button(context);
-        buttonConfigure.setAlpha(0.25f);
+        buttonConfigure.setAlpha(0.35f);
         buttonConfigure.setFocusable(false);
         buttonConfigure.setBackgroundResource(R.drawable.ic_settings);
         buttonConfigure.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                String message;
-
-                if (currentMode == ControllerMode.Active){
-                    currentMode = ControllerMode.MoveButtons;
-                    message = "Entering configuration mode (Move buttons)";
-                } else if (currentMode == ControllerMode.MoveButtons) {
-                    currentMode = ControllerMode.ResizeButtons;
-                    message = "Entering configuration mode (Resize buttons)";
-                } else {
-                    currentMode = ControllerMode.Active;
-                    VirtualControllerConfigurationLoader.saveProfile(VirtualController.this, context);
-                    message = "Exiting configuration mode";
-                }
-
-                Toast.makeText(context, message, Toast.LENGTH_SHORT).show();
-
-                buttonConfigure.invalidate();
-
-                for (VirtualControllerElement element : elements) {
-                    element.invalidate();
-                }
+                cycleConfigurationMode();
             }
         });
 
+        if (frame_layout != null) {
+            frame_layout.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                @Override
+                public void onLayoutChange(View v, int left, int top, int right, int bottom,
+                                           int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                    int w = right - left;
+                    int h = bottom - top;
+                    if (w > 0 && h > 0 && (w != lastLayoutWidth || h != lastLayoutHeight)) {
+                        handler.removeCallbacks(pendingRefreshRunnable);
+                        handler.post(pendingRefreshRunnable);
+                    }
+                }
+            });
+        }
+    }
+
+    private int dpToPx(int dp) {
+        return Math.round(dp * context.getResources().getDisplayMetrics().density);
+    }
+
+    public int getContainerWidth() {
+        if (frame_layout != null && frame_layout.getWidth() > 0) {
+            return frame_layout.getWidth();
+        }
+        return context.getResources().getDisplayMetrics().widthPixels;
+    }
+
+    public int getContainerHeight() {
+        if (frame_layout != null && frame_layout.getHeight() > 0) {
+            return frame_layout.getHeight();
+        }
+        int screenHeight = context.getResources().getDisplayMetrics().heightPixels;
+        return Math.max(1, screenHeight - bottomSafeClearancePx);
+    }
+
+    public int getEffectiveBottomClearance() {
+        int safeBottom = getSafeInsetBottom();
+        if (frame_layout != null && frame_layout.getHeight() > 0) {
+            // frame_layout (streamVideoStage) sits above bottomShortcutBar, so keep a small
+            // breathing clearance when the bar is visible instead of subtracting its full height twice.
+            int extra = bottomSafeClearancePx > 0 ? dpToPx(8) : 0;
+            return Math.max(safeBottom, extra);
+        }
+        return Math.max(safeBottom, bottomSafeClearancePx);
+    }
+
+    public int getSafeInsetLeft() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && frame_layout != null) {
+            WindowInsets insets = frame_layout.getRootWindowInsets();
+            if (insets != null) {
+                DisplayCutout cutout = insets.getDisplayCutout();
+                if (cutout != null) {
+                    return cutout.getSafeInsetLeft();
+                }
+            }
+        }
+        return 0;
+    }
+
+    public int getSafeInsetRight() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && frame_layout != null) {
+            WindowInsets insets = frame_layout.getRootWindowInsets();
+            if (insets != null) {
+                DisplayCutout cutout = insets.getDisplayCutout();
+                if (cutout != null) {
+                    return cutout.getSafeInsetRight();
+                }
+            }
+        }
+        return 0;
+    }
+
+    public int getSafeInsetTop() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && frame_layout != null) {
+            WindowInsets insets = frame_layout.getRootWindowInsets();
+            if (insets != null) {
+                DisplayCutout cutout = insets.getDisplayCutout();
+                if (cutout != null) {
+                    return cutout.getSafeInsetTop();
+                }
+            }
+        }
+        return 0;
+    }
+
+    public int getSafeInsetBottom() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && frame_layout != null) {
+            WindowInsets insets = frame_layout.getRootWindowInsets();
+            if (insets != null) {
+                DisplayCutout cutout = insets.getDisplayCutout();
+                if (cutout != null) {
+                    return cutout.getSafeInsetBottom();
+                }
+            }
+        }
+        return 0;
+    }
+
+    public void setBottomSafeClearance(int clearancePx) {
+        int clamped = Math.max(0, clearancePx);
+        if (bottomSafeClearancePx != clamped) {
+            bottomSafeClearancePx = clamped;
+            if (currentMode == ControllerMode.Active) {
+                handler.removeCallbacks(pendingRefreshRunnable);
+                handler.post(pendingRefreshRunnable);
+            }
+        }
+    }
+
+    public void cycleConfigurationMode() {
+        int messageRes;
+
+        if (currentMode == ControllerMode.Active) {
+            currentMode = ControllerMode.MoveButtons;
+            messageRes = R.string.stream_osc_mode_move;
+        } else if (currentMode == ControllerMode.MoveButtons) {
+            currentMode = ControllerMode.ResizeButtons;
+            messageRes = R.string.stream_osc_mode_resize;
+        } else {
+            currentMode = ControllerMode.Active;
+            VirtualControllerConfigurationLoader.saveProfile(VirtualController.this, context);
+            messageRes = R.string.stream_osc_mode_saved;
+        }
+
+        Toast.makeText(context, messageRes, Toast.LENGTH_SHORT).show();
+
+        buttonConfigure.invalidate();
+
+        for (VirtualControllerElement element : elements) {
+            element.invalidate();
+        }
+    }
+
+    public void startEditingLayout() {
+        show();
+        if (currentMode == ControllerMode.Active) {
+            currentMode = ControllerMode.MoveButtons;
+            Toast.makeText(context, R.string.stream_osc_mode_move, Toast.LENGTH_SHORT).show();
+        } else {
+            currentMode = ControllerMode.Active;
+            VirtualControllerConfigurationLoader.saveProfile(VirtualController.this, context);
+            Toast.makeText(context, R.string.stream_osc_mode_saved, Toast.LENGTH_SHORT).show();
+        }
+        buttonConfigure.invalidate();
+        for (VirtualControllerElement element : elements) {
+            element.invalidate();
+        }
+    }
+
+    public void resetLayout() {
+        VirtualControllerConfigurationLoader.resetProfile(context);
+        currentMode = ControllerMode.Active;
+        refreshLayout();
+        show();
+        Toast.makeText(context, R.string.stream_osc_layout_reset, Toast.LENGTH_SHORT).show();
     }
 
     Handler getHandler() {
@@ -109,6 +260,7 @@ public class VirtualController {
     }
 
     public void hide() {
+        hidden = true;
         for (VirtualControllerElement element : elements) {
             element.setVisibility(View.INVISIBLE);
         }
@@ -117,6 +269,7 @@ public class VirtualController {
     }
 
     public void show() {
+        hidden = false;
         for (VirtualControllerElement element : elements) {
             element.setVisibility(View.VISIBLE);
         }
@@ -142,8 +295,18 @@ public class VirtualController {
 
     public void addElement(VirtualControllerElement element, int x, int y, int width, int height) {
         elements.add(element);
-        FrameLayout.LayoutParams layoutParams = new FrameLayout.LayoutParams(width, height);
-        layoutParams.setMargins(x, y, 0, 0);
+        int containerWidth = getContainerWidth();
+        int containerHeight = getContainerHeight();
+        int clampedW = Math.max(20, Math.min(width, containerWidth));
+        int clampedH = Math.max(20, Math.min(height, containerHeight));
+        int clampedX = Math.max(0, Math.min(x, Math.max(0, containerWidth - clampedW)));
+        int clampedY = Math.max(0, Math.min(y, Math.max(0, containerHeight - clampedH)));
+
+        FrameLayout.LayoutParams layoutParams = new FrameLayout.LayoutParams(clampedW, clampedH);
+        layoutParams.setMargins(clampedX, clampedY, 0, 0);
+        if (hidden) {
+            element.setVisibility(View.INVISIBLE);
+        }
 
         frame_layout.addView(element, layoutParams);
     }
@@ -161,12 +324,23 @@ public class VirtualController {
     public void refreshLayout() {
         removeElements();
 
-        DisplayMetrics screen = context.getResources().getDisplayMetrics();
+        int containerWidth = getContainerWidth();
+        int containerHeight = getContainerHeight();
+        lastLayoutWidth = frame_layout != null && frame_layout.getWidth() > 0 ? frame_layout.getWidth() : -1;
+        lastLayoutHeight = frame_layout != null && frame_layout.getHeight() > 0 ? frame_layout.getHeight() : -1;
+        lastBottomClearance = bottomSafeClearancePx;
 
-        int buttonSize = (int)(screen.heightPixels*0.06f);
+        int safeLeft = getSafeInsetLeft();
+        int safeTop = getSafeInsetTop();
+        int buttonSize = Math.max(dpToPx(36), (int)(Math.min(containerWidth, containerHeight) * 0.06f));
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(buttonSize, buttonSize);
-        params.leftMargin = 15;
-        params.topMargin = 15;
+        params.leftMargin = Math.max(0, Math.min(safeLeft + dpToPx(48), Math.max(0, containerWidth - buttonSize)));
+        params.topMargin = Math.max(0, Math.min(safeTop + dpToPx(12), Math.max(0, containerHeight - buttonSize)));
+        if (hidden) {
+            buttonConfigure.setVisibility(View.INVISIBLE);
+        } else {
+            buttonConfigure.setVisibility(View.VISIBLE);
+        }
         frame_layout.addView(buttonConfigure, params);
 
         // Start with the default layout

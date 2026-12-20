@@ -36,6 +36,7 @@ pub struct LinuxPlatformBridge {
     video_units_submitted: Arc<AtomicU64>,
     frames_decoded: Arc<AtomicU64>,
     audio_packets_played: Arc<AtomicU64>,
+    audio_muted: Arc<AtomicBool>,
     connection_started: AtomicBool,
     terminated: AtomicBool,
     terminated_code: AtomicI32,
@@ -58,6 +59,7 @@ impl LinuxPlatformBridge {
             video_units_submitted: Arc::new(AtomicU64::new(0)),
             frames_decoded: Arc::new(AtomicU64::new(0)),
             audio_packets_played: Arc::new(AtomicU64::new(0)),
+            audio_muted: Arc::new(AtomicBool::new(false)),
             connection_started: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
             terminated_code: AtomicI32::new(0),
@@ -74,6 +76,14 @@ impl LinuxPlatformBridge {
 
     pub fn audio_packets_played(&self) -> u64 {
         self.audio_packets_played.load(Ordering::Acquire)
+    }
+
+    pub fn toggle_mute(&self) -> bool {
+        !self.audio_muted.fetch_xor(true, Ordering::AcqRel)
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.audio_muted.load(Ordering::Acquire)
     }
 
     pub fn is_terminated(&self) -> bool {
@@ -267,7 +277,12 @@ impl ClientPlatformBridge for LinuxPlatformBridge {
         }
         let rate = self.audio_sample_rate.load(Ordering::Acquire);
         let channels = self.audio_channels.load(Ordering::Acquire) as u8;
-        match PulseAudioSink::open(rate, channels, Arc::clone(&self.audio_packets_played)) {
+        match PulseAudioSink::open(
+            rate,
+            channels,
+            Arc::clone(&self.audio_packets_played),
+            Arc::clone(&self.audio_muted),
+        ) {
             Ok(sink) => Some(Box::new(sink)),
             Err(err) => {
                 eprintln!(

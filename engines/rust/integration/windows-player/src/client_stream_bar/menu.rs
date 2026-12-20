@@ -9,11 +9,13 @@ use super::{
     win32::*,
 };
 use super::theme::{
-    BITRATES, BITRATE, COMPACT_MENU_ITEM, DISCONNECT, DISPLAY_MODE, FIRST_DISPLAY_TOKEN,
-    FRAME_RATES, HOST_SCREEN_OFF_MENU_ITEM, LOCK_ON_DISCONNECT_MENU_ITEM, REFRESH_DISPLAY_MENU,
-    SEND_CTRL_ALT_DEL, SEND_CTRL_ALT_DEL_MENU_ITEM, SIZE_EDGES, SYSTEM_KEYS_MENU_ITEM,
-    TOGGLE_COMPACT, TOGGLE_HOST_SCREEN_OFF, TOGGLE_LOCK_ON_DISCONNECT, TOGGLE_MICROPHONE,
-    TOGGLE_SYSTEM_KEYS, TOGGLE_VIEW_ONLY, VIEW_ONLY_MENU_ITEM,
+    BITRATES, BITRATE, BUILTIN_SHORTCUTS, COMPACT_MENU_ITEM, DISCONNECT, DISPLAY_MODE,
+    FIRST_DISPLAY_TOKEN, FRAME_RATES, HOST_SCREEN_OFF_MENU_ITEM, LOCK_ON_DISCONNECT_MENU_ITEM,
+    MAX_CUSTOM_SHORTCUTS, OPEN_FILE_TRANSFER, OPEN_FILE_TRANSFER_MENU_ITEM, REFRESH_DISPLAY_MENU,
+    SEND_CTRL_ALT_DEL, SEND_CTRL_ALT_DEL_MENU_ITEM, SEND_CUSTOM_SHORTCUT, SEND_SHORTCUT_PRESET,
+    SHORTCUT_CUSTOM_BASE, SHORTCUT_PRESET_BASE, SIZE_EDGES, SYSTEM_KEYS_MENU_ITEM, TOGGLE_COMPACT,
+    TOGGLE_HOST_SCREEN_OFF, TOGGLE_LOCK_ON_DISCONNECT, TOGGLE_MICROPHONE, TOGGLE_SYSTEM_KEYS,
+    TOGGLE_VIEW_ONLY, VIEW_ONLY_MENU_ITEM,
 };
 #[cfg(target_os = "windows")]
 use super::theme::{MINIMIZE, TOGGLE_CURSOR, TOGGLE_FULLSCREEN, TOGGLE_MUTE, TOGGLE_STATS};
@@ -62,6 +64,15 @@ pub(super) fn menu_action(id: usize) -> MenuAction {
         SEND_CTRL_ALT_DEL_MENU_ITEM => (SEND_CTRL_ALT_DEL, 0),
         LOCK_ON_DISCONNECT_MENU_ITEM => (TOGGLE_LOCK_ON_DISCONNECT, 0),
         SYSTEM_KEYS_MENU_ITEM => (TOGGLE_SYSTEM_KEYS, 0),
+        OPEN_FILE_TRANSFER_MENU_ITEM => (OPEN_FILE_TRANSFER, 0),
+        id if (SHORTCUT_PRESET_BASE..SHORTCUT_PRESET_BASE + BUILTIN_SHORTCUTS.len())
+            .contains(&id) =>
+        {
+            (SEND_SHORTCUT_PRESET, (id - SHORTCUT_PRESET_BASE) as i32)
+        }
+        id if (SHORTCUT_CUSTOM_BASE..SHORTCUT_CUSTOM_BASE + MAX_CUSTOM_SHORTCUTS).contains(&id) => {
+            (SEND_CUSTOM_SHORTCUT, (id - SHORTCUT_CUSTOM_BASE) as i32)
+        }
         id if (FIRST_DISPLAY_TOKEN as usize..=i32::MAX as usize).contains(&id) => {
             (DISPLAY_MODE, id as i32)
         }
@@ -287,11 +298,28 @@ unsafe fn show_menu(
             ),
         );
     }
-    menu.append(
-        if view_only == Some(true) { DISABLED } else { 0 },
-        SEND_CTRL_ALT_DEL_MENU_ITEM,
-        local("Send Ctrl+Alt+Del", "发送 Ctrl+Alt+Del"),
-    );
+    if let Some(shortcuts) = Menu::new() {
+        let disabled_flag = if view_only == Some(true) { DISABLED } else { 0 };
+        for (idx, preset) in BUILTIN_SHORTCUTS.iter().enumerate() {
+            shortcuts.append(
+                disabled_flag,
+                SHORTCUT_PRESET_BASE + idx,
+                local(preset.en, preset.zh),
+            );
+        }
+        let custom = super::theme::load_custom_shortcuts();
+        if !custom.is_empty() {
+            shortcuts.append(SEPARATOR, 0, "");
+            for (idx, item) in custom.iter().enumerate() {
+                shortcuts.append(
+                    disabled_flag,
+                    SHORTCUT_CUSTOM_BASE + idx,
+                    &item.label.replace('&', "&&"),
+                );
+            }
+        }
+        menu.submenu(shortcuts, local("Shortcut chords", "快捷组合键"));
+    }
 
     // Bento Group 3: 连接 (Connection)
     menu.append(SEPARATOR, 0, "");
@@ -379,6 +407,11 @@ unsafe fn show_menu(
             local("Lock host on disconnect", "断开后锁定主机"),
         );
     }
+    menu.append(
+        0,
+        OPEN_FILE_TRANSFER_MENU_ITEM,
+        local("File transfer (upload / download)", "文件传输（上传 / 从电脑下载）"),
+    );
     menu.append(SEPARATOR, 0, "");
     menu.append(
         0,

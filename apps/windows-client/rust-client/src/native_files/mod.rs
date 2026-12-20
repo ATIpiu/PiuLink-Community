@@ -9,8 +9,11 @@ mod transport;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use protocol::{RemoteDirectoryListing, RemoteFileEntry, RemoteRootEntry};
 pub(crate) use receiver::FileReceiver;
-pub(crate) use session::{FileRoute, FileSession};
+pub(crate) use session::{
+    download_remote_file_on, list_remote_dir_on, list_remote_roots_on, FileRoute, FileSession,
+};
 #[allow(unused_imports)]
 pub(crate) use session::FileSendProgress;
 use transport::check_cancelled;

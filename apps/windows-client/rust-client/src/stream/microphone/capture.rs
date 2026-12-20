@@ -7,7 +7,7 @@ use windows::{
     core::{Interface, HSTRING},
     Win32::{
         Media::Audio::{
-            eCapture, eCommunications, eConsole, AudioCategory_Communications,
+            eCapture, eCommunications, eConsole, eMultimedia, AudioCategory_Communications,
             AudioClientProperties, Endpoints::IAudioEndpointVolume, IAudioCaptureClient,
             IAudioClient, IAudioClient2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
             AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
@@ -49,6 +49,7 @@ enum EndpointCandidate<'a> {
     Device(&'a str),
     Communications,
     Console,
+    Multimedia,
 }
 
 #[derive(Debug)]
@@ -84,7 +85,7 @@ impl Source {
             open_with_candidates(
                 selected_device,
                 |candidate| open_candidate(&endpoints, candidate, &format),
-                |err| !matches!(err, OpenError::Muted),
+                |_| true,
                 |_| Failure::LocalCapture,
                 |_| Failure::SelectedLocalCapture,
             )
@@ -160,17 +161,27 @@ fn open_with_candidates<T, E>(
         return try_open(EndpointCandidate::Device(device_id)).map_err(map_selected_err);
     }
 
-    match try_open(EndpointCandidate::Communications) {
-        Ok(source) => Ok(source),
-        Err(primary_err) if should_fallback(&primary_err) => {
-            match try_open(EndpointCandidate::Console) {
-                Ok(source) => Ok(source),
-                // Preserve the primary eCommunications error when both default roles fail.
-                Err(_) => Err(map_default_err(primary_err)),
+    let candidates = [
+        EndpointCandidate::Communications,
+        EndpointCandidate::Console,
+        EndpointCandidate::Multimedia,
+    ];
+    let mut primary_err = None;
+    for candidate in candidates {
+        match try_open(candidate) {
+            Ok(source) => return Ok(source),
+            Err(err) => {
+                let fallback = should_fallback(&err);
+                if primary_err.is_none() {
+                    primary_err = Some(err);
+                }
+                if !fallback {
+                    break;
+                }
             }
         }
-        Err(primary_err) => Err(map_default_err(primary_err)),
     }
+    Err(map_default_err(primary_err.expect("at least one default candidate")))
 }
 
 unsafe fn open_candidate(
@@ -184,6 +195,9 @@ unsafe fn open_candidate(
             endpoints.GetDefaultAudioEndpoint(eCapture, eCommunications)?
         }
         EndpointCandidate::Console => endpoints.GetDefaultAudioEndpoint(eCapture, eConsole)?,
+        EndpointCandidate::Multimedia => {
+            endpoints.GetDefaultAudioEndpoint(eCapture, eMultimedia)?
+        }
     };
     open_endpoint(&endpoint, format)
 }
@@ -270,7 +284,9 @@ mod tests {
                 match candidate {
                     EndpointCandidate::Communications => Err("activate-or-init-failed"),
                     EndpointCandidate::Console => Ok("console-client"),
-                    EndpointCandidate::Device(_) => Err("unexpected"),
+                    EndpointCandidate::Multimedia | EndpointCandidate::Device(_) => {
+                        Err("unexpected")
+                    }
                 }
             },
             |_| true,
@@ -282,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn default_selection_does_not_fallback_when_communications_is_muted() {
+    fn default_selection_falls_back_when_communications_is_muted() {
         let mut tried = Vec::new();
         let result: Result<&str, Failure> = open_with_candidates(
             None,
@@ -291,19 +307,44 @@ mod tests {
                 match candidate {
                     EndpointCandidate::Communications => Err(OpenError::Muted),
                     EndpointCandidate::Console => Ok("console-client"),
-                    EndpointCandidate::Device(_) => Err(OpenError::Muted),
+                    EndpointCandidate::Multimedia | EndpointCandidate::Device(_) => {
+                        Err(OpenError::Muted)
+                    }
                 }
             },
-            |err| !matches!(err, OpenError::Muted),
+            |_| true,
             |_| Failure::LocalCapture,
             |_| Failure::SelectedLocalCapture,
         );
-        assert_eq!(result, Err(Failure::LocalCapture));
-        assert_eq!(tried, vec!["Communications"]);
+        assert_eq!(result, Ok("console-client"));
+        assert_eq!(tried, vec!["Communications", "Console"]);
     }
 
     #[test]
-    fn default_selection_preserves_primary_error_when_both_default_roles_fail() {
+    fn default_selection_falls_back_to_multimedia_when_communications_and_console_are_muted() {
+        let mut tried = Vec::new();
+        let result: Result<&str, Failure> = open_with_candidates(
+            None,
+            |candidate| {
+                tried.push(format!("{candidate:?}"));
+                match candidate {
+                    EndpointCandidate::Communications | EndpointCandidate::Console => {
+                        Err(OpenError::Muted)
+                    }
+                    EndpointCandidate::Multimedia => Ok("multimedia-client"),
+                    EndpointCandidate::Device(_) => Err(OpenError::Muted),
+                }
+            },
+            |_| true,
+            |_| Failure::LocalCapture,
+            |_| Failure::SelectedLocalCapture,
+        );
+        assert_eq!(result, Ok("multimedia-client"));
+        assert_eq!(tried, vec!["Communications", "Console", "Multimedia"]);
+    }
+
+    #[test]
+    fn default_selection_preserves_primary_error_when_all_default_roles_fail() {
         let mut tried = Vec::new();
         let mut captured_primary = None;
         let result: Result<&str, Failure> = open_with_candidates(
@@ -313,6 +354,7 @@ mod tests {
                 match candidate {
                     EndpointCandidate::Communications => Err("primary-comm-error"),
                     EndpointCandidate::Console => Err("secondary-console-error"),
+                    EndpointCandidate::Multimedia => Err("tertiary-multimedia-error"),
                     EndpointCandidate::Device(_) => Err("unexpected"),
                 }
             },
@@ -325,7 +367,7 @@ mod tests {
         );
         assert_eq!(result, Err(Failure::LocalCapture));
         assert_eq!(captured_primary, Some("primary-comm-error"));
-        assert_eq!(tried, vec!["Communications", "Console"]);
+        assert_eq!(tried, vec!["Communications", "Console", "Multimedia"]);
     }
 
     #[test]
@@ -356,7 +398,9 @@ mod tests {
                 match candidate {
                     EndpointCandidate::Communications => Err("comm-failed"),
                     EndpointCandidate::Console => Ok("console-client"),
-                    EndpointCandidate::Device(_) => Err("unexpected"),
+                    EndpointCandidate::Multimedia | EndpointCandidate::Device(_) => {
+                        Err("unexpected")
+                    }
                 }
             },
             |_| true,

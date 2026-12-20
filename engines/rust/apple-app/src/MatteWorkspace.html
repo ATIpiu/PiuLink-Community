@@ -828,9 +828,58 @@ function routeList() {
     '</div>'+
     '<div class="p-divider-label"><span>文件传输</span></div>'+
     '<div class="p-inline-actions">'+
+      withAction('open-file-transfer','浏览电脑文件（上传/下载）','Folder','p-btn p-primary',disabled(state.busy))+
       withAction('transfer','发送文件','Send','p-btn p-secondary',disabled(state.busy))+
       withAction('transfer-folder','发送文件夹','Folder','p-btn p-secondary',disabled(state.busy))+
     '</div></div>'+foot(close());
+}
+let ftState = { loading: false, path: '', parent: '', roots: [], entries: [], error: '' };
+function ftFormatBytes(n) {
+  if (!n || n <= 0) return '0 B';
+  const units = ['B','KB','MB','GB','TB'];
+  let idx = 0, val = Number(n);
+  while (val >= 1024 && idx < units.length - 1) { val /= 1024; idx++; }
+  return (idx === 0 ? val : val.toFixed(1)) + ' ' + units[idx];
+}
+function fileTransferModal() {
+  const tb = state.transferBrowser;
+  if (tb) {
+    ftState = {
+      loading: false,
+      path: tb.path || '',
+      parent: tb.parent || '',
+      roots: Array.isArray(tb.roots) ? tb.roots : [],
+      entries: Array.isArray(tb.entries) ? tb.entries : [],
+      error: tb.error || '',
+    };
+  }
+  const navBar = '<div class="p-inline-actions" style="margin-bottom:10px;justify-content:space-between">'+
+    '<div class="p-inline-actions">'+
+      withAction('ft-roots','根目录','Monitor','p-btn p-secondary',disabled(ftState.loading))+
+      (ftState.parent ? withAction('ft-open-dir','返回上级','ArrowLeft','p-btn p-secondary','data-path="'+esc(ftState.parent)+'" '+disabled(ftState.loading)) : '')+
+      withAction('ft-refresh','刷新','RefreshCw','p-btn p-ghost',disabled(ftState.loading))+
+    '</div>'+
+    withAction('transfer','上传文件到电脑','Send','p-btn p-primary',disabled(state.busy))+
+  '</div>';
+  const pathLine = '<p class="p-note" style="margin:0 0 10px;word-break:break-all">'+(ftState.path ? ('当前目录：'+esc(ftState.path)) : '选择电脑目录浏览文件，点击文件即可下载到「下载 → PiuLink」')+'</p>';
+  let listHtml = '';
+  if (ftState.loading) {
+    listHtml = '<p class="p-note">正在读取电脑文件…</p>';
+  } else if (ftState.error) {
+    listHtml = '<p class="p-note" style="color:var(--danger,#e5534b)">'+esc(ftState.error)+'</p>';
+  } else if (!ftState.path) {
+    listHtml = (ftState.roots||[]).map(r =>
+      row('ft-open-dir', r.label || r.path, r.path || '', 'Folder', 'data-path="'+esc(r.path||'')+'"', 'ArrowRight')
+    ).join('') || '<div class="p-empty-state"><p>点击「根目录」加载电脑磁盘与常用目录</p></div>';
+  } else {
+    listHtml = (ftState.entries||[]).map(e => {
+      if (e.isDir) {
+        return row('ft-open-dir', e.name, '文件夹', 'Folder', 'data-path="'+esc(e.path||'')+'"', 'ArrowRight');
+      }
+      return row('ft-download', e.name, ftFormatBytes(e.size), 'File', 'data-path="'+esc(e.path||'')+'" data-name="'+esc(e.name||'')+'"', 'Download');
+    }).join('') || '<div class="p-empty-state"><p>此目录为空</p></div>';
+  }
+  return '<div class="p-modal-body">'+navBar+pathLine+listHtml+'</div>'+foot(close());
 }
 function liveStreamModal() {
   const ls = state.liveStream || {};
@@ -1101,8 +1150,9 @@ function modal() {
     'live-stream':'串流控制 · '+(state.selected?.name||'远程桌面'),
     'host-trusted':'受控端信任设备',
     'host-approval':'收到远程连接请求',
+    'file-transfer':'文件传输（上传 / 从电脑下载）',
     authorization:'连接授权',confirm:state.prompt?.title,displays:(state.selected?.name||'电脑')+' · 显示器'}[overlayMode]||'PiuLink';
-  $('#p-modal').className=overlayMode==='live-stream'?'p-modal-drawer':overlayMode==='host-invite'?'p-modal-qr':['confirm','authorization','host-approval'].includes(overlayMode)?'p-modal-confirm':['about','apps','routes','host-trusted','host-onboarding'].includes(overlayMode)?'p-modal-wide':'';
+  $('#p-modal').className=overlayMode==='live-stream'?'p-modal-drawer':overlayMode==='host-invite'?'p-modal-qr':['confirm','authorization','host-approval'].includes(overlayMode)?'p-modal-confirm':['about','apps','routes','host-trusted','host-onboarding','file-transfer'].includes(overlayMode)?'p-modal-wide':'';
   $('#p-modal').setAttribute('aria-label',title);
   let body;
   if (overlayMode==='new') body=inputNew();
@@ -1113,6 +1163,7 @@ function modal() {
   else if (overlayMode==='host-guide') body='<div class="p-modal-body">'+group('让电脑接收来自此客户端的连接',
     '<p class="p-note" style="margin-top:0">1. 在被控端电脑（Windows / macOS）打开 PiuLink，进入「让此电脑被连接」。<br>2. 默认通信端口为 '+esc(state.defaultPort||48989)+'；若主机启用了自定义端口，请在「客户端设置 → 默认与发现端口」同步开启并填写相同端口。<br>3. 生成邀请链接或二维码后，在左侧「新建连接」导入或扫描即可建立直连。</p>')+'</div>'+foot(close());
   else if (overlayMode==='live-stream') body=liveStreamModal();
+  else if (overlayMode==='file-transfer') body=fileTransferModal();
   else if (overlayMode==='host-trusted') body=hostTrustedModal();
   else if (overlayMode==='apps') body=apps();
   else if (overlayMode==='routes') body=routeList();
@@ -1311,6 +1362,32 @@ document.addEventListener('click', event => {
     return;
   }
   const action=button.dataset.action;
+  if(action==='ft-roots'||action==='ft-refresh'||action==='ft-open-dir'||action==='ft-download'||action==='open-file-transfer') {
+    if(action==='open-file-transfer') {
+      ftState = { loading: true, path: '', parent: '', roots: [], entries: [], error: '' };
+      msg('open-file-transfer');
+      msg('transfer-roots');
+      return;
+    }
+    if(action==='ft-roots'||(action==='ft-refresh'&&!ftState.path)) {
+      ftState.loading = true; ftState.error = ''; ftState.path = ''; ftState.parent = ''; modal();
+      msg('transfer-roots');
+      return;
+    }
+    if(action==='ft-open-dir'||(action==='ft-refresh'&&ftState.path)) {
+      const targetPath = action==='ft-open-dir' ? (button.dataset.path||'') : ftState.path;
+      ftState.loading = true; ftState.error = ''; modal();
+      msg('transfer-list', { path: targetPath });
+      return;
+    }
+    if(action==='ft-download') {
+      const targetPath = button.dataset.path||'';
+      const targetName = button.dataset.name||'download.bin';
+      if(window.toast) window.toast('正在下载 '+targetName+'…');
+      msg('transfer-download', { path: targetPath, name: targetName });
+      return;
+    }
+  }
   if(action==='menu') {
     const rect=button.getBoundingClientRect();
     msg(action,{id:button.dataset.id,x:event.detail?event.clientX:rect.right,y:event.detail?event.clientY:rect.bottom});

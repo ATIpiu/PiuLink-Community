@@ -138,14 +138,25 @@ impl PlaybackHooks for Hooks {
             self.telemetry.as_mut().filter(|_| self.first_reported)
         {
             let microphone = self.controls.microphone_intent.swap(0, Ordering::AcqRel);
-            let sent = if microphone != 0 {
+            let open_file_transfer = self
+                .controls
+                .file_transfer_intent
+                .swap(false, Ordering::AcqRel);
+            let sent = (if microphone != 0 {
                 pipe.request_microphone(
                     microphone > 0,
                     self.controls.microphone_port.load(Ordering::Acquire),
                 )
             } else {
                 Ok(())
-            };
+            })
+            .and_then(|()| {
+                if open_file_transfer {
+                    pipe.request_open_file_transfer()
+                } else {
+                    Ok(())
+                }
+            });
             match sent.and_then(|()| {
                 pipe.poll(
                     fps,
@@ -248,14 +259,14 @@ impl PlaybackHooks for Hooks {
             if value == 2 {
                 self.controls.host_screen_off.store(true, Ordering::Release);
                 super::state::save_host_screen_off(true);
-                stream_bar::push_hot_apply_toast("被控端息屏 · 已开启");
+                stream_bar::push_hot_apply_toast("隐私屏 · 已开启");
             } else if value == 1 {
                 self.controls.host_screen_off.store(false, Ordering::Release);
                 super::state::save_host_screen_off(false);
-                stream_bar::push_hot_apply_toast("被控端息屏 · 已关闭");
+                stream_bar::push_hot_apply_toast("隐私屏 · 已关闭");
             } else {
                 self.controls.host_screen_off.store(false, Ordering::Release);
-                stream_bar::push_hot_apply_toast("当前主机暂不支持被控端息屏");
+                stream_bar::push_hot_apply_toast("当前主机暂不支持隐私屏");
             }
         } else if operation == 7 {
             if value == 2 {

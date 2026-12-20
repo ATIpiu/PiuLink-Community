@@ -678,6 +678,8 @@ pub struct AppleAppState {
     pub last_external_url: Option<String>,
     pub diagnostics_summary: String,
     pub logs_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_browser: Option<serde_json::Value>,
     pub engine_path: String,
     pub prefs: BTreeMap<String, serde_json::Value>,
     pub devices: Vec<DeviceEntry>,
@@ -742,6 +744,7 @@ impl AppleAppState {
             last_external_url: None,
             diagnostics_summary: "Rust Apple Core 运行正常".into(),
             logs_text: "PiuLink Rust Core ready.\n".into(),
+            transfer_browser: None,
             engine_path: String::new(),
             prefs: BTreeMap::new(),
             devices: Vec::new(),

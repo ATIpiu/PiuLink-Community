@@ -195,33 +195,36 @@ impl State {
                     operation: 6,
                     value: u32::from(next),
                 }) {
-                    stream_bar::push_hot_apply_toast("被控端息屏 · 发送失败");
+                    stream_bar::push_hot_apply_toast("隐私屏 · 发送失败");
                 }
             }
             stream_bar::SEND_CTRL_ALT_DEL => {
                 if !self.view_only() {
-                    const VK_CONTROL_U8: u8 = 0x11;
-                    const VK_MENU_U8: u8 = 0x12;
-                    const VK_DELETE_U8: u8 = 0x2E;
-                    const MOD_CTRL: u8 = 0x02;
-                    const MOD_CTRL_ALT: u8 = 0x06;
-                    for (code, released, modifiers) in [
-                        (VK_CONTROL_U8, false, MOD_CTRL),
-                        (VK_MENU_U8, false, MOD_CTRL_ALT),
-                        (VK_DELETE_U8, false, MOD_CTRL_ALT),
-                        (VK_DELETE_U8, true, MOD_CTRL_ALT),
-                        (VK_MENU_U8, true, MOD_CTRL),
-                        (VK_CONTROL_U8, true, 0),
-                    ] {
-                        self.enqueue(Input::Key {
-                            code,
-                            released,
-                            modifiers,
-                            flags: 0,
-                        });
-                    }
-                    stream_bar::push_hot_apply_toast("已发送 Ctrl+Alt+Del");
+                    self.send_key_chord(
+                        0x2E,
+                        stream_bar::MOD_CTRL | stream_bar::MOD_ALT,
+                        "Ctrl+Alt+Del",
+                    );
                 }
+            }
+            stream_bar::SEND_SHORTCUT_PRESET => {
+                if !self.view_only() {
+                    if let Some(preset) = stream_bar::BUILTIN_SHORTCUTS.get(action.value as usize) {
+                        self.send_key_chord(preset.vk, preset.modifiers, preset.zh);
+                    }
+                }
+            }
+            stream_bar::SEND_CUSTOM_SHORTCUT => {
+                if !self.view_only() {
+                    let custom = stream_bar::load_custom_shortcuts();
+                    if let Some(item) = custom.get(action.value as usize) {
+                        self.send_key_chord(item.vk, item.modifiers, &item.label);
+                    }
+                }
+            }
+            stream_bar::OPEN_FILE_TRANSFER => {
+                controls.file_transfer_intent.store(true, Ordering::Release);
+                stream_bar::push_hot_apply_toast("正在打开文件传输窗口…");
             }
             stream_bar::TOGGLE_LOCK_ON_DISCONNECT => {
                 let next = !controls.lock_on_disconnect.load(Ordering::Acquire);
@@ -251,6 +254,55 @@ impl State {
         }
         self.update_pointer_lock(window);
         InvalidateRect(window, null(), 0);
+    }
+
+    fn send_key_chord(&self, vk: u8, modifiers: u8, label: &str) {
+        const VK_SHIFT_U8: u8 = 0x10;
+        const VK_CONTROL_U8: u8 = 0x11;
+        const VK_MENU_U8: u8 = 0x12;
+        const VK_LWIN_U8: u8 = 0x5B;
+        let mod_keys: [(u8, u8); 4] = [
+            (stream_bar::MOD_CTRL, VK_CONTROL_U8),
+            (stream_bar::MOD_ALT, VK_MENU_U8),
+            (stream_bar::MOD_SHIFT, VK_SHIFT_U8),
+            (stream_bar::MOD_META, VK_LWIN_U8),
+        ];
+        let mut active_mods = 0u8;
+        let mut pressed_mods = Vec::with_capacity(4);
+        for (bit, mod_vk) in mod_keys {
+            if modifiers & bit != 0 {
+                active_mods |= bit;
+                pressed_mods.push((bit, mod_vk));
+                self.enqueue(Input::Key {
+                    code: mod_vk,
+                    released: false,
+                    modifiers: active_mods,
+                    flags: 0,
+                });
+            }
+        }
+        self.enqueue(Input::Key {
+            code: vk,
+            released: false,
+            modifiers: active_mods,
+            flags: 0,
+        });
+        self.enqueue(Input::Key {
+            code: vk,
+            released: true,
+            modifiers: active_mods,
+            flags: 0,
+        });
+        for (bit, mod_vk) in pressed_mods.into_iter().rev() {
+            active_mods &= !bit;
+            self.enqueue(Input::Key {
+                code: mod_vk,
+                released: true,
+                modifiers: active_mods,
+                flags: 0,
+            });
+        }
+        stream_bar::push_hot_apply_toast(format!("已发送 {label}"));
     }
 
     pub(super) fn change_microphone(&self, enable: bool) {

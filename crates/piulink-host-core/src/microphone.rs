@@ -91,7 +91,7 @@ mod win {
     use anyhow::{anyhow, bail, Result};
     use std::ffi::c_void;
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex};
     use windows::core::{Interface, GUID, HRESULT, PCWSTR, PWSTR};
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
@@ -143,6 +143,128 @@ mod win {
         set_device_format: usize,
         period_share_and_property_methods: [usize; 6],
         set_default: unsafe extern "system" fn(*mut c_void, PCWSTR, ERole) -> HRESULT,
+    }
+
+    windows_core::imp::define_interface!(
+        IAudioEndpointVolume,
+        AudioEndpointVolumeVtbl,
+        0x5cdf2c82_841e_4546_9722_0cf74078229a
+    );
+
+    #[repr(C)]
+    pub struct AudioEndpointVolumeVtbl {
+        base: windows_core::IUnknown_Vtbl,
+        register_control_change_notify: usize,
+        unregister_control_change_notify: usize,
+        get_channel_count: usize,
+        set_master_volume_level: usize,
+        set_master_volume_level_scalar:
+            unsafe extern "system" fn(*mut c_void, f32, *const GUID) -> HRESULT,
+        get_master_volume_level: usize,
+        get_master_volume_level_scalar:
+            unsafe extern "system" fn(*mut c_void, *mut f32) -> HRESULT,
+        set_channel_volume_level: usize,
+        set_channel_volume_level_scalar: usize,
+        get_channel_volume_level: usize,
+        get_channel_volume_level_scalar: usize,
+        set_mute: unsafe extern "system" fn(*mut c_void, i32, *const GUID) -> HRESULT,
+        get_mute: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    }
+
+    fn endpoint_set_mute(vol: &IAudioEndpointVolume, muted: bool) -> Result<()> {
+        let hr = unsafe {
+            (Interface::vtable(vol).set_mute)(
+                Interface::as_raw(vol),
+                i32::from(muted),
+                std::ptr::null(),
+            )
+        };
+        hr.ok().map_err(|e| anyhow!("SetMute({muted}) failed: {e}"))
+    }
+
+    fn endpoint_get_mute(vol: &IAudioEndpointVolume) -> Result<bool> {
+        let mut muted: i32 = 0;
+        let hr = unsafe {
+            (Interface::vtable(vol).get_mute)(Interface::as_raw(vol), &mut muted)
+        };
+        hr.ok().map_err(|e| anyhow!("GetMute failed: {e}"))?;
+        Ok(muted != 0)
+    }
+
+    fn endpoint_get_volume_scalar(vol: &IAudioEndpointVolume) -> Result<f32> {
+        let mut level: f32 = 0.0;
+        let hr = unsafe {
+            (Interface::vtable(vol).get_master_volume_level_scalar)(
+                Interface::as_raw(vol),
+                &mut level,
+            )
+        };
+        hr.ok()
+            .map_err(|e| anyhow!("GetMasterVolumeLevelScalar failed: {e}"))?;
+        Ok(level)
+    }
+
+    fn endpoint_set_volume_scalar(vol: &IAudioEndpointVolume, level: f32) -> Result<()> {
+        let hr = unsafe {
+            (Interface::vtable(vol).set_master_volume_level_scalar)(
+                Interface::as_raw(vol),
+                level,
+                std::ptr::null(),
+            )
+        };
+        hr.ok()
+            .map_err(|e| anyhow!("SetMasterVolumeLevelScalar({level}) failed: {e}"))
+    }
+
+    /// Ensures a virtual microphone endpoint is unmuted and has audible volume (>= 0.05).
+    /// Returns `Some(vol)` if we unmuted it so `Drop` can restore the original mute state.
+    fn ensure_endpoint_unmuted_and_audible(
+        dev: &IMMDevice,
+        label: &str,
+    ) -> Option<IAudioEndpointVolume> {
+        let vol = match unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) } {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("[piulink-host] virtual mic {label} IAudioEndpointVolume activate failed: {err}");
+                return None;
+            }
+        };
+        let mut unmuted_by_us = false;
+        match endpoint_get_mute(&vol) {
+            Ok(true) => {
+                if let Err(err) = endpoint_set_mute(&vol, false) {
+                    eprintln!("[piulink-host] virtual mic {label} unmute failed: {err}");
+                } else {
+                    eprintln!("[piulink-host] virtual mic {label} endpoint was muted; unmuted for active session");
+                    unmuted_by_us = true;
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("[piulink-host] virtual mic {label} GetMute failed: {err}");
+            }
+        }
+        match endpoint_get_volume_scalar(&vol) {
+            Ok(level) if level < 0.05 => {
+                if let Err(err) = endpoint_set_volume_scalar(&vol, 1.0) {
+                    eprintln!("[piulink-host] virtual mic {label} volume boost failed: {err}");
+                } else {
+                    eprintln!(
+                        "[piulink-host] virtual mic {label} endpoint volume was {:.2}; raised to 1.00",
+                        level
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!("[piulink-host] virtual mic {label} GetMasterVolumeLevelScalar failed: {err}");
+            }
+        }
+        if unmuted_by_us {
+            Some(vol)
+        } else {
+            None
+        }
     }
 
     struct ComInit(bool);
@@ -361,6 +483,7 @@ mod win {
         recording_device_name: String,
         capture_id: String,
         original_defaults: Vec<(ERole, String)>,
+        unmuted_endpoints: Vec<IAudioEndpointVolume>,
         // Must be dropped LAST so COM interface pointers release before CoUninitialize().
         _com: ComInit,
     }
@@ -371,6 +494,19 @@ mod win {
             let enumerator: IMMDeviceEnumerator =
                 unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
             let matched = find_virtual_mic_endpoints(&enumerator)?;
+            let render_name = device_friendly_name(&matched.render);
+            eprintln!(
+                "[piulink-host] opening virtual microphone pair: render={render_name:?}, capture={:?} (id={})",
+                matched.recording_device_name, matched.capture_id
+            );
+
+            let mut unmuted_endpoints = Vec::new();
+            if let Some(vol) = ensure_endpoint_unmuted_and_audible(&matched.render, "render") {
+                unmuted_endpoints.push(vol);
+            }
+            if let Some(vol) = ensure_endpoint_unmuted_and_audible(&matched.capture, "capture") {
+                unmuted_endpoints.push(vol);
+            }
 
             let audio_client: IAudioClient = unsafe { matched.render.Activate(CLSCTX_ALL, None)? };
             let block_align = CHANNELS * (BITS_PER_SAMPLE / 8);
@@ -401,19 +537,33 @@ mod win {
             unsafe { audio_client.Start()? };
 
             let mut original_defaults = Vec::new();
-            if let Ok(policy) =
-                unsafe { CoCreateInstance::<_, IPolicyConfig>(&POLICY_CONFIG_CLSID, None, CLSCTX_ALL) }
-            {
-                for role in ROLES {
-                    let old_id = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, role) }
-                        .ok()
-                        .and_then(|dev| device_id(&dev).ok());
-                    if old_id.as_deref() != Some(matched.capture_id.as_str()) {
-                        if let Some(prev) = old_id {
-                            original_defaults.push((role, prev));
+            match unsafe {
+                CoCreateInstance::<_, IPolicyConfig>(&POLICY_CONFIG_CLSID, None, CLSCTX_ALL)
+            } {
+                Ok(policy) => {
+                    for role in ROLES {
+                        let old_id = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, role) }
+                            .ok()
+                            .and_then(|dev| device_id(&dev).ok());
+                        if old_id.as_deref() != Some(matched.capture_id.as_str()) {
+                            if let Some(prev) = old_id {
+                                original_defaults.push((role, prev));
+                            }
+                            if let Err(err) =
+                                set_default_capture_endpoint(&policy, &matched.capture_id, role)
+                            {
+                                eprintln!(
+                                    "[piulink-host] set_default_capture_endpoint failed for role {role:?} (target={}): {err}",
+                                    matched.capture_id
+                                );
+                            }
                         }
-                        let _ = set_default_capture_endpoint(&policy, &matched.capture_id, role);
                     }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[piulink-host] IPolicyConfig unavailable; cannot switch default capture endpoint: {err}"
+                    );
                 }
             }
 
@@ -424,6 +574,7 @@ mod win {
                 recording_device_name: matched.recording_device_name,
                 capture_id: matched.capture_id,
                 original_defaults,
+                unmuted_endpoints,
                 _com: com,
             })
         }
@@ -457,6 +608,11 @@ mod win {
             unsafe {
                 let _ = self.audio_client.Stop();
             }
+            for vol in &self.unmuted_endpoints {
+                if let Err(err) = endpoint_set_mute(vol, true) {
+                    eprintln!("[piulink-host] failed to restore virtual mic mute state: {err}");
+                }
+            }
             if self.original_defaults.is_empty() {
                 return;
             }
@@ -477,7 +633,11 @@ mod win {
                         let wide_old = wide_nul(old_id);
                         if let Ok(dev) = unsafe { enumerator.GetDevice(PCWSTR(wide_old.as_ptr())) } {
                             if unsafe { dev.GetState() }.ok() == Some(DEVICE_STATE_ACTIVE) {
-                                let _ = set_default_capture_endpoint(&policy, old_id, *role);
+                                if let Err(err) = set_default_capture_endpoint(&policy, old_id, *role) {
+                                    eprintln!(
+                                        "[piulink-host] failed to restore default capture endpoint for role {role:?}: {err}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -520,37 +680,44 @@ mod win {
     }
 
     fn load_usb_api() -> Option<UsbMicApi> {
-        static CACHE: OnceLock<Option<UsbMicApi>> = OnceLock::new();
-        *CACHE.get_or_init(|| {
-            for candidate in usb_dll_candidates() {
-                if !candidate.is_file() {
-                    continue;
-                }
-                let wide = wide_nul(&candidate.to_string_lossy());
-                let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-                if module.is_null() {
-                    continue;
-                }
-                unsafe {
-                    let probe = GetProcAddress(module, b"piulink_usb_probe\0".as_ptr())?;
-                    let open = GetProcAddress(module, b"piulink_usb_open\0".as_ptr())?;
-                    let alive = GetProcAddress(module, b"piulink_usb_alive\0".as_ptr())?;
-                    let requested =
-                        GetProcAddress(module, b"piulink_usb_pcm_requested\0".as_ptr())?;
-                    let pcm = GetProcAddress(module, b"piulink_usb_pcm\0".as_ptr())?;
-                    let close = GetProcAddress(module, b"piulink_usb_close\0".as_ptr())?;
-                    return Some(UsbMicApi {
-                        probe: std::mem::transmute(probe),
-                        open: std::mem::transmute(open),
-                        alive: std::mem::transmute(alive),
-                        requested: std::mem::transmute(requested),
-                        pcm: std::mem::transmute(pcm),
-                        close: std::mem::transmute(close),
-                    });
-                }
+        static CACHE: Mutex<Option<UsbMicApi>> = Mutex::new(None);
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(api) = *guard {
+            return Some(api);
+        }
+        for candidate in usb_dll_candidates() {
+            if !candidate.is_file() {
+                continue;
             }
-            None
-        })
+            let wide = wide_nul(&candidate.to_string_lossy());
+            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+            if module.is_null() {
+                continue;
+            }
+            unsafe {
+                let (Some(probe), Some(open), Some(alive), Some(requested), Some(pcm), Some(close)) = (
+                    GetProcAddress(module, b"piulink_usb_probe\0".as_ptr()),
+                    GetProcAddress(module, b"piulink_usb_open\0".as_ptr()),
+                    GetProcAddress(module, b"piulink_usb_alive\0".as_ptr()),
+                    GetProcAddress(module, b"piulink_usb_pcm_requested\0".as_ptr()),
+                    GetProcAddress(module, b"piulink_usb_pcm\0".as_ptr()),
+                    GetProcAddress(module, b"piulink_usb_close\0".as_ptr()),
+                ) else {
+                    continue;
+                };
+                let api = UsbMicApi {
+                    probe: std::mem::transmute(probe),
+                    open: std::mem::transmute(open),
+                    alive: std::mem::transmute(alive),
+                    requested: std::mem::transmute(requested),
+                    pcm: std::mem::transmute(pcm),
+                    close: std::mem::transmute(close),
+                };
+                *guard = Some(api);
+                return Some(api);
+            }
+        }
+        None
     }
 
     pub fn usb_microphone_available() -> bool {

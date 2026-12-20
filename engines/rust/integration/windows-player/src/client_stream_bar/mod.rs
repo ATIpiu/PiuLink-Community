@@ -37,8 +37,10 @@ pub use render::{
     pl_client_stream_bar_width, pl_client_stream_drawer_draw,
 };
 pub(crate) use theme::{
-    SEND_CTRL_ALT_DEL, TOGGLE_COMPACT, TOGGLE_HOST_SCREEN_OFF, TOGGLE_LOCK_ON_DISCONNECT,
-    TOGGLE_SYSTEM_KEYS, TOGGLE_VIEW_ONLY,
+    load_custom_shortcuts, BUILTIN_SHORTCUTS, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT,
+    OPEN_FILE_TRANSFER, SEND_CTRL_ALT_DEL, SEND_CUSTOM_SHORTCUT, SEND_SHORTCUT_PRESET,
+    TOGGLE_COMPACT, TOGGLE_HOST_SCREEN_OFF, TOGGLE_LOCK_ON_DISCONNECT, TOGGLE_SYSTEM_KEYS,
+    TOGGLE_VIEW_ONLY,
 };
 #[allow(unused_imports)]
 pub use theme::{

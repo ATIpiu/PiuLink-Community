@@ -21,6 +21,8 @@ pub struct DispatchResult {
     pub external_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_guide: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 impl DispatchResult {
@@ -33,6 +35,7 @@ impl DispatchResult {
             ssh_url: None,
             external_url: None,
             permission_guide: None,
+            data: None,
         }
     }
 
@@ -45,6 +48,7 @@ impl DispatchResult {
             ssh_url: None,
             external_url: None,
             permission_guide: None,
+            data: None,
         }
     }
 }

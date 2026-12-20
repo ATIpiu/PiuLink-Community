@@ -10,6 +10,7 @@ use crate::stream::RecoveryPeer;
 use crate::window::qr_import;
 
 use super::actions::*;
+use super::ai_drawer::*;
 use super::modals_session::*;
 use super::settings_host::*;
 use super::state::*;
@@ -68,7 +69,43 @@ pub(super) fn handle_ui_event(
                         },
                         UiEvent::Prompt(serial, prompt, tx) => {
                             let Some(mut pending) = state.read().pending_for_current_work(serial, prompt, tx) else { return; };
-                            if pending.prompt.kind == "clipboard" {
+                            if pending.prompt.kind == "open_file_transfer" {
+                                if let Some(reply) = pending.reply.take() {
+                                    let _ = reply.send(Answer {
+                                        id: pending.prompt.id,
+                                        decision: "accept",
+                                        password: None,
+                                        sequence: None,
+                                        text: None,
+                                        applied: true,
+                                    });
+                                }
+                                let active_target = {
+                                    let mut s = state.write();
+                                    let target = s
+                                        .live_streams
+                                        .iter()
+                                        .find(|e| e.serial == serial)
+                                        .map(|e| e.dest.target.clone())
+                                        .or_else(|| {
+                                            s.selected_device().map(|d| d.target().to_owned())
+                                        });
+                                    if let Some(ref t) = target {
+                                        if s.devices.iter().any(|d| d.target() == t) {
+                                            s.selected_id = t.clone();
+                                            s.sync_draft_from_selected();
+                                        }
+                                    }
+                                    s.menu_open = false;
+                                    s.navigate_to_modal(ModalKind::Transfer);
+                                    target
+                                };
+                                #[cfg(windows)]
+                                crate::tray::show_main_window(false);
+                                if let Some(target) = active_target {
+                                    spawn_load_remote_roots(state, target);
+                                }
+                            } else if pending.prompt.kind == "clipboard" {
                                 let prompt = &mut pending.prompt;
                                 let incoming = Zeroizing::new(prompt.text.take());
                                 let hwnd = current_hwnd();
@@ -927,6 +964,58 @@ pub(super) fn handle_ui_event(
                                 Err(err) => announce(state, err),
                             }
                         }
+                        UiEvent::RemoteRootsLoaded {
+                            serial,
+                            target,
+                            result,
+                        } => {
+                            let first_root = {
+                                let mut s = state.write();
+                                if s.remote_files_serial != serial {
+                                    return;
+                                }
+                                s.remote_files_loading = false;
+                                match result {
+                                    Ok(roots) => {
+                                        let first = roots.first().map(|r| r.path.clone());
+                                        s.remote_files_target = target.clone();
+                                        s.remote_files_roots = roots;
+                                        s.remote_files_error.clear();
+                                        first
+                                    }
+                                    Err(err) => {
+                                        s.remote_files_roots.clear();
+                                        s.remote_files_listing = None;
+                                        s.remote_files_error = err;
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some(path) = first_root {
+                                spawn_load_remote_dir(state, target, path);
+                            }
+                        }
+                        UiEvent::RemoteDirLoaded {
+                            serial,
+                            target,
+                            result,
+                        } => {
+                            let mut s = state.write();
+                            if s.remote_files_serial != serial {
+                                return;
+                            }
+                            s.remote_files_loading = false;
+                            match result {
+                                Ok(listing) => {
+                                    s.remote_files_target = target;
+                                    s.remote_files_listing = Some(listing);
+                                    s.remote_files_error.clear();
+                                }
+                                Err(err) => {
+                                    s.remote_files_error = err;
+                                }
+                            }
+                        }
                         UiEvent::UpdateChecked(res) => {
                             let mut s = state.write();
                             s.update_busy = false;
@@ -972,6 +1061,95 @@ pub(super) fn handle_ui_event(
                                     s.update_status = err;
                                     s.prepared_update = None;
                                 }
+                            }
+                        }
+                        UiEvent::AiBackendsProbed(report) => {
+                            let mut s = state.write();
+                            s.ai_probing = false;
+                            s.ai_cc_switch_detected = report.cc_switch_detected;
+                            s.ai_backends = report.backends;
+                            if s.ai_selected_backend_id.is_empty()
+                                || !s.ai_backends.iter().any(|b| b.id == s.ai_selected_backend_id)
+                            {
+                                s.ai_selected_backend_id = s
+                                    .ai_backends
+                                    .first()
+                                    .map(|b| b.id.clone())
+                                    .unwrap_or_default();
+                            }
+                        }
+                        UiEvent::AiTurnFinished { serial, result } => {
+                            let mut s = state.write();
+                            if s.ai_serial != serial {
+                                return;
+                            }
+                            s.ai_busy = false;
+                            let id = s.ai_next_msg_id;
+                            s.ai_next_msg_id = s.ai_next_msg_id.saturating_add(1);
+                            match result {
+                                Ok(resp) => {
+                                    s.ai_quick_replies = resp.quick_replies;
+                                    s.ai_messages.push(crate::ai_assist::AssistMessage {
+                                        id,
+                                        role: crate::ai_assist::AssistRole::Assistant,
+                                        text: resp.reply,
+                                        command: resp.command,
+                                        command_state: crate::ai_assist::CommandCardState::Pending,
+                                        needs_human: resp.needs_human,
+                                    });
+                                }
+                                Err(err) => {
+                                    s.ai_messages.push(crate::ai_assist::AssistMessage {
+                                        id,
+                                        role: crate::ai_assist::AssistRole::Assistant,
+                                        text: format!("排障调用失败：{err}"),
+                                        command: None,
+                                        command_state: crate::ai_assist::CommandCardState::Pending,
+                                        needs_human: true,
+                                    });
+                                }
+                            }
+                        }
+                        UiEvent::AiCommandExecuted { msg_id, cmd, result } => {
+                            let should_continue = {
+                                let mut s = state.write();
+                                if let Some(m) = s.ai_messages.iter_mut().find(|m| m.id == msg_id) {
+                                    m.command_state = crate::ai_assist::CommandCardState::Executed;
+                                }
+                                let out_id = s.ai_next_msg_id;
+                                s.ai_next_msg_id = s.ai_next_msg_id.saturating_add(1);
+                                match result {
+                                    Ok(exec) => {
+                                        s.ai_messages.push(crate::ai_assist::AssistMessage {
+                                            id: out_id,
+                                            role: crate::ai_assist::AssistRole::CommandOutput,
+                                            text: format!(
+                                                "$ {cmd}\n[exit={}{}]\n{}",
+                                                exec.exit_code,
+                                                if exec.timed_out { ", timeout" } else { "" },
+                                                exec.sanitized_output
+                                            ),
+                                            command: None,
+                                            command_state: crate::ai_assist::CommandCardState::Executed,
+                                            needs_human: false,
+                                        });
+                                        true
+                                    }
+                                    Err(err) => {
+                                        s.ai_messages.push(crate::ai_assist::AssistMessage {
+                                            id: out_id,
+                                            role: crate::ai_assist::AssistRole::CommandOutput,
+                                            text: format!("$ {cmd}\n[执行错误] {err}"),
+                                            command: None,
+                                            command_state: crate::ai_assist::CommandCardState::Executed,
+                                            needs_human: false,
+                                        });
+                                        false
+                                    }
+                                }
+                            };
+                            if should_continue {
+                                spawn_continue_ai_after_command(state);
                             }
                         }
                     }

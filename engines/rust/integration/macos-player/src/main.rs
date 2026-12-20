@@ -13,8 +13,10 @@ use piulink_macos_player::{
     keymap::{detect_hotkey, mac_keycode_to_moonlight_vk, PlayerHotkey},
     native::{
         poll_gamepads, probe_native_capabilities, NativeWindow, EV_CLOSE, EV_KEY, EV_MOUSE_ABS,
-        EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_SCROLL, EV_TOOLBAR, TOOLBAR_DISCONNECT,
-        TOOLBAR_FULLSCREEN, TOOLBAR_HUD, TOOLBAR_IDR, TOOLBAR_MOUSE_CAPTURE,
+        EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_SCROLL, EV_TOOLBAR, TOOLBAR_CTRL_ALT_DEL,
+        TOOLBAR_DISCONNECT, TOOLBAR_FILE_TRANSFER, TOOLBAR_FULLSCREEN, TOOLBAR_HUD, TOOLBAR_IDR,
+        TOOLBAR_LOCK_ON_DISCONNECT, TOOLBAR_MOUSE_CAPTURE, TOOLBAR_PRIVACY_SCREEN,
+        TOOLBAR_SEND_CHORD,
     },
 };
 use serde::Serialize;
@@ -72,6 +74,32 @@ fn print_help() {
            Ctrl+Alt+Shift+F            Toggle fullscreen\n\
            Ctrl+Alt+Shift+Z            Toggle relative mouse capture"
     );
+}
+
+fn send_vk_chord(vk: u16, mods: i8) {
+    let table: [(i8, u16); 4] = [
+        (0x02, 0x11), // Ctrl
+        (0x01, 0x10), // Shift
+        (0x04, 0x12), // Alt
+        (0x08, 0x5B), // Win
+    ];
+    let mut active: i8 = 0;
+    for &(mask, mvk) in &table {
+        if (mods & mask) != 0 {
+            active |= mask;
+            session::send_keyboard_input((0x8000u16 | mvk) as i16, 0x03, active, 0);
+        }
+    }
+    let key = (0x8000u16 | (vk & 0xFF)) as i16;
+    session::send_keyboard_input(key, 0x03, mods, 0);
+    session::send_keyboard_input(key, 0x04, mods, 0);
+    let mut rem = mods;
+    for &(mask, mvk) in table.iter().rev() {
+        if (mods & mask) != 0 {
+            rem &= !mask;
+            session::send_keyboard_input((0x8000u16 | mvk) as i16, 0x04, rem, 0);
+        }
+    }
 }
 
 fn format_hud_text(
@@ -423,6 +451,25 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             session::request_idr();
                         }
                         TOOLBAR_DISCONNECT => quit = true,
+                        TOOLBAR_PRIVACY_SCREEN => {
+                            let _ = session::send_piulink_control(6, if ev.b != 0 { 1 } else { 0 });
+                        }
+                        TOOLBAR_LOCK_ON_DISCONNECT => {
+                            let _ = session::send_piulink_control(7, if ev.b != 0 { 1 } else { 0 });
+                        }
+                        TOOLBAR_CTRL_ALT_DEL => {
+                            send_vk_chord(0x2E, 0x06);
+                        }
+                        TOOLBAR_SEND_CHORD => {
+                            if ev.b > 0 {
+                                send_vk_chord(ev.b as u16, ev.c as i8);
+                            }
+                        }
+                        TOOLBAR_FILE_TRANSFER => {
+                            let _ = std::process::Command::new("/usr/bin/open")
+                                .arg("piulink://file-transfer")
+                                .spawn();
+                        }
                         _ => {}
                     },
                     _ => {}

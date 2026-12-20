@@ -3,7 +3,7 @@ use piulink_client_engine::platform::AudioSink;
 use serde::Serialize;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -133,6 +133,7 @@ pub struct PulseAudioSink {
     api: PulseSimpleApi,
     handle: *mut c_void,
     frames_played: Arc<AtomicU64>,
+    muted: Arc<AtomicBool>,
     last_latency_flush: Option<Instant>,
 }
 
@@ -143,6 +144,7 @@ impl PulseAudioSink {
         sample_rate: u32,
         channels: u8,
         frames_played: Arc<AtomicU64>,
+        muted: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let api = PulseSimpleApi::load()?;
         let app_name = CString::new("PiuLink").unwrap();
@@ -174,6 +176,7 @@ impl PulseAudioSink {
             api,
             handle,
             frames_played,
+            muted,
             last_latency_flush: None,
         })
     }
@@ -182,6 +185,10 @@ impl PulseAudioSink {
 impl AudioSink for PulseAudioSink {
     fn play_sample(&mut self, pcm: &[i16]) {
         if pcm.is_empty() || self.handle.is_null() {
+            return;
+        }
+        if self.muted.load(Ordering::Acquire) {
+            self.frames_played.fetch_add(1, Ordering::Relaxed);
             return;
         }
         if let (Some(get_latency), Some(flush_fn)) =

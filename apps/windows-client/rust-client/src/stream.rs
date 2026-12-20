@@ -11,7 +11,7 @@ mod tests;
 
 use crate::{
     commands::{Answer, Application, Display, Prompt, Reply, StreamSettings},
-    native_session::{stream_advertisement_cancellable, PairedHost},
+    native_session::{stream_advertisement_cancellable_staged, PairedHost},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -189,6 +189,23 @@ struct PromptBridge<'a> {
 }
 
 impl PromptBridge<'_> {
+    fn notify(&self, kind: &str, host: &str) {
+        let id = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let (response, _inbox) = mpsc::channel();
+        (self.send)(
+            Prompt {
+                id,
+                kind: kind.into(),
+                host: host.into(),
+                fingerprint: String::new(),
+                status: String::new(),
+                sequence: None,
+                text: None,
+            },
+            response,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn ask(
         &self,
@@ -294,8 +311,17 @@ fn run_stream(
     let label = request.label.unwrap_or(&address);
     let announcement = match request.paired_route {
         Some(peer) => peer.advertisement(),
-        None => match stream_advertisement_cancellable(&address, Some(cancel))
-            .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.host", format!("host: {err}")))
+        None => match stream_advertisement_cancellable_staged(&address, Some(cancel))
+            .inspect_err(|(stage, err)| {
+                log_session_failure(
+                    cancel,
+                    &session_id,
+                    started,
+                    "connect.host",
+                    format!("stage={stage} host: {err}"),
+                )
+            })
+            .map_err(|(_, err)| err)
         {
             Ok(announcement) => announcement,
             Err(error) if request.report_route_failure => {
@@ -439,7 +465,15 @@ fn run_stream(
     drop(permit);
     let lease = prepared
         .map_err(PrepareError::message)
-        .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.control", format!("lease_prepare: {err}")))?;
+        .inspect_err(|err| {
+            log_session_failure(
+                cancel,
+                &session_id,
+                started,
+                "connect.control",
+                format!("stage=lease_prepare lease_prepare: {err}"),
+            )
+        })?;
     if let Some(control) = request.reconfigure {
         control.publish_displays(inventory.to_command_displays());
     }
@@ -508,7 +542,8 @@ fn playback(
     cancelled(cancel)?;
     (request.on_progress)("正在等待远端画面…");
     let mut session = player.launch(&parameters, &pipe, live, request.auto_reconnect)?;
-    let foundation = lease.id.is_empty().then(|| microphone::foundation::Session::new(parameters.ri_key, parameters.ri_key_id as u32));
+    let foundation = (lease.id.is_empty() && lease.port == 0)
+        .then(|| microphone::foundation::Session::new(parameters.ri_key, parameters.ri_key_id as u32));
     drop(parameters);
     let startup = session
         .startup(&mut pipe, cancel, request.on_progress)
@@ -540,6 +575,7 @@ fn playback(
                 settings,
                 profile_id,
                 foundation.as_ref(),
+                prompts,
                 stop,
             )
         });
@@ -600,6 +636,7 @@ fn playback(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn control(
     mut pipe: EnginePipe,
     lease: &Lease<'_>,
@@ -607,6 +644,7 @@ fn control(
     settings: &StreamSettings,
     profile_id: Option<Uuid>,
     foundation: Option<&microphone::foundation::Session>,
+    prompts: &PromptBridge<'_>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     pipe.send(
@@ -626,19 +664,21 @@ fn control(
             let stop = &stop_probing;
             scope.spawn(move || microphone::demand::poll(lease, demand_events, confirmed, stop));
         }
+        let companion_mic_available = lease.port != 0;
         let start_microphone = |automatic: bool, port: Option<u16>| {
             let stop = Arc::new(AtomicBool::new(false));
             let stop_capture = Arc::clone(&stop);
             let events = events.clone();
+            let foundation_arg = (!companion_mic_available).then_some(foundation).flatten().zip(port);
             scope.spawn(move || {
                 let result = microphone::run(
                     lease,
                     &stop_capture,
                     automatic.then_some(confirmed),
-                    foundation.zip(port),
+                    foundation_arg,
                     &settings.extras.microphone_backend,
                     |device| {
-                        let detail = if foundation.is_some() {
+                        let detail = if foundation_arg.is_some() {
                             "正在发送麦克风音频（Sunshine 未提供接收回执）".into()
                         } else if device.is_empty() {
                             "麦克风正在共享".into()
@@ -678,7 +718,7 @@ fn control(
                         if state == "failed" {
                             send_microphone_status(&mut pipe, state, &detail, cancel)?;
                         }
-                        if !lease.id.is_empty()
+                        if companion_mic_available
                             || (foundation.is_some() && port.is_some_and(|port| port != 0))
                         {
                             send_microphone_status(&mut pipe, "starting", "正在开启麦克风", cancel)?;
@@ -734,11 +774,11 @@ fn control(
                         Some(true) if active.is_some() => {
                             pending_enable = None;
                         }
-                        Some(true) if !lease.id.is_empty() || (foundation.is_some() && message.microphone_port.is_some_and(|port| port != 0)) => {
+                        Some(true) if companion_mic_available || (foundation.is_some() && message.microphone_port.is_some_and(|port| port != 0)) => {
                             pending_enable = None;
                             active = Some(start_microphone(false, message.microphone_port));
                         }
-                        Some(true) if lease.id.is_empty() => {
+                        Some(true) => {
                             pending_enable = None;
                             send_microphone_status(
                                 &mut pipe,
@@ -757,6 +797,9 @@ fn control(
                             }
                         }
                         _ => {}
+                    }
+                    if message.open_file_transfer {
+                        prompts.notify("open_file_transfer", lease.host.host_id());
                     }
                     if let Some(coordinator) = &mut coordinator {
                         coordinator.handle(
@@ -804,6 +847,8 @@ struct Telemetry {
     display_menu_supported: bool,
     microphone_requested: Option<bool>,
     microphone_port: Option<u16>,
+    #[serde(default)]
+    open_file_transfer: bool,
 }
 
 fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
