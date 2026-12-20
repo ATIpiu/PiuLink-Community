@@ -535,7 +535,6 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
     let auth_devices = s.auth_devices.clone();
     let auth_loading = s.auth_devices_loading;
     let auth_err = s.auth_devices_error.clone();
-    let static_low_hz = s.host_static_low_hz;
     let encoder_mode = s.host_encoder_mode.clone();
     let draft_display = s.draft_display.clone().unwrap_or_else(|| "DISPLAY1".to_string());
     let displays = s.displays_for_selected().to_vec();
@@ -587,10 +586,10 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                             r#type: "checkbox",
                             "data-act": "bento-vdd-isolation",
                             "aria-label": "超级屏隔离",
-                            checked: host.vdd_enabled,
+                            checked: host.exclusive_display,
                             onchange: move |e| {
                                 let on = e.checked();
-                                state.write().local_host.vdd_enabled = on;
+                                state.write().local_host.exclusive_display = on;
                                 spawn_host_pref(state, "exclusiveDisplay", on, "已更新超级屏隔离策略");
                             },
                         }
@@ -603,10 +602,10 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                             r#type: "checkbox",
                             "data-act": "bento-static-10hz",
                             "aria-label": "静态 10Hz 降载",
-                            checked: static_low_hz,
+                            checked: host.static_low_hz,
                             onchange: move |e| {
                                 let on = e.checked();
-                                state.write().host_static_low_hz = on;
+                                state.write().local_host.static_low_hz = on;
                                 spawn_host_pref(state, "staticLowHz", on, "已更新静态 10Hz 降载策略");
                             },
                         }

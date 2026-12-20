@@ -108,9 +108,11 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                             class: "p-switch",
                             r#type: "checkbox",
                             disabled: busy || !host.ready,
-                            checked: host.vdd_enabled,
+                            checked: host.exclusive_display,
                             onchange: move |e| {
-                                spawn_host_pref(state, "exclusiveDisplay", e.checked(), "已更新独占虚拟屏策略");
+                                let on = e.checked();
+                                state.write().local_host.exclusive_display = on;
+                                spawn_host_pref(state, "exclusiveDisplay", on, "已更新独占虚拟屏策略");
                             },
                         }
                     }
@@ -123,9 +125,11 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                             class: "p-switch",
                             r#type: "checkbox",
                             disabled: busy || !host.ready,
-                            checked: host.recover_windows,
+                            checked: host.smart_display,
                             onchange: move |e| {
-                                spawn_host_pref(state, "smartDisplay", e.checked(), "已更新智能显示切换策略");
+                                let on = e.checked();
+                                state.write().local_host.smart_display = on;
+                                spawn_host_pref(state, "smartDisplay", on, "已更新智能显示切换策略");
                             },
                         }
                     }
