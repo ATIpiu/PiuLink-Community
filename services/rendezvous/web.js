@@ -230,5 +230,5 @@
   el("disconnect").onclick=()=>end("你已断开连接。");window.addEventListener("pagehide",()=>end("已断开。"));
   if (!match || !window.isSecureContext || !window.RTCPeerConnection || !window.crypto?.subtle) {
     el("connect").disabled=true;status(match?"请使用支持 WebRTC 的现代 HTTPS 浏览器。":"请打开 Host 生成的完整网页访问链接。");
-  } else el("connect").onclick=()=>connect().catch(e=>end(e.message));
+  } else el("connect").onclick=()=>connect().catch(e=>end(e?.message || "连接失败，请重试。"));
 })();

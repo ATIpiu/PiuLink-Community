@@ -4,6 +4,7 @@ use crate::access_authority::DeviceAccessAuthority;
 use crate::tls_identity::{compute_cert_sha256_upper, HostTlsIdentity};
 use anyhow::{bail, Result};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -251,11 +252,39 @@ fn move_unique(old: &Path, new: &Path) -> io::Result<()> {
     fs::remove_file(old)
 }
 
+fn files_have_same_content(a: &Path, b: &Path) -> bool {
+    let (Ok(meta_a), Ok(meta_b)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    if !meta_a.is_file() || !meta_b.is_file() || meta_a.len() != meta_b.len() {
+        return false;
+    }
+    fn file_sha256(path: &Path) -> Option<[u8; 32]> {
+        let mut f = fs::File::open(path).ok()?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = f.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Some(hasher.finalize().into())
+    }
+    matches!((file_sha256(a), file_sha256(b)), (Some(ha), Some(hb)) if ha == hb)
+}
+
 fn commit_unique_file(temp_path: &Path, inbox_dir: &Path, file_name: &str) -> Result<PathBuf> {
     let candidate = inbox_dir.join(file_name);
     match move_unique(temp_path, &candidate) {
         Ok(()) => return Ok(candidate),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if files_have_same_content(temp_path, &candidate) {
+                let _ = fs::remove_file(temp_path);
+                return Ok(candidate);
+            }
+        }
         Err(err) => return Err(err.into()),
     }
     let stem = Path::new(file_name)

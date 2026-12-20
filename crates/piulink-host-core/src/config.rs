@@ -182,7 +182,23 @@ impl HostConfig {
         let Ok(bytes) = fs::read(&path) else {
             return HostPreferences::default();
         };
-        let mut prefs: HostPreferences = serde_json::from_slice(&bytes).unwrap_or_default();
+        let mut prefs: HostPreferences = match serde_json::from_slice(&bytes) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let backup = path.with_extension(format!("corrupt.{ts}.bak"));
+                let _ = fs::copy(&path, &backup);
+                eprintln!(
+                    "Host preferences JSON at {} is corrupted ({err}); backed up to {} and loaded defaults.",
+                    path.display(),
+                    backup.display()
+                );
+                HostPreferences::default()
+            }
+        };
         if prefs.file_inbox.trim().is_empty() {
             prefs.file_inbox = default_file_inbox();
         }

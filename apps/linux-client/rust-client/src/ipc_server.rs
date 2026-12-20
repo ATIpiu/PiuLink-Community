@@ -446,11 +446,17 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
             let server = tunnel.service_base.clone();
             let host_id = tunnel.host_id.clone();
             let alive = tunnel.session.alive();
+            let tunnel_key = body["uuid"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&host_id)
+                .to_ascii_lowercase();
             if let Ok(mut tunnels) = state.active_p2p_tunnels.lock() {
                 // Keep the opened TunnelSession alive after the HTTP handler returns;
                 // prune any dead tunnels and replace any prior tunnel for the same host.
                 tunnels.retain(|_, handle| handle.session.alive());
-                tunnels.insert(host_id.to_ascii_lowercase(), tunnel);
+                tunnels.insert(tunnel_key, tunnel);
             }
             Ok(json!({
                 "server": server,
@@ -462,15 +468,30 @@ fn dispatch_api(_method: &str, path: &str, body: &Value, state: &ServerState) ->
         }
         "hosts/remove" => {
             let uuid = body["uuid"].as_str().unwrap_or("");
-            if let Ok(mut tunnels) = state.active_p2p_tunnels.lock() {
-                tunnels.remove(&uuid.to_ascii_lowercase());
-            }
+            let uuid_lower = uuid.to_ascii_lowercase();
             let mut reg = load_registry(&state.paths)?;
-            let removed = reg.remove(uuid).is_some();
-            if removed {
+            let removed_entry = reg.remove(uuid);
+            if removed_entry.is_some() {
                 save_registry(&state.paths, &reg)?;
             }
-            Ok(json!({ "uuid": uuid, "removed": removed }))
+            if let Ok(mut tunnels) = state.active_p2p_tunnels.lock() {
+                tunnels.remove(&uuid_lower);
+                if let Some(entry) = removed_entry.as_ref() {
+                    let addrs: Vec<&str> = [
+                        entry.manual_address.as_deref(),
+                        entry.remote_address.as_deref(),
+                        entry.local_address.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    tunnels.retain(|_, handle| {
+                        let local = handle.local_address.to_string();
+                        !addrs.iter().any(|a| a.eq_ignore_ascii_case(&local))
+                    });
+                }
+            }
+            Ok(json!({ "uuid": uuid, "removed": removed_entry.is_some() }))
         }
         "hosts/authorize" => {
             let uuid = body["uuid"].as_str().unwrap_or("");

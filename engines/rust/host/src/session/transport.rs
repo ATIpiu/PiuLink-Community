@@ -275,13 +275,18 @@ impl Transport {
                     return Ok(());
                 }
                 termination.start_media();
+            }
+            socket.write_all(&record)?;
+            socket.flush()?;
+            if play {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 self.control.activate()?;
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
             }
-            socket.write_all(&record)?;
-            socket.flush()?;
             if persist {
                 continue;
             }

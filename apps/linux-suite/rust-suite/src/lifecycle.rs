@@ -213,14 +213,26 @@ pub fn install_user(opts: &InstallUserOptions) -> Result<InstallUserResult, Stri
         }
         let dst = dest_bin_dir.join(bin);
         if !opts.dry_run {
-            fs::copy(&src, &dst).map_err(|e| {
+            let tmp = dst.with_extension(format!("tmp.{}", std::process::id()));
+            fs::copy(&src, &tmp).map_err(|e| {
                 format!(
                     "failed to copy '{}' to '{}': {e}",
                     src.display(),
-                    dst.display()
+                    tmp.display()
                 )
             })?;
-            set_mode(&dst, 0o755)?;
+            if let Err(e) = set_mode(&tmp, 0o755) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            if let Err(e) = fs::rename(&tmp, &dst) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!(
+                    "failed to atomically replace '{}' from '{}': {e}",
+                    dst.display(),
+                    tmp.display()
+                ));
+            }
         }
         installed_binaries.push(dst.display().to_string());
     }

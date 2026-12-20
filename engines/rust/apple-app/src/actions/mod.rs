@@ -152,7 +152,7 @@ impl AppleAppController {
                             Ok(auth) => {
                                 let msg = match auth.status.as_str() {
                                     "Declined" => "对方主机拒绝了本次连接请求。",
-                                    "ApprovalTimeout" => "主机确认超时，请输入连接密码或重试。",
+                                    "ApprovalTimeout" | "ApprovalTimedOut" => "主机确认超时，请输入连接密码或重试。",
                                     _ => "等待主机确认已结束，请输入连接密码。",
                                 };
                                 if let Some(ref mut p) = self.state.prompt {

@@ -493,11 +493,13 @@ fn run() -> Result<()> {
     let invite_bridge = PreloginInviteBridge::new(config.root_dir.join("prelogin-invite.json"));
     {
         let auth = shared_authority.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = invite_bridge.publish(
+        if let Err(err) = invite_bridge.publish(
             &auth.host_id().to_string(),
             &host_fingerprint,
             auth.invite_link(),
-        );
+        ) {
+            eprintln!("Failed to publish prelogin invite bridge: {err}");
+        }
     }
 
     let ft_port = if args.pipe_name.is_some() {

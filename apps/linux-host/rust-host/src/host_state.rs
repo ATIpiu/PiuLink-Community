@@ -592,10 +592,22 @@ impl HostStateStore {
                     parsed
                 }
                 None => {
-                    eprintln!(
-                        "Ignoring corrupted Linux host state JSON at {}; recovering defaults.",
-                        file_path.display()
-                    );
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let backup_path = file_path.with_extension(format!("corrupt.{ts}.bak"));
+                    match fs::copy(&file_path, &backup_path) {
+                        Ok(_) => eprintln!(
+                            "Corrupted Linux host state JSON at {} backed up to {}; recovering defaults.",
+                            file_path.display(),
+                            backup_path.display()
+                        ),
+                        Err(err) => eprintln!(
+                            "Ignoring corrupted Linux host state JSON at {} (backup failed: {err}); recovering defaults.",
+                            file_path.display()
+                        ),
+                    }
                     needs_save = true;
                     HostStateData::new_random()
                 }

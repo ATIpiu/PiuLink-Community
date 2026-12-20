@@ -77,9 +77,9 @@ pub(super) fn drain_control_commands<C: ControlCommandSink>(
             break;
         };
         cmd_rx.pending.fetch_sub(1, Ordering::Relaxed);
-        let send_res = match cmd {
+        let send_res = match &cmd {
             SessionCommand::Utf8Text(text) => {
-                *sending_text = Some((text, 0));
+                *sending_text = Some((text.clone(), 0));
                 Ok(())
             }
             SessionCommand::Input {
@@ -88,15 +88,15 @@ pub(super) fn drain_control_commands<C: ControlCommandSink>(
                 reliable,
             } => {
                 flushed = true;
-                control.send_input(&bytes, channel, reliable)
+                control.send_input(bytes, *channel, *reliable)
             }
             SessionCommand::PiuLink { op, value } => {
                 flushed = true;
-                let res = control.send_piulink_control(op, value);
+                let res = control.send_piulink_control(*op, *value);
                 if res.is_ok() {
-                    if op == 1 {
+                    if *op == 1 {
                         *manual_op1_seen = true;
-                    } else if op == 2 && value != 2 {
+                    } else if *op == 2 && *value != 2 {
                         *manual_op2_inflight = manual_op2_inflight.saturating_add(1);
                     }
                 }
@@ -112,6 +112,9 @@ pub(super) fn drain_control_commands<C: ControlCommandSink>(
                 send_fatal = true;
                 break;
             }
+            *pending_cmd = Some(cmd);
+            cmd_rx.pending.fetch_add(1, Ordering::Relaxed);
+            break;
         }
     }
     (flushed, send_fatal)

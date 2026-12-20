@@ -495,6 +495,15 @@ pub async fn establish_direct_p2p(
 
     let all_loopback = peer_candidates.iter().all(|a| a.ip().is_loopback());
     let all_v6 = peer_candidates.iter().all(|a| a.is_ipv6());
+    let has_v4 = peer_candidates.iter().any(|a| a.is_ipv4());
+    let has_v6 = peer_candidates.iter().any(|a| a.is_ipv6());
+    let peer_candidates: Vec<SocketAddr> = if has_v4 && has_v6 {
+        // Single-family UDP socket cannot send to both families unless dual-stack is enabled;
+        // keep IPv4 candidates when binding V4 so send_to never silently fails on IPv6 targets.
+        peer_candidates.into_iter().filter(|a| a.is_ipv4()).collect()
+    } else {
+        peer_candidates
+    };
     let bind_ip = match (all_v6, all_loopback) {
         (false, true) => IpAddr::V4(Ipv4Addr::LOCALHOST),
         (false, false) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -568,7 +577,7 @@ pub async fn establish_direct_p2p(
                     .lock()
                     .ok()
                     .and_then(|m| m.get(&(src, pkt.seq)).map(|t| t.elapsed()))
-                    .unwrap_or(Duration::from_millis(1));
+                    .unwrap_or(Duration::from_secs(60));
                 if let Ok(mut tm) = rx_targets.lock() {
                     tm.record_reply(src, pkt.seq, rtt, is_ack44);
                     if let Some(best) = tm.best_target() {
@@ -577,7 +586,7 @@ pub async fn establish_direct_p2p(
                         }
                     }
                 }
-                rx_notify.notify_waiters();
+                rx_notify.notify_one();
             }
         }
     });

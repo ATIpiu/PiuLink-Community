@@ -314,16 +314,21 @@ impl Capture {
         let vendor = crate::codec::hardware_frames(
             m.encoder, m.codec, m.main10, m.chroma444, m.encoder_options,
         );
+        let has_native = sources
+            .iter()
+            .any(|s| matches!(s, DesktopSource::Native { .. }));
         for (source_idx, &capture_source) in sources.iter().enumerate() {
             // A live display change must preserve the client's confirmed encoder mode,
-            // except when falling back to GDI on a protected/secure desktop.
+            // except when falling back to GDI on a protected/secure desktop or when no
+            // Native source is available for the active encoder/chroma combination.
             if m.adaptive
+                && has_native
                 && !matches!(capture_source, DesktopSource::Native { .. })
                 && !(secure_desktop && matches!(capture_source, DesktopSource::Gdi { .. }))
             {
                 continue;
             }
-            let spawn_mode = if matches!(capture_source, DesktopSource::Gdi { .. }) && m.adaptive {
+            let spawn_mode = if !matches!(capture_source, DesktopSource::Native { .. }) && m.adaptive {
                 let mut non_adaptive = m;
                 non_adaptive.adaptive = false;
                 non_adaptive

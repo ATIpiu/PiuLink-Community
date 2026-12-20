@@ -694,7 +694,17 @@ fn stop_host_and_service() -> bool {
     if let Ok(exe) = std::env::current_exe() {
         let stop = AtomicBool::new(false);
         if crate::settings::run_local_host_action(&exe, "stop", None, &stop).is_ok() {
-            stopped = true;
+            for _ in 0..20 {
+                match query_rust_stream_service() {
+                    ServiceQueryState::NotInstalled | ServiceQueryState::Stopped => {
+                        stopped = true;
+                        break;
+                    }
+                    ServiceQueryState::RunningOrOther | ServiceQueryState::Unknown => {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                }
+            }
         }
     }
     let _ = Command::new("taskkill")

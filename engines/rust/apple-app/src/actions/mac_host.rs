@@ -289,14 +289,24 @@ impl AppleAppController {
             }
             "host-paired-toggle" => {
                 let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
-                let mut _next_enabled = true;
-                if let Some(d) = self.state.host_settings.authorized_devices.iter_mut().find(|d| d.id == id) {
-                    _next_enabled = payload.get("enabled").and_then(Value::as_bool).unwrap_or(!d.enabled);
-                    d.enabled = _next_enabled;
-                }
+                let next_enabled = self
+                    .state
+                    .host_settings
+                    .authorized_devices
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| payload.get("enabled").and_then(Value::as_bool).unwrap_or(!d.enabled))
+                    .unwrap_or_else(|| payload.get("enabled").and_then(Value::as_bool).unwrap_or(true));
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
-                    let _ = rt.set_device_enabled(id, _next_enabled);
+                    if let Err(err) = rt.set_device_enabled(id, next_enabled) {
+                        let msg = format!("切换设备启用状态失败：{err}");
+                        self.state.form_error = Some(msg.clone());
+                        return Some(DispatchResult::err(action, msg));
+                    }
+                }
+                if let Some(d) = self.state.host_settings.authorized_devices.iter_mut().find(|d| d.id == id) {
+                    d.enabled = next_enabled;
                 }
                 DispatchResult::ok(action, "已切换设备启用状态。")
             }
@@ -304,7 +314,11 @@ impl AppleAppController {
                 let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
-                    let _ = rt.unpair_device(id);
+                    if let Err(err) = rt.unpair_device(id) {
+                        let msg = format!("移除已配对设备失败：{err}");
+                        self.state.form_error = Some(msg.clone());
+                        return Some(DispatchResult::err(action, msg));
+                    }
                 }
                 self.state.host_settings.authorized_devices.retain(|d| d.id != id);
                 DispatchResult::ok(action, "已移除已配对设备。")
@@ -312,7 +326,11 @@ impl AppleAppController {
             "host-paired-revoke-all" => {
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
-                    let _ = rt.unpair_all_devices();
+                    if let Err(err) = rt.unpair_all_devices() {
+                        let msg = format!("清空已配对设备失败：{err}");
+                        self.state.form_error = Some(msg.clone());
+                        return Some(DispatchResult::err(action, msg));
+                    }
                 }
                 self.state.host_settings.authorized_devices.clear();
                 DispatchResult::ok(action, "已清空所有已配对设备。")

@@ -7,7 +7,7 @@ use super::transport::{
 };
 use super::{
     AUTHORIZATION_TIMEOUT, DESKTOP_PORT, GAMESTREAM_PORT, HANDSHAKE_TIMEOUT, STANDARD_PORT,
-    TRANSFER_IDLE, TRANSFER_MODE,
+    TRANSFER_IDLE, TRANSFER_LIMIT, TRANSFER_MODE,
 };
 use crate::native_session::PairedHost;
 use rustls::StreamOwned;
@@ -222,7 +222,7 @@ impl FileSession {
             let socket = tls.sock.into_inner();
             configure_socket(&socket)
                 .map_err(|error| format_batch_error(&confirmed, total, name, error.to_string()))?;
-            let timing = TransferTiming::new(cancelled, TRANSFER_IDLE, None);
+            let timing = TransferTiming::new(cancelled, TRANSFER_IDLE, Some(TRANSFER_LIMIT));
             let tls = StreamOwned::new(tls.conn, timing.wrap(socket));
             match send_file_detailed(
                 tls,

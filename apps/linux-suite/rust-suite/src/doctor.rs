@@ -277,7 +277,7 @@ pub fn collect_doctor_report(opts: &DoctorOptions, suite_version: &str) -> Docto
         wayland_ready: (wayland_display.is_some() || wayland_lib.is_some())
             && x11_display.is_some()
             && x11_lib.is_some(),
-        x11_ready: x11_display.is_some() || x11_lib.is_some(),
+        x11_ready: x11_display.is_some() && x11_lib.is_some(),
         wayland_display,
         x11_display,
         xauthority,

@@ -225,7 +225,11 @@ impl AppleAppController {
                     .unwrap_or(!self.state.host_settings.session_guardian);
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
-                    let _ = rt.set_session_guardian(next);
+                    if let Err(err) = rt.set_session_guardian(next) {
+                        let msg = format!("切换会话守护失败：{err}");
+                        self.state.form_error = Some(msg.clone());
+                        return DispatchResult::err(cmd, msg);
+                    }
                 }
                 self.state.host_settings.session_guardian = next;
                 DispatchResult::ok(cmd, "已切换会话守护。")
@@ -246,18 +250,32 @@ impl AppleAppController {
                     return DispatchResult::err(cmd, "缺少设备标识。");
                 }
                 let clean = Self::strip_device_prefix(raw);
-                let mut _next_enabled = true;
+                let next_enabled = self
+                    .state
+                    .host_settings
+                    .authorized_devices
+                    .iter()
+                    .find(|d| {
+                        (!d.id.is_empty() && d.id == clean)
+                            || (!d.paired_id.is_empty() && d.paired_id == clean)
+                            || (!d.key.is_empty() && d.key == raw)
+                    })
+                    .map(|d| payload.get("flag").and_then(Value::as_bool).unwrap_or(!d.enabled))
+                    .unwrap_or_else(|| payload.get("flag").and_then(Value::as_bool).unwrap_or(true));
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    if let Err(err) = rt.set_device_enabled(clean, next_enabled) {
+                        let msg = format!("切换设备状态失败：{err}");
+                        self.state.form_error = Some(msg.clone());
+                        return DispatchResult::err(cmd, msg);
+                    }
+                }
                 if let Some(d) = self.state.host_settings.authorized_devices.iter_mut().find(|d| {
                     (!d.id.is_empty() && d.id == clean)
                         || (!d.paired_id.is_empty() && d.paired_id == clean)
                         || (!d.key.is_empty() && d.key == raw)
                 }) {
-                    _next_enabled = payload.get("flag").and_then(Value::as_bool).unwrap_or(!d.enabled);
-                    d.enabled = _next_enabled;
-                }
-                #[cfg(target_os = "macos")]
-                if let Some(ref rt) = self.mac_rt {
-                    let _ = rt.set_device_enabled(clean, _next_enabled);
+                    d.enabled = next_enabled;
                 }
                 DispatchResult::ok(cmd, "已切换设备状态。")
             }
@@ -274,7 +292,11 @@ impl AppleAppController {
                 let clean = Self::strip_device_prefix(raw);
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
-                    let _ = rt.unpair_device(clean);
+                    if let Err(err) = rt.unpair_device(clean) {
+                        let msg = format!("移除设备失败：{err}");
+                        self.state.form_error = Some(msg.clone());
+                        return DispatchResult::err(cmd, msg);
+                    }
                 }
                 self.state.host_settings.authorized_devices.retain(|d| {
                     !((!d.id.is_empty() && d.id == clean)

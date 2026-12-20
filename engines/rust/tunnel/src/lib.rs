@@ -898,8 +898,8 @@ async fn read_ice(
             if raw_in.try_send(payload).is_err() {
                 overflow.fetch_add(1, Ordering::Relaxed);
             }
-        } else {
-            let _ = quic_in.try_send(payload);
+        } else if quic_in.try_send(payload).is_err() {
+            overflow.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

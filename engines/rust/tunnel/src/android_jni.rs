@@ -127,7 +127,7 @@ pub extern "system" fn pl_android_tunnel_start_cancellable<'local>(
         throw_io(&mut env, "invalid PiuLink tunnel configuration");
         return 0;
     };
-    let ephemeral = input.role == Role::Source;
+    let ephemeral = input.role == Role::Source && input.tcp_ports.is_empty();
     let cfg = Config::from_input(input, ephemeral, 0);
     let cancel = clone_cancel_token(cancel_handle);
     match TunnelSession::start(cfg, cancel.as_deref()) {
@@ -178,7 +178,7 @@ pub extern "system" fn pl_android_tunnel_start_on_network_cancellable<'local>(
         throw_io(&mut env, "invalid PiuLink tunnel configuration");
         return 0;
     };
-    let ephemeral = input.role == Role::Source;
+    let ephemeral = input.role == Role::Source && input.tcp_ports.is_empty();
     let cfg = Config::from_input(input, ephemeral, 0);
     let handle_u64 = network_handle as u64;
     let binder: Arc<crate::SocketBinder> =

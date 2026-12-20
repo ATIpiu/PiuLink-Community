@@ -119,7 +119,7 @@ func servePublicStatusProxy() error {
 	server := &http.Server{
 		Addr: "127.0.0.1:5087", Handler: publicStatusProxy(upstream, time.Now),
 		ReadTimeout: 4 * time.Second, ReadHeaderTimeout: 3 * time.Second,
-		WriteTimeout: 8 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 4096,
+		WriteTimeout: 35 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 4096,
 	}
 	return server.ListenAndServe()
 }
