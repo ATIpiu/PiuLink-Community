@@ -12,7 +12,8 @@ use crate::display_topology::{
     enter_super_screen_with_preexisting, finalize_physical_return,
     has_available_mttvdd_target, has_available_virtual_target, prepare_physical_return,
     resize_display_mode, should_teardown_virtual_on_super_screen_exit,
-    snapshot_physical_recovery_if_missing, MANAGED_VIRTUAL_DISPLAY_ID,
+    snapshot_physical_recovery_if_missing_checked,
+    PhysicalRecoverySnapshotOutcome, MANAGED_VIRTUAL_DISPLAY_ID,
 };
 use crate::virtual_devices::{create_vdd_output, inspect_vdd, set_vdd_enabled, set_vdd_monitor_count};
 use serde::Deserialize;
@@ -256,7 +257,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 };
                 let before = (target.width, target.height, target.refresh_rate);
                 if !target.is_virtual {
-                    snapshot_physical_recovery_if_missing(ctx.recovery.as_ref());
+                    let _ = snapshot_physical_recovery_if_missing_checked(ctx.recovery.as_ref());
                 }
                 let prev_video = peer_fp.and_then(|fp| {
                     crate::stream_admin::live_video_mode(host_fp, &cmd.session_id, fp, None)
@@ -354,7 +355,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 }
             }
             "extend-virtual" => {
-                snapshot_physical_recovery_if_missing(ctx.recovery.as_ref());
+                let _ = snapshot_physical_recovery_if_missing_checked(ctx.recovery.as_ref());
                 let vdd = inspect_vdd(None);
                 let _ = crate::virtual_devices::ensure_vdd_curated_settings();
                 let via_admin = peer_fp.is_some_and(|fp| {
@@ -401,6 +402,42 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 *ctx.virtual_extension_active
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = true;
+
+                // Extending a virtual display MUST keep physical displays active.
+                // If we entered from Super Screen / exclusive mode (or no physical display
+                // is currently active), wake/restore the physical displays while keeping
+                // the virtual display enabled.
+                let was_exclusive = *ctx
+                    .exclusive_display
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let pending_before_extend =
+                    ctx.recovery.as_ref().and_then(|r| r.load_pending());
+                let had_super_pending = pending_before_extend
+                    .as_ref()
+                    .is_some_and(|p| p.super_screen_active);
+                let has_active_physical_now = ctx.current_displays().iter().any(|d| !d.is_virtual);
+                if was_exclusive || had_super_pending || !has_active_physical_now {
+                    let _ = prepare_physical_return(
+                        None,
+                        None,
+                        None,
+                        None,
+                        ctx.recovery.as_ref(),
+                    );
+                    *ctx.exclusive_display
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = false;
+                    *ctx.super_screen_virtual_preexisting
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = false;
+                    finalize_physical_return(
+                        host_fp,
+                        false,
+                        pending_before_extend.as_ref(),
+                        ctx.recovery.as_ref(),
+                    );
+                }
             }
             "close-virtual-extension" => {
                 let pending_before_close =
@@ -982,7 +1019,23 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 };
                 // Snapshot all active physical displays before turning off other physical
                 // monitors so disconnecting the stream automatically restores them.
-                let created_snapshot = snapshot_physical_recovery_if_missing(ctx.recovery.as_ref());
+                let created_snapshot = match snapshot_physical_recovery_if_missing_checked(
+                    ctx.recovery.as_ref(),
+                ) {
+                    PhysicalRecoverySnapshotOutcome::Created => true,
+                    PhysicalRecoverySnapshotOutcome::Existing
+                    | PhysicalRecoverySnapshotOutcome::NotApplicable => false,
+                    PhysicalRecoverySnapshotOutcome::Failed(detail) => {
+                        return write_json_response(
+                            reader.into_inner(),
+                            503,
+                            &serde_json::json!({
+                                "error": "recovery_snapshot_failed",
+                                "detail": detail,
+                            }),
+                        );
+                    }
+                };
                 let activate_res = if let Some(activator) = &ctx.exclusive_display_activator {
                     activator(&target.windows_name, false)
                 } else {
@@ -1045,7 +1098,21 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     );
                 }
                 let created_snapshot = if !target.is_virtual {
-                    snapshot_physical_recovery_if_missing(ctx.recovery.as_ref())
+                    match snapshot_physical_recovery_if_missing_checked(ctx.recovery.as_ref()) {
+                        PhysicalRecoverySnapshotOutcome::Created => true,
+                        PhysicalRecoverySnapshotOutcome::Existing
+                        | PhysicalRecoverySnapshotOutcome::NotApplicable => false,
+                        PhysicalRecoverySnapshotOutcome::Failed(detail) => {
+                            return write_json_response(
+                                reader.into_inner(),
+                                503,
+                                &serde_json::json!({
+                                    "error": "recovery_snapshot_failed",
+                                    "detail": detail,
+                                }),
+                            );
+                        }
+                    }
                 } else {
                     false
                 };

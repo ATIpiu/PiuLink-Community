@@ -426,11 +426,15 @@ pub(super) fn run_video_loop(
                 drain_udp_burst(&sock, &mut dgram, first_n, &stopped, |packet| {
                     let n = packet.len();
                     let recv_ms = monotonic_millis();
+                    let mut counted_dgram = false;
                     let mut next_ev = Some(receiver.push(packet));
                     while let Some(ev) = next_ev.take() {
                         if !matches!(ev, ReceiveEvent::Discarded) {
-                            last_video_packet_at = Instant::now();
-                            window_bytes += n as u64;
+                            if !counted_dgram {
+                                counted_dgram = true;
+                                last_video_packet_at = Instant::now();
+                                window_bytes += n as u64;
+                            }
                             if let Some(seen) = receiver.latest_seen_frame() {
                                 if progress.update(seen, receiver.last_assembled()) {
                                     telemetry.video_frames_seen.store(seen, Ordering::Relaxed);

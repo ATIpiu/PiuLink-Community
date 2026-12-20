@@ -230,6 +230,21 @@ pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
     !matches!(classify_udp_recv_error(err), UdpRecvErrorClass::Fatal)
 }
 
+pub(crate) fn is_network_down_udp_send_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN | libc::EHOSTDOWN)
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(10050 | 10051 | 10065)) {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn is_transient_udp_send_error(err: &io::Error) -> bool {
     if matches!(
         err.kind(),

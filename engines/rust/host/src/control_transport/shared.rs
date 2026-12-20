@@ -241,12 +241,18 @@ impl Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        let mut ports = self.ports.lock().unwrap();
-        if let Some(port) = self.port.take() {
-            let _ = port.request(|reply| Command::Release(self.token, reply));
-            if Arc::strong_count(&port) == 1 {
-                ports.remove(&port.address);
+        let port = {
+            let mut ports = self.ports.lock().unwrap();
+            let port = self.port.take();
+            if let Some(port) = port.as_ref() {
+                if Arc::strong_count(port) == 1 {
+                    ports.remove(&port.address);
+                }
             }
+            port
+        };
+        if let Some(port) = port {
+            let _ = port.request(|reply| Command::Release(self.token, reply));
             drop(port);
         }
     }

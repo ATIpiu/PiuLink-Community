@@ -25,6 +25,50 @@ public final class DeviceAccessFlow {
     private static final String PREFS = "piulink_access_hosts";
     private static final ConcurrentHashMap<String, SavedPermit> permits = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, PendingPermit> pendingPermits = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, String> authRejections = new ConcurrentHashMap<>();
+
+    public static boolean isReauthRequiredStatus(String status) {
+        if (status == null || status.isEmpty()) return false;
+        switch (status) {
+            case "PasswordRequired":
+            case "PasswordRejected":
+            case "ApprovalRequired":
+            case "ApprovalTimedOut":
+            case "ApprovalInterrupted":
+            case "Declined":
+            case "ApprovalDenied":
+            case "InviteRequired":
+            case "Revoked":
+            case "Unauthorized":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    public static void clearPermit(String hostId) {
+        if (hostId == null) return;
+        permits.remove(key(hostId));
+    }
+
+    public static String clearWarmAuthRejection(String hostId) {
+        return hostId == null ? null : authRejections.remove(key(hostId));
+    }
+
+    public static String awaitWarmAuthRejection(String hostId, String address, long timeoutMs) {
+        if (hostId == null || address == null || address.trim().isEmpty()) return null;
+        String normalized = key(hostId);
+        String already = authRejections.get(normalized);
+        if (already != null) return already;
+        PendingPermit pending = pendingPermits.get(normalized);
+        if (pending != null && pending.address.equalsIgnoreCase(address)) {
+            try {
+                pending.task.get(Math.max(100L, timeoutMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {
+            }
+        }
+        return authRejections.get(normalized);
+    }
 
     public static final class ConfirmHost extends IOException {
         public final String fingerprint;
@@ -104,7 +148,9 @@ public final class DeviceAccessFlow {
 
     public static void cachePermit(String hostId, String address, String permit) {
         if (hostId == null || address == null || permit == null || permit.isEmpty()) return;
-        permits.put(key(hostId), new SavedPermit(address, permit));
+        String normalized = key(hostId);
+        authRejections.remove(normalized);
+        permits.put(normalized, new SavedPermit(address, permit));
     }
 
     private static final ConcurrentHashMap<String, String> sessionMethods = new ConcurrentHashMap<>();
@@ -145,21 +191,25 @@ public final class DeviceAccessFlow {
     }
 
     public static void remember(Context context, String hostId, String hostKey, String address, int port, String permit, String method) {
-        sessionMethods.put(key(hostId), method);
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(key(hostId), hostKey)
+        String normalized = key(hostId);
+        sessionMethods.put(normalized, method);
+        authRejections.remove(normalized);
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(normalized, hostKey)
                 .putInt(portKey(hostId, address), port).apply();
-        permits.put(key(hostId), new SavedPermit(address, permit));
+        permits.put(normalized, new SavedPermit(address, permit));
     }
 
     public static void forget(Context context, String hostId) {
+        String normalized = key(hostId);
         android.content.SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        android.content.SharedPreferences.Editor editor = prefs.edit().remove(key(hostId));
-        String prefix = "port:" + key(hostId) + "@";
+        android.content.SharedPreferences.Editor editor = prefs.edit().remove(normalized);
+        String prefix = "port:" + normalized + "@";
         for (String route : prefs.getAll().keySet()) if (route.startsWith(prefix)) editor.remove(route);
         editor.apply();
         for (String route : discoveredPorts.keySet()) if (route.startsWith(prefix)) discoveredPorts.remove(route);
-        permits.remove(key(hostId));
-        sessionMethods.remove(key(hostId));
+        permits.remove(normalized);
+        authRejections.remove(normalized);
+        sessionMethods.remove(normalized);
     }
 
     public static DeviceAccessClient.Result authorize(Context context, String address, String pin,
@@ -175,21 +225,28 @@ public final class DeviceAccessFlow {
     public static DeviceAccessClient.Result authorize(Context context, String address, int port, String pin,
             String password, byte[] invitation, boolean askOwner, boolean directAddress,
             android.os.CancellationSignal cancellation) throws Exception {
+        return authorize(context, address, port, pin, password, invitation, askOwner, directAddress, cancellation, true);
+    }
+
+    private static DeviceAccessClient.Result authorize(Context context, String address, int port, String pin,
+            String password, byte[] invitation, boolean askOwner, boolean directAddress,
+            android.os.CancellationSignal cancellation, boolean allowImplicitLocalApproval) throws Exception {
         DeviceAccessKey identity = DeviceAccessKey.openOrCreate(context);
         Network network = NetHelper.getBindableLocalNetworkForAddress(context, NetHelper.stripIpv6Zone(address));
         try {
-            return authorizeAt(context, address, port, pin, password, invitation, identity, network, askOwner, directAddress, cancellation);
+            return authorizeAt(context, address, port, pin, password, invitation, identity, network, askOwner, directAddress, cancellation, allowImplicitLocalApproval);
         } catch (Exception error) {
             if (network == null || cancellation != null && cancellation.isCanceled() || !NetHelper.isNetworkBindingDenied(error)) throw error;
             NetHelper.noteDirectNetworkBindingDenied(network);
-            return authorizeAt(context, address, port, pin, password, invitation, identity, null, askOwner, directAddress, cancellation);
+            return authorizeAt(context, address, port, pin, password, invitation, identity, null, askOwner, directAddress, cancellation, allowImplicitLocalApproval);
         }
     }
 
     private static DeviceAccessClient.Result authorizeAt(Context context, String address, int port, String pin,
                                                          String password, byte[] invitation, DeviceAccessKey identity,
                                                          Network network, boolean askOwner, boolean directAddress,
-                                                         android.os.CancellationSignal cancellation) throws Exception {
+                                                         android.os.CancellationSignal cancellation,
+                                                         boolean allowImplicitLocalApproval) throws Exception {
         try (Socket socket = network == null ? new Socket() : network.getSocketFactory().createSocket()) {
             if (cancellation != null) {
                 cancellation.setOnCancelListener(() -> {
@@ -200,7 +257,9 @@ public final class DeviceAccessFlow {
                 socket.connect(new InetSocketAddress(address, port), 3000);
                 if (localApprovalRoute(socket)) {
                     if (invitation == null) directAddress = true;
-                    askOwner |= password == null;
+                    if (allowImplicitLocalApproval) {
+                        askOwner |= password == null;
+                    }
                 }
                 DeviceAccessClient.Result result = DeviceAccessClient.authorize(socket, pin, PlatformBinding.getCryptoProvider(context),
                         identity, android.os.Build.MODEL, password, invitation, askOwner, directAddress);
@@ -259,15 +318,25 @@ public final class DeviceAccessFlow {
                 && SystemClock.elapsedRealtime() + 5_000 < existing.expires) {
             return;
         }
+        authRejections.remove(normalized);
         Context appContext = context.getApplicationContext();
         PendingPermit created = new PendingPermit(address, new java.util.concurrent.FutureTask<>(() -> {
             try {
                 DeviceAccessClient.Result result = authorize(appContext, address, companionPort(appContext, hostId, address), pin,
-                        null, null, false, false, null);
+                        null, null, false, false, null, false);
                 sessionMethods.put(normalized, result.method);
+                authRejections.remove(normalized);
                 SavedPermit permit = new SavedPermit(address, result.launchPermit);
                 permits.put(normalized, permit);
                 return permit;
+            } catch (AuthRequired auth) {
+                if (isReauthRequiredStatus(auth.status)) {
+                    permits.remove(normalized);
+                    authRejections.put(normalized, auth.status);
+                }
+                com.limelight.LimeLog.warning("DeviceAccessFlow warm permit failed for " + hostId + " (" + address + "): "
+                        + auth.getClass().getSimpleName() + ": " + auth.getMessage());
+                return null;
             } catch (Exception failure) {
                 com.limelight.LimeLog.warning("DeviceAccessFlow warm permit failed for " + hostId + " (" + address + "): "
                         + failure.getClass().getSimpleName() + ": " + failure.getMessage());
@@ -308,11 +377,13 @@ public final class DeviceAccessFlow {
             PendingPermit pending = pendingPermits.get(normalized);
             if (pending != null && pending.address.equalsIgnoreCase(address)) {
                 try {
-                    SavedPermit warmed = pending.task.get();
+                    SavedPermit warmed = pending.task.get(2500, java.util.concurrent.TimeUnit.MILLISECONDS);
                     if (warmed != null && SystemClock.elapsedRealtime() < warmed.expires &&
                             permits.remove(normalized, warmed)) {
                         return warmed.value;
                     }
+                } catch (java.util.concurrent.TimeoutException timedOut) {
+                    com.limelight.LimeLog.warning("DeviceAccessFlow takePermit warmup timed out for " + hostId + " (" + address + ")");
                 } catch (java.util.concurrent.ExecutionException failure) {
                     // A failed warmup is retried through the normal authorization path.
                     com.limelight.LimeLog.warning("DeviceAccessFlow takePermit warmup failed for " + hostId + " (" + address + "): "
@@ -321,8 +392,9 @@ public final class DeviceAccessFlow {
             }
         }
         DeviceAccessClient.Result result = authorize(context, address, companionPort(context, hostId, address), pin,
-                password, null, askOwner, false, cancellation);
+                password, null, askOwner, false, cancellation, askOwner);
         sessionMethods.put(normalized, result.method);
+        authRejections.remove(normalized);
         return result.launchPermit;
     }
 }

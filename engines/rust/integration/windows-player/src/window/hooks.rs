@@ -346,16 +346,21 @@ impl Hooks {
         }
         self.frame_count += 1;
         if let Some(name) = self.telemetry_name.take() {
-            self.telemetry = Some(Bridge::open(&name)?);
-            self.report_pending_presentation()?;
-        } else if self.measured.elapsed() >= Duration::from_secs(1) {
-            let fps = f64::from(self.frame_count) / self.measured.elapsed().as_secs_f64();
-            if self.first_reported {
-                if self.report(fps, false).is_err() {
+            match Bridge::open(&name) {
+                Ok(bridge) => {
+                    self.telemetry = Some(bridge);
+                    if self.report_pending_presentation().is_err() {
+                        self.degrade_telemetry();
+                    }
+                }
+                Err(_) => {
                     self.degrade_telemetry();
                 }
-            } else {
-                self.report(fps, false)?;
+            }
+        } else if self.measured.elapsed() >= Duration::from_secs(1) {
+            let fps = f64::from(self.frame_count) / self.measured.elapsed().as_secs_f64();
+            if self.report(fps, false).is_err() {
+                self.degrade_telemetry();
             }
             self.measured = Instant::now();
             self.frame_count = 0;

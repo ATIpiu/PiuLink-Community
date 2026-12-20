@@ -74,12 +74,13 @@
 ## 三、升级与彻底卸载
 
 - **Windows**：
-  - 升级：在 **「客户端偏好 → 版本与更新」** 检查并执行应用内增量更新，或直接运行新版整合 `.exe`。
-  - 卸载：打开 Windows **「设置 → 应用 → 已安装的应用」** 卸载 PiuLink，或重新运行整合安装包选择 **「卸载」**。（旧版文档提到的应用内「帮助与更新 → 卸载与清理」菜单在纯 Rust Matte UI 中已移除。）
+  - 升级：在 **「客户端偏好 → 版本与更新」** 检查并执行应用内增量更新，或直接运行新版整合 `.exe`（升级不会删除任何配对证书与设置）。
+  - 卸载：打开 Windows **「设置 → 应用 → 已安装的应用」** 卸载 PiuLink，或重新运行整合安装包选择 **「卸载」**。默认自动清理临时恢复/日志/历史/更新缓存目录（`DisplayRecovery`、`RustAudioRecovery`、`TerminalHistory`、`RustHost\*.log`、`Updates`、`Installers`、`send-queue`），保留配对证书与个人设置以便重装沿用。
+  - 彻底清除数据：运行 `PiuLink-Cleanup.ps1 -Uninstall -ClearUserData`（或在 MSI 卸载命令传入 `PIULINK_REMOVE_USER_DATA=1`），会一并清理 `%LOCALAPPDATA%\PiuLink\RustHost`、`default-stream-settings.json` 及空父目录。
 - **macOS**：
   - 如曾开启登录启动，请先在应用内或「系统设置 → 登录项」取消注册；再将 `/Applications/PiuLink.app` 移到废纸篓。
-  - 如需彻底清理数据，删除 `~/Library/Application Support/PiuLink/`（配置）与 `~/Downloads/PiuLink/`（收到的文件，按需保留）。
+  - 如需彻底清理数据，删除 `~/Library/Application Support/PiuLink/`（配置与配对）、`~/Library/Caches/PiuLink/`（缓存）、`~/Library/Logs/PiuLink/`（日志）与 `~/Downloads/PiuLink/`（收到的文件，按需保留）。
 - **Linux**：
   - DEB 卸载：`sudo apt remove piulink-suite`（如需连配置清理使用 `purge`）。
-  - 免 root 卸载：`piulink-suite uninstall-user`（默认保留 `~/.config/piulink` 与 `~/.local/share/piulink-linux`，加 `--purge-config` 彻底清除）。
+  - 免 root 卸载：`piulink-suite uninstall-user`（默认清理 `~/.cache/piulink*` 缓存并保留 `~/.config/piulink` 与 `~/.local/share/piulink-linux`；加 `--purge-config` 同时清除配置、状态与数据目录）。
 - **Android / iOS / HarmonyOS**：直接在系统桌面卸载对应 App 即可。

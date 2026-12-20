@@ -242,7 +242,11 @@ impl Queue {
             self.resync();
         }
         if let Some(first) = self.first {
-            if h.base.wrapping_sub(first) as usize >= DATA * MAX_BLOCKS {
+            let delta = h.base.wrapping_sub(first);
+            if delta >= 0x8000 {
+                return 0;
+            }
+            if delta as usize >= DATA * MAX_BLOCKS {
                 self.out_of_window = self.out_of_window.saturating_add(1);
                 if self.out_of_window < OUT_OF_WINDOW_RESYNC {
                     return 0;

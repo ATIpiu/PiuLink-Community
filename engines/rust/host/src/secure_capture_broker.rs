@@ -593,8 +593,20 @@ pub(crate) fn run_broker(id: &str, worker_pid: u32, logon_sid: &str) -> io::Resu
             Ok(true) => {
                 err_backoff = std::time::Duration::from_millis(50);
                 let connected = pipe;
-                pipe = bind_pipe(&id_str, logon_sid, false)?;
-                thread::spawn(move || handle_client(connected, worker_pid));
+                match bind_pipe(&id_str, logon_sid, false) {
+                    Ok(next) => {
+                        pipe = next;
+                        thread::spawn(move || handle_client(connected, worker_pid));
+                    }
+                    Err(err) => {
+                        eprintln!("Secure capture broker: bind_pipe failed ({err}); retrying");
+                        unsafe { DisconnectNamedPipe(connected.as_raw_handle()) };
+                        pipe = connected;
+                        thread::sleep(err_backoff);
+                        err_backoff =
+                            (err_backoff * 2).min(std::time::Duration::from_millis(500));
+                    }
+                }
             }
             Ok(false) => {
                 err_backoff = std::time::Duration::from_millis(50);

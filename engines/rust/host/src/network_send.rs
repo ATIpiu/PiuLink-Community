@@ -111,7 +111,7 @@ mod pacing_tests {
         verify(&unequal);
     }
 }
-fn is_transient_udp_send_error(error: &io::Error) -> bool {
+pub(crate) fn is_transient_udp_send_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::WouldBlock

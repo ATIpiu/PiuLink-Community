@@ -1256,7 +1256,7 @@ impl Loopback {
         let changed = self
             .monitor
             .as_ref()
-            .is_some_and(|m| m.changed.swap(false, Ordering::AcqRel));
+            .is_some_and(|m| m.changed.load(Ordering::Acquire));
         if let Some(capture) = self.capture.as_ref() {
             let desired_pid = match desired_exclude {
                 ExcludeState::Pid(pid) => Some(pid),
@@ -1268,6 +1268,7 @@ impl Loopback {
                 }
             }
         }
+        let mut consumed_changed = false;
         if self.route_restorer.is_some() {
             let outcome = self
                 .route_restorer
@@ -1283,14 +1284,21 @@ impl Loopback {
                 if let Some(restorer) = self.route_restorer.as_ref() {
                     if !restorer.is_busy() {
                         restorer.request();
+                        consumed_changed = changed;
                     }
                 }
             }
         } else if (changed && !self.route_pending)
             || ((self.capture.is_none() || self.route_pending) && Instant::now() >= self.retry_at)
         {
+            consumed_changed = changed;
             let outcome = restore_output();
             self.apply_restore_result(outcome, desired_exclude);
+        }
+        if consumed_changed {
+            if let Some(m) = self.monitor.as_ref() {
+                m.changed.store(false, Ordering::Release);
+            }
         }
         if let Some(capture) = self.capture.as_mut() {
             match capture.read(self.channels, frame, self.continuous) {

@@ -208,6 +208,13 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
 
     let win_handle = window.as_ref().map_or(0, NativeWindow::raw_handle);
     let bridge = Arc::new(MacPlatformBridge::new(cfg.headless, win_handle));
+    struct WindowHandleGuard(Arc<MacPlatformBridge>);
+    impl Drop for WindowHandleGuard {
+        fn drop(&mut self) {
+            self.0.clear_window_handle();
+        }
+    }
+    let _window_guard = WindowHandleGuard(Arc::clone(&bridge));
     if !register_platform_bridge(
         Arc::clone(&bridge) as Arc<dyn piulink_client_engine::platform::ClientPlatformBridge>,
     ) {

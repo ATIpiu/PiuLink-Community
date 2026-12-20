@@ -222,7 +222,12 @@ impl Conn for ResilientUdpSocket {
     async fn send(&self, buf: &[u8]) -> webrtc_util::Result<usize> {
         match self.0.send(buf).await {
             Ok(n) => Ok(n),
-            Err(ref err) if crate::net_iface::is_transient_udp_send_error(err) => Ok(0),
+            Err(ref err)
+                if !crate::net_iface::is_network_down_udp_send_error(err)
+                    && crate::net_iface::is_transient_udp_send_error(err) =>
+            {
+                Ok(0)
+            }
             Err(err) => Err(err.into()),
         }
     }
@@ -230,7 +235,12 @@ impl Conn for ResilientUdpSocket {
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> webrtc_util::Result<usize> {
         match self.0.send_to(buf, target).await {
             Ok(n) => Ok(n),
-            Err(ref err) if crate::net_iface::is_transient_udp_send_error(err) => Ok(0),
+            Err(ref err)
+                if !crate::net_iface::is_network_down_udp_send_error(err)
+                    && crate::net_iface::is_transient_udp_send_error(err) =>
+            {
+                Ok(0)
+            }
             Err(err) => Err(err.into()),
         }
     }

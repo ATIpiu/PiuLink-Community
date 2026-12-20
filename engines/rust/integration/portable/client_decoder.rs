@@ -248,7 +248,12 @@ pub unsafe extern "C" fn pl_client_decoder_failed(state: *mut DecoderState) -> b
         return false;
     };
     state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-    state.consecutive_failures == FAILED_DECODES_RESET_THRESHOLD
+    if state.consecutive_failures >= FAILED_DECODES_RESET_THRESHOLD {
+        state.consecutive_failures = 0;
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]

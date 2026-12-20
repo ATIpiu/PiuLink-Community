@@ -10,6 +10,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -1297,9 +1298,10 @@ typedef struct PLVtDecoder {
     size_t sps_len;
     uint8_t *pps;
     size_t pps_len;
-    uint64_t decoded_frames;
-    bool last_decode_ok;
-    OSStatus last_cb_status;
+    _Atomic uint64_t decoded_frames;
+    _Atomic bool last_decode_ok;
+    _Atomic OSStatus last_cb_status;
+    _Atomic OSStatus async_error_status;
 } PLVtDecoder;
 
 static void pl_vt_output_cb(
@@ -1318,14 +1320,17 @@ static void pl_vt_output_cb(
     PLVtDecoder *dec = (PLVtDecoder *)decompressionOutputRefCon;
     if (!dec) return;
     if (status == noErr && imageBuffer != NULL) {
-        dec->decoded_frames++;
-        dec->last_decode_ok = true;
-        dec->last_cb_status = noErr;
+        atomic_fetch_add_explicit(&dec->decoded_frames, 1, memory_order_release);
+        atomic_store_explicit(&dec->last_decode_ok, true, memory_order_release);
+        atomic_store_explicit(&dec->last_cb_status, noErr, memory_order_release);
         if (dec->window) {
             pl_window_present_pixelbuffer(dec->window, (CVPixelBufferRef)imageBuffer);
         }
     } else {
-        dec->last_cb_status = status;
+        atomic_store_explicit(&dec->last_cb_status, status, memory_order_release);
+        if (status != noErr) {
+            atomic_store_explicit(&dec->async_error_status, status, memory_order_release);
+        }
     }
 }
 
@@ -1598,8 +1603,18 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
 
     if (avcc_len == 0) {
         free(avcc_buf);
-        if (out_decoded_total) *out_decoded_total = dec->decoded_frames;
+        if (out_decoded_total) {
+            *out_decoded_total = atomic_load_explicit(&dec->decoded_frames, memory_order_acquire);
+        }
         return 0;
+    }
+
+    OSStatus prev_async_err = atomic_exchange_explicit(&dec->async_error_status, noErr, memory_order_acq_rel);
+    if (prev_async_err != noErr) {
+        free(avcc_buf);
+        fprintf(stderr, "PiuLinkStream: VideoToolbox async decode failed (codec=%d st=%d), requesting IDR\n",
+                dec->codec, (int)prev_async_err);
+        return (int32_t)prev_async_err;
     }
 
     if (!pl_vt_ensure_session(dec)) {
@@ -1640,8 +1655,8 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
         return -1;
     }
 
-    dec->last_decode_ok = false;
-    dec->last_cb_status = noErr;
+    atomic_store_explicit(&dec->last_decode_ok, false, memory_order_release);
+    atomic_store_explicit(&dec->last_cb_status, noErr, memory_order_release);
     VTDecodeInfoFlags flags_out = 0;
     st = VTDecompressionSessionDecodeFrame(dec->session, sample_buf, 0, NULL, &flags_out);
     CFRelease(sample_buf);
@@ -1652,13 +1667,16 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
     }
     if (!(flags_out & kVTDecodeInfo_Asynchronous) &&
         !(flags_out & kVTDecodeInfo_FrameDropped) &&
-        !dec->last_decode_ok) {
+        !atomic_load_explicit(&dec->last_decode_ok, memory_order_acquire)) {
+        OSStatus cb_st = atomic_load_explicit(&dec->last_cb_status, memory_order_acquire);
         fprintf(stderr, "PiuLinkStream: VTDecompressionSessionDecodeFrame callback failed (codec=%d cb_st=%d flags=0x%x)\n",
-                dec->codec, (int)dec->last_cb_status, (unsigned)flags_out);
-        return dec->last_cb_status != noErr ? (int32_t)dec->last_cb_status : -1;
+                dec->codec, (int)cb_st, (unsigned)flags_out);
+        return cb_st != noErr ? (int32_t)cb_st : -1;
     }
 
-    if (out_decoded_total) *out_decoded_total = dec->decoded_frames;
+    if (out_decoded_total) {
+        *out_decoded_total = atomic_load_explicit(&dec->decoded_frames, memory_order_acquire);
+    }
     return 0;
 }
 

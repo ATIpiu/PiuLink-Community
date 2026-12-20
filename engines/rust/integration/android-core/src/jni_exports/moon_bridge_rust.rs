@@ -339,6 +339,7 @@ extern "C" fn codec_step_trampoline(opaque: *mut c_void, step: i32, value: i32) 
         )
     };
     if ctx.env.exception_check().unwrap_or(false) {
+        let _ = ctx.env.exception_clear();
         return i32::MIN;
     }
     res.and_then(|v| v.i()).unwrap_or(i32::MIN)
@@ -425,6 +426,7 @@ extern "C" fn present_next_trampoline(opaque: *mut c_void) -> i32 {
         )
     };
     if ctx.env.exception_check().unwrap_or(false) {
+        let _ = ctx.env.exception_clear();
         return i32::MIN;
     }
     let idx = res.and_then(|v| v.i()).unwrap_or(i32::MIN);
@@ -476,7 +478,11 @@ extern "C" fn present_release_trampoline(opaque: *mut c_void, index: i32, mode: 
             )
         };
     }
-    !ctx.env.exception_check().unwrap_or(true)
+    if ctx.env.exception_check().unwrap_or(true) {
+        let _ = ctx.env.exception_clear();
+        return false;
+    }
+    true
 }
 
 #[no_mangle]

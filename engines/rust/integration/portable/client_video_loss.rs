@@ -46,7 +46,11 @@ impl ConnectionStatus {
             self.good = 0;
             self.total = 0;
         }
-        self.total += u64::from(frame.wrapping_sub(previous));
+        let distance = frame.wrapping_sub(previous);
+        if distance == 0 || distance > u32::from(i16::MAX as u16) {
+            return change;
+        }
+        self.total += u64::from(distance);
         change
     }
 }

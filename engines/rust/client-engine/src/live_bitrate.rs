@@ -165,7 +165,7 @@ impl LiveBitrate {
             if target <= 0 {
                 return None;
             }
-            let target = target.min(self.cap);
+            let target = target.min(self.cap).min(150_000);
             if target == self.applied {
                 return None;
             }
@@ -184,7 +184,7 @@ impl LiveBitrate {
     }
 
     pub fn note_manual_set(&mut self, kbps: i32) {
-        if (500..=500_000).contains(&kbps) {
+        if (500..=150_000).contains(&kbps) {
             if kbps > self.cap {
                 self.cap = kbps;
             }

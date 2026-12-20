@@ -1793,6 +1793,7 @@ public final class MonitorSelection {
                                     });
                                 }
                             } catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired auth) {
+                                LimeLog.warning("Unified host approval password auth status=" + auth.status + " host=" + hostAddress);
                                 activity.runOnUiThread(() -> {
                                     if (finished.get() || passwordCancelRef[0] != pwdCancel || activity.isFinishing() || activity.isDestroyed()) return;
                                     passwordCancelRef[0] = null;
@@ -1825,6 +1826,8 @@ public final class MonitorSelection {
                                 });
                             } catch (InterruptedException ignored) {
                             } catch (Exception error) {
+                                LimeLog.warning("Unified host approval password error host=" + hostAddress + ": "
+                                        + error.getClass().getSimpleName() + ": " + error.getMessage());
                                 activity.runOnUiThread(() -> {
                                     if (finished.get() || passwordCancelRef[0] != pwdCancel || pwdCancel.isCanceled()) return;
                                     passwordCancelRef[0] = null;
@@ -1870,6 +1873,7 @@ public final class MonitorSelection {
                     });
                 }
             } catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired auth) {
+                LimeLog.warning("Unified host approval owner wait status=" + auth.status + " host=" + hostAddress);
                 if (com.limelight.piulink.access.DeviceAccessFlow.isDeclined(auth.status)) {
                     if (finished.compareAndSet(false, true)) {
                         android.os.CancellationSignal pwdCancel = passwordCancelRef[0];

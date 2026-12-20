@@ -337,10 +337,26 @@ pub fn uninstall_user(opts: &UninstallUserOptions) -> Result<UninstallUserResult
         }
     }
 
+    // Always remove ephemeral cache directories on uninstall while preserving config/pairings.
+    for cache_dir in [
+        home_dir.join(".cache/piulink"),
+        home_dir.join(".cache/piulink-linux"),
+    ] {
+        if cache_dir.exists() {
+            if !opts.dry_run {
+                fs::remove_dir_all(&cache_dir)
+                    .map_err(|e| format!("failed to remove '{}': {e}", cache_dir.display()))?;
+            }
+            removed_paths.push(cache_dir.display().to_string());
+        }
+    }
+
     if opts.purge_config {
         for dir in [
             home_dir.join(".config/piulink"),
             home_dir.join(".local/share/piulink-linux"),
+            home_dir.join(".local/share/piulink"),
+            home_dir.join(".local/state/piulink"),
         ] {
             if dir.exists() {
                 if !opts.dry_run {

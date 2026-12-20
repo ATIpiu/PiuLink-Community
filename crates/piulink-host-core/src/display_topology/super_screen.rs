@@ -424,18 +424,30 @@ pub fn teardown_virtual_display_with_primary(
     }
 }
 
-/// Snapshots the current physical display topology (modes, primary hardware path, DPI scales,
-/// and window placements) into `journal` if no pending recovery entry exists yet.
-/// Used before non-Super-Screen topology mutations (`extend-virtual`, `resize`, `disable`,
-/// `enable`) so disconnecting restores exact physical resolutions (e.g. 4K) and DPI scales
-/// without marking Super Screen / exclusive mode as active.
-/// Returns `true` if a new pending recovery entry was written.
-pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJournal>) -> bool {
+/// Outcome of attempting to snapshot physical display topology before a mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhysicalRecoverySnapshotOutcome {
+    /// A pending recovery entry already exists.
+    Existing,
+    /// A new pending recovery entry was written.
+    Created,
+    /// No recovery journal or no active physical displays to protect.
+    NotApplicable,
+    /// Snapshot creation failed; callers turning off physical monitors must abort.
+    Failed(String),
+}
+
+/// Checked variant of [`snapshot_physical_recovery_if_missing`] that preserves
+/// the distinction between an existing snapshot, no applicable physical screen,
+/// and a disk-write failure.
+pub fn snapshot_physical_recovery_if_missing_checked(
+    journal: Option<&DisplayRecoveryJournal>,
+) -> PhysicalRecoverySnapshotOutcome {
     let Some(j) = journal else {
-        return false;
+        return PhysicalRecoverySnapshotOutcome::NotApplicable;
     };
     if j.load_pending().is_some() {
-        return false;
+        return PhysicalRecoverySnapshotOutcome::Existing;
     }
     let displays_before = enumerate_displays();
     let vdd_before = inspect_vdd(None);
@@ -450,7 +462,7 @@ pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJou
         .map(|d| d.windows_name.clone())
         .collect();
     if physical.is_empty() {
-        return false;
+        return PhysicalRecoverySnapshotOutcome::NotApplicable;
     }
     let placements = capture_window_placements();
     let scales: Vec<(String, u32)> = displays_before
@@ -472,23 +484,37 @@ pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJou
     let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
         (None, Vec::new());
     let monitor_modes = capture_physical_monitor_modes(&displays_before);
+    match j.begin_session_if_missing_with_hardware_details(
+        physical,
+        false,
+        placements,
+        if vdd_before.installed || virtual_was_preexisting {
+            Some(virtual_was_preexisting)
+        } else {
+            None
+        },
+        scales,
+        false,
+        primary_monitor_path,
+        monitor_scales,
+        monitor_modes,
+    ) {
+        Ok(Some(_)) => PhysicalRecoverySnapshotOutcome::Created,
+        Ok(None) => PhysicalRecoverySnapshotOutcome::Existing,
+        Err(err) => PhysicalRecoverySnapshotOutcome::Failed(err.to_string()),
+    }
+}
+
+/// Snapshots the current physical display topology (modes, primary hardware path, DPI scales,
+/// and window placements) into `journal` if no pending recovery entry exists yet.
+/// Used before non-Super-Screen topology mutations (`extend-virtual`, `resize`, `disable`,
+/// `enable`) so disconnecting restores exact physical resolutions (e.g. 4K) and DPI scales
+/// without marking Super Screen / exclusive mode as active.
+/// Returns `true` if a new pending recovery entry was written.
+pub fn snapshot_physical_recovery_if_missing(journal: Option<&DisplayRecoveryJournal>) -> bool {
     matches!(
-        j.begin_session_if_missing_with_hardware_details(
-            physical,
-            false,
-            placements,
-            if vdd_before.installed || virtual_was_preexisting {
-                Some(virtual_was_preexisting)
-            } else {
-                None
-            },
-            scales,
-            false,
-            primary_monitor_path,
-            monitor_scales,
-            monitor_modes,
-        ),
-        Ok(Some(_))
+        snapshot_physical_recovery_if_missing_checked(journal),
+        PhysicalRecoverySnapshotOutcome::Created
     )
 }
 
@@ -501,15 +527,18 @@ pub fn finalize_physical_return(
     pending: Option<&DisplayRecoveryEntry>,
     journal: Option<&DisplayRecoveryJournal>,
 ) {
-    if teardown_virtual {
-        let _ = teardown_virtual_display_with_primary(
+    let vdd_cleared = if teardown_virtual {
+        let cleared = teardown_virtual_display_with_primary(
             host_fp,
             pending.and_then(|e| e.primary_monitor_path.as_deref()),
         );
         // Allow Windows PnP/CCD to finish settling after virtual display removal before
         // restoring saved physical resolutions, primary monitor, and DPI scales.
         std::thread::sleep(std::time::Duration::from_millis(350));
-    }
+        cleared
+    } else {
+        true
+    };
     if let Some(entry) = pending {
         let (restored_windows, primary_restored, all_targets_verified) =
             super::recovery::restore_primary_scales_and_windows_verified(entry);
@@ -524,14 +553,15 @@ pub fn finalize_physical_return(
         };
         #[cfg(not(windows))]
         let late_modes_ok = true;
-        let succeeded = all_targets_verified && late_modes_ok;
+        let succeeded = all_targets_verified && late_modes_ok && vdd_cleared;
         if let Some(j) = journal {
             j.append_diag_line(&format!(
-                "FINALIZE_PHYSICAL_RETURN session={} succeeded={} verified={} late_modes_ok={} primary_restored={} restored_windows={} teardown_virtual={teardown_virtual}",
+                "FINALIZE_PHYSICAL_RETURN session={} succeeded={} verified={} late_modes_ok={} vdd_cleared={} primary_restored={} restored_windows={} teardown_virtual={teardown_virtual}",
                 entry.session_id,
                 succeeded,
                 all_targets_verified,
                 late_modes_ok,
+                vdd_cleared,
                 primary_restored,
                 restored_windows,
             ));

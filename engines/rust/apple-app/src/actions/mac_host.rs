@@ -149,22 +149,24 @@ impl AppleAppController {
                     return Some(DispatchResult::err(action, msg));
                 }
                 if action == "host-approval-trust" && self.state.host_settings.has_password {
-                    let verified = payload.get("passwordVerified").and_then(Value::as_bool).unwrap_or(false);
-                    let supplied_pwd = payload.get("password").and_then(Value::as_str);
+                    let supplied_pwd = payload
+                        .get("password")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
                     #[cfg(target_os = "macos")]
                     if let (Some(ref rt), Some(pwd)) = (&self.mac_rt, supplied_pwd) {
                         if let Err(err) = rt.verify_password(pwd) {
                             self.state.form_error = Some(err.clone());
                             return Some(DispatchResult::err(action, err));
                         }
-                    } else if !verified {
+                    } else {
                         let mut res = DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
                         res.requires_password_verification = true;
                         self.state.form_error = Some(res.message.clone());
                         return Some(res);
                     }
                     #[cfg(not(target_os = "macos"))]
-                    if !verified {
+                    {
                         let _ = supplied_pwd;
                         let mut res = DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
                         res.requires_password_verification = true;
@@ -330,10 +332,6 @@ impl AppleAppController {
                     self.state.form_error = Some(msg.into());
                     return Some(DispatchResult::err(action, msg));
                 }
-                let verified = payload
-                    .get("passwordVerified")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
                 let supplied_pwd = payload
                     .get("password")
                     .and_then(Value::as_str)
@@ -344,7 +342,7 @@ impl AppleAppController {
                         self.state.form_error = Some(err.clone());
                         return Some(DispatchResult::err(action, err));
                     }
-                } else if !verified {
+                } else {
                     let mut res =
                         DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
                     res.requires_password_verification = true;
@@ -352,7 +350,7 @@ impl AppleAppController {
                     return Some(res);
                 }
                 #[cfg(not(target_os = "macos"))]
-                if !verified && supplied_pwd.is_none() {
+                if supplied_pwd.is_none() {
                     let mut res =
                         DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
                     res.requires_password_verification = true;

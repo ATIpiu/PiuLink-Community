@@ -1,3 +1,4 @@
+pub mod assist_p2p;
 pub mod c_abi;
 pub mod forward;
 pub mod ice;
@@ -914,27 +915,116 @@ async fn write_ice(
     let mut unreachable_since: Option<Instant> = None;
     let mut priority_open = true;
     let mut video_open = true;
+    let mut consecutive_quic = 0u8;
+    const MAX_CONSECUTIVE_QUIC_BURST: u8 = 8;
     loop {
-        let packet = tokio::select! {
-            biased;
-            packet = quic_out.recv() => match packet {
-                Some(p) => p,
-                None => return None,
-            },
-            packet = priority_out.recv(), if priority_open => match packet {
-                Some(p) => p,
-                None => {
-                    priority_open = false;
-                    continue;
+        let packet = if consecutive_quic >= MAX_CONSECUTIVE_QUIC_BURST
+            && (priority_open || video_open)
+        {
+            consecutive_quic = 0;
+            if priority_open {
+                if let Ok(p) = priority_out.try_recv() {
+                    p
+                } else if video_open {
+                    if let Ok(p) = video_out.try_recv() {
+                        p
+                    } else {
+                        tokio::select! {
+                            biased;
+                            packet = quic_out.recv() => match packet {
+                                Some(p) => {
+                                    consecutive_quic = consecutive_quic.saturating_add(1);
+                                    p
+                                }
+                                None => return None,
+                            },
+                            packet = priority_out.recv(), if priority_open => match packet {
+                                Some(p) => p,
+                                None => {
+                                    priority_open = false;
+                                    continue;
+                                }
+                            },
+                            packet = video_out.recv(), if video_open => match packet {
+                                Some(p) => p,
+                                None => {
+                                    video_open = false;
+                                    continue;
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        packet = quic_out.recv() => match packet {
+                            Some(p) => {
+                                consecutive_quic = consecutive_quic.saturating_add(1);
+                                p
+                            }
+                            None => return None,
+                        },
+                        packet = priority_out.recv(), if priority_open => match packet {
+                            Some(p) => p,
+                            None => {
+                                priority_open = false;
+                                continue;
+                            }
+                        },
+                    }
                 }
-            },
-            packet = video_out.recv(), if video_open => match packet {
-                Some(p) => p,
-                None => {
-                    video_open = false;
-                    continue;
+            } else if let Ok(p) = video_out.try_recv() {
+                p
+            } else {
+                tokio::select! {
+                    biased;
+                    packet = quic_out.recv() => match packet {
+                        Some(p) => {
+                            consecutive_quic = consecutive_quic.saturating_add(1);
+                            p
+                        }
+                        None => return None,
+                    },
+                    packet = video_out.recv(), if video_open => match packet {
+                        Some(p) => p,
+                        None => {
+                            video_open = false;
+                            continue;
+                        }
+                    },
                 }
-            },
+            }
+        } else {
+            tokio::select! {
+                biased;
+                packet = quic_out.recv() => match packet {
+                    Some(p) => {
+                        consecutive_quic = consecutive_quic.saturating_add(1);
+                        p
+                    }
+                    None => return None,
+                },
+                packet = priority_out.recv(), if priority_open => match packet {
+                    Some(p) => {
+                        consecutive_quic = 0;
+                        p
+                    }
+                    None => {
+                        priority_open = false;
+                        continue;
+                    }
+                },
+                packet = video_out.recv(), if video_open => match packet {
+                    Some(p) => {
+                        consecutive_quic = 0;
+                        p
+                    }
+                    None => {
+                        video_open = false;
+                        continue;
+                    }
+                },
+            }
         };
         match connection.send(&packet).await {
             Ok(_) => {

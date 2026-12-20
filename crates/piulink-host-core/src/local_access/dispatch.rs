@@ -103,7 +103,14 @@ impl HostRuntimeState {
                     }
                 };
                 match outcome {
-                    Ok(out) => WireReply::ok(self.snapshot_state(false, true, Some(out), false)),
+                    Ok(out) => {
+                        if req.command == "removeDevice" && self.allow_shell_launch {
+                            let admin_port = self.config.derived_ports().admin;
+                            let _ = crate::stream_admin::close_active_app(Some(admin_port), None);
+                            self.active_stream_count = 0;
+                        }
+                        WireReply::ok(self.snapshot_state(false, true, Some(out), false))
+                    }
                     Err(err) => WireReply::err(err.to_string()),
                 }
             }
@@ -165,6 +172,11 @@ impl HostRuntimeState {
                         return WireReply::err(err.to_string());
                     }
                 }
+                if self.allow_shell_launch {
+                    let admin_port = self.config.derived_ports().admin;
+                    let _ = crate::stream_admin::close_active_app(Some(admin_port), None);
+                }
+                self.active_stream_count = 0;
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
             "setHostPort" => {

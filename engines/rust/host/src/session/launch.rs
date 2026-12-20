@@ -245,10 +245,11 @@ impl Sessions {
                     drop(retired);
                     registry = self.registry.lock().unwrap();
                 }
-                if registry.stopping || registry.active().next().is_some() {
+                if registry.stopping || registry.launching_revoked || registry.active().next().is_some() {
                     eprintln!(
-                        "Session launch rejected (503): after preemption wait stopping={} active={}",
+                        "Session launch rejected (503): after preemption wait stopping={} revoked={} active={}",
                         registry.stopping,
+                        registry.launching_revoked,
                         registry.active().next().is_some()
                     );
                     return Ok(None);

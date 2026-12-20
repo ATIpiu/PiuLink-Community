@@ -1255,12 +1255,27 @@ impl SessionInput {
     fn release_held_input(&mut self) -> Result<()> {
         self.unicode_pacer.cancel_pending();
         let _ = self.unicode_pacer.take_injection_failed();
-        self.release_secure_touch()?;
+        let mut first_err: Option<anyhow::Error> = None;
+        if let Err(err) = self.release_secure_touch() {
+            first_err.get_or_insert(err);
+        }
         let inject_fn = self.injector();
-        self.keys
-            .release_held(|stroke| send_keyboard_with(stroke, inject_fn))?;
-        self.buttons
+        if let Err(err) = self
+            .keys
+            .release_held(|stroke| send_keyboard_with(stroke, inject_fn))
+        {
+            first_err.get_or_insert(err);
+        }
+        if let Err(err) = self
+            .buttons
             .release_all(|code, released| send_button_with(code, released, inject_fn))
+        {
+            first_err.get_or_insert(err);
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn input_result(&mut self, result: Result<()>) -> Result<bool> {
@@ -1499,16 +1514,19 @@ impl Drop for SessionInput {
     fn drop(&mut self) {
         self.unicode_pacer.cancel_pending();
         self.unicode_pacer.worker.take();
+        let prefer_broker = self.desktop.is_secure();
         let inject_fn = self.injector();
-        if self.secure_touch_id.take().is_some() {
-            let _ = send_button_with(1, true, inject_fn);
-        }
-        for stroke in self.keys.releases() {
-            let _ = send_keyboard_with(stroke, inject_fn);
-        }
-        for b in self.buttons.held() {
-            let _ = send_button_with(b, true, inject_fn);
-        }
+        with_broker_preference(prefer_broker, || {
+            if self.secure_touch_id.take().is_some() {
+                let _ = send_button_with(1, true, inject_fn);
+            }
+            for stroke in self.keys.releases() {
+                let _ = send_keyboard_with(stroke, inject_fn);
+            }
+            for b in self.buttons.held() {
+                let _ = send_button_with(b, true, inject_fn);
+            }
+        });
     }
 }
 #[cfg(test)]

@@ -65,20 +65,43 @@ function Assert-PlainPath($path) {
     }
 }
 function Remove-UserFolders {
-    foreach ($relative in @('ATIPiu Labs\PiuLink Host','ATIPiu Labs\PiuLink Client','PiuLink\GameStream','PiuLink\Invitations','PiuLink\Installers','PiuLink\Updates','PiuLink\send-queue')) {
+    foreach ($relative in @(
+        'ATIPiu Labs\PiuLink Host',
+        'ATIPiu Labs\PiuLink Client',
+        'PiuLink\RustHost',
+        'PiuLink\RustAudioRecovery',
+        'PiuLink\TerminalHistory',
+        'PiuLink\DisplayRecovery',
+        'PiuLink\GameStream',
+        'PiuLink\Invitations',
+        'PiuLink\Installers',
+        'PiuLink\Updates',
+        'PiuLink\send-queue',
+        'PiuLink\default-stream-settings.json'
+    )) {
         $path = [IO.Path]::GetFullPath((Join-Path $local $relative))
         if (!$path.StartsWith($local+'\',[StringComparison]::OrdinalIgnoreCase)) { throw '用户目录无效' }
         Assert-PlainPath $path
         if (!(Test-Path -LiteralPath $path)) { continue }
-        $pending = New-Object 'System.Collections.Generic.Stack[string]'
-        $pending.Push($path)
-        while ($pending.Count) {
-            foreach ($item in Get-ChildItem -Force -LiteralPath $pending.Pop()) {
-                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "文件夹含有链接，已保留：$relative" }
-                if ($item.PSIsContainer) { $pending.Push($item.FullName) }
+        $rootItem = Get-Item -Force -LiteralPath $path
+        if ($rootItem.PSIsContainer) {
+            $pending = New-Object 'System.Collections.Generic.Stack[string]'
+            $pending.Push($path)
+            while ($pending.Count) {
+                foreach ($item in Get-ChildItem -Force -LiteralPath $pending.Pop()) {
+                    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "文件夹含有链接，已保留：$relative" }
+                    if ($item.PSIsContainer) { $pending.Push($item.FullName) }
+                }
             }
+            Remove-Item -LiteralPath $path -Recurse -Force
+        } else {
+            Remove-Item -LiteralPath $path -Force
         }
-        Remove-Item -LiteralPath $path -Recurse -Force
+    }
+    $piulinkRoot = [IO.Path]::GetFullPath((Join-Path $local 'PiuLink'))
+    if ((Test-Path -LiteralPath $piulinkRoot) -and -not (Get-ChildItem -Force -LiteralPath $piulinkRoot -ErrorAction SilentlyContinue)) {
+        Assert-PlainPath $piulinkRoot
+        Remove-Item -LiteralPath $piulinkRoot -Force
     }
     foreach ($key in @('HKCU:\Software\ATIPiu Labs\PiuLink Host','HKCU:\Software\ATIPiu Labs\PiuLink Client')) {
         if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse }
@@ -194,7 +217,7 @@ if ($Uninstall) { Remove-Product; return }
 Add-Type -AssemblyName System.Windows.Forms
 $ask = [Windows.Forms.MessageBox]::Show("将卸载 PiuLink 并检查后台服务、进程、开机启动项和防火墙放行记录。正在进行的远控会断开。继续吗？",'卸载与清理','OKCancel','Question','Button2')
 if ($ask -ne 'OK') { return }
-$data = [Windows.Forms.MessageBox]::Show("同时删除当前 Windows 用户的 PiuLink 设置、保存的电脑、客户端身份和下载缓存？选择「否」可在重装后继续使用。主机配对、备份和显示恢复记录会保留。",'清理个人数据','YesNoCancel','Question','Button2')
+$data = [Windows.Forms.MessageBox]::Show("同时删除当前 Windows 用户的 PiuLink 设置、Host 配对/证书/密钥（RustHost）、历史日志、恢复记录和下载缓存？选择「否」可在重装后继续使用。",'清理个人数据','YesNoCancel','Question','Button2')
 if ($data -eq 'Cancel') { return }
 $ClearUserData = $data -eq 'Yes'
 try { $null = Remove-Product; [void][Windows.Forms.MessageBox]::Show('已卸载。已检查 PiuLink 后台进程、服务、当前用户开机启动项及接收端防火墙放行记录。','PiuLink') }

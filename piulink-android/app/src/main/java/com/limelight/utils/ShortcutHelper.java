@@ -103,9 +103,16 @@ public class ShortcutHelper {
 
             ShortcutInfo existingSinfo = getInfoForId(computer.uuid);
             if (existingSinfo != null) {
-                // Update in place
-                sm.updateShortcuts(Collections.singletonList(sinfo));
-                sm.enableShortcuts(Collections.singletonList(computer.uuid));
+                boolean unchanged = !forceAdd
+                        && !newlyPaired
+                        && existingSinfo.isEnabled()
+                        && java.util.Objects.equals(String.valueOf(existingSinfo.getShortLabel()), computer.name)
+                        && java.util.Objects.equals(String.valueOf(existingSinfo.getLongLabel()), computer.name);
+                if (!unchanged) {
+                    // Update in place
+                    sm.updateShortcuts(Collections.singletonList(sinfo));
+                    sm.enableShortcuts(Collections.singletonList(computer.uuid));
+                }
             }
 
             // Reap shortcuts to make space for this if it's new

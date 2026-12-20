@@ -5,7 +5,7 @@ use piulink_client_engine::{
     receive::{BUFFER_TYPE_PICDATA, BUFFER_TYPE_PPS, BUFFER_TYPE_SPS, BUFFER_TYPE_VPS},
 };
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, Serialize)]
@@ -26,7 +26,7 @@ pub struct SessionStats {
 
 pub struct MacPlatformBridge {
     headless: bool,
-    window_handle: usize,
+    window_handle: AtomicUsize,
     video_format: AtomicI32,
     width: AtomicU32,
     height: AtomicU32,
@@ -52,7 +52,7 @@ impl MacPlatformBridge {
     pub fn new(headless: bool, window_handle: usize) -> Self {
         Self {
             headless,
-            window_handle,
+            window_handle: AtomicUsize::new(window_handle),
             video_format: AtomicI32::new(0x0001),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
@@ -73,6 +73,10 @@ impl MacPlatformBridge {
             has_stage_error: AtomicBool::new(false),
             codec_name: Mutex::new("unknown".to_string()),
         }
+    }
+
+    pub fn clear_window_handle(&self) {
+        self.window_handle.store(0, Ordering::Release);
     }
 
     pub fn frames_decoded(&self) -> u64 {
@@ -283,7 +287,8 @@ impl ClientPlatformBridge for MacPlatformBridge {
         let fmt = self.video_format.load(Ordering::Acquire);
         let w = self.width.load(Ordering::Acquire) as i32;
         let h = self.height.load(Ordering::Acquire) as i32;
-        match VtDecoder::open(fmt, w, h, self.window_handle) {
+        let win = self.window_handle.load(Ordering::Acquire);
+        match VtDecoder::open(fmt, w, h, win) {
             Ok(decoder) => {
                 if let Ok(mut name) = self.codec_name.lock() {
                     *name = decoder.codec_name().to_string();

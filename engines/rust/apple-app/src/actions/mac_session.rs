@@ -34,12 +34,9 @@ impl AppleAppController {
                         self.state.status = msg.clone();
                         return Some(DispatchResult::err(action, msg));
                     }
-                    let mut permit: Option<String> = None;
-                    if let Ok(auth) = rt.authorize_stream_host(&dev_clone, None, false) {
-                        match auth.status.as_str() {
-                            "Authorized" => {
-                                permit = auth.launch_permit;
-                            }
+                    let permit: Option<String> = match rt.authorize_stream_host(&dev_clone, None, false) {
+                        Ok(auth) => match auth.status.as_str() {
+                            "Authorized" => auth.launch_permit,
                             "PasswordRequired" | "ApprovalRequired" | "InvalidPassword" => {
                                 self.pending_connect_app = Some(app_name.clone());
                                 self.pending_connect_device_id = Some(dev_clone.id.clone());
@@ -68,8 +65,18 @@ impl AppleAppController {
                                 self.state.status = msg.clone();
                                 return Some(DispatchResult::err(action, msg));
                             }
+                        },
+                        Err(err) => {
+                            let msg = if err == "invite-target" {
+                                "请先通过直连邀请完成隧道建链后再发起连接。".to_string()
+                            } else {
+                                format!("设备授权失败：{err}")
+                            };
+                            self.state.form_error = Some(msg.clone());
+                            self.state.status = msg.clone();
+                            return Some(DispatchResult::err(action, msg));
                         }
-                    }
+                    };
                     if let Err(err) = rt.launch_stream(
                         &dev_clone,
                         &app_name,

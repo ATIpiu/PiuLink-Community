@@ -131,7 +131,10 @@
                   ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;if((gp 'HKLM:\SYSTEM\CurrentControlSet\Services\SunshineService' -EA 0).ImagePath -like '*PiuLink Host*'){sc.exe stop SunshineService | Out-Null; for($i=0; $i -lt 40; $i++){ $s=Get-Service SunshineService -EA 0; if(-not $s -or $s.Status -eq 'Stopped'){break}; Start-Sleep -Milliseconds 500 }; sc.exe delete SunshineService | Out-Null; for($i=0; $i -lt 20; $i++){ if(-not (Get-Service SunshineService -EA 0)){break}; Start-Sleep -Milliseconds 500 }}&quot;"
                   Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="CleanupPiuLinkDisplayRecoveryOnUninstall" Directory="System64Folder"
-                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;ri (Join-Path $env:LOCALAPPDATA PiuLink\DisplayRecovery) -Rec -Fo -EA 0&quot;"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;$r=Join-Path $env:LOCALAPPDATA 'PiuLink'; foreach($d in 'DisplayRecovery','RustAudioRecovery','TerminalHistory'){ri (Join-Path $r $d) -Rec -Fo -EA 0}; ri (Join-Path $r 'RustHost\*.log') -Fo -EA 0; if((Test-Path -LiteralPath $r) -and -not (gci -LiteralPath $r -Force -EA 0)){ri -LiteralPath $r -Fo -EA 0}&quot;"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="CleanupPiuLinkHostUserDataOnUninstall" Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;$r=Join-Path $env:LOCALAPPDATA 'PiuLink'; ri (Join-Path $r 'RustHost') -Rec -Fo -EA 0; if((Test-Path -LiteralPath $r) -and -not (gci -LiteralPath $r -Force -EA 0)){ri -LiteralPath $r -Fo -EA 0}&quot;"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
     <CustomAction Id="StopPiuLinkHostOnUninstall" Directory="System64Folder"
                   ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;Stop-Process -Name 'PiuLink.Host' -Force -ErrorAction SilentlyContinue&quot;"
@@ -183,6 +186,7 @@
       <Custom Action="StopPiuLinkHostOnUninstall" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot;" />
       <Custom Action="CleanupLegacyPiuLinkServiceOnInstall" Before="InstallServices" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="CleanupPiuLinkDisplayRecoveryOnUninstall" Before="InstallFinalize" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="CleanupPiuLinkHostUserDataOnUninstall" Before="InstallFinalize" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND PIULINK_REMOVE_USER_DATA=&quot;1&quot;" />
     </InstallExecuteSequence>
 
     <StandardDirectory Id="ProgramFiles64Folder">

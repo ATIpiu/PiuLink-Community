@@ -458,10 +458,7 @@ pub fn fetch_app_list(target: &str, timeout: Duration) -> Result<Vec<RemoteApp>>
         "/applist?uniqueid={CLIENT_UNIQUE_ID}&uuid={}",
         uuid::Uuid::new_v4().simple()
     );
-    let body = match https_get_mtls(&host, https_port, &path, &identity, timeout) {
-        Ok(xml) => xml,
-        Err(tls_err) => http_get_plain(&host, http_port, &path, timeout).map_err(|_| tls_err)?,
-    };
+    let body = https_get_mtls(&host, https_port, &path, &identity, timeout)?;
     parse_app_list_xml(&body)
 }
 
@@ -498,10 +495,7 @@ pub fn quit_remote_app(target: &str, timeout: Duration) -> Result<()> {
         "/cancel?uniqueid={CLIENT_UNIQUE_ID}&uuid={}",
         uuid::Uuid::new_v4().simple()
     );
-    let body = match https_get_mtls(&host, https_port, &path, &identity, timeout) {
-        Ok(xml) => xml,
-        Err(tls_err) => http_get_plain(&host, http_port, &path, timeout).map_err(|_| tls_err)?,
-    };
+    let body = https_get_mtls(&host, https_port, &path, &identity, timeout)?;
     let doc = Document::parse(&body).map_err(|e| anyhow::anyhow!("parse /cancel XML: {e}"))?;
     let root = doc.root_element();
     if let Some(code) = root.attribute("status_code") {
@@ -612,10 +606,7 @@ pub fn negotiate_stream_session(cfg: &mut PlayerConfig, timeout: Duration) -> Re
         cfg.fps,
     );
 
-    let body = match https_get_mtls(&host, https_port, &path, &identity, timeout) {
-        Ok(xml) => xml,
-        Err(tls_err) => http_get_plain(&host, http_port, &path, timeout).map_err(|_| tls_err)?,
-    };
+    let body = https_get_mtls(&host, https_port, &path, &identity, timeout)?;
 
     let doc = Document::parse(&body)
         .map_err(|e| anyhow::anyhow!("parse {verb} XML: {e}"))?;
