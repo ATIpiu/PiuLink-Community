@@ -35,6 +35,8 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
             @"game_look": @[@"3D", @"3D视角"],
             @"virtual_wasd": @[@"WASD", @"WASD"],
             @"edit_wasd": @[@"Edit", @"编辑"],
+            @"file_transfer": @[@"Files", @"传文件"],
+            @"gestures": @[@"Help", @"手势"],
             @"menu": @[@"Menu", @"菜单"],
         };
     });
@@ -205,6 +207,8 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
             @{@"id": @"game_look", @"icon": @"scope", @"zh": @"游戏视角", @"en": @"Game Look", @"subZh": @"拖动旋转3D视角", @"subEn": @"Drag to turn 3D camera"},
             @{@"id": @"virtual_wasd", @"icon": @"dpad", @"zh": @"虚拟WASD", @"en": @"Virtual WASD", @"subZh": @"开关虚拟方向盘", @"subEn": @"Toggle virtual WASD pad"},
             @{@"id": @"edit_wasd", @"icon": @"slider.horizontal.3", @"zh": @"编辑WASD", @"en": @"Edit WASD", @"subZh": @"调整位置大小与透明度", @"subEn": @"Drag position, size & opacity"},
+            @{@"id": @"file_transfer", @"icon": @"folder.fill", @"zh": @"文件传输", @"en": @"File Transfer", @"subZh": @"上传或下载电脑文件", @"subEn": @"Upload & download files"},
+            @{@"id": @"gestures", @"icon": @"hand.tap", @"zh": @"手势说明", @"en": @"Touch Gestures", @"subZh": @"查看触控与滚轮手势", @"subEn": @"View touch gesture guide"},
             @{@"id": @"menu", @"icon": @"line.3.horizontal", @"zh": @"串流菜单", @"en": @"Stream menu", @"subZh": @"打开左侧菜单", @"subEn": @"Open menu"},
         ];
     });
@@ -217,7 +221,8 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
         @"arrow.left.arrow.right", @"arrow.uturn.backward", @"xmark", @"list.bullet", @"waveform.path.ecg",
         @"scope", @"dpad", @"slider.horizontal.3", @"gamecontroller.fill",
         @"mic.fill", @"cursorarrow", @"line.3.horizontal", @"pip.enter", @"bolt.fill",
-        @"doc.on.doc", @"doc.on.clipboard", @"square.and.arrow.down", @"magnifyingglass", @"lock.fill"
+        @"doc.on.doc", @"doc.on.clipboard", @"square.and.arrow.down", @"magnifyingglass", @"lock.fill",
+        @"folder.fill", @"hand.tap"
     ];
 }
 
@@ -255,6 +260,15 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
         @{@"label": @"Space", @"vk": @(0x20)},
         @{@"label": @"Backspace", @"vk": @(0x08)},
         @{@"label": @"Delete", @"vk": @(0x2E)},
+        @{@"label": @"Insert", @"vk": @(0x2D)},
+        @{@"label": @"Home", @"vk": @(0x24)},
+        @{@"label": @"End", @"vk": @(0x23)},
+        @{@"label": @"PgUp", @"vk": @(0x21)},
+        @{@"label": @"PgDn", @"vk": @(0x22)},
+        @{@"label": @"Up", @"vk": @(0x26)},
+        @{@"label": @"Down", @"vk": @(0x28)},
+        @{@"label": @"Left", @"vk": @(0x25)},
+        @{@"label": @"Right", @"vk": @(0x27)},
         @{@"label": @"PrtSc", @"vk": @(0x2C)},
         @{@"label": @"F1", @"vk": @(0x70)}, @{@"label": @"F2", @"vk": @(0x71)},
         @{@"label": @"F3", @"vk": @(0x72)}, @{@"label": @"F4", @"vk": @(0x73)},
@@ -483,7 +497,7 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
         case 1: return self.draft.type == PLRightDockItemTypeFunction
             ? (NSInteger)[PLRightDockConfig availableFunctions].count
             : (NSInteger)[PLRightDockConfig shortcutPresets].count;
-        case 2: return self.draft.type == PLRightDockItemTypeShortcut ? 5 : 1;
+        case 2: return self.draft.type == PLRightDockItemTypeShortcut ? 6 : 1;
         default: return (NSInteger)[PLRightDockConfig availableIcons].count;
     }
 }
@@ -524,9 +538,13 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
             cell.textLabel.text = names[(NSUInteger)indexPath.row];
             cell.accessoryType = (self.draft.modifiers & masks[indexPath.row])
                 ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
-        } else {
+        } else if (indexPath.row == 4) {
             cell.textLabel.text = PLDockText(@"Target Key", @"目标按键");
             cell.detailTextLabel.text = [PLRightDockConfig formatChordWithKeyCode:self.draft.keyCode modifiers:0];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else {
+            cell.textLabel.text = PLDockText(@"Custom Label", @"自定义名称");
+            cell.detailTextLabel.text = self.draft.label.length > 0 ? self.draft.label : PLDockText(@"Auto", @"自动");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
     } else if (indexPath.section == 2) {
@@ -571,7 +589,7 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
             NSInteger masks[4] = {2, 4, 1, 8};
             self.draft.modifiers ^= masks[indexPath.row];
             [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
-        } else {
+        } else if (indexPath.row == 4) {
             UIAlertController *sheet = [UIAlertController alertControllerWithTitle:PLDockText(@"Target Key", @"选择按键")
                                                                            message:nil
                                                                     preferredStyle:UIAlertControllerStyleActionSheet];
@@ -587,6 +605,19 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
             sheet.popoverPresentationController.sourceView = tableView;
             sheet.popoverPresentationController.sourceRect = [tableView rectForRowAtIndexPath:indexPath];
             [self presentViewController:sheet animated:YES completion:nil];
+        } else {
+            UIAlertController *prompt = [UIAlertController alertControllerWithTitle:PLDockText(@"Custom Label", @"自定义名称")
+                                                                            message:nil
+                                                                     preferredStyle:UIAlertControllerStyleAlert];
+            [prompt addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+                tf.text = self.draft.label;
+            }];
+            [prompt addAction:[UIAlertAction actionWithTitle:PLDockText(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
+            [prompt addAction:[UIAlertAction actionWithTitle:PLDockText(@"OK", @"确定") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                self.draft.label = prompt.textFields.firstObject.text ?: @"";
+                [tableView reloadData];
+            }]];
+            [self presentViewController:prompt animated:YES completion:nil];
         }
     } else if (indexPath.section == 2) {
         UIAlertController *prompt = [UIAlertController alertControllerWithTitle:PLDockText(@"Custom Label", @"自定义名称")

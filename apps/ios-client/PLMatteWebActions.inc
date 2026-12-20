@@ -21,23 +21,80 @@
         [defaults boolForKey:@"PiuLink.PictureInPictureOnBackground"];
     NSString *theme = [defaults stringForKey:@"PiuLink.MatteTheme"];
     if (![@[@"light", @"dark", @"system"] containsObject:theme]) theme = @"light";
+    BOOL smartDisplay = [defaults objectForKey:@"PiuLink.MatteSmartDisplay"] == nil ||
+        [defaults boolForKey:@"PiuLink.MatteSmartDisplay"];
+    BOOL escPassthrough = [defaults objectForKey:@"PiuLink.EscPassthrough"] == nil ||
+        [defaults boolForKey:@"PiuLink.EscPassthrough"];
+    BOOL streamBottomBar = [defaults objectForKey:@"PiuLink.StreamBottomBar"] == nil ||
+        [defaults boolForKey:@"PiuLink.StreamBottomBar"];
+    BOOL streamHandleAutoDim = [defaults objectForKey:@"PiuLink.StreamHandleAutoDim"] == nil ||
+        [defaults boolForKey:@"PiuLink.StreamHandleAutoDim"];
+    BOOL portraitSuperScreen = [defaults boolForKey:@"PiuLink.PortraitSuperScreen"];
+    BOOL holdLossQuality = [defaults objectForKey:@"PiuLink.HoldLossQuality"] == nil ||
+        [defaults boolForKey:@"PiuLink.HoldLossQuality"];
+    BOOL saveMeteredData = [defaults boolForKey:@"PiuLink.SaveMeteredData"];
+    BOOL disableWarnings = [defaults boolForKey:@"PiuLink.DisableWarnings"];
+    BOOL autoTextKeyboard = [defaults objectForKey:@"PiuLink.AutoTextKeyboard"] == nil ||
+        [defaults boolForKey:@"PiuLink.AutoTextKeyboard"];
+    BOOL directInviteNetwork = [defaults objectForKey:@"PiuLink.DirectInviteNetwork"] == nil ||
+        [defaults boolForKey:@"PiuLink.DirectInviteNetwork"];
+    NSString *touchpadSpeed = [defaults stringForKey:@"PiuLink.TouchpadSpeed"];
+    if (![@[@"0.5", @"0.75", @"1.0", @"1.25", @"1.5", @"2.0"] containsObject:touchpadSpeed]) touchpadSpeed = @"1.0";
+    NSString *bottomShortcutMode = [defaults stringForKey:@"PiuLink.BottomShortcutMode"];
+    if (![@[@"bottom_lifted", @"top_dock", @"off"] containsObject:bottomShortcutMode]) {
+        bottomShortcutMode = streamBottomBar ? @"bottom_lifted" : @"off";
+    }
+    NSString *hostGamepadMode = [defaults stringForKey:@"PiuLink.HostGamepadMode"];
+    if (![@[@"host", @"xbox", @"ps"] containsObject:hostGamepadMode]) hostGamepadMode = @"host";
+    NSString *hostMicBackend = [defaults stringForKey:@"PiuLink.HostMicBackend"];
+    if (![@[@"host", @"wasapi", @"usbip"] containsObject:hostMicBackend]) hostMicBackend = @"host";
+    NSString *backgroundTimeout = [defaults stringForKey:@"PiuLink.BackgroundTimeout"];
+    if (![@[@"5", @"10", @"15", @"30", @"0"] containsObject:backgroundTimeout]) backgroundTimeout = @"15";
+    NSInteger bitrateModeVal = PLBitrateMode(defaults);
+    NSString *autoBitrateMode = bitrateModeVal == 1 ? @"smooth" : (bitrateModeVal == 3 ? @"quality" : @"balanced");
+    NSInteger audioCfg = prefs.audioConfig.integerValue;
+    NSString *audioChannel = audioCfg == 8 ? @"7.1" : (audioCfg == 6 ? @"5.1" : @"2.0");
+    NSString *resolution = [defaults boolForKey:@"PiuLink.AutoResolution"]
+        ? @"auto"
+        : [NSString stringWithFormat:@"%@x%@", prefs.width, prefs.height];
     return @{
-        @"resolution": [NSString stringWithFormat:@"%@x%@", prefs.width, prefs.height],
+        @"resolution": resolution,
         @"fps": prefs.framerate.stringValue ?: @"60",
         @"maxFps": @(UIScreen.mainScreen.maximumFramesPerSecond),
         @"bitrateKbps": prefs.bitrate ?: @20000,
-        @"autoBitrate": @(PLBitrateMode(defaults) != 0),
+        @"autoBitrate": @(bitrateModeVal != 0),
+        @"autoBitrateMode": autoBitrateMode,
         @"defaultPort": @48989,
         @"colorRange": colorRange,
-        @"smartDisplay": @([defaults boolForKey:@"PiuLink.MatteSmartDisplay"]),
+        @"audioChannel": audioChannel,
+        @"smartDisplay": @(smartDisplay),
+        @"portraitSuperScreen": @(portraitSuperScreen),
+        @"escPassthrough": @(escPassthrough),
+        @"streamBottomBar": @(streamBottomBar),
+        @"bottomShortcutMode": bottomShortcutMode,
+        @"streamHandleAutoDim": @(streamHandleAutoDim),
         @"trackpad": @(!prefs.absoluteTouchMode),
         @"absMouse": @(prefs.absoluteTouchMode),
+        @"touchpadSpeed": touchpadSpeed,
         @"localCursor": @([defaults boolForKey:@"PiuLink.MatteLocalCursor"]),
+        @"btMouseSupport": @(prefs.btMouseSupport),
+        @"autoTextKeyboard": @(autoTextKeyboard),
+        @"onscreenControls": prefs.onscreenControls ?: @0,
+        @"multiController": @(prefs.multiController),
         @"swapGamepadFaceButtons": @(prefs.swapABXYButtons),
+        @"hostGamepadMode": hostGamepadMode,
+        @"hostMicBackend": hostMicBackend,
+        @"optimizeGames": @(prefs.optimizeGames),
         @"pictureInPicture": @(pictureInPicture),
+        @"backgroundTimeout": backgroundTimeout,
+        @"directInviteNetwork": @(directInviteNetwork),
         @"hostAudio": @(prefs.playAudioOnPC),
         @"videoFormat": codec < codecs.count ? codecs[codec] : @"auto",
         @"hdr": @(prefs.enableHdr),
+        @"framePacing": @(prefs.useFramePacing),
+        @"holdLossQuality": @(holdLossQuality),
+        @"saveMeteredData": @(saveMeteredData),
+        @"disableWarnings": @(disableWarnings),
         @"perfOverlay": @(prefs.statsOverlay),
         @"theme": theme,
         @"transparent": @(!PLMatteSolid()),
@@ -57,13 +114,58 @@
         @"matte_transparent": PLMatteSolidPreference,
         @"matte_reduced_motion": PLMatteReducedMotionPreference,
         @"checkbox_smart_display": @"PiuLink.MatteSmartDisplay",
+        @"checkbox_portrait_super_screen": @"PiuLink.PortraitSuperScreen",
+        @"checkbox_esc_passthrough": @"PiuLink.EscPassthrough",
+        @"checkbox_stream_bottom_bar": @"PiuLink.StreamBottomBar",
+        @"checkbox_stream_handle_auto_dim": @"PiuLink.StreamHandleAutoDim",
         @"checkbox_local_cursor": @"PiuLink.MatteLocalCursor",
         @"checkbox_picture_in_picture": @"PiuLink.PictureInPictureOnBackground",
+        @"checkbox_hold_loss_quality": @"PiuLink.HoldLossQuality",
+        @"checkbox_save_metered_data": @"PiuLink.SaveMeteredData",
+        @"checkbox_disable_warnings": @"PiuLink.DisableWarnings",
+        @"checkbox_auto_text_keyboard": @"PiuLink.AutoTextKeyboard",
+        @"checkbox_direct_invite_network": @"PiuLink.DirectInviteNetwork",
     };
     NSString *preference = booleans[key];
     if (preference) {
         [defaults setBool:[key isEqualToString:@"matte_transparent"] ? !flag : flag forKey:preference];
+        if ([key isEqualToString:@"checkbox_stream_bottom_bar"]) {
+            NSString *curMode = [defaults stringForKey:@"PiuLink.BottomShortcutMode"];
+            [defaults setObject:(flag ? ([curMode isEqualToString:@"top_dock"] ? @"top_dock" : @"bottom_lifted") : @"off")
+                         forKey:@"PiuLink.BottomShortcutMode"];
+        }
         [_plHomeBackdrop refreshAppearance];
+        [_plMatteWeb updateSettings:[self plWebSettings]];
+        return;
+    }
+    if ([key isEqualToString:@"bottom_shortcut_mode"]) {
+        if (![@[@"bottom_lifted", @"top_dock", @"off"] containsObject:stringValue]) return;
+        [defaults setObject:stringValue forKey:@"PiuLink.BottomShortcutMode"];
+        [defaults setBool:![stringValue isEqualToString:@"off"] forKey:@"PiuLink.StreamBottomBar"];
+        [_plMatteWeb updateSettings:[self plWebSettings]];
+        return;
+    }
+    if ([key isEqualToString:@"list_touchpad_pointer_speed"]) {
+        if (![@[@"0.5", @"0.75", @"1.0", @"1.25", @"1.5", @"2.0"] containsObject:stringValue]) return;
+        [defaults setObject:stringValue forKey:@"PiuLink.TouchpadSpeed"];
+        [_plMatteWeb updateSettings:[self plWebSettings]];
+        return;
+    }
+    if ([key isEqualToString:@"host_gamepad_mode"]) {
+        if (![@[@"host", @"xbox", @"ps"] containsObject:stringValue]) return;
+        [defaults setObject:stringValue forKey:@"PiuLink.HostGamepadMode"];
+        [_plMatteWeb updateSettings:[self plWebSettings]];
+        return;
+    }
+    if ([key isEqualToString:@"host_microphone_backend"]) {
+        if (![@[@"host", @"wasapi", @"usbip"] containsObject:stringValue]) return;
+        [defaults setObject:stringValue forKey:@"PiuLink.HostMicBackend"];
+        [_plMatteWeb updateSettings:[self plWebSettings]];
+        return;
+    }
+    if ([key isEqualToString:@"list_background_timeout"]) {
+        if (![@[@"5", @"10", @"15", @"30", @"0"] containsObject:stringValue]) return;
+        [defaults setObject:stringValue forKey:@"PiuLink.BackgroundTimeout"];
         [_plMatteWeb updateSettings:[self plWebSettings]];
         return;
     }
@@ -82,15 +184,31 @@
         return;
     }
     if ([key isEqualToString:@"checkbox_auto_bitrate"]) {
-        if (flag && PLBitrateMode(defaults) == 0) [defaults setInteger:1 forKey:PLBitrateModePreference];
+        if (flag && PLBitrateMode(defaults) == 0) [defaults setInteger:2 forKey:PLBitrateModePreference];
         else if (!flag) [defaults setInteger:0 forKey:PLBitrateModePreference];
+        [_plMatteWeb updateSettings:[self plWebSettings]];
+        return;
+    }
+    if ([key isEqualToString:@"list_auto_bitrate_mode"]) {
+        NSInteger mode = 0;
+        if ([stringValue isEqualToString:@"smooth"]) mode = 1;
+        else if ([stringValue isEqualToString:@"balanced"]) mode = 2;
+        else if ([stringValue isEqualToString:@"quality"]) mode = 3;
+        if (mode == 0) return;
+        [defaults setInteger:mode forKey:PLBitrateModePreference];
         [_plMatteWeb updateSettings:[self plWebSettings]];
         return;
     }
     DataManager *data = [DataManager new];
     TemporarySettings *prefs = [data getSettings];
     if ([key isEqualToString:@"list_resolution"]) {
-        NSArray *parts = [[stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] componentsSeparatedByString:@"x"];
+        NSString *trimmed = [stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([trimmed isEqualToString:@"auto"]) {
+            [defaults setBool:YES forKey:@"PiuLink.AutoResolution"];
+            [_plMatteWeb updateSettings:[self plWebSettings]];
+            return;
+        }
+        NSArray *parts = [trimmed componentsSeparatedByString:@"x"];
         if (parts.count != 2) return;
         NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
         if ([parts[0] length] == 0 || [parts[1] length] == 0 ||
@@ -99,8 +217,14 @@
         NSInteger w = [parts[0] integerValue];
         NSInteger h = [parts[1] integerValue];
         if (w < 320 || w > 8192 || h < 240 || h > 8192 || (w % 2) != 0 || (h % 2) != 0) return;
+        [defaults setBool:NO forKey:@"PiuLink.AutoResolution"];
         prefs.width = @(w);
         prefs.height = @(h);
+    } else if ([key isEqualToString:@"list_audio_channel"]) {
+        if ([stringValue isEqualToString:@"2.0"]) prefs.audioConfig = @2;
+        else if ([stringValue isEqualToString:@"5.1"]) prefs.audioConfig = @6;
+        else if ([stringValue isEqualToString:@"7.1"]) prefs.audioConfig = @8;
+        else return;
     } else if ([key isEqualToString:@"list_fps"]) {
         if (![@[@"30", @"60", @"90", @"120"] containsObject:stringValue]) return;
         prefs.framerate = @(MIN(stringValue.integerValue, UIScreen.mainScreen.maximumFramesPerSecond));
@@ -113,9 +237,17 @@
         prefs.preferredCodec = (int)index;
     } else if ([key isEqualToString:@"checkbox_touchscreen_trackpad"]) prefs.absoluteTouchMode = !flag;
     else if ([key isEqualToString:@"checkbox_absolute_mouse_mode"]) prefs.absoluteTouchMode = flag;
-    else if ([key isEqualToString:@"checkbox_swap_gamepad_face_buttons"]) prefs.swapABXYButtons = flag;
+    else if ([key isEqualToString:@"checkbox_bt_mouse_support"]) prefs.btMouseSupport = flag;
+    else if ([key isEqualToString:@"checkbox_multi_controller"]) prefs.multiController = flag;
+    else if ([key isEqualToString:@"list_onscreen_controls"]) {
+        NSInteger level = stringValue.integerValue;
+        if (level < 0 || level > 3) return;
+        prefs.onscreenControls = @(level);
+    } else if ([key isEqualToString:@"checkbox_swap_gamepad_face_buttons"]) prefs.swapABXYButtons = flag;
     else if ([key isEqualToString:@"checkbox_host_audio"]) prefs.playAudioOnPC = flag;
+    else if ([key isEqualToString:@"checkbox_enable_sops"]) prefs.optimizeGames = flag;
     else if ([key isEqualToString:@"checkbox_enable_hdr"]) prefs.enableHdr = flag;
+    else if ([key isEqualToString:@"checkbox_frame_pacing"]) prefs.useFramePacing = flag;
     else if ([key isEqualToString:@"checkbox_enable_perf_overlay"]) prefs.statsOverlay = flag;
     else return;
 
@@ -314,7 +446,9 @@
     [_plMatteWeb updateConnecting:YES message:@"正在连接…" hostID:host.uuid];
     BOOL hostBusy = host.currentGame.length && ![host.currentGame isEqualToString:@"0"];
     BOOL pairedHost = host.pairState == PairStatePaired && host.serverCert.length > 0;
-    if ([NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.MatteSmartDisplay"] && pairedHost && !hostBusy) {
+    BOOL smartDisplayEnabled = [NSUserDefaults.standardUserDefaults objectForKey:@"PiuLink.MatteSmartDisplay"] == nil ||
+        [NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.MatteSmartDisplay"];
+    if (smartDisplayEnabled && pairedHost && !hostBusy) {
         if (![self plCanChooseDisplayForHost:host]) {
             [self plFinishWebConnection];
             [_plMatteWeb toast:@"当前无法开启隔离隐私桌面。请检查主机能力或结束现有串流。"];
@@ -595,6 +729,11 @@
     if ([command isEqualToString:@"openHistory"]) { [self plShowHistory]; return; }
     if ([command isEqualToString:@"openSetupWizard"]) { [self plShowNewConnectionGuide]; return; }
     if ([command isEqualToString:@"openFullSettings"]) { [self plToggleSettings]; return; }
+    if ([command isEqualToString:@"openGestureGuide"]) {
+        TemporarySettings *prefs = [[[DataManager alloc] init] getSettings];
+        [PLStreamGesturesGuideViewController presentFrom:[self activeViewController] absoluteTouch:prefs.absoluteTouchMode];
+        return;
+    }
 #ifndef PIULINK_APP_STORE
     if ([command isEqualToString:@"openUpdates"]) { PLCheckUpdate([self activeViewController]); return; }
 #endif

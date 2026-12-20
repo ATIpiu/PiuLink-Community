@@ -449,12 +449,14 @@ pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
                 "enableHdr": stream.hdr,
                 "desktopMouseMode": stream.desktop_mouse,
                 "gatherWindows": stream.gather_windows,
-                "autoBitrate": stream.bitrate_mode != "manual",
+                "autoBitrate": stream.bitrate_mode != "manual" && stream.bitrate_mode != "fixed",
                 "contentAdaptive": stream.content_adaptive,
-                "showPerformanceOverlay": false,
+                "showPerformanceOverlay": stream.show_perf_overlay,
+                "showVirtualGamepad": stream.show_virtual_gamepad,
                 "enableVsync": stream.vsync,
                 "framePacing": stream.frame_pacing,
                 "audioConfiguration": stream.audio_mode,
+                "audioSink": stream.audio_sink,
                 "multiController": stream.multiple_gamepads,
                 "playAudioOnHost": stream.audio_on_host,
                 "muteOnFocusLoss": stream.mute_on_blur,
@@ -466,10 +468,17 @@ pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
                 "gamepadDeadzonePercent": stream.gamepad_deadzone_percent,
                 "displayScalePercent": stream.display_scale_percent,
                 "shareClipboard": stream.share_clipboard,
+                "clipboardPrivacyFilter": stream.clipboard_privacy_filter,
+                "virtualFileDrag": stream.virtual_file_drag,
+                "privacyScreen": stream.privacy_screen,
+                "portraitSuperScreen": stream.portrait_super_screen,
+                "smartDisplay": stream.smart_display,
                 "autoBitratePreference": stream.bitrate_mode,
                 "holdQualityOnLoss": stream.hold_quality_on_loss,
                 "hostGamepad": stream.host_gamepad,
                 "hostMicrophone": stream.host_microphone,
+                "autoMicrophoneOnDemand": stream.auto_microphone_on_demand,
+                "customRendezvousServers": stream.custom_rendezvous_servers,
                 "macSharedRustReceiver": stream.shared_rust,
             }),
         );
@@ -557,8 +566,12 @@ fn apply_stream_settings_json(stream: &mut StreamSettingsState, ss: &Map<String,
     if let Some(v) = ss.get("enableYuv444").and_then(Value::as_bool) {
         stream.yuv444 = v;
     }
-    if let Some(v) = ss.get("captureSystemKeys").and_then(Value::as_bool) {
-        stream.capture_system_keys = v;
+    if let Some(v) = ss.get("captureSystemKeys").and_then(Value::as_str) {
+        if !v.is_empty() {
+            stream.capture_system_keys = v.to_owned();
+        }
+    } else if let Some(v) = ss.get("captureSystemKeys").and_then(Value::as_bool) {
+        stream.capture_system_keys = if v { "fullscreen".into() } else { "never".into() };
     }
     if let Some(v) = ss.get("colorRange").and_then(Value::as_str) {
         if !v.is_empty() {
@@ -582,11 +595,51 @@ fn apply_stream_settings_json(stream: &mut StreamSettingsState, ss: &Map<String,
     if let Some(v) = ss.get("holdQualityOnLoss").and_then(Value::as_bool) {
         stream.hold_quality_on_loss = v;
     }
-    if let Some(v) = ss.get("hostGamepad").and_then(Value::as_bool) {
-        stream.host_gamepad = v;
+    if let Some(v) = ss.get("hostGamepad").and_then(Value::as_str) {
+        if !v.is_empty() {
+            stream.host_gamepad = v.to_owned();
+        }
     }
-    if let Some(v) = ss.get("hostMicrophone").and_then(Value::as_bool) {
-        stream.host_microphone = v;
+    if let Some(v) = ss.get("hostMicrophone").and_then(Value::as_str) {
+        if !v.is_empty() {
+            stream.host_microphone = v.to_owned();
+        }
+    }
+    if let Some(v) = ss.get("autoMicrophoneOnDemand").and_then(Value::as_bool) {
+        stream.auto_microphone_on_demand = v;
+    }
+    if let Some(v) = ss.get("clipboardPrivacyFilter").and_then(Value::as_bool) {
+        stream.clipboard_privacy_filter = v;
+    }
+    if let Some(v) = ss.get("virtualFileDrag").and_then(Value::as_bool) {
+        stream.virtual_file_drag = v;
+    }
+    if let Some(v) = ss.get("privacyScreen").and_then(Value::as_bool) {
+        stream.privacy_screen = v;
+    }
+    if let Some(v) = ss.get("showPerformanceOverlay").or_else(|| ss.get("showPerfOverlay")).and_then(Value::as_bool) {
+        stream.show_perf_overlay = v;
+    }
+    if let Some(v) = ss.get("showVirtualGamepad").and_then(Value::as_bool) {
+        stream.show_virtual_gamepad = v;
+    }
+    if let Some(v) = ss.get("audioSink").and_then(Value::as_str) {
+        if !v.is_empty() {
+            stream.audio_sink = v.to_owned();
+        }
+    }
+    if let Some(v) = ss.get("portraitSuperScreen").and_then(Value::as_bool) {
+        stream.portrait_super_screen = v;
+    }
+    if let Some(v) = ss.get("smartDisplay").and_then(Value::as_bool) {
+        stream.smart_display = v;
+    }
+    if let Some(arr) = ss.get("customRendezvousServers").and_then(Value::as_array) {
+        stream.custom_rendezvous_servers = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
     }
     if let Some(v) = ss.get("macSharedRustReceiver").and_then(Value::as_bool) {
         stream.shared_rust = v;

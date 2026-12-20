@@ -67,6 +67,7 @@ impl MacRuntime {
                 state.host_settings.running = true;
                 let _ = self.refresh_device_access(state);
                 let _ = self.refresh_invite_state(state);
+                let _ = self.list_host_virtual_displays(state);
                 if state.host_settings.has_password && !state.host_settings.invite_enabled {
                     let _ = self.create_invite(state);
                 }

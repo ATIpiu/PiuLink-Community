@@ -117,6 +117,8 @@ def main():
         info_data["NSMicrophoneUsageDescription"] = (
             "When you turn on microphone sharing, PiuLink sends audio from your device to your paired streaming host."
         )
+        info_data["UIFileSharingEnabled"] = True
+        info_data["LSSupportsOpeningDocumentsInPlace"] = True
         info.write_bytes(plistlib.dumps(info_data, sort_keys=False))
         zh_strings = checkout / "Limelight/zh-Hans.lproj/InfoPlist.strings"
         if zh_strings.is_file():
@@ -130,7 +132,11 @@ def main():
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m", "PLHostDevices.h", "PLHostDevices.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m",
                      "PLPictureInPicture.h", "PLPreparedResume.h", "PLSendFile.h", "PLMatteWebHome.h", "PLMatteWebActions.inc",
-                     "PLRightDock.h", "PLRightDock.m", "PLVirtualWasd.h", "PLVirtualWasd.m", "PrivacyInfo.xcprivacy"):
+                     "PLRightDock.h", "PLRightDock.m", "PLVirtualWasd.h", "PLVirtualWasd.m",
+                     "PLStreamGesturesGuide.h", "PLStreamGesturesGuide.m",
+                     "PLBottomShortcutBar.h", "PLBottomShortcutBar.m",
+                     "PLStreamFileTransfer.h", "PLStreamFileTransfer.m",
+                     "PrivacyInfo.xcprivacy"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
         for asset in ("PLHostCover.imageset", "PLRailMark.imageset"):
             shutil.copytree(sources / asset, checkout / "Limelight/Images.xcassets" / asset)
@@ -157,17 +163,20 @@ def main():
                    line.replace("PLUpdate.m", "PLHostDevices.m").replace("504C55504454", "504C48444556"),
                    line.replace("PLUpdate.m", "PLInviteScanner.m").replace("504C55504454", "504C51525343"),
                    line.replace("PLUpdate.m", "PLRightDock.m").replace("504C55504454", "504C5244434B"),
-                   line.replace("PLUpdate.m", "PLVirtualWasd.m").replace("504C55504454", "504C56574153")]
+                   line.replace("PLUpdate.m", "PLVirtualWasd.m").replace("504C55504454", "504C56574153"),
+                   line.replace("PLUpdate.m", "PLStreamGesturesGuide.m").replace("504C55504454", "504C47535447"),
+                   line.replace("PLUpdate.m", "PLBottomShortcutBar.m").replace("504C55504454", "504C42534854"),
+                   line.replace("PLUpdate.m", "PLStreamFileTransfer.m").replace("504C55504454", "504C4654524E")]
                   if "PLUpdate.m" in line else [line])]
         # Set the iOS build number in the editable project as well as CI.
         project_text = "".join(lines)
         import re
         project_text, count = re.subn(
             r"(CURRENT_PROJECT_VERSION = )1(;(?:(?![{}]).)*?MARKETING_VERSION = 0\.1\.6;)",
-            r"\g<1>128\2", project_text, flags=re.DOTALL)
+            r"\g<1>129\2", project_text, flags=re.DOTALL)
         if count != 2:
             raise ValueError("Unexpected iOS build version settings")
-        project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.1.27;")
+        project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.1.28;")
         # Xcode's recommended deployment target changes across SDKs. Keep the iOS
         # app target in sync with the Rust library and documented minimum.
         project_text, count = re.subn(
@@ -264,7 +273,13 @@ def main():
         stream_vc = checkout / "Limelight/ViewControllers/StreamFrameViewController.m"
         vc_text = stream_vc.read_text(encoding="utf-8")
         if "PLRightDock.h" not in vc_text:
-            imports = '#import "../PLRightDock.h"\n#import "../PLVirtualWasd.h"\n'
+            imports = (
+                '#import "../PLRightDock.h"\n'
+                '#import "../PLVirtualWasd.h"\n'
+                '#import "../PLStreamGesturesGuide.h"\n'
+                '#import "../PLBottomShortcutBar.h"\n'
+                '#import "../PLStreamFileTransfer.h"\n'
+            )
             if "PLStreamEngine.h" not in vc_text:
                 imports += '#import "../PLStreamEngine.h"\n'
             vc_text = imports + vc_text
@@ -275,6 +290,8 @@ def main():
                 ivar_anchor,
                 ivar_anchor + """
     PLRightDockView *_rightDockView;
+    PLBottomShortcutBarView *_bottomShortcutBar;
+    NSTimer *_streamHandleDimTimer;
     PLVirtualWasdView *_virtualWasdView;
     UIView *_gameLookOverlay;
     UIPanGestureRecognizer *_gameLookPan;
@@ -327,7 +344,15 @@ def main():
         [weakDockSelf openRightDockEditor];
     };
     [self.view addSubview:_rightDockView];
-    [_rightDockView setAction:@"virtual_wasd" active:_virtualWasdView.config.visible];""",
+    [_rightDockView setAction:@"virtual_wasd" active:_virtualWasdView.config.visible];
+
+    _bottomShortcutBar = [[PLBottomShortcutBarView alloc] initWithFrame:CGRectZero];
+    _bottomShortcutBar.hidden = YES;
+    _bottomShortcutBar.presenter = self;
+    _bottomShortcutBar.onSendChord = ^(short vk, char mods) {
+        [weakDockSelf sendRightDockChordWithKeyCode:vk modifiers:mods];
+    };
+    [self.view addSubview:_bottomShortcutBar];""",
                 1,
             )
             constraint_anchor = "        [_streamMenuHandle.heightAnchor constraintEqualToConstant:80],"
@@ -337,21 +362,24 @@ def main():
                 constraint_anchor,
                 constraint_anchor + """
         [_rightDockView.rightAnchor constraintEqualToAnchor:safe.rightAnchor constant:-4],
-        [_rightDockView.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],""",
+        [_rightDockView.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+        [_bottomShortcutBar.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [_bottomShortcutBar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-46],
+        [_bottomShortcutBar.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-24],""",
                 1,
             )
             # Keep visibility synced with _streamMenuHandle
             vc_text = vc_text.replace(
                 "    _streamMenuHandle.hidden = YES;\n",
-                "    _streamMenuHandle.hidden = YES;\n    _rightDockView.hidden = YES;\n    _gameLookOverlay.hidden = YES;\n    [_virtualWasdView releaseAllKeys];\n    _virtualWasdView.hidden = YES;\n",
+                "    _streamMenuHandle.hidden = YES;\n    [_streamHandleDimTimer invalidate];\n    _streamHandleDimTimer = nil;\n    _rightDockView.hidden = YES;\n    _bottomShortcutBar.hidden = YES;\n    _gameLookOverlay.hidden = YES;\n    [_virtualWasdView releaseAllKeys];\n    _virtualWasdView.hidden = YES;\n",
             )
             vc_text = vc_text.replace(
                 "    _streamMenuHandle.hidden = !_streamMenuReady;",
-                "    _streamMenuHandle.hidden = !_streamMenuReady;\n    _rightDockView.hidden = !_streamMenuReady;\n    _gameLookOverlay.hidden = !_streamMenuReady || !_gameLookActive;\n    _virtualWasdView.hidden = !_streamMenuReady || (!_virtualWasdView.config.visible && !_virtualWasdView.editing);",
+                "    _streamMenuHandle.hidden = !_streamMenuReady;\n    _rightDockView.hidden = !_streamMenuReady;\n    _bottomShortcutBar.hidden = !_streamMenuReady || ![self isStreamBottomBarEnabled];\n    _gameLookOverlay.hidden = !_streamMenuReady || !_gameLookActive;\n    _virtualWasdView.hidden = !_streamMenuReady || (!_virtualWasdView.config.visible && !_virtualWasdView.editing);\n    if (_streamMenuReady) [self wakeStreamHandleAndScheduleDim];",
             )
             vc_text = vc_text.replace(
                 "        strongSelf->_streamMenuHandle.hidden = NO;",
-                "        strongSelf->_streamMenuHandle.hidden = NO;\n        strongSelf->_rightDockView.hidden = NO;\n        strongSelf->_gameLookOverlay.hidden = !strongSelf->_gameLookActive;\n        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);",
+                "        strongSelf->_streamMenuHandle.hidden = NO;\n        strongSelf->_rightDockView.hidden = NO;\n        strongSelf->_bottomShortcutBar.hidden = ![strongSelf isStreamBottomBarEnabled];\n        strongSelf->_gameLookOverlay.hidden = !strongSelf->_gameLookActive;\n        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);\n        [strongSelf wakeStreamHandleAndScheduleDim];",
             )
             vc_text = vc_text.replace(
                 "[_streamView releaseAllStreamInput];",
@@ -501,12 +529,121 @@ def main():
         [self toggleVirtualWasd];
     } else if ([action isEqualToString:@"edit_wasd"]) {
         [self toggleEditVirtualWasd];
+    } else if ([action isEqualToString:@"file_transfer"]) {
+        [self openStreamFileTransfer];
+    } else if ([action isEqualToString:@"gestures"]) {
+        [self openStreamGestureGuide];
     } else if ([action isEqualToString:@"menu"]) {
         [self openStreamMenu];
     }
 }
 
+- (BOOL)isStreamBottomBarEnabled {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    return [defaults objectForKey:@"PiuLink.StreamBottomBar"] == nil ||
+        [defaults boolForKey:@"PiuLink.StreamBottomBar"];
+}
+
+- (BOOL)isStreamHandleAutoDimEnabled {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    return [defaults objectForKey:@"PiuLink.StreamHandleAutoDim"] == nil ||
+        [defaults boolForKey:@"PiuLink.StreamHandleAutoDim"];
+}
+
+- (void)wakeStreamHandleAndScheduleDim {
+    [_streamHandleDimTimer invalidate];
+    _streamHandleDimTimer = nil;
+    _streamMenuHandle.alpha = 1.0;
+    if (![self isStreamHandleAutoDimEnabled] || _streamMenuOpen || _streamMenuHandle.hidden) return;
+    __weak typeof(self) weakSelf = self;
+    _streamHandleDimTimer = [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:NO block:^(NSTimer *timer) {
+        StreamFrameViewController *owner = weakSelf;
+        if (!owner || owner->_streamMenuOpen || owner->_streamMenuHandle.hidden || ![owner isStreamHandleAutoDimEnabled]) return;
+        [UIView animateWithDuration:0.35 animations:^{
+            owner->_streamMenuHandle.alpha = 0.36;
+        }];
+    }];
+}
+
+- (void)changeStreamBottomBar:(UISwitch *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:sender.isOn forKey:@"PiuLink.StreamBottomBar"];
+    _bottomShortcutBar.hidden = !_streamMenuReady || !sender.isOn;
+}
+
+- (void)openStreamGestureGuide {
+    if (_streamMenuOpen) [self closeStreamMenu];
+    [_streamView releaseAllStreamInput];
+    [PLStreamGesturesGuideViewController presentFrom:self absoluteTouch:[_streamView isUsingAbsoluteStreamTouch]];
+}
+
+- (void)openStreamFileTransfer {
+    if (_streamMenuOpen) [self closeStreamMenu];
+    [_streamView releaseAllStreamInput];
+    [PLStreamFileTransferViewController presentFrom:self streamConfig:self.streamConfig];
+}
+
+- (UIView *)windowsDisplayTopologyControl {
+    PLWindowsSuperScreenState *state = _windowsSuperScreen;
+    if (!state) return nil;
+    NSInteger selected = 0;
+    if (state.isEnabled) selected = 1;
+    else if (state.virtualExtensionActive && state.virtualExtensionCapture) selected = 2;
+    UISegmentedControl *seg = [self streamMenuChoices:@[
+        PLClientText(@"Physical", @"实体屏"),
+        PLClientText(@"Super Screen", @"超级屏"),
+        PLClientText(@"Virtual", @"虚拟屏")
+    ] selection:selected identifier:@"piulink.stream.windows-topology" action:@selector(changeWindowsDisplayTopology:)];
+    seg.enabled = !_liveMacReadPending && !_liveMacSwitchPending;
+    [seg setEnabled:state.superScreenAvailable || state.isEnabled forSegmentAtIndex:1];
+    [seg setEnabled:state.virtualExtensionAvailable || state.virtualExtensionActive forSegmentAtIndex:2];
+    UILabel *caption = [self streamMenuLabel:[NSString stringWithFormat:@"%@ · %ld × %ld · %ld FPS",
+        state.displayName ?: @"", (long)state.width, (long)state.height, (long)state.frameRate]];
+    caption.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    caption.textColor = PLStreamColor(0xb1bdd1, 1);
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[seg, caption]];
+    box.axis = UILayoutConstraintAxisVertical;
+    box.spacing = 6;
+    return box;
+}
+
+- (void)changeWindowsDisplayTopology:(UISegmentedControl *)sender {
+    PLLiveMacDisplays *session = _streamMan.liveMacDisplays;
+    PLWindowsSuperScreenState *state = _windowsSuperScreen;
+    if (!session || !state || !_streamMenuReady || !_streamMenuOpen || _liveMacReadPending || _liveMacSwitchPending) return;
+    NSInteger target = sender.selectedSegmentIndex;
+    _liveMacSwitchPending = YES;
+    [self updateStreamMenuPage];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        PLWindowsSuperScreenState *confirmed = nil;
+        if (target == 1) {
+            confirmed = [session switchWindowsSuperScreen:YES error:NULL];
+        } else if (target == 2) {
+            confirmed = [session switchWindowsVirtualExtension:YES error:NULL];
+        } else {
+            if (state.isEnabled) {
+                confirmed = [session switchWindowsSuperScreen:NO error:NULL];
+            } else if (state.virtualExtensionActive) {
+                confirmed = [session switchWindowsVirtualExtension:NO error:NULL];
+            } else {
+                confirmed = state;
+            }
+        }
+        PLWindowsSuperScreenState *current = confirmed ?: [session windowsSuperScreen:NULL];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            StreamFrameViewController *owner = weakSelf;
+            if (!owner) return;
+            owner->_liveMacSwitchPending = NO;
+            if (!owner->_streamMenuReady || session != owner->_streamMan.liveMacDisplays) return;
+            owner->_windowsSuperScreen = current;
+            if (confirmed) PLRequestIdrFrame();
+            if (owner->_streamMenuOpen && owner->_streamMenuTab == 0) [owner updateStreamMenuPage];
+        });
+    });
+}
+
 - (void)openRightDockEditor {
+    if (_streamMenuOpen) [self closeStreamMenu];
     [_streamView releaseAllStreamInput];
     [_virtualWasdView releaseAllKeys];
     PLRightDockEditorViewController *editor = [[PLRightDockEditorViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
@@ -525,6 +662,63 @@ def main():
 
 """
             vc_text = vc_text.replace(helper_anchor, dock_methods + helper_anchor, 1)
+            # Upgrade Display tab (case 0) to 3-way Physical | Super Screen | Virtual Screen
+            vc_text = vc_text.replace(
+                "            UIButton *hostDisplay = [self windowsSuperScreenButton] ?: [self liveMacDisplayButton];\n"
+                "            if (hostDisplay) [_streamMenuContent addArrangedSubview:hostDisplay];",
+                "            UIView *hostDisplay = [self windowsDisplayTopologyControl] ?: [self liveMacDisplayButton];\n"
+                "            if (hostDisplay) [_streamMenuContent addArrangedSubview:hostDisplay];",
+                1,
+            )
+            # Add Gesture Guide, Bottom Bar toggle, and Right Dock Editor to Input tab (case 1)
+            vc_text = vc_text.replace(
+                "            keyboard.accessibilityIdentifier = @\"piulink.stream.keyboard\";\n"
+                "            [rightCol addArrangedSubview:keyboard];",
+                "            keyboard.accessibilityIdentifier = @\"piulink.stream.keyboard\";\n"
+                "            [rightCol addArrangedSubview:keyboard];\n"
+                "            UIButton *gestureGuide = [self streamMenuButton:PLClientText(@\"Touch Gestures\", @\"触控手势说明\") symbol:@\"hand.tap\" action:@selector(openStreamGestureGuide)];\n"
+                "            gestureGuide.accessibilityIdentifier = @\"piulink.stream.gestures\";\n"
+                "            [leftCol addArrangedSubview:gestureGuide];\n"
+                "            UISwitch *bottomBarSwitch = [UISwitch new];\n"
+                "            bottomBarSwitch.onTintColor = PLStreamColor(0x3261e7, 1);\n"
+                "            bottomBarSwitch.on = [self isStreamBottomBarEnabled];\n"
+                "            bottomBarSwitch.accessibilityIdentifier = @\"piulink.stream.bottom-bar\";\n"
+                "            [bottomBarSwitch addTarget:self action:@selector(changeStreamBottomBar:) forControlEvents:UIControlEventValueChanged];\n"
+                "            UIStackView *bottomBarRow = [[UIStackView alloc] initWithArrangedSubviews:@[[self streamMenuLabel:PLClientText(@\"Bottom Shortcut Bar\", @\"底部快捷栏\")], bottomBarSwitch]];\n"
+                "            bottomBarRow.alignment = UIStackViewAlignmentCenter;\n"
+                "            bottomBarRow.spacing = 8;\n"
+                "            [leftCol addArrangedSubview:bottomBarRow];\n"
+                "            UIButton *dockEditorBtn = [self streamMenuButton:PLClientText(@\"Right Dock Buttons\", @\"右侧按钮自定义\") symbol:@\"slider.horizontal.3\" action:@selector(openRightDockEditor)];\n"
+                "            dockEditorBtn.accessibilityIdentifier = @\"piulink.stream.right-dock-editor\";\n"
+                "            [rightCol addArrangedSubview:dockEditorBtn];",
+                1,
+            )
+            # Add File Transfer to Tools/Session tab (case 3)
+            vc_text = vc_text.replace(
+                "        case 3: {\n",
+                "        case 3: {\n"
+                "            UIButton *fileTransferBtn = [self streamMenuButton:PLClientText(@\"File Transfer\", @\"文件传输\") symbol:@\"folder.fill\" action:@selector(openStreamFileTransfer)];\n"
+                "            fileTransferBtn.accessibilityIdentifier = @\"piulink.stream.file-transfer\";\n"
+                "            [_streamMenuContent addArrangedSubview:fileTransferBtn];\n",
+                1,
+            )
+            # Align stream menu colors to V6.6 cobalt-blue / slate-navy tokens
+            v66_color_swaps = (
+                ("PLStreamColor(0x8ec5d0, 1)", "PLStreamColor(0x3261e7, 1)"),
+                ("PLStreamColor(0x16222b, 0.90)", "PLStreamColor(0x181f2e, 0.92)"),
+                ("PLStreamColor(0x16222b, 0.98)", "PLStreamColor(0x181f2e, 0.98)"),
+                ("PLStreamColor(0x16222b, 1)", "PLStreamColor(0x222c3e, 1)"),
+                ("PLStreamColor(0x1c2a33, 0.98)", "PLStreamColor(0x222c3e, 0.98)"),
+                ("PLStreamColor(0x0e151b, 0.98)", "PLStreamColor(0x0e1420, 0.98)"),
+                ("PLStreamColor(0x0f1c22, 1)", "PLStreamColor(0xffffff, 1)"),
+                ("PLStreamColor(0xf1f5f9, 1)", "PLStreamColor(0xf0f4ff, 1)"),
+                ("PLStreamColor(0xb8cbd9, 1)", "PLStreamColor(0xb1bdd1, 1)"),
+                ("PLStreamColor(0xf87171, 1)", "PLStreamColor(0xff949a, 1)"),
+                ("PLStreamColor(0xf87171, 0.16)", "PLStreamColor(0xff949a, 0.16)"),
+                ("PLStreamColor(0xf87171, 0.32)", "PLStreamColor(0xff949a, 0.32)"),
+            )
+            for old_c, new_c in v66_color_swaps:
+                vc_text = vc_text.replace(old_c, new_c)
             stream_vc.write_bytes(vc_text.encode("utf-8"))
         if not args.sources_only:
             if sys.platform != "darwin":

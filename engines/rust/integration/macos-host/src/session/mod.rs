@@ -397,6 +397,7 @@ impl Sessions {
         change: DesktopChange,
         width: u32,
         height: u32,
+        fps: Option<u32>,
     ) -> Option<Result<DisplayUpdate, DisplaySwitchError>> {
         self.prepared_capture_update(
             owner,
@@ -406,6 +407,7 @@ impl Sessions {
                 change,
                 width,
                 height,
+                fps,
             }),
         )
     }
@@ -671,6 +673,7 @@ impl Sessions {
                 if let Err(error) = session.run(virtual_displays.as_deref()) {
                     eprintln!("Streaming ended: {error:#}");
                 }
+                println!("Client session ended");
             })?;
         registry.last_launch = Some(SessionRetainedLaunch {
             id,

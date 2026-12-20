@@ -44,14 +44,17 @@ def run(*args):
     subprocess.run(args, check=True)
 
 
+_NO_TIMESTAMP = False
+
+
 def sign(path, identity, *options, hardened_runtime=False):
     flags = ["--force"]
-    if identity == "-":
+    if identity == "-" or _NO_TIMESTAMP:
         flags.append("--timestamp=none")
     else:
         flags.append("--timestamp")
-        if hardened_runtime:
-            flags.extend(["--options", "runtime"])
+    if identity != "-" and hardened_runtime:
+        flags.extend(["--options", "runtime"])
     run("codesign", *flags, "--sign", identity, *options, path)
 
 
@@ -421,6 +424,10 @@ def main():
                         help="build a client-only sandboxed bundle for Mac App Store (omits PiuLinkHost.app and in-app updater)")
     parser.add_argument("--hardened-runtime", action="store_true",
                         help="enable Hardened Runtime (--options runtime) when signing with a non-ad-hoc identity")
+    parser.add_argument("--no-hardened-runtime", action="store_true",
+                        help="disable Hardened Runtime for local development signing (preserves TCC without notarization)")
+    parser.add_argument("--no-timestamp", action="store_true",
+                        help="pass --timestamp=none to codesign (useful for local/offline signing with dev or self-signed certs)")
     parser.add_argument("--provisioning-profile", type=Path,
                         help="Mac App Store provisioning profile to embed at Contents/embedded.provisionprofile")
     parser.add_argument("--installer-identity",
@@ -434,6 +441,8 @@ def main():
     parser.add_argument("--pure-rust", action="store_true", default=True,
                         help="package the zero-.NET pure-Rust piulink-mac shell (default)")
     args = parser.parse_args()
+    global _NO_TIMESTAMP
+    _NO_TIMESTAMP = bool(args.no_timestamp)
     if platform.system() != "Darwin":
         parser.error("The native macOS Host and Client bundle must be built on macOS.")
     gamepad_profile = None
@@ -469,7 +478,7 @@ def main():
         check_receiver(receiver, [RUNTIMES[rid] for rid in runtimes])
     for rid in runtimes:
         arch = RUNTIMES[rid]
-        hardened_runtime = args.hardened_runtime or (args.sign_identity != "-" and not args.app_store)
+        hardened_runtime = (args.hardened_runtime or (args.sign_identity != "-" and not args.app_store)) and not args.no_hardened_runtime
         bundle_id = args.bundle_id
         signature_label = "appstore" if args.app_store else ("unsigned" if args.sign_identity == "-" else "signed")
         archive = output / f"PiuLink-Mac-{version}-{rid}-{signature_label}.zip"

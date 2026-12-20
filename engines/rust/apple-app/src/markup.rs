@@ -873,6 +873,10 @@ function renderRendezvousServersFields() {\n\
         ),
     ];
 
+    if html.contains("p-rendezvous-input") || html.contains("p-rendezvous-servers-input") {
+        return Ok(html);
+    }
+
     let mut out = html;
     for (needle, replacement) in anchors {
         if !out.contains(needle) {

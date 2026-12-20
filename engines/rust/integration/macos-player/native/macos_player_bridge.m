@@ -77,7 +77,10 @@ typedef struct PLWindowHandle PLWindowHandle;
 @property (nonatomic, strong) NSStackView *actionsStack;
 @property (nonatomic, strong) NSButton *fullscreenBtn;
 @property (nonatomic, strong) NSButton *mouseBtn;
+@property (nonatomic, strong) NSButton *viewOnlyBtn;
+@property (nonatomic, strong) NSButton *shortcutBtn;
 @property (nonatomic, strong) NSButton *hudBtn;
+@property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, assign) BOOL expanded;
 @property (nonatomic, assign) BOOL pinned;
 @property (nonatomic, assign) BOOL showingHint;
@@ -90,6 +93,7 @@ typedef struct PLWindowHandle PLWindowHandle;
 - (void)showCaptureHint:(NSString *)text duration:(NSTimeInterval)seconds;
 - (void)updateForMousePoint:(NSPoint)loc inBounds:(NSRect)bounds;
 - (void)syncLabels;
+- (void)setStatusText:(NSString *)text;
 @end
 
 @interface PLPlayerView : NSView
@@ -123,6 +127,7 @@ struct PLWindowHandle {
     int32_t cursor_shape;
     bool mouse_captured;
     bool fullscreen;
+    bool view_only;
     bool ungrab_chord_armed;
     bool ungrab_chord_tainted;
     uint32_t last_flags;
@@ -416,20 +421,38 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     actions.translatesAutoresizingMaskIntoConstraints = NO;
     _actionsStack = actions;
 
+    _statusLabel = [NSTextField labelWithString:@""];
+    _statusLabel.textColor = [NSColor colorWithWhite:0.84 alpha:1.0];
+    _statusLabel.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+    _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh
+                                           forOrientation:NSLayoutConstraintOrientationHorizontal];
+
     _fullscreenBtn = pl_make_pill_button(@"全屏", self, @selector(onFullscreen:), NO);
     _mouseBtn = pl_make_pill_button(@"桌面鼠标", self, @selector(onMouseMode:), NO);
-    _hudBtn = pl_make_pill_button(@"性能HUD", self, @selector(onHud:), NO);
-    NSButton *idrBtn = pl_make_pill_button(@"刷新画面", self, @selector(onIdr:), NO);
+    _viewOnlyBtn = pl_make_pill_button(@"只看", self, @selector(onViewOnly:), NO);
+    _shortcutBtn = pl_make_pill_button(@"快捷键 ▾", self, @selector(onShortcutsMenu:), NO);
+    _hudBtn = pl_make_pill_button(@"HUD", self, @selector(onHud:), NO);
+    NSButton *idrBtn = pl_make_pill_button(@"刷新", self, @selector(onIdr:), NO);
     NSButton *discBtn = pl_make_pill_button(@"断开", self, @selector(onDisconnect:), YES);
 
+    [actions addArrangedSubview:_statusLabel];
     [actions addArrangedSubview:_fullscreenBtn];
     [actions addArrangedSubview:_mouseBtn];
+    [actions addArrangedSubview:_viewOnlyBtn];
+    [actions addArrangedSubview:_shortcutBtn];
     [actions addArrangedSubview:_hudBtn];
     [actions addArrangedSubview:idrBtn];
     [actions addArrangedSubview:discBtn];
     [root addArrangedSubview:actions];
     [self syncLabels];
     return self;
+}
+
+- (void)setStatusText:(NSString *)text {
+    if (_statusLabel) {
+        _statusLabel.stringValue = text ?: @"";
+    }
 }
 
 - (void)syncLabels {
@@ -444,6 +467,14 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         NSForegroundColorAttributeName: [NSColor whiteColor],
         NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
     }];
+    NSString *vTitle = _owner->view_only ? @"只看中" : @"只看";
+    _viewOnlyBtn.attributedTitle = [[NSAttributedString alloc] initWithString:vTitle attributes:@{
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+    }];
+    _viewOnlyBtn.layer.backgroundColor = _owner->view_only
+        ? [[NSColor colorWithRed:0.16 green:0.52 blue:0.96 alpha:0.92] CGColor]
+        : [[NSColor colorWithWhite:1.0 alpha:0.13] CGColor];
     NSString *tTitle = _pinned ? @" PiuLink ·" : @" PiuLink";
     _toggleBtn.attributedTitle = [[NSAttributedString alloc] initWithString:tTitle attributes:@{
         NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -458,7 +489,9 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 - (void)layoutInBounds:(NSRect)bounds animated:(BOOL)animated {
     BOOL showFull = _expanded || _pinned;
     BOOL showHint = !showFull && _showingHint;
-    CGFloat barW = showFull ? 446.0 : (showHint ? 256.0 : 56.0);
+    CGFloat maxFullW = bounds.size.width > 40.0 ? bounds.size.width - 16.0 : 680.0;
+    CGFloat fullW = fmin(680.0, maxFullW);
+    CGFloat barW = showFull ? fullW : (showHint ? 256.0 : 56.0);
     CGFloat barH = showFull ? 34.0 : (showHint ? 26.0 : 12.0);
     CGFloat topMargin = (showFull || showHint) ? 10.0 : 4.0;
     CGFloat x = floor((bounds.size.width - barW) * 0.5);
@@ -578,6 +611,30 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 - (void)onHud:(id)sender { (void)sender; [self emitAction:3]; }
 - (void)onIdr:(id)sender { (void)sender; [self emitAction:4]; }
 - (void)onDisconnect:(id)sender { (void)sender; [self emitAction:5]; }
+- (void)onViewOnly:(id)sender { (void)sender; [self emitAction:6]; }
+- (void)onShortcutCad:(id)sender { (void)sender; [self emitAction:7]; }
+- (void)onShortcutWinD:(id)sender { (void)sender; [self emitAction:8]; }
+- (void)onShortcutAltTab:(id)sender { (void)sender; [self emitAction:9]; }
+- (void)onShortcutTaskMgr:(id)sender { (void)sender; [self emitAction:10]; }
+
+- (void)onShortcutsMenu:(id)sender {
+    NSButton *btn = (NSButton *)sender;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"快捷键"];
+    NSMenuItem *i1 = [[NSMenuItem alloc] initWithTitle:@"Ctrl + Alt + Del" action:@selector(onShortcutCad:) keyEquivalent:@""];
+    i1.target = self;
+    [menu addItem:i1];
+    NSMenuItem *i2 = [[NSMenuItem alloc] initWithTitle:@"Win + D（显示桌面）" action:@selector(onShortcutWinD:) keyEquivalent:@""];
+    i2.target = self;
+    [menu addItem:i2];
+    NSMenuItem *i3 = [[NSMenuItem alloc] initWithTitle:@"Alt + Tab（切换窗口）" action:@selector(onShortcutAltTab:) keyEquivalent:@""];
+    i3.target = self;
+    [menu addItem:i3];
+    NSMenuItem *i4 = [[NSMenuItem alloc] initWithTitle:@"Ctrl + Shift + Esc（任务管理器）" action:@selector(onShortcutTaskMgr:) keyEquivalent:@""];
+    i4.target = self;
+    [menu addItem:i4];
+    NSPoint pt = NSMakePoint(0, btn.bounds.size.height + 4.0);
+    [menu popUpMenuPositioningItem:nil atLocation:pt inView:btn];
+}
 @end
 
 @implementation PLPlayerView
@@ -1038,6 +1095,26 @@ static void pl_release_mouse_capture(PLWindowHandle *h, bool openToolbar) {
             [h->view.barController expandTemporarily:3.5];
         }
     }
+}
+
+void pl_window_set_view_only(PLWindowHandle *h, bool view_only) {
+    if (!h) return;
+    h->view_only = view_only;
+    if (h->view && h->view.barController) {
+        PLStreamBarController *bar = h->view.barController;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [bar syncLabels];
+        });
+    }
+}
+
+void pl_window_set_status(PLWindowHandle *h, const char *text_utf8) {
+    if (!h || !h->view || !h->view.barController) return;
+    NSString *str = text_utf8 ? [NSString stringWithUTF8String:text_utf8] : @"";
+    PLStreamBarController *bar = h->view.barController;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [bar setStatusText:str];
+    });
 }
 
 void pl_window_toggle_mouse_capture(PLWindowHandle *h) {

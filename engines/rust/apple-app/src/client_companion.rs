@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,9 +17,9 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanionDisplayItem {
-    #[serde(default)]
+    #[serde(default, alias = "deviceId")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, alias = "friendlyName")]
     pub name: String,
     #[serde(default)]
     pub width: u32,
@@ -27,11 +27,18 @@ pub struct CompanionDisplayItem {
     pub height: u32,
     #[serde(default)]
     pub refresh_rate: u32,
+    #[serde(default, alias = "virtual")]
+    pub is_virtual: bool,
+    #[serde(default, alias = "primary")]
+    pub is_primary: bool,
+    #[serde(default, alias = "selected")]
+    pub is_selected: bool,
 }
 
 pub struct LiveStreamIpc {
     socket_path: PathBuf,
     stop: Arc<AtomicBool>,
+    writer: Arc<Mutex<Option<UnixStream>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -48,20 +55,42 @@ impl LiveStreamIpc {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let writer: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
+        let writer_bg = Arc::clone(&writer);
         let sock_clone = sock_path.clone();
         let handle = thread::spawn(move || {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if let Ok(cloned) = stream.try_clone() {
+                            let _ = cloned.set_write_timeout(Some(Duration::from_secs(2)));
+                            if let Ok(mut w) = writer_bg.lock() {
+                                *w = Some(cloned);
+                            }
+                        }
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                         let reader = BufReader::new(stream);
-                        for line in reader.lines().map_while(Result::ok) {
+                        for line in reader.lines() {
                             if stop_bg.load(Ordering::Relaxed) {
                                 break;
                             }
-                            if !line.trim().is_empty() {
-                                on_telemetry(line);
+                            match line {
+                                Ok(text) => {
+                                    if !text.trim().is_empty() {
+                                        on_telemetry(text);
+                                    }
+                                }
+                                Err(ref e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
                             }
+                        }
+                        if let Ok(mut w) = writer_bg.lock() {
+                            *w = None;
                         }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -78,6 +107,7 @@ impl LiveStreamIpc {
         Some(Self {
             socket_path: sock_path,
             stop,
+            writer,
             handle: Some(handle),
         })
     }
@@ -86,8 +116,25 @@ impl LiveStreamIpc {
         &self.socket_path
     }
 
+    pub fn send_command(&self, payload: &Value) -> Result<(), String> {
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref mut stream) = *guard else {
+            return Err("实时串流 IPC 尚未连接。".into());
+        };
+        let mut bytes = serde_json::to_vec(payload)
+            .map_err(|e| format!("序列化 IPC 指令失败：{e}"))?;
+        bytes.push(b'\n');
+        stream
+            .write_all(&bytes)
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("发送 IPC 指令失败：{e}"))
+    }
+
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut w) = self.writer.lock() {
+            *w = None;
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -1647,57 +1694,320 @@ pub fn redeem_invite_endpoint(
     Ok(target_endpoint)
 }
 
-pub fn fetch_companion_displays(host: &str, companion_port: u16) -> Result<Vec<CompanionDisplayItem>, String> {
-    let authority = format_authority_host_port(host, companion_port);
-    let url = format!("https://{authority}/v1/displays");
-    let out = Command::new("/usr/bin/curl")
-        .args(["-skg", "--max-time", "3", &url])
-        .output()
-        .map_err(|e| format!("查询远端显示器列表失败：{e}"))?;
-    if !out.status.success() {
-        return Err("无法访问远端伴随服务 /v1/displays。".into());
+fn client_identity_cert_paths() -> Option<(PathBuf, PathBuf)> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let dir = home.join("Library/Application Support/PiuLink/client-identity");
+    let cert = dir.join("client.crt");
+    let key = dir.join("client.key");
+    if cert.is_file() && key.is_file() {
+        Some((cert, key))
+    } else {
+        None
     }
-    let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    let items = val
+}
+
+fn companion_mtls_json(
+    method: &str,
+    host: &str,
+    companion_port: u16,
+    path: &str,
+    json_body: Option<&Value>,
+    max_time_secs: u64,
+) -> Result<Value, String> {
+    let authority = format_authority_host_port(host, companion_port);
+    let url = format!("https://{authority}{path}");
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-sS",
+        "-k",
+        "-g",
+        "--http1.1",
+        "--connect-timeout",
+        "3",
+        "--max-time",
+        &max_time_secs.to_string(),
+        "-X",
+        method,
+    ]);
+    if let Some((cert, key)) = client_identity_cert_paths() {
+        cmd.arg("--cert").arg(cert).arg("--key").arg(key);
+    }
+    let body_str;
+    if let Some(body) = json_body {
+        body_str = body.to_string();
+        cmd.args(["-H", "Content-Type: application/json", "-d", &body_str]);
+    }
+    cmd.args(["-w", "\n__STATUS:%{http_code}", &url]);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("请求伴随服务 {path} 失败：{e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            format!("无法访问远端伴随服务 {path}。")
+        } else {
+            format!("伴随服务 {path} 请求失败：{err}")
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (body_part, status_part) = text
+        .rsplit_once("\n__STATUS:")
+        .ok_or_else(|| format!("解析伴随服务 {path} 响应状态失败。"))?;
+    let status = status_part
+        .trim()
+        .parse::<u16>()
+        .unwrap_or(0);
+    let parsed: Value = serde_json::from_str(body_part.trim()).unwrap_or(Value::Null);
+    if !(200..300).contains(&status) {
+        let err_msg = parsed
+            .get("error")
+            .or_else(|| parsed.get("message"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("伴随服务 {path} 返回 HTTP {status}"));
+        return Err(err_msg);
+    }
+    Ok(parsed)
+}
+
+pub fn fetch_companion_displays(
+    host: &str,
+    companion_port: u16,
+) -> Result<Vec<CompanionDisplayItem>, String> {
+    let val = companion_mtls_json("GET", host, companion_port, "/v1/displays", None, 4)?;
+    let arr_opt = val
         .get("displays")
+        .or_else(|| val.get("outputs"))
         .and_then(Value::as_array)
+        .or_else(|| val.as_array());
+    let items = arr_opt
         .map(|arr| {
             arr.iter()
                 .filter_map(|v| serde_json::from_value::<CompanionDisplayItem>(v.clone()).ok())
+                .filter(|d| !d.id.is_empty())
                 .collect()
         })
         .unwrap_or_default();
     Ok(items)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn request_companion_lease(
     host: &str,
     companion_port: u16,
     display_id: Option<&str>,
+    width: u32,
+    height: u32,
+    fps: u32,
+    scale_percent: u32,
+    gather_windows: bool,
+    access_permit: Option<&str>,
 ) -> Option<String> {
-    let authority = format_authority_host_port(host, companion_port);
-    let url = format!("https://{authority}/v1/displays/select");
-    let body = json!({ "displayId": display_id }).to_string();
-    let out = Command::new("/usr/bin/curl")
-        .args([
-            "-skg",
-            "--max-time",
-            "3",
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "-d",
-            &body,
-            &url,
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    let request_id = Uuid::new_v4().to_string();
+    let mut payload = json!({
+        "requestId": request_id,
+        "exclusive": false,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "gatherWindows": gather_windows,
+    });
+    if scale_percent > 0 {
+        payload["scalePercent"] = json!(scale_percent);
     }
-    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
-    val.get("lease").and_then(Value::as_str).map(ToOwned::to_owned)
+    if let Some(disp) = display_id.filter(|s| !s.trim().is_empty()) {
+        payload["deviceId"] = json!(disp.trim());
+    }
+    if let Some(permit) = access_permit.filter(|s| !s.trim().is_empty()) {
+        payload["accessPermit"] = json!(permit.trim());
+    }
+    let val = companion_mtls_json(
+        "POST",
+        host,
+        companion_port,
+        "/v1/displays/select",
+        Some(&payload),
+        4,
+    )
+    .ok()?;
+    let session_id = val
+        .get("lease")
+        .or_else(|| val.get("sessionId"))
+        .or_else(|| val.get("requestId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or(request_id);
+    Some(session_id)
+}
+
+pub fn call_companion_session_display(
+    host: &str,
+    companion_port: u16,
+    session_id: &str,
+    mut action_payload: Value,
+) -> Result<Value, String> {
+    if session_id.trim().is_empty() {
+        return Err("当前串流会话尚未获得 sessionId，无法控制远端显示器。".into());
+    }
+    if let Some(obj) = action_payload.as_object_mut() {
+        obj.insert("sessionId".into(), json!(session_id.trim()));
+    } else {
+        return Err("无效的显示器会话指令载荷。".into());
+    }
+    companion_mtls_json(
+        "POST",
+        host,
+        companion_port,
+        "/v1/displays/session",
+        Some(&action_payload),
+        6,
+    )
+}
+
+pub fn companion_transfer_roots(host: &str, companion_port: u16) -> Result<Value, String> {
+    companion_mtls_json("GET", host, companion_port, "/v1/transfer/roots", None, 6)
+}
+
+pub fn companion_transfer_list(
+    host: &str,
+    companion_port: u16,
+    path: &str,
+) -> Result<Value, String> {
+    companion_mtls_json(
+        "POST",
+        host,
+        companion_port,
+        "/v1/transfer/list",
+        Some(&json!({ "path": path })),
+        8,
+    )
+}
+
+pub fn companion_transfer_download(
+    host: &str,
+    companion_port: u16,
+    remote_path: &str,
+    local_dest_path: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(parent) = local_dest_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建下载目录 {} 失败：{e}", parent.display()))?;
+    }
+    let authority = format_authority_host_port(host, companion_port);
+    let url = format!("https://{authority}/v1/transfer/download");
+    let body = json!({ "path": remote_path }).to_string();
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-sS",
+        "-k",
+        "-g",
+        "--http1.1",
+        "--connect-timeout",
+        "4",
+        "--max-time",
+        "300",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "-d",
+        &body,
+        "-o",
+    ]);
+    cmd.arg(local_dest_path);
+    if let Some((cert, key)) = client_identity_cert_paths() {
+        cmd.arg("--cert").arg(cert).arg("--key").arg(key);
+    }
+    cmd.args(["-w", "%{http_code}", &url]);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("下载远端文件失败：{e}"))?;
+    let status = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u16>()
+        .unwrap_or(0);
+    if !out.status.success() || !(200..300).contains(&status) {
+        let _ = fs::remove_file(local_dest_path);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if !stderr.is_empty() {
+            format!("下载远端文件失败：{stderr}")
+        } else {
+            format!("下载远端文件失败（HTTP {status}）。")
+        });
+    }
+    Ok(local_dest_path.to_path_buf())
+}
+
+pub fn companion_transfer_upload(
+    host: &str,
+    companion_port: u16,
+    local_path: &Path,
+    remote_dir: &str,
+) -> Result<Value, String> {
+    if !local_path.is_file() {
+        return Err(format!("本地文件不存在：{}", local_path.display()));
+    }
+    let file_name = local_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "无效的本地文件名。".to_owned())?;
+    let target_path = if remote_dir.trim().is_empty() {
+        file_name.to_owned()
+    } else {
+        let sep = if remote_dir.contains('\\') { '\\' } else { '/' };
+        format!("{}{sep}{file_name}", remote_dir.trim_end_matches(['/', '\\']))
+    };
+    let authority = format_authority_host_port(host, companion_port);
+    let url = format!("https://{authority}/v1/transfer/upload");
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-sS",
+        "-k",
+        "-g",
+        "--http1.1",
+        "--connect-timeout",
+        "4",
+        "--max-time",
+        "300",
+        "-X",
+        "POST",
+        "-H",
+        &format!("X-PiuLink-Path: {target_path}"),
+        "-H",
+        "Content-Type: application/octet-stream",
+        "--data-binary",
+    ]);
+    cmd.arg(format!("@{}", local_path.display()));
+    if let Some((cert, key)) = client_identity_cert_paths() {
+        cmd.arg("--cert").arg(cert).arg("--key").arg(key);
+    }
+    cmd.args(["-w", "\n__STATUS:%{http_code}", &url]);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("上传文件到主机失败：{e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(format!("上传文件到主机失败：{err}"));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (body_part, status_part) = text
+        .rsplit_once("\n__STATUS:")
+        .ok_or_else(|| "解析文件上传响应失败。".to_owned())?;
+    let status = status_part.trim().parse::<u16>().unwrap_or(0);
+    let parsed: Value = serde_json::from_str(body_part.trim()).unwrap_or(Value::Null);
+    if !(200..300).contains(&status) {
+        let err_msg = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("上传文件失败（HTTP {status}）。"));
+        return Err(err_msg);
+    }
+    Ok(parsed)
 }
 
 pub fn sync_companion_clipboard(
@@ -1710,29 +2020,16 @@ pub fn sync_companion_clipboard(
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    let authority = format_authority_host_port(host, companion_port);
-    let url = format!("https://{authority}/v1/displays/clipboard");
     let post_clipboard = |payload: &Value| -> Option<(u64, String)> {
-        let body = payload.to_string();
-        let out = Command::new("/usr/bin/curl")
-            .args([
-                "-skg",
-                "--max-time",
-                "3",
-                "-X",
-                "POST",
-                "-H",
-                "Content-Type: application/json",
-                "-d",
-                &body,
-                &url,
-            ])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let val: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let val = companion_mtls_json(
+            "POST",
+            host,
+            companion_port,
+            "/v1/displays/clipboard",
+            Some(payload),
+            3,
+        )
+        .ok()?;
         let seq = val.get("sequence").and_then(Value::as_u64)?;
         let text = val
             .get("text")

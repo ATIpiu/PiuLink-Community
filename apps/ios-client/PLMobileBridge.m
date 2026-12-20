@@ -45,6 +45,15 @@ extern int pl_mobile_abort_desktop_at(const char *, uint16_t, const char *, cons
     const uint8_t *, size_t, const char *, char **);
 extern char *pl_mobile_check_update(const char *, const char *, char **);
 extern char *pl_mobile_prepare_confirmed_update(const char *, const char *, const char *, const char *, const char *, const char *, char **);
+typedef int (*PLRemoteDownloadActive)(void *);
+typedef void (*PLRemoteDownloadProgress)(void *, uint64_t, uint64_t);
+extern char *pl_mobile_transfer_roots(const char *, uint16_t, const char *, const uint8_t *, size_t,
+    const uint8_t *, size_t, char **);
+extern char *pl_mobile_transfer_list(const char *, uint16_t, const char *, const uint8_t *, size_t,
+    const uint8_t *, size_t, const char *, char **);
+extern int pl_mobile_transfer_download(const char *, uint16_t, const char *, const uint8_t *, size_t,
+    const uint8_t *, size_t, const char *, const char *, PLRemoteDownloadActive, PLRemoteDownloadProgress,
+    void *, char **);
 
 static NSString *PLTakeRustString(char *raw) {
     if (!raw) return nil;
@@ -129,9 +138,149 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
 @property (nonatomic, copy, readwrite) NSString *outputKey;
 @property (nonatomic, readwrite) NSInteger width, height, frameRate;
 @property (nonatomic, copy, readwrite) NSDictionary *physicalDesktop;
+@property (nonatomic, readwrite) BOOL virtualExtensionAvailable;
+@property (nonatomic, readwrite) BOOL virtualExtensionActive;
+@property (nonatomic, readwrite) BOOL virtualExtensionCapture;
 @end
 
 @implementation PLWindowsSuperScreenState
+@end
+
+@interface PLRemoteFileRoot ()
+@property (nonatomic, copy, readwrite) NSString *label;
+@property (nonatomic, copy, readwrite) NSString *path;
+@property (nonatomic, copy, readwrite) NSString *kind;
+@end
+
+@implementation PLRemoteFileRoot
+@end
+
+@interface PLRemoteFileEntry ()
+@property (nonatomic, copy, readwrite) NSString *name;
+@property (nonatomic, copy, readwrite) NSString *path;
+@property (nonatomic, readwrite) BOOL isDirectory;
+@property (nonatomic, readwrite) uint64_t size;
+@property (nonatomic, readwrite) uint64_t modifiedMs;
+@end
+
+@implementation PLRemoteFileEntry
+@end
+
+@interface PLRemoteDirectoryListing ()
+@property (nonatomic, copy, readwrite) NSString *path;
+@property (nonatomic, copy, readwrite) NSString *parent;
+@property (nonatomic, copy, readwrite) NSArray<PLRemoteFileEntry *> *entries;
+@property (nonatomic, readwrite) BOOL truncated;
+@end
+
+@implementation PLRemoteDirectoryListing
+@end
+
+@interface PLRemoteDownloadCallbackCtx : NSObject
+@property (nonatomic, strong) NSProgress *progress;
+@property (nonatomic, copy) void (^onUpdate)(uint64_t received, uint64_t total);
+@end
+
+@implementation PLRemoteDownloadCallbackCtx
+@end
+
+static int PLRemoteDownloadActiveThunk(void *opaque) {
+    PLRemoteDownloadCallbackCtx *ctx = (__bridge PLRemoteDownloadCallbackCtx *)opaque;
+    return !ctx.progress || !ctx.progress.isCancelled;
+}
+
+static void PLRemoteDownloadProgressThunk(void *opaque, uint64_t received, uint64_t total) {
+    PLRemoteDownloadCallbackCtx *ctx = (__bridge PLRemoteDownloadCallbackCtx *)opaque;
+    if (ctx.progress) {
+        ctx.progress.totalUnitCount = (int64_t)total;
+        ctx.progress.completedUnitCount = (int64_t)received;
+    }
+    if (ctx.onUpdate) {
+        ctx.onUpdate(received, total);
+    }
+}
+
+@implementation PLRemoteFileBrowser {
+    NSString *_address, *_pin;
+    uint16_t _port;
+    NSData *_certificate, *_key;
+}
+- (instancetype)initWithAddress:(NSString *)address port:(uint16_t)port pin:(NSString *)pin
+    certificate:(NSData *)certificate key:(NSData *)key {
+    self = [super init];
+    if (self) {
+        _address = [address copy];
+        _port = port;
+        _pin = [pin copy];
+        _certificate = [certificate copy];
+        _key = [key copy];
+    }
+    return self;
+}
+- (NSArray<PLRemoteFileRoot *> *)listRoots:(NSError **)error {
+    char *rawError = NULL;
+    char *raw = pl_mobile_transfer_roots(_address.UTF8String, _port, _pin.UTF8String,
+        _certificate.bytes, _certificate.length, _key.bytes, _key.length, &rawError);
+    NSString *reply = PLTakeReply(raw, rawError, error);
+    if (!reply) return nil;
+    NSArray *rows = [NSJSONSerialization JSONObjectWithData:[reply dataUsingEncoding:NSUTF8StringEncoding]
+        options:0 error:error];
+    if (![rows isKindOfClass:NSArray.class]) return nil;
+    NSMutableArray<PLRemoteFileRoot *> *out = [NSMutableArray arrayWithCapacity:rows.count];
+    for (NSDictionary *row in rows) {
+        if (![row isKindOfClass:NSDictionary.class] || ![row[@"path"] isKindOfClass:NSString.class]) continue;
+        PLRemoteFileRoot *root = [PLRemoteFileRoot new];
+        root.label = [row[@"label"] isKindOfClass:NSString.class] ? row[@"label"] : row[@"path"];
+        root.path = row[@"path"];
+        root.kind = [row[@"kind"] isKindOfClass:NSString.class] ? row[@"kind"] : @"drive";
+        [out addObject:root];
+    }
+    return out;
+}
+- (PLRemoteDirectoryListing *)listDirectory:(NSString *)remotePath error:(NSError **)error {
+    char *rawError = NULL;
+    char *raw = pl_mobile_transfer_list(_address.UTF8String, _port, _pin.UTF8String,
+        _certificate.bytes, _certificate.length, _key.bytes, _key.length, remotePath.UTF8String, &rawError);
+    NSDictionary *dict = PLReplyObject(raw, rawError, error);
+    if (!dict) return nil;
+    PLRemoteDirectoryListing *listing = [PLRemoteDirectoryListing new];
+    listing.path = [dict[@"path"] isKindOfClass:NSString.class] ? dict[@"path"] : remotePath;
+    listing.parent = [dict[@"parent"] isKindOfClass:NSString.class] ? dict[@"parent"] : nil;
+    listing.truncated = [dict[@"truncated"] isKindOfClass:NSNumber.class] && [dict[@"truncated"] boolValue];
+    NSMutableArray<PLRemoteFileEntry *> *entries = [NSMutableArray array];
+    if ([dict[@"entries"] isKindOfClass:NSArray.class]) {
+        for (NSDictionary *row in dict[@"entries"]) {
+            if (![row isKindOfClass:NSDictionary.class] || ![row[@"name"] isKindOfClass:NSString.class] ||
+                ![row[@"path"] isKindOfClass:NSString.class]) continue;
+            PLRemoteFileEntry *entry = [PLRemoteFileEntry new];
+            entry.name = row[@"name"];
+            entry.path = row[@"path"];
+            entry.isDirectory = [row[@"isDir"] isKindOfClass:NSNumber.class] && [row[@"isDir"] boolValue];
+            entry.size = [row[@"size"] isKindOfClass:NSNumber.class] ? [row[@"size"] unsignedLongLongValue] : 0;
+            entry.modifiedMs = [row[@"modifiedMs"] isKindOfClass:NSNumber.class] ? [row[@"modifiedMs"] unsignedLongLongValue] : 0;
+            [entries addObject:entry];
+        }
+    }
+    listing.entries = entries;
+    return listing;
+}
+- (BOOL)downloadRemoteFile:(NSString *)remotePath
+                    toPath:(NSString *)localPath
+                  progress:(NSProgress *)progress
+                  onUpdate:(void (^)(uint64_t received, uint64_t total))onUpdate
+                     error:(NSError **)error {
+    PLRemoteDownloadCallbackCtx *ctx = [PLRemoteDownloadCallbackCtx new];
+    ctx.progress = progress;
+    ctx.onUpdate = onUpdate;
+    char *rawError = NULL;
+    int rc = pl_mobile_transfer_download(_address.UTF8String, _port, _pin.UTF8String,
+        _certificate.bytes, _certificate.length, _key.bytes, _key.length,
+        remotePath.UTF8String, localPath.UTF8String,
+        PLRemoteDownloadActiveThunk, PLRemoteDownloadProgressThunk,
+        (__bridge void *)ctx, &rawError);
+    PLFinishCall(rawError, rc == 0, error);
+    return rc == 0;
+}
 @end
 
 @implementation PLLiveMacDisplays {
@@ -203,6 +352,12 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
     state.height = [video[@"height"] isKindOfClass:NSNumber.class] ? [video[@"height"] integerValue] : 0;
     state.frameRate = [video[@"fps"] isKindOfClass:NSNumber.class] ? [video[@"fps"] integerValue] : 0;
     if ([fields[@"physicalDesktop"] isKindOfClass:NSDictionary.class]) state.physicalDesktop = fields[@"physicalDesktop"];
+    NSDictionary *vext = fields[@"virtualExtension"];
+    if ([vext isKindOfClass:NSDictionary.class]) {
+        state.virtualExtensionAvailable = [vext[@"available"] isKindOfClass:NSNumber.class] && [vext[@"available"] boolValue];
+        state.virtualExtensionActive = [vext[@"active"] isKindOfClass:NSNumber.class] && [vext[@"active"] boolValue];
+        state.virtualExtensionCapture = [vext[@"capture"] isKindOfClass:NSNumber.class] && [vext[@"capture"] boolValue];
+    }
     return state;
 }
 - (PLWindowsSuperScreenState *)windowsSuperScreen:(NSError **)error {
@@ -210,6 +365,9 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
 }
 - (PLWindowsSuperScreenState *)switchWindowsSuperScreen:(BOOL)enabled error:(NSError **)error {
     return [self runWindowsDisplayAction:enabled ? 1 : 0 output:nil mode:nil error:error];
+}
+- (PLWindowsSuperScreenState *)switchWindowsVirtualExtension:(BOOL)enabled error:(NSError **)error {
+    return [self runWindowsDisplayAction:enabled ? 4 : 5 output:nil mode:nil error:error];
 }
 - (PLWindowsSuperScreenState *)resizeWindowsPhysicalDisplay:(NSString *)output mode:(NSDictionary *)mode error:(NSError **)error {
     return [self runWindowsDisplayAction:2 output:output mode:mode error:error];

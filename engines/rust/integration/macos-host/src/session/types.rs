@@ -113,6 +113,7 @@ pub(super) enum CaptureChange {
         change: DesktopChange,
         width: u32,
         height: u32,
+        fps: Option<u32>,
     },
 }
 
@@ -233,6 +234,7 @@ impl Active {
                 change,
                 width,
                 height,
+                fps,
             }) => {
                 if change.display != current.display {
                     return Some(Err(DisplaySwitchError::OutputsChanged));
@@ -240,6 +242,7 @@ impl Active {
                 let target = SessionDisplay {
                     width,
                     height,
+                    fps: fps.unwrap_or(current.fps),
                     ..current
                 };
                 (target, change.changes_display().then_some(change))

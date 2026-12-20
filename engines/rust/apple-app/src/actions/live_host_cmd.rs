@@ -2,14 +2,181 @@ use super::{AppleAppController, DispatchResult};
 use crate::state::{
     default_rendezvous_servers, invite_join_url, LiveOutput, VirtualDisplayEntry,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 impl AppleAppController {
+    pub(super) fn apply_companion_session_response(&mut self, val: &Value) {
+        if let Some(outputs) = val.get("outputs").and_then(Value::as_array) {
+            self.state.live_stream.outputs = outputs
+                .iter()
+                .filter_map(|o| {
+                    let key = o.get("key").and_then(Value::as_str)?.to_owned();
+                    let name = o
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("显示器")
+                        .to_owned();
+                    Some(LiveOutput {
+                        key,
+                        name,
+                        active: o.get("active").and_then(Value::as_bool).unwrap_or(true),
+                        is_virtual: o.get("virtual").and_then(Value::as_bool).unwrap_or(false),
+                        capture: o.get("capture").and_then(Value::as_bool).unwrap_or(false),
+                        capture_allowed: o
+                            .get("captureAllowed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true),
+                        remove_allowed: o
+                            .get("removeAllowed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .collect();
+        }
+        if let Some(status) = val.get("createStatus").and_then(Value::as_str) {
+            self.state.live_stream.can_create_virtual_display = status == "available";
+        }
+        if let Some(vd) = val.get("virtualDesktop").and_then(Value::as_object) {
+            self.state.live_stream.virtual_desktop_resizable = vd
+                .get("resizeStreamAllowed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            self.state.live_stream.virtual_desktop_key = vd
+                .get("key")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            if let Some(cur) = vd.get("current").and_then(Value::as_object) {
+                if let Some(w) = cur.get("width").and_then(Value::as_u64) {
+                    self.state.live_stream.current_width = w as u32;
+                }
+                if let Some(h) = cur.get("height").and_then(Value::as_u64) {
+                    self.state.live_stream.current_height = h as u32;
+                }
+                if let Some(f) = cur.get("fps").and_then(Value::as_u64) {
+                    self.state.live_stream.current_fps = f as u32;
+                }
+            }
+        } else if val.get("virtualDesktop").is_some() {
+            self.state.live_stream.virtual_desktop_resizable = false;
+            self.state.live_stream.virtual_desktop_key = None;
+        }
+        if let Some(cd) = val.get("captureDesktop").and_then(Value::as_object) {
+            if let Some(cur) = cd.get("current").and_then(Value::as_object) {
+                if let Some(w) = cur.get("width").and_then(Value::as_u64) {
+                    self.state.live_stream.current_width = w as u32;
+                }
+                if let Some(h) = cur.get("height").and_then(Value::as_u64) {
+                    self.state.live_stream.current_height = h as u32;
+                }
+                if let Some(f) = cur.get("fps").and_then(Value::as_u64) {
+                    self.state.live_stream.current_fps = f as u32;
+                }
+            }
+        }
+        if let Some(ev) = val.get("encodedVideo").and_then(Value::as_object) {
+            if let Some(w) = ev.get("width").and_then(Value::as_u64) {
+                self.state.live_stream.current_width = w as u32;
+            }
+            if let Some(h) = ev.get("height").and_then(Value::as_u64) {
+                self.state.live_stream.current_height = h as u32;
+            }
+            if let Some(f) = ev.get("fps").and_then(Value::as_u64) {
+                self.state.live_stream.current_fps = f as u32;
+            }
+        }
+        if let Some(ss) = val
+            .get("windowsSuperScreen")
+            .or_else(|| val.get("superScreenActive"))
+            .and_then(Value::as_bool)
+        {
+            self.state.live_stream.windows_super_screen = Some(ss);
+        }
+        if let Some(ext) = val
+            .get("virtualExtensionActive")
+            .or_else(|| val.get("extendedVirtual"))
+            .and_then(Value::as_bool)
+        {
+            self.state.live_stream.virtual_extension_active = ext;
+        }
+    }
+
+    pub(super) fn apply_live_mode_change(
+        &mut self,
+        cmd: &str,
+        w: u32,
+        h: u32,
+        fps: Option<u32>,
+    ) -> DispatchResult {
+        let target_fps = fps.unwrap_or(self.state.live_stream.current_fps.max(30));
+        #[cfg(target_os = "macos")]
+        if self.mac_rt.is_some() {
+            let selected_dev = self.selected_device().cloned();
+            let action_payload = if self.state.live_stream.virtual_desktop_resizable {
+                let mut obj = json!({
+                    "action": "resize-stream",
+                    "width": w,
+                    "height": h,
+                    "fps": target_fps,
+                });
+                if let Some(ref key) = self.state.live_stream.virtual_desktop_key {
+                    obj["key"] = json!(key);
+                }
+                obj
+            } else {
+                json!({
+                    "action": "stream-mode",
+                    "width": w,
+                    "height": h,
+                    "fps": target_fps,
+                })
+            };
+            let call_res = self.mac_rt.as_ref().unwrap().call_session_display(
+                selected_dev.as_ref(),
+                self.state.live_stream.session_id.as_deref(),
+                action_payload,
+            );
+            match call_res {
+                Ok(resp) => {
+                    self.apply_companion_session_response(&resp);
+                }
+                Err(err) => {
+                    self.state.form_error = Some(err.clone());
+                    return DispatchResult::err(cmd, err);
+                }
+            }
+            if let Some(ref rt) = self.mac_rt {
+                let _ = rt.send_live_ipc_command(json!({
+                    "protocolVersion": 1,
+                    "command": "setMode",
+                    "width": w,
+                    "height": h,
+                    "fps": target_fps,
+                }));
+            }
+        }
+        self.state.live_stream.current_width = w;
+        self.state.live_stream.current_height = h;
+        self.state.live_stream.current_fps = target_fps;
+        DispatchResult::ok(
+            cmd,
+            format!("已切换串流模式 {w}x{h}@{}。", self.state.live_stream.current_fps),
+        )
+    }
+
     pub(super) fn dispatch_live_or_host_cmd_inner(&mut self, cmd: &str, payload: &Value) -> DispatchResult {
         match cmd {
             "set-auto-bitrate" => {
                 self.state.live_stream.auto_bitrate = true;
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let _ = rt.send_live_ipc_command(json!({
+                        "protocolVersion": 1,
+                        "command": "setBitrateKbps",
+                        "value": self.state.live_stream.bitrate_kbps as i32,
+                    }));
+                }
                 DispatchResult::ok(cmd, "已切换为自动码率。")
             }
             "set-bitrate" => {
@@ -24,7 +191,98 @@ impl AppleAppController {
                 let kbps = u32::try_from(kbps_u64).unwrap_or(u32::MAX);
                 self.state.live_stream.auto_bitrate = false;
                 self.state.live_stream.bitrate_kbps = kbps.clamp(500, self.state.live_stream.ceiling_kbps.max(500));
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let _ = rt.send_live_ipc_command(json!({
+                        "protocolVersion": 1,
+                        "command": "setBitrateKbps",
+                        "value": self.state.live_stream.bitrate_kbps as i32,
+                    }));
+                }
                 DispatchResult::ok(cmd, format!("已设置固定码率 {} kbps。", self.state.live_stream.bitrate_kbps))
+            }
+            "toggle-view-only" => {
+                let next = payload
+                    .get("flag")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!self.state.live_stream.view_only);
+                self.state.live_stream.view_only = next;
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let _ = rt.send_live_ipc_command(json!({
+                        "protocolVersion": 1,
+                        "command": "toggleViewOnly",
+                        "value": if next { 1 } else { 0 },
+                    }));
+                }
+                DispatchResult::ok(
+                    cmd,
+                    if next { "已开启只看模式（锁定输入）。" } else { "已关闭只看模式（恢复控制）。" },
+                )
+            }
+            "send-shortcut" => {
+                let preset = payload
+                    .get("shortcut")
+                    .or_else(|| payload.get("val"))
+                    .or_else(|| payload.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let (modifiers, keycode) = if let (Some(m), Some(k)) = (
+                    payload.get("modifiers").and_then(Value::as_i64),
+                    payload.get("keycode").and_then(Value::as_i64),
+                ) {
+                    (m as i32, k as i32)
+                } else {
+                    match preset.to_ascii_lowercase().as_str() {
+                        "ctrl-alt-del" | "cad" => (0x02 | 0x04, 0x2E), // MODIFIER_CTRL | MODIFIER_ALT + VK_DELETE
+                        "win-d" | "desktop" => (0x08, 0x44),           // MODIFIER_META + 'D'
+                        "alt-tab" => (0x04, 0x09),                     // MODIFIER_ALT + VK_TAB
+                        "task-manager" | "ctrl-shift-esc" => (0x02 | 0x01, 0x1B), // CTRL | SHIFT + VK_ESCAPE
+                        _ => return DispatchResult::err(cmd, "未知的快捷键组合。"),
+                    }
+                };
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    if let Err(err) = rt.send_live_ipc_command(json!({
+                        "protocolVersion": 1,
+                        "command": "sendShortcut",
+                        "modifiers": modifiers,
+                        "keycode": keycode,
+                    })) {
+                        return DispatchResult::err(cmd, err);
+                    }
+                }
+                DispatchResult::ok(cmd, "已向远程主机发送快捷键。")
+            }
+            "refresh-session-displays" | "live-status" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let selected_dev = self.selected_device().cloned();
+                    let resp = rt
+                        .call_session_display(
+                            selected_dev.as_ref(),
+                            self.state.live_stream.session_id.as_deref(),
+                            json!({ "action": "status" }),
+                        )
+                        .or_else(|_| {
+                            rt.call_session_display(
+                                selected_dev.as_ref(),
+                                self.state.live_stream.session_id.as_deref(),
+                                json!({ "action": "list" }),
+                            )
+                        });
+                    match resp {
+                        Ok(val) => {
+                            self.apply_companion_session_response(&val);
+                            return DispatchResult::ok(cmd, "已刷新会话显示器状态。");
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
+                    }
+                }
+                DispatchResult::ok(cmd, "已刷新会话显示器状态。")
             }
             "toggle-mute" => {
                 self.state.live_stream.muted = !self.state.live_stream.muted;
@@ -55,28 +313,173 @@ impl AppleAppController {
                 DispatchResult::ok(cmd, "已切换全屏模式。")
             }
             "toggle-super-screen" => {
-                let next = !self.state.live_stream.windows_super_screen.unwrap_or(false);
+                let next = payload
+                    .get("flag")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!self.state.live_stream.windows_super_screen.unwrap_or(false));
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let selected_dev = self.selected_device().cloned();
+                    let action_name = if next { "enter-super-screen" } else { "exit-super-screen" };
+                    match rt.call_session_display(
+                        selected_dev.as_ref(),
+                        self.state.live_stream.session_id.as_deref(),
+                        json!({ "action": action_name }),
+                    ) {
+                        Ok(val) => {
+                            self.apply_companion_session_response(&val);
+                            self.state.live_stream.windows_super_screen = Some(next);
+                            return DispatchResult::ok(
+                                cmd,
+                                if next { "已进入超级屏幕。" } else { "已退出超级屏幕。" },
+                            );
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
+                    }
+                }
                 self.state.live_stream.windows_super_screen = Some(next);
                 DispatchResult::ok(cmd, "已切换超级屏幕状态。")
+            }
+            "extend-virtual" => {
+                let w = payload.get("width").and_then(Value::as_u64).unwrap_or(1920) as u32;
+                let h = payload.get("height").and_then(Value::as_u64).unwrap_or(1080) as u32;
+                let fps = payload.get("fps").and_then(Value::as_u64).unwrap_or(60) as u32;
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let selected_dev = self.selected_device().cloned();
+                    match rt.call_session_display(
+                        selected_dev.as_ref(),
+                        self.state.live_stream.session_id.as_deref(),
+                        json!({ "action": "extend-virtual", "width": w, "height": h, "fps": fps }),
+                    ) {
+                        Ok(val) => {
+                            self.apply_companion_session_response(&val);
+                            self.state.live_stream.virtual_extension_active = true;
+                            return DispatchResult::ok(cmd, "已开启虚拟扩展屏。");
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
+                    }
+                }
+                self.state.live_stream.virtual_extension_active = true;
+                DispatchResult::ok(cmd, "已开启虚拟扩展屏。")
+            }
+            "close-virtual-extension" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let selected_dev = self.selected_device().cloned();
+                    match rt.call_session_display(
+                        selected_dev.as_ref(),
+                        self.state.live_stream.session_id.as_deref(),
+                        json!({ "action": "close-virtual-extension" }),
+                    ) {
+                        Ok(val) => {
+                            self.apply_companion_session_response(&val);
+                            self.state.live_stream.virtual_extension_active = false;
+                            return DispatchResult::ok(cmd, "已关闭虚拟扩展屏。");
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
+                    }
+                }
+                self.state.live_stream.virtual_extension_active = false;
+                DispatchResult::ok(cmd, "已关闭虚拟扩展屏。")
             }
             "capture-output" => {
                 let key = payload
                     .get("val")
                     .or_else(|| payload.get("value"))
+                    .or_else(|| payload.get("key"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    let selected_dev = self.selected_device().cloned();
+                    let call_res = self.mac_rt.as_ref().unwrap().call_session_display(
+                        selected_dev.as_ref(),
+                        self.state.live_stream.session_id.as_deref(),
+                        json!({ "action": "capture", "key": key }),
+                    );
+                    match call_res {
+                        Ok(val) => {
+                            self.apply_companion_session_response(&val);
+                            if let Some(idx) = self
+                                .state
+                                .live_stream
+                                .outputs
+                                .iter()
+                                .position(|o| o.key == key)
+                            {
+                                if let Some(ref rt) = self.mac_rt {
+                                    let _ = rt.send_live_ipc_command(json!({
+                                        "protocolVersion": 1,
+                                        "command": "setDisplay",
+                                        "value": idx as i32,
+                                    }));
+                                }
+                            }
+                            return DispatchResult::ok(cmd, "已切换采集屏幕。");
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
+                    }
+                }
                 for o in &mut self.state.live_stream.outputs {
                     o.capture = o.key == key;
                 }
                 DispatchResult::ok(cmd, "已切换采集屏幕。")
             }
-            "create-virtual" | "create-vdd" => {
+            "refresh-vdd" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    match rt.list_host_virtual_displays(&mut self.state) {
+                        Ok(list) => {
+                            return DispatchResult::ok(
+                                cmd,
+                                format!("已刷新虚拟显示器列表（共 {} 个）。", list.len()),
+                            );
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
+                    }
+                }
+                DispatchResult::ok(cmd, "已刷新虚拟显示器列表。")
+            }
+            "create-vdd" => {
+                let w = payload.get("width").and_then(Value::as_u64).unwrap_or(1920) as u32;
+                let h = payload.get("height").and_then(Value::as_u64).unwrap_or(1080) as u32;
                 let fps_u64 = payload.get("fps").and_then(Value::as_u64).unwrap_or(144);
                 let Ok(fps) = u32::try_from(fps_u64) else {
                     return DispatchResult::err(cmd, "虚拟显示器刷新率必须在 24–240 Hz 之间。");
                 };
                 if !(24..=240).contains(&fps) {
                     return DispatchResult::err(cmd, "虚拟显示器刷新率必须在 24–240 Hz 之间。");
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    match rt.create_host_virtual_display(w, h, fps, &mut self.state) {
+                        Ok(_) => {
+                            return DispatchResult::ok(
+                                cmd,
+                                format!("已创建虚拟屏幕 ({w}×{h}@{fps}Hz)。"),
+                            );
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
+                    }
                 }
                 let next_id = self
                     .state
@@ -88,10 +491,57 @@ impl AppleAppController {
                     .map_or(10, |m| m.saturating_add(1));
                 self.state.host_settings.virtual_displays.push(VirtualDisplayEntry {
                     id: next_id,
-                    width: 1920,
-                    height: 1080,
+                    width: w,
+                    height: h,
                     fps,
                 });
+                DispatchResult::ok(cmd, format!("已创建虚拟屏幕 #{next_id} ({fps}Hz)。"))
+            }
+            "create-virtual" => {
+                let fps_u64 = payload.get("fps").and_then(Value::as_u64).unwrap_or(144);
+                let Ok(fps) = u32::try_from(fps_u64) else {
+                    return DispatchResult::err(cmd, "虚拟显示器刷新率必须在 24–240 Hz 之间。");
+                };
+                if !(24..=240).contains(&fps) {
+                    return DispatchResult::err(cmd, "虚拟显示器刷新率必须在 24–240 Hz 之间。");
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let selected_dev = self.selected_device().cloned();
+                    let expected_count = self
+                        .state
+                        .live_stream
+                        .outputs
+                        .iter()
+                        .filter(|o| o.is_virtual)
+                        .count();
+                    match rt.call_session_display(
+                        selected_dev.as_ref(),
+                        self.state.live_stream.session_id.as_deref(),
+                        json!({
+                            "action": "create",
+                            "expectedCount": expected_count,
+                            "fps": fps,
+                        }),
+                    ) {
+                        Ok(val) => {
+                            self.apply_companion_session_response(&val);
+                            return DispatchResult::ok(cmd, format!("已在远程主机创建虚拟屏幕 ({fps}Hz)。"));
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
+                    }
+                }
+                let next_id = self
+                    .state
+                    .host_settings
+                    .virtual_displays
+                    .iter()
+                    .map(|v| v.id)
+                    .max()
+                    .map_or(10, |m| m.saturating_add(1));
                 self.state.live_stream.outputs.push(LiveOutput {
                     key: format!("{next_id:064x}"),
                     name: format!("虚拟屏幕 {next_id}"),
@@ -103,10 +553,11 @@ impl AppleAppController {
                 });
                 DispatchResult::ok(cmd, format!("已创建虚拟屏幕 #{next_id} ({fps}Hz)。"))
             }
-            "remove-virtual" | "remove-vdd" => {
+            "remove-vdd" => {
                 let key = payload
                     .get("val")
                     .or_else(|| payload.get("value"))
+                    .or_else(|| payload.get("id"))
                     .and_then(|v| {
                         v.as_str()
                             .map(str::to_owned)
@@ -122,17 +573,58 @@ impl AppleAppController {
                         None
                     }
                 });
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let Some(disp_id) = id_opt else {
+                        return DispatchResult::err(cmd, "无效的虚拟显示器 ID。");
+                    };
+                    match rt.remove_host_virtual_display(disp_id, &mut self.state) {
+                        Ok(_) => return DispatchResult::ok(cmd, "已移除虚拟屏幕。"),
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
+                    }
+                }
                 if let Some(id_num) = id_opt {
-                    let hex_key = format!("{id_num:064x}");
-                    self.state
-                        .live_stream
-                        .outputs
-                        .retain(|o| o.key != key && !o.key.eq_ignore_ascii_case(&hex_key));
                     self.state
                         .host_settings
                         .virtual_displays
                         .retain(|v| v.id != id_num);
-                } else if !key.is_empty() {
+                }
+                DispatchResult::ok(cmd, "已移除虚拟屏幕。")
+            }
+            "remove-virtual" => {
+                let key = payload
+                    .get("val")
+                    .or_else(|| payload.get("value"))
+                    .or_else(|| payload.get("key"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    })
+                    .unwrap_or_default();
+                let key = key.trim();
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let selected_dev = self.selected_device().cloned();
+                    match rt.call_session_display(
+                        selected_dev.as_ref(),
+                        self.state.live_stream.session_id.as_deref(),
+                        json!({ "action": "disable", "key": key }),
+                    ) {
+                        Ok(val) => {
+                            self.apply_companion_session_response(&val);
+                            return DispatchResult::ok(cmd, "已移除远程虚拟屏幕。");
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
+                    }
+                }
+                if !key.is_empty() {
                     self.state.live_stream.outputs.retain(|o| o.key != key);
                 }
                 DispatchResult::ok(cmd, "已移除虚拟屏幕。")
@@ -382,18 +874,17 @@ impl AppleAppController {
                 let spec = payload
                     .get("mode")
                     .or_else(|| payload.get("value"))
+                    .or_else(|| payload.get("val"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let Some((w, h, fps)) = Self::parse_live_mode(spec) else {
                     self.state.form_error = Some("画面分辨率或帧率格式无效。".into());
                     return DispatchResult::err(cmd, "画面分辨率或帧率格式无效。");
                 };
-                self.state.live_stream.current_width = w;
-                self.state.live_stream.current_height = h;
-                if let Some(f) = fps {
-                    self.state.live_stream.current_fps = f;
-                }
-                DispatchResult::ok(cmd, format!("已切换串流模式 {w}x{h}@{}。", self.state.live_stream.current_fps))
+                self.apply_live_mode_change(cmd, w, h, fps)
+            }
+            "transfer-roots" | "transfer-list" | "transfer-download" | "transfer-upload" => {
+                self.dispatch_mac_action(cmd, payload)
             }
             "set-language" => {
                 if let Some(lang) = payload.get("value").and_then(Value::as_str) {

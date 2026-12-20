@@ -3,6 +3,7 @@
 
 #import <WebKit/WebKit.h>
 #import "PLAndroidTheme.h"
+#import "PLStreamGesturesGuide.h"
 #include <stdio.h>
 
 @class PLMatteWebHome;
@@ -40,7 +41,7 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
     return @{
         @"addManual": @1, @"cancelConnect": @0, @"cancelPairing": @0, @"connectDesktop": @2,
         @"launchApp": @4, @"loadApps": @2, @"openAssistant": @1,
-        @"openDeviceRoutes": @1, @"openExternalUrl": @1, @"openFullSettings": @0,
+        @"openDeviceRoutes": @1, @"openExternalUrl": @1, @"openFullSettings": @0, @"openGestureGuide": @0,
         @"openHistory": @0, @"openLogs": @0, @"openSetupWizard": @0, @"openSsh": @1,
         @"openTailscale": @0, @"openUpdates": @0, @"quitRunningApp": @1, @"refreshDiscovery": @0,
         @"removeComputer": @1, @"requestOwnerApproval": @0, @"scanQr": @0, @"sendFile": @1,
@@ -75,7 +76,7 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
          "for(const method of %@) bridge[method]=(...args)=>window.webkit.messageHandlers.piulink.postMessage({instance,method,args});"
          "bridge.getSettingsJson=()=>JSON.stringify(prefs);"
          "Object.defineProperty(window,'PiuLinkNative',{value:Object.freeze(bridge)});"
-         "window.plSetSettings=value=>{prefs=value;const body=document.querySelector('#p-modal .p-modal-body');const prevScroll=body?body.scrollTop:0;if(typeof loadSettingsFromNative==='function')loadSettingsFromNative();if(typeof renderModal==='function' && typeof state!=='undefined' && ['settings','quality','input','audio','about'].includes(state.modal)){renderModal();const nextBody=document.querySelector('#p-modal .p-modal-body');if(nextBody&&prevScroll>0)nextBody.scrollTop=prevScroll;}};"
+         "window.plSetSettings=value=>{prefs=value;const body=document.querySelector('#p-modal .p-modal-body');const prevScroll=body?body.scrollTop:0;if(typeof loadSettingsFromNative==='function')loadSettingsFromNative();if(typeof renderModal==='function' && typeof state!=='undefined' && ['settings','ios_advanced_video','ios_shortcuts','ios_gamepad','ios_self_check','quality','input','audio','about'].includes(state.modal)){renderModal();const nextBody=document.querySelector('#p-modal .p-modal-body');if(nextBody&&prevScroll>0)nextBody.scrollTop=prevScroll;}};"
          "})();", initial, methods];
     [content addUserScript:[[WKUserScript alloc] initWithSource:script injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
     NSString *v66ThemeCss =
@@ -133,7 +134,16 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
          "#piulink-app #p-modal{background:var(--paper)!important;border:1px solid var(--line)!important;"
          "border-radius:21px!important;color:var(--text)!important;box-shadow:0 22px 72px rgba(14,35,65,.20)!important}"
          "#piulink-app .p-modal-head{padding:16px 18px 12px!important;border-bottom:1px solid var(--line)!important}"
-         "#piulink-app .p-flat-settings-head{padding:14px 18px 6px!important;border-bottom:0!important}"
+         "#piulink-app .p-flat-settings-head{padding:14px 16px 8px!important;border-bottom:0!important;display:flex!important;align-items:center!important;justify-content:space-between!important;gap:10px!important}"
+         "#piulink-app .p-ios-head-title{display:inline-flex!important;align-items:center!important;gap:8px!important;font-size:17px!important;font-weight:700!important;color:var(--text)!important}"
+         "#piulink-app .p-ios-ver-pill{display:inline-flex!important;align-items:center!important;padding:2px 8px!important;border-radius:999px!important;background:var(--soft)!important;border:1px solid var(--line)!important;color:var(--sub)!important;font-size:11.5px!important;font-weight:600!important}"
+         "#piulink-app .p-ios-status-card{margin:0 16px 10px!important;padding:10px 12px!important;border-radius:14px!important;background:var(--soft)!important;border:1px solid var(--line)!important;display:flex!important;align-items:center!important;justify-content:space-between!important;gap:8px!important}"
+         "#piulink-app .p-ios-status-pills{display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:6px 10px!important;font-size:12px!important;font-weight:550!important;color:var(--text)!important;min-width:0!important}"
+         "#piulink-app .p-ios-check-ok{color:var(--live)!important;font-weight:700!important;margin-right:3px!important}"
+         "#piulink-app .p-ios-check-link{flex:none!important;display:inline-flex!important;align-items:center!important;gap:2px!important;padding:4px 9px!important;border-radius:999px!important;background:var(--paper)!important;border:1px solid var(--line)!important;color:var(--blue)!important;font-size:12px!important;font-weight:650!important}"
+         "#piulink-app .p-ios-home-status{display:inline-flex!important;align-items:center!important;justify-content:center!important;flex-wrap:wrap!important;gap:6px!important;font-size:12.5px!important;color:var(--sub)!important;padding:4px 0!important}"
+         "#piulink-app .p-ios-home-status button{background:transparent!important;border:0!important;padding:4px 6px!important;font-size:12.5px!important;color:var(--sub)!important;font-weight:550!important;display:inline-flex!important;align-items:center!important;gap:4px!important}"
+         "#piulink-app .p-ios-home-status button.p-ios-selfcheck-btn{color:var(--text)!important}"
          "#piulink-app .p-modal-foot{border-top:1px solid var(--line)!important;background:var(--paper)!important;padding:12px 18px!important}"
          "#piulink-app .p-modal-group{padding:6px!important;display:flex!important;flex-direction:column!important;gap:2px!important}"
          "#piulink-app .p-list-item{min-height:48px!important;padding:10px 12px!important;border-radius:12px!important;color:var(--text)!important}"
@@ -144,12 +154,13 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
          "#piulink-app .p-btn.p-secondary,#piulink-app .p-top-icon,#piulink-app .p-top-new,"
          "#piulink-app .p-brand-btn,#piulink-app .p-more-pill,#piulink-app .p-target-pill,#piulink-app .p-social-pill,#piulink-app .p-app-chip{"
          "background:var(--soft)!important;color:var(--text)!important;border:1px solid var(--line)!important;border-radius:10px!important;box-shadow:none!important}"
-         "#piulink-app .p-flat-tabs{display:flex!important;align-items:center!important;gap:8px!important;padding:0 16px!important;border-bottom:1px solid var(--line)!important;background:var(--paper)!important}"
+         "#piulink-app .p-flat-tabs{display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr))!important;align-items:center!important;gap:4px!important;margin:0 16px 6px!important;padding:4px!important;border-radius:999px!important;border:1px solid var(--line)!important;background:var(--soft)!important}"
          "#piulink-app .p-flat-tab{flex:1 1 0%!important;min-width:0!important;display:inline-flex!important;align-items:center!important;justify-content:center!important;"
-         "min-height:42px!important;padding:0 6px!important;border:0!important;border-radius:0!important;white-space:nowrap!important;"
-         "background:transparent!important;color:var(--sub)!important;font-size:14px!important;font-weight:540!important;position:relative}"
-         "#piulink-app .p-flat-tab.is-active{color:var(--blue)!important;font-weight:650!important;background:transparent!important}"
-         "#piulink-app .p-flat-tab.is-active::after{content:'';position:absolute;bottom:-1px;left:calc(50% - 15px);width:30px;height:3px;border-radius:3px;background:var(--blue)}"
+         "min-height:34px!important;padding:0 6px!important;border:0!important;border-radius:999px!important;white-space:nowrap!important;"
+         "background:transparent!important;color:var(--sub)!important;font-size:13.5px!important;font-weight:560!important;position:relative}"
+         "#piulink-app .p-flat-tab.is-active{color:#ffffff!important;font-weight:650!important;background:#3261e7!important;box-shadow:0 2px 6px rgba(50,97,231,.24)!important}"
+         "#piulink-app .p-flat-tab.is-active::after{display:none!important}"
+         "#piulink-app .p-setting-sub{font-size:12px!important;color:var(--sub)!important;margin-top:2px!important;line-height:1.35!important}"
          "#piulink-app .p-flat-settings-body{display:flex!important;flex-direction:column!important;gap:12px!important;padding:12px 16px 20px!important}"
          "#piulink-app .p-flat-card{padding:12px 16px!important}"
          "#piulink-app .p-flat-card-link{padding:4px 6px!important}"

@@ -553,7 +553,11 @@ pub fn negotiate_stream_session(cfg: &mut PlayerConfig, timeout: Duration) -> Re
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
     {
-        Some(id) => format!("&piulinkprepared={id}"),
+        Some(id) => {
+            cfg.session_id = Some(id.clone());
+            println!("PIULINK_SESSION_ID={id}");
+            format!("&piulinkprepared={id}")
+        }
         None => {
             let companion_port = 48011u16;
             let permit = std::env::var("PIULINK_LAUNCH_PERMIT")
@@ -578,15 +582,31 @@ pub fn negotiate_stream_session(cfg: &mut PlayerConfig, timeout: Duration) -> Re
                     .ok()
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty());
+                let scale_percent = std::env::var("PIULINK_DISPLAY_SCALE")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                let gather_windows = std::env::var("PIULINK_GATHER_WINDOWS")
+                    .ok()
+                    .is_some_and(|s| matches!(s.trim(), "1" | "true" | "TRUE"));
                 match prepare_companion_display(
                     &host,
                     companion_port,
                     req_disp.as_deref(),
+                    cfg.width,
+                    cfg.height,
+                    u32::from(cfg.fps),
+                    scale_percent,
+                    gather_windows,
                     &permit,
                     &identity,
                     timeout,
                 ) {
-                    Ok(prepared_id) => format!("&piulinkprepared={prepared_id}"),
+                    Ok(prepared_id) => {
+                        cfg.session_id = Some(prepared_id.clone());
+                        println!("PIULINK_SESSION_ID={prepared_id}");
+                        format!("&piulinkprepared={prepared_id}")
+                    }
                     Err(err) => {
                         eprintln!("PiuLinkStream: companion display prepare failed: {err}");
                         String::new()
@@ -751,10 +771,16 @@ pub fn authorize_device_access(
     Ok(reply)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_companion_display(
     host: &str,
     companion_port: u16,
     display_id: Option<&str>,
+    width: u32,
+    height: u32,
+    fps: u32,
+    scale_percent: u32,
+    gather_windows: bool,
     access_permit: &str,
     identity: &ClientIdentity,
     timeout: Duration,
@@ -773,8 +799,15 @@ pub fn prepare_companion_display(
     let mut body_val = serde_json::json!({
         "requestId": request_id,
         "exclusive": false,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "gatherWindows": gather_windows,
         "accessPermit": access_permit,
     });
+    if scale_percent > 0 {
+        body_val["scalePercent"] = serde_json::json!(scale_percent);
+    }
     if let Some(disp) = display_id.filter(|s| !s.is_empty()) {
         body_val["deviceId"] = serde_json::Value::String(disp.to_owned());
     }

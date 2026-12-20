@@ -194,7 +194,7 @@ static const char PLFilePickerDelegateKey = 0;
 }
 @end
 
-static inline void PLPresentSendFile(UIViewController *owner, TemporaryHost *host, UIView *source,
+void PLPresentSendFile(UIViewController *owner, TemporaryHost *host, UIView *source,
     PLFileTunnelPort tunnelPort) {
     if (!owner.viewIfLoaded.window || owner.presentedViewController || !host.uuid.length ||
         host.state != StateOnline || host.pairState != PairStatePaired ||

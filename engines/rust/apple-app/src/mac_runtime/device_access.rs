@@ -119,6 +119,97 @@ impl MacRuntime {
         Ok(())
     }
 
+    fn apply_virtual_displays_reply(
+        json_str: &str,
+        state: &mut AppleAppState,
+    ) -> Result<Vec<crate::state::VirtualDisplayEntry>, String> {
+        let val: Value = serde_json::from_str(json_str)
+            .map_err(|e| format!("解析虚拟显示器响应失败：{e}"))?;
+        if val.get("ok").and_then(Value::as_bool) == Some(false) {
+            let msg = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("虚拟显示器操作失败。")
+                .to_owned();
+            return Err(msg);
+        }
+        let arr_opt = val
+            .get("displays")
+            .or_else(|| val.get("virtualDisplays"))
+            .and_then(Value::as_array)
+            .or_else(|| val.as_array());
+        if let Some(arr) = arr_opt {
+            let list: Vec<crate::state::VirtualDisplayEntry> = arr
+                .iter()
+                .filter_map(|item| {
+                    let id = item
+                        .get("id")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                        })? as u32;
+                    let width = item.get("width").and_then(Value::as_u64).unwrap_or(1920) as u32;
+                    let height = item.get("height").and_then(Value::as_u64).unwrap_or(1080) as u32;
+                    let fps = item
+                        .get("fps")
+                        .or_else(|| item.get("refreshRate"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(60) as u32;
+                    Some(crate::state::VirtualDisplayEntry {
+                        id,
+                        width,
+                        height,
+                        fps,
+                    })
+                })
+                .collect();
+            state.host_settings.virtual_displays = list.clone();
+            return Ok(list);
+        }
+        Ok(state.host_settings.virtual_displays.clone())
+    }
+
+    pub fn list_host_virtual_displays(
+        &self,
+        state: &mut AppleAppState,
+    ) -> Result<Vec<crate::state::VirtualDisplayEntry>, String> {
+        let json_str = self.send_ipc("Virtual displays reply ", |id| format!("virtual-list {id}"))?;
+        Self::apply_virtual_displays_reply(&json_str, state)
+    }
+
+    pub fn create_host_virtual_display(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        state: &mut AppleAppState,
+    ) -> Result<Vec<crate::state::VirtualDisplayEntry>, String> {
+        let json_str = self.send_ipc("Virtual displays reply ", |id| {
+            format!("virtual-create {id} {width} {height} {fps}")
+        })?;
+        let parsed = Self::apply_virtual_displays_reply(&json_str, state)?;
+        // Refresh full list in case the create reply only returned `{ ok: true, id: ... }`
+        let _ = self.list_host_virtual_displays(state);
+        Ok(if state.host_settings.virtual_displays.is_empty() {
+            parsed
+        } else {
+            state.host_settings.virtual_displays.clone()
+        })
+    }
+
+    pub fn remove_host_virtual_display(
+        &self,
+        disp_id: u32,
+        state: &mut AppleAppState,
+    ) -> Result<Vec<crate::state::VirtualDisplayEntry>, String> {
+        let json_str = self.send_ipc("Virtual displays reply ", |id| {
+            format!("virtual-remove {id} {disp_id}")
+        })?;
+        let _ = Self::apply_virtual_displays_reply(&json_str, state)?;
+        let _ = self.list_host_virtual_displays(state);
+        Ok(state.host_settings.virtual_displays.clone())
+    }
+
     pub fn disconnect_session(&self) -> Result<(), String> {
         let _ = self.send_ipc("Disconnect reply ", |id| format!("disconnect-session {id}"))?;
         Ok(())

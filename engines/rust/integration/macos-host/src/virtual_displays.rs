@@ -14,7 +14,7 @@ use std::{
 const CAPACITY: usize = 4;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TTL: Duration = Duration::from_secs(2);
-const CREATE_TIMEOUT: Duration = Duration::from_secs(4);
+const CREATE_TIMEOUT: Duration = Duration::from_secs(6);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(10);
 const RESPONSE_LIMIT: usize = 64;
@@ -128,6 +128,7 @@ impl VirtualDisplays {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn session_supports_resize(&mut self, id: u32, session: &Arc<AtomicBool>) -> bool {
         self.reap();
         self.displays.iter().any(|entry| {
@@ -140,22 +141,26 @@ impl VirtualDisplays {
         })
     }
 
-    pub(crate) fn record_session_size(
+    pub(crate) fn supports_resize(&mut self, id: u32) -> bool {
+        self.reap();
+        self.displays
+            .iter()
+            .any(|entry| entry.display.id == id && entry.multi_mode)
+    }
+
+    pub(crate) fn record_size(
         &mut self,
         id: u32,
-        session: &Arc<AtomicBool>,
         width: u32,
         height: u32,
+        fps: Option<u32>,
     ) {
-        if let Some(entry) = self.displays.iter_mut().find(|entry| {
-            entry.display.id == id
-                && entry
-                    .session
-                    .as_ref()
-                    .is_some_and(|owner| Arc::ptr_eq(owner, session))
-        }) {
+        if let Some(entry) = self.displays.iter_mut().find(|entry| entry.display.id == id) {
             entry.display.width = width;
             entry.display.height = height;
+            if let Some(fps) = fps {
+                entry.display.fps = fps;
+            }
         }
     }
 
@@ -212,16 +217,12 @@ impl VirtualDisplays {
             return Err("virtual_displays_unavailable");
         }
         let helper = self.helper.as_ref().expect("Available helper");
-        let multi = if session.is_some() {
-            match create(helper, "--create-multi", width, height, fps) {
-                Ok(ready) => Some(ready),
-                Err(error) => {
-                    eprintln!("Virtual display --create-multi failed (falling back to --create): {error:#}");
-                    None
-                }
+        let multi = match create(helper, "--create-multi", width, height, fps) {
+            Ok(ready) => Some(ready),
+            Err(error) => {
+                eprintln!("Virtual display --create-multi failed (falling back to --create): {error:#}");
+                None
             }
-        } else {
-            None
         };
         let multi_mode = multi.is_some();
         let (id, process) = match multi {

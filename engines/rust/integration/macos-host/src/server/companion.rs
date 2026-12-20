@@ -1,4 +1,59 @@
 use super::*;
+use serde::Serialize;
+
+const TRANSFER_ROOTS_PATH: &str = "/v1/transfer/roots";
+const TRANSFER_LIST_PATH: &str = "/v1/transfer/list";
+const TRANSFER_DOWNLOAD_PATH: &str = "/v1/transfer/download";
+const MAX_TRANSFER_LIST_ENTRIES: usize = 1000;
+const MAX_TRANSFER_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteRootEntry {
+    label: String,
+    path: String,
+    kind: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteFileEntry {
+    name: String,
+    path: String,
+    is_dir: bool,
+    size: u64,
+    modified_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct TransferPathRequest {
+    path: String,
+}
+
+fn percent_encode_header(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.as_bytes() {
+        let is_unreserved = b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn resolve_transfer_path(raw: &str) -> std::result::Result<PathBuf, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.contains('\0') {
+        return Err("invalid_path");
+    }
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.is_absolute() {
+        return Err("invalid_path");
+    }
+    fs::canonicalize(&candidate).map_err(|_| "not_found")
+}
 
 impl Host {
     pub(super) fn companion_request(
@@ -23,9 +78,15 @@ impl Host {
         if let Some(session) = request.microphone_session {
             return self.microphone_request(stream, channel, certificate, session);
         }
+        if request.method == "POST" && request.path == TRANSFER_DOWNLOAD_PATH {
+            return self.transfer_download_request(stream, &request, channel, certificate);
+        }
         let (status, body) = self.companion_response(&request, channel, certificate)?;
         let allow = (status == 405).then_some(
-            if matches!(request.path.as_str(), "/v1/displays" | MICROPHONE_PATH) {
+            if matches!(
+                request.path.as_str(),
+                "/v1/displays" | MICROPHONE_PATH | TRANSFER_ROOTS_PATH
+            ) {
                 "GET"
             } else {
                 "POST"
@@ -122,6 +183,14 @@ impl Host {
         let response = match (request.method.as_str(), request.path.as_str()) {
             ("POST", transfer_peers::PAIR_PATH) => {
                 self.file_pair(request, channel, certificate, &access)
+            }
+            ("GET", TRANSFER_ROOTS_PATH) => {
+                drop(access);
+                (200, json!({ "roots": self.collect_transfer_roots() }))
+            }
+            ("POST", TRANSFER_LIST_PATH) => {
+                drop(access);
+                self.transfer_list_response(&request.body)
             }
             ("POST", INPUT_STATUS_PATH) => {
                 return Ok(self.input_status(&request.body, channel, certificate, access));
@@ -240,7 +309,10 @@ impl Host {
                 | INPUT_STATUS_PATH
                 | displays::SESSION_PATH
                 | MICROPHONE_PATH
-                | transfer_peers::PAIR_PATH,
+                | transfer_peers::PAIR_PATH
+                | TRANSFER_ROOTS_PATH
+                | TRANSFER_LIST_PATH
+                | TRANSFER_DOWNLOAD_PATH,
             ) => (405, json!({"error": "method_not_allowed"})),
             _ => (404, json!({"error": "unsupported"})),
         };
@@ -293,6 +365,197 @@ impl Host {
             Some(status) => (200, status),
             None => (503, json!({"error": "input_unavailable"})),
         }
+    }
+
+    fn collect_transfer_roots(&self) -> Vec<RemoteRootEntry> {
+        let mut roots = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        let mut push_root = |label: &str, path: PathBuf, kind: &str| {
+            if !path.is_dir() {
+                return;
+            }
+            let display = path.to_string_lossy().to_string();
+            let key = display.to_ascii_lowercase();
+            if seen.insert(key) {
+                roots.push(RemoteRootEntry {
+                    label: label.to_string(),
+                    path: display,
+                    kind: kind.to_string(),
+                });
+            }
+        };
+
+        if let Some(files) = &self.files {
+            if files.inbox.is_dir() {
+                push_root("PiuLink 接收目录", files.inbox.clone(), "inbox");
+            }
+        }
+
+        if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+            push_root("桌面", home.join("Desktop"), "desktop");
+            push_root("下载", home.join("Downloads"), "downloads");
+            push_root("文档", home.join("Documents"), "documents");
+            push_root("图片", home.join("Pictures"), "pictures");
+            push_root("影片", home.join("Movies"), "videos");
+            push_root("视频", home.join("Videos"), "videos");
+            push_root("用户目录", home, "home");
+        }
+
+        push_root("根目录 (/)", PathBuf::from("/"), "drive");
+        roots
+    }
+
+    fn transfer_list_response(&self, body: &[u8]) -> (u16, Value) {
+        let Ok(req) = serde_json::from_slice::<TransferPathRequest>(body) else {
+            return (400, json!({"error": "invalid_request"}));
+        };
+        let canonical = match resolve_transfer_path(&req.path) {
+            Ok(p) => p,
+            Err(code) => {
+                return (
+                    if code == "not_found" { 404 } else { 400 },
+                    json!({"error": code}),
+                );
+            }
+        };
+        if !canonical.is_dir() {
+            return (400, json!({"error": "not_a_directory"}));
+        }
+        let Ok(read_dir) = fs::read_dir(&canonical) else {
+            return (403, json!({"error": "access_denied"}));
+        };
+
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        for entry_res in read_dir {
+            let Ok(entry) = entry_res else { continue };
+            let Ok(meta) = entry.metadata() else { continue };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let is_dir = meta.is_dir();
+            let size = if is_dir { 0 } else { meta.len() };
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let entry_path = entry.path().to_string_lossy().to_string();
+            entries.push(RemoteFileEntry {
+                name,
+                path: entry_path,
+                is_dir,
+                size,
+                modified_ms,
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+        if entries.len() > MAX_TRANSFER_LIST_ENTRIES {
+            entries.truncate(MAX_TRANSFER_LIST_ENTRIES);
+            truncated = true;
+        }
+
+        let display_path = canonical.to_string_lossy().to_string();
+        let parent = canonical
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|p| !p.is_empty() && p != &display_path);
+
+        (
+            200,
+            json!({
+                "path": display_path,
+                "parent": parent,
+                "entries": entries,
+                "truncated": truncated,
+            }),
+        )
+    }
+
+    fn transfer_download_request(
+        &self,
+        stream: &mut StreamOwned<ServerConnection, TcpStream>,
+        request: &CompanionRequest,
+        channel: Channel,
+        certificate: &[u8],
+    ) -> Result<()> {
+        {
+            let _access = self.access.lock().unwrap();
+            if !self.admitted(certificate)? {
+                return companion_reply(stream, 403, json!({"error": "device_not_paired"}), None);
+            }
+            if !self.authority.route_enabled(channel) {
+                return companion_reply(
+                    stream,
+                    403,
+                    json!({"error": "device_authorization_required"}),
+                    None,
+                );
+            }
+        }
+        let Ok(req) = serde_json::from_slice::<TransferPathRequest>(&request.body) else {
+            return companion_reply(stream, 400, json!({"error": "invalid_request"}), None);
+        };
+        let canonical = match resolve_transfer_path(&req.path) {
+            Ok(p) => p,
+            Err(code) => {
+                let status = if code == "not_found" { 404 } else { 400 };
+                return companion_reply(stream, status, json!({"error": code}), None);
+            }
+        };
+        let meta = match fs::metadata(&canonical) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => {
+                return companion_reply(stream, 400, json!({"error": "not_a_file"}), None);
+            }
+            Err(_) => {
+                return companion_reply(stream, 404, json!({"error": "not_found"}), None);
+            }
+        };
+        let size = meta.len();
+        if size > MAX_TRANSFER_DOWNLOAD_BYTES {
+            return companion_reply(stream, 400, json!({"error": "file_too_large"}), None);
+        }
+        let mut file = match fs::File::open(&canonical) {
+            Ok(f) => f,
+            Err(_) => {
+                return companion_reply(stream, 403, json!({"error": "access_denied"}), None);
+            }
+        };
+
+        let file_name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download.bin");
+        let encoded_name = percent_encode_header(file_name);
+
+        let _ = stream.sock.set_write_timeout(Some(Duration::from_secs(30)));
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nX-File-Name: {encoded_name}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(header.as_bytes())?;
+
+        let mut chunk = [0u8; 65536];
+        let mut remaining = size;
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(chunk.len());
+            let n = file.read(&mut chunk[..to_read])?;
+            if n == 0 {
+                break;
+            }
+            stream.write_all(&chunk[..n])?;
+            remaining -= n as u64;
+        }
+        stream.flush()?;
+        Ok(())
     }
 }
 
@@ -555,4 +818,33 @@ pub(super) fn companion_reply(
     stream.write_all(&body)?;
     stream.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn percent_encode_preserves_ascii_and_encodes_utf8() {
+        assert_eq!(percent_encode_header("report_1.pdf"), "report_1.pdf");
+        assert_eq!(percent_encode_header("测试.txt"), "%E6%B5%8B%E8%AF%95.txt");
+    }
+
+    #[test]
+    fn resolve_transfer_path_rejects_relative_and_nul_paths() {
+        assert_eq!(resolve_transfer_path(""), Err("invalid_path"));
+        assert_eq!(resolve_transfer_path("relative/file.txt"), Err("invalid_path"));
+        assert_eq!(resolve_transfer_path("/tmp/bad\0path"), Err("invalid_path"));
+    }
+
+    #[test]
+    fn resolve_transfer_path_accepts_existing_absolute_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        fs::write(&file, b"hello macos transfer").unwrap();
+        let resolved_dir = resolve_transfer_path(dir.path().to_str().unwrap()).unwrap();
+        assert!(resolved_dir.is_dir());
+        let resolved_file = resolve_transfer_path(file.to_str().unwrap()).unwrap();
+        assert!(resolved_file.is_file());
+    }
 }

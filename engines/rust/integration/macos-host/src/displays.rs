@@ -59,6 +59,14 @@ pub(crate) enum SessionAction {
         height: u32,
         fps: Option<u32>,
     },
+    EnterSuperScreen {
+        width: Option<u32>,
+        height: Option<u32>,
+        fps: Option<u32>,
+    },
+    ExitSuperScreen,
+    ExtendVirtual,
+    CloseVirtualExtension,
     Unsupported(&'static str),
 }
 
@@ -89,10 +97,22 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
     let legacy_id = key.and_then(display_id);
     let has_output = output_key.is_some() || legacy_id.is_some();
     let action = command.action.as_str();
-    if (!matches!(action, "stream-mode" | "resize-stream" | "resize-display-stream") && command.fps.is_some())
+    if (!matches!(
+        action,
+        "stream-mode"
+            | "resize-stream"
+            | "resize-display-stream"
+            | "enter-super-screen"
+            | "exit-super-screen"
+    ) && command.fps.is_some())
         || (!matches!(
             action,
-            "stream-mode" | "resize" | "resize-stream" | "resize-display-stream"
+            "stream-mode"
+                | "resize"
+                | "resize-stream"
+                | "resize-display-stream"
+                | "enter-super-screen"
+                | "exit-super-screen"
         ) && (command.width.is_some() || command.height.is_some()))
         || (action != "create" && command.expected_count.is_some())
     {
@@ -101,6 +121,36 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
     let dimensions = command.width.zip(command.height);
     let action = match action {
         "list" if key.is_none() => SessionAction::List,
+        "extend-virtual" if key.is_none() => SessionAction::ExtendVirtual,
+        "close-virtual-extension" if key.is_none() => SessionAction::CloseVirtualExtension,
+        "enter-super-screen" | "exit-super-screen" => {
+            let (width, height) = match (command.width, command.height) {
+                (None, None) => (None, None),
+                (Some(w), Some(h))
+                    if (320..=8192).contains(&w)
+                        && (240..=8192).contains(&h)
+                        && w % 2 == 0
+                        && h % 2 == 0 =>
+                {
+                    (Some(w as u32), Some(h as u32))
+                }
+                _ => return Err(INVALID),
+            };
+            let fps = command
+                .fps
+                .map(|value| {
+                    u32::try_from(value)
+                        .ok()
+                        .filter(|rate| (15..=240).contains(rate))
+                        .ok_or(INVALID)
+                })
+                .transpose()?;
+            if action == "enter-super-screen" {
+                SessionAction::EnterSuperScreen { width, height, fps }
+            } else {
+                SessionAction::ExitSuperScreen
+            }
+        }
         "capture" => SessionAction::Capture(
             legacy_id
                 .map(CaptureTarget::Display)
@@ -215,10 +265,15 @@ struct Selection {
     device_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     exclusive: bool,
+    #[allow(dead_code)]
     gather_windows: Option<bool>,
+    #[allow(dead_code)]
     scale_percent: Option<u32>,
+    #[allow(dead_code)]
     width: Option<u32>,
+    #[allow(dead_code)]
     height: Option<u32>,
+    #[allow(dead_code)]
     fps: Option<u32>,
     access_permit: Option<String>,
 }
@@ -335,14 +390,31 @@ impl Inventory {
         json!({
             "exclusiveDisplay": false,
             "displays": displays,
-            "virtualResolutions": [],
-            "virtualRefreshRates": [],
+            "virtualResolutions": [
+                {"width": 1280, "height": 720},
+                {"width": 1600, "height": 900},
+                {"width": 1920, "height": 1080},
+                {"width": 2560, "height": 1440},
+                {"width": 3840, "height": 2160},
+                {"width": 1440, "height": 900},
+                {"width": 1920, "height": 1200},
+                {"width": 2560, "height": 1600},
+            ],
+            "virtualRefreshRates": [60, 120],
             "supportsWindowGathering": false,
             "supportsDisplayScaling": false,
             "supportsSessionDisplays": true,
             "supportsSessionOutputKeys": true,
-            "supportsVirtualDesktopResize": false,
+            "supportsVirtualDesktopResize": true,
         })
+    }
+
+    pub fn primary_physical_id(&self) -> Option<u32> {
+        self.0
+            .iter()
+            .find(|display| !display.virtual_display && display.main)
+            .or_else(|| self.0.iter().find(|display| !display.virtual_display))
+            .map(|display| display.id)
     }
 
     pub fn contains(&self, id: u32) -> bool {
@@ -411,13 +483,7 @@ impl Inventory {
     ) -> Result<PreparedDisplay, SelectionError> {
         let request: Selection = serde_json::from_slice(body).map_err(|_| INVALID)?;
         let id = request_id(&request.request_id)?;
-        if request.exclusive
-            || request.gather_windows == Some(true)
-            || request.scale_percent.is_some()
-            || request.width.is_some()
-            || request.height.is_some()
-            || request.fps.is_some()
-        {
+        if request.exclusive {
             return Err(UNSUPPORTED);
         }
         let target = match request.device_id {
@@ -466,7 +532,9 @@ mod tests {
         assert_eq!(response["displays"][1]["isSelected"], true);
         assert_eq!(response["displays"][0]["isPrimary"], true);
         assert_eq!(response["supportsSessionDisplays"], true);
-        assert_eq!(response["supportsVirtualDesktopResize"], false);
+        assert_eq!(response["supportsVirtualDesktopResize"], true);
+        assert!(!response["virtualResolutions"].as_array().unwrap().is_empty());
+        assert_eq!(response["virtualRefreshRates"], json!([60, 120]));
         let body = json!({"requestId": REQUEST, "deviceId": "macos:2", "exclusive": false});
         assert_eq!(
             inventory
@@ -504,7 +572,7 @@ mod tests {
             inventory_json["displays"][1]["supportsExclusiveCapture"],
             false
         );
-        assert_eq!(inventory_json["supportsVirtualDesktopResize"], false);
+        assert_eq!(inventory_json["supportsVirtualDesktopResize"], true);
         let current = inventory.session_response("fixture-host", 2, 1280, 720, 30);
         for index in 0..2 {
             assert_eq!(inventory_json["displays"][index]["sessionOutputKey"], current["outputs"][index]["key"]);
@@ -619,6 +687,26 @@ mod tests {
                     fps: 60,
                 },
             ),
+            (
+                json!({"action":"extend-virtual"}),
+                SessionAction::ExtendVirtual,
+            ),
+            (
+                json!({"action":"close-virtual-extension"}),
+                SessionAction::CloseVirtualExtension,
+            ),
+            (
+                json!({"action":"enter-super-screen","width":2560,"height":1440,"fps":120}),
+                SessionAction::EnterSuperScreen {
+                    width: Some(2560),
+                    height: Some(1440),
+                    fps: Some(120),
+                },
+            ),
+            (
+                json!({"action":"exit-super-screen"}),
+                SessionAction::ExitSuperScreen,
+            ),
         ] {
             assert_eq!(parse(command).unwrap(), expected);
         }
@@ -690,6 +778,23 @@ mod tests {
         assert!(inventory
             .selection(null_exclusive.to_string().as_bytes(), None)
             .is_ok());
+        let with_mode_hints = json!({
+            "requestId": REQUEST,
+            "deviceId": "macos:1",
+            "exclusive": false,
+            "gatherWindows": true,
+            "width": 2560,
+            "height": 1440,
+            "fps": 120,
+            "scalePercent": 150
+        });
+        assert_eq!(
+            inventory
+                .selection(with_mode_hints.to_string().as_bytes(), None)
+                .unwrap()
+                .display,
+            1
+        );
         assert_eq!(
             abort_request(
                 json!({"requestId": REQUEST, "action": "abort"})

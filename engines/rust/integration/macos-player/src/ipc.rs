@@ -8,9 +8,12 @@ pub struct TelemetryMessage {
     pub phase: String,
     pub first_frame: bool,
     pub fps: f64,
+    pub received_mbps: f64,
     pub decoded_frames: u64,
     pub audio_packets: u64,
     pub rtt_ms: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -20,12 +23,25 @@ pub struct ControlMessage {
     pub command: String,
     #[serde(default)]
     pub value: i32,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub fps: u32,
+    #[serde(default)]
+    pub modifiers: i32,
+    #[serde(default)]
+    pub keycode: i32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IpcCommand {
     SetBitrateKbps(i32),
     SetDisplay(i32),
+    SetMode { width: u32, height: u32, fps: u32 },
+    ToggleViewOnly,
+    SendShortcut { modifiers: i32, keycode: i32 },
     Stop,
 }
 
@@ -39,6 +55,16 @@ pub fn parse_control_line(line: &[u8]) -> Option<IpcCommand> {
     match msg.command.as_str() {
         "setBitrateKbps" if msg.value >= 500 => Some(IpcCommand::SetBitrateKbps(msg.value)),
         "setDisplay" => Some(IpcCommand::SetDisplay(msg.value)),
+        "setMode" if msg.width >= 320 && msg.height >= 240 => Some(IpcCommand::SetMode {
+            width: msg.width,
+            height: msg.height,
+            fps: msg.fps.clamp(15, 360),
+        }),
+        "toggleViewOnly" => Some(IpcCommand::ToggleViewOnly),
+        "sendShortcut" if msg.keycode > 0 => Some(IpcCommand::SendShortcut {
+            modifiers: msg.modifiers,
+            keycode: msg.keycode,
+        }),
         "stop" => Some(IpcCommand::Stop),
         _ => None,
     }

@@ -7,12 +7,14 @@ use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
     Aes128Gcm, Nonce, Tag,
 };
+use anyhow::anyhow;
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 use rusty_enet::{Event, Host, HostSettings, Packet};
 use std::{
     fmt::Write as _,
     fs,
-    net::{Shutdown, UdpSocket},
+    io::{Read as _, Write as _},
+    net::{Shutdown, TcpStream, UdpSocket},
     os::unix::fs::PermissionsExt,
 };
 
