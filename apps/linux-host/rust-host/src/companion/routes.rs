@@ -586,6 +586,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                             );
                             let resp = serde_json::json!({
                                 "status": "ready",
+                                "transport": "tls-v2",
                                 "token": token,
                                 "port": FILE_TRANSFER_PORT,
                             });

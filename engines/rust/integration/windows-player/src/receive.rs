@@ -310,6 +310,10 @@ impl Shard {
         } else {
             RTP
         };
+        let expected_size = max_size - ((RTP + EXTENSION) - header);
+        if packet.len() > expected_size {
+            return None;
+        }
         let nv = packet.get(header..header + NV)?;
         let fec = u32::from_le_bytes(nv[12..16].try_into().ok()?);
         let index = ((fec >> 12) & 0x3ff) as usize;
@@ -330,7 +334,7 @@ impl Shard {
             let last_source = index + 1 == sources;
             if (nv[8] & START != 0) != (index == 0)
                 || (nv[8] & END != 0) != last_source
-                || (packet.len() != max_size && !(block == last && last_source))
+                || (packet.len() != expected_size && !(block == last && last_source))
             {
                 return None;
             }
@@ -695,9 +699,10 @@ impl Frame {
     }
 
     fn ready(&mut self, size: usize) -> bool {
+        let wire_size = size.saturating_sub(PREFIX.saturating_sub(self.payload_at));
         self.blocks[..=self.last]
             .iter_mut()
-            .all(|block| block.as_mut().is_some_and(|block| block.complete(size)))
+            .all(|block| block.as_mut().is_some_and(|block| block.complete(wire_size)))
     }
 
     fn sources_used(&self) -> (u64, u64) {

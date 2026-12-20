@@ -483,7 +483,9 @@ fn run() -> Result<()> {
                     std::thread::sleep(std::time::Duration::from_millis(300));
                 }
                 Err(err) => {
-                    eprintln!("[piulink-host] companion bind on {bind_addr} failed: {err}");
+                    eprintln!(
+                        "[piulink-host] WARN: companion bind on {bind_addr} failed after 6 attempts: {err}; companion server disabled"
+                    );
                 }
             }
         }
@@ -507,15 +509,26 @@ fn run() -> Result<()> {
     } else {
         FILE_TRANSFER_PORT
     };
-    let ft_server = tls_identity.as_ref().and_then(|id| {
-        FileTransferTlsServer::start(
-            (bind_ip, ft_port).into(),
-            ft_mgr,
-            shared_authority.clone(),
-            id,
-        )
-        .ok()
-    });
+    let ft_server = match tls_identity.as_ref() {
+        Some(id) => {
+            let ft_addr: std::net::SocketAddr = (bind_ip, ft_port).into();
+            match FileTransferTlsServer::start(ft_addr, ft_mgr, shared_authority.clone(), id) {
+                Ok(server) => Some(server),
+                Err(err) => {
+                    eprintln!(
+                        "[piulink-host] WARN: file transfer TLS server bind on {ft_addr} failed: {err}; file transfer disabled"
+                    );
+                    None
+                }
+            }
+        }
+        None => {
+            eprintln!(
+                "[piulink-host] WARN: TLS identity unavailable; file transfer TLS server disabled"
+            );
+            None
+        }
+    };
 
     let direct_invite_runner = if real_host_mode {
         let direct_exe = std::env::current_exe()
@@ -895,7 +908,9 @@ fn run_prelogin_bridge(config: &HostConfig, args: &HostArgs) -> Result<()> {
                     std::thread::sleep(std::time::Duration::from_millis(300));
                 }
                 Err(err) => {
-                    eprintln!("[piulink-host] companion bind on {bind_addr} failed: {err}");
+                    eprintln!(
+                        "[piulink-host] WARN: companion bind on {bind_addr} failed after 6 attempts: {err}; companion server disabled"
+                    );
                 }
             }
         }

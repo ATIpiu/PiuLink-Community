@@ -3,10 +3,10 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc, Arc, Mutex,
 };
 use std::thread;
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const MAX_TRANSFER_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Serialize)]
 struct P2pDescriptor {
@@ -90,7 +91,17 @@ impl ShellWorker {
         })
     }
 
-    fn exec(&mut self, cmd: &str, timeout_ms: u64) -> Result<(bool, String), String> {
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn exec(
+        &mut self,
+        cmd: &str,
+        timeout_ms: u64,
+        interrupt_gen: &AtomicU64,
+        expected_gen: u64,
+    ) -> Result<(bool, String), String> {
         while self.line_rx.try_recv().is_ok() {}
         let marker = format!("__PL_P2P_DONE_{:08x}__", rand::random::<u32>());
         let payload = format!("{cmd}\r\nWrite-Output \"{marker}\"\r\n");
@@ -102,6 +113,9 @@ impl ShellWorker {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(500));
         let mut lines = Vec::new();
         while Instant::now() < deadline {
+            if interrupt_gen.load(Ordering::Acquire) != expected_gen {
+                return Err("shell interrupted".into());
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             match self.line_rx.recv_timeout(left.min(Duration::from_millis(150))) {
                 Ok(line) => {
@@ -125,10 +139,24 @@ impl ShellWorker {
     }
 }
 
+fn terminate_process_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
 struct SharedState {
     token: String,
     port: u16,
     shell: Mutex<Option<ShellWorker>>,
+    active_shell_pid: AtomicU32,
+    interrupt_gen: AtomicU64,
     p2p: Mutex<Option<AssistP2pHandle>>,
     p2p_active: AtomicBool,
 }
@@ -165,6 +193,8 @@ impl LocalAssistService {
             token,
             port,
             shell: Mutex::new(None),
+            active_shell_pid: AtomicU32::new(0),
+            interrupt_gen: AtomicU64::new(0),
             p2p: Mutex::new(None),
             p2p_active: AtomicBool::new(false),
         });
@@ -205,6 +235,11 @@ impl LocalAssistService {
             }
         }
         self.shared.p2p_active.store(false, Ordering::Release);
+        self.shared.interrupt_gen.fetch_add(1, Ordering::AcqRel);
+        let pid = self.shared.active_shell_pid.swap(0, Ordering::AcqRel);
+        if pid != 0 {
+            terminate_process_tree(pid);
+        }
         if let Ok(mut guard) = self.shared.shell.lock() {
             if let Some(shell) = guard.take() {
                 shell.kill();
@@ -346,9 +381,13 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                     return;
                 }
             };
+            let expected_gen = state.interrupt_gen.load(Ordering::Acquire);
             if guard.is_none() {
                 match ShellWorker::spawn() {
-                    Ok(w) => *guard = Some(w),
+                    Ok(w) => {
+                        state.active_shell_pid.store(w.id(), Ordering::Release);
+                        *guard = Some(w);
+                    }
                     Err(e) => {
                         let resp = serde_json::json!({ "ok": false, "error": e });
                         write_json(&mut stream, 500, &resp.to_string());
@@ -356,7 +395,12 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                     }
                 }
             }
-            let res = guard.as_mut().unwrap().exec(&req.command, req.timeout_ms);
+            let res = guard.as_mut().unwrap().exec(
+                &req.command,
+                req.timeout_ms,
+                &state.interrupt_gen,
+                expected_gen,
+            );
             match res {
                 Ok((completed, output)) => {
                     let resp = serde_json::json!({
@@ -367,6 +411,7 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                     write_json(&mut stream, 200, &resp.to_string());
                 }
                 Err(e) => {
+                    state.active_shell_pid.store(0, Ordering::Release);
                     if let Some(dead) = guard.take() {
                         dead.kill();
                     }
@@ -376,7 +421,15 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
             }
         }
         ("POST", "/interrupt") => {
-            if let Ok(mut guard) = state.shell.lock() {
+            state.interrupt_gen.fetch_add(1, Ordering::AcqRel);
+            let pid = state.active_shell_pid.swap(0, Ordering::AcqRel);
+            if pid != 0 {
+                terminate_process_tree(pid);
+            }
+            // Always drop the worker: after taskkill the powershell child is dead,
+            // and a stale worker left in the mutex would swallow the next /exec
+            // until its timeout.
+            if let Ok(mut guard) = state.shell.try_lock() {
                 if let Some(shell) = guard.take() {
                     shell.kill();
                 }
@@ -384,11 +437,26 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
             write_json(&mut stream, 200, r#"{"ok":true}"#);
         }
         ("POST", "/upload") => {
+            if (content_len as u64) > MAX_TRANSFER_BYTES {
+                write_json(&mut stream, 413, r#"{"ok":false,"error":"payload too large"}"#);
+                return;
+            }
             let Some(dest_raw) = query_param(query, "path") else {
                 write_json(&mut stream, 400, r#"{"ok":false,"error":"missing path"}"#);
                 return;
             };
-            let dest = PathBuf::from(dest_raw);
+            let dest = match validate_transfer_path(&dest_raw) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let resp = serde_json::json!({ "ok": false, "error": msg });
+                    write_json(&mut stream, 400, &resp.to_string());
+                    return;
+                }
+            };
+            if dest.is_dir() || dest.file_name().is_none() {
+                write_json(&mut stream, 400, r#"{"ok":false,"error":"invalid destination file"}"#);
+                return;
+            }
             if let Some(parent) = dest.parent() {
                 if !parent.as_os_str().is_empty() {
                     let _ = fs::create_dir_all(parent);
@@ -453,7 +521,14 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                 write_json(&mut stream, 400, r#"{"ok":false,"error":"missing path"}"#);
                 return;
             };
-            let src = PathBuf::from(src_raw);
+            let src = match validate_transfer_path(&src_raw) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let resp = serde_json::json!({ "ok": false, "error": msg });
+                    write_json(&mut stream, 400, &resp.to_string());
+                    return;
+                }
+            };
             let mut file = match File::open(&src) {
                 Ok(f) => f,
                 Err(e) => {
@@ -462,7 +537,23 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                     return;
                 }
             };
-            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let meta = match file.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    let resp = serde_json::json!({ "ok": false, "error": format!("stat failed: {e}") });
+                    write_json(&mut stream, 500, &resp.to_string());
+                    return;
+                }
+            };
+            if !meta.is_file() {
+                write_json(&mut stream, 400, r#"{"ok":false,"error":"not a regular file"}"#);
+                return;
+            }
+            let len = meta.len();
+            if len > MAX_TRANSFER_BYTES {
+                write_json(&mut stream, 413, r#"{"ok":false,"error":"file too large"}"#);
+                return;
+            }
             let mut hasher = Sha256::new();
             let mut buf = [0u8; 64 * 1024];
             loop {
@@ -496,6 +587,27 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
         }
         _ => write_json(&mut stream, 404, r#"{"ok":false,"error":"not found"}"#),
     }
+}
+
+fn validate_transfer_path(raw: &str) -> Result<PathBuf, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty path");
+    }
+    if trimmed.contains('\0') {
+        return Err("invalid path character");
+    }
+    if trimmed.starts_with(r"\\.\") || trimmed.starts_with(r"\\?\") {
+        return Err("device paths are not allowed");
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err("path must be absolute");
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("parent directory traversal is not allowed");
+    }
+    Ok(path)
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {

@@ -60,6 +60,7 @@ struct AddPcPageV2 {
   @State private isDarkMode: boolean = false;
 
   private computerManager: ComputerManager = ComputerManager.getInstance();
+  private popTimeoutId: number = -1;
 
   aboutToAppear(): void {
     try {
@@ -80,6 +81,10 @@ struct AddPcPageV2 {
   }
 
   aboutToDisappear(): void {
+    if (this.popTimeoutId !== -1) {
+      clearTimeout(this.popTimeoutId);
+      this.popTimeoutId = -1;
+    }
     clearPendingAccessPassword();
   }
 
@@ -810,7 +815,11 @@ struct AddPcPageV2 {
         duration: 1500
       });
 
-      setTimeout(() => {
+      if (this.popTimeoutId !== -1) {
+        clearTimeout(this.popTimeoutId);
+      }
+      this.popTimeoutId = setTimeout(() => {
+        this.popTimeoutId = -1;
         AppNav.pop();
       }, 600);
     } catch (err) {

@@ -31,7 +31,7 @@ const SOURCE: usize = 4;
 const REPAIRS: usize = 2;
 const WINDOW_BLOCKS: usize = 4;
 const HOLDOFF_BLOCKS: usize = 2;
-const HOLDOFF_DURATION: Duration = Duration::from_millis(12);
+const HOLDOFF_DURATION: Duration = Duration::from_millis(30);
 const MAX_GAP_PLC_FRAMES: usize = 4;
 
 const TARGET_PREFILL_MS: usize = 24;
@@ -1575,7 +1575,7 @@ mod tests {
 
         dec.push_at(
             &make_data_packet(4, &valid_opus),
-            t0 + Duration::from_millis(15),
+            t0 + Duration::from_millis(35),
             |_| chunks += 1,
         );
         assert_eq!(chunks, 5);

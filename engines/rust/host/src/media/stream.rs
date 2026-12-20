@@ -18,6 +18,61 @@ use std::{
 
 const SECURE_SWITCH_MAX_ATTEMPTS: u32 = 4;
 const SECURE_SWITCH_DEADLINE: Duration = Duration::from_secs(12);
+const AUDIO_RESTART_MAX_ATTEMPTS: u32 = 5;
+const AUDIO_HEALTHY_RESET_AFTER: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct AudioRecovery {
+    attempts: u32,
+    next_retry_at: Option<Instant>,
+    exhausted: bool,
+}
+
+impl AudioRecovery {
+    fn backoff(attempts: u32) -> Duration {
+        match attempts {
+            0 => Duration::from_millis(250),
+            1 => Duration::from_millis(500),
+            2 => Duration::from_secs(1),
+            3 => Duration::from_secs(2),
+            _ => Duration::from_secs(4),
+        }
+    }
+
+    fn should_start(&self, now: Instant) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        self.next_retry_at
+            .is_none_or(|retry_at| now >= retry_at)
+    }
+
+    fn mark_attempt_started(&mut self) {
+        self.next_retry_at = None;
+    }
+
+    fn record_failure(&mut self, now: Instant, uptime: Duration, error: &anyhow::Error) {
+        if uptime >= AUDIO_HEALTHY_RESET_AFTER {
+            self.attempts = 0;
+        }
+        if self.attempts >= AUDIO_RESTART_MAX_ATTEMPTS {
+            self.exhausted = true;
+            self.next_retry_at = None;
+            eprintln!(
+                "Audio: worker stopped: {error}; restart limit ({AUDIO_RESTART_MAX_ATTEMPTS}) reached, disabling audio for this session"
+            );
+            return;
+        }
+        let delay = Self::backoff(self.attempts);
+        self.attempts = self.attempts.saturating_add(1);
+        self.next_retry_at = Some(now + delay);
+        eprintln!(
+            "Audio: worker stopped: {error}; scheduling restart {}/{AUDIO_RESTART_MAX_ATTEMPTS} in {}ms",
+            self.attempts,
+            delay.as_millis()
+        );
+    }
+}
 
 fn can_capture_secure_desktop() -> bool {
     crate::secure_capture_client::configured()
@@ -222,7 +277,9 @@ pub fn stream(
     let mut stall_idr_requested = false;
     let mut stall_restart_requested = false;
     let mut audio_socket = Some(audio);
-    let mut sound = None;
+    let mut audio_addr: Option<std::net::SocketAddr> = None;
+    let mut audio_recovery = AudioRecovery::default();
+    let mut sound: Option<crate::audio::RecoverableWorker> = None;
     let mut connected = false;
     let mut input = crate::input::SessionInput::new(input_settings);
     let mut display_switch: Option<thread::JoinHandle<()>> = None;
@@ -479,28 +536,66 @@ pub fn stream(
                 input.select_target(target)?;
                 capture = Some(started);
                 capture_generation = display_generation;
-                if let Some(route) = audio_route.take() {
-                    sound = crate::audio::Worker::start(
-                        audio_socket.take().context("missing audio socket")?,
-                        key,
-                        key_id,
-                        mode.audio_ms,
-                        mode.audio_bps,
-                        mode.audio_layout,
-                        route,
-                        mode.audio_qos,
-                        crate::session_timeout::Deadline::new(ping_timeout),
-                    )
-                    .map_err(|e| eprintln!("Audio: worker could not start: {e}"))
-                    .ok();
-                } else {
+                if audio_route.is_none() {
                     eprintln!("Audio: disabled by stream_audio");
+                    audio_socket = None;
                 }
                 received_frame = Instant::now();
             }
-            if let Some(Err(error)) = sound.as_mut().map(crate::audio::Worker::check) {
-                eprintln!("Audio: worker stopped: {error}");
-                sound = None;
+            if let Some(mut active) = sound.take() {
+                match active.check() {
+                    Ok(()) => {
+                        sound = Some(active);
+                    }
+                    Err(error) => {
+                        let uptime = active.started_at().elapsed();
+                        let (ep, addr) = active.take_recovered();
+                        if addr.is_some() {
+                            audio_addr = addr;
+                        }
+                        audio_socket = ep;
+                        audio_recovery.record_failure(Instant::now(), uptime, &error);
+                        if audio_recovery.exhausted {
+                            audio_socket = None;
+                            audio_route = None;
+                        }
+                    }
+                }
+            }
+            if sound.is_none() {
+                if let (Some(route), Some(ep)) = (audio_route.as_ref(), audio_socket.take()) {
+                    if audio_recovery.should_start(Instant::now()) {
+                        audio_recovery.mark_attempt_started();
+                        match crate::audio::RecoverableWorker::start(
+                            ep,
+                            key,
+                            key_id,
+                            mode.audio_ms,
+                            mode.audio_bps,
+                            mode.audio_layout,
+                            crate::audio::clone_route(route),
+                            mode.audio_qos,
+                            crate::session_timeout::Deadline::new(ping_timeout),
+                            audio_addr,
+                        ) {
+                            Ok(worker) => sound = Some(worker),
+                            Err((ep, error)) => {
+                                audio_socket = Some(ep);
+                                audio_recovery.record_failure(
+                                    Instant::now(),
+                                    Duration::ZERO,
+                                    &error,
+                                );
+                                if audio_recovery.exhausted {
+                                    audio_socket = None;
+                                    audio_route = None;
+                                }
+                            }
+                        }
+                    } else {
+                        audio_socket = Some(ep);
+                    }
+                }
             }
             let capture = capture.as_mut().unwrap();
             match changes.try_recv() {
@@ -794,7 +889,8 @@ pub fn stream(
 #[cfg(test)]
 mod tests {
     use super::{
-        CaptureRecovery, PrewarmCapture, SecureDesktopSwitch, SECURE_SWITCH_DEADLINE,
+        AudioRecovery, CaptureRecovery, PrewarmCapture, SecureDesktopSwitch,
+        AUDIO_HEALTHY_RESET_AFTER, AUDIO_RESTART_MAX_ATTEMPTS, SECURE_SWITCH_DEADLINE,
         SECURE_SWITCH_MAX_ATTEMPTS,
     };
     use std::sync::{
@@ -951,5 +1047,51 @@ mod tests {
         assert!(!p2_dropped.load(Ordering::Acquire));
         drop(res);
         assert!(p2_dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn audio_recovery_backs_off_caps_retries_and_resets_after_healthy_uptime() {
+        let mut recovery = AudioRecovery::default();
+        let t0 = Instant::now();
+        let err = anyhow::anyhow!("transient COM glitch");
+
+        // Initial start is immediate.
+        assert!(recovery.should_start(t0));
+        recovery.mark_attempt_started();
+
+        // Five retries with exponential backoff: 250ms, 500ms, 1s, 2s, 4s.
+        let expected_delays = [
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+        ];
+        for (idx, delay) in expected_delays.iter().enumerate() {
+            let fail_at = t0 + Duration::from_secs(idx as u64);
+            recovery.record_failure(fail_at, Duration::from_millis(100), &err);
+            assert!(!recovery.exhausted);
+            assert!(!recovery.should_start(fail_at + *delay - Duration::from_millis(1)));
+            assert!(recovery.should_start(fail_at + *delay));
+            recovery.mark_attempt_started();
+        }
+        assert_eq!(recovery.attempts, AUDIO_RESTART_MAX_ATTEMPTS);
+
+        // A failure after healthy uptime resets the budget before scheduling.
+        let healthy_at = t0 + Duration::from_secs(60);
+        recovery.record_failure(healthy_at, AUDIO_HEALTHY_RESET_AFTER, &err);
+        assert!(!recovery.exhausted);
+        assert_eq!(recovery.attempts, 1);
+        assert!(recovery.should_start(healthy_at + Duration::from_millis(250)));
+        recovery.mark_attempt_started();
+
+        // Rapid failures exhaust the budget and stop further restarts.
+        for _ in 1..AUDIO_RESTART_MAX_ATTEMPTS {
+            recovery.record_failure(healthy_at, Duration::from_millis(10), &err);
+        }
+        assert!(!recovery.exhausted);
+        recovery.record_failure(healthy_at, Duration::from_millis(10), &err);
+        assert!(recovery.exhausted);
+        assert!(!recovery.should_start(healthy_at + Duration::from_secs(60)));
     }
 }

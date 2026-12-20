@@ -78,6 +78,10 @@ public class HelpActivity extends Activity {
             }
         });
 
+        if (getIntent() == null || getIntent().getData() == null) {
+            finish();
+            return;
+        }
         webView.loadUrl(getIntent().getData().toString());
     }
 
@@ -98,9 +102,14 @@ public class HelpActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (backCallbackRegistered) {
+            if (backCallbackRegistered && onBackInvokedCallback != null) {
                 getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(onBackInvokedCallback);
+                backCallbackRegistered = false;
             }
+        }
+        if (webView != null) {
+            webView.destroy();
+            webView = null;
         }
 
         super.onDestroy();

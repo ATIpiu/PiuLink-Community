@@ -9,12 +9,12 @@ pub struct VideoFec {
 
 #[no_mangle]
 pub extern "C" fn pl_fec_info(index: u32, data: u32, percentage: u32) -> u32 {
-    (index << 12) | (data << 22) | (percentage << 4)
+    ((index & 0x3ff) << 12) | ((data & 0x3ff) << 22) | ((percentage & 0xff) << 4)
 }
 
 #[no_mangle]
 pub extern "C" fn pl_fec_blocks(current: u8, last: u8) -> u8 {
-    (current << 4) | (last << 6)
+    ((current & 0x03) << 4) | ((last & 0x03) << 6)
 }
 
 #[no_mangle]
@@ -31,6 +31,12 @@ pub extern "C" fn pl_fec_read(info: u32, blocks: u8) -> VideoFec {
 #[test]
 fn packet_fields_match_known_wire_values() {
     assert_eq!(pl_fec_info(17, 42, 20), 0x0a811140);
+    // Out-of-range inputs must be masked so they cannot bleed into adjacent fields.
+    let overflow = pl_fec_read(pl_fec_info(0x401, 0x402, 0x103), pl_fec_blocks(0x05, 0x06));
+    assert_eq!(
+        (overflow.index, overflow.data, overflow.percentage, overflow.current, overflow.last),
+        (1, 2, 3, 1, 2)
+    );
     for index in 0..1024 {
         for blocks in 0..16 {
             let data = 1023 - index;

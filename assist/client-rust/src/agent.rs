@@ -180,7 +180,13 @@ impl AgentController {
         self.child_process = Some(pi.hProcess);
         self.child_pid = Some(pi.dwProcessId);
         self.job_object = job;
-        self.local_service = LocalAssistService::start(&temp_dir).ok();
+        self.local_service = match LocalAssistService::start(&temp_dir) {
+            Ok(svc) => Some(svc),
+            Err(e) => {
+                eprintln!("[assist] local P2P assist service failed to start: {e}");
+                None
+            }
+        };
 
         if dup_ok {
             let hwnd_raw = hwnd.0 as isize;

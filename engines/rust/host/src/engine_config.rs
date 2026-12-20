@@ -274,7 +274,28 @@ pub fn locale(config: &str) -> String {
     // accepting a locale. In particular, "zh # comment" falls back to "en".
     entries(config)
         .find_map(|(key, value)| (key == "locale").then_some(value))
-        .filter(|value| LOCALES.contains(&value.as_str()))
+        .and_then(|value| {
+            let normalized = value.replace('-', "_");
+            if let Some(matched) = LOCALES
+                .iter()
+                .find(|candidate| candidate.eq_ignore_ascii_case(&normalized))
+            {
+                return Some((*matched).to_string());
+            }
+            if normalized.eq_ignore_ascii_case("zh_CN")
+                || normalized.eq_ignore_ascii_case("zh_SG")
+                || normalized.eq_ignore_ascii_case("zh_Hans")
+            {
+                return Some("zh".to_string());
+            }
+            if normalized.eq_ignore_ascii_case("zh_HK")
+                || normalized.eq_ignore_ascii_case("zh_MO")
+                || normalized.eq_ignore_ascii_case("zh_Hant")
+            {
+                return Some("zh_TW".to_string());
+            }
+            None
+        })
         .unwrap_or_else(|| "en".into())
 }
 

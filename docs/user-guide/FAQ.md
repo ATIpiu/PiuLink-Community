@@ -32,7 +32,7 @@ Windows 纯 Rust 整合版（`0.2.329`）使用独立服务名 `PiuLinkRustStrea
 
 ### 9. macOS、iOS、HarmonyOS 是正式版还是预览版？
 - **macOS (`0.1.48`)**：纯 Rust 可用未签名 ZIP，包含控制端与 Host，部分特性（虚拟屏、虚拟 HID 手柄）处于预览或受 Apple 签名权限限制。
-- **iOS (`0.1.27`)** / **HarmonyOS (`0.1.28`)**：均为**公开预览未签名包**（需自行签名），实体真机全量验收仍在进行中，详见 **[串流控制与各端设置全表](streaming-and-features.md)** 中的限制说明。
+- **iOS (`0.1.30`)** / **HarmonyOS (`0.1.28`)**：均为**公开预览未签名包**（需自行签名），实体真机全量验收仍在进行中，详见 **[串流控制与各端设置全表](streaming-and-features.md)** 中的限制说明。
 
 ### 10. PiuLink 的开源许可是怎样的？
 PiuLink 自有组件采用 **PolyForm Noncommercial 1.0.0**（非商业开源许可），集成的第三方串流引擎与派生组件遵循 **GPLv3** 协议，详见主仓库 `LICENSE.md`。

@@ -1,5 +1,30 @@
 name: Rust streaming core
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'engines/rust/**'
+      - 'apps/windows-client/file-transfer/**'
+      - 'apps/windows-client/rust-client/**'
+      - 'apps/windows-host/rust-host/**'
+      - 'apps/linux-host/rust-host/**'
+      - 'apps/linux-client/rust-client/**'
+      - '.github/workflows/rust-core.yml'
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'engines/rust/**'
+      - 'apps/windows-client/file-transfer/**'
+      - 'apps/windows-client/rust-client/**'
+      - 'apps/windows-host/rust-host/**'
+      - 'apps/linux-host/rust-host/**'
+      - 'apps/linux-client/rust-client/**'
+      - '.github/workflows/rust-core.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -8,11 +33,32 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Test the streaming and tunnel crates
+      - name: Test the streaming, tunnel, and Windows workspace crates
         shell: pwsh
         run: |
-          foreach ($manifest in 'Cargo.toml','client-core/Cargo.toml','client-engine/Cargo.toml','tunnel/Cargo.toml','web-session/Cargo.toml','host/Cargo.toml','integration/portable/Cargo.toml','integration/wire/Cargo.toml','integration/android-core/Cargo.toml') {
-            cargo test --locked --manifest-path "engines/rust/$manifest"
+          # Linux-only crates (linux-player, linux-host, linux-client) are omitted on windows-latest.
+          # macOS-only standalone crates (macos-host, macos-player) are tested on macos-15 or via macOS bundle build.
+          $manifests = @(
+            'engines/rust/Cargo.toml',
+            'engines/rust/client-core/Cargo.toml',
+            'engines/rust/client-engine/Cargo.toml',
+            'engines/rust/tunnel/Cargo.toml',
+            'engines/rust/web-session/Cargo.toml',
+            'engines/rust/host/Cargo.toml',
+            'engines/rust/apple-app/Cargo.toml',
+            'engines/rust/integration/portable/Cargo.toml',
+            'engines/rust/integration/wire/Cargo.toml',
+            'engines/rust/integration/android-core/Cargo.toml',
+            'engines/rust/integration/windows-player/Cargo.toml',
+            'crates/piulink-matte-ui/Cargo.toml',
+            'crates/piulink-host-core/Cargo.toml',
+            'crates/piulink-client-app/Cargo.toml',
+            'apps/windows-client/file-transfer/Cargo.toml',
+            'apps/windows-client/rust-client/Cargo.toml',
+            'apps/windows-host/rust-host/Cargo.toml'
+          )
+          foreach ($manifest in $manifests) {
+            cargo test --locked --manifest-path $manifest
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
   macos-capture:

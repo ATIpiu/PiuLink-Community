@@ -70,10 +70,11 @@ pub(super) fn current_ui_locale(s: &MatteUiState) -> Locale {
     let selected = s.host_languages.selected.trim();
     if !selected.is_empty() && !selected.eq_ignore_ascii_case("system") {
         let resolved = piulink_matte_ui::i18n::resolve_language(selected);
-        if resolved.code.starts_with("en") {
-            return Locale::EnUs;
-        }
-        return Locale::ZhCn;
+        return if resolved.code.starts_with("zh") {
+            Locale::ZhCn
+        } else {
+            Locale::EnUs
+        };
     }
     Locale::ZhCn
 }

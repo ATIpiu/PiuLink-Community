@@ -257,17 +257,102 @@ pub struct HostStateData {
     pub updated_at_epoch_secs: u64,
 }
 
-pub fn hash_access_password(password: &str) -> String {
+const ACCESS_PASSWORD_SCHEME: &str = "pbkdf2-sha256";
+const ACCESS_PASSWORD_ITERATIONS: u32 = 100_000;
+const ACCESS_PASSWORD_SALT_BYTES: usize = 16;
+const ACCESS_PASSWORD_MAX_ITERATIONS: u32 = 5_000_000;
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_pad = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(key);
+        k_pad[..32].copy_from_slice(&digest);
+    } else {
+        k_pad[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k_pad[i];
+        opad[i] ^= k_pad[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut first = Vec::with_capacity(salt.len() + 4);
+    first.extend_from_slice(salt);
+    first.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &first);
+    let mut t = u;
+    for _ in 1..iterations {
+        u = hmac_sha256(password, &u);
+        for (ti, ui) in t.iter_mut().zip(u.iter()) {
+            *ti ^= *ui;
+        }
+    }
+    t
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_decode(input: &str) -> Option<Vec<u8>> {
+    if input.is_empty() || input.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(input.len() / 2);
+    let bytes = input.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn legacy_hash_access_password(password: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"piulink-access-password-v1:");
     hasher.update(password.as_bytes());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02X}");
-    }
-    out
+    hasher.finalize().into()
+}
+
+pub fn hash_access_password(password: &str) -> String {
+    let mut salt = [0u8; ACCESS_PASSWORD_SALT_BYTES];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut salt);
+    let dk = pbkdf2_hmac_sha256_32(password.as_bytes(), &salt, ACCESS_PASSWORD_ITERATIONS);
+    format!(
+        "{ACCESS_PASSWORD_SCHEME}${ACCESS_PASSWORD_ITERATIONS}${}${}",
+        hex_encode_lower(&salt),
+        hex_encode_lower(&dk)
+    )
 }
 
 pub fn enroll_sunshine_paired_cert(
@@ -399,8 +484,38 @@ impl HostStateData {
         let Some(expected) = self.access_password_sha256.as_deref() else {
             return false;
         };
-        let actual = hash_access_password(password);
-        actual.eq_ignore_ascii_case(expected)
+        if let Some(rest) = expected.strip_prefix("pbkdf2-sha256$") {
+            let mut parts = rest.split('$');
+            let (Some(iter_s), Some(salt_hex), Some(dk_hex), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            let Ok(iterations) = iter_s.parse::<u32>() else {
+                return false;
+            };
+            if !(1..=ACCESS_PASSWORD_MAX_ITERATIONS).contains(&iterations) {
+                return false;
+            }
+            let (Some(salt), Some(expected_dk)) = (hex_decode(salt_hex), hex_decode(dk_hex))
+            else {
+                return false;
+            };
+            if salt.is_empty() || expected_dk.len() != 32 {
+                return false;
+            }
+            let actual = pbkdf2_hmac_sha256_32(password.as_bytes(), &salt, iterations);
+            return ct_eq_bytes(&actual, &expected_dk);
+        }
+        // Backward-compatible verification for legacy unsalted SHA-256 hex hashes.
+        let Some(expected_bytes) = hex_decode(expected) else {
+            return false;
+        };
+        if expected_bytes.len() != 32 {
+            return false;
+        }
+        let actual = legacy_hash_access_password(password);
+        ct_eq_bytes(&actual, &expected_bytes)
     }
 
     pub fn configured_http_port(&self) -> u16 {

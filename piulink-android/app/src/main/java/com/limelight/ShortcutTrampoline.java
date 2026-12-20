@@ -26,11 +26,12 @@ import java.io.IOException;
 import java.io.StringReader;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class ShortcutTrampoline extends ThemedActivity {
     private String uuidString;
     private NvApp app;
-    private int wakeHostTries = 10;
+    private final AtomicInteger wakeHostTries = new AtomicInteger(10);
     private boolean serviceBound;
     private boolean handled;
     private boolean polling;
@@ -55,7 +56,7 @@ public class ShortcutTrampoline extends ThemedActivity {
                     polling = true;
                     binder.startPolling(details -> {
                         if (managerBinder != binder || !saved.uuid.equalsIgnoreCase(details.uuid)) return;
-                        if (details.state == ComputerDetails.State.OFFLINE && details.macAddress != null && wakeHostTries-- > 0) {
+                        if (details.state == ComputerDetails.State.OFFLINE && details.macAddress != null && wakeHostTries.getAndDecrement() > 0) {
                             new Thread(() -> {
                                 try {
                                     WakeOnLanSender.sendWolPacket(details);

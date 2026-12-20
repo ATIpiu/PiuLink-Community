@@ -269,6 +269,9 @@ fn handle_connection(
             handle_http_request(&mut tls_stream, peer_ip, peer_fp.as_deref(), paired, ctx)?;
         }
         b'G' | b'P' | b'D' => {
+            if !canonical_peer_ip(peer_ip).is_loopback() {
+                return Ok(());
+            }
             stream.set_read_timeout(Some(Duration::from_secs(10)))?;
             stream.set_write_timeout(Some(Duration::from_secs(10)))?;
             let mut prefixed = PrefixedStream {

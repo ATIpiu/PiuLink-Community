@@ -1,5 +1,8 @@
 # 桌面端按钮与控件索引
 
+> [!NOTE]
+> **历史存档说明**：本文档保留了全端纯 Rust 迁移前的桌面端（.NET / WPF / XAML / C#）按钮与控件静态盘点，供历史对照参考。文中 `### *.xaml` / `### *.cs` 小节标题（含 Windows Host、macOS / Linux Client 及桌面共享组件共 19 个旧文件名，以及已重映射到 Rust 源码的 4 个 Windows Client 小节）均为已移除的历史 C# / XAML 文件名，并非当前源码路径。当前全端 UI 与控件源码位于 `apps/windows-client/rust-client/`、`apps/windows-host/rust-host/`、`apps/linux-client/rust-client/`、`crates/piulink-matte-ui/` 与 `engines/rust/apple-app/`。
+
 按源文件列出声明的操作控件和可识别的程序注册入口。索引是静态盘点，逐项测试状态以 [界面审阅与验收记录](desktop-ui-review.md) 为准。
 
 运行时根据设备和服务动态生成的条目、系统原生选择器和框架模板内部按钮还需在对应环境观察。

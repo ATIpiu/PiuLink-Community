@@ -289,6 +289,15 @@ impl FileTransferManager {
             }
         }
         let dest = self.staging_dir.join(file_name);
+        if let Ok(existing_meta) = fs::symlink_metadata(&dest) {
+            if is_reparse_point(&existing_meta) || !existing_meta.is_file() {
+                bail!(
+                    "Staging destination is not a regular file: {}",
+                    dest.display()
+                );
+            }
+            bail!("Staging file already exists: {file_name_str}");
+        }
         let mut src_file = open_regular_source_file(source)?;
         let mut dst_file = OpenOptions::new()
             .write(true)
@@ -413,4 +422,65 @@ fn now_rfc3339() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "2026-01-01T00:00:00Z".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-ft-manager-test-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn stage_file_rejects_duplicate_missing_and_invalid_sources() {
+        let dir = temp_dir("stage-negatives");
+        let mgr = FileTransferManager::new(dir.join("file-transfer.json"), dir.join("staging"));
+
+        // Missing source file.
+        let missing = dir.join("does-not-exist.txt");
+        let err_missing = mgr.stage_file(&missing).unwrap_err();
+        assert!(
+            err_missing.to_string().contains("does not exist"),
+            "unexpected missing error: {err_missing}"
+        );
+
+        // Empty path.
+        let err_empty = mgr.stage_file(Path::new("")).unwrap_err();
+        assert!(
+            err_empty.to_string().contains("does not exist"),
+            "unexpected empty-path error: {err_empty}"
+        );
+
+        // Directory (not a regular file).
+        let err_dir = mgr.stage_file(&dir).unwrap_err();
+        assert!(
+            err_dir.to_string().contains("regular file"),
+            "unexpected directory error: {err_dir}"
+        );
+
+        // Duplicate staging file error.
+        let source = dir.join("sample.txt");
+        fs::write(&source, b"hello world").unwrap();
+        let staged = mgr.stage_file(&source).unwrap();
+        assert_eq!(staged.name, "sample.txt");
+        assert_eq!(staged.size_bytes, 11);
+
+        let err_dup = mgr.stage_file(&source).unwrap_err();
+        assert!(
+            err_dup.to_string().contains("already exists"),
+            "unexpected duplicate error: {err_dup}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

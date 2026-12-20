@@ -123,7 +123,7 @@ pub(super) struct HostShared {
     pub(super) stdin: Option<ChildStdin>,
     pub(super) ready: bool,
     pub(super) host_identity: Option<String>,
-    pub(super) pending_req: Option<PendingIpcRequest>,
+    pub(super) pending_reqs: Vec<PendingIpcRequest>,
     pub(super) pending_approval: Option<PendingApproval>,
     pub(super) pending_approval_can_trust: bool,
     pub(super) active_session_peer: Option<String>,
@@ -146,7 +146,7 @@ impl Default for HostShared {
             stdin: None,
             ready: false,
             host_identity: None,
-            pending_req: None,
+            pending_reqs: Vec::new(),
             pending_approval: None,
             pending_approval_can_trust: false,
             active_session_peer: None,
@@ -178,7 +178,7 @@ impl MacRuntime {
             if g.stdin.is_none() {
                 return Err("PiuLinkHost 未运行。".into());
             }
-            g.pending_req = Some(PendingIpcRequest {
+            g.pending_reqs.push(PendingIpcRequest {
                 req_id: req_id.clone(),
                 prefix: reply_prefix.to_owned(),
                 tx,
@@ -188,7 +188,7 @@ impl MacRuntime {
                 writeln!(stdin, "{line}").and_then(|_| stdin.flush())
             };
             if let Err(e) = write_res {
-                g.pending_req = None;
+                g.pending_reqs.retain(|p| p.req_id != req_id);
                 return Err(format!("发送指令到 PiuLinkHost 失败：{e}"));
             }
         }
@@ -197,9 +197,7 @@ impl MacRuntime {
             .map_err(|_| "PiuLinkHost 响应超时。".to_owned());
         if res.is_err() {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if g.pending_req.as_ref().is_some_and(|p| p.req_id == req_id) {
-                g.pending_req = None;
-            }
+            g.pending_reqs.retain(|p| p.req_id != req_id);
         }
         res
     }
@@ -288,19 +286,18 @@ pub(super) fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &st
         return;
     }
 
-    let mut matched = false;
-    if let Some(ref pending) = g.pending_req {
-        if let Some(rest) = line.strip_prefix(&pending.prefix) {
-            if let Some((req_id, json_payload)) = rest.split_once(' ') {
-                if req_id.eq_ignore_ascii_case(&pending.req_id) {
-                    let _ = pending.tx.send(json_payload.to_owned());
-                    matched = true;
-                }
-            }
+    if let Some(idx) = g.pending_reqs.iter().position(|pending| {
+        line.strip_prefix(&pending.prefix)
+            .and_then(|rest| rest.split_once(' '))
+            .is_some_and(|(req_id, _)| req_id.eq_ignore_ascii_case(&pending.req_id))
+    }) {
+        let pending = g.pending_reqs.swap_remove(idx);
+        if let Some((_, json_payload)) = line
+            .strip_prefix(&pending.prefix)
+            .and_then(|rest| rest.split_once(' '))
+        {
+            let _ = pending.tx.send(json_payload.to_owned());
         }
-    }
-    if matched {
-        g.pending_req = None;
         return;
     }
 

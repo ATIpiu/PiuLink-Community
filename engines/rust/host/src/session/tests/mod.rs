@@ -150,7 +150,7 @@ pub(super) fn rejected_record(input: &[u8], timeout: Duration, close_write: bool
         assert!(read_request_with_timeout(
             &mut socket, &server_key, timeout, &AtomicBool::new(false)
         ).is_err());
-        send_bad_request(&mut socket, &server_key, &mut outgoing).unwrap();
+        send_bad_request(&mut socket, &server_key, &mut outgoing, None).unwrap();
         outgoing
     });
     let mut client = TcpStream::connect(address).unwrap();

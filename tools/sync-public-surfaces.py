@@ -5,6 +5,7 @@ from datetime import date
 import json
 from pathlib import Path
 import re
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO_URL = "https://github.com/ATIpiu/PiuLink-Community"
@@ -179,24 +180,36 @@ def sync_readme(channels: dict) -> None:
             f'| Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [{channels["linux-suite"]["version"]}]({REPO_URL}/releases/tag/{channels["linux-suite"]["tag"]}) |',
             "README Linux row",
         ),
+        (
+            r"\| HarmonyOS（鸿蒙原生） \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
+            f'| HarmonyOS（鸿蒙原生） | [未签名 HAP（ARM64 / x86_64）](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [{channels["harmony-client"]["version"]}]({REPO_URL}/releases/tag/{channels["harmony-client"]["tag"]}) |',
+            "README HarmonyOS row",
+        ),
     ]
     for pattern, replacement, label in table_rows:
         text = replace_once(text, pattern, replacement, label)
 
     optional_updates = [
         (
-            r"\| 鸿蒙 \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
-            f'| 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [{channels["harmony-client"]["version"]}]({REPO_URL}/releases/tag/{channels["harmony-client"]["tag"]}) |',
+            r"(\| macOS \| )\d+\.\d+\.\d+",
+            rf'\g<1>{channels["mac-arm64"]["version"]}',
+            "README macOS capability version",
         ),
-        (r"(\| macOS \| )\d+\.\d+\.\d+", rf'\g<1>{channels["mac-arm64"]["version"]}'),
-        (r"(\| iOS / iPadOS \| )\d+\.\d+\.\d+", rf'\g<1>{channels["ios-client"]["version"]}'),
+        (
+            r"(\| iOS / iPadOS \| )\d+\.\d+\.\d+",
+            rf'\g<1>{channels["ios-client"]["version"]}',
+            "README iOS capability version",
+        ),
         (
             r"(\| HarmonyOS NEXT \| 原生客户端 )\d+\.\d+\.\d+",
             rf'\g<1>{channels["harmony-client"]["version"]}',
+            "README HarmonyOS NEXT capability version",
         ),
     ]
-    for pattern, replacement in optional_updates:
-        text = re.sub(pattern, replacement, text, count=1)
+    for pattern, replacement, label in optional_updates:
+        text, count = re.subn(pattern, replacement, text, count=1)
+        if count == 0:
+            print(f"warning: optional README pattern did not match: {label}", file=sys.stderr)
 
     path.write_text(text, "utf-8", newline="\n")
 

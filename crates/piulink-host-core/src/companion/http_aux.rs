@@ -405,13 +405,66 @@ pub(super) fn handle_microphone_route<S: TerminalHttpStream>(
         Ok(())
 }
 
+fn is_loopback_host_header(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bare = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty()
+            && !after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        addr
+    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            h
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
+}
+
+fn is_allowed_loopback_caller(
+    peer_ip: IpAddr,
+    headers: &HashMap<String, String>,
+) -> bool {
+    if !canonical_peer_ip(peer_ip).is_loopback() {
+        return false;
+    }
+    if let Some(host) = headers.get("host") {
+        if !is_loopback_host_header(host) {
+            return false;
+        }
+    }
+    if headers.contains_key("origin") || headers.contains_key("referer") {
+        return false;
+    }
+    if let Some(site) = headers.get("sec-fetch-site") {
+        if !site.trim().eq_ignore_ascii_case("none") {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn handle_ssh_route<S: TerminalHttpStream>(
     ctx: &CompanionContext,
     reader: BufReader<&mut S>,
     paired_tls: bool,
     peer_ip: IpAddr,
+    headers: &HashMap<String, String>,
 ) -> std::io::Result<()> {
-        if !paired_tls && !canonical_peer_ip(peer_ip).is_loopback() {
+        if !paired_tls && !is_allowed_loopback_caller(peer_ip, headers) {
             return write_json_response(
                 reader.into_inner(),
                 403,
@@ -439,8 +492,9 @@ pub(super) fn handle_ssh_authorize_route<S: TerminalHttpStream>(
     content_length: usize,
     paired_tls: bool,
     peer_ip: IpAddr,
+    headers: &HashMap<String, String>,
 ) -> std::io::Result<()> {
-        if !paired_tls && !canonical_peer_ip(peer_ip).is_loopback() {
+        if !paired_tls && !is_allowed_loopback_caller(peer_ip, headers) {
             return write_json_response(
                 reader.into_inner(),
                 403,
@@ -559,7 +613,12 @@ pub(super) fn handle_transfer_pair_route<S: TerminalHttpStream>(
             );
         }
         let name = req.device_name.trim();
-        if req.device_id.trim().len() < 8
+        let device_id = req.device_id.trim();
+        let valid_device_id = (8..=128).contains(&device_id.len())
+            && device_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if !valid_device_id
             || name.is_empty()
             || name.len() > 80
             || name.chars().any(char::is_control)
@@ -623,4 +682,232 @@ pub(super) fn handle_transfer_pair_route<S: TerminalHttpStream>(
                 }),
             ),
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_transfer::FileTransferManager;
+    use std::io::Cursor;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    struct MockStream {
+        reader: Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl MockStream {
+        fn new(body: &[u8]) -> Self {
+            Self {
+                reader: Cursor::new(body.to_vec()),
+                written: Vec::new(),
+            }
+        }
+
+        fn parse_response(&self) -> (u16, serde_json::Value) {
+            let text = String::from_utf8_lossy(&self.written);
+            let (head, body) = text
+                .split_once("\r\n\r\n")
+                .expect("HTTP response should contain header/body separator");
+            let status: u16 = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse().ok())
+                .expect("HTTP status line should contain numeric status");
+            let json = serde_json::from_str(body).expect("response body should be valid JSON");
+            (status, json)
+        }
+    }
+
+    impl Read for MockStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reader.read(buf)
+        }
+    }
+
+    impl Write for MockStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl TerminalHttpStream for MockStream {
+        fn set_terminal_streaming_mode(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-http-aux-test-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn loopback_host_header_accepts_only_loopback_hosts() {
+        for valid in [
+            "localhost",
+            "LOCALHOST",
+            "localhost:48011",
+            "127.0.0.1",
+            "127.0.0.1:48011",
+            "[::1]",
+            "[::1]:48011",
+            " 127.0.0.1:8080 ",
+        ] {
+            assert!(is_loopback_host_header(valid), "expected valid: {valid:?}");
+        }
+        for invalid in [
+            "",
+            "   ",
+            "evil.example",
+            "evil.example:48011",
+            "localhost.evil.com",
+            "127.0.0.1.evil.com",
+            "[::1",
+            "[::1]extra",
+            "[::1]:abc",
+            "127.0.0.1:abc",
+            "127.0.0.2",
+            "0.0.0.0",
+        ] {
+            assert!(
+                !is_loopback_host_header(invalid),
+                "expected invalid: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowed_loopback_caller_blocks_browser_csrf_and_rebinding() {
+        let lo_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let lo_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let mapped_lo = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+
+        // Valid loopback CLI callers without Origin/Referer.
+        let mut h_cli = HashMap::new();
+        assert!(is_allowed_loopback_caller(lo_v4, &h_cli));
+        assert!(is_allowed_loopback_caller(lo_v6, &h_cli));
+        assert!(is_allowed_loopback_caller(mapped_lo, &h_cli));
+        h_cli.insert("host".to_string(), "127.0.0.1:48011".to_string());
+        assert!(is_allowed_loopback_caller(lo_v4, &h_cli));
+
+        // Allow Sec-Fetch-Site: none (case-insensitive, trimmed).
+        let mut h_none = h_cli.clone();
+        h_none.insert("sec-fetch-site".to_string(), " None ".to_string());
+        assert!(is_allowed_loopback_caller(lo_v4, &h_none));
+
+        // Block non-loopback peer IP.
+        assert!(!is_allowed_loopback_caller(lan_ip, &h_cli));
+
+        // Block DNS-rebinding Host header.
+        let mut h_rebind = HashMap::new();
+        h_rebind.insert("host".to_string(), "attacker.example:48011".to_string());
+        assert!(!is_allowed_loopback_caller(lo_v4, &h_rebind));
+
+        // Block Origin header.
+        let mut h_origin = h_cli.clone();
+        h_origin.insert("origin".to_string(), "http://attacker.example".to_string());
+        assert!(!is_allowed_loopback_caller(lo_v4, &h_origin));
+
+        // Block Referer header.
+        let mut h_referer = h_cli.clone();
+        h_referer.insert(
+            "referer".to_string(),
+            "http://attacker.example/page".to_string(),
+        );
+        assert!(!is_allowed_loopback_caller(lo_v4, &h_referer));
+
+        // Block Sec-Fetch-Site: cross-site (and same-site / same-origin).
+        for site in ["cross-site", "same-site", "same-origin"] {
+            let mut h_site = h_cli.clone();
+            h_site.insert("sec-fetch-site".to_string(), site.to_string());
+            assert!(
+                !is_allowed_loopback_caller(lo_v4, &h_site),
+                "expected blocked Sec-Fetch-Site: {site}"
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_pair_validates_device_id_length_and_charset() {
+        let dir = temp_dir("pair-device-id");
+        let ft = FileTransferManager::new(dir.join("file-transfer.json"), dir.join("staging"));
+        let mut ctx = CompanionContext::new("AA".repeat(32));
+        ctx.file_transfer = Some(ft);
+        let peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let peer_fp = "BB".repeat(32);
+
+        let send = |device_id: &str| -> (u16, serde_json::Value) {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "transport": "tls-v2",
+                "deviceId": device_id,
+                "deviceName": "Test Phone",
+            }))
+            .unwrap();
+            let mut stream = MockStream::new(&body);
+            let reader = BufReader::new(&mut stream);
+            handle_transfer_pair_route(
+                &ctx,
+                reader,
+                body.len(),
+                true,
+                peer_ip,
+                Some(&peer_fp),
+            )
+            .unwrap();
+            stream.parse_response()
+        };
+
+        // Boundary lengths: 7 rejected, 8 accepted, 128 accepted, 129 rejected.
+        let id7 = "a".repeat(7);
+        let id8 = "a".repeat(8);
+        let id128 = "b".repeat(128);
+        let id129 = "b".repeat(129);
+
+        let (s7, j7) = send(&id7);
+        assert_eq!(s7, 400, "length 7 should fail: {j7}");
+        assert_eq!(j7["error"], "invalid_request");
+
+        let (s8, j8) = send(&id8);
+        assert_eq!(s8, 200, "length 8 should pass: {j8}");
+        assert_eq!(j8["status"], "ready");
+
+        let (s128, j128) = send(&id128);
+        assert_eq!(s128, 200, "length 128 should pass: {j128}");
+        assert_eq!(j128["status"], "ready");
+
+        let (s129, j129) = send(&id129);
+        assert_eq!(s129, 400, "length 129 should fail: {j129}");
+        assert_eq!(j129["error"], "invalid_request");
+
+        // Invalid charsets rejected.
+        for bad in ["device id", "device.id", "device/id", "device:id", "设备id1234"] {
+            let (status, json) = send(bad);
+            assert_eq!(status, 400, "expected invalid charset for {bad:?}: {json}");
+            assert_eq!(json["error"], "invalid_request");
+        }
+
+        // Valid charset (alphanumeric, '-', '_') accepted.
+        let (status, json) = send("Dev_09-azAZ");
+        assert_eq!(status, 200, "expected valid charset to pass: {json}");
+        assert_eq!(json["status"], "ready");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -107,10 +107,12 @@ impl EncodedFrame {
                     .context("too many oversized packets")?;
                 continue;
             }
-            let mut data = vec![0; size];
+            let mut data = Vec::with_capacity(size);
             payload
-                .read_exact(&mut data)
+                .take(size as u64)
+                .read_to_end(&mut data)
                 .context("incomplete encoded packet")?;
+            ensure!(data.len() == size, "incomplete encoded packet");
             return Ok(Some(Self {
                 data,
                 key,

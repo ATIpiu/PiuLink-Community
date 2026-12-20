@@ -219,6 +219,7 @@ pub struct Decoder {
     output: MFT_OUTPUT_STREAM_INFO,
     pixel: PixelFormat,
     gpu: Option<D3dVideo>,
+    copy_scratch: Vec<u8>,
     #[cfg(test)]
     hardware_frame: bool,
     _runtime: Runtime,
@@ -302,6 +303,7 @@ impl Decoder {
                 output: MFT_OUTPUT_STREAM_INFO::default(),
                 pixel,
                 gpu,
+                copy_scratch: Vec::new(),
                 #[cfg(test)]
                 hardware_frame: false,
                 _runtime: runtime,
@@ -490,12 +492,16 @@ impl Decoder {
         let row_bytes = self.width as usize * bytes_per_sample;
         let rows = self.pixel.rows(self.height) as usize;
         let bytes = if let Ok(surface) = buffer.cast::<IMF2DBuffer>() {
-            let mut bytes = vec![0u8; row_bytes * rows];
-            surface.ContiguousCopyTo(&mut bytes)?;
+            let len = row_bytes * rows;
+            if self.copy_scratch.len() != len {
+                self.copy_scratch.resize(len, 0);
+            }
+            surface.ContiguousCopyTo(&mut self.copy_scratch)?;
             if area == Aperture::full(self.width, self.height) {
-                bytes
+                self.copy_scratch.clone()
             } else {
-                self.pixel.copy_pixels(area, &bytes, row_bytes, self.height)
+                self.pixel
+                    .copy_pixels(area, &self.copy_scratch, row_bytes, self.height)
             }
         } else {
             let mut pointer = ptr::null_mut();

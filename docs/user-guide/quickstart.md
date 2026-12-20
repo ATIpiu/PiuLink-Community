@@ -10,7 +10,7 @@
 | **macOS** | `0.1.48` | `PiuLink-Mac-0.1.48-osx-arm64-unsigned.zip`（Apple Silicon）/ `osx-x64-unsigned.zip`（Intel） | 控制端 **macOS 12.0+**；被控端 **macOS 13.0+**；5.1/7.1 环绕声 **14.2+**；HEVC Main10 HDR **15.0+（仅 Apple Silicon）** | ✅ 可用（未签名 ZIP） |
 | **Linux** | `0.2.10` | `piulink-suite_<版本>_amd64.deb`（打包器亦支持 `arm64`，自动平滑替换旧版 `piulink-client`/`piulink-host`）；也支持免 root 用户目录安装 | `libc6 >= 2.31`；图形界面需 `GTK3` + `WebKit2GTK 4.1`；**播放器当前需 X11/XWayland** | ✅ 正式支持（无新版 AppImage/RPM） |
 | **Android** | `0.3.410` | `PiuLink-Android-0.3.410-nonRoot-universal-release.apk`（通用推荐）/ `...-arm64-v8a-release.apk`（ARM64 精简版） | **Android 8.0（API 26）+**（支持手机 / 平板 / Android TV） | ✅ 正式支持 |
-| **iOS / iPadOS** | `0.1.27` | `PiuLink-iOS-0.1.27-arm64-unsigned.ipa`（需自行签名安装） | **iOS / iPadOS 15.0+**（仅 ARM64） | 🧪 公开预览（真机待验收） |
+| **iOS / iPadOS** | `0.1.30` | `PiuLink-iOS-0.1.30-arm64-unsigned.ipa`（需自行签名安装） | **iOS / iPadOS 15.0+**（仅 ARM64） | 🧪 公开预览（真机待验收） |
 | **HarmonyOS** | `0.1.28` | `PiuLink-HarmonyOS-0.1.28-unsigned.hap`（含 `arm64-v8a` + `x86_64`，真机需自行签名） | API 26 编译（已在 HarmonyOS 6.0.1 / 6.1.1 模拟器验证） | 🧪 公开预览（真机待验收） |
 
 > 提示：官方公开渠道的 **Windows** 整合包支持应用内差分增量更新；**iOS / HarmonyOS** 若要真机安装请使用自签工具（App Store 分发构建会自动隐藏应用内更新入口）。
@@ -65,7 +65,7 @@
 - 支持 Android TV（内置 Leanback 启动器与电视横幅）、平板双栏布局、自由窗口与后台画中画（PiP）。
 - 首次使用时按提示授予「本地网络 / 附近设备」权限；如需向远端回传语音或接收文件通知，按提示授予「麦克风」与「通知」权限。
 
-### 5. iOS / iPadOS（`0.1.27` 预览）与 HarmonyOS（`0.1.28` 预览）
+### 5. iOS / iPadOS（`0.1.30` 预览）与 HarmonyOS（`0.1.28` 预览）
 - 官方发布的均为未签名预览包（`.ipa` / `.hap`），请通过个人开发者证书或签名工具安装。
 - 首次连接局域网主机时请允许「本地网络」访问；回传语音时请允许「麦克风」权限。
 
@@ -74,13 +74,12 @@
 ## 三、升级与彻底卸载
 
 - **Windows**：
-  - 升级：在 **「客户端偏好 → 版本与更新」** 检查并执行应用内增量更新，或直接运行新版整合 `.exe`（升级不会删除任何配对证书与设置）。
-  - 卸载：打开 Windows **「设置 → 应用 → 已安装的应用」** 卸载 PiuLink，或重新运行整合安装包选择 **「卸载」**。默认自动清理临时恢复/日志/历史/更新缓存目录（`DisplayRecovery`、`RustAudioRecovery`、`TerminalHistory`、`RustHost\*.log`、`Updates`、`Installers`、`send-queue`），保留配对证书与个人设置以便重装沿用。
-  - 彻底清除数据：运行 `PiuLink-Cleanup.ps1 -Uninstall -ClearUserData`（或在 MSI 卸载命令传入 `PIULINK_REMOVE_USER_DATA=1`），会一并清理 `%LOCALAPPDATA%\PiuLink\RustHost`、`default-stream-settings.json` 及空父目录。
+  - 升级：在 **「客户端偏好 → 版本与更新」** 检查并执行应用内增量更新，或直接运行新版整合 `.exe`。
+  - 卸载：打开 Windows **「设置 → 应用 → 已安装的应用」** 卸载 PiuLink，或重新运行整合安装包选择 **「卸载」**。（旧版文档提到的应用内「帮助与更新 → 卸载与清理」菜单在纯 Rust Matte UI 中已移除。）
 - **macOS**：
   - 如曾开启登录启动，请先在应用内或「系统设置 → 登录项」取消注册；再将 `/Applications/PiuLink.app` 移到废纸篓。
-  - 如需彻底清理数据，删除 `~/Library/Application Support/PiuLink/`（配置与配对）、`~/Library/Caches/PiuLink/`（缓存）、`~/Library/Logs/PiuLink/`（日志）与 `~/Downloads/PiuLink/`（收到的文件，按需保留）。
+  - 如需彻底清理数据，删除 `~/Library/Application Support/PiuLink/`（配置）与 `~/Downloads/PiuLink/`（收到的文件，按需保留）。
 - **Linux**：
   - DEB 卸载：`sudo apt remove piulink-suite`（如需连配置清理使用 `purge`）。
-  - 免 root 卸载：`piulink-suite uninstall-user`（默认清理 `~/.cache/piulink*` 缓存并保留 `~/.config/piulink` 与 `~/.local/share/piulink-linux`；加 `--purge-config` 同时清除配置、状态与数据目录）。
+  - 免 root 卸载：`piulink-suite uninstall-user`（默认保留 `~/.config/piulink` 与 `~/.local/share/piulink-linux`，加 `--purge-config` 彻底清除）。
 - **Android / iOS / HarmonyOS**：直接在系统桌面卸载对应 App 即可。

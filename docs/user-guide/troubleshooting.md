@@ -4,13 +4,13 @@
 
 | 现象 / 错误提示 | 常见原因 | 排查与解决步骤 |
 | --- | --- | --- |
-| **本机被控中心提示「被控服务已停止」** | Windows 服务 `PiuLinkRustStream` 未运行 | 在首页 → **「本机被控中心」** 顶部状态栏直接点击一键 **「启动服务」** 按钮（`0.2.328+` 新增）。 |
+| **本机被控中心提示「被控服务已停止」** | Windows 服务 `PiuLinkRustStream` 未运行 | 在首页 → **「本机被控中心」** 顶部状态栏直接点击一键 **「启动服务」** 按钮（`0.2.331+` 新增）。 |
 | **连接失败 / 防火墙拦截** | 第三方安全软件（火绒 / 360 / 腾讯电脑管家 / 卡巴斯基等）拦截 | 检查诊断码：`FIREWALL_BLOCKED` / `FIREWALL_THIRD_PARTY_CONTROLLED` / `FIREWALL_MISSING_ENGINE` / `FIREWALL_MISSING_48011`。在对应安全软件中放行 TCP `48989`、`48011`、`48012` 与 UDP `48998–49000` 及 `piulink-stream-host.exe`。 |
 | **等待播放器显示远端首帧超时** | 采集/编码失败、被控端无可用显示器或 GPU 驱动异常 | 核查是否显示 `DISPLAY_NOT_READY`（无物理屏且未装 MttVDD 虚拟屏）；尝试在 **「本机被控中心 → 视频与编码」** 将采集切到 `wgc`/`ddx` 或编码切到 `software` 复测。 |
 | **TLS 证书不符 / 无法配对** | 重装被控端或残留旧配对凭证 | 在控制端设备菜单/连接失败弹窗点击 **「清除旧授权并重连」**，重新输入访问密码授权。 |
 | **公网 P2P 邀请过期或打洞失败** | 系统时间偏差、虚拟网卡抢占、未设密码、双层对称 NAT | `0.2.329+` 双端（Host 与全平台控制端）均已启用**服务器 `Date` 时钟锚定与 HTTP 400 自动纠偏重试**，并在全平台过滤 VPN/容器/虚拟交换机优先走默认网关有线物理网卡；若双方均为双层对称 NAT，当前暂无公网中继，请开启 IPv6 或配合组网工具直连。 |
 | **与本机独立 Sunshine 冲突** | 旧版迁移残留或手动改成了 `47989` | 纯 Rust 整合版（`0.2.329`）已改用独立服务名 **`PiuLinkRustStream`** 与默认端口 **`48989`**，默认与独立 Sunshine 共存；若仍冲突，在 **「本机被控中心 → 网络与传输」** 检查端口是否被设为 `47989`。 |
-| **`os error 997`（`WSA_IO_PENDING`）** | 旧版 Windows UDP 异步 I/O 报错 | `0.2.318+` 已在 ENet 层将 `996/997/10035` 等纳入瞬态容错，升级到 `0.2.329` 即可消除。 |
+| **`os error 997`（`WSA_IO_PENDING`）** | 旧版 Windows UDP 异步 I/O 报错 | `0.2.318+` 已在 ENet 层将 `996/997/10035` 等纳入瞬态容错，升级到 `0.2.331` 即可消除。 |
 | **Windows 客户端启动缺少 WebView2** | 系统精简版缺少 Edge WebView2 Runtime | 联网自动安装或手动下载微软 Evergreen WebView2 离线包安装（Host 与 CLI 不依赖 WebView2）。 |
 | **Windows 安装报错 `0x80070643`** | 残留旧 MSI 状态或权限不足 | 以管理员身份重跑整合包；或使用官方清理脚本 `apps/windows-suite/PiuLink-Cleanup.ps1` 后重装。 |
 | **Linux 播放器无法启动** | 纯 Wayland 无 XWayland | `piulink-linux-player` 当前依赖 **X11/XWayland**；请确认会话已启用 XWayland 或切换至 X11 会话。 |
@@ -29,7 +29,7 @@
 | **Android** | **「设置 → 高级与诊断 → 查看与上传诊断日志」** |
 | **iOS** | Matte 设置页底部 **「查看与上传诊断日志」**（含 MetricKit 崩溃诊断） |
 | **HarmonyOS** | **「设置 → 关于 / 性能与调试 → 诊断日志上传」** |
-| **Linux** | 暂不支持一键上传回执；请复制诊断 JSON 或运行下方 `piulink-linux-client diagnose` |
+| **Linux** | 暂不支持一键上传回执；请复制诊断 JSON 或运行下方 `piulink-linux diagnose` |
 
 ---
 
@@ -65,12 +65,12 @@ piulink.exe skill status
 /Applications/PiuLink.app/Contents/MacOS/piulink-mac --probe-host <IP>
 ```
 
-### 4. Linux CLI（`piulink-linux-client` & `piulink-linux-host`）
+### 4. Linux CLI（`piulink-linux` & `piulink-linux-host`）
 ```bash
-piulink-linux-client diagnose
-piulink-linux-client probe <主机IP或域名>
-piulink-linux-client displays <主机IP或域名>
-piulink-linux-client local-host status
+piulink-linux diagnose
+piulink-linux probe
+piulink-linux displays
+piulink-linux local-host status
 piulink-linux-host access-password status
 piulink-linux-host set-port 48989
 ```

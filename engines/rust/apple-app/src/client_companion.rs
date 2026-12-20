@@ -54,18 +54,48 @@ impl LiveStreamIpc {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                        let reader = BufReader::new(stream);
-                        for line in reader.lines().map_while(Result::ok) {
-                            if stop_bg.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            if !line.trim().is_empty() {
-                                on_telemetry(line);
+                        let mut reader = BufReader::new(stream);
+                        let mut line = String::new();
+                        while !stop_bg.load(Ordering::Relaxed) {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) => break,
+                                Ok(_) => {
+                                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                                    if !trimmed.trim().is_empty() {
+                                        on_telemetry(trimmed.to_owned());
+                                    }
+                                }
+                                Err(ref e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                            | std::io::ErrorKind::Interrupted
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
                             }
                         }
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(ref e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
                         thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(ref e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        continue;
                     }
                     Err(_) => break,
                 }

@@ -309,8 +309,14 @@ func TestV3SignalWakesPollAndStopsHostRedelivery(t *testing.T) {
 	overR := httptest.NewRequest("POST", prefix+"v3/signal", bytes.NewReader(sigBody))
 	overR.Header.Set("Authorization", "Bearer "+c.tickets[1])
 	d.ServeHTTP(overW, overR)
-	if overW.Code != 429 {
-		t.Fatalf("expected 429 over event cap, got %d", overW.Code)
+	if overW.Code != 200 {
+		t.Fatalf("expected 200 with rolling eviction over event cap, got %d", overW.Code)
+	}
+	if len(c.v3Events[1]) != maxV3Events {
+		t.Fatalf("expected queue bounded to %d, got %d", maxV3Events, len(c.v3Events[1]))
+	}
+	if c.v3Events[1][0].Seq != 2 || c.v3Events[1][len(c.v3Events[1])-1].Seq != uint32(maxV3Events+1) {
+		t.Fatalf("unexpected seq range after eviction: first=%d last=%d", c.v3Events[1][0].Seq, c.v3Events[1][len(c.v3Events[1])-1].Seq)
 	}
 
 	now = now.Add(2 * time.Minute)

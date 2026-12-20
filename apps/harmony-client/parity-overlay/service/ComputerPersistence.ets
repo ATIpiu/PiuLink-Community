@@ -58,6 +58,8 @@ interface SavedComputerData {
 
 /** 持久化存储键名 */
 const STORAGE_KEY = 'saved_computers';
+/** 损坏数据备份键名（避免下一次 saveComputers 静默覆盖原始数据） */
+const CORRUPT_BACKUP_KEY = 'saved_computers_corrupt_backup';
 
 // =============================================================================
 // ComputerPersistence
@@ -179,71 +181,113 @@ export class ComputerPersistence {
   // 加载
   // ---------------------------------------------------------------------------
 
+  private static async backupCorruptBlob(rawJson: string): Promise<void> {
+    try {
+      await PreferencesUtil.put(CORRUPT_BACKUP_KEY, rawJson);
+      Logger.warn('ComputerPersistence', `ComputerPersistence: 已备份异常的电脑持久化数据到 ${CORRUPT_BACKUP_KEY} (len=${rawJson.length})`);
+    } catch (backupErr) {
+      Logger.error('ComputerPersistence', 'ComputerPersistence: 备份异常持久化数据失败', backupErr);
+    }
+  }
+
   /**
    * 从持久化存储加载电脑列表
    */
   static async loadComputers(): Promise<Map<string, ComputerInfo>> {
     const computers = new Map<string, ComputerInfo>();
 
+    let savedJson = '';
     try {
-      const savedJson = await PreferencesUtil.get<string>(STORAGE_KEY, '');
+      savedJson = await PreferencesUtil.get<string>(STORAGE_KEY, '');
       if (!savedJson) {
         Logger.info('ComputerPersistence', 'ComputerPersistence: 没有保存的电脑');
         return computers;
       }
 
-      const computerList = JSON.parse(savedJson) as SavedComputerData[];
+      let parsed: Object;
+      try {
+        parsed = JSON.parse(savedJson) as Object;
+      } catch (parseErr) {
+        Logger.error('ComputerPersistence', 'ComputerPersistence: 解析电脑列表 JSON 失败', parseErr);
+        await ComputerPersistence.backupCorruptBlob(savedJson);
+        return computers;
+      }
+
+      if (!Array.isArray(parsed)) {
+        Logger.error('ComputerPersistence', 'ComputerPersistence: 电脑列表持久化数据不是数组');
+        await ComputerPersistence.backupCorruptBlob(savedJson);
+        return computers;
+      }
+
+      const computerList = parsed as SavedComputerData[];
       const rawCount = computerList.length;
       Logger.info('ComputerPersistence', `ComputerPersistence: 解析到 ${rawCount} 台电脑`);
 
       const loadedList: ComputerInfo[] = [];
+      let skippedCount = 0;
       for (const saved of computerList) {
-        // 解析配对状态（兼容旧格式数字字符串 "1" 和新格式 "PAIRED"）
-        const pairState = ComputerPersistence.parsePairState(saved.pairState);
-
-        // 兼容旧数据：从地址中提取端口
-        let httpPort = saved.httpPort;
-        let addressHost = saved.address;
-        if (!httpPort && saved.address) {
-          const parsed = parseAddressAndPort(saved.address);
-          if (parsed.port && parsed.port !== NvHttp.DEFAULT_HTTP_PORT) {
-            httpPort = parsed.port;
-            addressHost = parsed.host;
+        try {
+          if (!saved || typeof saved !== 'object' || typeof saved.uuid !== 'string' || saved.uuid.trim().length === 0) {
+            skippedCount++;
+            Logger.warn('ComputerPersistence', 'ComputerPersistence: 跳过无效的电脑条目（缺少 uuid）');
+            continue;
           }
+
+          const safeName = typeof saved.name === 'string' ? saved.name : '';
+          // 解析配对状态（兼容旧格式数字字符串 "1" 和新格式 "PAIRED"）
+          const pairState = ComputerPersistence.parsePairState(saved.pairState);
+
+          // 兼容旧数据：从地址中提取端口
+          let httpPort = saved.httpPort;
+          let addressHost = typeof saved.address === 'string' ? saved.address : '';
+          if (!httpPort && addressHost) {
+            const parsedAddr = parseAddressAndPort(addressHost);
+            if (parsedAddr.port && parsedAddr.port !== NvHttp.DEFAULT_HTTP_PORT) {
+              httpPort = parsedAddr.port;
+              addressHost = parsedAddr.host;
+            }
+          }
+
+          Logger.info('ComputerPersistence', `ComputerPersistence: 加载 ${safeName} (pairState=${pairState}, httpPort=${httpPort}, cert=${saved.serverCert ? '有' : '无'})`);
+
+          // 过滤持久化中遗留的回环地址（127.x / ::1 / localhost）
+          const cleanLocalAddr = (saved.localAddress && !isLoopbackAddress(saved.localAddress))
+            ? saved.localAddress : '';
+          const cleanAddressHost = (addressHost && !isLoopbackAddress(addressHost))
+            ? addressHost : '';
+          const cleanManualAddr = (saved.manualAddress && !isLoopbackAddress(saved.manualAddress))
+            ? saved.manualAddress : undefined;
+          const computer = new ComputerInfoBuilder()
+            .setUuid(saved.uuid)
+            .setName(safeName)
+            .setAddress(cleanAddressHost || addressHost)
+            .setLocalAddress(cleanLocalAddr || cleanAddressHost)
+            .setRemoteAddress(saved.remoteAddress || '')
+            .setManualAddress(cleanManualAddr)
+            .setIpv6Address(saved.ipv6Address)
+            .setPreferredAddress(saved.preferredAddress)
+            .setMacAddress(saved.macAddress || '')
+            .setServerCert(saved.serverCert || '')
+            .setState(ComputerState.UNKNOWN)
+            .setPairState(pairState)
+            .setRunningGameId(saved.runningGameId || 0)
+            .setBoxArtUrl(saved.boxArtUrl || '')
+            .setHttpPort(httpPort)
+            .setHttpsPort(saved.httpsPort)
+            .setCompanionPort(saved.companionPort)
+            .setInviteLink(saved.inviteLink)
+            .setLastSeenAt(saved.lastSeenAt)
+            .build();
+
+          loadedList.push(computer);
+        } catch (entryErr) {
+          skippedCount++;
+          Logger.warn('ComputerPersistence', 'ComputerPersistence: 跳过解析失败的电脑条目', entryErr);
         }
+      }
 
-        Logger.info('ComputerPersistence', `ComputerPersistence: 加载 ${saved.name} (pairState=${pairState}, httpPort=${httpPort}, cert=${saved.serverCert ? '有' : '无'})`);
-
-        // 过滤持久化中遗留的回环地址（127.x / ::1 / localhost）
-        const cleanLocalAddr = (saved.localAddress && !isLoopbackAddress(saved.localAddress))
-          ? saved.localAddress : '';
-        const cleanAddressHost = (addressHost && !isLoopbackAddress(addressHost))
-          ? addressHost : '';
-        const cleanManualAddr = (saved.manualAddress && !isLoopbackAddress(saved.manualAddress))
-          ? saved.manualAddress : undefined;
-        const computer = new ComputerInfoBuilder()
-          .setUuid(saved.uuid)
-          .setName(saved.name)
-          .setAddress(cleanAddressHost || addressHost)
-          .setLocalAddress(cleanLocalAddr || cleanAddressHost)
-          .setRemoteAddress(saved.remoteAddress || '')
-          .setManualAddress(cleanManualAddr)
-          .setIpv6Address(saved.ipv6Address)
-          .setPreferredAddress(saved.preferredAddress)
-          .setMacAddress(saved.macAddress || '')
-          .setServerCert(saved.serverCert || '')
-          .setState(ComputerState.UNKNOWN)
-          .setPairState(pairState)
-          .setRunningGameId(saved.runningGameId || 0)
-          .setBoxArtUrl(saved.boxArtUrl || '')
-          .setHttpPort(httpPort)
-          .setHttpsPort(saved.httpsPort)
-          .setCompanionPort(saved.companionPort)
-          .setInviteLink(saved.inviteLink)
-          .setLastSeenAt(saved.lastSeenAt)
-          .build();
-
-        loadedList.push(computer);
+      if (skippedCount > 0) {
+        await ComputerPersistence.backupCorruptBlob(savedJson);
       }
 
       // 启动时折叠历史遗留的重复条目（同名/同证书/大小写 UUID 差异/临时 discovered-*）
@@ -252,7 +296,7 @@ export class ComputerPersistence {
         computers.set(computer.uuid, computer);
       }
 
-      if (deduped.length < rawCount) {
+      if (skippedCount === 0 && deduped.length < rawCount) {
         Logger.info('ComputerPersistence', `ComputerPersistence: 启动去重折叠 ${rawCount} -> ${deduped.length} 台电脑，立即回写持久化`);
         await ComputerPersistence.saveComputers(computers);
       }
@@ -260,6 +304,9 @@ export class ComputerPersistence {
       Logger.info('ComputerPersistence', `ComputerPersistence: 加载完成，共 ${computers.size} 台电脑`);
     } catch (err) {
       Logger.error('ComputerPersistence', 'ComputerPersistence: 加载电脑列表失败', err);
+      if (savedJson) {
+        await ComputerPersistence.backupCorruptBlob(savedJson);
+      }
     }
 
     return computers;
