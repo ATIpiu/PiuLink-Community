@@ -17,7 +17,8 @@ use piulink_host_core::file_transfer::{
 };
 use piulink_host_core::invite_bridge::PreloginInviteBridge;
 use piulink_host_core::local_access::{
-    HostRuntimeState, LocalAccessClient, LocalAccessServer, WireRequest, DEFAULT_PIPE_NAME,
+    autostart_command_line, set_windows_autostart, HostRuntimeState, LocalAccessClient,
+    LocalAccessServer, WireRequest, AUTOSTART_VALUE_NAME, DEFAULT_PIPE_NAME,
 };
 use piulink_host_core::recovery::DisplayRecoveryJournal;
 use piulink_host_core::service_control::{guardian_check, start_service, stop_service, RUST_STREAM_SERVICE_NAME};
@@ -546,6 +547,15 @@ fn run() -> Result<()> {
     // Enable real shell launches and HKCU\...\Run startup registration only for non-isolated runs.
     runtime.allow_shell_launch = real_host_mode;
     runtime.allow_registry_autostart = real_host_mode;
+    if real_host_mode && runtime.preferences.auto_start {
+        let startup_cmd = autostart_command_line();
+        if let Err(err) = set_windows_autostart(AUTOSTART_VALUE_NAME, true, &startup_cmd) {
+            eprintln!("PiuLink Host: failed to ensure Windows startup entry: {err}");
+        }
+        if let Err(err) = start_service(RUST_STREAM_SERVICE_NAME) {
+            eprintln!("PiuLink Host: failed to auto-start streaming service: {err}");
+        }
+    }
     let admin_port_for_bg = runtime.config.derived_ports().admin;
     let host_fp_for_bg = shared_authority
         .lock()

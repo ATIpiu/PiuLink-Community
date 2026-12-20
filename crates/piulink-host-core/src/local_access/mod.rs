@@ -16,8 +16,8 @@ mod wire;
 pub use pipe::{full_pipe_path, LocalAccessClient, LocalAccessServer};
 pub use runtime::HostRuntimeState;
 pub use shell::{
-    launch_shell_target, pick_files_to_send_dialog, query_windows_autostart,
-    set_windows_autostart, supported_languages, AUTOSTART_VALUE_NAME,
+    autostart_command_line, launch_shell_target, pick_files_to_send_dialog,
+    query_windows_autostart, set_windows_autostart, supported_languages, AUTOSTART_VALUE_NAME,
 };
 #[cfg(test)]
 pub(crate) use shell::parse_open_file_name_buffer;
