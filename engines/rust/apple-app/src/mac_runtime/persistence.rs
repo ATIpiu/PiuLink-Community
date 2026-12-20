@@ -557,8 +557,10 @@ fn apply_stream_settings_json(stream: &mut StreamSettingsState, ss: &Map<String,
     if let Some(v) = ss.get("enableYuv444").and_then(Value::as_bool) {
         stream.yuv444 = v;
     }
-    if let Some(v) = ss.get("captureSystemKeys").and_then(Value::as_bool) {
-        stream.capture_system_keys = v;
+    if let Some(v) = ss.get("captureSystemKeys").and_then(Value::as_str) {
+        if !v.is_empty() {
+            stream.capture_system_keys = v.to_owned();
+        }
     }
     if let Some(v) = ss.get("colorRange").and_then(Value::as_str) {
         if !v.is_empty() {
@@ -582,11 +584,15 @@ fn apply_stream_settings_json(stream: &mut StreamSettingsState, ss: &Map<String,
     if let Some(v) = ss.get("holdQualityOnLoss").and_then(Value::as_bool) {
         stream.hold_quality_on_loss = v;
     }
-    if let Some(v) = ss.get("hostGamepad").and_then(Value::as_bool) {
-        stream.host_gamepad = v;
+    if let Some(v) = ss.get("hostGamepad").and_then(Value::as_str) {
+        if !v.is_empty() {
+            stream.host_gamepad = v.to_owned();
+        }
     }
-    if let Some(v) = ss.get("hostMicrophone").and_then(Value::as_bool) {
-        stream.host_microphone = v;
+    if let Some(v) = ss.get("hostMicrophone").and_then(Value::as_str) {
+        if !v.is_empty() {
+            stream.host_microphone = v.to_owned();
+        }
     }
     if let Some(v) = ss.get("macSharedRustReceiver").and_then(Value::as_bool) {
         stream.shared_rust = v;
