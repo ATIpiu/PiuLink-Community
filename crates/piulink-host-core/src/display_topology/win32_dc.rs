@@ -352,17 +352,77 @@ pub fn capture_hardware_monitor_modes_impl(
             });
         if let Some((width, height, refresh_rate)) = resolved {
             if width > 0 && height > 0 {
+                let (position_x, position_y) = get_display_position_impl(&win_name)
+                    .map(|(x, y)| (Some(x), Some(y)))
+                    .unwrap_or((None, None));
                 modes.push(SavedMonitorMode {
                     monitor_device_path: dev_path,
                     windows_name: win_name,
                     width,
                     height,
                     refresh_rate,
+                    position_x,
+                    position_y,
                 });
             }
         }
     }
     modes
+}
+
+pub fn get_display_position_impl(win_name: &str) -> Option<(i32, i32)> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+    };
+    let wide = super::mode_ops::to_wide_null(win_name);
+    let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    if unsafe { EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0 {
+        return None;
+    }
+    let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+    Some((pos.x, pos.y))
+}
+
+pub fn set_display_positions_impl(positions: &[(String, i32, i32)]) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{
+        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_NORESET, CDS_UPDATEREGISTRY,
+        DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_POSITION, ENUM_CURRENT_SETTINGS,
+    };
+    let mut any_changed = false;
+    let mut all_ok = true;
+    for (win_name, target_x, target_y) in positions {
+        let wide = super::mode_ops::to_wide_null(win_name);
+        let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if unsafe { EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0 {
+            all_ok = false;
+            continue;
+        }
+        let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+        if pos.x == *target_x && pos.y == *target_y {
+            continue;
+        }
+        dm.Anonymous1.Anonymous2.dmPosition.x = *target_x;
+        dm.Anonymous1.Anonymous2.dmPosition.y = *target_y;
+        dm.dmFields = DM_POSITION;
+        let rc = unsafe {
+            ChangeDisplaySettingsExW(
+                wide.as_ptr(),
+                &dm,
+                std::ptr::null_mut(),
+                CDS_UPDATEREGISTRY,
+                std::ptr::null(),
+            )
+        };
+        if rc == DISP_CHANGE_SUCCESSFUL {
+            any_changed = true;
+        } else {
+            all_ok = false;
+        }
+    }
+    let _ = any_changed;
+    all_ok
 }
 
 pub fn monitor_path_for_windows_name_impl(windows_name: &str) -> Option<String> {
@@ -1116,9 +1176,8 @@ pub fn activate_virtual_display_keeping_physical_impl() -> bool {
 pub fn activate_virtual_display_keeping_physical_with_primary_impl(
     preferred_primary_path: Option<&str>,
 ) -> bool {
-    let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
-        .map(|(paths, _)| paths)
-        .unwrap_or_default();
+    let (active_paths, active_modes) = read_topology(QDC_ONLY_ACTIVE_PATHS)
+        .unwrap_or_else(|| (Vec::new(), Vec::new()));
     let has_active_vdd = active_paths.iter().any(is_mttvdd_path);
     let has_active_physical = active_paths.iter().any(is_known_physical_path);
     if has_active_vdd && has_active_physical {
@@ -1139,7 +1198,7 @@ pub fn activate_virtual_display_keeping_physical_with_primary_impl(
     let mut seen_targets: Vec<String> = Vec::new();
     let mut used_sources: Vec<(u32, i32, u32)> = Vec::new();
 
-    let mut push_path = |mut p: PathInfo| {
+    let mut push_path = |mut p: PathInfo, preserve_modes: bool| {
         let (_, dev_path) = get_target_names(&p);
         if !dev_path.is_empty()
             && seen_targets
@@ -1161,15 +1220,15 @@ pub fn activate_virtual_display_keeping_physical_with_primary_impl(
         }
         used_sources.push(src_key);
         p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-        p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        if !preserve_modes {
+            p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        }
         route.push(p);
     };
 
-    // 1. Keep physical displays FIRST (prioritizing the saved primary monitor at route[0])
-    //    so extending a virtual display never turns off or demotes the primary physical monitor.
-    //    If Windows CCD already switched to MttVDD-only on PnP arrival, wake all available
-    //    physical displays from QDC_ALL_PATHS.
+    // 1. Keep physical displays FIRST and preserve their exact active modeInfo (resolution,
+    //    refresh rate, primary flag, and (x, y) left/right desktop position).
     let mut physical_candidates: Vec<PathInfo> = if has_active_physical {
         active_paths
             .iter()
@@ -1183,36 +1242,67 @@ pub fn activate_virtual_display_keeping_physical_with_primary_impl(
             .filter(|p| p.target.target_available != 0 && is_known_physical_path(p))
             .collect()
     };
+    let preserve_physical_modes = has_active_physical && !active_modes.is_empty();
     prioritize_primary_paths(&mut physical_candidates, preferred_primary_path, |p| {
         get_target_names(p).1
     });
     for p in physical_candidates {
-        push_path(p);
+        push_path(p, preserve_physical_modes);
     }
-    // 2. Attach the MttVDD virtual path AFTER the physical display(s).
-    push_path(vdd_path);
+    // 2. Attach the MttVDD virtual path AFTER the physical display(s) with invalid mode
+    //    indices so Windows assigns a default mode for the new virtual output only.
+    push_path(vdd_path, false);
 
     if route.is_empty() {
         return false;
     }
+    let modes_ptr = if preserve_physical_modes {
+        active_modes.as_ptr()
+    } else {
+        std::ptr::null()
+    };
+    let modes_len = if preserve_physical_modes {
+        active_modes.len() as u32
+    } else {
+        0
+    };
     let val = unsafe {
         SetDisplayConfig(
             route.len() as u32,
             route.as_ptr(),
-            0,
-            std::ptr::null(),
+            modes_len,
+            modes_ptr,
             SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE | SDC_ALLOW_CHANGES,
         )
     };
-    if val != 0 {
-        return false;
-    }
+    let (use_len, use_ptr) = if val == 0 {
+        (modes_len, modes_ptr)
+    } else {
+        // Fallback: let Windows synthesize modes if supplied mode table was rejected.
+        for p in &mut route {
+            p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        }
+        let val_fallback = unsafe {
+            SetDisplayConfig(
+                route.len() as u32,
+                route.as_ptr(),
+                0,
+                std::ptr::null(),
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE | SDC_ALLOW_CHANGES,
+            )
+        };
+        if val_fallback != 0 {
+            return false;
+        }
+        (0, std::ptr::null())
+    };
     let app = unsafe {
         SetDisplayConfig(
             route.len() as u32,
             route.as_ptr(),
-            0,
-            std::ptr::null(),
+            use_len,
+            use_ptr,
             SDC_USE_SUPPLIED_DISPLAY_CONFIG
                 | SDC_APPLY
                 | SDC_NO_OPTIMIZATION
@@ -1222,16 +1312,6 @@ pub fn activate_virtual_display_keeping_physical_with_primary_impl(
     if app != 0 {
         return false;
     }
-    let enforce_preferred_primary = || {
-        if let Some(pref) = preferred_primary_path
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(win_name) = windows_name_for_monitor_path_impl(pref) {
-                let _ = set_primary_by_windows_name_impl(&win_name);
-            }
-        }
-    };
     for attempt in 0..20 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1242,7 +1322,6 @@ pub fn activate_virtual_display_keeping_physical_with_primary_impl(
             })
             .unwrap_or(false)
         {
-            enforce_preferred_primary();
             return true;
         }
     }

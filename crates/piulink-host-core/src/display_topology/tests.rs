@@ -361,6 +361,8 @@ fn saved_monitor_mode_matching_respects_resolution_and_refresh_tolerance() {
         width: 3840,
         height: 2160,
         refresh_rate: 60,
+        position_x: None,
+        position_y: None,
     };
     assert!(mode_already_matches(3840, 2160, 60, &saved));
     assert!(mode_already_matches(3840, 2160, 59, &saved));
@@ -411,6 +413,8 @@ fn restore_helpers_cover_monitor_modes_vdd_teardown_and_late_settle() {
                 width: 3840,
                 height: 2160,
                 refresh_rate: 160,
+                position_x: None,
+                position_y: None,
             },
             SavedMonitorMode {
                 monitor_device_path: r"\\?\DISPLAY#SKG2770#1".to_string(),
@@ -418,6 +422,8 @@ fn restore_helpers_cover_monitor_modes_vdd_teardown_and_late_settle() {
                 width: 2560,
                 height: 1440,
                 refresh_rate: 60,
+                position_x: None,
+                position_y: None,
             },
         ],
         ..base_entry.clone()
@@ -437,6 +443,8 @@ fn restore_helpers_cover_monitor_modes_vdd_teardown_and_late_settle() {
             width: 3840,
             height: 2160,
             refresh_rate: 160,
+            position_x: None,
+            position_y: None,
         }],
         ..base_entry.clone()
     };

@@ -59,6 +59,10 @@ pub struct SavedMonitorMode {
     pub width: u32,
     pub height: u32,
     pub refresh_rate: u32,
+    #[serde(default)]
+    pub position_x: Option<i32>,
+    #[serde(default)]
+    pub position_y: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -900,6 +904,8 @@ mod tests {
                 width: 3840,
                 height: 2160,
                 refresh_rate: 144,
+                position_x: Some(0),
+                position_y: Some(0),
             },
             SavedMonitorMode {
                 monitor_device_path: r"\\?\DISPLAY#AOC2701#4&5678".to_string(),
@@ -907,6 +913,8 @@ mod tests {
                 width: 2560,
                 height: 1440,
                 refresh_rate: 165,
+                position_x: Some(-2560),
+                position_y: Some(0),
             },
         ];
         let entry = journal

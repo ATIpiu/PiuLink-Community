@@ -222,7 +222,7 @@ unsafe fn show_menu(
         menu.append(
             checked(screen_off),
             HOST_SCREEN_OFF_MENU_ITEM,
-            local("Turn off host screen", "被控端息屏"),
+            local("Privacy screen (hide host)", "隐私屏（隐藏被控端）"),
         );
     }
     menu.append(
