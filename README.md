@@ -24,12 +24,13 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.329](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.329) |
+| Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.330](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.330) |
 | macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.48](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.48) |
-| Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.2.10](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-suite-0.2.10) |
+| Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.2.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-suite-0.2.11) |
 | 远程诊断助手 | [Windows / macOS / Linux（官网各平台页）](https://blog.atipiu.org/piulink/#downloads) | [0.1.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/assist-0.1.0) |
-| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.410](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.410) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.411](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.411) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.27](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.27) |
+| HarmonyOS（鸿蒙原生） | [未签名 HAP（ARM64 / x86_64）](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.28](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.28) |
 
 1. **安装与首次使用**：Windows 直接安装单一整合版 `PiuLink-Windows-*-win-x64.exe`（缺失 WebView2 时自动引导安装，内置系统托盘与开机自启）；macOS 官网当前发布未签名 `.zip`（Apple Silicon / Intel），解压后将 `PiuLink.app` 拖入「应用程序」并在「系统设置 → 隐私与安全性」允许运行（Apple Silicon 本地完整构建也支持打包 `.dmg`）；Linux 安装单包 `piulink-suite_*_amd64.deb`。
 2. **连接电脑**：同一局域网下可直接自动发现或手动添加地址；跨网使用时在被控电脑设置连接密码并开启 P2P 邀请，扫码或粘贴链接即可直连（PiuLink 不提供音视频中转，局域网使用无需账号）。
@@ -45,6 +46,7 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 | Linux 一体化整合版 | 单包 DEB（零 .NET / Qt 依赖），内置 GTK3 + WebKit2GTK Matte Glass 界面、AV1/HEVC/H.264 播放器、纯 Rust 被控守护进程与 P2P 隧道（已完成与 Windows / macOS / Android 双向局域网与 P2P 实机验证）。 |
 | Android 手机、平板、电视 | 桌面和游戏串流、键鼠、触控板、手柄、文件互传、麦克风回传、远程终端与熄屏/串流条增强（已完成多设备真机验证）。 |
 | iOS / iPadOS | ARM64 未签名 IPA，支持 iOS / iPadOS 15 及以上，共用统一纯 Rust 串流与隧道核心；真机安装前需自行签名。 |
+| HarmonyOS（鸿蒙原生） | 公开预览（未签名 HAP，含 `arm64-v8a` / `x86_64`），纯控制端；模拟器已验证，真机安装前需自行签名。 |
 
 > 说明：P2P 打洞直连在严格对称型 NAT 网络下可能失败；局域网直连、已知公网地址或自建组网（如 Tailscale）可独立于邀请服务稳定使用。
 
