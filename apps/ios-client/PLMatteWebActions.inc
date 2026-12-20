@@ -356,7 +356,7 @@
                 } else {
                     PLConnectionFailureDetail(@"resolve", @"unreachable", @"LanRouteRecoveryFailed", 0, -1, 0);
                     [owner plFinishWebConnection];
-                    [owner->_plMatteWeb toast:@"未收到已配对主机的有效响应。"];
+                    [owner->_plMatteWeb toast:@"未收到已配对主机的有效响应：无跨网路线，请切换同局域网或扫描最新邀请码。"];
                 }
             }
         }];
@@ -595,6 +595,7 @@
     if ([command isEqualToString:@"openHistory"]) { [self plShowHistory]; return; }
     if ([command isEqualToString:@"openSetupWizard"]) { [self plShowNewConnectionGuide]; return; }
     if ([command isEqualToString:@"openFullSettings"]) { [self plToggleSettings]; return; }
+    if ([command isEqualToString:@"openGesturesGuide"]) { [PLGesturesGuideViewController presentFrom:[self activeViewController]]; return; }
 #ifndef PIULINK_APP_STORE
     if ([command isEqualToString:@"openUpdates"]) { PLCheckUpdate([self activeViewController]); return; }
 #endif
@@ -651,14 +652,14 @@
         if (url && [UIApplication.sharedApplication canOpenURL:url])
             [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
         else [_plMatteWeb toast:@"请先配对并通过直连访问电脑，并安装支持 SSH 链接的客户端。"];
-    } else if ([command isEqualToString:@"sendFile"]) {
+    } else if ([command isEqualToString:@"sendFile"] || [command isEqualToString:@"fileTransfer"]) {
         if (host.state != StateOnline || host.pairState != PairStatePaired || !host.serverCert.length) {
-            [_plMatteWeb toast:@"发送文件前请先配对并连接电脑。"];
+            [_plMatteWeb toast:@"文件传输前请先配对并连接电脑。"];
             return;
         }
-        PLPresentSendFile([self activeViewController], host, _plMatteWeb, ^uint16_t(NSString *uuid) {
+        [PLFileTransferViewController presentFrom:[self activeViewController] host:host source:_plMatteWeb tunnelPort:^uint16_t(NSString *uuid) {
             return [PiuLinkInvite fileTransferPortForHost:uuid];
-        });
+        }];
     } else if ([command isEqualToString:@"quitRunningApp"]) {
         TemporaryApp *running = [self findRunningApp:host];
         if (!running || !host.serverCert.length) { [_plMatteWeb toast:@"没有可退出的应用。"]; return; }

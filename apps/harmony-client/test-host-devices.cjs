@@ -99,7 +99,8 @@ before(async () => {
   server.on('upgrade',(req,socket)=>{
     assert.equal(req.socket.authorized,true);
     assert.equal(req.url,'/v1/microphone'); assert.equal(req.headers.upgrade,'piulink-microphone-v1');
-    assert.equal(req.headers['x-piulink-microphone-backend'],'usbip');
+    const reqBackend = req.headers['x-piulink-microphone-backend'];
+    assert(reqBackend === 'usbip' || reqBackend === 'wasapi', `unexpected backend header: ${reqBackend}`);
     assert(fixture.leases.has(req.headers['x-piulink-session']));
     const current=fixture;
     current.peer=socket; socket.on('error',()=>{});
@@ -214,13 +215,29 @@ test('mTLS PCM uses 16 kHz 20 ms frames, first and fifth-following ACK and relea
     assert.equal(share.active,false); await waitFor(()=>fixture.releases===1);
   } finally {share.stop();fixture.peer?.destroy();}
 });
-test('missing backend, revoked lease, denied permission, changed pin or downgraded upgrade never open capture',async()=>{
+test('wasapi-only host backend is accepted and reports WASAPI status',async()=>{
+  resetFixture();
+  fixture.backends=['wasapi'];
+  fixture.selected='wasapi';
+  const nv=session();await nv.launchApp(1,{appId:1});
+  const share=new usb.UsbCompanionMicrophone();
+  const start=share.start(nv.microphoneLease,async()=>true);
+  try {
+    await waitFor(()=>fixture.feed);
+    const pcm=Buffer.alloc(640);
+    fixture.feed(arr(pcm));
+    assert.equal(await start,true);
+    assert.equal(share.active,true);
+    assert.equal(share.status,backendName+'（WASAPI）');
+  } finally {share.stop();fixture.peer?.destroy();}
+});
+test('missing backend, revoked lease, denied permission, changed pin or unsupported upgrade never open capture',async()=>{
   for(const scenario of ['backend','revoked','permission','pin','upgrade']) {
     resetFixture();const nv=session();await nv.launchApp(1,{appId:1});
-    if(scenario==='backend') fixture.backends=['wasapi'];
+    if(scenario==='backend') fixture.backends=['other'];
     if(scenario==='revoked') fixture.leases.clear();
     if(scenario==='pin') fixture.replaceLeaf=true;
-    if(scenario==='upgrade') fixture.selected='wasapi';
+    if(scenario==='upgrade') fixture.selected='other';
     const share=new usb.UsbCompanionMicrophone();let permission=0;
     assert.equal(await share.start(nv.microphoneLease,async()=>{permission++;return scenario!=='permission';}),false);
     assert.equal(share.closed,true);assert.equal(fixture.captures,0);

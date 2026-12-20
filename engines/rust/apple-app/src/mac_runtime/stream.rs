@@ -452,7 +452,37 @@ impl MacRuntime {
         let req_disp = (!stream.display_id.is_empty()).then_some(stream.display_id.as_str());
         let lease = request_companion_lease(&host_only, 48011, req_disp);
 
-        let ipc = LiveStreamIpc::start(|_line| {});
+        let mic_session: Arc<std::sync::Mutex<Option<crate::client_companion::MacMicrophoneSession>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let mic_host = host_only.clone();
+        let mic_bin = self.paths.host_dir.join("../../PiuLinkMicrophoneCapture");
+        let mic_bin_resolved = if mic_bin.exists() {
+            mic_bin
+        } else {
+            self.paths.microphone_bin.clone()
+        };
+        let mic_session_ipc = Arc::clone(&mic_session);
+        let ipc = LiveStreamIpc::start(move |line| {
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                return;
+            };
+            if val.get("type").and_then(|v| v.as_str()) != Some("action") {
+                return;
+            }
+            let cmd = val.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+            if cmd == "toggle-mic" {
+                let mut guard = mic_session_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_some() {
+                    *guard = None;
+                } else if let Ok(sess) = crate::client_companion::MacMicrophoneSession::start(
+                    mic_host.clone(),
+                    48011,
+                    mic_bin_resolved.clone(),
+                ) {
+                    *guard = Some(sess);
+                }
+            }
+        });
         let ipc_path = ipc.as_ref().map(|i| i.socket_path().display().to_string());
         self.live_ipc = ipc;
 
@@ -498,6 +528,11 @@ impl MacRuntime {
             .env("PIULINK_AUTO_BITRATE_HOLD_QUALITY_ON_LOSS", if stream.hold_quality_on_loss { "1" } else { "0" });
         if let Some(ref sock) = ipc_path {
             cmd.env("PIULINK_STREAM_IPC", sock);
+        }
+        cmd.env("PIULINK_COMPANION_HOST", &host_only);
+        cmd.env("PIULINK_COMPANION_PORT", "48011");
+        if self.paths.microphone_bin.exists() {
+            cmd.env("PIULINK_MIC_CAPTURE_BIN", &self.paths.microphone_bin);
         }
         if let Some(ref l) = lease {
             cmd.env("PIULINK_DISPLAY_LEASE", l);

@@ -22,6 +22,11 @@ pub const TOOLBAR_MOUSE_CAPTURE: i32 = 2;
 pub const TOOLBAR_HUD: i32 = 3;
 pub const TOOLBAR_IDR: i32 = 4;
 pub const TOOLBAR_DISCONNECT: i32 = 5;
+pub const TOOLBAR_PRIVACY_SCREEN: i32 = 6;
+pub const TOOLBAR_LOCK_ON_DISCONNECT: i32 = 7;
+pub const TOOLBAR_CTRL_ALT_DEL: i32 = 8;
+pub const TOOLBAR_SEND_CHORD: i32 = 9;
+pub const TOOLBAR_FILE_TRANSFER: i32 = 10;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

@@ -568,6 +568,123 @@ impl AppleAppController {
                 self.state.status = "已发起文件传输。".into();
                 DispatchResult::ok(action, "已发起文件传输。")
             }
+            "open-file-transfer" => {
+                self.state.modal = Some("file-transfer".into());
+                DispatchResult::ok(action, "已打开双向文件传输。")
+            }
+            "transfer-roots" => {
+                #[cfg(target_os = "macos")]
+                if let Some(rt) = self.mac_rt.as_mut() {
+                    if let Some(device) = self.state.selected_device().cloned() {
+                        let servers = self.state.stream.rendezvous_servers.clone();
+                        match rt.resolve_device_endpoint(&device, Some(&servers)) {
+                            Ok(target) => {
+                                let host = crate::mac_runtime::extract_host_from_target(&target);
+                                match crate::client_companion::transfer_roots(host, 48011) {
+                                    Ok(val) => {
+                                        self.state.transfer_browser = Some(serde_json::json!({
+                                            "path": "",
+                                            "parent": "",
+                                            "roots": val.get("roots").cloned().unwrap_or_else(|| serde_json::json!([])),
+                                            "entries": [],
+                                            "error": "",
+                                        }));
+                                        let mut res = DispatchResult::ok(action, "已加载电脑目录。");
+                                        res.data = Some(val);
+                                        return Some(res);
+                                    }
+                                    Err(err) => {
+                                        self.state.transfer_browser = Some(serde_json::json!({
+                                            "path": "", "parent": "", "roots": [], "entries": [], "error": err
+                                        }));
+                                        return Some(DispatchResult::err(action, err));
+                                    }
+                                }
+                            }
+                            Err(err) => return Some(DispatchResult::err(action, err)),
+                        }
+                    }
+                }
+                DispatchResult::err(action, "请先选择一台在线且已配对的电脑。")
+            }
+            "transfer-list" => {
+                let _remote_path = payload.get("path").and_then(Value::as_str).unwrap_or("");
+                #[cfg(target_os = "macos")]
+                if let Some(rt) = self.mac_rt.as_mut() {
+                    if let Some(device) = self.state.selected_device().cloned() {
+                        let servers = self.state.stream.rendezvous_servers.clone();
+                        match rt.resolve_device_endpoint(&device, Some(&servers)) {
+                            Ok(target) => {
+                                let host = crate::mac_runtime::extract_host_from_target(&target);
+                                match crate::client_companion::transfer_list(host, 48011, _remote_path) {
+                                    Ok(val) => {
+                                        let prev_roots = self
+                                            .state
+                                            .transfer_browser
+                                            .as_ref()
+                                            .and_then(|v| v.get("roots"))
+                                            .cloned()
+                                            .unwrap_or_else(|| serde_json::json!([]));
+                                        self.state.transfer_browser = Some(serde_json::json!({
+                                            "path": val.get("path").and_then(Value::as_str).unwrap_or(_remote_path),
+                                            "parent": val.get("parent").and_then(Value::as_str).unwrap_or(""),
+                                            "roots": prev_roots,
+                                            "entries": val.get("entries").cloned().unwrap_or_else(|| serde_json::json!([])),
+                                            "error": "",
+                                        }));
+                                        let mut res = DispatchResult::ok(action, "已读取目录。");
+                                        res.data = Some(val);
+                                        return Some(res);
+                                    }
+                                    Err(err) => {
+                                        self.state.transfer_browser = Some(serde_json::json!({
+                                            "path": _remote_path, "parent": "", "roots": [], "entries": [], "error": err
+                                        }));
+                                        return Some(DispatchResult::err(action, err));
+                                    }
+                                }
+                            }
+                            Err(err) => return Some(DispatchResult::err(action, err)),
+                        }
+                    }
+                }
+                DispatchResult::err(action, "无法读取远端目录。")
+            }
+            "transfer-download" => {
+                let _remote_path = payload.get("path").and_then(Value::as_str).unwrap_or("");
+                let _name = payload
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("download.bin");
+                #[cfg(target_os = "macos")]
+                if let Some(rt) = self.mac_rt.as_mut() {
+                    if let Some(device) = self.state.selected_device().cloned() {
+                        let servers = self.state.stream.rendezvous_servers.clone();
+                        match rt.resolve_device_endpoint(&device, Some(&servers)) {
+                            Ok(target) => {
+                                let host = crate::mac_runtime::extract_host_from_target(&target);
+                                let dest = crate::mac_runtime::file_inbox_dir().join(_name);
+                                match crate::client_companion::transfer_download(host, 48011, _remote_path, &dest) {
+                                    Ok(bytes) => {
+                                        let msg = format!("已下载 {}（{} 字节）到 {}", _name, bytes, dest.display());
+                                        self.state.status = msg.clone();
+                                        let mut res = DispatchResult::ok(action, msg);
+                                        res.data = Some(serde_json::json!({
+                                            "savedPath": dest.display().to_string(),
+                                            "bytes": bytes
+                                        }));
+                                        return Some(res);
+                                    }
+                                    Err(err) => return Some(DispatchResult::err(action, err)),
+                                }
+                            }
+                            Err(err) => return Some(DispatchResult::err(action, err)),
+                        }
+                    }
+                }
+                DispatchResult::err(action, "无法下载远端文件。")
+            }
             "host-refresh" => {
                 #[cfg(target_os = "macos")]
                 if let Some(rt) = self.mac_rt.as_mut() {

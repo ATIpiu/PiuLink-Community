@@ -1707,7 +1707,7 @@ pub fn request_companion_lease(
 ) -> Option<String> {
     let authority = format_authority_host_port(host, companion_port);
     let url = format!("https://{authority}/v1/displays/select");
-    let body = json!({ "displayId": display_id }).to_string();
+    let body = json!({ "deviceId": display_id }).to_string();
     let out = Command::new("/usr/bin/curl")
         .args([
             "-skg",
@@ -1824,6 +1824,224 @@ pub fn sync_companion_clipboard(
             }
             last_remote_seq = Some(seq);
         }
+    }
+}
+
+fn find_client_mtls_pem() -> Option<(PathBuf, PathBuf)> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let candidates = [
+        (
+            home.join("Library/Application Support/PiuLink/client.pem"),
+            home.join("Library/Application Support/PiuLink/client-key.pem"),
+        ),
+        (
+            home.join("Library/Application Support/PiuLink/client.pem"),
+            home.join("Library/Application Support/PiuLink/key.pem"),
+        ),
+        (
+            home.join("Library/Application Support/PiuLink/host/client.pem"),
+            home.join("Library/Application Support/PiuLink/host/key.pem"),
+        ),
+    ];
+    candidates
+        .into_iter()
+        .find(|(c, k)| c.is_file() && k.is_file())
+}
+
+fn companion_curl_base(url: &str, timeout_secs: u64) -> Command {
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args(["-skg", "--max-time", &timeout_secs.to_string()]);
+    if let Some((cert, key)) = find_client_mtls_pem() {
+        cmd.arg("--cert").arg(cert).arg("--key").arg(key);
+    }
+    cmd.arg(url);
+    cmd
+}
+
+/// Fetches remote root directories from the paired host (`GET /v1/transfer/roots`).
+pub fn transfer_roots(host: &str, companion_port: u16) -> Result<Value, String> {
+    let authority = format_authority_host_port(host, companion_port);
+    let url = format!("https://{authority}/v1/transfer/roots");
+    let out = companion_curl_base(&url, 10)
+        .output()
+        .map_err(|e| format!("查询远端目录失败：{e}"))?;
+    if !out.status.success() {
+        return Err("无法访问远端伴随文件服务（请确认已完成设备配对）。".into());
+    }
+    let val: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| "远端返回的目录列表格式无效。".to_owned())?;
+    if let Some(err) = val.get("error").and_then(Value::as_str) {
+        return Err(format!("远端文件服务拒绝访问：{err}"));
+    }
+    Ok(val)
+}
+
+/// Lists entries inside a remote directory (`POST /v1/transfer/list`).
+pub fn transfer_list(host: &str, companion_port: u16, remote_path: &str) -> Result<Value, String> {
+    let authority = format_authority_host_port(host, companion_port);
+    let url = format!("https://{authority}/v1/transfer/list");
+    let body = json!({ "path": remote_path }).to_string();
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args(["-skg", "--max-time", "12", "-X", "POST", "-H", "Content-Type: application/json", "-d", &body]);
+    if let Some((cert, key)) = find_client_mtls_pem() {
+        cmd.arg("--cert").arg(cert).arg("--key").arg(key);
+    }
+    cmd.arg(&url);
+    let out = cmd.output().map_err(|e| format!("读取远端目录失败：{e}"))?;
+    if !out.status.success() {
+        return Err("读取远端目录失败。".into());
+    }
+    let val: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| "远端目录数据格式无效。".to_owned())?;
+    if let Some(err) = val.get("error").and_then(Value::as_str) {
+        return Err(format!("无法打开目录：{err}"));
+    }
+    Ok(val)
+}
+
+/// Downloads a remote file from the paired host (`POST /v1/transfer/download`) into `dest_path`.
+pub fn transfer_download(
+    host: &str,
+    companion_port: u16,
+    remote_path: &str,
+    dest_path: &Path,
+) -> Result<u64, String> {
+    if let Some(parent) = dest_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let authority = format_authority_host_port(host, companion_port);
+    let url = format!("https://{authority}/v1/transfer/download");
+    let body = json!({ "path": remote_path }).to_string();
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-skgf",
+        "--max-time",
+        "600",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "-d",
+        &body,
+        "-o",
+    ]);
+    cmd.arg(dest_path);
+    if let Some((cert, key)) = find_client_mtls_pem() {
+        cmd.arg("--cert").arg(cert).arg("--key").arg(key);
+    }
+    cmd.arg(&url);
+    let out = cmd.output().map_err(|e| format!("启动下载失败：{e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(dest_path);
+        return Err("从电脑下载文件失败，请确认文件存在且已完成配对。".into());
+    }
+    let bytes = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
+    Ok(bytes)
+}
+
+/// Streams 16kHz 16-bit mono PCM captured by `PiuLinkMicrophoneCapture` to the
+/// paired host's `/v1/microphone` companion endpoint.
+pub struct MacMicrophoneSession {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MacMicrophoneSession {
+    pub fn start(host: String, companion_port: u16, capture_bin: PathBuf) -> Result<Self, String> {
+        if !capture_bin.exists() {
+            return Err(format!(
+                "未找到麦克风采集助手：{}",
+                capture_bin.display()
+            ));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let mut capture = match Command::new(&capture_bin)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let Some(mut pcm_out) = capture.stdout.take() else {
+                let _ = capture.kill();
+                return;
+            };
+            let authority = format_authority_host_port(&host, companion_port);
+            let url = format!("https://{authority}/v1/microphone");
+            let mut curl = Command::new("/usr/bin/curl");
+            curl.args([
+                "-skg",
+                "--no-buffer",
+                "-X",
+                "POST",
+                "-H",
+                "Content-Type: application/octet-stream",
+                "-H",
+                "X-PiuLink-Microphone-Backend: auto",
+                "-H",
+                "X-PiuLink-Microphone-Rate: 16000",
+                "-H",
+                "X-PiuLink-Microphone-Channels: 1",
+                "--data-binary",
+                "@-",
+            ]);
+            if let Some((cert, key)) = find_client_mtls_pem() {
+                curl.arg("--cert").arg(cert).arg("--key").arg(key);
+            }
+            curl.arg(&url)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut uploader = match curl.spawn() {
+                Ok(u) => u,
+                Err(_) => {
+                    let _ = capture.kill();
+                    let _ = capture.wait();
+                    return;
+                }
+            };
+            if let Some(mut sink) = uploader.stdin.take() {
+                let mut frame = [0u8; 640];
+                while !stop_bg.load(Ordering::Acquire) {
+                    match pcm_out.read(&mut frame) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if sink.write_all(&frame[..n]).is_err() {
+                                break;
+                            }
+                            let _ = sink.flush();
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
+            let _ = capture.kill();
+            let _ = capture.wait();
+            let _ = uploader.kill();
+            let _ = uploader.wait();
+        });
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for MacMicrophoneSession {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

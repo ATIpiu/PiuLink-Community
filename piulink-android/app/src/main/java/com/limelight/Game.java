@@ -230,6 +230,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private RemoteMicrophone remoteMic;
     private TextView micButton, micBadge, micDetail;
     private String micDevice, micMessage;
+    private String fallbackMicSessionId;
     private boolean micPermissionPending, micPermissionGranted;
     private View keyboardLayoutRoot;
     private ViewTreeObserver.OnGlobalLayoutListener keyboardLayoutListener;
@@ -909,8 +910,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
         inputManager.registerInputDeviceListener(keyboardTranslator, null);
 
-        String sessionId = getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION);
-        if (sessionId != null && serverCert != null) {
+        String sessionId = resolveMicrophoneSessionId();
+        if (serverCert != null) {
             inputHints = new com.limelight.piulink.SessionInputHints(this, host, sessionId, pcUuid, serverCert, prefConfig.requestedMicrophoneBackend,
                     new com.limelight.piulink.SessionInputHints.Listener() {
                         public boolean canShowKeyboard() { return UiHelper.isTouchscreenClient(Game.this) && canAutoShowKeyboard(); }
@@ -2837,12 +2838,24 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (bottomShortcutBar != null) {
             boolean suppressedByKeyboard = layoutPrefs.getBoolean(StreamLayout.HIDE_BAR, false) && (softwareKeyboardVisible || pcKeyboardVisible());
             boolean barActive = bottomShortcutsEnabled && !isHidingOverlays && !suppressedByKeyboard;
-            bottomShortcutBar.setVisibility(barActive && !bottomShortcutCollapsed ? View.VISIBLE : View.GONE);
+            boolean barVisible = barActive && !bottomShortcutCollapsed;
+            int nextVisibility = barVisible ? View.VISIBLE : View.GONE;
+            boolean visibilityChanged = bottomShortcutBar.getVisibility() != nextVisibility;
+            bottomShortcutBar.setVisibility(nextVisibility);
             if (barActive && bottomShortcutCollapsed) {
                 ensureBottomShortcutExpandPill();
                 if (bottomShortcutExpandPill != null) bottomShortcutExpandPill.setVisibility(View.VISIBLE);
             } else if (bottomShortcutExpandPill != null) {
                 bottomShortcutExpandPill.setVisibility(View.GONE);
+            }
+            if (virtualController != null) {
+                int barHeight = barVisible
+                        ? (bottomShortcutBar.getHeight() > 0 ? bottomShortcutBar.getHeight() : dpToPixels(56))
+                        : 0;
+                virtualController.setBottomSafeClearance(barHeight);
+                if (visibilityChanged) {
+                    virtualController.refreshLayout();
+                }
             }
             if (micBadge != null && !prefConfig.onscreenController) {
                 android.widget.FrameLayout.LayoutParams badge = (android.widget.FrameLayout.LayoutParams) micBadge.getLayoutParams();
@@ -4303,6 +4316,21 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         toggleRemoteMicrophone();
     }
 
+    private String resolveMicrophoneSessionId() {
+        String prep = getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION);
+        if (prep != null && !prep.trim().isEmpty()) {
+            try {
+                java.util.UUID.fromString(prep.trim());
+                return prep.trim();
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        if (fallbackMicSessionId == null) {
+            fallbackMicSessionId = java.util.UUID.randomUUID().toString();
+        }
+        return fallbackMicSessionId;
+    }
+
     private void toggleRemoteMicrophone() {
         if (remoteMic != null || micPermissionPending) {
             stopRemoteMicrophone();
@@ -4312,8 +4340,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             showMicMessage(R.string.mic_host_unavailable);
             return;
         }
-        if (!connected || !activityResumed || leavingStream || serverCert == null ||
-                getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION) == null) {
+        if (!connected || !activityResumed || leavingStream || serverCert == null) {
             showMicMessage(R.string.mic_session_required);
             return;
         }
@@ -4376,7 +4403,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         String micHost = getIntent().getStringExtra(EXTRA_HOST);
         int micPort = com.limelight.piulink.access.DeviceAccessFlow.companionPort(this, getIntent().getStringExtra(EXTRA_PC_UUID), micHost);
         remoteMic = new RemoteMicrophone(this, micHost, micPort,
-                getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION), serverCert, prefConfig.requestedMicrophoneBackend, new RemoteMicrophone.Listener() {
+                resolveMicrophoneSessionId(), serverCert, prefConfig.requestedMicrophoneBackend, new RemoteMicrophone.Listener() {
             public void onReady(RemoteMicrophone source, String device, String backend) {
                 runOnUiThread(() -> {
                     if (source != remoteMic) return;
@@ -4548,6 +4575,21 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             gameLookMenuButton = addStreamBentoSwitch(streamPointerBentoCard, R.string.stream_tool_game_look, gameLookMode);
             gameLookMenuButton.setOnClickListener(v -> setGameLookMode(!gameLookMode));
             refreshTouchModeLabel();
+        }
+        if (virtualController != null) {
+            LinearLayout oscCard = createStreamBentoSection(streamInputLeftCol, R.string.stream_section_osc_gamepad);
+            addStreamBentoRow(oscCard, R.drawable.ic_settings, R.string.stream_osc_edit_layout, false, view -> {
+                setStreamMenuOpen(false, false);
+                if (virtualController != null) {
+                    virtualController.startEditingLayout();
+                }
+            });
+            addStreamBentoRow(oscCard, R.drawable.ic_settings_touch, R.string.stream_osc_reset_layout, false, view -> {
+                setStreamMenuOpen(false, false);
+                if (virtualController != null) {
+                    virtualController.resetLayout();
+                }
+            });
         }
 
         // Right Bento Column Top: Keyboard, Tools & Shortcuts merged into one clean card
@@ -7973,6 +8015,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                             onVideoSizeRendered(w, h);
                             onLiveCaptureChanged(w, h);
                         });
+                if (com.limelight.piulink.PiuLinkRustBridge.nativeGetNdkDecodedFrames() > 0) {
+                    firstVideoFrameRendered = true;
+                    if (spinner != null) {
+                        spinner.dismiss();
+                        spinner = null;
+                    }
+                }
                 if (spinner != null && !firstVideoFrameRendered)
                     spinner.setMessage(getString(R.string.connection_waiting_first_frame));
                 com.limelight.utils.ReminderNotifications.show(Game.this, R.string.reminder_stream_connected,
@@ -8113,11 +8162,15 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             // Update GameManager state to indicate we're "loading" while connecting
             UiHelper.notifyStreamConnecting(Game.this);
 
+            com.limelight.piulink.PiuLinkRustBridge.setNdkFirstFrameListener(this::onFirstVideoFrameRendered);
+            com.limelight.piulink.PiuLinkRustBridge.nativeAttachStreamSurface(holder.getSurface());
             decoderRenderer.setRenderTarget(holder);
             connecting = true;
             conn.start(new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx),
                     decoderRenderer, Game.this);
         } else if (connected || connecting) {
+            com.limelight.piulink.PiuLinkRustBridge.setNdkFirstFrameListener(this::onFirstVideoFrameRendered);
+            com.limelight.piulink.PiuLinkRustBridge.nativeAttachStreamSurface(holder.getSurface());
             decoderRenderer.setRenderTarget(holder);
         }
     }
@@ -8172,10 +8225,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             if (backgroundSession != null && !leavingStream && !isFinishing()) {
                 // BackgroundStreamService keeps the session alive across Activity stop;
                 // detach the destroyed surface without tearing down NvConnection.
+                com.limelight.piulink.PiuLinkRustBridge.nativeDetachStreamSurface();
                 decoderRenderer.setRenderTarget(null);
                 return;
             }
             // Let the decoder know immediately that the surface is gone
+            com.limelight.piulink.PiuLinkRustBridge.nativeDetachStreamSurface();
             decoderRenderer.prepareForStop();
 
             if (connecting || connected) {

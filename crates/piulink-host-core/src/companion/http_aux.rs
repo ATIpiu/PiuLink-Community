@@ -296,7 +296,7 @@ pub(super) fn handle_microphone_route<S: TerminalHttpStream>(
             .is_some_and(|v| v == "piulink-microphone-v1")
             && headers
                 .get("connection")
-                .is_some_and(|v| v.eq_ignore_ascii_case("Upgrade"))
+                .is_some_and(|v| v.split(',').any(|p| p.trim().eq_ignore_ascii_case("upgrade")))
             && session_id.is_some();
         if !upgrade_ok {
             return write_json_response(
@@ -909,5 +909,33 @@ mod tests {
         assert_eq!(json["status"], "ready");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn microphone_route_accepts_comma_separated_connection_upgrade() {
+        let ctx = CompanionContext::new("test-fingerprint");
+        ctx.microphone_active.store(true, Ordering::SeqCst);
+
+        let mut headers = HashMap::new();
+        headers.insert("upgrade".to_string(), "piulink-microphone-v1".to_string());
+        headers.insert("connection".to_string(), "keep-alive, Upgrade".to_string());
+        headers.insert(
+            "x-piulink-session".to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        );
+
+        let mut stream = MockStream::new(b"");
+        handle_microphone_route(&ctx, BufReader::new(&mut stream), true, &headers).unwrap();
+        let (status, json) = stream.parse_response();
+        assert_eq!(status, 409, "expected upgrade header check to pass and hit busy slot: {json}");
+        assert_eq!(json["error"], "microphone_busy");
+
+        // Missing upgrade token should still be rejected with 400.
+        headers.insert("connection".to_string(), "keep-alive".to_string());
+        let mut stream2 = MockStream::new(b"");
+        handle_microphone_route(&ctx, BufReader::new(&mut stream2), true, &headers).unwrap();
+        let (status2, json2) = stream2.parse_response();
+        assert_eq!(status2, 400);
+        assert_eq!(json2["error"], "invalid_microphone_request");
     }
 }

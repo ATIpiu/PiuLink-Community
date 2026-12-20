@@ -21,6 +21,7 @@ import { ShortcutManager, Shortcut } from '../ShortcutManager';
 import { ActionDialog, ActionDialogConfig, ConfirmDialog, ConfirmDialogConfig } from './ConfirmDialog';
 import { DisplayScaleOptions, DisplayScaleResult, SuperCmd } from '../../service/streaming/NvHttp';
 import { OptionPickerDialog, OptionPickerDialogConfig, OptionItem } from './OptionPickerDialog';
+import { TouchGesturesGuideDialog } from './TouchGesturesGuideDialog';
 import {
   GyroAssistService,
   GYRO_ACTIVATION_ALWAYS,
@@ -107,6 +108,14 @@ export interface GameMenuCallbacks {
   onEditWasdLayout?: () => void;
   onOpenRightDockEditor?: () => void;
   onToggleBottomShortcutBar?: (visible: boolean) => void;
+  // ── 悬浮按钮 / 方向 / 手柄布局 / 串流内文件传输 ──
+  onToggleFloatingHandleAutoDim?: (enabled: boolean) => void;
+  onToggleHideLeftFloatingBall?: (hidden: boolean) => void;
+  onToggleHideRightQuickDock?: (hidden: boolean) => void;
+  onChangeScreenOrientation?: (mode: 'auto' | 'landscape' | 'portrait') => void;
+  onEditGamepadPosition?: () => void;
+  onResetGamepadPosition?: () => void;
+  onOpenInStreamTransfer?: () => void;
 }
 
 /** 动作项配置 */
@@ -177,6 +186,10 @@ export struct GameMenuDialog {
   gameLookMode: boolean = false;
   showVirtualWasd: boolean = false;
   showBottomShortcutBar: boolean = false;
+  floatingHandleAutoDim: boolean = true;
+  hideLeftFloatingBall: boolean = false;
+  hideRightQuickDock: boolean = false;
+  screenOrientationMode: 'auto' | 'landscape' | 'portrait' = 'auto';
 
   // ── 抽屉布局 & 动画状态 ──
   @State private activeTab: number = TAB_SCREEN;
@@ -195,6 +208,10 @@ export struct GameMenuDialog {
   @State private isLoadingDisplays: boolean = false;
   @State private isSwitchingDisplay: boolean = false;
   @State private isPanZoomActiveLocal: boolean = false;
+  @State private floatingHandleAutoDimLocal: boolean = true;
+  @State private hideLeftFloatingBallLocal: boolean = false;
+  @State private hideRightQuickDockLocal: boolean = false;
+  @State private screenOrientationLocal: 'auto' | 'landscape' | 'portrait' = 'auto';
   @State private dpiScaleOptions: DisplayScaleOptions | null = null;
   @State private isLoadingDpi: boolean = false;
   @State private isApplyingDpi: boolean = false;
@@ -275,6 +292,10 @@ export struct GameMenuDialog {
     this.superScreenActiveLocal = this.superScreenActive;
     this.hostDisplays = this.initialDisplays.slice();
     this.isPanZoomActiveLocal = this.isPanZoomActive;
+    this.floatingHandleAutoDimLocal = this.floatingHandleAutoDim;
+    this.hideLeftFloatingBallLocal = this.hideLeftFloatingBall;
+    this.hideRightQuickDockLocal = this.hideRightQuickDock;
+    this.screenOrientationLocal = this.screenOrientationMode;
 
     this.currentTouchMode = this.viewModel.touchMode as string;
     this.touchpadSensitivityLocal = this.touchpadSensitivity;
@@ -762,7 +783,7 @@ export struct GameMenuDialog {
     if (this.isTogglingMic) return;
     const session = this.viewModel.getSession();
     if (!session?.hasMicrophoneStream()) {
-      ToastQueue.show({ message: '主机未请求麦克风或未开启 USB/IP 麦克风', duration: 1800 });
+      ToastQueue.show({ message: '主机未请求麦克风或未开启虚拟麦克风', duration: 1800 });
       return;
     }
     this.isTogglingMic = true;
@@ -1066,11 +1087,11 @@ export struct GameMenuDialog {
   // ===========================================================================
   @Builder
   ScreenTabContent() {
-    // 被控端息屏 & 超级屏
+    // 隐私屏 & 超级屏
     Column({ space: 8 }) {
       Row() {
         Column({ space: 2 }) {
-          Text('被控端息屏')
+          Text('隐私屏（隐藏被控端）')
             .fontSize(OV_FONT_LG)
             .fontWeight(FontWeight.Medium)
             .fontColor(StreamMenuColors.TextBright)
@@ -1369,6 +1390,129 @@ export struct GameMenuDialog {
     .width('100%')
     .padding(12)
     .cardStyle()
+
+    // 屏幕方向快速切换
+    Column({ space: 8 }) {
+      Text('屏幕方向')
+        .fontSize(OV_FONT_LG)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(StreamMenuColors.TextBright)
+        .width('100%')
+
+      Row({ space: 6 }) {
+        this.OrientationModePill('自动旋转', 'auto')
+        this.OrientationModePill('横屏', 'landscape')
+        this.OrientationModePill('竖屏', 'portrait')
+      }
+      .width('100%')
+      .padding(3)
+      .borderRadius(12)
+      .backgroundColor(StreamMenuColors.Control)
+    }
+    .width('100%')
+    .padding(12)
+    .cardStyle()
+
+    // 悬浮按钮闲置半透明与隐藏开关
+    Column({ space: 8 }) {
+      Row() {
+        Column({ space: 2 }) {
+          Text('悬浮按钮闲置半透明')
+            .fontSize(OV_FONT_MD)
+            .fontColor(StreamMenuColors.TextBright)
+          Text('约 4 秒无操作后自动淡化至半透明，降低画面遮挡')
+            .fontSize(OV_FONT_XS)
+            .fontColor(StreamMenuColors.TextFaint)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.floatingHandleAutoDimLocal })
+          .selectedColor(StreamMenuColors.AccentBlue)
+          .switchPointColor(StreamMenuColors.OnAccent)
+          .width(40)
+          .height(22)
+          .onChange((isOn: boolean) => {
+            this.floatingHandleAutoDimLocal = isOn;
+            this.callbacks.onToggleFloatingHandleAutoDim?.(isOn);
+          })
+      }
+      .width('100%')
+
+      Row().width('100%').height(1).backgroundColor(StreamMenuColors.Divider)
+
+      Row() {
+        Column({ space: 2 }) {
+          Text('隐藏左侧悬浮球')
+            .fontSize(OV_FONT_MD)
+            .fontColor(StreamMenuColors.TextBright)
+          Text('隐藏后仍可通过系统返回手势呼出串流菜单')
+            .fontSize(OV_FONT_XS)
+            .fontColor(StreamMenuColors.TextFaint)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.hideLeftFloatingBallLocal })
+          .selectedColor(StreamMenuColors.AccentBlue)
+          .switchPointColor(StreamMenuColors.OnAccent)
+          .width(40)
+          .height(22)
+          .onChange((isOn: boolean) => {
+            this.hideLeftFloatingBallLocal = isOn;
+            this.callbacks.onToggleHideLeftFloatingBall?.(isOn);
+          })
+      }
+      .width('100%')
+
+      Row().width('100%').height(1).backgroundColor(StreamMenuColors.Divider)
+
+      Row() {
+        Column({ space: 2 }) {
+          Text('隐藏右侧键盘悬浮条')
+            .fontSize(OV_FONT_MD)
+            .fontColor(StreamMenuColors.TextBright)
+          Text('隐藏右侧快捷功能与键盘悬浮条')
+            .fontSize(OV_FONT_XS)
+            .fontColor(StreamMenuColors.TextFaint)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.hideRightQuickDockLocal })
+          .selectedColor(StreamMenuColors.AccentBlue)
+          .switchPointColor(StreamMenuColors.OnAccent)
+          .width(40)
+          .height(22)
+          .onChange((isOn: boolean) => {
+            this.hideRightQuickDockLocal = isOn;
+            this.callbacks.onToggleHideRightQuickDock?.(isOn);
+          })
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(12)
+    .cardStyle()
+  }
+
+  @Builder
+  OrientationModePill(label: string, mode: 'auto' | 'landscape' | 'portrait') {
+    Text(label)
+      .fontSize(OV_FONT_MD)
+      .fontWeight(this.screenOrientationLocal === mode ? FontWeight.Bold : FontWeight.Medium)
+      .fontColor(this.screenOrientationLocal === mode ? StreamMenuColors.OnAccent : StreamMenuColors.TextMedium)
+      .textAlign(TextAlign.Center)
+      .layoutWeight(1)
+      .padding({ top: 7, bottom: 7 })
+      .borderRadius(9)
+      .backgroundColor(this.screenOrientationLocal === mode ? StreamMenuColors.AccentBlue : Color.Transparent)
+      .onClick(() => {
+        if (this.screenOrientationLocal !== mode) {
+          this.screenOrientationLocal = mode;
+          this.callbacks.onChangeScreenOrientation?.(mode);
+        }
+      })
   }
 
   // ===========================================================================
@@ -1384,6 +1528,22 @@ export struct GameMenuDialog {
           .fontWeight(FontWeight.Medium)
           .fontColor(StreamMenuColors.TextBright)
         Blank()
+        Text('触控手势说明')
+          .fontSize(OV_FONT_SM)
+          .fontColor(StreamMenuColors.AccentBlueText)
+          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+          .borderRadius(8)
+          .backgroundColor(StreamMenuColors.BlueSurface)
+          .margin({ right: 8 })
+          .onClick(() => {
+            const guide = new CustomDialogController({
+              builder: TouchGesturesGuideDialog({}),
+              autoCancel: true,
+              customStyle: true,
+              alignment: DialogAlignment.Center
+            });
+            guide.open();
+          })
         Text('更多模式 ›')
           .fontSize(OV_FONT_SM)
           .fontColor(StreamMenuColors.AccentBlueText)
@@ -1647,7 +1807,7 @@ export struct GameMenuDialog {
           .height(16)
           .fillColor(this.micActive ? StreamMenuColors.Success : StreamMenuColors.TextDim)
         Column({ space: 2 }) {
-          Text('远程麦克风 (USB/IP / 语音)')
+          Text('远程麦克风 (WASAPI / USB/IP)')
             .fontSize(OV_FONT_LG)
             .fontWeight(FontWeight.Medium)
             .fontColor(StreamMenuColors.TextBright)
@@ -1896,6 +2056,44 @@ export struct GameMenuDialog {
   // ===========================================================================
   @Builder
   SessionTabContent() {
+    // 串流内双向文件传输
+    Column({ space: 8 }) {
+      Row() {
+        Image($r('app.media.ic_save_rounded'))
+          .width(16)
+          .height(16)
+          .fillColor(StreamMenuColors.AccentBlueText)
+        Column({ space: 2 }) {
+          Text('文件传输（上传 / 从电脑下载）')
+            .fontSize(OV_FONT_LG)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(StreamMenuColors.TextBright)
+          Text('不断开当前串流，直接浏览电脑目录下载文件或发送文件')
+            .fontSize(OV_FONT_SM)
+            .fontColor(StreamMenuColors.TextFaint)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        .margin({ left: 8 })
+
+        Text('打开 ›')
+          .fontSize(OV_FONT_MD)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(StreamMenuColors.OnAccent)
+          .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+          .borderRadius(12)
+          .backgroundColor(StreamMenuColors.AccentBlue)
+          .onClick(() => {
+            this.callbacks.onOpenInStreamTransfer?.();
+            this.animateOut();
+          })
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(12)
+    .cardStyle()
+
     // 锁屏自动解锁
     Column({ space: 8 }) {
       Row() {
@@ -2350,6 +2548,35 @@ export struct GameMenuDialog {
             })
         }
         .width('100%')
+
+        Row({ space: 8 }) {
+          Button('编辑手柄位置')
+            .layoutWeight(1)
+            .height(34)
+            .fontSize(OV_FONT_SM)
+            .fontColor(StreamMenuColors.AccentBlueText)
+            .backgroundColor(StreamMenuColors.BlueSurface)
+            .border({ width: 1, color: StreamMenuColors.BlueBorder })
+            .borderRadius(9)
+            .onClick(() => {
+              this.callbacks.onEditGamepadPosition?.();
+              this.animateOut();
+            })
+
+          Button('重置手柄位置')
+            .layoutWeight(1)
+            .height(34)
+            .fontSize(OV_FONT_SM)
+            .fontColor(StreamMenuColors.TextMedium)
+            .backgroundColor(StreamMenuColors.Control)
+            .border({ width: 1, color: StreamMenuColors.Border })
+            .borderRadius(9)
+            .onClick(() => {
+              this.callbacks.onResetGamepadPosition?.();
+            })
+        }
+        .width('100%')
+        .padding({ top: 4 })
       }
     }
     .width('100%')

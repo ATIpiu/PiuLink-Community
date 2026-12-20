@@ -13,6 +13,7 @@ import android.net.Network;
 import android.os.Build;
 import android.os.SystemClock;
 
+import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
@@ -107,10 +108,10 @@ public final class RemoteMicrophone {
                 // A fresh host USB audio endpoint may need driver enumeration before the upgrade.
                 tls.setSoTimeout(25000);
                 MicrophoneWire.Destination device = MicrophoneWire.open(input, output, session, authority, requestedBackend);
-                tls.setSoTimeout(5000);
-                if (!stopped) capture(input, output, device);
+                if (!stopped) capture(tls, input, output, device);
             }
         } catch (MicrophoneWire.Rejected rejected) {
+            LimeLog.warning("RemoteMicrophone rejected by host: HTTP " + rejected.status);
             switch (rejected.status) {
                 case 404: message = R.string.mic_host_update; break;
                 case 409: message = R.string.mic_busy; break;
@@ -118,11 +119,14 @@ public final class RemoteMicrophone {
                 case 400: case 403: message = R.string.mic_session_required; break;
             }
         } catch (CaptureFailure | SecurityException e) {
+            LimeLog.warning("RemoteMicrophone capture failed: " + e.getMessage());
             message = R.string.mic_capture_failed;
         } catch (SSLException e) {
+            if (!stopped) LimeLog.warning("RemoteMicrophone TLS error (verified=" + tlsVerified + "): " + e.getMessage());
             message = !tlsVerified ? R.string.mic_secure_connection : R.string.mic_connection_lost;
-        } catch (Exception ignored) {
+        } catch (Exception e) {
             // The socket may also have been closed by mute, backgrounding or the ack reader.
+            if (!stopped) LimeLog.warning("RemoteMicrophone stopped with error: " + e.getClass().getSimpleName() + ": " + e.getMessage());
         } finally {
             closeTransport();
             if (!stopped) listener.onStopped(this, message);
@@ -139,21 +143,27 @@ public final class RemoteMicrophone {
         socket.setSoTimeout(10000);
     }
 
-    private static final class CaptureFailure extends Exception { }
+    private static final class CaptureFailure extends Exception {
+        CaptureFailure(String detail) { super(detail); }
+        CaptureFailure(String detail, Throwable cause) { super(detail, cause); }
+    }
 
-    private AudioRecord createAndStartRecorder(int minBufferBytes, AcousticEchoCanceler[] echoOut) throws CaptureFailure {
+    @SuppressLint("MissingPermission")
+    private AudioRecord createAndStartRecorder(int audioSource, int minBufferBytes, AcousticEchoCanceler[] echoOut) throws CaptureFailure {
         AudioRecord recorder;
         try {
-            recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, MicrophoneWire.SAMPLE_RATE,
+            recorder = new AudioRecord(audioSource, MicrophoneWire.SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(minBufferBytes, MicrophoneWire.FRAME_SAMPLES * 6));
-        } catch (SecurityException | IllegalArgumentException | UnsupportedOperationException error) { throw new CaptureFailure(); }
+        } catch (SecurityException | IllegalArgumentException | UnsupportedOperationException error) {
+            throw new CaptureFailure("AudioRecord constructor failed for source=" + audioSource, error);
+        }
         AcousticEchoCanceler echo = null;
         synchronized (recorderLock) {
             activeRecorder = recorder;
         }
         if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
             releaseRecorder(recorder, null);
-            throw new CaptureFailure();
+            throw new CaptureFailure("AudioRecord failed to initialize for source=" + audioSource);
         }
         if (AcousticEchoCanceler.isAvailable()) {
             try {
@@ -167,14 +177,27 @@ public final class RemoteMicrophone {
         catch (IllegalStateException e) {
             releaseRecorder(recorder, echo);
             echoOut[0] = null;
-            throw new CaptureFailure();
+            throw new CaptureFailure("AudioRecord.startRecording failed for source=" + audioSource, e);
         }
         if (recorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
             releaseRecorder(recorder, echo);
             echoOut[0] = null;
-            throw new CaptureFailure();
+            throw new CaptureFailure("AudioRecord did not enter RECORDSTATE_RECORDING for source=" + audioSource);
         }
         return recorder;
+    }
+
+    private AudioRecord createAndStartRecorderWithFallback(int minBufferBytes, AcousticEchoCanceler[] echoOut, int[] sourceOut) throws CaptureFailure {
+        try {
+            AudioRecord recorder = createAndStartRecorder(MediaRecorder.AudioSource.VOICE_COMMUNICATION, minBufferBytes, echoOut);
+            sourceOut[0] = MediaRecorder.AudioSource.VOICE_COMMUNICATION;
+            return recorder;
+        } catch (CaptureFailure primaryError) {
+            LimeLog.warning("RemoteMicrophone: VOICE_COMMUNICATION init failed (" + primaryError.getMessage() + "), falling back to MIC");
+            AudioRecord fallback = createAndStartRecorder(MediaRecorder.AudioSource.MIC, minBufferBytes, echoOut);
+            sourceOut[0] = MediaRecorder.AudioSource.MIC;
+            return fallback;
+        }
     }
 
     private void releaseRecorder(AudioRecord recorder, AcousticEchoCanceler echo) {
@@ -191,16 +214,20 @@ public final class RemoteMicrophone {
     }
 
     @SuppressLint("MissingPermission")
-    private void capture(InputStream input, OutputStream output, MicrophoneWire.Destination device) throws Exception {
+    private void capture(SSLSocket tls, InputStream input, OutputStream output, MicrophoneWire.Destination device) throws Exception {
         AudioManager audio = (AudioManager)context.getSystemService(Context.AUDIO_SERVICE);
         if (context.checkCallingOrSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
-                audio == null) throw new CaptureFailure();
+                audio == null) throw new CaptureFailure("Missing RECORD_AUDIO permission or AudioManager");
         int min = AudioRecord.getMinBufferSize(MicrophoneWire.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        if (min <= 0) throw new CaptureFailure();
+        if (min <= 0) throw new CaptureFailure("Invalid AudioRecord minBufferSize=" + min);
         AcousticEchoCanceler[] echoHolder = new AcousticEchoCanceler[1];
-        AudioRecord recorder = createAndStartRecorder(min, echoHolder);
+        int[] activeSource = new int[1];
+        AudioRecord recorder = createAndStartRecorderWithFallback(min, echoHolder, activeSource);
+        boolean fellBackToMic = activeSource[0] == MediaRecorder.AudioSource.MIC;
         try {
             if (stopped) return;
+            // Set ACK timeout after AudioRecord is initialized and recording so init latency never triggers a timeout.
+            tls.setSoTimeout(12000);
             new Thread(() -> readAcknowledgements(input, device), "PiuLink microphone acknowledgements").start();
             short[] samples = new short[MicrophoneWire.FRAME_SAMPLES];
             byte[] frame = new byte[samples.length * 2];
@@ -221,19 +248,25 @@ public final class RemoteMicrophone {
                         ? recorder.read(samples, used, samples.length - used, AudioRecord.READ_NON_BLOCKING)
                         : recorder.read(samples, used, samples.length - used);
                 if (read == AudioRecord.ERROR_DEAD_OBJECT || read == AudioRecord.ERROR_INVALID_OPERATION) {
-                    if (recreateAttempts >= 4) throw new CaptureFailure();
+                    if (recreateAttempts >= 4) throw new CaptureFailure("AudioRecord failed repeatedly (" + read + ")");
                     recreateAttempts++;
+                    LimeLog.warning("RemoteMicrophone: AudioRecord read error " + read + ", recreating (attempt " + recreateAttempts + ")");
                     releaseRecorder(recorder, echoHolder[0]);
                     echoHolder[0] = null;
                     recorder = null;
                     Thread.sleep(150L * recreateAttempts);
                     if (stopped || transport.isClosed()) return;
-                    recorder = createAndStartRecorder(min, echoHolder);
+                    if (fellBackToMic) {
+                        recorder = createAndStartRecorder(MediaRecorder.AudioSource.MIC, min, echoHolder);
+                    } else {
+                        recorder = createAndStartRecorderWithFallback(min, echoHolder, activeSource);
+                        fellBackToMic = activeSource[0] == MediaRecorder.AudioSource.MIC;
+                    }
                     used = 0;
                     lastSample = SystemClock.elapsedRealtime();
                     continue;
                 }
-                if (read < 0) throw new CaptureFailure();
+                if (read < 0) throw new CaptureFailure("AudioRecord.read returned error " + read);
                 if (read == 0) {
                     if (mutedOrSilenced) {
                         Thread.sleep(20);
@@ -246,7 +279,20 @@ public final class RemoteMicrophone {
                         }
                         continue;
                     }
-                    if (now - lastSample > 2000) throw new CaptureFailure();
+                    if (now - lastSample > 2000) {
+                        if (!fellBackToMic) {
+                            LimeLog.warning("RemoteMicrophone: VOICE_COMMUNICATION yielded 0 bytes for >2000ms, falling back to MIC");
+                            releaseRecorder(recorder, echoHolder[0]);
+                            echoHolder[0] = null;
+                            recorder = null;
+                            fellBackToMic = true;
+                            recorder = createAndStartRecorder(MediaRecorder.AudioSource.MIC, min, echoHolder);
+                            used = 0;
+                            lastSample = SystemClock.elapsedRealtime();
+                            continue;
+                        }
+                        throw new CaptureFailure("AudioRecord yielded 0 bytes for >2000ms");
+                    }
                     Thread.sleep(5);
                     continue;
                 }
@@ -278,7 +324,8 @@ public final class RemoteMicrophone {
                 MicrophoneWire.readAck(input);
                 acknowledged.addAndGet(MicrophoneWire.ACK_INTERVAL);
             }
-        } catch (IOException ignored) {
+        } catch (IOException e) {
+            if (!stopped) LimeLog.warning("RemoteMicrophone ack reader stopped: " + e.getClass().getSimpleName() + ": " + e.getMessage());
             closeTransport();
             worker.interrupt();
         }

@@ -192,8 +192,8 @@ index 5affb6a..41260c9 100644
 +                action: () => this.showUpscaleModePicker()
                },
                {
--                title: 'Windows USB/IP 麦克风',
--                subtitle: '连接后在串流菜单中手动开启，需要主机驱动和录音权限',
+-                title: '主机虚拟麦克风（WASAPI / USB/IP）',
+-                subtitle: '连接后在串流菜单中手动开启，自动适配 WASAPI 或 USB/IP 后端',
 -                type: 'toggle',
 -                value: this.usbMicrophone,
 -                action: () => {
@@ -632,8 +632,8 @@ index 5affb6a..41260c9 100644
 +                }
 +              },
 +              {
-+                title: 'Windows USB/IP 麦克风',
-+                subtitle: '连接后在串流菜单中手动开启，需要主机驱动和录音权限',
++                title: '主机虚拟麦克风（WASAPI / USB/IP）',
++                subtitle: '连接后在串流菜单中手动开启，自动适配 WASAPI 或 USB/IP 后端',
 +                type: 'toggle',
 +                value: this.usbMicrophone,
 +                action: () => {

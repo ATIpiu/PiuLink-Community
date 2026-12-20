@@ -130,7 +130,10 @@ def main():
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m", "PLHostDevices.h", "PLHostDevices.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m",
                      "PLPictureInPicture.h", "PLPreparedResume.h", "PLSendFile.h", "PLMatteWebHome.h", "PLMatteWebActions.inc",
-                     "PLRightDock.h", "PLRightDock.m", "PLVirtualWasd.h", "PLVirtualWasd.m", "PrivacyInfo.xcprivacy"):
+                     "PLRightDock.h", "PLRightDock.m", "PLVirtualWasd.h", "PLVirtualWasd.m",
+                     "PLShortcutBar.h", "PLShortcutBar.m", "PLCustomButtons.h", "PLCustomButtons.m",
+                     "PLGamepadLayout.h", "PLGamepadLayout.m", "PLGesturesGuide.h", "PLGesturesGuide.m",
+                     "PLFileTransfer.h", "PLFileTransfer.m", "PrivacyInfo.xcprivacy"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
         for asset in ("PLHostCover.imageset", "PLRailMark.imageset"):
             shutil.copytree(sources / asset, checkout / "Limelight/Images.xcassets" / asset)
@@ -157,7 +160,12 @@ def main():
                    line.replace("PLUpdate.m", "PLHostDevices.m").replace("504C55504454", "504C48444556"),
                    line.replace("PLUpdate.m", "PLInviteScanner.m").replace("504C55504454", "504C51525343"),
                    line.replace("PLUpdate.m", "PLRightDock.m").replace("504C55504454", "504C5244434B"),
-                   line.replace("PLUpdate.m", "PLVirtualWasd.m").replace("504C55504454", "504C56574153")]
+                   line.replace("PLUpdate.m", "PLVirtualWasd.m").replace("504C55504454", "504C56574153"),
+                   line.replace("PLUpdate.m", "PLShortcutBar.m").replace("504C55504454", "504C53484252"),
+                   line.replace("PLUpdate.m", "PLCustomButtons.m").replace("504C55504454", "504C4342544E"),
+                   line.replace("PLUpdate.m", "PLGamepadLayout.m").replace("504C55504454", "504C47504C59"),
+                   line.replace("PLUpdate.m", "PLGesturesGuide.m").replace("504C55504454", "504C47535447"),
+                   line.replace("PLUpdate.m", "PLFileTransfer.m").replace("504C55504454", "504C4654524E")]
                   if "PLUpdate.m" in line else [line])]
         # Set the iOS build number in the editable project as well as CI.
         project_text = "".join(lines)
@@ -526,6 +534,7 @@ def main():
 """
             vc_text = vc_text.replace(helper_anchor, dock_methods + helper_anchor, 1)
             stream_vc.write_bytes(vc_text.encode("utf-8"))
+        apply_ios_parity_wiring(checkout)
         if not args.sources_only:
             if sys.platform != "darwin":
                 parser.error("Building the iOS transport requires Xcode. Use --sources-only to inspect the sources.")
@@ -536,6 +545,494 @@ def main():
         shutil.copyfile(sources / "PiuLink.png", checkout / "Limelight/Images.xcassets/AppIcon.appiconset/PiuLink.png")
         shutil.move(str(checkout), str(dest))
     print(dest / "Moonlight.xcodeproj")
+
+
+def apply_ios_parity_wiring(checkout: Path) -> None:
+    """Wire Ticket #66 custom screen buttons, collapsible shortcut bar, gamepad layout editor,
+    floating handle auto-dim/hide/orientation, trackpad 3-finger pan & direct-touch 2-finger scroll,
+    gestures guide, and bidirectional file transfer into the prepared Xcode project."""
+    # 1. MainFrameViewController.m: import PLFileTransfer & PLGesturesGuide for PLMatteWebActions.inc
+    main_vc = checkout / "Limelight/ViewControllers/MainFrameViewController.m"
+    if main_vc.is_file():
+        m_text = main_vc.read_text(encoding="utf-8")
+        if "PLFileTransfer.h" not in m_text:
+            m_text = '#import "../PLFileTransfer.h"\n#import "../PLGesturesGuide.h"\n' + m_text
+            main_vc.write_bytes(m_text.encode("utf-8"))
+
+    # 2. SettingsViewController.m: add Gestures Guide entry
+    settings_vc = checkout / "Limelight/ViewControllers/SettingsViewController.m"
+    if settings_vc.is_file():
+        s_text = settings_vc.read_text(encoding="utf-8")
+        if "PLGesturesGuide.h" not in s_text:
+            s_text = '#import "../PLGesturesGuide.h"\n' + s_text
+            if "- (void)openGesturesGuide" not in s_text:
+                s_text = s_text.replace(
+                    "@end",
+                    """- (void)openGesturesGuide {
+    [PLGesturesGuideViewController presentFrom:self];
+}
+
+@end""",
+                    1,
+                )
+            if "diagnostics, guide," in s_text:
+                s_text = s_text.replace(
+                    "diagnostics, guide,",
+                    'diagnostics, guide, [self actionCardTitle:@"触控手势说明" detail:@"查看触控板、直接触控与自定义按键手势" action:@selector(openGesturesGuide)],',
+                    1,
+                )
+            settings_vc.write_bytes(s_text.encode("utf-8"))
+
+    # 3. StreamView.h & StreamView.m: zoom query, 3-finger pan, layout callback, guard 3-finger keyboard toggle
+    sv_h = checkout / "Limelight/Input/StreamView.h"
+    if sv_h.is_file():
+        h_text = sv_h.read_text(encoding="utf-8")
+        if "panStreamVideoBy:" not in h_text:
+            h_text = h_text.replace(
+                "- (void)zoomStreamVideoBy:(CGFloat)ratio around:(CGPoint)previousMidpoint to:(CGPoint)midpoint;",
+                """- (void)zoomStreamVideoBy:(CGFloat)ratio around:(CGPoint)previousMidpoint to:(CGPoint)midpoint;
+- (CGFloat)currentStreamTouchpadZoom;
+- (void)panStreamVideoBy:(CGPoint)delta;
+@property (nonatomic, copy, nullable) void (^onStreamViewLayout)(void);""",
+                1,
+            )
+            sv_h.write_bytes(h_text.encode("utf-8"))
+
+    sv_m = checkout / "Limelight/Input/StreamView.m"
+    if sv_m.is_file():
+        m_text = sv_m.read_text(encoding="utf-8")
+        if "panStreamVideoBy:" not in m_text:
+            m_text = m_text.replace(
+                "- (void)layoutSubviews {",
+                """- (CGFloat)currentStreamTouchpadZoom {
+    return MAX(1.0, streamTouchpadZoom);
+}
+
+- (void)panStreamVideoBy:(CGPoint)delta {
+    if ([self isUsingAbsoluteStreamTouch] || streamTouchpadZoom <= 1.01) return;
+    streamTouchpadVideoOffset.x += delta.x;
+    streamTouchpadVideoOffset.y += delta.y;
+    [self setNeedsLayout];
+}
+
+- (void)layoutSubviews {""",
+                1,
+            )
+            m_text = m_text.replace(
+                "    [CATransaction commit];\n}",
+                "    [CATransaction commit];\n    if (self.onStreamViewLayout) self.onStreamViewLayout();\n}",
+                1,
+            )
+            # Prevent 3-finger tap keyboard toggle from misfiring when zoomed (used for 3-finger pan)
+            m_text = m_text.replace(
+                "        if ([[event allTouches] count] == 3) {\n            [self toggleStreamKeyboard];\n        }",
+                "        if ([[event allTouches] count] == 3 && [self currentStreamTouchpadZoom] <= 1.01) {\n            [self toggleStreamKeyboard];\n        }",
+                1,
+            )
+            sv_m.write_bytes(m_text.encode("utf-8"))
+
+    # 4. RelativeTouchHandler.m: 3-finger pan when zoomed without misfiring keyboard toggle
+    rth_m = checkout / "Limelight/Input/RelativeTouchHandler.m"
+    if rth_m.is_file():
+        r_text = rth_m.read_text(encoding="utf-8")
+        if "threeFingerPanning" not in r_text:
+            r_text = r_text.replace(
+                "    BOOL pinchEnded;",
+                "    BOOL pinchEnded;\n    BOOL threeFingerPanning;\n    CGPoint threeFingerCenter;",
+                1,
+            )
+            r_text = r_text.replace(
+                "    peakTouchCount = [[event allTouches] count];",
+                """    peakTouchCount = [[event allTouches] count];
+#if !TARGET_OS_TV
+    if (peakTouchCount == 3 && [(StreamView *)view currentStreamTouchpadZoom] > 1.01) {
+        NSArray<UITouch *> *all = [[event allTouches] allObjects];
+        CGFloat sx = 0, sy = 0;
+        for (UITouch *t in all) {
+            CGPoint pt = [t locationInView:view];
+            sx += pt.x; sy += pt.y;
+        }
+        threeFingerCenter = CGPointMake(sx / 3.0, sy / 3.0);
+        threeFingerPanning = YES;
+        touchMoved = YES;
+        [dragTimer invalidate];
+        dragTimer = nil;
+        return;
+    }
+#endif""",
+                1,
+            )
+            r_text = r_text.replace(
+                "    if ([[event allTouches] count] == 1) {",
+                """#if !TARGET_OS_TV
+    if (threeFingerPanning) {
+        if ([[event allTouches] count] == 3) {
+            NSArray<UITouch *> *all = [[event allTouches] allObjects];
+            CGFloat sx = 0, sy = 0;
+            for (UITouch *t in all) {
+                CGPoint pt = [t locationInView:view];
+                sx += pt.x; sy += pt.y;
+            }
+            CGPoint nextCenter = CGPointMake(sx / 3.0, sy / 3.0);
+            [(StreamView *)view panStreamVideoBy:CGPointMake(nextCenter.x - threeFingerCenter.x, nextCenter.y - threeFingerCenter.y)];
+            threeFingerCenter = nextCenter;
+        }
+        return;
+    }
+#endif
+    if ([[event allTouches] count] == 1) {""",
+                1,
+            )
+            r_text = r_text.replace(
+                "    twoFingerGesture = PLTouchpadGesturePending;",
+                "    twoFingerGesture = PLTouchpadGesturePending;\n    threeFingerPanning = NO;",
+                1,
+            )
+            r_text = r_text.replace(
+                "    if (suppressPinchedTouches) {",
+                """    if (threeFingerPanning) {
+        NSUInteger rem = 0;
+        for (UITouch *touch in event.allTouches) {
+            if (touch.phase != UITouchPhaseEnded && touch.phase != UITouchPhaseCancelled) rem++;
+        }
+        if (!rem) threeFingerPanning = NO;
+        return;
+    }
+    if (suppressPinchedTouches) {""",
+                1,
+            )
+            rth_m.write_bytes(r_text.encode("utf-8"))
+
+    # 5. AbsoluteTouchHandler.m: 2-finger scroll when unzoomed (zoomScale <= 1.01)
+    ath_m = checkout / "Limelight/Input/AbsoluteTouchHandler.m"
+    if ath_m.is_file():
+        a_text = ath_m.read_text(encoding="utf-8")
+        if "twoFingerScrolling" not in a_text:
+            a_text = a_text.replace(
+                "    UITouch* lastTouchDown;",
+                "    UITouch* lastTouchDown;\n    BOOL twoFingerScrolling;\n    CGPoint twoFingerScrollLocation;",
+                1,
+            )
+            a_text = a_text.replace(
+                "    // Ignore touch down events with more than one finger\n    if ([[event allTouches] count] > 1) {\n        [self cancelStreamTouch];\n        return;\n    }",
+                """    // Support 2-finger scroll in direct-touch mode when unzoomed (zoomScale <= 1.01)
+    if ([[event allTouches] count] == 2 && [(StreamView *)view currentStreamTouchpadZoom] <= 1.01) {
+        [self cancelStreamTouch];
+        NSArray<UITouch *> *all = [[event allTouches] allObjects];
+        CGPoint p0 = [all[0] locationInView:view];
+        CGPoint p1 = [all[1] locationInView:view];
+        twoFingerScrollLocation = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+        twoFingerScrolling = YES;
+        return;
+    }
+    if ([[event allTouches] count] > 1) {
+        [self cancelStreamTouch];
+        return;
+    }""",
+                1,
+            )
+            a_text = a_text.replace(
+                "    // Ignore touch move events with more than one finger\n    if ([[event allTouches] count] > 1) {\n        [self cancelStreamTouch];\n        return;\n    }",
+                """    if (twoFingerScrolling && [[event allTouches] count] == 2) {
+        NSArray<UITouch *> *all = [[event allTouches] allObjects];
+        CGPoint p0 = [all[0] locationInView:view];
+        CGPoint p1 = [all[1] locationInView:view];
+        CGPoint avg = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+        if (avg.y != twoFingerScrollLocation.y) {
+            LiSendHighResScrollEvent((short)((avg.y - twoFingerScrollLocation.y) * 10.0));
+        }
+        twoFingerScrollLocation = avg;
+        return;
+    }
+    if ([[event allTouches] count] > 1) {
+        [self cancelStreamTouch];
+        return;
+    }""",
+                1,
+            )
+            a_text = a_text.replace(
+                "- (void)cancelStreamTouch {",
+                "- (void)cancelStreamTouch {\n    twoFingerScrolling = NO;",
+                1,
+            )
+            ath_m.write_bytes(a_text.encode("utf-8"))
+
+    # 6. StreamFrameViewController.m: Shortcut bar, Custom buttons, Gamepad layout,
+    #    Floating auto-dim/hide/orientation, Stream Menu tabs & File Transfer.
+    stream_vc = checkout / "Limelight/ViewControllers/StreamFrameViewController.m"
+    if not stream_vc.is_file():
+        return
+    vc_text = stream_vc.read_text(encoding="utf-8")
+    if "PLShortcutBar.h" in vc_text:
+        return
+
+    vc_text = (
+        '#import "../PLShortcutBar.h"\n'
+        '#import "../PLCustomButtons.h"\n'
+        '#import "../PLGamepadLayout.h"\n'
+        '#import "../PLGesturesGuide.h"\n'
+        '#import "../PLFileTransfer.h"\n'
+        + vc_text
+    )
+
+    vc_text = vc_text.replace(
+        "    PLVirtualWasdView *_virtualWasdView;",
+        """    PLVirtualWasdView *_virtualWasdView;
+    PLShortcutBarView *_shortcutBarView;
+    PLCustomButtonsOverlayView *_customButtonsView;
+    PLGamepadLayoutOverlayView *_gamepadLayoutOverlay;
+    NSTimer *_floatingDimTimer;
+    BOOL _floatingAutoDim;
+    BOOL _hideLeftHandle;
+    BOOL _hideRightDock;
+    NSInteger _orientationPreference;""",
+        1,
+    )
+
+    vc_text = vc_text.replace(
+        '    [_rightDockView setAction:@"virtual_wasd" active:_virtualWasdView.config.visible];',
+        """    [_rightDockView setAction:@"virtual_wasd" active:_virtualWasdView.config.visible];
+
+    NSUserDefaults *plDefaults = NSUserDefaults.standardUserDefaults;
+    _floatingAutoDim = [plDefaults objectForKey:@"PiuLink.FloatingAutoDim"] == nil ? YES : [plDefaults boolForKey:@"PiuLink.FloatingAutoDim"];
+    _hideLeftHandle = [plDefaults boolForKey:@"PiuLink.HideLeftHandle"];
+    _hideRightDock = [plDefaults boolForKey:@"PiuLink.HideRightDock"];
+    _orientationPreference = [plDefaults integerForKey:@"PiuLink.StreamOrientation"];
+
+    _gamepadLayoutOverlay = [[PLGamepadLayoutOverlayView alloc] initWithFrame:self.view.bounds];
+    _gamepadLayoutOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _gamepadLayoutOverlay.targetStreamView = _streamView;
+    _gamepadLayoutOverlay.hidden = YES;
+    [self.view insertSubview:_gamepadLayoutOverlay belowSubview:_streamMenuHandle];
+
+    _customButtonsView = [[PLCustomButtonsOverlayView alloc] initWithFrame:self.view.bounds];
+    _customButtonsView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _customButtonsView.presenter = self;
+    _customButtonsView.hidden = YES;
+    _customButtonsView.onKeyEvent = ^(short vkCode, char mods, BOOL pressed) {
+        PLSendKeyboardEvent((short)(0x8000 | (vkCode & 0xFF)), pressed ? KEY_ACTION_DOWN : KEY_ACTION_UP, mods);
+    };
+    __weak typeof(self) weakCbSelf = self;
+    _customButtonsView.onChordTap = ^(short vkCode, char mods) {
+        [weakCbSelf sendRightDockChordWithKeyCode:vkCode modifiers:mods];
+    };
+    [self.view insertSubview:_customButtonsView belowSubview:_streamMenuHandle];
+
+    _shortcutBarView = [[PLShortcutBarView alloc] initWithFrame:self.view.bounds];
+    _shortcutBarView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _shortcutBarView.presenter = self;
+    _shortcutBarView.hidden = YES;
+    __weak typeof(self) weakSbSelf = self;
+    _shortcutBarView.onSendChord = ^(short vkCode, char mods) {
+        [weakSbSelf sendRightDockChordWithKeyCode:vkCode modifiers:mods];
+    };
+    _shortcutBarView.onLayoutChanged = ^{
+        typeof(self) strongSb = weakSbSelf;
+        if (!strongSb) return;
+        strongSb->_gamepadLayoutOverlay.bottomReservedHeight = strongSb->_shortcutBarView.occupiedBottomHeight;
+    };
+    [self.view insertSubview:_shortcutBarView belowSubview:_streamMenuHandle];
+
+    __weak typeof(self) weakLayoutSelf = self;
+    _streamView.onStreamViewLayout = ^{
+        typeof(self) strongL = weakLayoutSelf;
+        if (!strongL) return;
+        strongL->_gamepadLayoutOverlay.bottomReservedHeight = strongL->_shortcutBarView.occupiedBottomHeight;
+        [strongL->_gamepadLayoutOverlay reapplyLayout];
+    };""",
+        1,
+    )
+
+    # Sync visibility & idle auto-dim
+    vc_text = vc_text.replace(
+        "    [_virtualWasdView releaseAllKeys];\n    _virtualWasdView.hidden = YES;",
+        """    [_virtualWasdView releaseAllKeys];
+    _virtualWasdView.hidden = YES;
+    [_customButtonsView releaseAllKeys];
+    _customButtonsView.hidden = YES;
+    [_shortcutBarView releaseStickyModifiers];
+    _shortcutBarView.hidden = YES;
+    _gamepadLayoutOverlay.hidden = YES;""",
+    )
+    vc_text = vc_text.replace(
+        "    _virtualWasdView.hidden = !_streamMenuReady || (!_virtualWasdView.config.visible && !_virtualWasdView.editing);",
+        """    _virtualWasdView.hidden = !_streamMenuReady || (!_virtualWasdView.config.visible && !_virtualWasdView.editing);
+    _customButtonsView.hidden = !_streamMenuReady;
+    _shortcutBarView.hidden = !_streamMenuReady;
+    _gamepadLayoutOverlay.hidden = !_streamMenuReady;
+    [self applyFloatingHandleVisibilityAndDim];""",
+    )
+    vc_text = vc_text.replace(
+        "        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);",
+        """        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);
+        strongSelf->_customButtonsView.hidden = NO;
+        strongSelf->_shortcutBarView.hidden = NO;
+        strongSelf->_gamepadLayoutOverlay.hidden = NO;
+        strongSelf->_gamepadLayoutOverlay.bottomReservedHeight = strongSelf->_shortcutBarView.occupiedBottomHeight;
+        [strongSelf->_gamepadLayoutOverlay reapplyLayout];
+        [strongSelf applyFloatingHandleVisibilityAndDim];""",
+    )
+    vc_text = vc_text.replace(
+        "[_virtualWasdView releaseAllKeys];",
+        "[_virtualWasdView releaseAllKeys]; [_customButtonsView releaseAllKeys]; [_shortcutBarView releaseStickyModifiers];",
+    )
+
+    # Inject Stream Menu「画面」(case 0) toggles: auto-dim, hide handles, orientation switcher
+    vc_text = vc_text.replace(
+        '            [self addStreamMenuToggle:PLClientText(@"Privacy screen (hide host)", @"隐私屏（隐藏被控端）")\n                           identifier:@"piulink.stream.host-screen-off" value:_hostScreenOff action:@selector(changeHostScreenOff:)];',
+        """            [self addStreamMenuToggle:PLClientText(@"Privacy screen (hide host)", @"隐私屏（隐藏被控端）")
+                           identifier:@"piulink.stream.host-screen-off" value:_hostScreenOff action:@selector(changeHostScreenOff:)];
+            [self addStreamMenuToggle:@"悬浮按钮闲置半透明"
+                           identifier:@"piulink.stream.floating-auto-dim" value:_floatingAutoDim action:@selector(changeFloatingAutoDim:)];
+            [self addStreamMenuToggle:@"隐藏左侧悬浮球"
+                           identifier:@"piulink.stream.hide-left-handle" value:_hideLeftHandle action:@selector(changeHideLeftHandle:)];
+            [self addStreamMenuToggle:@"隐藏右侧键盘悬浮条"
+                           identifier:@"piulink.stream.hide-right-dock" value:_hideRightDock action:@selector(changeHideRightDock:)];
+            [_streamMenuContent addArrangedSubview:[self streamMenuLabel:@"屏幕方向"]];
+            UISegmentedControl *orient = [self streamMenuChoices:@[@"自动旋转", @"横屏", @"竖屏"]
+                selection:_orientationPreference identifier:@"piulink.stream.orientation"
+                action:@selector(changeStreamOrientation:)];
+            [_streamMenuContent addArrangedSubview:orient];""",
+        1,
+    )
+
+    # Inject Stream Menu「输入」(case 1) buttons: custom screen buttons, edit/reset gamepad, gestures guide
+    vc_text = vc_text.replace(
+        '            UIButton *keyboard = [self streamMenuButton:PLClientText(@"System keyboard", @"系统键盘") symbol:@"keyboard"\n                                                action:@selector(showKeyboardFromStreamMenu)];',
+        """            UIButton *customBtns = [self streamMenuButton:@"自定义屏幕按键（添加 / 编辑）" symbol:@"square.grid.2x2"
+                                                action:@selector(openCustomButtonsEditorFromMenu)];
+            customBtns.accessibilityIdentifier = @"piulink.stream.custom-buttons";
+            [leftCol addArrangedSubview:customBtns];
+            UIButton *editGp = [self streamMenuButton:@"编辑手柄位置" symbol:@"gamecontroller"
+                                                action:@selector(editGamepadLayoutFromMenu)];
+            editGp.accessibilityIdentifier = @"piulink.stream.edit-gamepad";
+            [leftCol addArrangedSubview:editGp];
+            UIButton *resetGp = [self streamMenuButton:@"重置手柄位置" symbol:@"arrow.counterclockwise"
+                                                action:@selector(resetGamepadLayoutFromMenu)];
+            resetGp.accessibilityIdentifier = @"piulink.stream.reset-gamepad";
+            [leftCol addArrangedSubview:resetGp];
+            UIButton *gestures = [self streamMenuButton:@"触控手势说明" symbol:@"hand.draw"
+                                                action:@selector(openGesturesGuideFromMenu)];
+            gestures.accessibilityIdentifier = @"piulink.stream.gestures-guide";
+            [leftCol addArrangedSubview:gestures];
+            UIButton *keyboard = [self streamMenuButton:PLClientText(@"System keyboard", @"系统键盘") symbol:@"keyboard"
+                                                action:@selector(showKeyboardFromStreamMenu)];""",
+        1,
+    )
+
+    # Inject Stream Menu「会话」(case 3) button: bidirectional file transfer without disconnecting
+    vc_text = vc_text.replace(
+        '        case 3: {\n            NSString *name = self.streamConfig.appName;',
+        """        case 3: {
+            UIButton *transferBtn = [self streamMenuButton:@"文件传输（上传 / 从电脑下载）" symbol:@"arrow.up.arrow.down.circle"
+                                                   action:@selector(openFileTransferFromStreamMenu)];
+            transferBtn.accessibilityIdentifier = @"piulink.stream.file-transfer";
+            [_streamMenuContent addArrangedSubview:transferBtn];
+            NSString *name = self.streamConfig.appName;""",
+        1,
+    )
+
+    parity_methods = """- (void)applyFloatingHandleVisibilityAndDim {
+    if (!_streamMenuReady || _streamMenuOpen) return;
+    _streamMenuHandle.hidden = _hideLeftHandle;
+    _rightDockView.hidden = _hideRightDock;
+    [self wakeFloatingHandles];
+}
+
+- (void)wakeFloatingHandles {
+    [_floatingDimTimer invalidate];
+    _floatingDimTimer = nil;
+    [UIView animateWithDuration:0.18 animations:^{
+        self->_streamMenuHandle.alpha = 1.0;
+        self->_rightDockView.alpha = 1.0;
+    }];
+    if (_floatingAutoDim && _streamMenuReady && !_streamMenuOpen) {
+        __weak typeof(self) weakSelf = self;
+        _floatingDimTimer = [NSTimer scheduledTimerWithTimeInterval:4.0 repeats:NO block:^(__unused NSTimer *t) {
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf->_floatingAutoDim || strongSelf->_streamMenuOpen) return;
+            [UIView animateWithDuration:0.35 animations:^{
+                strongSelf->_streamMenuHandle.alpha = 0.35;
+                strongSelf->_rightDockView.alpha = 0.35;
+            }];
+        }];
+    }
+}
+
+- (void)changeFloatingAutoDim:(UISwitch *)sender {
+    _floatingAutoDim = sender.isOn;
+    [NSUserDefaults.standardUserDefaults setBool:_floatingAutoDim forKey:@"PiuLink.FloatingAutoDim"];
+    [self wakeFloatingHandles];
+}
+
+- (void)changeHideLeftHandle:(UISwitch *)sender {
+    _hideLeftHandle = sender.isOn;
+    [NSUserDefaults.standardUserDefaults setBool:_hideLeftHandle forKey:@"PiuLink.HideLeftHandle"];
+    if (!_streamMenuOpen && _streamMenuReady) _streamMenuHandle.hidden = _hideLeftHandle;
+}
+
+- (void)changeHideRightDock:(UISwitch *)sender {
+    _hideRightDock = sender.isOn;
+    [NSUserDefaults.standardUserDefaults setBool:_hideRightDock forKey:@"PiuLink.HideRightDock"];
+    if (!_streamMenuOpen && _streamMenuReady) _rightDockView.hidden = _hideRightDock;
+}
+
+- (void)changeStreamOrientation:(UISegmentedControl *)control {
+    _orientationPreference = control.selectedSegmentIndex;
+    [NSUserDefaults.standardUserDefaults setInteger:_orientationPreference forKey:@"PiuLink.StreamOrientation"];
+    if (@available(iOS 16.0, *)) {
+        [self setNeedsUpdateOfSupportedInterfaceOrientations];
+        UIInterfaceOrientationMask mask = [self plPreferredOrientationMask];
+        UIWindowScene *scene = self.view.window.windowScene;
+        if (scene) {
+            UIWindowSceneGeometryPreferencesIOS *prefs = [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:mask];
+            [scene requestGeometryUpdateWithPreferences:prefs errorHandler:^(__unused NSError *err) {}];
+        }
+    }
+}
+
+- (UIInterfaceOrientationMask)plPreferredOrientationMask {
+    if (_orientationPreference == 1) return UIInterfaceOrientationMaskLandscape;
+    if (_orientationPreference == 2) return UIInterfaceOrientationMaskPortrait;
+    return UIInterfaceOrientationMaskAll;
+}
+
+- (void)openCustomButtonsEditorFromMenu {
+    [self closeStreamMenu];
+    _customButtonsView.hidden = NO;
+    [_customButtonsView setEditing:YES animated:YES];
+}
+
+- (void)editGamepadLayoutFromMenu {
+    [self closeStreamMenu];
+    _gamepadLayoutOverlay.hidden = NO;
+    [_gamepadLayoutOverlay setEditing:YES animated:YES];
+}
+
+- (void)resetGamepadLayoutFromMenu {
+    [_gamepadLayoutOverlay resetCurrentOrientationLayout];
+}
+
+- (void)openGesturesGuideFromMenu {
+    [PLGesturesGuideViewController presentFrom:self];
+}
+
+- (void)openFileTransferFromStreamMenu {
+    TemporaryHost *host = self.streamConfig.host;
+    if (!host) return;
+    [PLFileTransferViewController presentFrom:self host:host source:_streamMenuPanel tunnelPort:^uint16_t(NSString *uuid) {
+        return [PiuLinkInvite fileTransferPortForHost:uuid];
+    }];
+}
+
+"""
+    vc_text = vc_text.replace("- (void)openStreamMenu {", parity_methods + "- (void)openStreamMenu {", 1)
+    vc_text = vc_text.replace(
+        "- (UIInterfaceOrientationMask)supportedInterfaceOrientations {\n",
+        "- (UIInterfaceOrientationMask)supportedInterfaceOrientations {\n    if (_orientationPreference == 1) return UIInterfaceOrientationMaskLandscape;\n    if (_orientationPreference == 2) return UIInterfaceOrientationMaskPortrait;\n",
+        1,
+    )
+    stream_vc.write_bytes(vc_text.encode("utf-8"))
 
 
 if __name__ == "__main__":

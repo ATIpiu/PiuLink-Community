@@ -170,6 +170,7 @@ export async function saveRightDockItems(items: RightDockItem[]): Promise<void> 
 export struct RightQuickDock {
   @Prop items: RightDockItem[] = defaultRightDockItems();
   @Prop activeActions: string[] = [];
+  @Prop dockOpacity: number = 1.0;
   onAction: (item: RightDockItem) => void = () => {};
   onEdit: () => void = () => {};
 
@@ -212,6 +213,8 @@ export struct RightQuickDock {
     .backdropBlur(24)
     .border({ width: 1, color: '#2C374B' })
     .shadow({ radius: 12, color: '#55050913', offsetY: 2 })
+    .opacity(this.dockOpacity)
+    .animation({ duration: 250, curve: Curve.EaseInOut })
     .position({ right: 6, top: '50%' })
     .translate({ y: '-50%' })
   }

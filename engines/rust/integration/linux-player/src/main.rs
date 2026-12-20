@@ -8,7 +8,10 @@ use piulink_linux_player::{
     config::{parse_cli_args, CliAction, PlayerConfig},
     ffmpeg::{probe_ffmpeg, DecodedFrame},
     ipc::{IpcBridge, IpcCommand, TelemetryMessage},
-    keymap::PlayerHotkey,
+    keymap::{
+        encode_moonlight_key, PlayerHotkey, KEY_ACTION_DOWN, KEY_ACTION_UP, KEY_PREFIX,
+        MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_META, MODIFIER_SHIFT,
+    },
     x11::{probe_x11, WindowEvent, X11Window},
     yuv::{draw_stats_banner, scale_bgrx_nearest},
 };
@@ -148,6 +151,51 @@ fn build_start_params(cfg: &PlayerConfig) -> StartParams {
     }
 }
 
+fn send_key_chord(vk: u16, modifiers: u8) {
+    let mut mod_keys: Vec<(u8, u8)> = Vec::new();
+    if modifiers & MODIFIER_CTRL != 0 {
+        mod_keys.push((0xA2, MODIFIER_CTRL)); // VK_LCONTROL
+    }
+    if modifiers & MODIFIER_ALT != 0 {
+        mod_keys.push((0xA4, MODIFIER_ALT)); // VK_LMENU
+    }
+    if modifiers & MODIFIER_SHIFT != 0 {
+        mod_keys.push((0xA0, MODIFIER_SHIFT)); // VK_LSHIFT
+    }
+    if modifiers & MODIFIER_META != 0 {
+        mod_keys.push((0x5B, MODIFIER_META)); // VK_LWIN
+    }
+
+    let mut active_mods = 0u8;
+    for &(mod_vk, bit) in &mod_keys {
+        active_mods |= bit;
+        session::send_keyboard_input(
+            encode_moonlight_key(mod_vk),
+            KEY_ACTION_DOWN,
+            active_mods as i8,
+            0,
+        );
+    }
+
+    let key_code = if vk < KEY_PREFIX {
+        (KEY_PREFIX | (vk & 0x00FF)) as i16
+    } else {
+        vk as i16
+    };
+    session::send_keyboard_input(key_code, KEY_ACTION_DOWN, modifiers as i8, 0);
+    session::send_keyboard_input(key_code, KEY_ACTION_UP, modifiers as i8, 0);
+
+    for &(mod_vk, bit) in mod_keys.iter().rev() {
+        active_mods &= !bit;
+        session::send_keyboard_input(
+            encode_moonlight_key(mod_vk),
+            KEY_ACTION_UP,
+            active_mods as i8,
+            0,
+        );
+    }
+}
+
 fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut ipc = cfg
         .ipc_socket
@@ -228,6 +276,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let started = Instant::now();
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
     let mut show_stats = cfg.show_performance_overlay;
+    let mut view_only = false;
     let mut scaled_buf: Vec<u8> = Vec::new();
     let mut last_fps_tick = Instant::now();
     let mut last_fps_frames = 0u64;
@@ -259,6 +308,32 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         let _ = session::send_piulink_control(1, kbps);
                     }
                     IpcCommand::SetDisplay(_idx) => {}
+                    IpcCommand::SetPrivacyScreen { enabled } => {
+                        let _ = session::send_piulink_control(6, if enabled { 1 } else { 0 });
+                    }
+                    IpcCommand::SetLockOnDisconnect { enabled } => {
+                        let _ = session::send_piulink_control(7, if enabled { 1 } else { 0 });
+                    }
+                    IpcCommand::SendKeyChord { vk, modifiers } => {
+                        send_key_chord(vk, modifiers);
+                    }
+                    IpcCommand::SendCtrlAltDel => {
+                        send_key_chord(0x2E, MODIFIER_CTRL | MODIFIER_ALT);
+                    }
+                    IpcCommand::ToggleMute => {
+                        let _ = bridge.toggle_mute();
+                    }
+                    IpcCommand::ToggleViewOnly => {
+                        view_only = !view_only;
+                    }
+                    IpcCommand::ToggleStats => {
+                        show_stats = !show_stats;
+                    }
+                    IpcCommand::ToggleFullscreen => {
+                        if let Some(ref mut win) = window {
+                            win.toggle_fullscreen();
+                        }
+                    }
                     IpcCommand::Stop => stop_requested = true,
                 }
             }
@@ -308,22 +383,34 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         action,
                         modifiers,
                     } => {
-                        session::send_keyboard_input(vk_moonlight, action, modifiers as i8, 0);
+                        if !view_only {
+                            session::send_keyboard_input(vk_moonlight, action, modifiers as i8, 0);
+                        }
                     }
                     WindowEvent::MouseButton { button, action } => {
-                        session::send_mouse_button(action, button);
+                        if !view_only {
+                            session::send_mouse_button(action, button);
+                        }
                     }
                     WindowEvent::MouseAbsolute { x, y, ref_w, ref_h } => {
-                        session::send_mouse_position(x, y, ref_w, ref_h);
+                        if !view_only {
+                            session::send_mouse_position(x, y, ref_w, ref_h);
+                        }
                     }
                     WindowEvent::MouseRelative { dx, dy } => {
-                        session::send_mouse_move(dx, dy);
+                        if !view_only {
+                            session::send_mouse_move(dx, dy);
+                        }
                     }
                     WindowEvent::ScrollVertical(delta) => {
-                        session::send_high_res_scroll(delta);
+                        if !view_only {
+                            session::send_high_res_scroll(delta);
+                        }
                     }
                     WindowEvent::ScrollHorizontal(delta) => {
-                        session::send_high_res_hscroll(delta);
+                        if !view_only {
+                            session::send_high_res_hscroll(delta);
+                        }
                     }
                 }
             }

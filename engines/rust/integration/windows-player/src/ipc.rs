@@ -111,6 +111,10 @@ impl Bridge {
         self.send(serde_json::json!({ "protocolVersion": 1, "microphoneRequested": enabled, "microphonePort": port }))
     }
 
+    pub fn request_open_file_transfer(&mut self) -> io::Result<()> {
+        self.send(serde_json::json!({ "protocolVersion": 1, "openFileTransfer": true }))
+    }
+
     pub fn poll(
         &mut self,
         fps: f64,

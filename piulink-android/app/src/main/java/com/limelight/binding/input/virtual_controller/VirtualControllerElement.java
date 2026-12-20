@@ -67,16 +67,56 @@ public abstract class VirtualControllerElement extends View {
         this.elementId = elementId;
     }
 
+    private int resolveParentWidth() {
+        if (getParent() instanceof View) {
+            int w = ((View) getParent()).getWidth();
+            if (w > 0) return w;
+        }
+        return virtualController != null ? virtualController.getContainerWidth() : getResources().getDisplayMetrics().widthPixels;
+    }
+
+    private int resolveParentHeight() {
+        if (getParent() instanceof View) {
+            int h = ((View) getParent()).getHeight();
+            if (h > 0) return h;
+        }
+        return virtualController != null ? virtualController.getContainerHeight() : getResources().getDisplayMetrics().heightPixels;
+    }
+
+    private void clampLayoutParams(FrameLayout.LayoutParams layoutParams) {
+        int parentWidth = resolveParentWidth();
+        int parentHeight = resolveParentHeight();
+        if (parentWidth > 20 && layoutParams.width > parentWidth) {
+            layoutParams.width = parentWidth;
+        }
+        if (parentHeight > 20 && layoutParams.height > parentHeight) {
+            layoutParams.height = parentHeight;
+        }
+        if (layoutParams.width < 20) {
+            layoutParams.width = 20;
+        }
+        if (layoutParams.height < 20) {
+            layoutParams.height = 20;
+        }
+        int elemWidth = layoutParams.width > 0 ? layoutParams.width : getWidth();
+        int elemHeight = layoutParams.height > 0 ? layoutParams.height : getHeight();
+        int maxLeft = Math.max(0, parentWidth - elemWidth);
+        int maxTop = Math.max(0, parentHeight - elemHeight);
+        layoutParams.leftMargin = Math.max(0, Math.min(layoutParams.leftMargin, maxLeft));
+        layoutParams.topMargin = Math.max(0, Math.min(layoutParams.topMargin, maxTop));
+        layoutParams.rightMargin = 0;
+        layoutParams.bottomMargin = 0;
+    }
+
     protected void moveElement(int pressed_x, int pressed_y, int x, int y) {
         int newPos_x = (int) getX() + x - pressed_x;
         int newPos_y = (int) getY() + y - pressed_y;
 
         FrameLayout.LayoutParams layoutParams = (FrameLayout.LayoutParams) getLayoutParams();
 
-        layoutParams.leftMargin = newPos_x > 0 ? newPos_x : 0;
-        layoutParams.topMargin = newPos_y > 0 ? newPos_y : 0;
-        layoutParams.rightMargin = 0;
-        layoutParams.bottomMargin = 0;
+        layoutParams.leftMargin = newPos_x;
+        layoutParams.topMargin = newPos_y;
+        clampLayoutParams(layoutParams);
 
         requestLayout();
     }
@@ -89,6 +129,7 @@ public abstract class VirtualControllerElement extends View {
 
         layoutParams.height = newHeight > 20 ? newHeight : 20;
         layoutParams.width = newWidth > 20 ? newWidth : 20;
+        clampLayoutParams(layoutParams);
 
         requestLayout();
     }
@@ -281,6 +322,7 @@ public abstract class VirtualControllerElement extends View {
         layoutParams.topMargin = configuration.getInt("TOP");
         layoutParams.width = configuration.getInt("WIDTH");
         layoutParams.height = configuration.getInt("HEIGHT");
+        clampLayoutParams(layoutParams);
 
         requestLayout();
     }

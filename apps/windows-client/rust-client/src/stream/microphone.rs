@@ -78,11 +78,17 @@ fn share(
     if stopped() {
         return Ok(());
     }
+    let effective_session_id = if lease.id.is_empty() {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        lease.id.clone()
+    };
+    let use_companion = lease.port != 0;
     if !requested_backend.is_empty() {
-        if foundation.is_some() || !matches!(requested_backend, "usbip" | "wasapi") {
+        if (!use_companion && foundation.is_some()) || !matches!(requested_backend, "usbip" | "wasapi") {
             return Err(Failure::UnsupportedBackend);
         }
-        let request = serde_json::json!({"sessionId": lease.id, "action":"virtualMicrophoneUse", "capabilitiesOnly":true});
+        let request = serde_json::json!({"sessionId": effective_session_id, "action":"virtualMicrophoneUse", "capabilitiesOnly":true});
         let reply = super::display::post(lease, "/v1/displays/input-status", &request, 1024,
             Instant::now() + Duration::from_secs(4), Some(cancel)).map_err(|_| Failure::SecureConnection)?;
         if reply.status != 200 { return Err(Failure::UnsupportedBackend); }
@@ -91,13 +97,20 @@ fn share(
             return Err(Failure::UnsupportedBackend);
         }
     }
-    let mut transport: Box<dyn Transport + '_> = match foundation {
-        Some((session, port)) => {
-            let mut peer = lease.host.peer_addr();
-            peer.set_port(port);
-            Box::new(foundation::Sender::open(session, peer)?)
-        }
-        None => Box::new(wire::Transport::open(lease.host, lease.port, &lease.id, requested_backend, cancel)?),
+    let mut transport: Box<dyn Transport + '_> = if use_companion {
+        Box::new(wire::Transport::open(
+            lease.host,
+            lease.port,
+            &effective_session_id,
+            requested_backend,
+            cancel,
+        )?)
+    } else if let Some((session, port)) = foundation {
+        let mut peer = lease.host.peer_addr();
+        peer.set_port(port);
+        Box::new(foundation::Sender::open(session, peer)?)
+    } else {
+        return Err(Failure::InactiveSession);
     };
     if stopped() {
         return Ok(());

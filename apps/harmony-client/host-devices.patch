@@ -74,7 +74,7 @@ index 0312c2c..5affb6a 100644
    @State enableSpatializer: boolean = false;
    @State controlOnly: boolean = false;
    @State enableMic: boolean = false;
-+  @State private usbMicrophone: boolean = false;
++  @State private usbMicrophone: boolean = true;
 +  @State private nativeDualSense: boolean = false;
    @State micBitrate: number = 64;
    @State audioCompatMode: boolean = false;
@@ -83,7 +83,7 @@ index 0312c2c..5affb6a 100644
        this.enableLocalAudio = await this.loadBoolean(SettingsKeys.ENABLE_LOCAL_AUDIO, false);
        this.enableSpatializer = await this.loadBoolean(SettingsKeys.ENABLE_SPATIALIZER, false);
        this.controlOnly = await this.loadBoolean(SettingsKeys.CONTROL_ONLY, false);
-+      this.usbMicrophone = await this.loadBoolean('piulink.usbMicrophone', false);
++      this.usbMicrophone = await this.loadBoolean('piulink.usbMicrophone', true);
 +      this.nativeDualSense = await this.loadBoolean('piulink.nativeDualSense', false);
        this.enableMic = await this.loadBoolean(SettingsKeys.ENABLE_MIC, false);
        this.micBitrate = await PreferencesUtil.get<number>(SettingsKeys.MIC_BITRATE, 64);
@@ -93,8 +93,8 @@ index 0312c2c..5affb6a 100644
                },
                {
 -                title: '启用麦克风',
-+                title: 'Windows USB/IP 麦克风',
-+                subtitle: '连接后在串流菜单中手动开启，需要主机驱动和录音权限',
++                title: '主机虚拟麦克风（WASAPI / USB/IP）',
++                subtitle: '连接后在串流菜单中手动开启，自动适配 WASAPI 或 USB/IP 后端',
 +                type: 'toggle',
 +                value: this.usbMicrophone,
 +                action: () => {
@@ -228,7 +228,7 @@ index 023e937..256ca88 100644
    private async accessLaunchParameter(): Promise<string> {
 +    this.microphoneLease = null;
 +    this.preparedRequestId = '';
-+    this.usbMicSelected = await PreferencesUtil.get<boolean>('piulink.usbMicrophone', false);
++    this.usbMicSelected = await PreferencesUtil.get<boolean>('piulink.usbMicrophone', true);
 +    const ds5 = await PreferencesUtil.get<boolean>('piulink.nativeDualSense', false);
      const info = await this.getServerInfo();
 -    if (!info.requiresDeviceAccess && !await DeviceAccess.enabled(info.uniqueId)) return '';
@@ -336,7 +336,7 @@ index 7eb9360..3be936e 100644
 +    if (this.nvHttp?.usbMicSelected) {
 +      if (this.usbMic && !this.usbMic.closed) { this.usbMic.stop(); return false; }
 +      const lease = this.nvHttp.microphoneLease;
-+      if (!this.isRunning || !lease) throw new Error('当前串流没有可用于 Windows USB/IP 麦克风的配对租约。');
++      if (!this.isRunning || !lease) throw new Error('当前串流没有可用于主机虚拟麦克风的配对租约。');
 +      const share = new UsbCompanionMicrophone();
 +      this.usbMic = share;
 +      return await share.start(lease, () => this.microphonePermission());
@@ -350,7 +350,7 @@ index 7eb9360..3be936e 100644
 +    return this.nvHttp?.usbMicSelected ? this.usbMic?.active === true : this.microphoneStream?.isRunning() ?? false;
    }
  
-+  microphoneDetail(): string { return this.nvHttp?.usbMicSelected ? this.usbMic?.status || 'USB/IP 麦克风未开启' : ''; }
++  microphoneDetail(): string { return this.nvHttp?.usbMicSelected ? this.usbMic?.status || '虚拟麦克风未开启' : ''; }
 +
    isMicrophoneEnabled(): boolean {
 +    if (this.nvHttp?.usbMicSelected) return true;

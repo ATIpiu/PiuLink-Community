@@ -20,12 +20,26 @@ pub struct ControlMessage {
     pub command: String,
     #[serde(default)]
     pub value: i32,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub vk: Option<u16>,
+    #[serde(default)]
+    pub modifiers: Option<u8>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IpcCommand {
     SetBitrateKbps(i32),
     SetDisplay(i32),
+    SetPrivacyScreen { enabled: bool },
+    SetLockOnDisconnect { enabled: bool },
+    SendKeyChord { vk: u16, modifiers: u8 },
+    SendCtrlAltDel,
+    ToggleMute,
+    ToggleViewOnly,
+    ToggleStats,
+    ToggleFullscreen,
     Stop,
 }
 
@@ -39,6 +53,29 @@ pub fn parse_control_line(line: &[u8]) -> Option<IpcCommand> {
     match msg.command.as_str() {
         "setBitrateKbps" if msg.value >= 500 => Some(IpcCommand::SetBitrateKbps(msg.value)),
         "setDisplay" => Some(IpcCommand::SetDisplay(msg.value)),
+        "setPrivacyScreen" => Some(IpcCommand::SetPrivacyScreen {
+            enabled: msg.enabled.unwrap_or(msg.value != 0),
+        }),
+        "setLockOnDisconnect" => Some(IpcCommand::SetLockOnDisconnect {
+            enabled: msg.enabled.unwrap_or(msg.value != 0),
+        }),
+        "sendKeyChord" => {
+            let vk = msg
+                .vk
+                .or_else(|| (msg.value > 0 && msg.value <= 0xFFFF).then_some(msg.value as u16))?;
+            if vk == 0 {
+                return None;
+            }
+            Some(IpcCommand::SendKeyChord {
+                vk,
+                modifiers: msg.modifiers.unwrap_or(0),
+            })
+        }
+        "sendCtrlAltDel" => Some(IpcCommand::SendCtrlAltDel),
+        "toggleMute" => Some(IpcCommand::ToggleMute),
+        "toggleViewOnly" => Some(IpcCommand::ToggleViewOnly),
+        "toggleStats" => Some(IpcCommand::ToggleStats),
+        "toggleFullscreen" => Some(IpcCommand::ToggleFullscreen),
         "stop" => Some(IpcCommand::Stop),
         _ => None,
     }
@@ -143,6 +180,38 @@ mod tests {
         assert_eq!(
             parse_control_line(br#"{"protocolVersion":2,"command":"stop"}"#),
             None
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"setPrivacyScreen","enabled":true}"#),
+            Some(IpcCommand::SetPrivacyScreen { enabled: true })
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"setLockOnDisconnect","value":1}"#),
+            Some(IpcCommand::SetLockOnDisconnect { enabled: true })
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"sendKeyChord","vk":76,"modifiers":8}"#),
+            Some(IpcCommand::SendKeyChord { vk: 76, modifiers: 8 })
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"sendCtrlAltDel"}"#),
+            Some(IpcCommand::SendCtrlAltDel)
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"toggleMute"}"#),
+            Some(IpcCommand::ToggleMute)
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"toggleViewOnly"}"#),
+            Some(IpcCommand::ToggleViewOnly)
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"toggleStats"}"#),
+            Some(IpcCommand::ToggleStats)
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"toggleFullscreen"}"#),
+            Some(IpcCommand::ToggleFullscreen)
         );
     }
 }
