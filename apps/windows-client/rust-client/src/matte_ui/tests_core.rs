@@ -126,7 +126,7 @@ use super::tests_helpers::*;
         assert_eq!(derive_device_name("  客厅  ", "192.168.1.5"), "客厅");
         assert_eq!(
             derive_device_name("", "https://atipiu.org:8443/piulink/join#abc"),
-            "受邀电脑"
+            "新电脑"
         );
         assert_eq!(derive_device_name("", "192.168.1.5:47989"), "192.168.1.5");
 

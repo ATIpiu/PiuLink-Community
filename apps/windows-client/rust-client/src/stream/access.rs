@@ -677,6 +677,7 @@ mod tests {
         let advertised = StreamAdvertisement {
             host_id: Uuid::new_v4().to_string(),
             host: "localhost".into(),
+            hostname: None,
             peer: socket,
             endpoint_port: 47989,
             device_access: true,

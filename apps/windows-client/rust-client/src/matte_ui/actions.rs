@@ -209,9 +209,13 @@ pub(super) fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
                 ).ok()?;
                 &discovered
             };
-            let h = peer.advertisement().host;
-            let h = h.trim();
-            if !h.is_empty() {
+            if let Some(h) = peer
+                .advertisement()
+                .hostname
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
                 probed_name = Some(h.to_owned());
             }
             let forwarded = route
@@ -227,25 +231,26 @@ pub(super) fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
                 route
                     .paired_peer
                     .as_ref()
-                    .map(|peer| (peer.advertisement().server_codec_modes, peer.advertisement().host.clone()))
+                    .map(|peer| (peer.advertisement().server_codec_modes, peer.advertisement().hostname.clone()))
                     .or_else(|| {
                         crate::native_session::stream_advertisement_cancellable(
                             &route.address,
                             Some(&cancel),
                         )
                         .ok()
-                        .map(|adv| (adv.server_codec_modes, adv.host))
+                        .map(|adv| (adv.server_codec_modes, adv.hostname))
                     })
             })
             .or_else(|| {
                 crate::native_session::stream_advertisement_cancellable(&address, Some(&cancel))
                     .ok()
-                    .map(|adv| (adv.server_codec_modes, adv.host))
+                    .map(|adv| (adv.server_codec_modes, adv.hostname))
             });
         let codec_modes = adv_probe.as_ref().and_then(|(c, _)| *c);
         if probed_name.is_none() {
             probed_name = adv_probe
-                .map(|(_, n)| n.trim().to_owned())
+                .and_then(|(_, n)| n)
+                .map(|n| n.trim().to_owned())
                 .filter(|n| !n.is_empty());
         }
         let _ = tx.send(UiEvent::HostCodecModesLoaded {

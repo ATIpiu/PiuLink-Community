@@ -451,7 +451,7 @@ pub(super) fn derive_device_name(name_input: &str, addr: &str) -> String {
         return trimmed.to_string();
     }
     if addr.contains("://") {
-        "受邀电脑".to_string()
+        "新电脑".to_string()
     } else {
         crate::devices::Endpoint::parse_persisted(addr)
             .map(|endpoint| endpoint.host)

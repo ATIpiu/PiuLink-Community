@@ -811,8 +811,12 @@ pub(super) fn handle_ui_event(
                                         .iter_mut()
                                         .find(|d| d.target() == device_key)
                                     {
-                                        if matches!(entry.name.trim(), "" | "受邀电脑" | "新电脑")
-                                        {
+                                        let current_name = entry.name.trim();
+                                        let is_placeholder = matches!(
+                                            current_name,
+                                            "" | "受邀电脑" | "新电脑" | "localhost"
+                                        ) || current_name.parse::<std::net::IpAddr>().is_ok();
+                                        if is_placeholder {
                                             entry.name = real_name.to_owned();
                                             if let Some(id) = entry.id.clone() {
                                                 rename_job = Some((

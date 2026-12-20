@@ -53,6 +53,7 @@ pub(crate) fn probe_port(address: &str, timeout: Duration) -> Result<Duration, S
 
 struct HostStatus {
     id: String,
+    hostname: Option<String>,
     https_port: Option<u16>,
     companion_port: u16,
     device_access: bool,
@@ -62,6 +63,7 @@ struct HostStatus {
 pub(crate) struct StreamAdvertisement {
     pub(crate) host_id: String,
     pub(crate) host: String,
+    pub(crate) hostname: Option<String>,
     pub(crate) peer: SocketAddr,
     pub(crate) endpoint_port: u16,
     pub(crate) device_access: bool,
@@ -78,6 +80,7 @@ pub(crate) fn stream_advertisement_cancellable(
     Ok(StreamAdvertisement {
         host_id: status.id,
         host: endpoint.host,
+        hostname: status.hostname,
         peer,
         endpoint_port: endpoint.port,
         device_access: status.device_access,
@@ -135,6 +138,7 @@ impl PairedHost {
         StreamAdvertisement {
             host_id: self.status.id.clone(),
             host: self.endpoint.host.clone(),
+            hostname: self.status.hostname.clone(),
             peer: self.peer,
             endpoint_port: self.endpoint.port,
             device_access: self.status.device_access,
@@ -188,6 +192,7 @@ impl PairedHost {
             peer: advertisement.peer,
             status: HostStatus {
                 id: advertisement.host_id.clone(),
+                hostname: advertisement.hostname.clone(),
                 https_port: advertisement.https_port,
                 companion_port: advertisement.companion_port,
                 device_access: advertisement.device_access,
@@ -470,6 +475,7 @@ fn paired_fixture_identities(peer: SocketAddr, id: &str) -> (PairedHost, Identit
             peer,
             status: HostStatus {
                 id: id.to_owned(),
+                hostname: None,
                 https_port: Some(peer.port()),
                 companion_port: peer.port(),
                 device_access: true,
@@ -608,6 +614,10 @@ fn discover_endpoint(
             .filter(|id| !id.trim().is_empty() && id.len() <= 128)
             .ok_or("Host 未公布有效的设备标识。")?
             .to_owned(),
+        hostname: child_text(root, "hostname")
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && name.len() <= 128)
+            .map(str::to_owned),
         https_port: child_text(root, "HttpsPort")
             .and_then(|port| port.parse().ok())
             .filter(|port| *port != 0),
