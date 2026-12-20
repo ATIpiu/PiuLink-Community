@@ -10,7 +10,7 @@
 | **TLS 证书不符 / 无法配对** | 重装被控端或残留旧配对凭证 | 在控制端设备菜单/连接失败弹窗点击 **「清除旧授权并重连」**，重新输入访问密码授权。 |
 | **公网 P2P 邀请过期或打洞失败** | 系统时间偏差、虚拟网卡抢占、未设密码、双层对称 NAT | `0.2.329+` 双端（Host 与全平台控制端）均已启用**服务器 `Date` 时钟锚定与 HTTP 400 自动纠偏重试**，并在全平台过滤 VPN/容器/虚拟交换机优先走默认网关有线物理网卡；若双方均为双层对称 NAT，当前暂无公网中继，请开启 IPv6 或配合组网工具直连。 |
 | **与本机独立 Sunshine 冲突** | 旧版迁移残留或手动改成了 `47989` | 纯 Rust 整合版（`0.2.329`）已改用独立服务名 **`PiuLinkRustStream`** 与默认端口 **`48989`**，默认与独立 Sunshine 共存；若仍冲突，在 **「本机被控中心 → 网络与传输」** 检查端口是否被设为 `47989`。 |
-| **`os error 997`（`WSA_IO_PENDING`）** | 旧版 Windows UDP 异步 I/O 报错 | `0.2.318+` 已在 ENet 层将 `996/997/10035` 等纳入瞬态容错，升级到 `0.2.328` 即可消除。 |
+| **`os error 997`（`WSA_IO_PENDING`）** | 旧版 Windows UDP 异步 I/O 报错 | `0.2.318+` 已在 ENet 层将 `996/997/10035` 等纳入瞬态容错，升级到 `0.2.329` 即可消除。 |
 | **Windows 客户端启动缺少 WebView2** | 系统精简版缺少 Edge WebView2 Runtime | 联网自动安装或手动下载微软 Evergreen WebView2 离线包安装（Host 与 CLI 不依赖 WebView2）。 |
 | **Windows 安装报错 `0x80070643`** | 残留旧 MSI 状态或权限不足 | 以管理员身份重跑整合包；或使用官方清理脚本 `apps/windows-suite/PiuLink-Cleanup.ps1` 后重装。 |
 | **Linux 播放器无法启动** | 纯 Wayland 无 XWayland | `piulink-linux-player` 当前依赖 **X11/XWayland**；请确认会话已启用 XWayland 或切换至 X11 会话。 |
@@ -29,7 +29,7 @@
 | **Android** | **「设置 → 高级与诊断 → 查看与上传诊断日志」** |
 | **iOS** | Matte 设置页底部 **「查看与上传诊断日志」**（含 MetricKit 崩溃诊断） |
 | **HarmonyOS** | **「设置 → 关于 / 性能与调试 → 诊断日志上传」** |
-| **Linux** | 暂不支持一键上传回执；请复制诊断 JSON 或运行下方 `piulink-linux diagnose` |
+| **Linux** | 暂不支持一键上传回执；请复制诊断 JSON 或运行下方 `piulink-linux-client diagnose` |
 
 ---
 
