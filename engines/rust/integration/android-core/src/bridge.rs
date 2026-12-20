@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jni::{
@@ -12,6 +12,8 @@ use piulink_client_engine::platform::{
 };
 
 use crate::aaudio::{self, AAudioSink};
+#[cfg(unix)]
+use crate::mediacodec_ndk::{NativeWindowHandle, NdkVideoDecoder};
 
 #[derive(Clone, Copy)]
 struct ActiveAudioParams {
@@ -33,10 +35,175 @@ impl AudioSink for SharedAAudioSink {
     }
 }
 
+#[cfg(unix)]
+struct SharedNdkVideoSink {
+    decoder: Arc<Mutex<Option<NdkVideoDecoder>>>,
+    start_instant: std::time::Instant,
+}
+
+#[cfg(unix)]
+impl VideoSink for SharedNdkVideoSink {
+    fn submit_decode_unit(
+        &mut self,
+        data: &[u8],
+        unit_type: i32,
+        _frame_number: i32,
+        frame_type: i32,
+        _host_latency_100us: u16,
+        _receive_time_ms: i64,
+        _enqueue_time_ms: i64,
+    ) -> i32 {
+        let Ok(mut guard) = self.decoder.lock() else {
+            return -1;
+        };
+        let Some(dec) = guard.as_mut() else {
+            return -1;
+        };
+        // Moonlight unit_type: 1=SPS, 2=PPS, 3=VPS -> AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG (2)
+        // frame_type: 2=IDR -> AMEDIACODEC_BUFFER_FLAG_KEY_FRAME (1)
+        let flags: u32 = if (1..=3).contains(&unit_type) {
+            2
+        } else if frame_type == 2 {
+            1
+        } else {
+            0
+        };
+        let pts_us = self.start_instant.elapsed().as_micros() as u64;
+        match dec.queue_nalu(data, pts_us, flags, 8_000) {
+            Ok(true) => {
+                let rendered = dec.drain_output(true, 0);
+                if rendered > 0 {
+                    note_ndk_frames_rendered(rendered as u64);
+                }
+                0
+            }
+            Ok(false) => {
+                // Input queue momentarily full — drain outputs and retry once
+                let r1 = dec.drain_output(true, 2_000);
+                if r1 > 0 {
+                    note_ndk_frames_rendered(r1 as u64);
+                }
+                match dec.queue_nalu(data, pts_us, flags, 8_000) {
+                    Ok(true) => {
+                        let r2 = dec.drain_output(true, 0);
+                        if r2 > 0 {
+                            note_ndk_frames_rendered(r2 as u64);
+                        }
+                        0
+                    }
+                    _ => -1,
+                }
+            }
+            Err(_) => -1,
+        }
+    }
+}
+
 static AAUDIO_ENABLED: AtomicBool = AtomicBool::new(true);
 static AAUDIO_ACTIVE: AtomicBool = AtomicBool::new(false);
 static AAUDIO_PARAMS: Mutex<Option<ActiveAudioParams>> = Mutex::new(None);
 static ACTIVE_AAUDIO_SINK: Mutex<Option<Arc<Mutex<Option<AAudioSink>>>>> = Mutex::new(None);
+
+static NDK_VIDEO_ENABLED: AtomicBool = AtomicBool::new(true);
+static NDK_VIDEO_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NDK_DECODED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static RUST_BRIDGE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
+#[cfg(unix)]
+static PENDING_NATIVE_WINDOW: Mutex<Option<NativeWindowHandle>> = Mutex::new(None);
+#[cfg(unix)]
+static ACTIVE_NDK_VIDEO_DECODER: Mutex<Option<Arc<Mutex<Option<NdkVideoDecoder>>>>> =
+    Mutex::new(None);
+
+pub fn register_rust_bridge_class(env: &mut JNIEnv<'_>, clazz: &JClass<'_>) {
+    if RUST_BRIDGE_CLASS.get().is_none() {
+        if let Ok(gref) = env.new_global_ref(clazz) {
+            let _ = RUST_BRIDGE_CLASS.set(gref);
+        }
+    }
+}
+
+pub fn get_ndk_decoded_frames() -> u64 {
+    NDK_DECODED_FRAMES.load(Ordering::Relaxed)
+}
+
+fn note_ndk_frames_rendered(count: u64) {
+    let prev = NDK_DECODED_FRAMES.fetch_add(count, Ordering::SeqCst);
+    if prev == 0 {
+        with_env((), |env, _c| {
+            if let Some(gref) = RUST_BRIDGE_CLASS.get() {
+                let cls: &JClass<'_> = gref.as_obj().into();
+                let _ = env.call_static_method(cls, "onNdkFirstFrameRendered", "()V", &[]);
+            }
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+        });
+    }
+}
+
+pub fn set_ndk_video_enabled(enabled: bool) -> bool {
+    NDK_VIDEO_ENABLED.swap(enabled, Ordering::SeqCst)
+}
+
+pub fn is_ndk_video_enabled() -> bool {
+    NDK_VIDEO_ENABLED.load(Ordering::SeqCst)
+}
+
+pub fn is_ndk_video_active() -> bool {
+    NDK_VIDEO_ACTIVE.load(Ordering::SeqCst)
+}
+
+#[cfg(unix)]
+pub fn attach_stream_surface(env: &mut JNIEnv<'_>, surface: &jni::objects::JObject<'_>) -> bool {
+    if surface.is_null() {
+        detach_stream_surface();
+        return false;
+    }
+    let raw_env = env.get_native_interface() as *mut std::ffi::c_void;
+    let raw_surface = surface.as_raw() as *mut std::ffi::c_void;
+    match unsafe { NativeWindowHandle::from_surface(raw_env, raw_surface) } {
+        Ok(win) => {
+            if let Ok(mut guard) = PENDING_NATIVE_WINDOW.lock() {
+                *guard = Some(win);
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+pub fn attach_stream_surface(_env: &mut JNIEnv<'_>, _surface: &jni::objects::JObject<'_>) -> bool {
+    false
+}
+
+pub fn detach_stream_surface() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut guard) = PENDING_NATIVE_WINDOW.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = ACTIVE_NDK_VIDEO_DECODER.lock() {
+            if let Some(prev) = guard.take() {
+                if let Ok(mut inner) = prev.lock() {
+                    *inner = None;
+                }
+            }
+        }
+    }
+    NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
+    NDK_DECODED_FRAMES.store(0, Ordering::SeqCst);
+}
+
+fn mime_from_video_format(video_format: i32) -> &'static str {
+    if (video_format & 0xF000) != 0 {
+        "video/av01"
+    } else if (video_format & 0x0F00) != 0 {
+        "video/hevc"
+    } else {
+        "video/avc"
+    }
+}
 
 pub fn set_aaudio_enabled(enabled: bool) -> bool {
     AAUDIO_ENABLED.swap(enabled, Ordering::SeqCst)
@@ -213,18 +380,87 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
         cl_set_controller_led(controller, r, g, b);
     }
     fn dr_setup(&self, video_format: i32, width: i32, height: i32, redraw_rate: i32) -> i32 {
+        #[cfg(unix)]
+        if is_ndk_video_enabled() {
+            let win = PENDING_NATIVE_WINDOW
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(window) = win {
+                let mime = mime_from_video_format(video_format);
+                if let Ok(dec) = NdkVideoDecoder::new(mime, width, height, Some(window)) {
+                    let handle = Arc::new(Mutex::new(Some(dec)));
+                    if let Ok(mut guard) = ACTIVE_NDK_VIDEO_DECODER.lock() {
+                        if let Some(prev) = guard.replace(handle) {
+                            if let Ok(mut inner) = prev.lock() {
+                                *inner = None;
+                            }
+                        }
+                    }
+                    NDK_DECODED_FRAMES.store(0, Ordering::SeqCst);
+                    NDK_VIDEO_ACTIVE.store(true, Ordering::SeqCst);
+                    return 0;
+                }
+            }
+        }
+        NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
         dr_setup(video_format, width, height, redraw_rate)
     }
     fn dr_start(&self) {
+        #[cfg(unix)]
+        if is_ndk_video_active() {
+            let started = ACTIVE_NDK_VIDEO_DECODER
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(|handle| {
+                    handle
+                        .lock()
+                        .ok()
+                        .and_then(|mut inner| inner.as_mut().map(|d| d.start().is_ok()))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if started {
+                return;
+            }
+            NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
+        }
         dr_start();
     }
     fn dr_stop(&self) {
+        #[cfg(unix)]
+        if is_ndk_video_active() {
+            if let Ok(mut guard) = ACTIVE_NDK_VIDEO_DECODER.lock() {
+                if let Some(prev) = guard.take() {
+                    if let Ok(mut inner) = prev.lock() {
+                        *inner = None;
+                    }
+                }
+            }
+            NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
+            return;
+        }
         dr_stop();
     }
     fn dr_cleanup(&self) {
+        #[cfg(unix)]
+        if is_ndk_video_active() {
+            detach_stream_surface();
+            return;
+        }
         dr_cleanup();
     }
     fn open_video_sink(&self) -> Option<Box<dyn VideoSink>> {
+        #[cfg(unix)]
+        if is_ndk_video_active() {
+            if let Some(handle) = ACTIVE_NDK_VIDEO_DECODER.lock().ok().and_then(|g| g.clone()) {
+                return Some(Box::new(SharedNdkVideoSink {
+                    decoder: handle,
+                    start_instant: std::time::Instant::now(),
+                }));
+            }
+        }
         let c = cache()?;
         let mut env = c.jvm.attach_current_thread_as_daemon().ok()?;
         let cap = 512 * 1024usize;

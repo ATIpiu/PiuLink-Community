@@ -2,6 +2,7 @@
 mod legacy_interfaces;
 
 pub mod aaudio;
+pub mod android_app;
 pub mod app_jni;
 pub mod bridge;
 pub mod jni_exports;

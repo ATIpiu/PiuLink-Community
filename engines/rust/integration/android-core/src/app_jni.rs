@@ -547,3 +547,60 @@ pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeIsAAud
         JNI_FALSE
     }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeAttachStreamSurface<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    clazz: JClass<'local>,
+    surface: jni::objects::JObject<'local>,
+) -> jboolean {
+    bridge::register_rust_bridge_class(&mut env, &clazz);
+    if bridge::attach_stream_surface(&mut env, &surface) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeDetachStreamSurface(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+) {
+    bridge::detach_stream_surface();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeSetNdkVideoEnabled(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+    enabled: jboolean,
+) -> jboolean {
+    if bridge::set_ndk_video_enabled(enabled == JNI_TRUE) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeIsNdkVideoActive(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+) -> jboolean {
+    if bridge::is_ndk_video_active() {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeGetNdkDecodedFrames(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+) -> jni::sys::jlong {
+    bridge::get_ndk_decoded_frames() as jni::sys::jlong
+}

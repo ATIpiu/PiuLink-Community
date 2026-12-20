@@ -1,0 +1,659 @@
+//! Pure-Rust Android Application Engine.
+//!
+//! Owns client TLS identity, computer registry, preferences, mDNS discovery,
+//! GameStream HTTP/mTLS, pairing / device access, app list, WOL, and unified
+//! JSON-RPC dispatch for the thin Android shell.
+
+pub mod discovery;
+pub mod gamestream;
+pub mod identity;
+pub mod storage;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use jni::{
+    objects::{JClass, JString},
+    sys::jstring,
+    JNIEnv,
+};
+use piulink_client_app::send_wol;
+use serde_json::{json, Value};
+
+use self::identity::AndroidIdentity;
+use self::storage::{AndroidComputer, AndroidStorage, HostPairState, HostState};
+
+pub struct AndroidAppEngine {
+    pub data_dir: PathBuf,
+    pub identity: AndroidIdentity,
+    pub storage: Mutex<AndroidStorage>,
+}
+
+impl AndroidAppEngine {
+    pub fn init(data_dir: PathBuf) -> anyhow::Result<Self> {
+        let identity = AndroidIdentity::load_or_create(&data_dir)?;
+        let storage = AndroidStorage::load(&data_dir);
+        Ok(Self {
+            data_dir,
+            identity,
+            storage: Mutex::new(storage),
+        })
+    }
+
+    pub fn invoke(&self, method: &str, params: &Value) -> Value {
+        match self.invoke_inner(method, params) {
+            Ok(data) => json!({ "ok": true, "data": data }),
+            Err(err) => json!({ "ok": false, "error": err.to_string() }),
+        }
+    }
+
+    fn invoke_inner(&self, method: &str, params: &Value) -> anyhow::Result<Value> {
+        match method {
+            "getIdentity" => Ok(json!({
+                "uniqueId": self.identity.unique_id,
+                "fingerprint": self.identity.fingerprint_sha256,
+            })),
+
+            "listComputers" => {
+                let guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(json!({ "computers": guard.computers_matte_json() }))
+            }
+
+            "importLegacyComputers" => {
+                let arr = params
+                    .get("computers")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                let mut imported = 0usize;
+                for item in arr {
+                    if let Ok(pc) = serde_json::from_value::<AndroidComputer>(item) {
+                        if !pc.uuid.trim().is_empty() {
+                            guard.upsert_computer(pc);
+                            imported += 1;
+                        }
+                    }
+                }
+                Ok(json!({
+                    "imported": imported,
+                    "computers": guard.computers_matte_json(),
+                }))
+            }
+
+            "importLegacyPrefs" => {
+                let map = params
+                    .get("prefs")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                for (k, v) in map {
+                    let s = match v {
+                        Value::String(s) => s,
+                        Value::Bool(b) => b.to_string(),
+                        Value::Number(n) => n.to_string(),
+                        other => other.to_string(),
+                    };
+                    guard.state.prefs.insert(k, s);
+                }
+                let _ = guard.save();
+                Ok(json!({ "count": guard.state.prefs.len() }))
+            }
+
+            "getSettingsJson" => {
+                let guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(serde_json::to_value(&guard.state.prefs)?)
+            }
+
+            "setPref" => {
+                let key = params
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing key"))?;
+                let val = params
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing value"))?;
+                {
+                    let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.set_pref(key, val);
+                }
+                if key == "checkbox_aaudio_enabled" {
+                    crate::bridge::set_aaudio_enabled(val == "true" || val == "1");
+                }
+                Ok(json!({ "key": key, "value": val }))
+            }
+
+            "setRemark" => {
+                let uuid = req_str(params, "uuid")?;
+                let remark = params.get("remark").and_then(|v| v.as_str()).unwrap_or("");
+                let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                guard.set_remark(uuid, remark);
+                Ok(json!({ "computers": guard.computers_matte_json() }))
+            }
+
+            "removeComputer" => {
+                let uuid = req_str(params, "uuid")?;
+                let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                let removed = guard.remove_computer(uuid);
+                Ok(json!({
+                    "removed": removed,
+                    "computers": guard.computers_matte_json(),
+                }))
+            }
+
+            "saveAutoUnlock" => {
+                let uuid = req_str(params, "uuid")?;
+                let cred = req_str(params, "credential")?;
+                let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                guard.save_auto_unlock(uuid, cred);
+                Ok(json!({ "computers": guard.computers_matte_json() }))
+            }
+
+            "clearAutoUnlock" => {
+                let uuid = req_str(params, "uuid")?;
+                let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clear_auto_unlock(uuid);
+                Ok(json!({ "computers": guard.computers_matte_json() }))
+            }
+
+            "wakeComputer" => {
+                let uuid = req_str(params, "uuid")?;
+                let (mac, addr) = {
+                    let guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                    let pc = guard
+                        .find_computer(uuid)
+                        .ok_or_else(|| anyhow::anyhow!("computer not found"))?;
+                    (
+                        pc.mac_address
+                            .clone()
+                            .ok_or_else(|| anyhow::anyhow!("missing MAC address"))?,
+                        pc.preferred_address()
+                            .unwrap_or("255.255.255.255")
+                            .to_string(),
+                    )
+                };
+                let bytes = send_wol(&mac, &addr, 9)?;
+                Ok(json!({ "bytesSent": bytes, "mac": mac, "target": addr }))
+            }
+
+            "scanLanHosts" => {
+                let duration_ms = params
+                    .get("durationMs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1200)
+                    .clamp(300, 4000);
+                let hosts: Vec<Value> = discovery::scan_lan_hosts(Duration::from_millis(duration_ms))
+                    .into_iter()
+                    .map(|h| {
+                        json!({
+                            "ip": h.ip,
+                            "port": h.port,
+                            "hostname": h.hostname,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "hosts": hosts }))
+            }
+
+            "refreshDiscovery" => {
+                let duration_ms = params
+                    .get("durationMs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1400)
+                    .clamp(300, 4000);
+                let discovered = discovery::scan_lan_hosts(Duration::from_millis(duration_ms));
+                let mut probed = Vec::new();
+
+                for host in discovered {
+                    if let Ok(info) = gamestream::fetch_server_info(
+                        &host.ip,
+                        host.port,
+                        host.port.saturating_sub(5),
+                        &self.identity,
+                        None,
+                    ) {
+                        let cert_b64 = info.server_cert_der.as_ref().map(|d| {
+                            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, d)
+                        });
+                        let pc = AndroidComputer {
+                            uuid: info.unique_id.clone(),
+                            name: info.hostname.clone(),
+                            local_address: Some(host.ip.clone()),
+                            active_address: Some(host.ip.clone()),
+                            http_port: host.port,
+                            https_port: info.https_port,
+                            companion_port: info.companion_port,
+                            mac_address: info.mac.clone(),
+                            server_cert_der_b64: cert_b64,
+                            pair_state: if info.paired {
+                                HostPairState::Paired
+                            } else {
+                                HostPairState::NotPaired
+                            },
+                            state: HostState::Online,
+                            running_game_id: info.current_game,
+                            server_codec_modes: info.server_codec_modes,
+                            app_version: info.app_version.clone(),
+                            ..Default::default()
+                        };
+                        probed.push(pc);
+                    }
+                }
+
+                // Also poll known saved computers
+                let saved: Vec<AndroidComputer> = {
+                    let guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.state.computers.clone()
+                };
+                for mut pc in saved {
+                    if probed.iter().any(|p| p.uuid.eq_ignore_ascii_case(&pc.uuid)) {
+                        continue;
+                    }
+                    if let Some(addr) = pc.preferred_address().map(String::from) {
+                        let cert = pc.server_cert_der();
+                        match gamestream::fetch_server_info(
+                            &addr,
+                            pc.http_port,
+                            pc.https_port,
+                            &self.identity,
+                            cert.as_deref(),
+                        ) {
+                            Ok(info) => {
+                                pc.name = info.hostname;
+                                pc.https_port = info.https_port;
+                                pc.companion_port = info.companion_port;
+                                pc.pair_state = if info.paired {
+                                    HostPairState::Paired
+                                } else {
+                                    HostPairState::NotPaired
+                                };
+                                pc.state = HostState::Online;
+                                pc.running_game_id = info.current_game;
+                                pc.server_codec_modes = info.server_codec_modes;
+                                if let Some(mac) = info.mac {
+                                    pc.mac_address = Some(mac);
+                                }
+                                probed.push(pc);
+                            }
+                            Err(_) => {
+                                pc.state = HostState::Offline;
+                                probed.push(pc);
+                            }
+                        }
+                    }
+                }
+
+                let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                for pc in probed {
+                    guard.upsert_computer(pc);
+                }
+                Ok(json!({ "computers": guard.computers_matte_json() }))
+            }
+
+            "addManual" => {
+                let raw = req_str(params, "address")?.trim().to_string();
+                if raw.is_empty() {
+                    anyhow::bail!("empty address");
+                }
+                let (host, port) = parse_host_port(&raw, 47989);
+                let info = gamestream::fetch_server_info(
+                    &host,
+                    port,
+                    port.saturating_sub(5),
+                    &self.identity,
+                    None,
+                )?;
+                let cert_b64 = info.server_cert_der.as_ref().map(|d| {
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, d)
+                });
+                let pc = AndroidComputer {
+                    uuid: info.unique_id.clone(),
+                    name: info.hostname.clone(),
+                    manual_address: Some(host.clone()),
+                    active_address: Some(host),
+                    http_port: port,
+                    https_port: info.https_port,
+                    companion_port: info.companion_port,
+                    mac_address: info.mac.clone(),
+                    server_cert_der_b64: cert_b64,
+                    pair_state: if info.paired {
+                        HostPairState::Paired
+                    } else {
+                        HostPairState::NotPaired
+                    },
+                    state: HostState::Online,
+                    running_game_id: info.current_game,
+                    server_codec_modes: info.server_codec_modes,
+                    app_version: info.app_version,
+                    ..Default::default()
+                };
+                let uuid = pc.uuid.clone();
+                let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                guard.upsert_computer(pc);
+                Ok(json!({
+                    "uuid": uuid,
+                    "computers": guard.computers_matte_json(),
+                }))
+            }
+
+            "companionHttpsRequest" => {
+                let host = req_str(params, "host")?;
+                let port = params
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(48011) as u16;
+                let http_method = params
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("GET");
+                let path = req_str(params, "path")?;
+                let body_str = params.get("body").and_then(|v| v.as_str());
+                let content_type = params.get("contentType").and_then(|v| v.as_str());
+                let server_cert = params
+                    .get("serverCertDerB64")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|b64| {
+                        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok()
+                    });
+                let (status, resp_body, peer_cert) = gamestream::https_request(
+                    host,
+                    port,
+                    http_method,
+                    path,
+                    body_str.map(str::as_bytes),
+                    content_type,
+                    &self.identity,
+                    server_cert.as_deref(),
+                )?;
+                let body_utf8 = String::from_utf8_lossy(&resp_body).into_owned();
+                let peer_cert_b64 = peer_cert.map(|d| {
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, d)
+                });
+                Ok(json!({
+                    "status": status,
+                    "body": body_utf8,
+                    "peerCertDerB64": peer_cert_b64,
+                }))
+            }
+
+            "loadAppsDirect" => {
+                let host = req_str(params, "host")?;
+                let https_port = params
+                    .get("httpsPort")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(47984) as u16;
+                let server_cert = params
+                    .get("serverCertDerB64")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|b64| {
+                        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok()
+                    });
+                let apps = gamestream::fetch_app_list(
+                    host,
+                    https_port,
+                    &self.identity,
+                    server_cert.as_deref(),
+                )?;
+                Ok(json!({ "apps": apps }))
+            }
+
+            "quitAppDirect" => {
+                let host = req_str(params, "host")?;
+                let https_port = params
+                    .get("httpsPort")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(47984) as u16;
+                let server_cert = params
+                    .get("serverCertDerB64")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|b64| {
+                        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok()
+                    });
+                gamestream::quit_app(host, https_port, &self.identity, server_cert.as_deref())?;
+                Ok(json!({ "ok": true }))
+            }
+
+            "serverInfoDirect" => {
+                let host = req_str(params, "host")?;
+                let http_port = params
+                    .get("httpPort")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(47989) as u16;
+                let https_port = params
+                    .get("httpsPort")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(http_port.saturating_sub(5) as u64) as u16;
+                let server_cert = params
+                    .get("serverCertDerB64")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|b64| {
+                        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok()
+                    });
+                let info = gamestream::fetch_server_info(
+                    host,
+                    http_port,
+                    https_port,
+                    &self.identity,
+                    server_cert.as_deref(),
+                )?;
+                Ok(serde_json::to_value(info)?)
+            }
+
+            "loadApps" => {
+                let uuid = req_str(params, "uuid")?;
+                let pc = {
+                    let guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .find_computer(uuid)
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("computer not found"))?
+                };
+                let host = pc
+                    .preferred_address()
+                    .ok_or_else(|| anyhow::anyhow!("no host address"))?;
+                let cert = pc.server_cert_der();
+                let apps = gamestream::fetch_app_list(
+                    host,
+                    pc.https_port,
+                    &self.identity,
+                    cert.as_deref(),
+                )?;
+                Ok(json!({
+                    "uuid": pc.uuid,
+                    "runningGameId": pc.running_game_id,
+                    "apps": apps,
+                }))
+            }
+
+            "quitRunningApp" => {
+                let uuid = req_str(params, "uuid")?;
+                let pc = {
+                    let guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .find_computer(uuid)
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("computer not found"))?
+                };
+                let host = pc
+                    .preferred_address()
+                    .ok_or_else(|| anyhow::anyhow!("no host address"))?;
+                let cert = pc.server_cert_der();
+                gamestream::quit_app(host, pc.https_port, &self.identity, cert.as_deref())?;
+                let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(c) = guard.find_computer_mut(uuid) {
+                    c.running_game_id = 0;
+                    let _ = guard.save();
+                }
+                Ok(json!({ "computers": guard.computers_matte_json() }))
+            }
+
+            "requestDeviceAccess" => {
+                let uuid = req_str(params, "uuid")?;
+                let device_name = params
+                    .get("deviceName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("PiuLink Android");
+                let password = params.get("password").and_then(|v| v.as_str());
+                let pc = {
+                    let guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .find_computer(uuid)
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("computer not found"))?
+                };
+                let host = pc
+                    .preferred_address()
+                    .ok_or_else(|| anyhow::anyhow!("no host address"))?;
+                let status = gamestream::request_device_access(
+                    host,
+                    pc.companion_port,
+                    &self.identity,
+                    device_name,
+                    password,
+                )?;
+                if status.approved {
+                    let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(c) = guard.find_computer_mut(uuid) {
+                        c.pair_state = HostPairState::Paired;
+                        if let Some(cert_b64) = &status.server_cert_der_b64 {
+                            c.server_cert_der_b64 = Some(cert_b64.clone());
+                        }
+                        let _ = guard.save();
+                    }
+                }
+                Ok(serde_json::to_value(status)?)
+            }
+
+            "getHistory" => {
+                let guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(json!({ "history": guard.state.history }))
+            }
+
+            "recordConnection" => {
+                let uuid = req_str(params, "uuid")?;
+                let route = params
+                    .get("route")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("lan");
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pc) = guard.find_computer_mut(uuid) {
+                    pc.last_connected_ms = now_ms;
+                    let entry = storage::HistoryEntry {
+                        uuid: pc.uuid.clone(),
+                        name: pc.display_name().to_string(),
+                        address: pc.preferred_address().unwrap_or("").to_string(),
+                        route: route.to_string(),
+                        timestamp_ms: now_ms,
+                    };
+                    guard.push_history(entry);
+                }
+                Ok(json!({ "ok": true }))
+            }
+
+            other => anyhow::bail!("unknown Rust RPC method: {other}"),
+        }
+    }
+}
+
+fn req_str<'a>(params: &'a Value, key: &str) -> anyhow::Result<&'a str> {
+    params
+        .get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("missing string parameter '{key}'"))
+}
+
+fn parse_host_port(raw: &str, default_port: u16) -> (String, u16) {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let host_part = trimmed.split('/').next().unwrap_or(trimmed);
+    if let Some((h, p)) = host_part.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return (h.trim_matches(['[', ']']).to_string(), port);
+        }
+    }
+    (host_part.trim_matches(['[', ']']).to_string(), default_port)
+}
+
+static ENGINE: OnceLock<Mutex<Option<Arc<AndroidAppEngine>>>> = OnceLock::new();
+
+fn engine_slot() -> &'static Mutex<Option<Arc<AndroidAppEngine>>> {
+    ENGINE.get_or_init(|| Mutex::new(None))
+}
+
+fn jstr(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    match env.get_string(s) {
+        Ok(val) => Some(val.into()),
+        Err(_) => {
+            let _ = env.exception_clear();
+            None
+        }
+    }
+}
+
+fn ret_str(env: &mut JNIEnv<'_>, text: &str) -> jstring {
+    env.new_string(text)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeInitApp<'local>(
+    mut env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+    data_dir: JString<'local>,
+) -> jstring {
+    let Some(dir) = jstr(&mut env, &data_dir).filter(|s| !s.trim().is_empty()) else {
+        return ret_str(&mut env, r#"{"ok":false,"error":"empty data_dir"}"#);
+    };
+    let res = match AndroidAppEngine::init(PathBuf::from(dir)) {
+        Ok(engine) => {
+            let fp = engine.identity.fingerprint_sha256.clone();
+            let uid = engine.identity.unique_id.clone();
+            let mut slot = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(Arc::new(engine));
+            json!({ "ok": true, "uniqueId": uid, "fingerprint": fp })
+        }
+        Err(err) => json!({ "ok": false, "error": err.to_string() }),
+    };
+    ret_str(&mut env, &res.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeInvoke<'local>(
+    mut env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+    method: JString<'local>,
+    params_json: JString<'local>,
+) -> jstring {
+    let Some(method_str) = jstr(&mut env, &method) else {
+        return ret_str(&mut env, r#"{"ok":false,"error":"null method"}"#);
+    };
+    let params_str = jstr(&mut env, &params_json).unwrap_or_else(|| "{}".to_string());
+    let params: Value = serde_json::from_str(&params_str).unwrap_or_else(|_| json!({}));
+
+    let engine = {
+        let slot = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
+        slot.clone()
+    };
+    let out = match engine {
+        Some(eng) => eng.invoke(&method_str, &params),
+        None => json!({ "ok": false, "error": "AndroidAppEngine not initialized" }),
+    };
+    ret_str(&mut env, &out.to_string())
+}

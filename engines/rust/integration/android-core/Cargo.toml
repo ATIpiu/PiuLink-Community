@@ -16,13 +16,22 @@ path = "src/bin/evdev_reader.rs"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 jni = "0.21"
 piulink-client-app = { path = "../../../../crates/piulink-client-app" }
 piulink-client-core = { path = "../../client-core" }
 piulink-client-engine = { path = "../../client-engine" }
+piulink-matte-ui = { path = "../../../../crates/piulink-matte-ui" }
 piulink-wire = { path = "../wire" }
+rand = "0.8"
+roxmltree = { version = "0.21", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+x509-parser = "0.18"
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
