@@ -29,6 +29,8 @@ mod imp {
     #[allow(dead_code)]
     const AAUDIO_SHARING_MODE_EXCLUSIVE: i32 = 0;
     const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
+    const AAUDIO_PERFORMANCE_MODE_NONE: i32 = 10;
+    #[allow(dead_code)]
     const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
     const AAUDIO_FORMAT_PCM_I16: i32 = 1;
 
@@ -203,14 +205,17 @@ mod imp {
                 // the audio receive worker; EXCLUSIVE MMAP without a data callback frequently
                 // causes sustained xruns and harsh crackling on Android phones/tablets.
                 (api.set_sharing_mode)(builder, AAUDIO_SHARING_MODE_SHARED);
-                (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+                // Use NONE (standard shared mixer) when driving AAudio with blocking write()
+                // from the receive thread instead of a data callback; LOW_LATENCY triggers
+                // MMAP/FastMixer xruns and harsh crackling on tablets with Dolby/FX processing.
+                (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_NONE);
                 (api.set_format)(builder, AAUDIO_FORMAT_PCM_I16);
                 (api.set_sample_rate)(builder, sample_rate);
                 (api.set_channel_count)(builder, channel_count);
                 if let Some(set_capacity) = api.set_buffer_capacity_in_frames {
-                    // Request >= 4800 frames (~100 ms at 48 kHz) so Opus 240/480-frame packets
-                    // and P2P/Wi-Fi jitter bursts fit without ring-buffer truncation.
-                    let requested_capacity = (sample_rate / 10).max(4800);
+                    // Request >= 9600 frames (~200 ms at 48 kHz) so Opus packets and Wi-Fi
+                    // jitter bursts never truncate in the ring buffer.
+                    let requested_capacity = (sample_rate / 5).max(9600);
                     (set_capacity)(builder, requested_capacity);
                 }
 
@@ -238,9 +243,9 @@ mod imp {
 
                 let burst = (api.get_frames_per_burst)(stream);
                 let target_buffer_frames = if burst > 0 {
-                    burst.saturating_mul(6).max(1920)
+                    burst.saturating_mul(8).max(sample_rate / 20)
                 } else {
-                    1920
+                    (sample_rate / 20).max(2400)
                 };
                 let _ = (api.set_buffer_size_in_frames)(stream, target_buffer_frames);
 
@@ -381,24 +386,21 @@ mod imp {
             if total_frames == 0 {
                 return;
             }
-            const RETRY_TIMEOUT_NS: i64 = 5_000_000; // 5 ms per retry on dedicated pl-audio thread
-            const MAX_RETRIES: usize = 4;
+            const RETRY_TIMEOUT_NS: i64 = 10_000_000; // 10 ms per write on dedicated pl-audio thread
+            const MAX_RETRIES: usize = 8;
 
             let mut total_written = 0usize;
             let mut retries = 0usize;
             loop {
                 let slice = &pcm[total_written * channels..total_frames * channels];
-                let timeout_ns = if retries == 0 { 0 } else { RETRY_TIMEOUT_NS };
-                match self.write_pcm_i16(slice, timeout_ns) {
+                match self.write_pcm_i16(slice, RETRY_TIMEOUT_NS) {
                     Ok(written) => {
                         let w = written.max(0) as usize;
                         total_written = (total_written + w).min(total_frames);
                         if total_written >= total_frames {
                             break;
                         }
-                        // Retry partial writes (or a momentarily full buffer on the first non-blocking attempt)
-                        // up to MAX_RETRIES times with a short 4 ms timeout.
-                        if (w > 0 || retries == 0) && retries < MAX_RETRIES {
+                        if retries < MAX_RETRIES {
                             retries += 1;
                             continue;
                         }
