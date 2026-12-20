@@ -113,6 +113,24 @@ import { UI } from '../common/UI';
 /** 串流 NavDestination 的焦点 key，供 requestStreamFocus 拉回键盘焦点 */
 const STREAM_FOCUS_KEY = 'streamNavDestination';
 
+/** 底部独立快捷键栏持久化键 */
+const BOTTOM_SHORTCUT_BAR_PREF_KEY = 'piulink.bottomShortcutBar.visible';
+
+interface BottomShortcutPreset {
+  label: string;
+  keys: number[];
+}
+
+const BOTTOM_SHORTCUT_PRESETS: BottomShortcutPreset[] = [
+  { label: 'Ctrl+C', keys: [VirtualKey.VK_CONTROL, 0x43] },
+  { label: 'Ctrl+V', keys: [VirtualKey.VK_CONTROL, 0x56] },
+  { label: 'Alt+Tab', keys: [VirtualKey.VK_MENU, VirtualKey.VK_TAB] },
+  { label: 'Win+D', keys: [VirtualKey.VK_LWIN, VirtualKey.VK_D] },
+  { label: 'Esc', keys: [VirtualKey.VK_ESCAPE] },
+  { label: 'Ctrl+Z', keys: [VirtualKey.VK_CONTROL, 0x5A] },
+  { label: 'Ctrl+S', keys: [VirtualKey.VK_CONTROL, 0x53] }
+];
+
 /** MouseEmulationCallback 的具体实现，桥接 MoonBridge 鼠标 API */
 class MoonBridgeMouseCallback implements MouseEmulationCallback {
   sendMouseMove(deltaX: number, deltaY: number): void {
@@ -254,6 +272,7 @@ struct StreamPage {
   @State showVirtualWasd: boolean = false;  // 王者荣耀风格虚拟 WASD 摇杆
   @State wasdEditMode: boolean = false;  // 虚拟 WASD 摇杆编辑模式
   @State wasdConfig: VirtualWasdConfig = defaultVirtualWasdConfig();
+  @State showBottomShortcutBar: boolean = false;  // 底部独立快捷键栏（0 遮挡远程画面）
   @State showCustomKeys: boolean = false;  // 自定义按键覆盖层
   @State customKeyEditMode: boolean = false;  // 自定义按键编辑模式
   @State customKeyProfileVersion: number = 0;  // 配置切换信号（递增触发 Overlay 重载）
@@ -1791,6 +1810,29 @@ struct StreamPage {
       },
       onToggleAutoPip: (enabled: boolean) => {
         this.setAutoPipEnabled(enabled);
+      },
+      onToggleGameLook: (enabled: boolean) => {
+        this.setGameLookMode(enabled, true);
+      },
+      onToggleVirtualWasd: (enabled: boolean) => {
+        if (!enabled && this.wasdEditMode) {
+          this.wasdEditMode = false;
+          saveVirtualWasdConfig(this.wasdConfig).catch(() => {});
+        }
+        this.showVirtualWasd = enabled;
+        PreferencesUtil.put('piulink.virtualWasd.visible', enabled).catch(() => {});
+      },
+      onEditWasdLayout: () => {
+        this.showVirtualWasd = true;
+        PreferencesUtil.put('piulink.virtualWasd.visible', true).catch(() => {});
+        this.wasdEditMode = true;
+        ToastQueue.show({ message: '已进入按键编辑模式：拖动摇杆调整位置、大小和透明度', duration: 2200 });
+      },
+      onOpenRightDockEditor: () => {
+        setTimeout(() => this.openRightDockEditor(), 260);
+      },
+      onToggleBottomShortcutBar: (visible: boolean) => {
+        this.setBottomShortcutBarVisible(visible);
       }
     };
   }
@@ -2009,6 +2051,9 @@ struct StreamPage {
       case 'menu':
         this.showStreamMenu();
         break;
+      case 'shortcut_bar':
+        this.setBottomShortcutBarVisible(!this.showBottomShortcutBar);
+        break;
       case 'custom_keys':
         this.showCustomKeys = !this.showCustomKeys;
         break;
@@ -2017,11 +2062,17 @@ struct StreamPage {
     }
   }
 
+  private setBottomShortcutBarVisible(visible: boolean): void {
+    this.showBottomShortcutBar = visible;
+    PreferencesUtil.put(BOTTOM_SHORTCUT_BAR_PREF_KEY, visible).catch(() => {});
+  }
+
   private getRightDockActiveActions(): string[] {
     const active: string[] = [];
     if (this.gameLookMode) active.push('game_look');
     if (this.showVirtualWasd) active.push('virtual_wasd');
     if (this.wasdEditMode) active.push('edit_controls');
+    if (this.showBottomShortcutBar) active.push('shortcut_bar');
     if (this.showCustomKeys) active.push('custom_keys');
     return active;
   }
@@ -2180,6 +2231,10 @@ struct StreamPage {
         backgroundTaskEnabled: this.enableBackgroundTask,
         autoPipEnabled: this.autoPipEnabled,
         hasAutoUnlockCredential: this.hasAutoUnlockCredential,
+        hostDisplayTitle: this.appName || ComputerManager.getInstance().getComputer(this.computerId)?.name || '',
+        gameLookMode: this.gameLookMode,
+        showVirtualWasd: this.showVirtualWasd,
+        showBottomShortcutBar: this.showBottomShortcutBar,
         callbacks: this.buildGameMenuCallbacks()
       }),
       alignment: DialogAlignment.CenterEnd,
@@ -2730,6 +2785,7 @@ struct StreamPage {
       this.rightDockItems = await loadRightDockItems();
       this.wasdConfig = await loadVirtualWasdConfig();
       this.showVirtualWasd = await PreferencesUtil.get<boolean>('piulink.virtualWasd.visible', false);
+      this.showBottomShortcutBar = await PreferencesUtil.get<boolean>(BOTTOM_SHORTCUT_BAR_PREF_KEY, false);
       if (this.pageDisposed || this.streamExiting || this.viewModel.isStopping) return;
 
       // 配置窗口（分辨率→全屏→方向→屏幕尺寸→XComponent 尺寸）
@@ -3809,8 +3865,9 @@ struct StreamPage {
   @SuppressWarnings({ rules: [SuppressWarningsType.COMPATIBILITY] })
   build() {
     NavDestination() {
-    Stack() {
-      // 视频渲染层 — 包裹在独立 Stack 中实现 9 宫格定位 + 偏移
+      Column() {
+        Stack() {
+          // 视频渲染层 — 包裹在独立 Stack 中实现 9 宫格定位 + 偏移
       Stack() {
         XComponent({
           id: 'streamSurface',
@@ -4095,27 +4152,37 @@ struct StreamPage {
         })
       }
 
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(Color.Black)
-    .onAreaChange((_oldArea: Area, newArea: Area) => {
-      // 记录容器全局原点，供画面之外的鼠标坐标换算使用（#152）
-      const globalPos = newArea.globalPosition;
-      if (globalPos) {
-        const screenX = globalPos.x as number;
-        const screenY = globalPos.y as number;
-        this.containerGlobalLeftVp = screenX;
-        this.containerGlobalTopVp = screenY;
-        this.inputHandler.updateContainerOrigin(screenX, screenY);
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .backgroundColor(Color.Black)
+        .onAreaChange((_oldArea: Area, newArea: Area) => {
+          // 记录容器全局原点，供画面之外的鼠标坐标换算使用（#152）
+          const globalPos = newArea.globalPosition;
+          if (globalPos) {
+            const screenX = globalPos.x as number;
+            const screenY = globalPos.y as number;
+            this.containerGlobalLeftVp = screenX;
+            this.containerGlobalTopVp = screenY;
+            this.inputHandler.updateContainerOrigin(screenX, screenY);
+          }
+        })
+        .onMouse((event: MouseEvent) => {
+          // 视频画面之外的鼠标移动（letterbox/pillarbox 黑边）在容器层兜底转发（#152）；
+          // 有交互弹层时不动主机光标，避免操作界面时误移动远端指针
+          if (this.hasInteractiveOverlay()) return;
+          this.inputHandler.handleContainerMouseEvent(event);
+        })
+
+        // 底部独立快捷键栏：位于顶层 Column 最底端，与上方远程画面 Stack 完全分离（0vp 遮挡）
+        if (this.viewModel.isConnected && this.showBottomShortcutBar &&
+          !this.showKeyboardPanel && !this.showVirtualKeyboard && !this.showStreamReport) {
+          this.BottomShortcutBar()
+        }
       }
-    })
-    .onMouse((event: MouseEvent) => {
-      // 视频画面之外的鼠标移动（letterbox/pillarbox 黑边）在容器层兜底转发（#152）；
-      // 有交互弹层时不动主机光标，避免操作界面时误移动远端指针
-      if (this.hasInteractiveOverlay()) return;
-      this.inputHandler.handleContainerMouseEvent(event);
-    })
+      .width('100%')
+      .height('100%')
+      .backgroundColor(Color.Black)
     }
     .id(STREAM_FOCUS_KEY)
     .focusable(true)
@@ -4258,6 +4325,98 @@ struct StreamPage {
         y: this.videoTranslateY
       })
       .hitTestBehavior(HitTestMode.None)
+  }
+
+  /**
+   * 底部独立快捷键栏（V6.6：紧贴屏幕最底端，与远程桌面视频区完全独立、0vp 遮挡）
+   */
+  @Builder
+  BottomShortcutBar() {
+    Row() {
+      Scroll() {
+        Row({ space: 6 }) {
+          ForEach(BOTTOM_SHORTCUT_PRESETS, (preset: BottomShortcutPreset) => {
+            Text(preset.label)
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#F0F4FF')
+              .height(30)
+              .padding({ left: 10, right: 10 })
+              .textAlign(TextAlign.Center)
+              .borderRadius(8)
+              .backgroundColor('#222C3E')
+              .border({ width: 1, color: '#2C374B' })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+              .onClick(() => {
+                this.viewModel.getSession()?.sendKeys(preset.keys);
+              })
+          }, (preset: BottomShortcutPreset) => preset.label)
+
+          ForEach(this.shortcutManager.getShortcuts(), (shortcut: Shortcut) => {
+            Row({ space: 3 }) {
+              if (shortcut.icon) {
+                Text(shortcut.icon)
+                  .fontSize(11)
+              }
+              Text(shortcut.name)
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#F0F4FF')
+            }
+            .height(30)
+            .padding({ left: 10, right: 10 })
+            .alignItems(VerticalAlign.Center)
+            .borderRadius(8)
+            .backgroundColor('#20365A')
+            .border({ width: 1, color: '#4494B7FF' })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+            .onClick(() => {
+              this.sendShortcut(shortcut);
+            })
+          }, (shortcut: Shortcut) => shortcut.id)
+
+          Text('⋯')
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#B1BDD1')
+            .width(30)
+            .height(30)
+            .textAlign(TextAlign.Center)
+            .borderRadius(8)
+            .backgroundColor('#222C3E')
+            .border({ width: 1, color: '#2C374B' })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+            .onClick(() => {
+              this.showShortcutEditor();
+            })
+
+          Text('⌄')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#B1BDD1')
+            .width(30)
+            .height(30)
+            .textAlign(TextAlign.Center)
+            .borderRadius(8)
+            .backgroundColor('#222C3E')
+            .border({ width: 1, color: '#2C374B' })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+            .onClick(() => {
+              this.setBottomShortcutBarVisible(false);
+            })
+        }
+        .justifyContent(FlexAlign.Center)
+        .constraintSize({ minWidth: '100%' })
+        .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+    }
+    .width('100%')
+    .backgroundColor('#181F2E')
+    .border({ width: { top: 1 }, color: '#2C374B' })
+    .hitTestBehavior(HitTestMode.Block)
   }
 
   @SuppressWarnings({ rules: [SuppressWarningsType.COMPATIBILITY] })

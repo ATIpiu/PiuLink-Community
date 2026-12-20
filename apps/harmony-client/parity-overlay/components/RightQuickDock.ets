@@ -55,6 +55,7 @@ export const RIGHT_DOCK_FUNCTIONS: RightDockFunctionSpec[] = [
   { id: 'virtual_wasd', label: '虚拟摇杆', subtitle: '开关左下角 WASD 摇杆', defaultIcon: '⊕' },
   { id: 'edit_controls', label: '编辑按键', subtitle: '调整摇杆位置/大小/透明度', defaultIcon: '⚙' },
   { id: 'menu', label: '串流菜单', subtitle: '打开串流菜单', defaultIcon: '≡' },
+  { id: 'shortcut_bar', label: '底部快捷键栏', subtitle: '开关底部独立快捷键栏', defaultIcon: '⌘' },
   { id: 'custom_keys', label: '自定义按键', subtitle: '开关屏幕按键层', defaultIcon: '⚡' },
 ];
 
@@ -63,7 +64,7 @@ export const RIGHT_DOCK_ICONS: string[] = [
   '⇄', '↩', '✕', '☰', '∿',
   '▲', '≡', '⚡', '⧉', '⎗',
   '↶', '↓', '⌕', '⛨', '>_',
-  '★', '⚙', '⏻', '◉', '◰', '⊕',
+  '★', '⚙', '⏻', '◉', '◰', '⊕', '⌘',
 ];
 
 export const RIGHT_DOCK_KEYS: RightDockKeyOption[] = [

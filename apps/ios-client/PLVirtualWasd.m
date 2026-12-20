@@ -99,6 +99,7 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
 @property (nonatomic, strong) CAShapeLayer *editBorderLayer;
 @property (nonatomic, strong) NSDictionary<NSNumber *, UILabel *> *dirLabels;
 @property (nonatomic, strong) UIVisualEffectView *editToolbar;
+@property (nonatomic, strong) UIView *editDivider;
 @property (nonatomic, strong) UIButton *resetButton;
 @property (nonatomic, strong) UISlider *scaleSlider;
 @property (nonatomic, strong) UISlider *opacitySlider;
@@ -208,7 +209,7 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
     _editToolbar = [[UIVisualEffectView alloc] initWithEffect:solid ? nil :
         [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial]];
     _editToolbar.translatesAutoresizingMaskIntoConstraints = NO;
-    _editToolbar.layer.cornerRadius = 16;
+    _editToolbar.layer.cornerRadius = 20;
     _editToolbar.layer.cornerCurve = kCACornerCurveContinuous;
     _editToolbar.layer.borderWidth = 1;
     _editToolbar.clipsToBounds = YES;
@@ -218,27 +219,33 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
 
     UILabel *title = [UILabel new];
     title.text = PLWasdText(@"Drag WASD to reposition", @"拖动虚拟方向盘调整位置");
-    title.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    title.textColor = PLClientAccent();
+    title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+    title.textColor = PLClientInk();
     title.textAlignment = NSTextAlignmentCenter;
+
+    _editDivider = [UIView new];
+    _editDivider.translatesAutoresizingMaskIntoConstraints = NO;
+    _editDivider.backgroundColor = PLClientBorder();
+    [_editDivider.heightAnchor constraintEqualToConstant:1.0 / MAX(UIScreen.mainScreen.scale, 1.0)].active = YES;
 
     UILabel *sizeTitle = [UILabel new];
     sizeTitle.text = PLWasdText(@"Size", @"大小");
-    sizeTitle.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+    sizeTitle.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     sizeTitle.textColor = PLClientInk();
-    [sizeTitle setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [sizeTitle.widthAnchor constraintEqualToConstant:52].active = YES;
 
     _scaleSlider = [UISlider new];
     _scaleSlider.minimumValue = (float)kPLWasdMinScale;
     _scaleSlider.maximumValue = (float)kPLWasdMaxScale;
     _scaleSlider.minimumTrackTintColor = PLClientPrimaryFill();
+    _scaleSlider.maximumTrackTintColor = PLClientBorder();
     [_scaleSlider addTarget:self action:@selector(scaleSliderChanged:) forControlEvents:UIControlEventValueChanged];
 
     _scaleValueLabel = [UILabel new];
-    _scaleValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
-    _scaleValueLabel.textColor = PLClientMuted();
+    _scaleValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    _scaleValueLabel.textColor = PLClientAccent();
     _scaleValueLabel.textAlignment = NSTextAlignmentRight;
-    [_scaleValueLabel.widthAnchor constraintEqualToConstant:42].active = YES;
+    [_scaleValueLabel.widthAnchor constraintEqualToConstant:44].active = YES;
 
     UIStackView *sizeRow = [[UIStackView alloc] initWithArrangedSubviews:@[sizeTitle, _scaleSlider, _scaleValueLabel]];
     sizeRow.spacing = 10;
@@ -246,21 +253,22 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
 
     UILabel *opTitle = [UILabel new];
     opTitle.text = PLWasdText(@"Opacity", @"透明");
-    opTitle.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+    opTitle.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     opTitle.textColor = PLClientInk();
-    [opTitle setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [opTitle.widthAnchor constraintEqualToConstant:52].active = YES;
 
     _opacitySlider = [UISlider new];
     _opacitySlider.minimumValue = (float)kPLWasdMinOpacity;
     _opacitySlider.maximumValue = (float)kPLWasdMaxOpacity;
     _opacitySlider.minimumTrackTintColor = PLClientPrimaryFill();
+    _opacitySlider.maximumTrackTintColor = PLClientBorder();
     [_opacitySlider addTarget:self action:@selector(opacitySliderChanged:) forControlEvents:UIControlEventValueChanged];
 
     _opacityValueLabel = [UILabel new];
-    _opacityValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
-    _opacityValueLabel.textColor = PLClientMuted();
+    _opacityValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    _opacityValueLabel.textColor = PLClientAccent();
     _opacityValueLabel.textAlignment = NSTextAlignmentRight;
-    [_opacityValueLabel.widthAnchor constraintEqualToConstant:42].active = YES;
+    [_opacityValueLabel.widthAnchor constraintEqualToConstant:44].active = YES;
 
     UIStackView *opRow = [[UIStackView alloc] initWithArrangedSubviews:@[opTitle, _opacitySlider, _opacityValueLabel]];
     opRow.spacing = 10;
@@ -268,47 +276,49 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
 
     UIButton *resetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     [resetBtn setTitle:PLWasdText(@"Reset", @"重置") forState:UIControlStateNormal];
-    resetBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    resetBtn.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightMedium];
     [resetBtn setTitleColor:PLClientInk() forState:UIControlStateNormal];
     resetBtn.backgroundColor = PLClientControl();
     resetBtn.layer.cornerRadius = 10;
     resetBtn.layer.cornerCurve = kCACornerCurveContinuous;
     resetBtn.layer.borderWidth = 1;
-    [resetBtn.heightAnchor constraintEqualToConstant:34].active = YES;
+    [resetBtn.heightAnchor constraintEqualToConstant:38].active = YES;
     [resetBtn addTarget:self action:@selector(resetTapped) forControlEvents:UIControlEventTouchUpInside];
     _resetButton = resetBtn;
 
     UIButton *doneBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     [doneBtn setTitle:PLWasdText(@"Done", @"完成") forState:UIControlStateNormal];
-    doneBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    doneBtn.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     [doneBtn setTitleColor:PLClientPrimaryInk() forState:UIControlStateNormal];
     doneBtn.backgroundColor = PLClientPrimaryFill();
     doneBtn.layer.cornerRadius = 10;
     doneBtn.layer.cornerCurve = kCACornerCurveContinuous;
-    [doneBtn.heightAnchor constraintEqualToConstant:34].active = YES;
+    [doneBtn.heightAnchor constraintEqualToConstant:38].active = YES;
     [doneBtn addTarget:self action:@selector(doneTapped) forControlEvents:UIControlEventTouchUpInside];
 
     UIStackView *btnRow = [[UIStackView alloc] initWithArrangedSubviews:@[resetBtn, doneBtn]];
-    btnRow.spacing = 8;
+    btnRow.spacing = 10;
     btnRow.distribution = UIStackViewDistributionFillEqually;
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, sizeRow, opRow, btnRow]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, _editDivider, sizeRow, opRow, btnRow]];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 10;
     [_editToolbar.contentView addSubview:stack];
 
     UILayoutGuide *safe = self.safeAreaLayoutGuide;
+    NSLayoutConstraint *preferredWidth = [_editToolbar.widthAnchor constraintEqualToConstant:320];
+    preferredWidth.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
+        preferredWidth,
         [_editToolbar.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
         [_editToolbar.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
-        [_editToolbar.widthAnchor constraintEqualToConstant:296],
         [_editToolbar.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:12],
         [_editToolbar.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-12],
-        [stack.topAnchor constraintEqualToAnchor:_editToolbar.contentView.topAnchor constant:12],
-        [stack.bottomAnchor constraintEqualToAnchor:_editToolbar.contentView.bottomAnchor constant:-12],
-        [stack.leadingAnchor constraintEqualToAnchor:_editToolbar.contentView.leadingAnchor constant:14],
-        [stack.trailingAnchor constraintEqualToAnchor:_editToolbar.contentView.trailingAnchor constant:-14],
+        [stack.topAnchor constraintEqualToAnchor:_editToolbar.contentView.topAnchor constant:14],
+        [stack.bottomAnchor constraintEqualToAnchor:_editToolbar.contentView.bottomAnchor constant:-14],
+        [stack.leadingAnchor constraintEqualToAnchor:_editToolbar.contentView.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:_editToolbar.contentView.trailingAnchor constant:-16],
     ]];
     [self updateToolbarAppearance];
 }
@@ -318,6 +328,7 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
     UIColor *border = solid ? PLClientBorder() : PLClientGlassBorder();
     _editToolbar.layer.borderColor = [border resolvedColorWithTraitCollection:self.traitCollection].CGColor;
     _editToolbar.contentView.backgroundColor = solid ? PLClientSurface() : PLClientGlass();
+    _editDivider.backgroundColor = PLClientBorder();
     _resetButton.layer.borderColor = [PLClientBorder() resolvedColorWithTraitCollection:self.traitCollection].CGColor;
 }
 
@@ -556,9 +567,13 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
     UILabel *lbl = _dirLabels[@(vk)];
     if (lbl) {
         lbl.textColor = pressed
-            ? [UIColor colorWithRed:0.388 green:0.875 blue:0.714 alpha:1.0]
+            ? [UIColor colorWithRed:0.580 green:0.718 blue:1.0 alpha:1.0]
             : [UIColor colorWithRed:0.94 green:0.96 blue:1.0 alpha:0.72];
     }
+    BOOL anyPressed = _keyW || _keyA || _keyS || _keyD;
+    _innerKnob.layer.borderColor = (anyPressed
+        ? [UIColor colorWithRed:0.580 green:0.718 blue:1.0 alpha:0.96]
+        : [UIColor colorWithWhite:1.0 alpha:0.88]).CGColor;
     if (self.onKeyEvent) {
         self.onKeyEvent(vk, pressed);
     }

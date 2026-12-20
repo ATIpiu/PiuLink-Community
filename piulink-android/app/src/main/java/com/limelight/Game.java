@@ -299,6 +299,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private static final String PREF_LOCK_ON_DISCONNECT = "piulink_lock_on_disconnect";
     private TextView virtualKeysMenuButton;
     private TextView virtualKeysEditMenuButton;
+    private TextView gameLookMenuButton;
     private com.limelight.piulink.virtualkeys.VirtualKeyOverlayController virtualKeyOverlay;
     private boolean gameLookMode;
     private int gameLookPointerId = MotionEvent.INVALID_POINTER_ID;
@@ -2621,7 +2622,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             bottomShortcutBar.setVisibility(visible ? View.VISIBLE : View.GONE);
             if (micBadge != null && !prefConfig.onscreenController) {
                 android.widget.FrameLayout.LayoutParams badge = (android.widget.FrameLayout.LayoutParams) micBadge.getLayoutParams();
-                int margin = dpToPixels(12) + (visible ? bottomShortcutBar.getHeight() + dpToPixels(StreamLayout.BAR_BOTTOM.read(layoutPrefs)) : 0);
+                int margin = dpToPixels(12);
                 if (badge.bottomMargin != margin) {
                     badge.bottomMargin = margin;
                     micBadge.setLayoutParams(badge);
@@ -2723,12 +2724,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             bottom = Math.min(bottom, visibleFrame.bottom - origin[1] + top);
         }
         int keyboardHeight = nowVisible ? Math.max(0, origin[1] + parent.getHeight() - visibleFrame.bottom) : 0;
+        View rootColumn = parent.getParent() instanceof View ? (View) parent.getParent() : parent;
+        int[] rootOrigin = new int[2];
+        rootColumn.getLocationOnScreen(rootOrigin);
+        int barLift = nowVisible ? Math.max(0, rootOrigin[1] + rootColumn.getHeight() - visibleFrame.bottom) : 0;
         if (pcKeyboardVisible()) {
             keyboardHeight = Math.max(keyboardHeight, pcKeyboard.getHeight());
+            barLift = Math.max(barLift, pcKeyboard.getHeight());
             bottom = Math.min(bottom, parent.getHeight() + top - keyboardHeight);
         }
         if (bottomShortcutBar != null) {
-            bottomShortcutBar.setTranslationY(-keyboardHeight);
+            bottomShortcutBar.setTranslationY(-barLift);
             updateBottomShortcuts();
         }
         viewport.layout(streamView.getWidth(), streamView.getHeight(), left, top,
@@ -2771,11 +2777,18 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private void applyTouchLayout(int width, int height) {
         if (bottomShortcutBar == null) return;
         sizePcKeyboard(width);
-        FrameLayout.LayoutParams bar = (FrameLayout.LayoutParams) bottomShortcutBar.getLayoutParams();
-        int margin = dpToPixels(4) + (width - dpToPixels(8)) * (100 - StreamLayout.BAR_WIDTH.read(layoutPrefs)) / 200;
-        bar.leftMargin = bar.rightMargin = margin;
-        bar.bottomMargin = dpToPixels(StreamLayout.BAR_BOTTOM.read(layoutPrefs));
-        bottomShortcutBar.setLayoutParams(bar);
+        ViewGroup.LayoutParams rawBarParams = bottomShortcutBar.getLayoutParams();
+        if (rawBarParams instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams bar = (ViewGroup.MarginLayoutParams) rawBarParams;
+            bar.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            bar.leftMargin = 0;
+            bar.rightMargin = 0;
+            bar.bottomMargin = 0;
+            bottomShortcutBar.setLayoutParams(bar);
+        }
+        int barPadX = dpToPixels(6) + Math.max(0, (width - dpToPixels(12)) * (100 - StreamLayout.BAR_WIDTH.read(layoutPrefs)) / 200);
+        int barPadY = dpToPixels(4);
+        bottomShortcutBar.setPadding(barPadX, barPadY, barPadX, barPadY);
         sizeEdgeControl(streamMenuHandle, StreamLayout.LEFT_WIDTH.read(layoutPrefs), StreamLayout.LEFT_HEIGHT.read(layoutPrefs),
                 StreamLayout.LEFT_Y.read(layoutPrefs), StreamLayout.LEFT_INSET.read(layoutPrefs), false, height);
         LinearLayout dock = findViewById(R.id.streamQuickDock);
@@ -2821,13 +2834,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         boolean isTablet = getResources().getConfiguration().smallestScreenWidthDp >= 600;
         boolean compactPhoneLandscape = !isTablet && windowHeight < dpToPixels(480);
-        int drawerMargin = dpToPixels(isTablet ? 16 : 12);
-        int drawerVerticalMargin = compactPhoneLandscape ? dpToPixels(8) : drawerMargin;
-        float drawerRatio = isTablet ? 0.44f : (compactPhoneLandscape ? 0.56f : 0.46f);
-        int drawerMinWidth = dpToPixels(isTablet ? 380 : (compactPhoneLandscape ? 390 : 296));
-        int drawerMaxWidth = dpToPixels(isTablet ? 540 : (compactPhoneLandscape ? 500 : 440));
-        int drawerWidth = Math.min(Math.max(1, windowWidth - drawerMargin * 2),
-                clampPixels(Math.round(windowWidth * drawerRatio), drawerMinWidth, drawerMaxWidth));
+        int drawerMargin = dpToPixels(compactPhoneLandscape ? 10 : 16);
+        int drawerVerticalMargin = compactPhoneLandscape ? dpToPixels(8) : dpToPixels(16);
+        int targetDrawerWidth = isTablet
+                ? dpToPixels(356)
+                : Math.min(dpToPixels(340), Math.round(windowWidth * 0.88f));
+        int drawerWidth = Math.min(Math.max(1, windowWidth - drawerMargin * 2), targetDrawerWidth);
         int rightWidth = clampPixels(Math.round(windowWidth * 0.18f),
                 dpToPixels(150), dpToPixels(210));
         int verticalMargin = clampPixels(Math.round(windowHeight * 0.02f),
@@ -2853,11 +2865,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         shortcutRail.setLayoutParams(rightParams);
 
         if (compactPhoneLandscape) {
-            streamMenuPanel.setPadding(dpToPixels(10), dpToPixels(8), dpToPixels(10), dpToPixels(8));
+            streamMenuPanel.setPadding(dpToPixels(12), dpToPixels(10), dpToPixels(12), dpToPixels(10));
         } else {
-            int drawerInset = clampPixels(Math.round(drawerWidth * 0.045f),
-                    dpToPixels(14), dpToPixels(20));
-            streamMenuPanel.setPadding(drawerInset, dpToPixels(16), drawerInset, dpToPixels(14));
+            streamMenuPanel.setPadding(dpToPixels(16), dpToPixels(16), dpToPixels(16), dpToPixels(14));
         }
         // Plan 1: in phone landscape, collapse the heavy fixed header and footer into the single
         // floating tab capsule row so the scrollable Bento area gets maximum vertical room.
@@ -2874,31 +2884,21 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             streamMenuCompactClose.setVisibility(compactPhoneLandscape ? View.VISIBLE : View.GONE);
         }
         if (streamInputColumnsContainer != null && streamInputLeftCol != null && streamInputRightCol != null) {
-            boolean twoColInput = drawerWidth >= dpToPixels(370);
-            streamInputColumnsContainer.setOrientation(twoColInput ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+            streamInputColumnsContainer.setOrientation(LinearLayout.VERTICAL);
             LinearLayout.LayoutParams leftLp = (LinearLayout.LayoutParams) streamInputLeftCol.getLayoutParams();
             LinearLayout.LayoutParams rightLp = (LinearLayout.LayoutParams) streamInputRightCol.getLayoutParams();
-            if (twoColInput) {
-                leftLp.width = 0;
-                leftLp.weight = 1f;
-                leftLp.setMarginEnd(dpToPixels(8));
-                rightLp.width = 0;
-                rightLp.weight = 1f;
-                rightLp.setMarginStart(0);
-            } else {
-                leftLp.width = LinearLayout.LayoutParams.MATCH_PARENT;
-                leftLp.weight = 0f;
-                leftLp.setMarginEnd(0);
-                rightLp.width = LinearLayout.LayoutParams.MATCH_PARENT;
-                rightLp.weight = 0f;
-                rightLp.setMarginStart(0);
-            }
+            leftLp.width = LinearLayout.LayoutParams.MATCH_PARENT;
+            leftLp.weight = 0f;
+            leftLp.setMarginEnd(0);
+            rightLp.width = LinearLayout.LayoutParams.MATCH_PARENT;
+            rightLp.weight = 0f;
+            rightLp.setMarginStart(0);
             streamInputLeftCol.setLayoutParams(leftLp);
             streamInputRightCol.setLayoutParams(rightLp);
         }
-        int quickTileHeight = dpToPixels(compactPhoneLandscape ? 44 : 56);
-        int quickTilePadTop = dpToPixels(compactPhoneLandscape ? 4 : 7);
-        int quickTilePadBottom = dpToPixels(compactPhoneLandscape ? 4 : 6);
+        int quickTileHeight = dpToPixels(compactPhoneLandscape ? 46 : 58);
+        int quickTilePadTop = dpToPixels(compactPhoneLandscape ? 5 : 8);
+        int quickTilePadBottom = dpToPixels(compactPhoneLandscape ? 4 : 7);
         LinearLayout quickGrid = findViewById(R.id.streamMenuQuickGrid);
         if (quickGrid != null && quickGrid.getChildCount() > 0 && quickGrid.getChildAt(0) instanceof LinearLayout) {
             LinearLayout dockRow = (LinearLayout) quickGrid.getChildAt(0);
@@ -3417,6 +3417,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
         showStreamToast(getString(enabled ? R.string.stream_toast_game_look_on : R.string.stream_toast_game_look_off));
         refreshRightDock();
+        updateStreamMenuSettingStates();
     }
 
     private boolean handleGameLookTouch(MotionEvent event) {
@@ -4025,13 +4026,23 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         streamMenuHandle = findViewById(R.id.streamMenuHandle);
         streamToastPill = findViewById(R.id.streamToastPill);
 
-        TextView hotBadge = findViewById(R.id.streamMenuHotBadge);
-        if (hotBadge != null) {
-            android.graphics.drawable.GradientDrawable badgeBg = new android.graphics.drawable.GradientDrawable();
-            badgeBg.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_ok_bg));
-            badgeBg.setCornerRadius(dpToPixels(999));
-            hotBadge.setBackground(badgeBg);
-            hotBadge.setPadding(dpToPixels(8), dpToPixels(2), dpToPixels(8), dpToPixels(2));
+        TextView titleView = findViewById(R.id.streamMenuTitle);
+        if (titleView != null && pcName != null && !pcName.trim().isEmpty()) {
+            titleView.setText(pcName.trim());
+        }
+        View statusDot = findViewById(R.id.streamMenuStatusDot);
+        if (statusDot != null) {
+            android.graphics.drawable.GradientDrawable dot = new android.graphics.drawable.GradientDrawable();
+            dot.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+            dot.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_ok));
+            statusDot.setBackground(dot);
+        }
+        if (streamMenuClose != null) {
+            android.graphics.drawable.GradientDrawable closeBg = new android.graphics.drawable.GradientDrawable();
+            closeBg.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_control));
+            closeBg.setCornerRadius(dpToPixels(999));
+            closeBg.setStroke(Math.max(1, dpToPixels(1)), ContextCompat.getColor(this, R.color.plan_b_stream_hairline));
+            streamMenuClose.setBackground(closeBg);
         }
 
         // The Plan B drawer floats on the physical right while its content follows reading order.
@@ -4077,10 +4088,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         localCursorMenuButton = addStreamBentoSwitch(streamPointerBentoCard, R.string.title_checkbox_local_cursor, prefConfig.localCursor);
         localCursorMenuButton.setOnClickListener(v -> setLocalCursorEnabled(!prefConfig.localCursor));
         if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
+            gameLookMenuButton = addStreamBentoSwitch(streamPointerBentoCard, R.string.stream_tool_game_look, gameLookMode);
+            gameLookMenuButton.setOnClickListener(v -> setGameLookMode(!gameLookMode));
             refreshTouchModeLabel();
         }
 
-        // Right Bento Column Top: Keyboard & Shortcuts merged into one clean card
+        // Right Bento Column Top: Keyboard, Tools & Shortcuts merged into one clean card
         LinearLayout keyboardCard = createStreamBentoSection(streamInputRightCol, R.string.stream_section_keyboard);
         addInputQuickActionPair(keyboardCard);
         addStreamBentoRow(keyboardCard, R.drawable.ic_stream_keyboard, R.string.stream_send_ctrl_alt_del,
@@ -4097,14 +4110,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     showStreamToast(getString(next ? R.string.stream_toast_vkeys_on : R.string.stream_toast_vkeys_off));
                 }
             });
-            virtualKeysEditMenuButton = addStreamBentoRow(keyboardCard, R.drawable.ic_settings,
-                    R.string.menu_edit_virtual_keys, true, view -> {
-                        setStreamMenuOpen(false, false);
-                        if (virtualKeyOverlay != null) {
-                            virtualKeyOverlay.setEditMode(true);
-                            updateStreamMenuSettingStates();
-                        }
-                    });
         }
         if (usesBottomShortcuts()) {
             SharedPreferences settings = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
@@ -4262,7 +4267,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         TextView[] tiles = {keyboardTile, displayTile, streamQuickPerfTile, streamQuickTouchTile};
         for (int i = 0; i < tiles.length; i++) {
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dpToPixels(56), 1f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dpToPixels(58), 1f);
             if (i < tiles.length - 1) lp.setMarginEnd(gap);
             dockRow.addView(tiles[i], lp);
         }
@@ -4280,12 +4285,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         tile.setSingleLine(true);
         tile.setEllipsize(android.text.TextUtils.TruncateAt.END);
         tile.setGravity(android.view.Gravity.CENTER);
-        tile.setMinHeight(dpToPixels(56));
-        tile.setPaddingRelative(dpToPixels(4), dpToPixels(7), dpToPixels(4), dpToPixels(6));
+        tile.setMinHeight(dpToPixels(58));
+        tile.setPaddingRelative(dpToPixels(4), dpToPixels(8), dpToPixels(4), dpToPixels(7));
         tile.setBackgroundResource(R.drawable.bg_stream_quick_tile);
         tile.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
         android.graphics.drawable.Drawable icon = getDrawable(iconRes).mutate();
-        int iconSize = dpToPixels(20);
+        int iconSize = dpToPixels(19);
         icon.setBounds(0, 0, iconSize, iconSize);
         icon.setTint(ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary));
         tile.setCompoundDrawablesRelative(null, icon, null, null);
@@ -4301,11 +4306,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private void updateQuickTileVisual(TextView tile, boolean active) {
         if (tile == null) return;
         tile.setSelected(active);
-        int accent = ContextCompat.getColor(this, R.color.plan_b_stream_accent);
-        tile.setTextColor(active ? accent : ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
+        tile.setTextColor(active ? android.graphics.Color.WHITE
+                : ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
         android.graphics.drawable.Drawable[] drawables = tile.getCompoundDrawablesRelative();
         if (drawables.length > 1 && drawables[1] != null) {
-            drawables[1].mutate().setTint(active ? accent
+            drawables[1].mutate().setTint(active ? android.graphics.Color.WHITE
                     : ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary));
         }
     }
@@ -4325,7 +4330,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         float density = getResources().getDisplayMetrics().density;
         android.graphics.drawable.GradientDrawable track = new android.graphics.drawable.GradientDrawable();
         track.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_bento_card));
-        track.setCornerRadius(999f * density);
+        track.setCornerRadius(12f * density);
         track.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(this, R.color.plan_b_stream_bento_rim));
         tabs.setBackground(track);
         int pad = dpToPixels(3);
@@ -4333,13 +4338,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         for (StreamMenuTab tab : StreamMenuTab.values()) {
             TextView button = new TextView(this);
             button.setText(tab.label);
-            button.setTextSize(13.5f);
+            button.setTextSize(13f);
             button.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
             button.setSingleLine(true);
+            button.setEllipsize(android.text.TextUtils.TruncateAt.END);
             button.setGravity(android.view.Gravity.CENTER);
-            button.setMinHeight(dpToPixels(38));
-            button.setMinWidth(dpToPixels(52));
-            button.setPaddingRelative(dpToPixels(10), dpToPixels(4), dpToPixels(10), dpToPixels(4));
+            button.setMinHeight(dpToPixels(34));
+            button.setMinWidth(0);
+            button.setPaddingRelative(dpToPixels(4), dpToPixels(4), dpToPixels(4), dpToPixels(4));
             button.setFocusable(true);
             com.limelight.utils.FluidMotion.installPressSpring(button, 0.96f);
             button.setOnClickListener(view -> selectStreamMenuTab(tab, false));
@@ -4354,7 +4360,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 }
             });
             streamTabButtons[tab.ordinal()] = button;
-            tabs.addView(button, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            tabs.addView(button, new LinearLayout.LayoutParams(0, dpToPixels(34), 1f));
         }
         tabs.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override
@@ -4376,18 +4382,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         boolean changed = selected != selectedStreamTab;
         selectedStreamTab = selected;
         float density = getResources().getDisplayMetrics().density;
-        int accentColor = ContextCompat.getColor(this, R.color.plan_b_stream_accent);
-        int onAccentColor = ContextCompat.getColor(this, R.color.plan_b_stream_on_accent);
+        int activeFill = 0xFF3261E7;
         int mutedColor = ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary);
         for (StreamMenuTab tab : StreamMenuTab.values()) {
             boolean active = tab == selected;
             TextView button = streamTabButtons[tab.ordinal()];
             button.setSelected(active);
-            button.setTextColor(active ? onAccentColor : mutedColor);
+            button.setTextColor(active ? android.graphics.Color.WHITE : mutedColor);
             if (active) {
                 android.graphics.drawable.GradientDrawable pill = new android.graphics.drawable.GradientDrawable();
-                pill.setColor(accentColor);
-                pill.setCornerRadius(999f * density);
+                pill.setColor(activeFill);
+                pill.setCornerRadius(9f * density);
                 button.setBackground(pill);
             } else {
                 button.setBackgroundColor(android.graphics.Color.TRANSPARENT);
@@ -4455,8 +4460,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         container.setOrientation(LinearLayout.HORIZONTAL);
         container.setPadding(dpToPixels(3), dpToPixels(3), dpToPixels(3), dpToPixels(3));
         android.graphics.drawable.GradientDrawable track = new android.graphics.drawable.GradientDrawable();
-        track.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_bento_card));
-        track.setCornerRadius(999f * density);
+        track.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_quick_tile));
+        track.setCornerRadius(11f * density);
         track.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(this, R.color.plan_b_stream_bento_rim));
         container.setBackground(track);
 
@@ -4467,7 +4472,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(dpToPixels(12), dpToPixels(8), dpToPixels(12), dpToPixels(6));
+        lp.setMargins(dpToPixels(14), dpToPixels(10), dpToPixels(14), dpToPixels(8));
         card.addView(container, lp);
     }
 
@@ -4486,25 +4491,57 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void addInputQuickActionPair(LinearLayout card) {
-        LinearLayout pairRow = new LinearLayout(this);
-        pairRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
         TextView kbBtn = createCompactActionChip(R.drawable.ic_stream_keyboard, R.string.shortcut_action_keyboard, v -> {
             setStreamMenuOpen(false, false);
             toggleKeyboard();
         });
-        TextView clipBtn = createCompactActionChip(R.drawable.ic_stream_keyboard, R.string.stream_send_clipboard, v -> {
+        TextView clipBtn = createCompactActionChip(R.drawable.ic_stream_keyboard, R.string.stream_tool_clipboard, v -> {
             setStreamMenuOpen(false, false);
             sendClipboardTextToHost();
         });
-        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, dpToPixels(38), 1f);
-        leftLp.setMarginEnd(dpToPixels(6));
-        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, dpToPixels(38), 1f);
-        pairRow.addView(kbBtn, leftLp);
-        pairRow.addView(clipBtn, rightLp);
+        LinearLayout.LayoutParams leftLp1 = new LinearLayout.LayoutParams(0, dpToPixels(38), 1f);
+        leftLp1.setMarginEnd(dpToPixels(7));
+        row1.addView(kbBtn, leftLp1);
+        row1.addView(clipBtn, new LinearLayout.LayoutParams(0, dpToPixels(38), 1f));
+        grid.addView(row1, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        if (!television || UiHelper.isTouchscreenClient(this)) {
+            LinearLayout row2 = new LinearLayout(this);
+            row2.setOrientation(LinearLayout.HORIZONTAL);
+            TextView rightDockBtn = createCompactActionChip(R.drawable.ic_settings, R.string.stream_tool_right_dock, v -> {
+                setStreamMenuOpen(false, false);
+                com.limelight.piulink.StreamRightDockEditor.show(this, () -> {
+                    refreshRightDock();
+                    applyResponsiveStreamOverlayLayout();
+                });
+            });
+            virtualKeysEditMenuButton = createCompactActionChip(R.drawable.ic_settings_touch, R.string.stream_tool_wasd_layout, v -> {
+                setStreamMenuOpen(false, false);
+                if (virtualKeyOverlay != null) {
+                    virtualKeyOverlay.setEditMode(true);
+                    updateStreamMenuSettingStates();
+                }
+            });
+            LinearLayout.LayoutParams leftLp2 = new LinearLayout.LayoutParams(0, dpToPixels(38), 1f);
+            leftLp2.setMarginEnd(dpToPixels(7));
+            row2.addView(rightDockBtn, leftLp2);
+            row2.addView(virtualKeysEditMenuButton, new LinearLayout.LayoutParams(0, dpToPixels(38), 1f));
+            LinearLayout.LayoutParams row2Lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            row2Lp.topMargin = dpToPixels(7);
+            grid.addView(row2, row2Lp);
+        }
+
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(dpToPixels(12), dpToPixels(8), dpToPixels(12), dpToPixels(6));
-        card.addView(pairRow, lp);
+        lp.setMargins(dpToPixels(14), dpToPixels(10), dpToPixels(14), dpToPixels(8));
+        card.addView(grid, lp);
     }
 
     private TextView createCompactActionChip(int iconRes, int labelRes, View.OnClickListener listener) {
@@ -4534,19 +4571,18 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private void refreshTouchModeLabel() {
         boolean trackpad = prefConfig.touchscreenTrackpad;
         float density = getResources().getDisplayMetrics().density;
-        int accent = ContextCompat.getColor(this, R.color.plan_b_stream_accent);
-        int onAccent = ContextCompat.getColor(this, R.color.plan_b_stream_on_accent);
+        int activeFill = 0xFF3261E7;
         int muted = ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary);
         if (touchModeTrackpadPill != null && touchModeDirectPill != null) {
             TextView[] pills = {touchModeTrackpadPill, touchModeDirectPill};
             boolean[] states = {trackpad, !trackpad};
             for (int i = 0; i < 2; i++) {
                 pills[i].setSelected(states[i]);
-                pills[i].setTextColor(states[i] ? onAccent : muted);
+                pills[i].setTextColor(states[i] ? android.graphics.Color.WHITE : muted);
                 if (states[i]) {
                     android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-                    bg.setColor(accent);
-                    bg.setCornerRadius(999f * density);
+                    bg.setColor(activeFill);
+                    bg.setCornerRadius(8f * density);
                     pills[i].setBackground(bg);
                 } else {
                     pills[i].setBackgroundColor(android.graphics.Color.TRANSPARENT);
@@ -4808,6 +4844,45 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private View addStreamFooterExitPill(LinearLayout footer, View.OnClickListener clickListener) {
+        footer.removeAllViews();
+        View divider = new View(this);
+        divider.setBackgroundColor(ContextCompat.getColor(this, R.color.plan_b_stream_hairline));
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dpToPixels(1)));
+        divLp.bottomMargin = dpToPixels(10);
+        footer.addView(divider, divLp);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+
+        TextView settingsLink = new TextView(this);
+        settingsLink.setText(R.string.stream_quick_settings);
+        settingsLink.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_accent));
+        settingsLink.setTextSize(13.5f);
+        settingsLink.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        settingsLink.setSingleLine(true);
+        settingsLink.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
+        settingsLink.setMinHeight(dpToPixels(38));
+        settingsLink.setPaddingRelative(dpToPixels(4), 0, dpToPixels(8), 0);
+        android.graphics.drawable.Drawable chevron = getDrawable(R.drawable.ic_section_next).mutate();
+        int chevronSize = dpToPixels(11);
+        chevron.setBounds(0, 0, chevronSize, chevronSize);
+        chevron.setTint(ContextCompat.getColor(this, R.color.plan_b_stream_accent));
+        settingsLink.setCompoundDrawablesRelative(null, null, chevron, null);
+        settingsLink.setCompoundDrawablePadding(dpToPixels(5));
+        settingsLink.setClickable(true);
+        settingsLink.setFocusable(true);
+        settingsLink.setOnClickListener(v -> {
+            setStreamMenuOpen(false, false);
+            startActivity(new Intent(this, com.limelight.preferences.StreamSettings.class));
+        });
+        row.addView(settingsLink, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dpToPixels(38)));
+
+        View spacer = new View(this);
+        row.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
         LinearLayout pill = new LinearLayout(this);
         pill.setOrientation(LinearLayout.HORIZONTAL);
         pill.setGravity(android.view.Gravity.CENTER);
@@ -4816,8 +4891,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         pill.setFocusable(true);
         pill.setFocusableInTouchMode(false);
         pill.setDefaultFocusHighlightEnabled(false);
-        pill.setMinimumHeight(dpToPixels(44));
-        pill.setPaddingRelative(dpToPixels(16), dpToPixels(0), dpToPixels(16), dpToPixels(0));
+        pill.setMinimumHeight(dpToPixels(38));
+        pill.setPaddingRelative(dpToPixels(14), dpToPixels(0), dpToPixels(14), dpToPixels(0));
         pill.setContentDescription(getString(R.string.stream_tab_exit));
         com.limelight.utils.FluidMotion.installPressSpring(pill, 0.97f);
         pill.setOnClickListener(clickListener);
@@ -4828,21 +4903,23 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         icon.setTint(roseText);
         iconView.setImageDrawable(icon);
         iconView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dpToPixels(18), dpToPixels(18));
-        iconLp.setMarginEnd(dpToPixels(8));
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dpToPixels(16), dpToPixels(16));
+        iconLp.setMarginEnd(dpToPixels(6));
         pill.addView(iconView, iconLp);
 
         TextView label = new TextView(this);
         label.setText(R.string.stream_tab_exit);
         label.setTextColor(roseText);
-        label.setTextSize(14.5f);
+        label.setTextSize(13.5f);
         label.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         label.setSingleLine(true);
         pill.addView(label, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        footer.addView(pill, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dpToPixels(44)));
+        row.addView(pill, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dpToPixels(38)));
+        footer.addView(row, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         return pill;
     }
 
@@ -5255,6 +5332,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             ((android.widget.Switch)localCursorMenuButton).setChecked(prefConfig.localCursor);
         else updateBooleanMenuButton(localCursorMenuButton,
                 R.string.title_checkbox_local_cursor, prefConfig.localCursor);
+        if (gameLookMenuButton instanceof android.widget.Switch)
+            ((android.widget.Switch)gameLookMenuButton).setChecked(gameLookMode);
+        else updateBooleanMenuButton(gameLookMenuButton,
+                R.string.stream_tool_game_look, gameLookMode);
         if (virtualKeyOverlay != null) {
             if (virtualKeysMenuButton instanceof android.widget.Switch)
                 ((android.widget.Switch)virtualKeysMenuButton).setChecked(virtualKeyOverlay.isEnabled());

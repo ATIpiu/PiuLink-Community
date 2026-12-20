@@ -444,7 +444,7 @@ public final class MobileSettingsOverview extends LinearLayout {
         // 4. 音频 (Audio)
         audioGroup = column();
         rightColumn.addView(audioGroup, new LayoutParams(-1, -2));
-        addSectionHeading(audioGroup, R.string.settings_group_audio_gamepad, true);
+        addSectionHeading(audioGroup, R.string.settings_sound, true);
         LinearLayout audioGamepadCard = createGroupCard(audioGroup);
 
         // Inline Audio Channels segmented selector (2.0 / 5.1 / 7.1)
@@ -454,7 +454,7 @@ public final class MobileSettingsOverview extends LinearLayout {
         audioSegWrap.setPaddingRelative(dp(16), dp(12), dp(16), dp(12));
         TextView audioSegLabel = label(14.5f, R.color.piulink_text_primary);
         audioSegLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        audioSegLabel.setText(R.string.settings_row_sound_channels);
+        audioSegLabel.setText(R.string.settings_sound);
         audioSegWrap.addView(audioSegLabel, new LayoutParams(0, -2, 1));
         LinearLayout audioTrack = createSegmentTrack();
         for (int i = 0; i < AUDIO_CHANNEL_VALUES.length; i++) {
@@ -482,7 +482,7 @@ public final class MobileSettingsOverview extends LinearLayout {
         // 5. 工具与帮助 (Tools & Help)
         toolsGroup = column();
         rightColumn.addView(toolsGroup, new LayoutParams(-1, -2));
-        addSectionHeading(toolsGroup, R.string.settings_group_tools, false);
+        addSectionHeading(toolsGroup, R.string.settings_group_tools, true);
         LinearLayout toolsCard = createGroupCard(toolsGroup);
         autoUnlockValue = addActionRow(toolsCard, R.string.settings_auto_unlock_title, true, true,
                 () -> AutoUnlockDialog.showForSavedHosts(activity, () -> refresh(false)));

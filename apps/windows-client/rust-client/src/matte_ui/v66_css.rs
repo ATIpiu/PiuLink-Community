@@ -197,23 +197,23 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     gap: 16px;
 }
 
-.v6-brand-btn {
+#piulink-demo .v6-brand-btn {
     display: inline-flex;
     align-items: center;
     gap: 9px;
-    font-size: 21px;
-    font-weight: 720;
-    letter-spacing: -0.75px;
+    font-size: 20px !important;
+    font-weight: 720 !important;
+    letter-spacing: -0.7px;
     line-height: 1;
-    color: var(--v6-text);
-    background: transparent;
-    border: 0;
+    color: var(--v6-text) !important;
+    background: transparent !important;
+    border: 0 !important;
     padding: 6px 4px;
     border-radius: 10px;
     cursor: pointer;
     transition: opacity .16s var(--v6-ease);
 }
-.v6-brand-btn:hover {
+#piulink-demo .v6-brand-btn:hover {
     opacity: .84;
 }
 .v6-brand-mark {
@@ -322,6 +322,11 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     top: 50%;
     transform: translateY(-50%);
     z-index: 25;
+}
+@media (max-width: 1440px) {
+    #piulink-demo .v6-topacts {
+        padding-right: 116px;
+    }
 }
 #piulink-demo .v6-win-controls .p-icon-button {
     width: 32px;
@@ -560,6 +565,9 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     gap: 24px !important;
     align-items: start !important;
 }
+#piulink-demo .p-home-shell.is-few-devices .p-home-top {
+    align-items: stretch !important;
+}
 
 .v6-leftpane {
     min-width: 0;
@@ -568,62 +576,124 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     gap: 0;
 }
 
-/* V6.6 Hero Feature Card */
+/* V6.6 Hero Feature Card (1:1 alpine twilight/sunrise gradient backdrop) */
 #piulink-demo .p-hero-card {
     border-radius: 20px !important;
     background: linear-gradient(120deg, #102a5c 0%, #1d4696 52%, #295fd1 100%) !important;
     border: none !important;
     color: #ffffff !important;
-    padding: 25px 30px 26px !important;
-    min-height: 236px;
-    box-shadow: 0 6px 20px rgba(18, 54, 121, .14) !important;
+    padding: 24px 28px 26px !important;
+    min-height: 246px;
+    box-shadow: 0 8px 24px rgba(18, 54, 121, .16) !important;
     position: relative;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+}
+.v6-hero-bg {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+}
+.v6-hero-bg svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+}
+#piulink-demo .p-hero-card .p-hero {
+    position: relative;
+    z-index: 1;
+    display: flex !important;
+    flex-direction: column !important;
+    justify-content: space-between !important;
+    align-items: stretch !important;
+    gap: 18px !important;
+    flex: 1;
+    padding: 0 !important;
+    margin: 0 !important;
+}
+.v6-hero-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
 }
 #piulink-demo .p-hero-card .p-eyebrow {
-    color: rgba(240, 246, 255, .86) !important;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: rgba(240, 246, 255, .90) !important;
     font-size: 13px;
-    font-weight: 550;
+    font-weight: 540;
+    margin: 0 !important;
+}
+#piulink-demo .p-hero-card .p-hero-text {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    max-width: 100%;
 }
 #piulink-demo .p-hero-card h1 {
     color: #ffffff !important;
-    font-size: clamp(30px, 3vw, 40px) !important;
-    font-weight: 650 !important;
-    letter-spacing: -1px !important;
+    font-size: clamp(28px, 2.8vw, 38px) !important;
+    font-weight: 660 !important;
+    letter-spacing: -0.9px !important;
     line-height: 1.15 !important;
-    margin: 8px 0 10px !important;
+    margin: 6px 0 10px !important;
+    text-shadow: 0 2px 12px rgba(8, 22, 54, .24);
 }
 #piulink-demo .p-hero-card .p-hero-status,
 #piulink-demo .p-hero-card .p-connect-status {
     color: rgba(244, 248, 255, .92) !important;
+    font-size: 13.5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    margin: 0 !important;
 }
 #piulink-demo .p-hero-card .p-hero-more {
-    background: rgba(17, 33, 83, .28) !important;
+    position: static !important;
+    background: rgba(17, 33, 83, .30) !important;
     color: #ffffff !important;
     border: none !important;
     border-radius: 50% !important;
-    width: 34px;
-    height: 34px;
+    width: 34px !important;
+    height: 34px !important;
+    padding: 0 !important;
+    flex: none;
+    backdrop-filter: blur(6px);
 }
 #piulink-demo .p-hero-card .p-hero-more:hover {
-    background: rgba(20, 41, 86, .55) !important;
+    background: rgba(20, 41, 86, .58) !important;
+}
+#piulink-demo .p-hero-card .p-connect-row {
+    margin-top: 22px !important;
+    display: flex;
+    align-items: center;
+    gap: 10px;
 }
 #piulink-demo .p-hero-card #p-connect-main.p-primary {
     background: #ffffff !important;
     color: #17305a !important;
     border: 0 !important;
+    border-radius: 11px !important;
     height: 41px !important;
     padding: 0 20px !important;
-    font-weight: 630 !important;
-    box-shadow: 0 2px 10px rgba(3, 28, 73, .18) !important;
+    font-size: 14px !important;
+    font-weight: 640 !important;
+    gap: 8px !important;
+    box-shadow: 0 3px 12px rgba(3, 28, 73, .20) !important;
 }
 #piulink-demo .p-hero-card #p-connect-main.p-primary:hover:not(:disabled) {
-    background: #e6efff !important;
+    background: #edf3ff !important;
     color: #1240a2 !important;
 }
 #piulink-demo .p-hero-card .p-cancel {
-    background: rgba(255, 255, 255, .16) !important;
+    background: rgba(255, 255, 255, .18) !important;
     color: #ffffff !important;
-    border: 1px solid rgba(255, 255, 255, .24) !important;
+    border: 1px solid rgba(255, 255, 255, .28) !important;
+    height: 41px !important;
 }
 
 /* Empty State Card */
@@ -643,14 +713,14 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 17px !important;
+    font-size: 16px !important;
     font-weight: 650 !important;
     color: var(--v6-text) !important;
-    letter-spacing: -0.21px;
-    margin: 0 2px 13px !important;
+    letter-spacing: -0.2px;
+    margin: 0 2px 12px !important;
 }
 .v6-count {
-    font-size: 14px;
+    font-size: 13.5px;
     margin-left: 6px;
     font-weight: 540;
     color: var(--v6-mute);
@@ -663,7 +733,7 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     border: 1px solid var(--v6-line) !important;
     border-radius: 18px !important;
     box-shadow: var(--v6-shadow) !important;
-    padding: 0 22px !important;
+    padding: 4px 20px !important;
 }
 #piulink-demo .p-device-card {
     background: transparent !important;
@@ -671,29 +741,115 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     border-radius: 0 !important;
     box-shadow: none !important;
     padding: 0 !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 12px !important;
+    min-height: 74px;
 }
 #piulink-demo .p-device-card + .p-device-card {
     border-top: 1px solid var(--v6-line) !important;
 }
 #piulink-demo .p-device-main {
-    min-height: 70px;
-    padding: 12px 4px !important;
+    min-height: 64px;
+    padding: 10px 8px 10px 2px !important;
     background: transparent !important;
     border: none !important;
     border-radius: 10px;
-    width: 100%;
-    display: flex;
+    flex: 1;
+    min-width: 0;
+    display: grid !important;
+    grid-template-columns: 38px minmax(0, 1.35fr) minmax(110px, 0.9fr);
     align-items: center;
     gap: 14px;
+    text-align: left;
     color: var(--v6-text) !important;
+    cursor: pointer;
 }
 #piulink-demo .p-device-main:hover {
     background: var(--v6-hover) !important;
 }
+.v6-dev-thumb {
+    width: 38px;
+    height: 30px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, #3261e7 0%, #6898ff 100%);
+    color: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 2px 6px rgba(49, 95, 223, .22);
+    flex: none;
+}
+.v6-dev-thumb-sm {
+    width: 34px;
+    height: 26px;
+    border-radius: 7px;
+}
+.v6-dev-info {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
 #piulink-demo .p-device-name {
-    font-size: 15px;
-    font-weight: 610;
+    font-size: 14.5px;
+    font-weight: 620;
     color: var(--v6-text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.v6-dev-sub {
+    font-size: 12px;
+    color: var(--v6-mute);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.v6-dev-status {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+.v6-dev-status-top {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 550;
+    color: var(--v6-live);
+}
+.v6-dev-status-sub {
+    font-size: 12px;
+    color: var(--v6-mute);
+}
+.v6-dev-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+}
+#piulink-demo .v6-dev-connect {
+    min-width: 58px;
+    height: 32px !important;
+    padding: 0 14px !important;
+    border-radius: 8px !important;
+    font-weight: 600 !important;
+}
+#piulink-demo .v6-dev-more {
+    width: 32px !important;
+    height: 32px !important;
+    border-radius: 8px !important;
+    background: transparent !important;
+    border: none !important;
+    color: var(--v6-mute) !important;
+    box-shadow: none !important;
+}
+#piulink-demo .v6-dev-more:hover {
+    background: var(--v6-hover) !important;
+    color: var(--v6-text) !important;
 }
 
 /* Right Local Host Card (.p-host-home-card -> V6.6 .local) */
@@ -702,59 +858,121 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     border: 1px solid var(--v6-line) !important;
     border-radius: 18px !important;
     box-shadow: var(--v6-shadow) !important;
-    padding: 24px 26px 0 !important;
+    padding: 22px 24px 0 !important;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    min-height: 440px;
+    min-height: 416px;
 }
 #piulink-demo .p-host-home-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    margin-bottom: 12px;
+    margin-bottom: 8px;
 }
 #piulink-demo .p-host-home-head h2 {
     margin: 0;
-    font-size: 17px;
+    font-size: 16.5px;
     font-weight: 650;
     color: var(--v6-text);
 }
-#piulink-demo .p-host-sub {
-    color: var(--v6-sub) !important;
-    font-size: 12.5px;
-    display: block;
-    margin-bottom: 14px;
+.v6-host-center {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 18px 8px 20px;
+    gap: 8px;
 }
-#piulink-demo .p-host-toggle-row {
-    border-top: 1px solid var(--v6-line);
-    padding: 16px 0;
+.v6-host-art {
+    width: 172px;
+    max-width: 100%;
+    margin-bottom: 6px;
+}
+.v6-host-art svg {
+    width: 100%;
+    height: auto;
+    display: block;
+}
+.v6-host-name {
+    font-size: 16px;
+    font-weight: 650;
+    color: var(--v6-text);
+    letter-spacing: -0.2px;
+}
+.v6-host-status {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--v6-sub);
+}
+.v6-host-actions {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 14px;
+}
+#piulink-demo .v6-host-copy-btn {
+    flex: 1;
+    height: 38px !important;
+    border-radius: 10px !important;
+    font-weight: 600 !important;
+    justify-content: center;
+}
+#piulink-demo .v6-host-icon-btn {
+    width: 38px !important;
+    height: 38px !important;
+    padding: 0 !important;
+    border-radius: 10px !important;
+    flex: none;
+    justify-content: center;
+}
+#piulink-demo .p-qr-inline-frame {
+    background: #ffffff;
+    border: 1px solid var(--v6-line);
+    border-radius: 14px;
+    padding: 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 4px;
 }
 #piulink-demo .p-host-footer-rows {
-    margin-top: 16px;
+    margin-top: 4px;
     border-top: 1px solid var(--v6-line);
-    padding: 4px 0 8px;
+    padding: 6px 0 10px;
 }
 #piulink-demo .p-host-row-btn {
     background: transparent !important;
     border: none !important;
-    padding: 14px 4px !important;
+    padding: 11px 6px !important;
     color: var(--v6-text) !important;
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 560;
     border-radius: 10px;
     width: 100%;
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 9px;
+    cursor: pointer;
 }
 #piulink-demo .p-host-row-btn:hover {
     background: var(--v6-hover) !important;
     color: var(--v6-blue) !important;
+}
+.v6-host-foot-label {
+    flex: 1;
+    text-align: left;
+}
+.v6-host-foot-meta {
+    font-size: 12.5px;
+    font-weight: 520;
+    color: var(--v6-mute);
 }
 
 /* ==========================================================================
@@ -946,14 +1164,18 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
 .v6-card-rows .v6-row-div {
     border-top: 1px solid var(--v6-line) !important;
 }
-.v6-card-rows .p-setting-row > span {
+.v6-card-rows .p-setting-row > span:first-child {
     font-size: 14px;
     font-weight: 540;
     color: var(--v6-text);
     flex: 1;
     min-width: 0;
 }
-.v6-card-rows .p-setting-row > span small {
+.v6-card-rows .p-setting-row > .p-badge {
+    flex: none !important;
+    width: auto !important;
+}
+.v6-card-rows .p-setting-row > span:first-child small {
     display: block;
     font-size: 12.5px;
     font-weight: 400;
@@ -1031,10 +1253,68 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     box-shadow: none !important;
     padding: 0 !important;
 }
+#piulink-demo .p-cockpit-client-card .p-modal-body {
+    padding: 0 !important;
+    margin: 0 !important;
+    overflow: visible !important;
+    max-height: none !important;
+}
+#piulink-demo .p-cockpit-client-card .p-modal-foot {
+    padding: 20px 0 0 !important;
+    margin-top: 26px !important;
+    border-top: 1px solid var(--v6-line) !important;
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+}
+#piulink-demo .v6-card-rows .p-setting-row > select.p-field {
+    width: auto !important;
+    min-width: 168px;
+    max-width: 260px;
+    height: 36px;
+    flex: none !important;
+}
+#piulink-demo .v6-field-block input.p-field {
+    width: 100% !important;
+    box-sizing: border-box;
+}
+.v6-num-unit {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+}
+#piulink-demo .v6-num-input {
+    width: 96px !important;
+    min-width: 96px;
+    height: 34px;
+    min-height: 34px;
+    text-align: left;
+    padding: 5px 10px !important;
+}
+.v6-unit-label {
+    font-size: 13px;
+    color: var(--v6-mute);
+    min-width: 20px;
+}
 #piulink-demo .p-host-bento-grid {
     display: flex !important;
     flex-direction: column !important;
+    align-items: stretch !important;
+    width: 100% !important;
+    max-width: none !important;
     gap: 0 !important;
+}
+#piulink-demo .p-cockpit-shell .sec-list,
+#piulink-demo .p-cockpit-shell .sec-row,
+#piulink-demo .p-cockpit-shell .p-bento-grid,
+#piulink-demo .p-cockpit-shell .p-host-status-bar {
+    width: 100% !important;
+    max-width: none !important;
+    box-sizing: border-box;
+}
+#piulink-demo .sec-list > .p-bento-grid {
+    margin: 0 !important;
 }
 #piulink-demo .p-bento-seg {
     border-radius: 10px !important;
@@ -1081,31 +1361,235 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
 }
 
 /* ==========================================================================
-   V6.6 In-Window File Transfer Page (文件传输)
+   V6.6 In-Window File Transfer Page (文件传输 — 1:1 with p29_2k.png)
    ========================================================================== */
 .v6-files-page {
     width: min(1136px, 90%);
     margin: 0 auto;
     padding: 0 0 42px;
 }
-.v6-files-card {
-    border: 1px solid var(--v6-line);
-    background: var(--v6-paper);
-    border-radius: 18px;
-    box-shadow: var(--v6-shadow);
-    padding: 20px 24px;
+.v6-files-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.85fr) minmax(290px, 1fr);
+    gap: 24px;
+    align-items: start;
+}
+.v6-files-main {
+    min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 16px;
 }
-.v6-files-actions {
+.v6-drop-card {
+    padding: 36px 28px 22px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+}
+.v6-drop-icon {
+    width: 46px;
+    height: 46px;
+    border-radius: 13px;
+    background: var(--v6-tint);
+    color: var(--v6-blue);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 14px;
+}
+.v6-drop-card h2 {
+    margin: 0;
+    font-size: 16.5px;
+    font-weight: 650;
+    color: var(--v6-text);
+}
+.v6-drop-sub {
+    margin: 6px 0 20px;
+    font-size: 13px;
+    color: var(--v6-sub);
+}
+.v6-drop-controls {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+#piulink-demo .v6-drop-select {
+    width: auto !important;
+    min-width: 168px;
+    max-width: 240px;
+    height: 38px;
+    flex: none;
+}
+.v6-recv-strip {
+    margin-top: 22px;
+    padding-top: 14px;
+    border-top: 1px solid var(--v6-line);
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--v6-sub);
+}
+.v6-recv-text {
+    min-width: 0;
+}
+.v6-history-section {
+    margin-top: 24px;
+}
+.v6-history-list {
+    padding: 4px 20px;
+}
+.v6-history-empty {
+    padding: 24px 0;
+    text-align: center;
+    font-size: 13px;
+    color: var(--v6-mute);
+}
+.v6-history-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-    padding-top: 14px;
+    gap: 14px;
+    padding: 15px 0;
+}
+.v6-history-row + .v6-history-row {
     border-top: 1px solid var(--v6-line);
+}
+.v6-history-info {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+.v6-history-info strong {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--v6-text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.v6-history-info small {
+    font-size: 12px;
+    color: var(--v6-mute);
+}
+.v6-history-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+}
+.v6-xfer-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 560;
+}
+.v6-xfer-pill.is-done {
+    background: var(--v6-mint);
+    color: var(--v6-live);
+}
+.v6-xfer-pill.is-sending {
+    background: var(--v6-tint);
+    color: var(--v6-blue);
+}
+.v6-xfer-pill.is-failed {
+    background: var(--v6-rose);
+    color: var(--v6-red);
+}
+.v6-files-side {
+    padding: 20px 20px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.v6-files-side h3 {
+    margin: 0;
+    font-size: 15.5px;
+    font-weight: 650;
+    color: var(--v6-text);
+}
+.v6-side-devs {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.v6-side-dev-row {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    border-radius: 10px;
+    padding: 9px 10px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color .15s;
+}
+.v6-side-dev-row:hover {
+    background: var(--v6-hover);
+}
+.v6-side-dev-row.is-selected {
+    background: var(--v6-tint);
+}
+.v6-side-dev-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+.v6-side-dev-info strong {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--v6-text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.v6-side-dev-info small {
+    font-size: 12px;
+    color: var(--v6-mute);
+}
+.v6-side-check {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--v6-blue);
+    flex: none;
+}
+.v6-side-foot-btn {
+    margin-top: 4px;
+    width: 100%;
+    height: 38px;
+    border-radius: 10px;
+    border: 0;
+    background: var(--v6-soft);
+    color: var(--v6-text);
+    font-size: 13px;
+    font-weight: 560;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    cursor: pointer;
+    transition: background-color .15s, color .15s;
+}
+.v6-side-foot-btn:hover {
+    background: var(--v6-hover);
+    color: var(--v6-blue);
+}
+@media (max-width: 900px) {
+    .v6-files-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
 }
 
 /* ==========================================================================

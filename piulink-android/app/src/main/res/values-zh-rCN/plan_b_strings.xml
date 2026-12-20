@@ -59,4 +59,12 @@
     <string name="stream_toast_lock_on_disconnect_unsupported">当前主机暂不支持断开后自动锁屏</string>
     <string name="stream_send_ctrl_alt_del">发送 Ctrl+Alt+Del</string>
     <string name="stream_toast_sent_ctrl_alt_del">已发送 Ctrl+Alt+Del</string>
+    <string name="stream_tool_game_look">3D 游戏视角</string>
+    <string name="stream_tool_right_dock">右侧按钮</string>
+    <string name="stream_tool_wasd_layout">WASD 布局</string>
+    <string name="stream_tool_clipboard">发送剪贴板</string>
+    <string name="stream_display_mode_label">显示模式</string>
+    <string name="stream_display_mode_physical">物理屏</string>
+    <string name="stream_display_mode_super">超级屏</string>
+    <string name="stream_display_mode_virtual">附加虚拟屏</string>
 </resources>

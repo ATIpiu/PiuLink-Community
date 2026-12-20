@@ -13,6 +13,36 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
     return PLRightDockIsChinese() ? zh : en;
 }
 
+static NSString *PLDockCompactLabel(PLRightDockItem *item) {
+    if (item.label.length > 0) return item.label;
+    if (item.type == PLRightDockItemTypeShortcut) {
+        return [PLRightDockConfig formatChordWithKeyCode:item.keyCode modifiers:item.modifiers];
+    }
+    static NSDictionary<NSString *, NSArray<NSString *> *> *shortNames = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        shortNames = @{
+            @"keyboard": @[@"Keys", @"键盘"],
+            @"show_desktop": @[@"Desk", @"桌面"],
+            @"screenshot": @[@"Snip", @"截屏"],
+            @"print_screen": @[@"Shot", @"截图"],
+            @"task_view": @[@"Tasks", @"任务"],
+            @"window_next": @[@"Next", @"切窗"],
+            @"window_previous": @[@"Prev", @"上窗"],
+            @"close_window": @[@"Close", @"关闭"],
+            @"task_manager": @[@"Mgr", @"任务"],
+            @"stats": @[@"HUD", @"HUD"],
+            @"game_look": @[@"3D", @"3D视角"],
+            @"virtual_wasd": @[@"WASD", @"WASD"],
+            @"edit_wasd": @[@"Edit", @"编辑"],
+            @"menu": @[@"Menu", @"菜单"],
+        };
+    });
+    NSArray<NSString *> *pair = shortNames[item.action];
+    if (pair.count == 2) return PLDockText(pair[0], pair[1]);
+    return [item displayLabel];
+}
+
 @implementation PLRightDockItem
 
 + (instancetype)functionItem:(NSString *)action {
@@ -270,9 +300,9 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
         self.translatesAutoresizingMaskIntoConstraints = NO;
         self.backgroundColor = UIColor.clearColor;
         self.clipsToBounds = NO;
-        self.layer.shadowColor = [UIColor colorWithRed:0.05 green:0.10 blue:0.27 alpha:1.0].CGColor;
-        self.layer.shadowOpacity = 0.22;
-        self.layer.shadowRadius = 14.0;
+        self.layer.shadowColor = [UIColor colorWithRed:0.06 green:0.12 blue:0.28 alpha:1.0].CGColor;
+        self.layer.shadowOpacity = 0.16;
+        self.layer.shadowRadius = 16.0;
         self.layer.shadowOffset = CGSizeMake(0, 6);
         _activeActions = [NSMutableSet set];
 
@@ -280,7 +310,7 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
         _glassView = [[UIVisualEffectView alloc] initWithEffect:solid ? nil :
             [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial]];
         _glassView.translatesAutoresizingMaskIntoConstraints = NO;
-        _glassView.layer.cornerRadius = 16;
+        _glassView.layer.cornerRadius = 18;
         _glassView.layer.cornerCurve = kCACornerCurveContinuous;
         _glassView.layer.borderWidth = 1;
         _glassView.clipsToBounds = YES;
@@ -290,6 +320,7 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
         _stack = [[UIStackView alloc] init];
         _stack.translatesAutoresizingMaskIntoConstraints = NO;
         _stack.axis = UILayoutConstraintAxisVertical;
+        _stack.alignment = UIStackViewAlignmentFill;
         _stack.spacing = 4;
         [_glassView.contentView addSubview:_stack];
 
@@ -325,8 +356,11 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
 }
 
 - (void)applyVisualStateForButton:(UIButton *)button active:(BOOL)active {
-    button.tintColor = active ? PLClientPrimaryInk() : PLClientInk();
-    button.backgroundColor = active ? PLClientPrimaryFill() : UIColor.clearColor;
+    UIButtonConfiguration *cfg = button.configuration ? [button.configuration copy] : UIButtonConfiguration.plainButtonConfiguration;
+    cfg.baseForegroundColor = active ? PLClientPrimaryInk() : PLClientInk();
+    cfg.background.backgroundColor = active ? PLClientPrimaryFill() : UIColor.clearColor;
+    button.configuration = cfg;
+    button.selected = active;
 }
 
 - (void)reloadButtons {
@@ -336,27 +370,37 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
     }
     self.items = [PLRightDockConfig loadItems];
     UIImageSymbolConfiguration *symCfg =
-        [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightMedium];
+        [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightMedium];
     for (NSUInteger i = 0; i < self.items.count; i++) {
         PLRightDockItem *item = self.items[i];
-        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIButtonConfiguration *cfg = UIButtonConfiguration.plainButtonConfiguration;
+        cfg.image = [UIImage systemImageNamed:item.icon withConfiguration:symCfg]
+            ?: [UIImage systemImageNamed:@"bolt.fill" withConfiguration:symCfg];
+        cfg.title = PLDockCompactLabel(item);
+        cfg.imagePlacement = NSDirectionalRectEdgeTop;
+        cfg.imagePadding = 3;
+        cfg.titleLineBreakMode = NSLineBreakByTruncatingTail;
+        cfg.contentInsets = NSDirectionalEdgeInsetsMake(6, 3, 5, 3);
+        cfg.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+        cfg.background.cornerRadius = 12;
+        cfg.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *incoming) {
+            NSMutableDictionary *attrs = incoming.mutableCopy;
+            attrs[NSFontAttributeName] = [UIFont systemFontOfSize:10 weight:UIFontWeightMedium];
+            return attrs;
+        };
+        UIButton *button = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
         button.tag = (NSInteger)i;
         button.translatesAutoresizingMaskIntoConstraints = NO;
-        button.layer.cornerRadius = 11;
-        button.layer.cornerCurve = kCACornerCurveContinuous;
         button.accessibilityLabel = [item displayLabel];
         BOOL isActive = (item.type == PLRightDockItemTypeFunction && [self.activeActions containsObject:item.action]);
         [self applyVisualStateForButton:button active:isActive];
-        UIImage *img = [UIImage systemImageNamed:item.icon withConfiguration:symCfg]
-            ?: [UIImage systemImageNamed:@"bolt.fill" withConfiguration:symCfg];
-        [button setImage:img forState:UIControlStateNormal];
         [button addTarget:self action:@selector(handleButtonTap:) forControlEvents:UIControlEventTouchUpInside];
         UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc]
                                                initWithTarget:self action:@selector(handleLongPress:)];
         [button addGestureRecognizer:press];
         [NSLayoutConstraint activateConstraints:@[
-            [button.widthAnchor constraintEqualToConstant:40],
-            [button.heightAnchor constraintEqualToConstant:40],
+            [button.widthAnchor constraintEqualToConstant:48],
+            [button.heightAnchor constraintGreaterThanOrEqualToConstant:46],
         ]];
         [self.stack addArrangedSubview:button];
     }
@@ -541,6 +585,7 @@ static NSString *PLDockText(NSString *en, NSString *zh) {
             }
             [sheet addAction:[UIAlertAction actionWithTitle:PLDockText(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
             sheet.popoverPresentationController.sourceView = tableView;
+            sheet.popoverPresentationController.sourceRect = [tableView rectForRowAtIndexPath:indexPath];
             [self presentViewController:sheet animated:YES completion:nil];
         }
     } else if (indexPath.section == 2) {

@@ -11,7 +11,7 @@ public enum StreamLayout {
     BAR_FONT(0, 9, 20, 13, "sp"),
     DOUBLE_FONT(0, 9, 20, 15, "sp"),
     BAR_GAP(0, 0, 5, 1, "dp"),
-    BAR_BOTTOM(0, 0, 96, 56, "dp"),
+    BAR_BOTTOM(0, 0, 96, 0, "dp"),
     KB_WIDTH(1, 60, 100, 100, "%"),
     KB_KEY_HEIGHT(1, 18, 40, 30, "dp"),
     KB_GAP(1, 0, 3, 1, "dp"),

@@ -387,14 +387,7 @@ pub(super) fn App() -> Element {
                         if in_settings_cockpit {
                             InWindowSettingsCockpit { state }
                         } else if in_files_view {
-                            div { class: "v6-files-page pl-page-forward",
-                                div { class: "v6-title-row",
-                                    h1 { "文件传输" }
-                                }
-                                div { class: "v6-files-card",
-                                    { render_transfer_modal(state) }
-                                }
-                            }
+                            FileTransferPage { state }
                         } else {
                             HomeContent { state }
                         }

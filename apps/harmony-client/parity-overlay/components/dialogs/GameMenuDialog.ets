@@ -101,6 +101,12 @@ export interface GameMenuCallbacks {
   onTriggerAutoUnlock?: () => Promise<void>;
   onToggleBackgroundTask?: (enabled: boolean) => void;
   onToggleAutoPip?: (enabled: boolean) => void;
+  // ── V6.6 控制中心扩展回调（100% 真实功能） ──
+  onToggleGameLook?: (enabled: boolean) => void;
+  onToggleVirtualWasd?: (enabled: boolean) => void;
+  onEditWasdLayout?: () => void;
+  onOpenRightDockEditor?: () => void;
+  onToggleBottomShortcutBar?: (visible: boolean) => void;
 }
 
 /** 动作项配置 */
@@ -166,12 +172,18 @@ export struct GameMenuDialog {
   backgroundTaskEnabled: boolean = true;
   autoPipEnabled: boolean = false;
   hasAutoUnlockCredential: boolean = false;
+  /** V6.6 悬浮控制中心：主机/应用标题与实时交互开关 */
+  hostDisplayTitle: string = '';
+  gameLookMode: boolean = false;
+  showVirtualWasd: boolean = false;
+  showBottomShortcutBar: boolean = false;
 
   // ── 抽屉布局 & 动画状态 ──
   @State private activeTab: number = TAB_SCREEN;
-  @State private drawerOffsetX: number = 320;
+  @State private drawerOffsetX: number = 360;
   @State private isCompactLandscape: boolean = false;
   @State private drawerWidthVp: number = 340;
+  @State private panelMarginVp: number = 12;
   private isClosing: boolean = false;
 
   // ── 屏幕 Tab 状态 ──
@@ -195,6 +207,9 @@ export struct GameMenuDialog {
   @State private currentTouchMode: string = TouchMode.TRACKPAD;
   @State private touchpadSensitivityLocal: number = 1.5;
   @State private showLocalCursorLocal: boolean = false;
+  @State private gameLookModeLocal: boolean = false;
+  @State private showVirtualWasdLocal: boolean = false;
+  @State private showBottomShortcutBarLocal: boolean = false;
   @State private showCustomKeysLocal: boolean = false;
   @State private isSyncingClipboard: boolean = false;
   @State private shortcuts: Shortcut[] = [];
@@ -264,6 +279,9 @@ export struct GameMenuDialog {
     this.currentTouchMode = this.viewModel.touchMode as string;
     this.touchpadSensitivityLocal = this.touchpadSensitivity;
     this.showLocalCursorLocal = this.viewModel.showLocalCursor;
+    this.gameLookModeLocal = this.gameLookMode;
+    this.showVirtualWasdLocal = this.showVirtualWasd;
+    this.showBottomShortcutBarLocal = this.showBottomShortcutBar;
     this.showCustomKeysLocal = this.showCustomKeys;
     this.showControllerLocal = this.viewModel.showController;
     this.controllerOpacityLocal = this.controllerOpacity;
@@ -321,13 +339,16 @@ export struct GameMenuDialog {
       const vpWidth = displayInfo.width / displayInfo.densityPixels;
       const vpHeight = displayInfo.height / displayInfo.densityPixels;
       this.isCompactLandscape = vpWidth > vpHeight && vpHeight < 540;
+      const isWideScreen = vpWidth >= 720;
+      this.panelMarginVp = isWideScreen ? 16 : 12;
       if (vpWidth > vpHeight) {
-        this.drawerWidthVp = Math.max(300, Math.min(390, Math.round(vpWidth * 0.56)));
+        this.drawerWidthVp = Math.max(300, Math.min(360, Math.round(vpWidth * (isWideScreen ? 0.44 : 0.56))));
       } else {
-        this.drawerWidthVp = Math.max(290, Math.min(360, Math.round(vpWidth - 24)));
+        this.drawerWidthVp = Math.max(290, Math.min(360, Math.round(vpWidth - this.panelMarginVp * 2)));
       }
     } catch (_) {
       this.isCompactLandscape = false;
+      this.panelMarginVp = 12;
       this.drawerWidthVp = 340;
     }
   }
@@ -774,13 +795,13 @@ export struct GameMenuDialog {
           this.animateOut();
         })
 
-      // 右侧 4-Tab 串流控制抽屉
+      // V6.6 悬浮式控制中心卡片（宽屏最大 360vp，四圆角 20vp + 1vp 细边框）
       Column() {
         this.DrawerHeader()
-        this.QuickTilesBar()
         this.TabSegmentBar()
+        this.QuickTilesBar()
 
-        // 主内容滚动区
+        // 主内容滚动区（与头部/标签/底部对齐在统一 16vp 左右轨道）
         Scroll() {
           Column({ space: this.isCompactLandscape ? 8 : 10 }) {
             if (this.activeTab === TAB_SCREEN) {
@@ -795,53 +816,84 @@ export struct GameMenuDialog {
           }
           .width('100%')
           .padding({
-            left: 12,
-            right: 12,
+            left: 16,
+            right: 16,
             top: this.isCompactLandscape ? 6 : 8,
-            bottom: 16
+            bottom: 14
           })
         }
         .layoutWeight(1)
         .width('100%')
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring)
+
+        this.DrawerFooter()
       }
       .width(this.drawerWidthVp)
+      .constraintSize({ maxWidth: 360 })
       .height('100%')
+      .margin({
+        top: this.panelMarginVp,
+        bottom: this.panelMarginVp,
+        right: this.panelMarginVp,
+        left: this.panelMarginVp
+      })
       .backgroundColor('#F0181F2E')
       .backdropBlur(OV_CARD_BLUR)
-      .border({ width: { left: 1 }, color: '#2C374B' })
-      .borderRadius({ topLeft: 18, bottomLeft: 18 })
-      .shadow({ radius: 22, color: '#66050913', offsetX: -4 })
+      .border({ width: 1, color: '#2C374B' })
+      .borderRadius(20)
+      .clip(true)
+      .shadow({ radius: 28, color: '#66050913', offsetY: 6 })
       .translate({ x: this.drawerOffsetX })
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#88050913')
+    .backgroundColor('#66050913')
   }
 
   @Builder
   DrawerHeader() {
     Row({ space: 8 }) {
-      Text('PiuLink 控制面板')
-        .fontSize(this.isCompactLandscape ? OV_FONT_LG : OV_FONT_XL)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(StreamMenuColors.TextBright)
+      Column({ space: 3 }) {
+        Row({ space: 6 }) {
+          Text(this.hostDisplayTitle.length > 0 ? this.hostDisplayTitle : 'PiuLink 控制中心')
+            .fontSize(this.isCompactLandscape ? OV_FONT_LG : OV_FONT_XL)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(StreamMenuColors.TextBright)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: 230 })
 
-      if (this.viewModel.actualHdr) {
-        Text('HDR')
-          .fontSize(OV_FONT_XS)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#111827')
-          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-          .borderRadius(8)
-          .backgroundColor('#FBBF24')
+          if (this.viewModel.actualHdr) {
+            Text('HDR')
+              .fontSize(OV_FONT_XS)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#111827')
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(8)
+              .backgroundColor('#FBBF24')
+          }
+        }
+
+        Row({ space: 5 }) {
+          Circle()
+            .width(6)
+            .height(6)
+            .fill('#22C55E')
+          Text(this.viewModel.streamConfig
+            ? `${this.viewModel.streamConfig.fps} FPS · ${this.formatBitrate(this.currentBitrate)}`
+            : '串流连接中')
+            .fontSize(OV_FONT_XS)
+            .fontColor('#96A7BF')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
       }
-
-      Blank()
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
 
       Text('✕')
-        .fontSize(14)
+        .fontSize(13)
         .fontWeight(FontWeight.Bold)
         .fontColor('#B1BDD1')
         .width(30)
@@ -849,19 +901,20 @@ export struct GameMenuDialog {
         .textAlign(TextAlign.Center)
         .borderRadius(10)
         .backgroundColor('#222C3E')
+        .border({ width: 1, color: '#2C374B' })
         .onClick(() => this.animateOut())
     }
     .width('100%')
     .padding({
-      left: 14,
-      right: 12,
-      top: this.isCompactLandscape ? 8 : 14,
-      bottom: this.isCompactLandscape ? 6 : 8
+      left: 16,
+      right: 16,
+      top: this.isCompactLandscape ? 10 : 16,
+      bottom: this.isCompactLandscape ? 8 : 10
     })
   }
 
   /**
-   * 顶部 4 快捷磁贴：键盘 / 切屏 / 性能 / 触控板·直触
+   * 顶部 4 快捷磁贴：键盘 / 切屏 / HUD / 触控板·直触（等宽 4 列，16vp 外边距对齐）
    */
   @Builder
   QuickTilesBar() {
@@ -885,7 +938,7 @@ export struct GameMenuDialog {
       )
       this.QuickTile(
         $r('app.media.ic_pulse'),
-        '性能',
+        'HUD',
         this.showOverlayLocal,
         () => {
           this.viewModel.toggleOverlay();
@@ -904,12 +957,12 @@ export struct GameMenuDialog {
       )
     }
     .width('100%')
-    .padding({ left: 12, right: 12, bottom: this.isCompactLandscape ? 6 : 8 })
+    .padding({ left: 16, right: 16, bottom: this.isCompactLandscape ? 6 : 10 })
   }
 
   @Builder
   QuickTile(icon: Resource, label: string, active: boolean, onClick: () => void) {
-    Column({ space: 3 }) {
+    Column({ space: 4 }) {
       Image(icon)
         .width(this.isCompactLandscape ? 16 : 18)
         .height(this.isCompactLandscape ? 16 : 18)
@@ -922,9 +975,9 @@ export struct GameMenuDialog {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .layoutWeight(1)
-    .height(this.isCompactLandscape ? 46 : 54)
+    .height(this.isCompactLandscape ? 48 : 56)
     .justifyContent(FlexAlign.Center)
-    .borderRadius(12)
+    .borderRadius(14)
     .backgroundColor(active ? '#3261E7' : '#222C3E')
     .border({ width: 1, color: active ? '#6694B7FF' : '#2C374B' })
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
@@ -932,35 +985,80 @@ export struct GameMenuDialog {
   }
 
   /**
-   * 4 标签页导航栏：屏幕 / 输入 / 连接 / 会话
+   * 4 标签页导航栏：屏幕 / 输入 / 连接 / 会话（满宽等分，16vp 外边距防溢出）
    */
   @Builder
   TabSegmentBar() {
-    Row({ space: 4 }) {
-      ForEach(TAB_LABELS, (label: string, idx: number) => {
-        Text(label)
-          .fontSize(OV_FONT_MD)
-          .fontWeight(this.activeTab === idx ? FontWeight.Bold : FontWeight.Medium)
-          .fontColor(this.activeTab === idx ? '#FFFFFF' : '#B1BDD1')
-          .textAlign(TextAlign.Center)
-          .layoutWeight(1)
-          .height(this.isCompactLandscape ? 28 : 32)
-          .borderRadius(8)
-          .backgroundColor(this.activeTab === idx ? '#3261E7' : Color.Transparent)
-          .onClick(() => {
-            this.activeTab = idx;
-            if (idx === TAB_SCREEN && this.hostDisplays.length === 0 && this.callbacks.onRefreshDisplays) {
-              this.refreshHostDisplays();
-            }
-          })
-      }, (label: string, idx: number) => `${idx}_${label}`)
+    Column() {
+      Row({ space: 4 }) {
+        ForEach(TAB_LABELS, (label: string, idx: number) => {
+          Text(label)
+            .fontSize(OV_FONT_MD)
+            .fontWeight(this.activeTab === idx ? FontWeight.Bold : FontWeight.Medium)
+            .fontColor(this.activeTab === idx ? '#FFFFFF' : '#B1BDD1')
+            .textAlign(TextAlign.Center)
+            .layoutWeight(1)
+            .height(this.isCompactLandscape ? 30 : 34)
+            .borderRadius(9)
+            .backgroundColor(this.activeTab === idx ? '#3261E7' : Color.Transparent)
+            .onClick(() => {
+              this.activeTab = idx;
+              if (idx === TAB_SCREEN && this.hostDisplays.length === 0 && this.callbacks.onRefreshDisplays) {
+                this.refreshHostDisplays();
+              }
+            })
+        }, (label: string, idx: number) => `${idx}_${label}`)
+      }
+      .width('100%')
+      .padding(3)
+      .borderRadius(12)
+      .backgroundColor('#222C3E')
+      .border({ width: 1, color: '#2C374B' })
     }
     .width('100%')
-    .padding(3)
-    .margin({ left: 12, right: 12, bottom: this.isCompactLandscape ? 4 : 6 })
-    .borderRadius(11)
-    .backgroundColor('#222C3E')
-    .border({ width: 1, color: '#2C374B' })
+    .padding({ left: 16, right: 16, bottom: this.isCompactLandscape ? 6 : 10 })
+  }
+
+  /**
+   * 悬浮控制中心底部操作栏（1vp 顶部细线，左：断开连接，右：退出串流）
+   */
+  @Builder
+  DrawerFooter() {
+    Row() {
+      Text('断开连接 ›')
+        .fontSize(OV_FONT_MD)
+        .fontWeight(FontWeight.Medium)
+        .fontColor('#94B7FF')
+        .padding({ top: 6, bottom: 6, right: 8 })
+        .onClick(() => {
+          this.callbacks.onDisconnect();
+          this.callbacks.onClose?.();
+        })
+
+      Blank()
+
+      Text('退出串流')
+        .fontSize(OV_FONT_MD)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#FF949A')
+        .padding({ left: 14, right: 14, top: 7, bottom: 7 })
+        .borderRadius(10)
+        .backgroundColor('#47212C')
+        .border({ width: 1, color: '#66FF949A' })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .onClick(() => {
+          this.callbacks.onQuitGame();
+          this.callbacks.onClose?.();
+        })
+    }
+    .width('100%')
+    .padding({
+      left: 16,
+      right: 16,
+      top: this.isCompactLandscape ? 8 : 10,
+      bottom: this.isCompactLandscape ? 10 : 12
+    })
+    .border({ width: { top: 1 }, color: '#2C374B' })
   }
 
   // ===========================================================================
@@ -1364,19 +1462,73 @@ export struct GameMenuDialog {
           })
       }
       .width('100%')
+
+      Row().width('100%').height(1).backgroundColor(StreamMenuColors.Divider)
+
+      // 3D 游戏视角开关（滑动旋转视角）
+      Row() {
+        Column({ space: 2 }) {
+          Text('3D 游戏视角')
+            .fontSize(OV_FONT_MD)
+            .fontColor(StreamMenuColors.TextBright)
+          Text('单指滑动直接发送相对鼠标增量')
+            .fontSize(OV_FONT_XS)
+            .fontColor(StreamMenuColors.TextFaint)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.gameLookModeLocal })
+          .selectedColor(StreamMenuColors.AccentBlue)
+          .switchPointColor(StreamMenuColors.OnAccent)
+          .width(40)
+          .height(22)
+          .onChange((isOn: boolean) => {
+            this.gameLookModeLocal = isOn;
+            this.callbacks.onToggleGameLook?.(isOn);
+          })
+      }
+      .width('100%')
+
+      Row().width('100%').height(1).backgroundColor(StreamMenuColors.Divider)
+
+      // 底部独立快捷键栏开关（0 遮挡远程画面）
+      Row() {
+        Column({ space: 2 }) {
+          Text('底部快捷键栏')
+            .fontSize(OV_FONT_MD)
+            .fontColor(StreamMenuColors.TextBright)
+          Text('独立停靠于屏幕最底端，不遮挡远程桌面')
+            .fontSize(OV_FONT_XS)
+            .fontColor(StreamMenuColors.TextFaint)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.showBottomShortcutBarLocal })
+          .selectedColor(StreamMenuColors.AccentBlue)
+          .switchPointColor(StreamMenuColors.OnAccent)
+          .width(40)
+          .height(22)
+          .onChange((isOn: boolean) => {
+            this.showBottomShortcutBarLocal = isOn;
+            this.callbacks.onToggleBottomShortcutBar?.(isOn);
+          })
+      }
+      .width('100%')
     }
     .width('100%')
     .padding(12)
     .cardStyle()
 
-    // 快捷动作对：系统键盘 + 发送剪贴板
+    // 快捷动作对：屏幕键盘 + 发送剪贴板
     Row({ space: 8 }) {
       Row({ space: 6 }) {
         Image($r('app.media.ic_keyboard'))
           .width(16)
           .height(16)
           .fillColor(StreamMenuColors.TextBright)
-        Text('系统键盘')
+        Text('屏幕键盘')
           .fontSize(OV_FONT_MD)
           .fontWeight(FontWeight.Medium)
           .fontColor(StreamMenuColors.TextBright)
@@ -1415,6 +1567,77 @@ export struct GameMenuDialog {
       })
     }
     .width('100%')
+
+    // 快捷布局对：右侧按钮 + WASD 布局（与 V6.6 操控页 1:1 对齐）
+    Row({ space: 8 }) {
+      Row({ space: 6 }) {
+        Text('⚙')
+          .fontSize(14)
+          .fontColor(StreamMenuColors.TextBright)
+        Text('右侧按钮')
+          .fontSize(OV_FONT_MD)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(StreamMenuColors.TextBright)
+      }
+      .layoutWeight(1)
+      .height(40)
+      .justifyContent(FlexAlign.Center)
+      .cardStyle()
+      .onClick(() => {
+        this.callbacks.onOpenRightDockEditor?.();
+        this.animateOut();
+      })
+
+      Row({ space: 6 }) {
+        Text('⊕')
+          .fontSize(14)
+          .fontColor(StreamMenuColors.AccentBlueText)
+        Text('WASD 布局')
+          .fontSize(OV_FONT_MD)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(StreamMenuColors.AccentBlueText)
+      }
+      .layoutWeight(1)
+      .height(40)
+      .justifyContent(FlexAlign.Center)
+      .cardStyle()
+      .onClick(() => {
+        this.callbacks.onEditWasdLayout?.();
+        this.animateOut();
+      })
+    }
+    .width('100%')
+
+    // 虚拟按键 WASD 开关
+    Column({ space: 6 }) {
+      Row() {
+        Column({ space: 2 }) {
+          Text('虚拟按键 WASD')
+            .fontSize(OV_FONT_LG)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(StreamMenuColors.TextBright)
+          Text('左下角方向摇杆，支持位置、大小与透明度调节')
+            .fontSize(OV_FONT_SM)
+            .fontColor(StreamMenuColors.TextFaint)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.showVirtualWasdLocal })
+          .selectedColor(StreamMenuColors.AccentBlue)
+          .switchPointColor(StreamMenuColors.OnAccent)
+          .width(42)
+          .height(22)
+          .onChange((isOn: boolean) => {
+            this.showVirtualWasdLocal = isOn;
+            this.callbacks.onToggleVirtualWasd?.(isOn);
+          })
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(12)
+    .cardStyle()
 
     // 远程麦克风（USB/IP / 语音）
     Column({ space: 6 }) {

@@ -961,3 +961,265 @@ pub(super) fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element 
     }
 }
 
+#[component]
+pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let devices = s.devices.clone();
+    let dev = s.selected_device().cloned();
+    let target = dev.as_ref().map(|d| d.target().to_owned()).unwrap_or_default();
+    let dev_name = dev
+        .as_ref()
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "选择设备".to_string());
+    let transfers = s.transfers.clone();
+    let recv_port = s.receiver_port;
+    let recv_requested = s.receiver_request.is_some();
+    let recv_dev = s.receiver_device.clone();
+    let picker_busy = s.file_picker_busy;
+    drop(s);
+
+    let t_file = target.clone();
+    let t_dir = target.clone();
+    let t_recv = target.clone();
+
+    rsx! {
+        div { class: "v6-files-page pl-page-forward",
+            div { class: "v6-title-row",
+                h1 { "文件传输" }
+                div { class: "v6-title-actions",
+                    button {
+                        r#type: "button",
+                        class: "p-btn v6-sm",
+                        onclick: move |_| match files::inbox() {
+                            Ok(folder) => {
+                                let _ = std::fs::create_dir_all(&folder);
+                                let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
+                            }
+                            Err(e) => announce(state, e),
+                        },
+                        Icon { kind: IconKind::Folder, size: 15 }
+                        span { "收件目录" }
+                    }
+                }
+            }
+
+            div { class: "v6-files-grid",
+                div { class: "v6-files-main",
+                    section { class: "v6-surface v6-drop-card",
+                        div { class: "v6-drop-icon",
+                            Icon { kind: IconKind::Upload, size: 22 }
+                        }
+                        h2 { "将文件发送到配对设备" }
+                        p { class: "v6-drop-sub", "选择目标设备与本地文件，通过加密 TLS 通道发送到对方收件目录。" }
+                        div { class: "v6-drop-controls",
+                            if !devices.is_empty() {
+                                select {
+                                    class: "p-field v6-drop-select",
+                                    "aria-label": "目标设备",
+                                    value: "{target}",
+                                    onchange: move |e| {
+                                        let next = e.value();
+                                        let mut st = state.write();
+                                        st.selected_id = next;
+                                        st.sync_draft_from_selected();
+                                    },
+                                    for d in devices.iter() {
+                                        option {
+                                            value: "{d.target()}",
+                                            selected: d.target() == target,
+                                            "{d.name}"
+                                        }
+                                    }
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-primary",
+                                disabled: target.is_empty() || picker_busy,
+                                onclick: move |_| {
+                                    let target = t_file.clone();
+                                    let tx = {
+                                        let mut st = state.write();
+                                        if st.file_picker_busy {
+                                            return;
+                                        }
+                                        st.file_picker_busy = true;
+                                        st.tx.clone()
+                                    };
+                                    std::thread::spawn(move || {
+                                        let paths = unsafe { files::pick_files(std::ptr::null_mut()) };
+                                        let _ = tx.send(UiEvent::TransferFilesPicked { target, paths });
+                                    });
+                                },
+                                Icon { kind: IconKind::Plus, size: 15 }
+                                span { "选择文件" }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-secondary",
+                                disabled: target.is_empty() || picker_busy,
+                                onclick: move |_| {
+                                    let target = t_dir.clone();
+                                    let tx = {
+                                        let mut st = state.write();
+                                        if st.file_picker_busy {
+                                            return;
+                                        }
+                                        st.file_picker_busy = true;
+                                        st.tx.clone()
+                                    };
+                                    std::thread::spawn(move || {
+                                        let paths = unsafe { files::pick_folders(std::ptr::null_mut()) };
+                                        let _ = tx.send(UiEvent::TransferFilesPicked { target, paths });
+                                    });
+                                },
+                                "发送文件夹"
+                            }
+                        }
+                        div { class: "v6-recv-strip",
+                            span { class: if recv_port.is_some() { "p-dot online" } else { "p-dot" } }
+                            span { class: "v6-recv-text",
+                                if let Some(port) = recv_port {
+                                    "本机接收监听中 · 端口 {port} ({recv_dev})"
+                                } else if recv_requested {
+                                    "正在开启本机文件接收 ({recv_dev})"
+                                } else {
+                                    "本机文件接收未启动"
+                                }
+                            }
+                            if recv_requested {
+                                button {
+                                    r#type: "button",
+                                    class: "p-text-button",
+                                    onclick: move |_| {
+                                        state.write().stop_receiver();
+                                        announce(state, "已停止接收服务");
+                                    },
+                                    "停止接收"
+                                }
+                            } else {
+                                button {
+                                    r#type: "button",
+                                    class: "p-text-button",
+                                    disabled: target.is_empty(),
+                                    onclick: move |_| {
+                                        spawn_background_receiver(state, t_recv.clone(), dev_name.clone());
+                                        announce(state, "正在开启本机文件接收…");
+                                    },
+                                    "开启接收"
+                                }
+                            }
+                        }
+                    }
+
+                    section { class: "v6-history-section",
+                        div { class: "p-section-head",
+                            span { "传输记录" }
+                        }
+                        div { class: "v6-surface v6-history-list",
+                            if transfers.is_empty() {
+                                div { class: "v6-history-empty",
+                                    span { "暂无传输记录 · 发送的文件将显示在这里" }
+                                }
+                            } else {
+                                for item in transfers {
+                                    {
+                                        let pct = item.progress.round() as i32;
+                                        let bar_style = format!("width: {:.0}%;", item.progress);
+                                        let cancel_flag = Arc::clone(&item.cancel);
+                                        rsx! {
+                                            div { class: "v6-history-row",
+                                                div { class: "v6-history-info",
+                                                    strong { "{item.name}" }
+                                                    small { "{item.detail}" }
+                                                    if item.status == TransferStatus::Sending {
+                                                        div { class: "p-mini-progress",
+                                                            span { style: "{bar_style}" }
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "v6-history-meta",
+                                                    if item.status == TransferStatus::Sending {
+                                                        span { class: "v6-xfer-pill is-sending", "发送中 {pct}%" }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "p-text-button",
+                                                            onclick: move |_| {
+                                                                cancel_flag.store(true, Ordering::Release);
+                                                                announce(state, "正在取消文件传输…");
+                                                            },
+                                                            "取消"
+                                                        }
+                                                    } else if item.status == TransferStatus::Done {
+                                                        span { class: "v6-xfer-pill is-done", "已发送" }
+                                                    } else {
+                                                        span { class: "v6-xfer-pill is-failed", "失败" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                aside { class: "v6-surface v6-files-side",
+                    h3 { "可用设备" }
+                    if devices.is_empty() {
+                        p { class: "p-note", style: "margin: 8px 0 0;", "暂无已配对设备，请先在「我的设备」新建连接。" }
+                    } else {
+                        div { class: "v6-side-devs",
+                            for d in devices {
+                                {
+                                    let t = d.target().to_owned();
+                                    let is_sel = t == target;
+                                    let sub = if d.address.trim().is_empty() {
+                                        "已配对设备".to_string()
+                                    } else {
+                                        d.address.clone()
+                                    };
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: if is_sel { "v6-side-dev-row is-selected" } else { "v6-side-dev-row" },
+                                            onclick: move |_| {
+                                                let mut st = state.write();
+                                                st.selected_id = t.clone();
+                                                st.sync_draft_from_selected();
+                                            },
+                                            span { class: "v6-dev-thumb v6-dev-thumb-sm",
+                                                Icon { kind: IconKind::Monitor, size: 16 }
+                                            }
+                                            div { class: "v6-side-dev-info",
+                                                strong { "{d.name}" }
+                                                small { "{sub}" }
+                                            }
+                                            if is_sel {
+                                                span { class: "v6-side-check", "✓" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "v6-side-foot-btn",
+                        onclick: move |_| {
+                            let mut st = state.write();
+                            st.set_settings_scope(SettingsScope::Client);
+                            st.set_settings_tab(SettingsTab::Appearance);
+                            st.navigate_to_modal(ModalKind::Settings);
+                        },
+                        span { "收件目录与服务设置" }
+                        Icon { kind: IconKind::ChevronRight, size: 15 }
+                    }
+                }
+            }
+        }
+    }
+}
+

@@ -38,7 +38,7 @@ static inline UIColor *PLClientBorder(void) { return PLAndroidColor(0xE5EAF1, 0x
 static inline UIColor *PLClientTint(void) { return PLAndroidColor(0xEDF3FF, 0x20365A); }
 static inline UIColor *PLClientMint(void) { return PLAndroidColor(0xE2F6ED, 0x13392F); }
 static inline UIColor *PLClientGlass(void) { return PLClientAlphaColor(0xEBFFFFFF, 0xF0181F2E); }
-static inline UIColor *PLClientGlassBorder(void) { return PLClientAlphaColor(0x99FFFFFF, 0x2EFFFFFF); }
+static inline UIColor *PLClientGlassBorder(void) { return PLClientAlphaColor(0xD9D8E2F0, 0x38FFFFFF); }
 
 static NSString * const PLMatteSolidPreference = @"PiuLink.MatteSolid";
 static NSString * const PLMatteReducedMotionPreference = @"PiuLink.MatteReducedMotion";
