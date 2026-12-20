@@ -842,17 +842,17 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                             }
                         }
                         label { class: "p-bento-inline-switch",
-                            span { "锁屏无感唤醒代理" }
+                            span { "允许锁屏自动解锁" }
                             input {
                                 class: "p-switch",
                                 r#type: "checkbox",
                                 "data-act": "bento-lock-wake",
-                                "aria-label": "锁屏无感唤醒代理",
-                                checked: host.session_guardian,
+                                "aria-label": "允许锁屏自动解锁",
+                                checked: host.auto_unlock_enabled,
                                 onchange: move |e| {
                                     let on = e.checked();
-                                    state.write().local_host.session_guardian = on;
-                                    spawn_host_pref(state, "sessionGuardian", on, "已更新锁屏无感唤醒代理");
+                                    state.write().local_host.auto_unlock_enabled = on;
+                                    spawn_host_pref(state, "autoUnlockEnabled", on, "已更新锁屏自动解锁设置");
                                 },
                             }
                         }

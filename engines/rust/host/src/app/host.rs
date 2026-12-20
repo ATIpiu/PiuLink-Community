@@ -197,6 +197,9 @@ impl Host {
                 if !authenticated {
                     eprintln!("Host /piulink/auto-unlock rejected with 403: unauthenticated client ({peer:?})");
                     (403, String::new())
+                } else if !self.catalog.auto_unlock_enabled() {
+                    eprintln!("Host /piulink/auto-unlock rejected with 403: disabled by host preference ({peer:?})");
+                    (403, "<auto_unlock>disabled</auto_unlock>".into())
                 } else {
                     const MAX_UNLOCK_BODY: usize = 1024;
                     let total_len = content_length.unwrap_or(0);

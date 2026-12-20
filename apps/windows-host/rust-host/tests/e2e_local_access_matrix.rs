@@ -326,12 +326,13 @@ fn e2e_local_access_every_command_and_button_matrix() {
         DEFAULT_HTTP_PORT
     );
 
-    // 8. setHostPref: ALL 6 Host Settings toggles
+    // 8. setHostPref: ALL 7 Host Settings toggles
     for (pref_name, val) in [
         ("autoStart", false),
         ("silentStart", true),
         ("recoverWindows", false),
         ("sessionGuardian", false),
+        ("autoUnlockEnabled", false),
         ("exclusiveDisplay", true),
         ("smartDisplay", true),
     ] {
@@ -344,6 +345,7 @@ fn e2e_local_access_every_command_and_button_matrix() {
             "silentStart" => assert!(s.silent_start),
             "recoverWindows" => assert!(!s.recover_windows),
             "sessionGuardian" => assert!(!s.session_guardian),
+            "autoUnlockEnabled" => assert!(!s.auto_unlock_enabled),
             // exclusiveDisplay persists user preference without faking driver active state
             "exclusiveDisplay" => assert!(!s.vdd_status.is_empty()),
             "smartDisplay" => assert!(s.recover_windows),

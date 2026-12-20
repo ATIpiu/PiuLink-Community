@@ -24,6 +24,8 @@ pub struct HostPreferences {
     pub recover_windows: bool,
     #[serde(default = "default_true")]
     pub session_guardian: bool,
+    #[serde(default = "default_true")]
+    pub auto_unlock_enabled: bool,
     #[serde(default)]
     pub exclusive_display: bool,
     #[serde(default = "default_true")]
@@ -53,6 +55,7 @@ impl Default for HostPreferences {
             silent_start: false,
             recover_windows: true,
             session_guardian: true,
+            auto_unlock_enabled: true,
             exclusive_display: false,
             smart_display: true,
             static_low_hz: false,
@@ -328,6 +331,29 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_unlock_preference_defaults_on_for_legacy_preferences_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-cfg-autounlock-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = HostConfig::new(dir.clone());
+        fs::write(cfg.preferences_path(), r#"{"sessionGuardian":false}"#).unwrap();
+        assert!(cfg.load_preferences().auto_unlock_enabled);
+
+        let mut prefs = cfg.load_preferences();
+        prefs.auto_unlock_enabled = false;
+        cfg.save_preferences(&prefs).unwrap();
+        assert!(!cfg.load_preferences().auto_unlock_enabled);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(cfg.preferences_path()).unwrap()).unwrap();
+        assert_eq!(saved["autoUnlockEnabled"], serde_json::json!(false));
+        assert_eq!(saved["sessionGuardian"], serde_json::json!(false));
 
         let _ = fs::remove_dir_all(&dir);
     }

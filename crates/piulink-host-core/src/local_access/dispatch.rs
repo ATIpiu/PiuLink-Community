@@ -242,6 +242,7 @@ impl HostRuntimeState {
                     "silentStart" => self.preferences.silent_start = value,
                     "recoverWindows" => self.preferences.recover_windows = value,
                     "sessionGuardian" => self.preferences.session_guardian = value,
+                    "autoUnlockEnabled" => self.preferences.auto_unlock_enabled = value,
                     "exclusiveDisplay" => {
                         self.preferences.exclusive_display = value;
                     }

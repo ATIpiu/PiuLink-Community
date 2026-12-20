@@ -134,6 +134,8 @@ pub struct WireState {
     pub smart_display: bool,
     pub static_low_hz: bool,
     pub session_guardian: bool,
+    #[serde(default = "default_true")]
+    pub auto_unlock_enabled: bool,
     pub vdd_installed: bool,
     pub vdd_enabled: bool,
     pub vdd_status: String,

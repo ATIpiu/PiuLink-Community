@@ -224,6 +224,10 @@ fn default_display_ready() -> bool {
     true
 }
 
+fn default_auto_unlock_enabled() -> bool {
+    true
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub ready: bool,
@@ -249,6 +253,7 @@ pub(super) struct State {
     pub smart_display: bool,
     pub static_low_hz: bool,
     pub session_guardian: bool,
+    pub auto_unlock_enabled: bool,
     pub vdd_installed: bool,
     pub vdd_enabled: bool,
     pub vdd_status: String,
@@ -344,6 +349,8 @@ struct WireState {
     static_low_hz: bool,
     #[serde(default, rename = "sessionGuardian")]
     session_guardian: bool,
+    #[serde(default = "default_auto_unlock_enabled", rename = "autoUnlockEnabled")]
+    auto_unlock_enabled: bool,
     #[serde(default, rename = "vddInstalled")]
     vdd_installed: bool,
     #[serde(default, rename = "vddEnabled")]
@@ -469,6 +476,7 @@ fn decode(response: &[u8]) -> Result<State, String> {
         smart_display: state.smart_display,
         static_low_hz: state.static_low_hz,
         session_guardian: state.session_guardian,
+        auto_unlock_enabled: state.auto_unlock_enabled,
         vdd_installed: state.vdd_installed,
         vdd_enabled: state.vdd_enabled,
         vdd_status: state.vdd_status,
@@ -1022,6 +1030,7 @@ mod tests {
             "silentStart",
             "recoverWindows",
             "sessionGuardian",
+            "autoUnlockEnabled",
             "exclusiveDisplay",
             "smartDisplay",
         ] {

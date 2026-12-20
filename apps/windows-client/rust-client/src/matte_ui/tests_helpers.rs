@@ -89,6 +89,7 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
             smart_display: true,
             static_low_hz: false,
             session_guardian: true,
+            auto_unlock_enabled: true,
             vdd_installed: true,
             vdd_enabled: true,
             vdd_status: "已启用".to_string(),

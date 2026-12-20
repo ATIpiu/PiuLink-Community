@@ -295,6 +295,7 @@ impl HostRuntimeState {
             smart_display: self.preferences.smart_display,
             static_low_hz: self.preferences.static_low_hz,
             session_guardian: self.preferences.session_guardian,
+            auto_unlock_enabled: self.preferences.auto_unlock_enabled,
             vdd_installed: self.cached_vdev.vdd_installed,
             vdd_enabled,
             vdd_status,
