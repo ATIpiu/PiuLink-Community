@@ -1232,6 +1232,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "uuid",
+ "x509-parser",
  "zeroize",
 ]
 

@@ -716,7 +716,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("PiuLinkStream: access-authorize failed: {err}");
+                    eprintln!("PiuLinkStream: access-authorize failed: {err:#}");
                     ExitCode::FAILURE
                 }
             }

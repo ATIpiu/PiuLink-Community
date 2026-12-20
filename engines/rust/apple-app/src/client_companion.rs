@@ -1240,17 +1240,19 @@ fn validate_host_cert_and_extract_pubkey(
     fs::write(&cert_der_path, &cert_der)
         .map_err(|_| "写入临时主机证书失败。".to_owned())?;
 
-    let ok_extract = Command::new("/usr/bin/openssl")
+    // macOS ships LibreSSL, whose `x509 -pubkey` ignores `-out` and always writes the
+    // PEM to stdout. Capture stdout instead of relying on the output file.
+    let extracted = Command::new("/usr/bin/openssl")
         .args(["x509", "-inform", "DER", "-in"])
         .arg(&cert_der_path)
-        .args(["-pubkey", "-noout", "-out"])
-        .arg(&pub_pem_path)
+        .args(["-pubkey", "-noout"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok_extract || !pub_pem_path.is_file() {
+        .output()
+        .map_err(|_| "邀请服务返回的主机证书无法解析。".to_owned())?;
+    if !extracted.status.success()
+        || !extracted.stdout.starts_with(b"-----BEGIN PUBLIC KEY-----")
+        || fs::write(&pub_pem_path, &extracted.stdout).is_err()
+    {
         return Err("邀请服务返回的主机证书无法解析。".into());
     }
 
@@ -1794,45 +1796,90 @@ pub fn fetch_companion_displays(
     Ok(items)
 }
 
+fn pick_companion_display_id(
+    items: &[CompanionDisplayItem],
+    preferred: Option<&str>,
+) -> Option<String> {
+    let preferred = preferred.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(id) = preferred {
+        if items.is_empty() || items.iter().any(|d| d.id.eq_ignore_ascii_case(id)) {
+            return Some(id.to_owned());
+        }
+    }
+    items
+        .iter()
+        .find(|d| d.is_selected && !d.is_virtual)
+        .or_else(|| items.iter().find(|d| d.is_primary && !d.is_virtual))
+        .or_else(|| items.iter().find(|d| !d.is_virtual))
+        .or_else(|| items.first())
+        .map(|d| d.id.clone())
+}
+
+fn build_companion_lease_payload(
+    request_id: &str,
+    display_id: Option<&str>,
+    scale_percent: u32,
+    gather_windows: bool,
+    access_permit: Option<&str>,
+) -> Value {
+    // Non-exclusive display selection must not carry width/height/fps: Windows Host
+    // rejects that combination with 400 invalid_resolution, which leaves the launch
+    // gate unarmed.
+    let mut payload = json!({
+        "requestId": request_id,
+        "exclusive": false,
+    });
+    if let Some(disp) = display_id.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["deviceId"] = json!(disp);
+        if gather_windows {
+            payload["gatherWindows"] = json!(true);
+        }
+        if scale_percent > 0 {
+            payload["scalePercent"] = json!(scale_percent);
+        }
+    }
+    if let Some(permit) = access_permit.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["accessPermit"] = json!(permit);
+    }
+    payload
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn request_companion_lease(
     host: &str,
     companion_port: u16,
     display_id: Option<&str>,
-    width: u32,
-    height: u32,
-    fps: u32,
+    _width: u32,
+    _height: u32,
+    _fps: u32,
     scale_percent: u32,
     gather_windows: bool,
     access_permit: Option<&str>,
 ) -> Option<String> {
     let request_id = Uuid::new_v4().to_string();
-    let mut payload = json!({
-        "requestId": request_id,
-        "exclusive": false,
-        "width": width,
-        "height": height,
-        "fps": fps,
-        "gatherWindows": gather_windows,
-    });
-    if scale_percent > 0 {
-        payload["scalePercent"] = json!(scale_percent);
-    }
-    if let Some(disp) = display_id.filter(|s| !s.trim().is_empty()) {
-        payload["deviceId"] = json!(disp.trim());
-    }
-    if let Some(permit) = access_permit.filter(|s| !s.trim().is_empty()) {
-        payload["accessPermit"] = json!(permit.trim());
-    }
-    let val = companion_mtls_json(
+    let displays = fetch_companion_displays(host, companion_port).unwrap_or_default();
+    let resolved = pick_companion_display_id(&displays, display_id);
+    let payload = build_companion_lease_payload(
+        &request_id,
+        resolved.as_deref(),
+        scale_percent,
+        gather_windows,
+        access_permit,
+    );
+    let val = match companion_mtls_json(
         "POST",
         host,
         companion_port,
         "/v1/displays/select",
         Some(&payload),
         4,
-    )
-    .ok()?;
+    ) {
+        Ok(val) => val,
+        Err(err) => {
+            eprintln!("PiuLinkStream: companion display lease failed: {err}");
+            return None;
+        }
+    };
     let session_id = val
         .get("lease")
         .or_else(|| val.get("sessionId"))
@@ -2164,5 +2211,113 @@ mod tests {
         assert!(!is_usable_resolved_ip("fe80::1".parse().unwrap()));
         assert!(is_usable_resolved_ip("192.168.1.50".parse().unwrap()));
         assert!(is_usable_resolved_ip("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn validate_host_cert_extracts_pubkey_on_libressl() {
+        let generated = piulink_client_core::generate_client_identity(None, None).unwrap();
+        let certs = piulink_client_core::certificates_from_pem(&generated.cert_pem).unwrap();
+        let cert_b64 = b64_encode_std(certs[0].as_ref());
+
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-host-cert-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pub_path = validate_host_cert_and_extract_pubkey(&dir, &cert_b64, None).unwrap();
+        assert!(pub_path.is_file());
+        assert!(fs::read(&pub_path)
+            .unwrap()
+            .starts_with(b"-----BEGIN PUBLIC KEY-----"));
+
+        let mismatch_dir = std::env::temp_dir().join(format!(
+            "piulink-host-cert-mismatch-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&mismatch_dir).unwrap();
+        let wrong = "0".repeat(64);
+        assert!(validate_host_cert_and_extract_pubkey(&mismatch_dir, &cert_b64, Some(&wrong)).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&mismatch_dir);
+    }
+
+    #[test]
+    fn companion_lease_payload_matches_host_contract() {
+        let payload = build_companion_lease_payload(
+            "11111111-1111-4111-8111-111111111111",
+            Some("\\\\.\\DISPLAY1"),
+            150,
+            true,
+            Some("ABCD"),
+        );
+        assert_eq!(payload["requestId"], "11111111-1111-4111-8111-111111111111");
+        assert_eq!(payload["exclusive"], false);
+        assert_eq!(payload["deviceId"], "\\\\.\\DISPLAY1");
+        assert_eq!(payload["gatherWindows"], true);
+        assert_eq!(payload["scalePercent"], 150);
+        assert_eq!(payload["accessPermit"], "ABCD");
+        // Windows Host rejects a non-exclusive request that also carries dimensions.
+        assert!(payload.get("width").is_none());
+        assert!(payload.get("height").is_none());
+        assert!(payload.get("fps").is_none());
+
+        let untargeted = build_companion_lease_payload(
+            "11111111-1111-4111-8111-111111111111",
+            None,
+            150,
+            true,
+            Some("ABCD"),
+        );
+        assert!(untargeted.get("deviceId").is_none());
+        assert!(untargeted.get("gatherWindows").is_none());
+        assert!(untargeted.get("scalePercent").is_none());
+    }
+
+    #[test]
+    fn companion_display_picker_prefers_selected_physical_display() {
+        let items = vec![
+            CompanionDisplayItem {
+                id: "vdd".into(),
+                name: "Virtual".into(),
+                width: 1920,
+                height: 1080,
+                refresh_rate: 60,
+                is_virtual: true,
+                is_primary: false,
+                is_selected: true,
+            },
+            CompanionDisplayItem {
+                id: "phys-2".into(),
+                name: "Monitor 2".into(),
+                width: 2560,
+                height: 1440,
+                refresh_rate: 144,
+                is_virtual: false,
+                is_primary: false,
+                is_selected: false,
+            },
+            CompanionDisplayItem {
+                id: "phys-1".into(),
+                name: "Monitor 1".into(),
+                width: 1920,
+                height: 1080,
+                refresh_rate: 60,
+                is_virtual: false,
+                is_primary: true,
+                is_selected: false,
+            },
+        ];
+        assert_eq!(pick_companion_display_id(&items, None).as_deref(), Some("phys-1"));
+        assert_eq!(
+            pick_companion_display_id(&items, Some("phys-2")).as_deref(),
+            Some("phys-2")
+        );
+        // A stale preferred ID not in the inventory falls back to the picker.
+        assert_eq!(
+            pick_companion_display_id(&items, Some("gone")).as_deref(),
+            Some("phys-1")
+        );
+        assert_eq!(pick_companion_display_id(&[], Some("phys-2")).as_deref(), Some("phys-2"));
     }
 }

@@ -182,7 +182,19 @@ impl rustls::client::danger::ServerCertVerifier for PinnedHostCertVerifier {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let digest = Sha256::digest(end_entity.as_ref());
+        // Hosts advertise the SHA-256 of the certificate's SPKI (not the whole
+        // certificate DER), matching the Android/Windows/Linux pin verifiers.
+        let Ok((rest, parsed)) = x509_parser::parse_x509_certificate(end_entity.as_ref()) else {
+            return Err(rustls::Error::General(
+                "host certificate could not be parsed".into(),
+            ));
+        };
+        if !rest.is_empty() {
+            return Err(rustls::Error::General(
+                "host certificate has trailing data".into(),
+            ));
+        }
+        let digest = Sha256::digest(parsed.public_key().raw);
         let mut actual = String::with_capacity(64);
         for b in digest {
             use std::fmt::Write;
@@ -192,13 +204,13 @@ impl rustls::client::danger::ServerCertVerifier for PinnedHostCertVerifier {
         let b = self.expected_sha256_upper.as_bytes();
         let mut diff = a.len() ^ b.len();
         for i in 0..a.len().max(b.len()) {
-            diff |= (*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&0)) as usize;
+            diff |= usize::from(*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&0));
         }
         if diff == 0 {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(
-                "host certificate SHA-256 fingerprint mismatch".into(),
+                "host public key SHA-256 fingerprint mismatch".into(),
             ))
         }
     }
@@ -771,20 +783,165 @@ pub fn authorize_device_access(
     Ok(reply)
 }
 
+fn build_display_select_payload(
+    request_id: &str,
+    display_id: Option<&str>,
+    scale_percent: u32,
+    gather_windows: bool,
+    access_permit: &str,
+) -> serde_json::Value {
+    // Non-exclusive display selection must not carry width/height/fps: Windows Host
+    // rejects that combination with 400 invalid_resolution, which leaves the launch
+    // gate unarmed.
+    let mut payload = serde_json::json!({
+        "requestId": request_id,
+        "exclusive": false,
+    });
+    if let Some(disp) = display_id.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["deviceId"] = serde_json::Value::String(disp.to_owned());
+        if gather_windows {
+            payload["gatherWindows"] = serde_json::json!(true);
+        }
+        if scale_percent > 0 {
+            payload["scalePercent"] = serde_json::json!(scale_percent);
+        }
+    }
+    if !access_permit.is_empty() {
+        payload["accessPermit"] = serde_json::Value::String(access_permit.to_owned());
+    }
+    payload
+}
+
+fn pick_display_id_from_inventory(
+    inventory: &serde_json::Value,
+    preferred: Option<&str>,
+) -> Option<String> {
+    let items = inventory
+        .get("displays")
+        .or_else(|| inventory.get("outputs"))
+        .or_else(|| inventory.as_array().map(|_| inventory))
+        .and_then(|value| value.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let field_str = |item: &serde_json::Value| {
+        item.get("deviceId")
+            .or_else(|| item.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let flag = |item: &serde_json::Value, names: &[&str]| {
+        names
+            .iter()
+            .any(|name| item.get(*name).and_then(serde_json::Value::as_bool) == Some(true))
+    };
+    if let Some(id) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        let present = items
+            .iter()
+            .any(|item| field_str(item).is_some_and(|d| d.eq_ignore_ascii_case(id)));
+        if items.is_empty() || present {
+            return Some(id.to_owned());
+        }
+    }
+    let find = |pred: &dyn Fn(&serde_json::Value) -> bool| {
+        items.iter().find(|item| pred(item)).and_then(|item| field_str(item))
+    };
+    let physical = |item: &serde_json::Value| !flag(item, &["isVirtual", "virtual"]);
+    find(&|item| flag(item, &["isSelected", "selected"]) && physical(item))
+        .or_else(|| find(&|item| flag(item, &["isPrimary", "primary"]) && physical(item)))
+        .or_else(|| find(&physical))
+        .or_else(|| items.iter().find_map(|item| field_str(item)))
+}
+
+fn companion_get_inventory(
+    host: &str,
+    companion_port: u16,
+    identity: &ClientIdentity,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
+    let tls_cfg = identity.rustls_config()?;
+    let tcp = connect_with_timeout(host, companion_port, timeout)?;
+    tcp.set_read_timeout(Some(timeout))?;
+    tcp.set_write_timeout(Some(timeout))?;
+    let server_name = ServerName::try_from("localhost".to_owned())
+        .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
+    let conn = rustls::ClientConnection::new(tls_cfg, server_name)?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let req = format!(
+        "GET /v1/displays HTTP/1.1\r\nHost: {host}:{companion_port}\r\nConnection: close\r\n\r\n"
+    );
+    tls.write_all(req.as_bytes())?;
+    tls.flush()?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match tls.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len() + n > 256 * 1024 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| anyhow::anyhow!("companion /v1/displays returned no headers"))?;
+    let status_line = head.lines().next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        bail!("companion /v1/displays failed ({status_code}): {status_line}");
+    }
+    Ok(serde_json::from_str(body).unwrap_or(serde_json::Value::Null))
+}
+
+fn resolve_companion_display_id(
+    host: &str,
+    companion_port: u16,
+    identity: &ClientIdentity,
+    timeout: Duration,
+    preferred: Option<&str>,
+) -> Option<String> {
+    let inventory = companion_get_inventory(host, companion_port, identity, timeout)
+        .unwrap_or(serde_json::Value::Null);
+    pick_display_id_from_inventory(&inventory, preferred)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_companion_display(
     host: &str,
     companion_port: u16,
     display_id: Option<&str>,
-    width: u32,
-    height: u32,
-    fps: u32,
+    _width: u32,
+    _height: u32,
+    _fps: u32,
     scale_percent: u32,
     gather_windows: bool,
     access_permit: &str,
     identity: &ClientIdentity,
     timeout: Duration,
 ) -> Result<String> {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let resolved_display =
+        resolve_companion_display_id(host, companion_port, identity, timeout, display_id);
+    let body_val = build_display_select_payload(
+        &request_id,
+        resolved_display.as_deref(),
+        scale_percent,
+        gather_windows,
+        access_permit,
+    );
+    let body = body_val.to_string();
+
     let tls_cfg = identity.rustls_config()?;
     let tcp = connect_with_timeout(host, companion_port, timeout)?;
     tcp.set_read_timeout(Some(timeout))?;
@@ -795,23 +952,6 @@ pub fn prepare_companion_display(
     let conn = rustls::ClientConnection::new(tls_cfg, server_name)?;
     let mut tls = rustls::StreamOwned::new(conn, tcp);
 
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let mut body_val = serde_json::json!({
-        "requestId": request_id,
-        "exclusive": false,
-        "width": width,
-        "height": height,
-        "fps": fps,
-        "gatherWindows": gather_windows,
-        "accessPermit": access_permit,
-    });
-    if scale_percent > 0 {
-        body_val["scalePercent"] = serde_json::json!(scale_percent);
-    }
-    if let Some(disp) = display_id.filter(|s| !s.is_empty()) {
-        body_val["deviceId"] = serde_json::Value::String(disp.to_owned());
-    }
-    let body = body_val.to_string();
     let req = format!(
         "POST /v1/displays/select HTTP/1.1\r\nHost: {host}:{companion_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -842,7 +982,144 @@ pub fn prepare_companion_display(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     if !(200..300).contains(&status_code) {
-        bail!("companion /v1/displays/select failed ({status_code}): {status_line}");
+        let body_part = text.split_once("\r\n\r\n").map(|(_, b)| b.trim()).unwrap_or("");
+        bail!(
+            "companion /v1/displays/select failed ({status_code}): {status_line} {body_part}"
+        );
     }
     Ok(request_id)
+}
+
+#[cfg(test)]
+mod pinned_verifier_tests {
+    use super::*;
+    use rustls::client::danger::ServerCertVerifier;
+    use rustls::pki_types::{CertificateDer, UnixTime};
+
+    fn hex_upper(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02X}");
+        }
+        out
+    }
+
+    fn test_certificate() -> (CertificateDer<'static>, String, String) {
+        let identity = generate_client_identity(None, None).unwrap();
+        let certs = certificates_from_pem(&identity.cert_pem).unwrap();
+        let der = certs[0].clone();
+        let (_, parsed) = x509_parser::parse_x509_certificate(der.as_ref()).unwrap();
+        let spki_pin = hex_upper(&Sha256::digest(parsed.public_key().raw));
+        let cert_pin = hex_upper(&Sha256::digest(der.as_ref()));
+        (der, spki_pin, cert_pin)
+    }
+
+    #[test]
+    fn pinned_verifier_accepts_host_spki_pin_and_rejects_cert_der_pin() {
+        let (leaf, spki_pin, cert_pin) = test_certificate();
+        assert_eq!(spki_pin.len(), 64);
+        assert_ne!(spki_pin, cert_pin);
+        let name = ServerName::try_from("localhost").unwrap();
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_797_786_498));
+
+        let verifier = PinnedHostCertVerifier {
+            expected_sha256_upper: spki_pin,
+        };
+        assert!(verifier
+            .verify_server_cert(&leaf, &[], &name, &[], now)
+            .is_ok());
+
+        // Regression guard: hashing the whole certificate DER never matches the
+        // SPKI fingerprint that Hosts advertise over marker 0x02.
+        let legacy = PinnedHostCertVerifier {
+            expected_sha256_upper: cert_pin,
+        };
+        assert!(legacy
+            .verify_server_cert(&leaf, &[], &name, &[], now)
+            .is_err());
+    }
+
+    #[test]
+    fn pinned_verifier_rejects_wrong_pin_and_malformed_certificate() {
+        let (leaf, spki_pin, _) = test_certificate();
+        let name = ServerName::try_from("localhost").unwrap();
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_797_786_498));
+
+        let wrong = PinnedHostCertVerifier {
+            expected_sha256_upper: "0".repeat(64),
+        };
+        assert!(wrong
+            .verify_server_cert(&leaf, &[], &name, &[], now)
+            .is_err());
+
+        let malformed = CertificateDer::from(vec![0u8; 16]);
+        let verifier = PinnedHostCertVerifier {
+            expected_sha256_upper: spki_pin,
+        };
+        assert!(verifier
+            .verify_server_cert(&malformed, &[], &name, &[], now)
+            .is_err());
+    }
+}
+
+#[cfg(test)]
+mod display_select_tests {
+    use super::*;
+
+    #[test]
+    fn display_select_payload_matches_host_contract() {
+        let payload = build_display_select_payload(
+            "11111111-1111-4111-8111-111111111111",
+            Some("phys-2"),
+            125,
+            true,
+            "PERMIT",
+        );
+        assert_eq!(payload["requestId"], "11111111-1111-4111-8111-111111111111");
+        assert_eq!(payload["exclusive"], false);
+        assert_eq!(payload["deviceId"], "phys-2");
+        assert_eq!(payload["gatherWindows"], true);
+        assert_eq!(payload["scalePercent"], 125);
+        assert_eq!(payload["accessPermit"], "PERMIT");
+        // Windows Host rejects a non-exclusive request that also carries dimensions.
+        assert!(payload.get("width").is_none());
+        assert!(payload.get("height").is_none());
+        assert!(payload.get("fps").is_none());
+
+        let untargeted = build_display_select_payload("id", None, 125, true, "PERMIT");
+        assert!(untargeted.get("deviceId").is_none());
+        assert!(untargeted.get("gatherWindows").is_none());
+        assert!(untargeted.get("scalePercent").is_none());
+        assert_eq!(untargeted["accessPermit"], "PERMIT");
+    }
+
+    #[test]
+    fn inventory_picker_prefers_selected_physical_display() {
+        let inventory: serde_json::Value = serde_json::from_str(
+            r#"{"displays":[
+                {"deviceId":"vdd","isVirtual":true,"isSelected":true,"isPrimary":false},
+                {"deviceId":"phys-2","isVirtual":false,"isSelected":false,"isPrimary":false},
+                {"deviceId":"phys-1","isVirtual":false,"isSelected":false,"isPrimary":true}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pick_display_id_from_inventory(&inventory, None).as_deref(),
+            Some("phys-1")
+        );
+        assert_eq!(
+            pick_display_id_from_inventory(&inventory, Some("phys-2")).as_deref(),
+            Some("phys-2")
+        );
+        // A stale preferred ID not in the inventory falls back to the picker.
+        assert_eq!(
+            pick_display_id_from_inventory(&inventory, Some("gone")).as_deref(),
+            Some("phys-1")
+        );
+        assert_eq!(
+            pick_display_id_from_inventory(&serde_json::Value::Null, Some("phys-2")).as_deref(),
+            Some("phys-2")
+        );
+    }
 }
