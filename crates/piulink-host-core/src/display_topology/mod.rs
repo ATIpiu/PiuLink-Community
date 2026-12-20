@@ -37,7 +37,9 @@ pub use recovery::{
 };
 pub use selection::{
     activate_exclusive_display, activate_physical_displays_keeping_virtual,
-    activate_virtual_display_keeping_physical, active_monitor_friendly_names,
+    activate_physical_displays_keeping_virtual_with_primary,
+    activate_virtual_display_keeping_physical,
+    activate_virtual_display_keeping_physical_with_primary, active_monitor_friendly_names,
     active_session_output_keys, apply_display_selection, disable_display,
     has_available_mttvdd_target, has_available_virtual_target, has_known_physical_display,
     plan_disable_display, restore_available_physical_displays,
@@ -49,6 +51,7 @@ pub use super_screen::{
     enter_super_screen, enter_super_screen_with_preexisting, exit_super_screen,
     finalize_physical_return, prepare_physical_return, prepare_physical_return_ex,
     should_teardown_virtual_on_super_screen_exit, snapshot_physical_recovery_if_missing,
+    snapshot_physical_recovery_if_missing_checked, PhysicalRecoverySnapshotOutcome,
     snapshot_super_screen_recovery_if_missing, teardown_virtual_display,
     teardown_virtual_display_with_primary,
 };

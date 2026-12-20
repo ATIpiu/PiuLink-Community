@@ -504,12 +504,23 @@ pub(super) fn handle_ui_event(
                                         port != crate::devices::DEFAULT_PORT;
                                     s.host_port_input = port.to_string();
                                 }
+                                let prev_count = s.local_host.authorized_device_count;
+                                let approval_cleared =
+                                    s.local_host.approval_id.is_some() && summary.approval_id.is_none();
                                 let new_approval = summary.approval_id.is_some()
                                     && summary.approval_id != s.local_host.approval_id;
+                                let should_reload_devices = !s.auth_devices_loading
+                                    && (summary.authorized_device_count != prev_count
+                                        || summary.authorized_device_count.is_some_and(|n| n as usize != s.auth_devices.len())
+                                        || approval_cleared);
                                 s.local_host = summary;
                                 if new_approval {
                                     #[cfg(windows)]
                                     crate::tray::show_main_window(false);
+                                }
+                                drop(s);
+                                if should_reload_devices {
+                                    spawn_load_authorized_devices(state);
                                 }
                             }
                         }
@@ -522,15 +533,25 @@ pub(super) fn handle_ui_event(
                                     s.local_host_gen += 1;
                                     s.local_host_gen_atomic
                                         .store(s.local_host_gen, Ordering::Release);
+                                    let prev_count = s.local_host.authorized_device_count;
+                                    let approval_cleared = s.local_host.approval_id.is_some()
+                                        && summary.approval_id.is_none();
                                     let new_approval = summary.approval_id.is_some()
-                                    && summary.approval_id != s.local_host.approval_id;
-                                s.local_host = summary;
-                                if new_approval {
-                                    #[cfg(windows)]
-                                    crate::tray::show_main_window(false);
-                                }
+                                        && summary.approval_id != s.local_host.approval_id;
+                                    let should_reload_devices = !s.auth_devices_loading
+                                        && (summary.authorized_device_count != prev_count
+                                            || summary.authorized_device_count.is_some_and(|n| n as usize != s.auth_devices.len())
+                                            || approval_cleared);
+                                    s.local_host = summary;
+                                    if new_approval {
+                                        #[cfg(windows)]
+                                        crate::tray::show_main_window(false);
+                                    }
                                     s.local_host_error.clear();
                                     drop(s);
+                                    if should_reload_devices {
+                                        spawn_load_authorized_devices(state);
+                                    }
                                     if active || notice == "已关闭本机邀请链接" {
                                         announce(state, notice);
                                     }
@@ -564,13 +585,20 @@ pub(super) fn handle_ui_event(
                                     s.local_host_gen += 1;
                                     s.local_host_gen_atomic
                                         .store(s.local_host_gen, Ordering::Release);
+                                    let prev_count = s.local_host.authorized_device_count;
+                                    let approval_cleared = s.local_host.approval_id.is_some()
+                                        && summary.approval_id.is_none();
                                     let new_approval = summary.approval_id.is_some()
-                                    && summary.approval_id != s.local_host.approval_id;
-                                s.local_host = summary;
-                                if new_approval {
-                                    #[cfg(windows)]
-                                    crate::tray::show_main_window(false);
-                                }
+                                        && summary.approval_id != s.local_host.approval_id;
+                                    let should_reload_devices = !s.auth_devices_loading
+                                        && (summary.authorized_device_count != prev_count
+                                            || summary.authorized_device_count.is_some_and(|n| n as usize != s.auth_devices.len())
+                                            || approval_cleared);
+                                    s.local_host = summary;
+                                    if new_approval {
+                                        #[cfg(windows)]
+                                        crate::tray::show_main_window(false);
+                                    }
                                     s.local_host_error.clear();
                                     s.host_pwd_error.clear();
                                     s.host_port_error.clear();
@@ -587,6 +615,9 @@ pub(super) fn handle_ui_event(
                                         s.navigate_to_modal(ModalKind::Settings);
                                     }
                                     drop(s);
+                                    if should_reload_devices {
+                                        spawn_load_authorized_devices(state);
+                                    }
                                     announce(state, notice);
                                 }
                                 Err(err) => {
@@ -763,18 +794,83 @@ pub(super) fn handle_ui_event(
                             codec_modes,
                             gamepad_modes,
                             displays,
+                            host_name,
                         } => {
                             let mut should_persist = false;
+                            let mut init_configure_job: Option<(String, crate::commands::StreamSettings, Option<String>)> = None;
+                            let mut rename_job: Option<(String, String, String)> = None;
                             {
                                 let mut s = state.write();
+                                if let Some(real_name) = host_name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|n| !n.is_empty())
+                                {
+                                    if let Some(entry) = s
+                                        .devices
+                                        .iter_mut()
+                                        .find(|d| d.target() == device_key)
+                                    {
+                                        if matches!(entry.name.trim(), "" | "受邀电脑" | "新电脑")
+                                        {
+                                            entry.name = real_name.to_owned();
+                                            if let Some(id) = entry.id.clone() {
+                                                rename_job = Some((
+                                                    id,
+                                                    real_name.to_owned(),
+                                                    entry.address.clone(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
                                 s.host_gamepad_modes.insert(device_key.clone(), gamepad_modes);
                                 let is_selected = s
                                     .selected_device()
                                     .is_some_and(|d| d.target() == device_key);
                                 if let Some(list) = displays {
                                     s.host_displays.insert(device_key.clone(), list.clone());
+                                    let primary_mode = list
+                                        .iter()
+                                        .find(|d| d.is_primary)
+                                        .or_else(|| list.first())
+                                        .and_then(|primary| {
+                                            let (w, h) = (primary.width?, primary.height?);
+                                            (w >= 640 && h >= 360).then(|| {
+                                                (format!("{w}x{h}"), primary.device_id.clone())
+                                            })
+                                        });
                                     if is_selected {
-                                        s.displays = list;
+                                        s.displays = list.clone();
+                                    }
+                                    if let Some((res, disp_id)) = primary_mode {
+                                        let needs_init = s
+                                            .devices
+                                            .iter()
+                                            .find(|d| d.target() == device_key)
+                                            .is_some_and(|d| d.stream_settings.is_none());
+                                        if needs_init {
+                                            if is_selected {
+                                                s.draft_settings.resolution = res.clone();
+                                                if s.draft_display.is_none() {
+                                                    s.draft_display = Some(disp_id.clone());
+                                                }
+                                                should_persist = true;
+                                            } else if let Some(entry) = s
+                                                .devices
+                                                .iter_mut()
+                                                .find(|d| d.target() == device_key)
+                                            {
+                                                let mut stgs = crate::devices::load_default_stream_settings();
+                                                stgs.resolution = res;
+                                                let disp = entry.display_id.clone().or(Some(disp_id));
+                                                entry.stream_settings = Some(stgs.clone());
+                                                entry.display_id = disp.clone();
+                                                if let Some(id) = entry.id.clone() {
+                                                    init_configure_job = Some((id, stgs, disp));
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 if let Some(modes) = codec_modes {
@@ -790,6 +886,24 @@ pub(super) fn handle_ui_event(
                             }
                             if should_persist {
                                 persist_draft_settings(state);
+                            }
+                            if let Some((id, stgs, disp)) = init_configure_job {
+                                std::thread::spawn(move || {
+                                    let c = std::sync::atomic::AtomicBool::new(false);
+                                    let _ = crate::devices::handle(
+                                        crate::commands::Action::Configure(id, stgs, disp),
+                                        &c,
+                                    );
+                                });
+                            }
+                            if let Some((id, new_name, addr)) = rename_job {
+                                std::thread::spawn(move || {
+                                    let c = std::sync::atomic::AtomicBool::new(false);
+                                    let _ = crate::devices::handle(
+                                        crate::commands::Action::Edit(id, new_name, addr),
+                                        &c,
+                                    );
+                                });
                             }
                         }
                         UiEvent::SkillExported(res) => {

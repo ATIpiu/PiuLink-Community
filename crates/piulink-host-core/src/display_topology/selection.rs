@@ -54,7 +54,7 @@ pub fn apply_display_selection(
         .map(|id| id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID))
         .unwrap_or(false);
 
-    if wants_managed_vdd && req.exclusive_display == Some(false) {
+    if wants_managed_vdd && req.exclusive_display == Some(false) && has_known_physical_display() {
         bail!("invalid_display: managed virtual display requires exclusive mode");
     }
 
@@ -244,6 +244,42 @@ pub fn apply_display_selection(
     })
 }
 
+pub(super) fn select_closest_virtual_fallback_mode(
+    modes: &[(u32, u32, u32)],
+    req_width: u32,
+    req_height: u32,
+    req_fps: Option<u32>,
+) -> Option<(u32, u32, u32)> {
+    let target_fps = req_fps.unwrap_or(60);
+    let target_area = (req_width as i128) * (req_height as i128);
+    let target_aspect = (req_width as f64) / (req_height.max(1) as f64);
+    modes
+        .iter()
+        .copied()
+        .filter(|&(w, h, fps)| w >= 320 && h >= 320 && fps >= 10)
+        .min_by_key(|&(w, h, fps)| {
+            let exact_res = if w == req_width && h == req_height {
+                0u8
+            } else {
+                1u8
+            };
+            let aspect = (w as f64) / (h.max(1) as f64);
+            let aspect_diff_milli = ((aspect - target_aspect).abs() * 1000.0).round() as i64;
+            let area = (w as i128) * (h as i128);
+            let undersized = if area < target_area { 1u8 } else { 0u8 };
+            let area_diff = (area - target_area).unsigned_abs();
+            let fps_diff = (fps as i64 - target_fps as i64).unsigned_abs();
+            (
+                exact_res,
+                aspect_diff_milli / 50,
+                undersized,
+                area_diff,
+                fps_diff,
+                std::cmp::Reverse(fps),
+            )
+        })
+}
+
 pub(super) fn apply_windows_mode_if_requested(
     target: &CompanionDisplay,
     req: &DisplaySelectionRequest,
@@ -268,13 +304,47 @@ pub(super) fn apply_windows_mode_if_requested(
         if target.is_virtual {
             let _ = ensure_vdd_custom_mode(width, height, req.refresh_rate);
         }
-        return apply_win32_display_mode(
+        match apply_win32_display_mode(
             &target.windows_name,
             width,
             height,
             req.refresh_rate,
             false,
-        );
+        ) {
+            Ok(applied) => return Ok(applied),
+            Err(err) if target.is_virtual => {
+                // Virtual displays (e.g. MttVDD) only load `vdd_settings.xml` on PnP restart,
+                // so a client-requested resolution/refresh rate may not be exposed yet.
+                // Fall back to the closest active supported mode (or keep current mode) so
+                // phone/PC connections are never blocked by an unsupported virtual mode.
+                let modes: Vec<(u32, u32, u32)> = if !target.modes.is_empty() {
+                    target.modes.iter().map(|m| (m.width, m.height, m.fps)).collect()
+                } else {
+                    capture_desktop_mode(&target.windows_name)
+                        .map(|s| s.modes)
+                        .unwrap_or_default()
+                };
+                if let Some((fb_w, fb_h, fb_fps)) =
+                    select_closest_virtual_fallback_mode(&modes, width, height, req.refresh_rate)
+                {
+                    if let Ok(applied) =
+                        apply_win32_display_mode(&target.windows_name, fb_w, fb_h, Some(fb_fps), false)
+                    {
+                        eprintln!(
+                            "Display selection: virtual mode {width}x{}@{:?} unsupported ({err}); fell back to {fb_w}x{fb_h}@{fb_fps}",
+                            height, req.refresh_rate
+                        );
+                        return Ok(applied);
+                    }
+                }
+                eprintln!(
+                    "Display selection: virtual mode {width}x{}@{:?} unsupported ({err}); keeping current active mode",
+                    height, req.refresh_rate
+                );
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        }
     }
     #[cfg(not(windows))]
     {
@@ -352,23 +422,41 @@ pub fn restore_expected_physical_displays_with_primary(
 /// currently active virtual display path(s) attached so active DXGI capture never
 /// drops before `live_switch_capture` migrates to the physical output.
 pub fn activate_virtual_display_keeping_physical() -> bool {
+    activate_virtual_display_keeping_physical_with_primary(None)
+}
+
+pub fn activate_virtual_display_keeping_physical_with_primary(
+    preferred_primary_path: Option<&str>,
+) -> bool {
     #[cfg(windows)]
     {
-        win32_dc::activate_virtual_display_keeping_physical_impl()
+        win32_dc::activate_virtual_display_keeping_physical_with_primary_impl(
+            preferred_primary_path,
+        )
     }
     #[cfg(not(windows))]
     {
+        let _ = preferred_primary_path;
         false
     }
 }
 
 pub fn activate_physical_displays_keeping_virtual() -> bool {
+    activate_physical_displays_keeping_virtual_with_primary(None)
+}
+
+pub fn activate_physical_displays_keeping_virtual_with_primary(
+    preferred_primary_path: Option<&str>,
+) -> bool {
     #[cfg(windows)]
     {
-        win32_dc::activate_physical_displays_keeping_virtual_impl()
+        win32_dc::activate_physical_displays_keeping_virtual_with_primary_impl(
+            preferred_primary_path,
+        )
     }
     #[cfg(not(windows))]
     {
+        let _ = preferred_primary_path;
         false
     }
 }

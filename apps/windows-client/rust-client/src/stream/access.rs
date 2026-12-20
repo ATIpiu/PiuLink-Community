@@ -209,10 +209,11 @@ fn wait_for_unified_authorization(
         });
 
         let spawn_prompt = |status: String| {
+            prompt_cancel.store(false, Ordering::Release);
             if approval_done.load(Ordering::Acquire) {
+                prompt_cancel.store(true, Ordering::Release);
                 return;
             }
-            prompt_cancel.store(false, Ordering::Release);
             let prompt_tx = event_tx.clone();
             let prompt_cancel_ref = &prompt_cancel;
             let pin_ref = &client.pin;

@@ -16,7 +16,7 @@ const SOURCE: usize = 4;
 const REPAIRS: usize = 2;
 const WINDOW_BLOCKS: usize = 4;
 const HOLDOFF_BLOCKS: usize = 2;
-const HOLDOFF_DURATION: Duration = Duration::from_millis(12);
+const HOLDOFF_DURATION: Duration = Duration::from_millis(30);
 const MAX_GAP_PLC_FRAMES: usize = 4;
 const DECRYPT_FAILURE_WARN_THRESHOLD: u32 = 20;
 
@@ -780,14 +780,22 @@ mod tests {
         rx.push_at(&make_data_packet(2, &valid_opus), t0, |_| chunks += 1);
         assert_eq!(chunks, 1); // Only seq 0 emitted; waiting for seq 1.
 
-        // After holdoff expires (15ms > 12ms), a new packet forces flush of block 0.
+        // At 15ms (within a single 4x5ms block span), holdoff must NOT expire yet so RS(6,4) can arrive.
         rx.push_at(
             &make_data_packet(4, &valid_opus),
             t0 + Duration::from_millis(15),
             |_| chunks += 1,
         );
-        // Emitted: seq 0 (before) + seq 1 (FEC/PLC) + seq 2 (real) + seq 3 (FEC/PLC) + seq 4 (real) = 5.
-        assert_eq!(chunks, 5);
+        assert_eq!(chunks, 1);
+
+        // After holdoff expires (35ms > 30ms), a new packet forces flush of block 0.
+        rx.push_at(
+            &make_data_packet(5, &valid_opus),
+            t0 + Duration::from_millis(35),
+            |_| chunks += 1,
+        );
+        // Emitted: seq 0 (before) + seq 1 (FEC/PLC) + seq 2 (real) + seq 3 (FEC/PLC) + seq 4 (real) + seq 5 (real) = 6.
+        assert_eq!(chunks, 6);
     }
 
     #[test]

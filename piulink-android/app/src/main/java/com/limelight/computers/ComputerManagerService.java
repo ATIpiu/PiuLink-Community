@@ -154,6 +154,7 @@ public class ComputerManagerService extends Service {
                 }
             }
         }
+        DirectInviteTunnel.close(uuid);
         clearWarmedDesktop();
         if (getLocalDatabaseReference()) {
             try {

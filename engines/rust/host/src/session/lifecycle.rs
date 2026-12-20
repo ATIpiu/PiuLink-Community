@@ -40,9 +40,14 @@ impl Sessions {
             (registry.rtsp.take(), media, app)
         };
         drop(listener);
+        let deadline = Instant::now() + Duration::from_secs(12);
         while media.iter().any(|s| !s.load(Ordering::Acquire))
             || application.as_ref().is_some_and(|a| !a.done.load(Ordering::Acquire))
         {
+            if Instant::now() >= deadline {
+                eprintln!("Session shutdown timed out after 12s; proceeding with cleanup");
+                break;
+            }
             thread::sleep(Duration::from_millis(20));
         }
         let retired = {

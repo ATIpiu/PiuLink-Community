@@ -26,7 +26,9 @@ mod imp {
     const AAUDIO_OK: i32 = 0;
     const AAUDIO_ERROR_DISCONNECTED: i32 = -899;
     const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
+    #[allow(dead_code)]
     const AAUDIO_SHARING_MODE_EXCLUSIVE: i32 = 0;
+    const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
     const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
     const AAUDIO_FORMAT_PCM_I16: i32 = 1;
 
@@ -197,15 +199,18 @@ mod imp {
                 }
 
                 (api.set_direction)(builder, AAUDIO_DIRECTION_OUTPUT);
-                (api.set_sharing_mode)(builder, AAUDIO_SHARING_MODE_EXCLUSIVE);
+                // Prefer SHARED mode when driving AAudio with blocking/polled write() from
+                // the audio receive worker; EXCLUSIVE MMAP without a data callback frequently
+                // causes sustained xruns and harsh crackling on Android phones/tablets.
+                (api.set_sharing_mode)(builder, AAUDIO_SHARING_MODE_SHARED);
                 (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
                 (api.set_format)(builder, AAUDIO_FORMAT_PCM_I16);
                 (api.set_sample_rate)(builder, sample_rate);
                 (api.set_channel_count)(builder, channel_count);
                 if let Some(set_capacity) = api.set_buffer_capacity_in_frames {
-                    // Request >= 2400 frames (~50 ms at 48 kHz) so Opus 240/480-frame packets
-                    // and P2P network jitter bursts fit without ring-buffer truncation.
-                    let requested_capacity = (sample_rate / 20).max(2400);
+                    // Request >= 4800 frames (~100 ms at 48 kHz) so Opus 240/480-frame packets
+                    // and P2P/Wi-Fi jitter bursts fit without ring-buffer truncation.
+                    let requested_capacity = (sample_rate / 10).max(4800);
                     (set_capacity)(builder, requested_capacity);
                 }
 
@@ -233,9 +238,9 @@ mod imp {
 
                 let burst = (api.get_frames_per_burst)(stream);
                 let target_buffer_frames = if burst > 0 {
-                    burst.saturating_mul(6).max(1440)
+                    burst.saturating_mul(6).max(1920)
                 } else {
-                    1440
+                    1920
                 };
                 let _ = (api.set_buffer_size_in_frames)(stream, target_buffer_frames);
 
@@ -376,8 +381,8 @@ mod imp {
             if total_frames == 0 {
                 return;
             }
-            const RETRY_TIMEOUT_NS: i64 = 4_000_000; // 4 ms per retry on dedicated pl-audio thread
-            const MAX_RETRIES: usize = 2;
+            const RETRY_TIMEOUT_NS: i64 = 5_000_000; // 5 ms per retry on dedicated pl-audio thread
+            const MAX_RETRIES: usize = 4;
 
             let mut total_written = 0usize;
             let mut retries = 0usize;

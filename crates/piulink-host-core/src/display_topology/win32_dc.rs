@@ -1107,21 +1107,29 @@ pub fn restore_expected_physical_displays_with_primary_impl(
     false
 }
 
-/// Activates all available physical displays WHILE preserving currently active
-/// virtual display path(s), so DXGI capture on the virtual output stays alive
-/// until `live_switch_capture` switches to the physical display.
+/// Activates the MttVDD virtual display alongside available physical display(s)
+/// (keeping physical primary monitor(s) ON and at `route[0]`).
 pub fn activate_virtual_display_keeping_physical_impl() -> bool {
+    activate_virtual_display_keeping_physical_with_primary_impl(None)
+}
+
+pub fn activate_virtual_display_keeping_physical_with_primary_impl(
+    preferred_primary_path: Option<&str>,
+) -> bool {
     let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
         .map(|(paths, _)| paths)
         .unwrap_or_default();
-    if active_paths.iter().any(is_mttvdd_path) {
+    let has_active_vdd = active_paths.iter().any(is_mttvdd_path);
+    let has_active_physical = active_paths.iter().any(is_known_physical_path);
+    if has_active_vdd && has_active_physical {
         return true;
     }
     let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
         return false;
     };
     let Some(vdd_path) = all_paths
-        .into_iter()
+        .iter()
+        .copied()
         .find(|p| p.target.target_available != 0 && is_mttvdd_path(p))
     else {
         return false;
@@ -1158,11 +1166,30 @@ pub fn activate_virtual_display_keeping_physical_impl() -> bool {
         route.push(p);
     };
 
-    // 1. Keep currently active physical paths alive so DXGI capture never drops mid-switch.
-    for p in active_paths.iter().copied().filter(is_known_physical_path) {
+    // 1. Keep physical displays FIRST (prioritizing the saved primary monitor at route[0])
+    //    so extending a virtual display never turns off or demotes the primary physical monitor.
+    //    If Windows CCD already switched to MttVDD-only on PnP arrival, wake all available
+    //    physical displays from QDC_ALL_PATHS.
+    let mut physical_candidates: Vec<PathInfo> = if has_active_physical {
+        active_paths
+            .iter()
+            .copied()
+            .filter(is_known_physical_path)
+            .collect()
+    } else {
+        all_paths
+            .iter()
+            .copied()
+            .filter(|p| p.target.target_available != 0 && is_known_physical_path(p))
+            .collect()
+    };
+    prioritize_primary_paths(&mut physical_candidates, preferred_primary_path, |p| {
+        get_target_names(p).1
+    });
+    for p in physical_candidates {
         push_path(p);
     }
-    // 2. Attach the MttVDD virtual path alongside them.
+    // 2. Attach the MttVDD virtual path AFTER the physical display(s).
     push_path(vdd_path);
 
     if route.is_empty() {
@@ -1195,14 +1222,27 @@ pub fn activate_virtual_display_keeping_physical_impl() -> bool {
     if app != 0 {
         return false;
     }
+    let enforce_preferred_primary = || {
+        if let Some(pref) = preferred_primary_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(win_name) = windows_name_for_monitor_path_impl(pref) {
+                let _ = set_primary_by_windows_name_impl(&win_name);
+            }
+        }
+    };
     for attempt in 0..20 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         if read_topology(QDC_ONLY_ACTIVE_PATHS)
-            .map(|(paths, _)| paths.iter().any(is_mttvdd_path))
+            .map(|(paths, _)| {
+                paths.iter().any(is_mttvdd_path) && paths.iter().any(is_known_physical_path)
+            })
             .unwrap_or(false)
         {
+            enforce_preferred_primary();
             return true;
         }
     }
@@ -1210,6 +1250,12 @@ pub fn activate_virtual_display_keeping_physical_impl() -> bool {
 }
 
 pub fn activate_physical_displays_keeping_virtual_impl() -> bool {
+    activate_physical_displays_keeping_virtual_with_primary_impl(None)
+}
+
+pub fn activate_physical_displays_keeping_virtual_with_primary_impl(
+    preferred_primary_path: Option<&str>,
+) -> bool {
     let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
         .map(|(paths, _)| paths)
         .unwrap_or_default();
@@ -1240,7 +1286,9 @@ pub fn activate_physical_displays_keeping_virtual_impl() -> bool {
         return true;
     }
 
-    // Build a combined route: keep active virtual display(s) + activate all available physical displays.
+    // Build a combined route: place physical display(s) FIRST (with preferred primary at
+    // route[0]) so Windows does not promote the virtual display to primary (0,0), then keep
+    // active virtual display(s) attached so DXGI capture never drops mid-switch.
     let mut route: Vec<PathInfo> = Vec::new();
     let mut seen_targets: Vec<String> = Vec::new();
     let mut used_sources: Vec<(u32, i32, u32)> = Vec::new();
@@ -1272,16 +1320,21 @@ pub fn activate_physical_displays_keeping_virtual_impl() -> bool {
         route.push(p);
     };
 
-    // 1. Keep currently active virtual paths alive so DXGI capture never drops mid-switch.
+    // 1. Place physical paths FIRST (active physical before inactive; preferred primary first).
+    let mut physical_ordered: Vec<PathInfo> = active_paths
+        .iter()
+        .copied()
+        .filter(is_known_physical_path)
+        .chain(physical)
+        .collect();
+    prioritize_primary_paths(&mut physical_ordered, preferred_primary_path, |p| {
+        get_target_names(p).1
+    });
+    for p in physical_ordered {
+        push_path(p);
+    }
+    // 2. Keep currently active virtual paths attached LAST so DXGI capture never drops mid-switch.
     for p in active_paths.iter().copied().filter(is_virtual_path) {
-        push_path(p);
-    }
-    // 2. Keep already-active physical paths first.
-    for p in active_paths.iter().copied().filter(is_known_physical_path) {
-        push_path(p);
-    }
-    // 3. Add all other available physical paths.
-    for p in physical {
         push_path(p);
     }
 
@@ -1317,6 +1370,14 @@ pub fn activate_physical_displays_keeping_virtual_impl() -> bool {
                 }
                 if let Some((actual_paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) {
                     if actual_paths.iter().any(is_known_physical_path) {
+                        if let Some(pref) = preferred_primary_path
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Some(win_name) = windows_name_for_monitor_path_impl(pref) {
+                                let _ = set_primary_by_windows_name_impl(&win_name);
+                            }
+                        }
                         return true;
                     }
                 }
@@ -1324,7 +1385,7 @@ pub fn activate_physical_displays_keeping_virtual_impl() -> bool {
         }
     }
     // Fallback if combined virtual+physical topology was rejected by driver.
-    restore_available_physical_displays_impl()
+    restore_available_physical_displays_with_primary_impl(preferred_primary_path)
 }
 
 #[cfg(test)]

@@ -7574,6 +7574,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     @Override
     public void mouseMove(int deltaX, int deltaY) {
+        if (conn == null) {
+            return;
+        }
         conn.sendMouseMove((short) deltaX, (short) deltaY);
     }
 
@@ -7603,6 +7606,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             return;
         }
 
+        if (conn == null) {
+            return;
+        }
         if (down) {
             conn.sendMouseButtonDown(buttonIndex);
         }
@@ -7613,11 +7619,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     @Override
     public void mouseVScroll(byte amount) {
+        if (conn == null) {
+            return;
+        }
         conn.sendMouseScroll(amount);
     }
 
     @Override
     public void mouseHScroll(byte amount) {
+        if (conn == null) {
+            return;
+        }
         conn.sendMouseHScroll(amount);
     }
 

@@ -403,16 +403,24 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = true;
 
-                // Extending a virtual display MUST keep physical displays active.
-                // If we entered from Super Screen / exclusive mode (or no physical display
-                // is currently active), wake/restore the physical displays while keeping
-                // the virtual display enabled.
+                // Extending a virtual display MUST keep physical displays active and primary.
+                // 1. If we entered from Super Screen / exclusive mode (or no physical display
+                //    is currently active), wake/restore the physical displays while keeping
+                //    the virtual display enabled, and keep the recovery journal intact (with
+                //    `super_screen_active = false`) so disconnecting still restores the clean
+                //    pre-session desktop and tears down MttVDD.
+                // 2. Otherwise (normal desktop -> extend-virtual), explicitly attach MttVDD
+                //    alongside the active physical display(s) so a previously saved Windows
+                //    CCD virtual-only topology cannot turn off the physical primary monitor.
                 let was_exclusive = *ctx
                     .exclusive_display
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let pending_before_extend =
                     ctx.recovery.as_ref().and_then(|r| r.load_pending());
+                let preferred_primary_path = pending_before_extend
+                    .as_ref()
+                    .and_then(|p| p.primary_monitor_path.as_deref());
                 let had_super_pending = pending_before_extend
                     .as_ref()
                     .is_some_and(|p| p.super_screen_active);
@@ -431,11 +439,15 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     *ctx.super_screen_virtual_preexisting
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = false;
-                    finalize_physical_return(
-                        host_fp,
-                        false,
-                        pending_before_extend.as_ref(),
-                        ctx.recovery.as_ref(),
+                    if let Some(r) = ctx.recovery.as_ref() {
+                        let _ = r.set_super_screen_active(false);
+                    }
+                    if let Some(entry) = pending_before_extend.as_ref() {
+                        let _ = crate::display_topology::restore_primary_scales_and_windows_verified(entry);
+                    }
+                } else {
+                    let _ = crate::display_topology::activate_virtual_display_keeping_physical_with_primary(
+                        preferred_primary_path,
                     );
                 }
             }

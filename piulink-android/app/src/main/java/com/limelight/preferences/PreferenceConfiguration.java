@@ -652,7 +652,11 @@ public class PreferenceConfiguration {
 
             config.width = PreferenceConfiguration.getWidthFromResolutionString(resStr);
             config.height = PreferenceConfiguration.getHeightFromResolutionString(resStr);
-            config.fps = Integer.parseInt(prefs.getString(FPS_PREF_STRING, PreferenceConfiguration.DEFAULT_FPS));
+            try {
+                config.fps = Integer.parseInt(prefs.getString(FPS_PREF_STRING, PreferenceConfiguration.DEFAULT_FPS));
+            } catch (NumberFormatException ignored) {
+                config.fps = Integer.parseInt(PreferenceConfiguration.DEFAULT_FPS);
+            }
         }
 
         if (!prefs.contains(SMALL_ICONS_PREF_STRING)) {

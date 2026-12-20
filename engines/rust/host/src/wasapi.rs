@@ -256,8 +256,11 @@ pub(crate) fn read_frame(
         if state.recent_active_ticks > 0 {
             state.recent_active_ticks -= 1;
             report(REPORT_ZERO_FILL);
+        } else {
+            // Only drop out of primed mode once playback has genuinely gone idle;
+            // a single delayed WASAPI callback should not trigger a 15 ms re-prefill pop.
+            state.primed = false;
         }
-        state.primed = false;
         frame.fill(0.);
         return OK;
     }

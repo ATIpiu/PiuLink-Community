@@ -598,7 +598,7 @@ public class StreamSettings extends ThemedActivity {
                 outIndex++;
             }
 
-            if (pref.getValue().equalsIgnoreCase(value)) {
+            if (value != null && value.equalsIgnoreCase(pref.getValue())) {
                 onMatched.run();
             }
 

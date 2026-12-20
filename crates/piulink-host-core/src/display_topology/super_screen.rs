@@ -303,7 +303,7 @@ pub fn prepare_physical_return_ex(
     if detach_virtual_now {
         let _ = restore_available_physical_displays_with_primary(preferred_primary_path);
     } else {
-        let _ = activate_physical_displays_keeping_virtual();
+        let _ = activate_physical_displays_keeping_virtual_with_primary(preferred_primary_path);
     }
 
     let mut displays = enumerate_displays();

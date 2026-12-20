@@ -372,7 +372,11 @@ pub(super) fn start_session(
 
     let (mut video_receiver, mut audio_receiver) = match (video_res, audio_res) {
         (Ok(video), Ok(audio)) => (video, audio),
-        (Err(err), _) => {
+        (Err(err), audio_res) => {
+            if audio_res.is_ok() {
+                platform::ar_stop();
+                platform::ar_cleanup();
+            }
             platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, err);
             platform::cl_stage_starting(STAGE_VIDEO_STREAM_START);
             platform::cl_stage_failed(STAGE_VIDEO_STREAM_START, err);

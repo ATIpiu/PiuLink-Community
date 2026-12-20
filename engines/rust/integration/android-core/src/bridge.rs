@@ -304,11 +304,21 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
                     }
                 }
             }
-            if let Some(p) = AAUDIO_PARAMS.lock().ok().and_then(|g| *g) {
-                if ar_init(p.audio_config, p.sample_rate, p.samples_per_frame) == 0 {
-                    ar_start();
+            static AAUDIO_START_RETRYING: AtomicBool = AtomicBool::new(false);
+            if !AAUDIO_START_RETRYING.swap(true, Ordering::AcqRel) {
+                let mut fell_back = false;
+                if let Some(p) = AAUDIO_PARAMS.lock().ok().and_then(|g| *g) {
+                    if ar_init(p.audio_config, p.sample_rate, p.samples_per_frame) == 0 {
+                        ar_start();
+                        fell_back = true;
+                    }
+                }
+                AAUDIO_START_RETRYING.store(false, Ordering::Release);
+                if fell_back {
+                    return;
                 }
             }
+            ar_start();
         } else {
             ar_start();
         }

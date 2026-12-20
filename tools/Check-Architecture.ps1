@@ -209,6 +209,9 @@ $expectedManifests = [ordered]@{
     'piulink-windows-host'   = 'apps/windows-host/rust-host/Cargo.toml'
     'piulink-linux-host'     = 'apps/linux-host/rust-host/Cargo.toml'
     'piulink-linux-client'   = 'apps/linux-client/rust-client/Cargo.toml'
+    'piulink-linux-player'   = 'engines/rust/integration/linux-player/Cargo.toml'
+    'piulink-linux-suite'    = 'apps/linux-suite/rust-suite/Cargo.toml'
+    'piulink-macos-player'   = 'engines/rust/integration/macos-player/Cargo.toml'
 }
 
 # Each rule entry defines:
