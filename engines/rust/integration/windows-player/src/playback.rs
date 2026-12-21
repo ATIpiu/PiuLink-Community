@@ -7,6 +7,7 @@ use crate::{
     VideoReceiver,
 };
 use std::{
+    collections::VecDeque,
     io,
     net::UdpSocket,
     sync::{
@@ -30,8 +31,180 @@ const HDR_STATUS: u16 = 0x010e;
 // an interframe and triggering a full 1s GOP stall waiting for the next IDR.
 const DECODE_QUEUE_CAPACITY: usize = 8;
 const NO_DECODED_FRAME_MS: u64 = u64::MAX;
+const OVERLOAD_DROP_WINDOW: Duration = Duration::from_secs(5);
+const OVERLOAD_DROP_THRESHOLD: usize = 2;
+const OVERLOAD_CONSECUTIVE_SAMPLES: u32 = 2;
+const DECODE_BOTTLENECK_LOG_INTERVAL: Duration = Duration::from_secs(5);
+const OVERLOAD_LOW_LOSS_PERCENT: f32 = 1.0;
+const OVERLOAD_IDR_COOLDOWN_STEPS: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+];
+
+#[derive(Debug)]
+struct DecodeOverloadState {
+    frame_budget_ms: f32,
+    recent_drops: VecDeque<Instant>,
+    over_budget_samples: u32,
+    last_decode_ms: Option<f32>,
+    last_network_loss_percent: Option<f32>,
+    last_bottleneck_log: Option<Instant>,
+    backoff_level: usize,
+}
+
+impl DecodeOverloadState {
+    fn new(fps: u16) -> Self {
+        Self {
+            frame_budget_ms: 1000.0 / f32::from(fps.max(1)),
+            recent_drops: VecDeque::new(),
+            over_budget_samples: 0,
+            last_decode_ms: None,
+            last_network_loss_percent: None,
+            last_bottleneck_log: None,
+            backoff_level: 0,
+        }
+    }
+
+    fn prune_drops(&mut self, now: Instant) {
+        while let Some(&front) = self.recent_drops.front() {
+            if now.saturating_duration_since(front) > OVERLOAD_DROP_WINDOW {
+                self.recent_drops.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn low_network_loss(&self) -> bool {
+        self.last_network_loss_percent
+            .is_none_or(|loss| loss < OVERLOAD_LOW_LOSS_PERCENT)
+    }
+
+    fn record_queue_drop(&mut self, now: Instant) {
+        self.prune_drops(now);
+        self.recent_drops.push_back(now);
+        if self.recent_drops.len() > OVERLOAD_DROP_THRESHOLD && self.low_network_loss() {
+            self.backoff_level = (self.backoff_level + 1).min(OVERLOAD_IDR_COOLDOWN_STEPS.len() - 1);
+        }
+    }
+
+    fn record_sample(
+        &mut self,
+        decode_ms: Option<f32>,
+        network_loss_percent: Option<f32>,
+        now: Instant,
+    ) -> bool {
+        self.prune_drops(now);
+        self.last_decode_ms = decode_ms;
+        self.last_network_loss_percent = network_loss_percent;
+
+        let measured_low_loss =
+            network_loss_percent.is_some_and(|loss| loss < OVERLOAD_LOW_LOSS_PERCENT);
+        let over_budget = decode_ms.is_some_and(|ms| ms > self.frame_budget_ms);
+
+        if measured_low_loss && over_budget {
+            self.over_budget_samples = self.over_budget_samples.saturating_add(1);
+        } else {
+            self.over_budget_samples = 0;
+            if self.recent_drops.is_empty() {
+                self.backoff_level = 0;
+            }
+        }
+
+        if self.over_budget_samples >= OVERLOAD_CONSECUTIVE_SAMPLES
+            && self.last_bottleneck_log.is_none_or(|last| {
+                now.saturating_duration_since(last) >= DECODE_BOTTLENECK_LOG_INTERVAL
+            })
+        {
+            self.last_bottleneck_log = Some(now);
+            return true;
+        }
+        false
+    }
+
+    fn is_overloaded(&mut self, now: Instant) -> bool {
+        self.prune_drops(now);
+        let drop_overload = self.recent_drops.len() >= OVERLOAD_DROP_THRESHOLD;
+        let latency_overload = self.over_budget_samples >= OVERLOAD_CONSECUTIVE_SAMPLES;
+        (drop_overload || latency_overload) && self.low_network_loss()
+    }
+
+    fn idr_cooldown(&mut self, now: Instant) -> Duration {
+        if self.is_overloaded(now) {
+            OVERLOAD_IDR_COOLDOWN_STEPS[self.backoff_level.min(OVERLOAD_IDR_COOLDOWN_STEPS.len() - 1)]
+        } else {
+            IDR_DEBOUNCE
+        }
+    }
+
+    fn retry_idr_interval(&mut self, now: Instant) -> Duration {
+        if self.is_overloaded(now) {
+            self.idr_cooldown(now).max(RETRY_IDR)
+        } else {
+            RETRY_IDR
+        }
+    }
+}
+
+fn codec_name(codec: crate::Codec) -> &'static str {
+    match codec {
+        crate::Codec::H264 => "h264",
+        crate::Codec::Hevc => "hevc",
+        crate::Codec::Av1 => "av1",
+    }
+}
 
 fn trace_playback_event(event: &str, detail: &str) {
+    trace_playback_record(event, detail, None);
+}
+
+fn trace_stream_open(
+    profile: VideoProfile,
+    request: &SetupRequest<'_>,
+    backend: &'static str,
+    reason: &str,
+) {
+    let codec = codec_name(profile.codec());
+    let detail = format!(
+        "codec={codec} {}x{}@{} backend={backend} reason={reason}",
+        request.width, request.height, request.fps
+    );
+    let mut extra = serde_json::Map::new();
+    extra.insert("codec".into(), serde_json::json!(codec));
+    extra.insert("width".into(), serde_json::json!(request.width));
+    extra.insert("height".into(), serde_json::json!(request.height));
+    extra.insert("fps".into(), serde_json::json!(request.fps));
+    extra.insert("decoderBackend".into(), serde_json::json!(backend));
+    extra.insert("reason".into(), serde_json::json!(reason));
+    trace_playback_record("stream.open", &detail, Some(extra));
+}
+
+fn trace_decode_bottleneck(
+    decode_ms: f32,
+    frame_budget_ms: f32,
+    network_loss_percent: f32,
+    recent_drops: usize,
+    backoff_ms: u64,
+) {
+    let detail = format!(
+        "decodeMs={decode_ms:.1} budgetMs={frame_budget_ms:.1} networkLoss={network_loss_percent:.2}% recentDrops={recent_drops} backoffMs={backoff_ms}"
+    );
+    let mut extra = serde_json::Map::new();
+    extra.insert("decodeMs".into(), serde_json::json!(decode_ms));
+    extra.insert("frameBudgetMs".into(), serde_json::json!(frame_budget_ms));
+    extra.insert("networkLoss".into(), serde_json::json!(network_loss_percent));
+    extra.insert("recentDrops".into(), serde_json::json!(recent_drops));
+    extra.insert("idrBackoffMs".into(), serde_json::json!(backoff_ms));
+    trace_playback_record("decode.bottleneck", &detail, Some(extra));
+}
+
+fn trace_playback_record(
+    event: &str,
+    detail: &str,
+    extra: Option<serde_json::Map<String, serde_json::Value>>,
+) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     static ENABLED: AtomicBool = AtomicBool::new(false);
     static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
@@ -83,11 +256,14 @@ fn trace_playback_event(event: &str, detail: &str) {
             let _ = std::fs::rename(&path, &rotated);
         }
     }
-    let line = serde_json::json!({
-        "tsMs": ts_ms,
-        "event": event,
-        "detail": detail,
-    });
+    let mut obj = serde_json::Map::new();
+    obj.insert("tsMs".into(), serde_json::json!(ts_ms));
+    obj.insert("event".into(), serde_json::json!(event));
+    obj.insert("detail".into(), serde_json::json!(detail));
+    if let Some(extra) = extra {
+        obj.extend(extra);
+    }
+    let line = serde_json::Value::Object(obj);
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -119,6 +295,10 @@ pub trait PlaybackHooks {
     }
 
     fn hdr_supported(&self) -> bool {
+        false
+    }
+
+    fn gpu_frames_ready(&self) -> bool {
         false
     }
 
@@ -284,6 +464,7 @@ pub fn play(
         let decode_us_total = Arc::new(AtomicU64::new(0));
         let decode_frame_count = Arc::new(AtomicU32::new(0));
         let last_decoded_ms = Arc::new(AtomicU64::new(NO_DECODED_FRAME_MS));
+        let gpu_zero_copy = Arc::new(AtomicBool::new(hooks.gpu_frames_ready()));
         let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeUnit>(DECODE_QUEUE_CAPACITY);
 
         // Dedicated video decoder thread so synchronous D3D11 Map(READ) never stalls
@@ -295,6 +476,7 @@ pub fn play(
         let dec_us_total = Arc::clone(&decode_us_total);
         let dec_frame_count = Arc::clone(&decode_frame_count);
         let dec_last_ms = Arc::clone(&last_decoded_ms);
+        let dec_gpu_zero_copy = Arc::clone(&gpu_zero_copy);
         scope.spawn(move || {
             let run = || -> io::Result<()> {
                 let mut decoder = SessionDecoder::open(profile, request, true).map_err(|error| {
@@ -307,6 +489,7 @@ pub fn play(
                         io::Error::other(error)
                     }
                 })?;
+                trace_stream_open(profile, request, decoder.backend_name(), "initial");
                 let mut consecutive_decode_errors = 0u32;
                 let mut dxgi_recovery = DxgiRecoveryState::default();
                 let mut last_dec_idr: Option<Instant> = None;
@@ -322,6 +505,7 @@ pub fn play(
                     } else if wait_idr {
                         continue;
                     }
+                    decoder.set_zero_copy(dec_gpu_zero_copy.load(Ordering::Acquire));
                     let decode_started = Instant::now();
                     let decoded = match decoder.push(&unit.bytes, unit.timestamp) {
                         Ok(decoded) => {
@@ -366,6 +550,12 @@ pub fn play(
                                     || SessionDecoder::open(profile, request, true),
                                     || SessionDecoder::open(profile, request, false),
                                 )?;
+                                trace_stream_open(
+                                    profile,
+                                    request,
+                                    replacement.backend_name(),
+                                    "dxgi_device_lost_native",
+                                );
                                 decoder = replacement;
                                 consecutive_decode_errors = 0;
                                 wait_idr = true;
@@ -390,6 +580,12 @@ pub fn play(
                                 || SessionDecoder::open(profile, request, true),
                                 || SessionDecoder::open(profile, request, false),
                             )?;
+                            trace_stream_open(
+                                profile,
+                                request,
+                                replacement.backend_name(),
+                                "dxgi_device_lost",
+                            );
                             decoder = replacement;
                             consecutive_decode_errors = 0;
                             wait_idr = true;
@@ -425,6 +621,12 @@ pub fn play(
                                     || SessionDecoder::open(profile, request, true),
                                     || SessionDecoder::open(profile, request, false),
                                 )?;
+                                trace_stream_open(
+                                    profile,
+                                    request,
+                                    replacement.backend_name(),
+                                    "decode_errors",
+                                );
                                 decoder = replacement;
                                 consecutive_decode_errors = 0;
                                 wait_idr = true;
@@ -481,6 +683,7 @@ pub fn play(
                 let mut needs_idr = true;
                 let mut pending_frame: Option<(u32, Instant)> = None;
                 let mut clock = Timeline::default();
+                let mut overload = DecodeOverloadState::new(request.fps);
                 let mut video_data = [0; 4096];
                 while !worker_stopped.load(Ordering::Acquire) && !local_stop.load(Ordering::Acquire)
                 {
@@ -498,6 +701,16 @@ pub fn play(
                         let decode_us = rx_us_total.swap(0, Ordering::AcqRel);
                         sample.decode_ms = (decode_count > 0)
                             .then(|| decode_us as f32 / (decode_count as f32 * 1000.0));
+                        if overload.record_sample(sample.decode_ms, sample.network_loss_percent, now) {
+                            let backoff_ms = overload.idr_cooldown(now).as_millis() as u64;
+                            trace_decode_bottleneck(
+                                sample.decode_ms.unwrap_or(0.0),
+                                overload.frame_budget_ms,
+                                sample.network_loss_percent.unwrap_or(0.0),
+                                overload.recent_drops.len(),
+                                backoff_ms,
+                            );
+                        }
                         rate_sample = now;
                         let _ = video_tx.send(VideoEvent::Sample { sample });
                     }
@@ -505,7 +718,8 @@ pub fn play(
                         video.ping()?;
                         last_ping = Instant::now();
                     }
-                    if needs_idr && last_idr.elapsed() >= RETRY_IDR {
+                    let retry_interval = overload.retry_idr_interval(now);
+                    if needs_idr && last_idr.elapsed() >= retry_interval {
                         let _ = video_tx.send(VideoEvent::NeedKeyframe);
                         last_idr = Instant::now();
                     }
@@ -522,6 +736,7 @@ pub fn play(
                                     &video_tx,
                                     &mut clock,
                                     &decode_tx,
+                                    &mut overload,
                                     worker_stopped,
                                     local_stop,
                                 ) {
@@ -559,6 +774,7 @@ pub fn play(
                                 &video_tx,
                                 &mut clock,
                                 &decode_tx,
+                                &mut overload,
                                 worker_stopped,
                                 local_stop,
                             ) {
@@ -604,6 +820,7 @@ pub fn play(
         let mut pending_video_event: Option<VideoEvent> = None;
         while !stopped.load(Ordering::Acquire) {
             hooks.service_presentation()?;
+            gpu_zero_copy.store(hooks.gpu_frames_ready(), Ordering::Release);
             audio_muted.store(hooks.muted(), Ordering::Relaxed);
             if !control.service(|kind, payload| {
                 if hdr && kind == HDR_STATUS {
@@ -772,6 +989,7 @@ fn drain_receive_events(
     video_tx: &mpsc::Sender<VideoEvent>,
     clock: &mut Timeline,
     decode_tx: &mpsc::SyncSender<DecodeUnit>,
+    overload: &mut DecodeOverloadState,
     worker_stopped: &AtomicBool,
     local_stop: &AtomicBool,
 ) -> bool {
@@ -807,16 +1025,26 @@ fn drain_receive_events(
                     }
                     EnqueueDecode::DroppedNeedKeyframe => {
                         *needs_idr = true;
-                        trace_playback_event("decode.queue_dropped", "decode_queue_full");
+                        let now = Instant::now();
+                        overload.record_queue_drop(now);
+                        let cooldown = overload.idr_cooldown(now);
+                        trace_playback_event(
+                            "decode.queue_dropped",
+                            &format!(
+                                "decode_queue_full recentDrops={} cooldownMs={}",
+                                overload.recent_drops.len(),
+                                cooldown.as_millis()
+                            ),
+                        );
                         let promoted = receiver.pop_ready();
                         let promoted_is_idr = matches!(
                             &promoted,
                             Some(ReceiveEvent::Frame(u)) if u.keyframe
                         );
-                        if !promoted_is_idr && last_idr.elapsed() >= IDR_DEBOUNCE {
+                        if !promoted_is_idr && last_idr.elapsed() >= cooldown {
                             trace_playback_event("decode.need_keyframe", "decode_queue_full");
                             let _ = video_tx.send(VideoEvent::NeedKeyframe);
-                            *last_idr = Instant::now();
+                            *last_idr = now;
                         }
                         next_event = promoted;
                     }
@@ -971,6 +1199,22 @@ impl SessionDecoder {
             Self::Sdr(decoder) => decoder.uses_d3d11(),
             Self::Hdr(decoder) => decoder.uses_d3d11(),
             Self::Yuv444(decoder) => decoder.uses_d3d11(),
+        }
+    }
+
+    fn set_zero_copy(&mut self, enabled: bool) {
+        match self {
+            Self::Sdr(decoder) => decoder.set_zero_copy(enabled),
+            Self::Hdr(decoder) => decoder.set_zero_copy(enabled),
+            Self::Yuv444(_) => {}
+        }
+    }
+
+    fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Sdr(decoder) => decoder.backend_name(),
+            Self::Hdr(decoder) => decoder.backend_name(),
+            Self::Yuv444(decoder) => decoder.backend_name(),
         }
     }
 
@@ -1827,6 +2071,7 @@ mod tests {
         let mut needs_idr = false;
         let mut last_idr = Instant::now() - IDR_DEBOUNCE - Duration::from_millis(10);
         let mut clock = Timeline::default();
+        let mut overload = DecodeOverloadState::new(60);
 
         let disconnected = drain_receive_events(
             ReceiveEvent::NeedKeyframe,
@@ -1837,6 +2082,7 @@ mod tests {
             &video_tx,
             &mut clock,
             &decode_tx,
+            &mut overload,
             &stopped,
             &local_stop,
         );
@@ -1878,6 +2124,7 @@ mod tests {
             &video_tx,
             &mut clock,
             &decode_tx,
+            &mut overload,
             &stopped,
             &local_stop,
         );
@@ -1935,5 +2182,167 @@ mod tests {
             last_ms.load(Ordering::Acquire),
             Duration::from_millis(recorded) + VIDEO_TIMEOUT
         ));
+    }
+
+    #[test]
+    fn decode_overload_applies_escalating_idr_backoff_and_resets_after_recovery() {
+        let t0 = Instant::now();
+        let mut state = DecodeOverloadState::new(60);
+
+        // Single drop stays at normal IDR_DEBOUNCE so transient hiccups recover quickly.
+        state.record_queue_drop(t0);
+        assert!(!state.is_overloaded(t0));
+        assert_eq!(state.idr_cooldown(t0), IDR_DEBOUNCE);
+        assert_eq!(state.retry_idr_interval(t0), RETRY_IDR);
+
+        // Repeated drops within OVERLOAD_DROP_WINDOW trigger escalating backoff.
+        state.record_queue_drop(t0 + Duration::from_millis(100));
+        assert!(state.is_overloaded(t0 + Duration::from_millis(100)));
+        assert_eq!(
+            state.idr_cooldown(t0 + Duration::from_millis(100)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            state.retry_idr_interval(t0 + Duration::from_millis(100)),
+            Duration::from_millis(500)
+        );
+
+        state.record_queue_drop(t0 + Duration::from_millis(200));
+        assert_eq!(
+            state.idr_cooldown(t0 + Duration::from_millis(200)),
+            Duration::from_secs(1)
+        );
+        state.record_queue_drop(t0 + Duration::from_millis(300));
+        assert_eq!(
+            state.idr_cooldown(t0 + Duration::from_millis(300)),
+            Duration::from_secs(2)
+        );
+        state.record_queue_drop(t0 + Duration::from_millis(400));
+        assert_eq!(
+            state.idr_cooldown(t0 + Duration::from_millis(400)),
+            Duration::from_secs(3)
+        );
+        // Cap at max step.
+        state.record_queue_drop(t0 + Duration::from_millis(500));
+        assert_eq!(
+            state.idr_cooldown(t0 + Duration::from_millis(500)),
+            Duration::from_secs(3)
+        );
+
+        // High network loss disables decode-overload backoff so real packet loss recovers fast.
+        assert!(!state.record_sample(Some(40.0), Some(5.0), t0 + Duration::from_secs(1)));
+        assert!(!state.is_overloaded(t0 + Duration::from_secs(1)));
+        assert_eq!(
+            state.idr_cooldown(t0 + Duration::from_secs(1)),
+            IDR_DEBOUNCE
+        );
+
+        // After the drop window expires and decode_ms returns within budget, backoff resets.
+        let recovered = t0 + OVERLOAD_DROP_WINDOW + Duration::from_secs(2);
+        assert!(!state.record_sample(Some(8.0), Some(0.0), recovered));
+        assert!(!state.is_overloaded(recovered));
+        assert_eq!(state.backoff_level, 0);
+        assert_eq!(state.idr_cooldown(recovered), IDR_DEBOUNCE);
+    }
+
+    #[test]
+    fn decode_bottleneck_log_requires_low_loss_and_sustained_over_budget_and_throttles() {
+        let t0 = Instant::now();
+        let mut state = DecodeOverloadState::new(60); // budget ~16.67ms
+
+        // First over-budget sample at 0% loss does not emit yet.
+        assert!(!state.record_sample(Some(38.5), Some(0.0), t0));
+        assert!(!state.is_overloaded(t0));
+
+        // Second consecutive over-budget sample triggers bottleneck event and overload state.
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(state.record_sample(Some(39.2), Some(0.0), t1));
+        assert!(state.is_overloaded(t1));
+        assert!(state.idr_cooldown(t1) >= Duration::from_millis(500));
+
+        // Within DECODE_BOTTLENECK_LOG_INTERVAL, emission is throttled.
+        assert!(!state.record_sample(Some(40.0), Some(0.0), t1 + Duration::from_secs(2)));
+        // Once interval elapses, emission fires again.
+        assert!(state.record_sample(
+            Some(40.0),
+            Some(0.0),
+            t1 + DECODE_BOTTLENECK_LOG_INTERVAL
+        ));
+    }
+
+    #[test]
+    fn decode_queue_full_suppresses_need_keyframe_during_overload_backoff() {
+        use crate::receive::tests::{packetize, KEY, PACKET_SIZE, VERSION};
+        use crate::video_cipher::VideoCipher;
+
+        let mut receiver = VideoReceiver::new(Some(&KEY), PACKET_SIZE, VERSION).unwrap();
+        let mut cipher = VideoCipher::new(&KEY).unwrap();
+        let (video_tx, video_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let rx_needs_idr = AtomicU8::new(0);
+        let stopped = AtomicBool::new(false);
+        let local_stop = AtomicBool::new(false);
+        let mut needs_idr = false;
+        let mut clock = Timeline::default();
+        let mut overload = DecodeOverloadState::new(60);
+
+        // Fill the decode queue (capacity 1) with an existing frame.
+        decode_tx
+            .try_send(DecodeUnit {
+                bytes: vec![0x01],
+                timestamp: 1,
+                keyframe: true,
+            })
+            .unwrap();
+
+        // Seed 2 recent drops so overload backoff (500ms) is already active.
+        let now = Instant::now();
+        overload.record_queue_drop(now - Duration::from_millis(50));
+        overload.record_queue_drop(now - Duration::from_millis(25));
+        // Only 200ms elapsed since last IDR: above IDR_DEBOUNCE (120ms), below backoff (500ms).
+        let mut last_idr = now - Duration::from_millis(200);
+
+        // Push an initial complete keyframe so the receiver is synced and emits Frame(2).
+        let mut key_shards = packetize(&vec![0x11; 40], 1, true, &mut cipher);
+        for shard in &mut key_shards {
+            let _ = receiver.push(shard);
+        }
+        let mut shards = packetize(&vec![0x55; 40], 2, false, &mut cipher);
+        let mut ev = ReceiveEvent::Pending;
+        for shard in &mut shards {
+            ev = receiver.push(shard);
+            if matches!(ev, ReceiveEvent::Frame(_)) {
+                break;
+            }
+        }
+        assert!(
+            matches!(ev, ReceiveEvent::Frame(_)),
+            "expected complete P-frame event, got {ev:?}"
+        );
+        assert!(!drain_receive_events(
+            ev,
+            &mut receiver,
+            &rx_needs_idr,
+            &mut needs_idr,
+            &mut last_idr,
+            &video_tx,
+            &mut clock,
+            &decode_tx,
+            &mut overload,
+            &stopped,
+            &local_stop,
+        ));
+        assert!(needs_idr);
+
+        let mut sent_need_keyframe = false;
+        while let Ok(msg) = video_rx.try_recv() {
+            if matches!(msg, VideoEvent::NeedKeyframe) {
+                sent_need_keyframe = true;
+            }
+        }
+        assert!(
+            !sent_need_keyframe,
+            "decode_queue_full must not spam NeedKeyframe during overload backoff"
+        );
     }
 }

@@ -605,6 +605,8 @@ export struct GameMenuDialog {
         const success = await this.viewModel.setBitrate(newBitrate);
         if (success) {
           this.currentBitrate = newBitrate;
+          PreferencesUtil.put(SettingsKeys.BITRATE, newBitrate).catch(() => {});
+          PreferencesUtil.put(SettingsKeys.ADAPTIVE_BITRATE, false).catch(() => {});
           ToastQueue.show({ message: `码率已调整为 ${this.formatBitrate(newBitrate)}`, duration: 2000 });
         } else {
           this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
@@ -2697,6 +2699,7 @@ export struct GameMenuDialog {
           .height(22)
           .onChange(async (isOn: boolean) => {
             this.abrEnabled = isOn;
+            PreferencesUtil.put(SettingsKeys.ADAPTIVE_BITRATE, isOn).catch(() => {});
             if (isOn) {
               await this.viewModel.startAbr('balanced');
               ToastQueue.show({ message: '智能码率已启用', duration: 2000 });

@@ -400,7 +400,7 @@ pub(super) fn start_stream_inner(
         }
     }
     if !has_settings_override {
-        if let Some(player_mode) = newer_player_display_mode() {
+        if let Some(player_mode) = crate::devices::newer_player_display_mode() {
             settings.display_mode = player_mode.clone();
             if s.selected_id == target {
                 s.draft_settings.display_mode = player_mode.clone();
@@ -476,8 +476,6 @@ pub(super) fn start_stream_inner(
 
     let tx = s.tx.clone();
     let pre_stream_defaults_mtime = default_settings_mtime();
-    let mut post_settings = settings.clone();
-    let post_display = display.clone();
     std::thread::spawn(move || {
         struct StreamGuard(Arc<AtomicBool>);
         impl Drop for StreamGuard {
@@ -515,16 +513,13 @@ pub(super) fn start_stream_inner(
         if !matches!(result, Ok(Reply::StreamReadyToReconfigure(_)))
             && default_settings_mtime() > pre_stream_defaults_mtime
         {
-            if let Some(player_mode) = newer_player_display_mode() {
-                if let Some(dev_id) = saved_device_id {
-                    post_settings.display_mode = player_mode;
-                    let save_cancel = AtomicBool::new(false);
-                    if crate::devices::handle(
-                        Action::Configure(dev_id, post_settings, post_display),
-                        &save_cancel,
-                    )
-                    .is_ok()
-                    {
+            if let Some(player_mode) = crate::devices::newer_player_display_mode() {
+                if let Some(profile_id) = saved_device_id
+                    .as_deref()
+                    .and_then(|id| id.parse::<Uuid>().ok())
+                {
+                    if crate::devices::update_profile_display_mode(profile_id, &player_mode) {
+                        let save_cancel = AtomicBool::new(false);
                         if let Ok(Reply::Devices(devices)) =
                             crate::devices::handle(Action::LoadDevices, &save_cancel)
                         {
@@ -695,22 +690,4 @@ fn default_settings_mtime() -> Option<std::time::SystemTime> {
         .ok()?
         .modified()
         .ok()
-}
-
-fn newer_player_display_mode() -> Option<String> {
-    let base = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-        .join("PiuLink")
-        .join("Client");
-    let defaults_mtime = std::fs::metadata(base.join("default-stream-settings.json"))
-        .ok()?
-        .modified()
-        .ok()?;
-    let hosts_mtime = std::fs::metadata(base.join("hosts.json"))
-        .ok()
-        .and_then(|m| m.modified().ok());
-    if hosts_mtime.is_some_and(|hm| defaults_mtime <= hm) {
-        return None;
-    }
-    let mode = crate::devices::load_default_stream_settings().display_mode;
-    matches!(mode.as_str(), "fullscreen" | "windowed" | "borderless").then_some(mode)
 }

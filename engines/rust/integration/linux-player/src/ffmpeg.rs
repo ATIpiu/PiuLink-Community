@@ -278,6 +278,10 @@ impl FfmpegDecoder {
         &self.codec_name
     }
 
+    pub fn backend_name(&self) -> &'static str {
+        "software"
+    }
+
     /// Accumulates VPS/SPS/PPS parameter sets until `BUFFER_TYPE_PICDATA` arrives.
     pub fn push_csd(&mut self, data: &[u8]) {
         self.csd_buf.extend_from_slice(data);

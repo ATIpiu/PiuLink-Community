@@ -70,6 +70,8 @@ pub(super) fn render_script_wiring() -> String {
     document.getElementById('btn-refresh-sessions').addEventListener('click', refreshSessions);
     document.getElementById('ctrl-privacy-screen').addEventListener('change', (e) => {{
       const enabled = !!e.target.checked;
+      const prefPs = document.getElementById('pref-privacy-screen');
+      if (prefPs) prefPs.checked = enabled;
       sendStreamControl(
         {{ command: 'setPrivacyScreen', enabled }},
         enabled
@@ -79,6 +81,8 @@ pub(super) fn render_script_wiring() -> String {
     }});
     document.getElementById('ctrl-lock-disconnect').addEventListener('change', (e) => {{
       const enabled = !!e.target.checked;
+      const prefLd = document.getElementById('pref-lock-on-disconnect');
+      if (prefLd) prefLd.checked = enabled;
       sendStreamControl(
         {{ command: 'setLockOnDisconnect', enabled }},
         enabled
@@ -88,6 +92,8 @@ pub(super) fn render_script_wiring() -> String {
     }});
     document.getElementById('btn-ctrl-bitrate').addEventListener('click', () => {{
       const kbps = Number(document.getElementById('ctrl-bitrate-select').value) || 20000;
+      const prefBr = document.getElementById('pref-bitrate');
+      if (prefBr) prefBr.value = String(kbps);
       sendStreamControl(
         {{ command: 'setBitrateKbps', value: kbps }},
         (CURRENT_LANG.startsWith('zh') ? '已调整码率至 ' : 'Bitrate set to ') + kbps + ' kbps'
@@ -344,12 +350,6 @@ pub(super) fn render_script_wiring() -> String {
     const resPresetEl = document.getElementById('pref-res-preset');
     const prefWEl = document.getElementById('pref-width');
     const prefHEl = document.getElementById('pref-height');
-    const syncResPreset = () => {{
-      if (!resPresetEl || !prefWEl || !prefHEl) return;
-      const val = `${{Number(prefWEl.value)}}x${{Number(prefHEl.value)}}`;
-      const matched = Array.from(resPresetEl.options).some(o => o.value === val);
-      resPresetEl.value = matched ? val : 'custom';
-    }};
     if (resPresetEl) {{
       resPresetEl.addEventListener('change', () => {{
         if (resPresetEl.value === 'match_client') {{
@@ -365,19 +365,22 @@ pub(super) fn render_script_wiring() -> String {
         }}
       }});
     }}
-    if (prefWEl) prefWEl.addEventListener('input', syncResPreset);
-    if (prefHEl) prefHEl.addEventListener('input', syncResPreset);
+    if (prefWEl) prefWEl.addEventListener('input', () => syncResPreset());
+    if (prefHEl) prefHEl.addEventListener('input', () => syncResPreset());
     document.getElementById('btn-prefs-save').addEventListener('click', async () => {{
+      const isZh = CURRENT_LANG.startsWith('zh');
       const w = Number(document.getElementById('pref-width').value);
       const h = Number(document.getElementById('pref-height').value);
       if (!Number.isInteger(w) || !Number.isInteger(h) || w < 320 || w > 8192 || h < 240 || h > 8192 || w % 2 !== 0 || h % 2 !== 0) {{
         toast(isZh ? '分辨率须为偶数宽高（宽 320–8192，高 240–8192）' : 'Resolution must be even integers (W 320–8192, H 240–8192)', true);
         return;
       }}
+      const resolutionMode = resPresetEl && resPresetEl.value === 'match_client' ? 'match_client' : 'fixed';
       try {{
-        await api('prefs/save', {{
+        const saved = await api('prefs/save', {{
           width: w,
           height: h,
+          resolutionMode,
           fps: Number(document.getElementById('pref-fps').value),
           bitrateKbps: Number(document.getElementById('pref-bitrate').value),
           codec: document.getElementById('pref-codec').value,
@@ -385,7 +388,8 @@ pub(super) fn render_script_wiring() -> String {
           framePacing: document.getElementById('pref-pacing').value,
           hdrEnabled: document.getElementById('pref-hdr').checked
         }});
-        syncResPreset();
+        syncResPreset(saved && saved.resolutionMode);
+        syncInStreamControlsFromPrefs(saved, null);
         toast('Stream preferences saved');
       }} catch (e) {{ toast(e.message, true); }}
     }});
@@ -399,8 +403,10 @@ pub(super) fn render_script_wiring() -> String {
       const el = document.getElementById(elId);
       if (el) {{
         el.addEventListener('change', async () => {{
+          const isZh = CURRENT_LANG.startsWith('zh');
           try {{
-            await api('ui-prefs', {{ [key]: !!el.checked }});
+            const savedUi = await api('ui-prefs', {{ [key]: !!el.checked }});
+            syncInStreamControlsFromPrefs(null, savedUi);
             toast(isZh ? '偏好已保存' : 'Preference saved');
           }} catch (e) {{ toast(e.message, true); }}
         }});

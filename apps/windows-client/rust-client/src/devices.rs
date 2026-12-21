@@ -168,6 +168,70 @@ pub(crate) fn profile_has_saved_settings(profile_id: Uuid) -> bool {
         .is_some_and(|d| d.stream_settings.is_some())
 }
 
+fn newer_player_display_mode_from_paths(
+    defaults_path: &std::path::Path,
+    hosts_path: &std::path::Path,
+) -> Option<String> {
+    let defaults_mtime = fs::metadata(defaults_path).ok()?.modified().ok()?;
+    let hosts_mtime = fs::metadata(hosts_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    if hosts_mtime.is_some_and(|hm| defaults_mtime <= hm) {
+        return None;
+    }
+    let text = fs::read_to_string(defaults_path).ok()?;
+    let settings = serde_json::from_str::<StreamSettings>(&text)
+        .ok()
+        .filter(|s| validate_settings(s).is_ok())?;
+    matches!(
+        settings.display_mode.as_str(),
+        "fullscreen" | "windowed" | "borderless"
+    )
+    .then_some(settings.display_mode)
+}
+
+/// Returns the player's `displayMode` preference from `default-stream-settings.json`
+/// only when it is strictly newer than the authoritative per-device `hosts.json`.
+pub(crate) fn newer_player_display_mode() -> Option<String> {
+    let defaults_path = default_stream_settings_file()?;
+    let hosts_path = Repository::local_path()?;
+    newer_player_display_mode_from_paths(&defaults_path, &hosts_path)
+}
+
+/// Updates only `display_mode` on the latest saved profile in `hosts.json`
+/// so syncing a player fullscreen/windowed toggle never clobbers in-stream
+/// resolution, FPS, or display changes.
+pub(crate) fn update_profile_display_mode(profile_id: Uuid, display_mode: &str) -> bool {
+    if !matches!(display_mode, "fullscreen" | "windowed" | "borderless") {
+        return false;
+    }
+    let Ok(repo) = Repository::local() else {
+        return false;
+    };
+    let cancel = AtomicBool::new(false);
+    repo.mutate(&cancel, |profiles| {
+        let Some(profile) = profiles
+            .iter_mut()
+            .find(|profile| profile.id() == Some(profile_id))
+        else {
+            return Ok(false);
+        };
+        let mut settings = profile
+            .device()
+            .ok()
+            .and_then(|d| d.stream_settings)
+            .unwrap_or_else(load_default_stream_settings);
+        settings.display_mode = display_mode.to_owned();
+        if validate_settings(&settings).is_ok() {
+            profile.configure(&settings);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+    .unwrap_or(false)
+}
+
 pub(crate) fn persist_live_stream_mode(
     profile_id: Uuid,
     width: u32,
@@ -1235,5 +1299,47 @@ mod tests {
         let history = routes::History::load(&profiles[0]).unwrap();
         assert_eq!(history.expected_host(), Some(host_id));
         assert_eq!(history.route_count(), 2);
+    }
+
+    #[test]
+    fn newer_player_display_mode_respects_hosts_json_mtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-win-settings-mode-test-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let defaults = dir.join("default-stream-settings.json");
+        let hosts = dir.join("hosts.json");
+
+        let windowed = StreamSettings {
+            display_mode: "windowed".into(),
+            ..StreamSettings::default()
+        };
+        fs::write(&defaults, serde_json::to_string(&windowed).unwrap()).unwrap();
+        // When hosts.json does not exist yet, player default is accepted.
+        assert_eq!(
+            newer_player_display_mode_from_paths(&defaults, &hosts).as_deref(),
+            Some("windowed")
+        );
+
+        // Sleep briefly so hosts.json has a strictly newer mtime than defaults.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(&hosts, "[]").unwrap();
+        assert_eq!(newer_player_display_mode_from_paths(&defaults, &hosts), None);
+
+        // When defaults is written again after hosts.json, it is picked up again.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let fullscreen = StreamSettings {
+            display_mode: "fullscreen".into(),
+            ..StreamSettings::default()
+        };
+        fs::write(&defaults, serde_json::to_string(&fullscreen).unwrap()).unwrap();
+        assert_eq!(
+            newer_player_display_mode_from_paths(&defaults, &hosts).as_deref(),
+            Some("fullscreen")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

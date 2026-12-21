@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 #[serde(rename_all = "camelCase")]
 pub struct SessionStats {
     pub codec: String,
+    pub decoder_backend: String,
     pub width: u32,
     pub height: u32,
     pub video_units_submitted: u64,
@@ -30,6 +31,7 @@ pub struct MacPlatformBridge {
     video_format: AtomicI32,
     width: AtomicU32,
     height: AtomicU32,
+    fps: AtomicU32,
     audio_sample_rate: AtomicU32,
     audio_channels: AtomicU32,
     video_units_submitted: Arc<AtomicU64>,
@@ -46,6 +48,7 @@ pub struct MacPlatformBridge {
     last_stage_error: AtomicI32,
     has_stage_error: AtomicBool,
     codec_name: Mutex<String>,
+    decoder_backend: Mutex<String>,
 }
 
 impl MacPlatformBridge {
@@ -56,6 +59,7 @@ impl MacPlatformBridge {
             video_format: AtomicI32::new(0x0001),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
+            fps: AtomicU32::new(0),
             audio_sample_rate: AtomicU32::new(48_000),
             audio_channels: AtomicU32::new(2),
             video_units_submitted: Arc::new(AtomicU64::new(0)),
@@ -72,6 +76,7 @@ impl MacPlatformBridge {
             last_stage_error: AtomicI32::new(0),
             has_stage_error: AtomicBool::new(false),
             codec_name: Mutex::new("unknown".to_string()),
+            decoder_backend: Mutex::new("unknown".to_string()),
         }
     }
 
@@ -138,8 +143,14 @@ impl MacPlatformBridge {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "unknown".to_string());
+        let decoder_backend = self
+            .decoder_backend
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "unknown".to_string());
         SessionStats {
             codec,
+            decoder_backend,
             width: self.width.load(Ordering::Relaxed),
             height: self.height.load(Ordering::Relaxed),
             video_units_submitted: self.video_units_submitted.load(Ordering::Relaxed),
@@ -157,6 +168,44 @@ impl MacPlatformBridge {
     }
 }
 
+const IDR_BACKOFF_BASE_MS: u64 = 500;
+const IDR_BACKOFF_MAX_MS: u64 = 2_000;
+
+struct IdrBackoff {
+    last_request: Option<std::time::Instant>,
+    consecutive_errors: u32,
+}
+
+impl IdrBackoff {
+    fn new() -> Self {
+        Self {
+            last_request: None,
+            consecutive_errors: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_errors = 0;
+        self.last_request = None;
+    }
+
+    fn should_request(&mut self, now: std::time::Instant) -> bool {
+        let shift = self.consecutive_errors.min(2);
+        let cooldown = std::time::Duration::from_millis(
+            (IDR_BACKOFF_BASE_MS << shift).min(IDR_BACKOFF_MAX_MS),
+        );
+        let allowed = match self.last_request {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= cooldown,
+        };
+        if allowed {
+            self.last_request = Some(now);
+            self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        }
+        allowed
+    }
+}
+
 struct MacVideoSink {
     decoder: VtDecoder,
     units_submitted: Arc<AtomicU64>,
@@ -165,6 +214,7 @@ struct MacVideoSink {
     decode_errors: Arc<AtomicU64>,
     host_latency_100us: Arc<AtomicU32>,
     decode_time_us: Arc<AtomicU32>,
+    idr_backoff: IdrBackoff,
 }
 
 impl VideoSink for MacVideoSink {
@@ -203,14 +253,21 @@ impl VideoSink for MacVideoSink {
                     Ok(total) => {
                         let elapsed_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
                         self.decode_time_us.store(elapsed_us, Ordering::Relaxed);
+                        if total > self.frames_decoded.load(Ordering::Relaxed) {
+                            self.idr_backoff.reset();
+                        }
                         self.frames_decoded.store(total, Ordering::Release);
                         0
                     }
                     Err(code) => {
                         self.decode_errors.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("PiuLinkStream: VideoToolbox decode error {code}, requesting IDR");
                         self.decoder.flush();
-                        -1
+                        if self.idr_backoff.should_request(std::time::Instant::now()) {
+                            eprintln!("PiuLinkStream: VideoToolbox decode error {code}, requesting IDR");
+                            -1
+                        } else {
+                            0
+                        }
                     }
                 }
             }
@@ -272,10 +329,11 @@ impl ClientPlatformBridge for MacPlatformBridge {
     fn cl_set_motion_event_state(&self, _controller: u16, _motion_type: u8, _report_rate_hz: u16) {}
     fn cl_set_controller_led(&self, _controller: u16, _r: u8, _g: u8, _b: u8) {}
 
-    fn dr_setup(&self, video_format: i32, width: i32, height: i32, _redraw_rate: i32) -> i32 {
+    fn dr_setup(&self, video_format: i32, width: i32, height: i32, redraw_rate: i32) -> i32 {
         self.video_format.store(video_format, Ordering::Release);
         self.width.store(width.max(0) as u32, Ordering::Release);
         self.height.store(height.max(0) as u32, Ordering::Release);
+        self.fps.store(redraw_rate.max(0) as u32, Ordering::Release);
         0
     }
 
@@ -290,9 +348,22 @@ impl ClientPlatformBridge for MacPlatformBridge {
         let win = self.window_handle.load(Ordering::Acquire);
         match VtDecoder::open(fmt, w, h, win) {
             Ok(decoder) => {
+                let codec = decoder.codec_name().to_string();
+                let backend = decoder.backend_name();
                 if let Ok(mut name) = self.codec_name.lock() {
-                    *name = decoder.codec_name().to_string();
+                    *name = codec.clone();
                 }
+                if let Ok(mut b) = self.decoder_backend.lock() {
+                    *b = backend.to_string();
+                }
+                eprintln!(
+                    "PiuLinkStream: stream.open codec={} width={} height={} fps={} decoderBackend={}",
+                    codec,
+                    w,
+                    h,
+                    self.fps.load(Ordering::Acquire),
+                    backend,
+                );
                 Some(Box::new(MacVideoSink {
                     decoder,
                     units_submitted: Arc::clone(&self.video_units_submitted),
@@ -301,6 +372,7 @@ impl ClientPlatformBridge for MacPlatformBridge {
                     decode_errors: Arc::clone(&self.decode_errors),
                     host_latency_100us: Arc::clone(&self.host_latency_100us),
                     decode_time_us: Arc::clone(&self.decode_time_us),
+                    idr_backoff: IdrBackoff::new(),
                 }))
             }
             Err(err) => {
@@ -373,5 +445,17 @@ mod tests {
             assert!(!is_retryable_error(fatal));
             assert!(!is_retryable_termination(fatal));
         }
+    }
+
+    #[test]
+    fn idr_backoff_throttles_repeated_errors_and_resets() {
+        let mut backoff = IdrBackoff::new();
+        let t0 = std::time::Instant::now();
+        assert!(backoff.should_request(t0));
+        assert!(!backoff.should_request(t0 + std::time::Duration::from_millis(200)));
+        assert!(!backoff.should_request(t0 + std::time::Duration::from_millis(900)));
+        assert!(backoff.should_request(t0 + std::time::Duration::from_millis(1000)));
+        backoff.reset();
+        assert!(backoff.should_request(t0 + std::time::Duration::from_millis(1050)));
     }
 }

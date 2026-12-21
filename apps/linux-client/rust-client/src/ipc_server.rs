@@ -6,7 +6,8 @@
 
 use anyhow::{Context, Result};
 use piulink_client_app::{
-    AudioConfigPref, FramePacingPref, StreamPrefs, VideoCodecPref, DEFAULT_WOL_PORT,
+    prefs::ResolutionMode, AudioConfigPref, FramePacingPref, StreamPrefs, VideoCodecPref,
+    DEFAULT_WOL_PORT,
 };
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -390,6 +391,26 @@ fn dispatch_api(
                 ui.capture_system_keys = v;
             }
             crate::save_ui_prefs(&state.paths, &ui)?;
+            if let Some(enabled) = body.get("privacyScreen").and_then(Value::as_bool) {
+                let _ = state.players.send_stream_ipc_command(
+                    None,
+                    &json!({
+                        "protocolVersion": 1,
+                        "command": "setPrivacyScreen",
+                        "enabled": enabled,
+                    }),
+                );
+            }
+            if let Some(enabled) = body.get("lockOnDisconnect").and_then(Value::as_bool) {
+                let _ = state.players.send_stream_ipc_command(
+                    None,
+                    &json!({
+                        "protocolVersion": 1,
+                        "command": "setLockOnDisconnect",
+                        "enabled": enabled,
+                    }),
+                );
+            }
             Ok(serde_json::to_value(ui)?)
         }
         "onboarding/status" => {
@@ -817,6 +838,7 @@ fn dispatch_api(
                 return Ok(json!({ "ok": true, "command": command }));
             }
             send_res?;
+            persist_stream_control_pref(&state.paths, command, body)?;
             Ok(json!({ "ok": true, "command": command }))
         }
         "shortcuts" => {
@@ -1106,11 +1128,19 @@ fn dispatch_api(
         "prefs" => Ok(serde_json::to_value(load_prefs(&state.paths)?)?),
         "prefs/save" => {
             let mut prefs = load_prefs(&state.paths)?;
+            let prev_bitrate = prefs.bitrate_kbps;
             if let Some(v) = body.get("width").and_then(Value::as_u64) {
                 prefs.width = u32::try_from(v).map_err(|_| anyhow::anyhow!("width out of range"))?;
             }
             if let Some(v) = body.get("height").and_then(Value::as_u64) {
                 prefs.height = u32::try_from(v).map_err(|_| anyhow::anyhow!("height out of range"))?;
+            }
+            if let Some(v) = body.get("resolutionMode").and_then(Value::as_str) {
+                prefs.resolution_mode = match v.to_ascii_lowercase().as_str() {
+                    "match_client" | "match-client" => ResolutionMode::MatchClient,
+                    "match_host" | "match-host" => ResolutionMode::MatchHost,
+                    _ => ResolutionMode::Fixed,
+                };
             }
             if let Some(v) = body.get("fps").and_then(Value::as_u64) {
                 prefs.fps = v as u32;
@@ -1144,6 +1174,16 @@ fn dispatch_api(
                 };
             }
             save_prefs(&state.paths, &prefs)?;
+            if prefs.bitrate_kbps != prev_bitrate {
+                let _ = state.players.send_stream_ipc_command(
+                    None,
+                    &json!({
+                        "protocolVersion": 1,
+                        "command": "setBitrateKbps",
+                        "value": prefs.bitrate_kbps,
+                    }),
+                );
+            }
             Ok(serde_json::to_value(prefs)?)
         }
         "diagnose" => Ok(serde_json::to_value(run_diagnostics(&state.paths)?)?),
@@ -1176,6 +1216,118 @@ fn write_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u
     Ok(())
 }
 
+/// Persists in-stream control changes back into the single authoritative local prefs stores
+/// (`stream-prefs.json` and `ui-prefs.json`) so global Settings and live controls never diverge.
+fn persist_stream_control_pref(paths: &ClientPaths, command: &str, body: &Value) -> Result<()> {
+    match command {
+        "setBitrateKbps" => {
+            if let Some(v) = body.get("value").and_then(Value::as_i64) {
+                if v <= 0 {
+                    anyhow::bail!("bitrateKbps must be positive");
+                }
+                let mut prefs = load_prefs(paths)?;
+                prefs.bitrate_kbps = u32::try_from(v)
+                    .map_err(|_| anyhow::anyhow!("bitrateKbps out of range"))?;
+                save_prefs(paths, &prefs)?;
+            }
+        }
+        "setPrivacyScreen" => {
+            if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                let mut ui = crate::load_ui_prefs(paths);
+                ui.privacy_screen = enabled;
+                crate::save_ui_prefs(paths, &ui)?;
+            }
+        }
+        "setLockOnDisconnect" => {
+            if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                let mut ui = crate::load_ui_prefs(paths);
+                ui.lock_on_disconnect = enabled;
+                crate::save_ui_prefs(paths, &ui)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Ensure `UiPrefs` type is used in serde checks.
 #[allow(dead_code)]
 fn _ui_prefs_marker(_: &UiPrefs, _: &StreamPrefs) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_paths(tag: &str) -> ClientPaths {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-linux-ipc-settings-{tag}-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        ClientPaths::resolve(Some(dir))
+    }
+
+    #[test]
+    fn stream_control_persists_to_authoritative_prefs_stores() {
+        let paths = test_paths("ctrl-persist");
+
+        persist_stream_control_pref(&paths, "setBitrateKbps", &json!({ "value": 35000 })).unwrap();
+        assert_eq!(load_prefs(&paths).unwrap().bitrate_kbps, 35000);
+
+        persist_stream_control_pref(&paths, "setPrivacyScreen", &json!({ "enabled": true }))
+            .unwrap();
+        assert!(crate::load_ui_prefs(&paths).privacy_screen);
+
+        persist_stream_control_pref(&paths, "setLockOnDisconnect", &json!({ "enabled": true }))
+            .unwrap();
+        assert!(crate::load_ui_prefs(&paths).lock_on_disconnect);
+
+        assert!(persist_stream_control_pref(&paths, "setBitrateKbps", &json!({ "value": 0 })).is_err());
+
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn prefs_save_persists_resolution_mode_and_preserves_untouched_fields() {
+        let paths = test_paths("prefs-save-mode");
+        let mut initial = StreamPrefs::default();
+        initial.preferred_display_id = Some("DP-1".to_string());
+        initial.play_audio_on_host = true;
+        save_prefs(&paths, &initial).unwrap();
+
+        let state = ServerState {
+            paths: paths.clone(),
+            token: "test-token".to_string(),
+            smoke_mode: false,
+            verify_all_buttons: false,
+            players: PlayerManager::new(),
+            active_p2p_tunnels: Mutex::new(HashMap::new()),
+            smoke_ack: Arc::new(Mutex::new(None)),
+            on_smoke_ack: Arc::new(Mutex::new(None)),
+        };
+
+        dispatch_api(
+            "POST",
+            "prefs/save",
+            "",
+            &json!({
+                "width": 2560,
+                "height": 1440,
+                "resolutionMode": "match_client",
+                "bitrateKbps": 45000
+            }),
+            &state,
+        )
+        .unwrap();
+
+        let reloaded = load_prefs(&paths).unwrap();
+        assert_eq!(reloaded.width, 2560);
+        assert_eq!(reloaded.height, 1440);
+        assert_eq!(reloaded.resolution_mode, ResolutionMode::MatchClient);
+        assert_eq!(reloaded.bitrate_kbps, 45000);
+        assert_eq!(reloaded.preferred_display_id.as_deref(), Some("DP-1"));
+        assert!(reloaded.play_audio_on_host);
+
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+}

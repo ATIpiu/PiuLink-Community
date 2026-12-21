@@ -341,7 +341,7 @@ impl Window {
         let mut settings = device
             .and_then(|device| device.stream_settings)
             .unwrap_or_else(crate::devices::load_default_stream_settings);
-        if let Some(player_mode) = newer_player_display_mode() {
+        if let Some(player_mode) = crate::devices::newer_player_display_mode() {
             settings.display_mode = player_mode;
         }
         self.populate_settings(&settings);
@@ -499,20 +499,4 @@ impl Window {
         };
         Ok((settings, self.selected_display()))
     }
-}
-
-fn newer_player_display_mode() -> Option<String> {
-    let base = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-        .join("PiuLink")
-        .join("Client");
-    let defaults_path = base.join("default-stream-settings.json");
-    let defaults_mtime = std::fs::metadata(&defaults_path).ok()?.modified().ok()?;
-    let hosts_mtime = std::fs::metadata(base.join("hosts.json"))
-        .ok()
-        .and_then(|m| m.modified().ok());
-    if hosts_mtime.is_some_and(|hm| defaults_mtime <= hm) {
-        return None;
-    }
-    let mode = crate::devices::load_default_stream_settings().display_mode;
-    matches!(mode.as_str(), "fullscreen" | "windowed" | "borderless").then_some(mode)
 }

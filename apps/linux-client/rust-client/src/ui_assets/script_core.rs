@@ -642,7 +642,10 @@ pub(super) fn render_script_core(
       }}
       if (panel) {{
         panel.style.display = hasRunning ? 'block' : 'none';
-        if (hasRunning) refreshCustomShortcuts().catch(() => {{}});
+        if (hasRunning) {{
+          refreshCustomShortcuts().catch(() => {{}});
+          refreshPrefs().catch(() => {{}});
+        }}
       }}
     }}
 
@@ -986,12 +989,49 @@ pub(super) fn render_script_core(
       }}
     }}
 
+    function syncResPreset(modeOverride) {{
+      const resPresetEl = document.getElementById('pref-res-preset');
+      const prefWEl = document.getElementById('pref-width');
+      const prefHEl = document.getElementById('pref-height');
+      if (!resPresetEl || !prefWEl || !prefHEl) return;
+      if (modeOverride === 'match_client') {{
+        resPresetEl.value = 'match_client';
+        return;
+      }}
+      const val = `${{Number(prefWEl.value)}}x${{Number(prefHEl.value)}}`;
+      const matched = Array.from(resPresetEl.options).some(o => o.value === val);
+      resPresetEl.value = matched ? val : 'custom';
+    }}
+
+    function syncInStreamControlsFromPrefs(streamPrefs, uiPrefs) {{
+      if (streamPrefs && streamPrefs.bitrateKbps) {{
+        const ctrlBr = document.getElementById('ctrl-bitrate-select');
+        if (ctrlBr) {{
+          const brVal = String(streamPrefs.bitrateKbps);
+          if (!Array.from(ctrlBr.options).some(o => o.value === brVal)) {{
+            const opt = document.createElement('option');
+            opt.value = brVal;
+            opt.textContent = (Number(streamPrefs.bitrateKbps) / 1000).toFixed(streamPrefs.bitrateKbps % 1000 === 0 ? 0 : 1) + ' Mbps';
+            ctrlBr.appendChild(opt);
+          }}
+          ctrlBr.value = brVal;
+        }}
+      }}
+      if (uiPrefs) {{
+        const ctrlPs = document.getElementById('ctrl-privacy-screen');
+        const ctrlLd = document.getElementById('ctrl-lock-disconnect');
+        if (ctrlPs) ctrlPs.checked = !!uiPrefs.privacyScreen;
+        if (ctrlLd) ctrlLd.checked = !!uiPrefs.lockOnDisconnect;
+      }}
+    }}
+
     async function refreshPrefs() {{
       if (!TOKEN) return;
       await refreshRendezvousServers().catch(() => {{}});
       const p = await api('prefs');
       document.getElementById('pref-width').value = p.width;
       document.getElementById('pref-height').value = p.height;
+      syncResPreset(p.resolutionMode);
       document.getElementById('pref-fps').value = p.fps;
       document.getElementById('pref-bitrate').value = p.bitrateKbps;
       document.getElementById('pref-codec').value = p.codec;
@@ -1009,6 +1049,7 @@ pub(super) fn render_script_core(
         if (ld) ld.checked = !!ui.lockOnDisconnect;
         if (sk) sk.checked = ui.captureSystemKeys !== false;
       }}
+      syncInStreamControlsFromPrefs(p, ui);
     }}
 
     async function refreshDiagnostics() {{

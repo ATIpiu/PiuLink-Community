@@ -8,6 +8,7 @@ use crate::settings::{self};
 
 use super::actions::*;
 use super::modals_info::*;
+use super::settings_host::spawn_refresh_host_all;
 use super::settings_host_tabs;
 use super::state::*;
 use super::types::*;
@@ -61,12 +62,40 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let upd_status = s.update_status.clone();
     let upd_rel = s.update_release.clone();
     let prepared_update = s.prepared_update.clone();
-    let _host_port_display = if s.local_host.host_port == 0 {
+    let host_installed = s.local_host.installed;
+    let host_ready = s.local_host.ready;
+    let host_enabled = s.local_host.enabled;
+    let host_error = s.local_host_error.clone();
+    let client_error = s.error.clone();
+    let host_port_display = if s.local_host.host_port == 0 {
         crate::devices::DEFAULT_PORT
     } else {
         s.local_host.host_port
     };
     let busy = s.busy;
+    let diag_has_issue = (host_installed && !host_ready) || !client_error.is_empty() || !host_error.is_empty();
+    let diag_banner_cls = if diag_has_issue { "p-banner is-warning" } else { "p-banner is-success" };
+    let diag_banner_icon = if diag_has_issue { IconKind::Shield } else { IconKind::CircleCheck };
+    let diag_banner_text = if host_installed && !host_ready {
+        format!("异常：本机被控端串流服务已停止或未就绪（端口 {host_port_display}），请重启服务或检查 PiuLinkRustStream 状态。")
+    } else if !host_error.is_empty() {
+        format!("被控端状态异常：{host_error}")
+    } else if !client_error.is_empty() {
+        format!("最近连接异常：{client_error}")
+    } else if host_ready {
+        format!("自查正常：本机被控端串流服务已就绪（端口 {host_port_display}）。")
+    } else {
+        "客户端状态正常；未检测到本机已安装被控端服务。".to_string()
+    };
+    let diag_installed_text = if host_installed { "已安装" } else { "未安装" };
+    let diag_engine_text = if host_ready {
+        "运行中（就绪）"
+    } else if host_installed {
+        "已停止 / 未就绪"
+    } else {
+        "不适用"
+    };
+    let diag_enabled_text = if host_enabled { "已开启" } else { "未开启" };
     drop(s);
 
     let ver_label = settings::installed_version_label(&exe_path);
@@ -127,7 +156,13 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                             class: "p-switch",
                                             r#type: "checkbox",
                                             checked: transparent,
-                                            onchange: move |e| { state.write().transparent = e.checked(); },
+                                            onchange: move |e| {
+                                                let val = e.checked();
+                                                state.write().transparent = val;
+                                                if let Err(err) = settings::save_matte_transparent(val) {
+                                                    announce(state, err);
+                                                }
+                                            },
                                         }
                                     }
                                     label { class: "p-setting-row",
@@ -139,7 +174,13 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                             class: "p-switch",
                                             r#type: "checkbox",
                                             checked: reduced,
-                                            onchange: move |e| { state.write().reduced_motion = e.checked(); },
+                                            onchange: move |e| {
+                                                let val = e.checked();
+                                                state.write().reduced_motion = val;
+                                                if let Err(err) = settings::save_matte_reduced_motion(val) {
+                                                    announce(state, err);
+                                                }
+                                            },
                                         }
                                     }
                                 }
@@ -151,6 +192,51 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                 },
                 SettingsTab::Diagnostics => rsx! {
                     div { class: "sec-list",
+                        section { class: "sec-row",
+                            div { class: "sec-meta",
+                                h2 { "设备自查" }
+                                p { "先核对本机串流服务、端口与最近连接状态；如需深度排查再展开下方运行日志。" }
+                            }
+                            div { class: "sec-card",
+                                div { class: "v6-card-pad",
+                                    div { class: "{diag_banner_cls}",
+                                        Icon { kind: diag_banner_icon, size: 16 }
+                                        span { "{diag_banner_text}" }
+                                    }
+                                    div { class: "p-kv-grid", style: "margin-top: 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px;",
+                                        div { class: "p-note", "被控端安装：{diag_installed_text}" }
+                                        div { class: "p-note", "串流引擎服务：{diag_engine_text}" }
+                                        div { class: "p-note", "被控端开关：{diag_enabled_text}" }
+                                        div { class: "p-note", "默认端口：{host_port_display}" }
+                                    }
+                                    div { class: "p-inline-actions", style: "margin-top: 12px; flex-wrap: wrap;",
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-primary v6-sm",
+                                            onclick: move |_| {
+                                                spawn_refresh_host_all(state);
+                                                state.write().logs_loading = true;
+                                                let tx = state.read().tx.clone();
+                                                std::thread::spawn(move || {
+                                                    let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                                });
+                                            },
+                                            "重新自查"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-secondary v6-sm",
+                                            onclick: move |_| {
+                                                let mut st = state.write();
+                                                st.set_settings_scope(SettingsScope::Host);
+                                                st.set_host_tab(HostSettingsTab::FilesService);
+                                            },
+                                            "前往服务管理"
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         section { class: "sec-row",
                             div { class: "sec-meta",
                                 h2 { "客户端运行日志" }

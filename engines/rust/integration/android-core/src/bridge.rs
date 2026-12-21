@@ -35,10 +35,51 @@ impl AudioSink for SharedAAudioSink {
     }
 }
 
+const NDK_IDR_BACKOFF_BASE_MS: u64 = 500;
+const NDK_IDR_BACKOFF_MAX_MS: u64 = 2_000;
+
+#[allow(dead_code)]
+struct IdrBackoff {
+    last_request: Option<std::time::Instant>,
+    consecutive_errors: u32,
+}
+
+#[allow(dead_code)]
+impl IdrBackoff {
+    fn new() -> Self {
+        Self {
+            last_request: None,
+            consecutive_errors: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_errors = 0;
+        self.last_request = None;
+    }
+
+    fn should_request(&mut self, now: std::time::Instant) -> bool {
+        let shift = self.consecutive_errors.min(2);
+        let cooldown = std::time::Duration::from_millis(
+            (NDK_IDR_BACKOFF_BASE_MS << shift).min(NDK_IDR_BACKOFF_MAX_MS),
+        );
+        let allowed = match self.last_request {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= cooldown,
+        };
+        if allowed {
+            self.last_request = Some(now);
+            self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        }
+        allowed
+    }
+}
+
 #[cfg(unix)]
 struct SharedNdkVideoSink {
     decoder: Arc<NdkVideoDecoder>,
     start_instant: std::time::Instant,
+    idr_backoff: IdrBackoff,
 }
 
 #[cfg(unix)]
@@ -77,16 +118,28 @@ impl VideoSink for SharedNdkVideoSink {
         // lock contention against this input thread.
         match self.decoder.queue_nalu(data, pts_us, flags, 12_000) {
             Ok(true) => {
+                self.idr_backoff.reset();
                 note_ndk_unit_stats(data.len(), is_video_frame, 0, false, t0.elapsed().as_micros() as u64);
                 0
             }
             Ok(false) => {
+                // Input queue full: dropping this frame breaks the P-frame reference chain,
+                // so request IDR — but apply cooldown backoff so a slow VPU doesn't hit a
+                // queue_full -> DR_NEED_IDR -> larger IDR -> queue_full death spiral.
                 note_ndk_unit_stats(data.len(), is_video_frame, 0, true, t0.elapsed().as_micros() as u64);
-                0
+                if self.idr_backoff.should_request(t0) {
+                    -1
+                } else {
+                    0
+                }
             }
             Err(_) => {
                 note_ndk_unit_stats(data.len(), is_video_frame, 0, true, t0.elapsed().as_micros() as u64);
-                -1
+                if self.idr_backoff.should_request(t0) {
+                    -1
+                } else {
+                    0
+                }
             }
         }
     }
@@ -604,12 +657,26 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
                             codec_label_from_video_format(video_format),
                         );
                         NDK_VIDEO_ACTIVE.store(true, Ordering::SeqCst);
+                        eprintln!(
+                            "piulink-android-core: stream.open codec={} width={} height={} fps={} decoderBackend=ndk-mediacodec",
+                            codec_label_from_video_format(video_format),
+                            width,
+                            height,
+                            redraw_rate,
+                        );
                         return 0;
                     }
                 }
             }
         }
         NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
+        eprintln!(
+            "piulink-android-core: stream.open codec={} width={} height={} fps={} decoderBackend=java-mediacodec",
+            codec_label_from_video_format(video_format),
+            width,
+            height,
+            redraw_rate,
+        );
         dr_setup(video_format, width, height, redraw_rate)
     }
     fn dr_start(&self) {
@@ -677,6 +744,7 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
                 return Some(Box::new(SharedNdkVideoSink {
                     decoder: Arc::clone(&session.decoder),
                     start_instant: std::time::Instant::now(),
+                    idr_backoff: IdrBackoff::new(),
                 }));
             }
         }
@@ -1303,5 +1371,22 @@ pub fn ar_play_sample(env: &mut JNIEnv<'_>, c: &BridgeCache, jbuf: &JShortArray<
     }
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idr_backoff_throttles_queue_full_and_resets() {
+        let mut backoff = IdrBackoff::new();
+        let t0 = std::time::Instant::now();
+        assert!(backoff.should_request(t0));
+        assert!(!backoff.should_request(t0 + std::time::Duration::from_millis(200)));
+        assert!(!backoff.should_request(t0 + std::time::Duration::from_millis(900)));
+        assert!(backoff.should_request(t0 + std::time::Duration::from_millis(1000)));
+        backoff.reset();
+        assert!(backoff.should_request(t0 + std::time::Duration::from_millis(1050)));
     }
 }

@@ -74,7 +74,7 @@
      preferredWidth.priority = UILayoutPriorityRequired - 1;
      [NSLayoutConstraint activateConstraints:@[
          [_streamMenuHandle.leftAnchor constraintEqualToAnchor:safe.leftAnchor],
-@@ -1171,6 +1205,49 @@
+@@ -1171,6 +1205,51 @@
          if (owner && owner->_streamMenuOpen && owner->_streamMenuReady) [owner updateStreamMenuPage];
      }];
  }
@@ -103,11 +103,13 @@
 +    int ack = PLGetPiuLinkControlAck(6);
 +    if (ack == 2) {
 +        _hostScreenOff = YES;
++        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"PiuLink.HostScreenOff"];
 +        [sender setOn:YES animated:YES];
 +        return;
 +    }
 +    if (ack == 1) {
 +        _hostScreenOff = NO;
++        [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"PiuLink.HostScreenOff"];
 +        [sender setOn:NO animated:YES];
 +        return;
 +    }
@@ -124,10 +126,11 @@
  - (void)updateStreamMenuPage {
      for (UIButton *button in _streamMenuTabs) {
          BOOL selected = button.tag == _streamMenuTab;
-@@ -1190,6 +1267,8 @@
+@@ -1190,6 +1267,9 @@
      switch (_streamMenuTab) {
          case 0: {
              StreamConfiguration *config = self.streamConfig;
++            _hostScreenOff = [NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.HostScreenOff"];
 +            [self addStreamMenuToggle:PLClientText(@"Turn off host screen", @"被控端息屏")
 +                           identifier:@"piulink.stream.host-screen-off" value:_hostScreenOff action:@selector(changeHostScreenOff:)];
              UIButton *hostDisplay = [self windowsSuperScreenButton] ?: [self liveMacDisplayButton];
