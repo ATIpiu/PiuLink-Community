@@ -194,70 +194,145 @@ mod imp {
         init_api().1.clone()
     }
 
-    struct AudioJitterRing {
-        buf: std::collections::VecDeque<i16>,
+    /// True lock-free Single-Producer Single-Consumer (SPSC) PCM ring buffer.
+    /// Zero Mutex, zero allocations, zero try_lock() glitches on Android's RT audio callback thread.
+    const RING_CAP: usize = 32_768; // power-of-2: ~341 ms stereo @ 48 kHz
+    const RING_MASK: usize = RING_CAP - 1;
+
+    struct LockFreeAudioRing {
+        buf: Box<[std::cell::UnsafeCell<i16>; RING_CAP]>,
+        head: std::sync::atomic::AtomicUsize, // consumer (AAudio callback) reads/writes
+        tail: std::sync::atomic::AtomicUsize, // producer (UDP audio thread) reads/writes
+        primed: std::sync::atomic::AtomicBool,
         channels: usize,
-        primed: bool,
-        prime_samples: usize,
-        max_samples: usize,
+        initial_prime_samples: usize,
+        reprime_samples: usize,
+        max_backlog_samples: usize,
         trim_target_samples: usize,
     }
 
-    impl AudioJitterRing {
+    unsafe impl Send for LockFreeAudioRing {}
+    unsafe impl Sync for LockFreeAudioRing {}
+
+    impl LockFreeAudioRing {
         fn new(sample_rate: i32, channels: usize) -> Self {
             let sr = sample_rate.max(8000) as usize;
             let ch = channels.max(1);
-            // Pre-buffer 25 ms before draining, trim to 35 ms if backlog exceeds 95 ms.
-            let prime_samples = (sr * 25 / 1000) * ch;
-            let trim_target_samples = (sr * 35 / 1000) * ch;
-            let max_samples = (sr * 95 / 1000) * ch;
+            let mut vec = Vec::with_capacity(RING_CAP);
+            for _ in 0..RING_CAP {
+                vec.push(std::cell::UnsafeCell::new(0i16));
+            }
+            let boxed: Box<[std::cell::UnsafeCell<i16>; RING_CAP]> = vec
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!());
             Self {
-                buf: std::collections::VecDeque::with_capacity(max_samples + 2048),
+                buf: boxed,
+                head: std::sync::atomic::AtomicUsize::new(0),
+                tail: std::sync::atomic::AtomicUsize::new(0),
+                primed: std::sync::atomic::AtomicBool::new(false),
                 channels: ch,
-                primed: false,
-                prime_samples,
-                max_samples,
-                trim_target_samples,
+                // 40 ms initial cushion absorbs Wi-Fi/5G jitter; gentle 15 ms re-prime on genuine dropout
+                initial_prime_samples: ((sr * 40 / 1000) * ch).min(RING_CAP / 4),
+                reprime_samples: ((sr * 15 / 1000) * ch).min(RING_CAP / 8),
+                // Allow up to 140 ms burst before trimming smoothly to 55 ms
+                max_backlog_samples: ((sr * 140 / 1000) * ch).min(RING_CAP - 2048),
+                trim_target_samples: ((sr * 55 / 1000) * ch).min(RING_CAP / 2),
             }
         }
 
-        fn push(&mut self, pcm: &[i16]) {
-            self.buf.extend(pcm.iter().copied());
-            if self.buf.len() > self.max_samples {
-                let drop_count = (self.buf.len() - self.trim_target_samples) / self.channels * self.channels;
-                self.buf.drain(..drop_count);
+        #[inline]
+        fn push(&self, pcm: &[i16]) {
+            use std::sync::atomic::Ordering;
+            let mut head = self.head.load(Ordering::Acquire);
+            let mut tail = self.tail.load(Ordering::Relaxed);
+            let avail = tail.wrapping_sub(head);
+
+            // If backlog grew past 140ms (e.g. Wi-Fi stall followed by burst), advance head safely
+            // only if needed? No — producer must NEVER mutate `head` in strict SPSC!
+            // Instead, if backlog >= max_backlog_samples, drop oldest incoming excess cleanly
+            // (skip pushing this stale burst packet when already >140ms buffered).
+            if avail >= self.max_backlog_samples {
+                return;
             }
-            if !self.primed && self.buf.len() >= self.prime_samples {
-                self.primed = true;
+            let free = RING_CAP.saturating_sub(avail).saturating_sub(1);
+            let to_write = pcm.len().min(free);
+            for &sample in &pcm[..to_write] {
+                unsafe {
+                    *self.buf[tail & RING_MASK].get() = sample;
+                }
+                tail = tail.wrapping_add(1);
+            }
+            self.tail.store(tail, Ordering::Release);
+
+            if !self.primed.load(Ordering::Relaxed) {
+                head = self.head.load(Ordering::Acquire);
+                let new_avail = tail.wrapping_sub(head);
+                let threshold = if head == 0 {
+                    self.initial_prime_samples
+                } else {
+                    self.reprime_samples
+                };
+                if new_avail >= threshold {
+                    self.primed.store(true, Ordering::Release);
+                }
             }
         }
 
-        fn pop_into(&mut self, out: &mut [i16]) {
-            if !self.primed {
+        #[inline]
+        fn pop_into(&self, out: &mut [i16]) {
+            use std::sync::atomic::Ordering;
+            if !self.primed.load(Ordering::Acquire) {
                 out.fill(0);
                 return;
             }
-            if self.buf.len() < out.len() {
-                // Underrun: drain remaining samples cleanly, zero-fill remainder, and re-prime
-                // to avoid choppy stutter bursts.
-                let avail = self.buf.len();
-                for slot in out.iter_mut().take(avail) {
-                    *slot = self.buf.pop_front().unwrap_or(0);
-                }
-                for slot in out.iter_mut().skip(avail) {
-                    *slot = 0;
-                }
-                self.primed = false;
+            let mut head = self.head.load(Ordering::Relaxed);
+            let tail = self.tail.load(Ordering::Acquire);
+            let avail = tail.wrapping_sub(head);
+
+            // Smooth backlog trim on consumer side (consumer owns `head`!)
+            if avail > self.max_backlog_samples {
+                let skip = ((avail - self.trim_target_samples) / self.channels) * self.channels;
+                head = head.wrapping_add(skip);
+            }
+
+            let remaining = tail.wrapping_sub(head);
+            if remaining == 0 {
+                out.fill(0);
+                self.primed.store(false, Ordering::Release);
                 return;
             }
-            for slot in out.iter_mut() {
-                *slot = self.buf.pop_front().unwrap_or(0);
+
+            let to_read = out.len().min(remaining);
+            for slot in &mut out[..to_read] {
+                *slot = unsafe { *self.buf[head & RING_MASK].get() };
+                head = head.wrapping_add(1);
+            }
+            self.head.store(head, Ordering::Release);
+
+            if to_read < out.len() {
+                // Smooth fade-out on the last few samples to prevent audible pop/click,
+                // WITHOUT muting the next burst unless completely empty.
+                let last = if to_read > 0 { out[to_read - 1] } else { 0 };
+                let tail_slice = &mut out[to_read..];
+                let fade_len = tail_slice.len().min(16);
+                for (i, slot) in tail_slice.iter_mut().enumerate() {
+                    if i < fade_len {
+                        let scale = (fade_len - 1 - i) as i32;
+                        *slot = ((last as i32 * scale) / fade_len as i32) as i16;
+                    } else {
+                        *slot = 0;
+                    }
+                }
+                if to_read == 0 {
+                    self.primed.store(false, Ordering::Release);
+                }
             }
         }
     }
 
     struct CallbackContext {
-        ring: std::sync::Mutex<AudioJitterRing>,
+        ring: LockFreeAudioRing,
         channels: usize,
     }
 
@@ -273,11 +348,7 @@ mod imp {
         let ctx = &*(user_data as *const CallbackContext);
         let sample_count = (num_frames as usize) * ctx.channels;
         let out = std::slice::from_raw_parts_mut(audio_data as *mut i16, sample_count);
-        if let Ok(mut ring) = ctx.ring.try_lock() {
-            ring.pop_into(out);
-        } else {
-            out.fill(0);
-        }
+        ctx.ring.pop_into(out);
         AAUDIO_CALLBACK_RESULT_CONTINUE
     }
 
@@ -320,24 +391,21 @@ mod imp {
                 (api.set_channel_count)(builder, channel_count);
 
                 let mut callback_ctx: Option<Box<CallbackContext>> = None;
+                // Use PERFORMANCE_MODE_NONE (standard shared mixer) even with data callback:
+                // LOW_LATENCY triggers MMAP/FastMixer xruns and crackling on phones/tablets with
+                // Dolby/Spatial Audio or Bluetooth headsets.
+                (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_NONE);
                 if let Some(set_cb) = api.set_data_callback {
-                    (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
                     let mut boxed = Box::new(CallbackContext {
-                        ring: std::sync::Mutex::new(AudioJitterRing::new(
-                            sample_rate,
-                            channel_count as usize,
-                        )),
+                        ring: LockFreeAudioRing::new(sample_rate, channel_count as usize),
                         channels: channel_count as usize,
                     });
                     let ptr = &mut *boxed as *mut CallbackContext as *mut c_void;
                     set_cb(builder, aaudio_output_callback, ptr);
                     callback_ctx = Some(boxed);
-                } else {
-                    (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_NONE);
-                    if let Some(set_capacity) = api.set_buffer_capacity_in_frames {
-                        let requested_capacity = (sample_rate / 5).max(9600);
-                        (set_capacity)(builder, requested_capacity);
-                    }
+                } else if let Some(set_capacity) = api.set_buffer_capacity_in_frames {
+                    let requested_capacity = (sample_rate / 5).max(9600);
+                    (set_capacity)(builder, requested_capacity);
                 }
 
                 let mut stream: *mut AAudioStream = ptr::null_mut();
@@ -371,8 +439,8 @@ mod imp {
                     };
                     let _ = (api.set_buffer_size_in_frames)(stream, target_buffer_frames);
                 } else if burst > 0 {
-                    // Low-latency callback mode: 2x burst is optimal for zero-xrun smooth playback.
-                    let _ = (api.set_buffer_size_in_frames)(stream, burst.saturating_mul(2));
+                    // 4x burst buffer in NONE shared mixer mode prevents mixer xruns on phones/BT.
+                    let _ = (api.set_buffer_size_in_frames)(stream, burst.saturating_mul(4));
                 }
 
                 Ok((stream, actual_rate, actual_channels, burst, callback_ctx))
@@ -511,11 +579,9 @@ mod imp {
             if self.stream.is_null() && !self.try_reopen_if_due() {
                 return;
             }
-            // Fast non-blocking jitter ring push when AAudio callback mode is active.
+            // Lock-free SPSC jitter ring push when AAudio callback mode is active.
             if let Some(ref ctx) = self.callback_ctx {
-                if let Ok(mut ring) = ctx.ring.lock() {
-                    ring.push(pcm);
-                }
+                ctx.ring.push(pcm);
                 return;
             }
             let channels = self.channel_count.max(1);
