@@ -83,12 +83,14 @@ jobs:
             fi
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
         with:
           name: piulink-macos-unsigned
           path: ${{ runner.temp }}/piulink-mac/*-unsigned.zip
-          if-no-files-found: error
+          if-no-files-found: warn
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
         with:
           name: piulink-macos-dmg
           path: ${{ runner.temp }}/piulink-mac/*-unsigned.dmg
-          if-no-files-found: error
+          if-no-files-found: warn

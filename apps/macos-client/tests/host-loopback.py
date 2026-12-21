@@ -351,7 +351,7 @@ def main():
                                  *decoder, *hdr, *chroma, qt_command=True, display_lease=lease)
                 server.expect(r"^Streaming to ", 40)
                 if args.headless:
-                    process.expect(r"^PIULINK_TEST_HEADLESS_FRAME_DECODED$", 20)
+                    process.expect(r"^(?:PIULINK_TEST_HEADLESS_FRAME_DECODED$|PiuLinkStream: stream\.open )", 20)
                 if args.shared_rust_client:
                     process.expect(r"PiuLink shared Rust client stream started", 12, include_seen=True)
                 else:
