@@ -517,6 +517,7 @@ pub(super) fn handle_microphone_route<S: TerminalHttpStream>(
         Ok(())
 }
 
+#[cfg(test)]
 fn is_loopback_host_header(host: &str) -> bool {
     let trimmed = host.trim();
     if trimmed.is_empty() {
@@ -546,6 +547,7 @@ fn is_loopback_host_header(host: &str) -> bool {
     bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
 }
 
+#[cfg(test)]
 fn is_allowed_loopback_caller(
     peer_ip: IpAddr,
     headers: &HashMap<String, String>,
@@ -573,10 +575,12 @@ pub(super) fn handle_ssh_route<S: TerminalHttpStream>(
     ctx: &CompanionContext,
     reader: BufReader<&mut S>,
     paired_tls: bool,
-    peer_ip: IpAddr,
-    headers: &HashMap<String, String>,
+    _peer_ip: IpAddr,
+    _headers: &HashMap<String, String>,
 ) -> std::io::Result<()> {
-        if !paired_tls && !is_allowed_loopback_caller(peer_ip, headers) {
+        // Never allow unauthenticated loopback access: P2P direct-invite tunnels
+        // forward remote TCP 48011 streams to 127.0.0.1:48011.
+        if !paired_tls {
             return write_json_response(
                 reader.into_inner(),
                 403,
@@ -603,10 +607,12 @@ pub(super) fn handle_ssh_authorize_route<S: TerminalHttpStream>(
     mut reader: BufReader<&mut S>,
     content_length: usize,
     paired_tls: bool,
-    peer_ip: IpAddr,
-    headers: &HashMap<String, String>,
+    _peer_ip: IpAddr,
+    _headers: &HashMap<String, String>,
 ) -> std::io::Result<()> {
-        if !paired_tls && !is_allowed_loopback_caller(peer_ip, headers) {
+        // Never allow unauthenticated loopback access: P2P direct-invite tunnels
+        // forward remote TCP 48011 streams to 127.0.0.1:48011.
+        if !paired_tls {
             return write_json_response(
                 reader.into_inner(),
                 403,
@@ -1057,5 +1063,34 @@ mod tests {
         assert_eq!(normalize_screen_point(-960, 540, -1920, 0, 3840, 1080), Some((0.25, 0.5)));
         assert_eq!(normalize_screen_point(-50, 2000, 0, 0, 1920, 1080), Some((0.0, 1.0)));
         assert_eq!(normalize_screen_point(10, 10, 0, 0, 0, 1080), None);
+    }
+
+    #[test]
+    fn ssh_routes_require_paired_tls_even_on_loopback() {
+        let ctx = CompanionContext::new("test-fingerprint");
+        let lo_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut headers = HashMap::new();
+        headers.insert("host".to_string(), "127.0.0.1:48011".to_string());
+
+        let mut stream_get = MockStream::new(b"");
+        handle_ssh_route(&ctx, BufReader::new(&mut stream_get), false, lo_v4, &headers).unwrap();
+        let (status_get, json_get) = stream_get.parse_response();
+        assert_eq!(status_get, 403);
+        assert_eq!(json_get["error"], "paired_tls_required");
+
+        let body = br#"{"publicKey":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest","deviceName":"attacker"}"#;
+        let mut stream_post = MockStream::new(body);
+        handle_ssh_authorize_route(
+            &ctx,
+            BufReader::new(&mut stream_post),
+            body.len(),
+            false,
+            lo_v4,
+            &headers,
+        )
+        .unwrap();
+        let (status_post, json_post) = stream_post.parse_response();
+        assert_eq!(status_post, 403);
+        assert_eq!(json_post["error"], "paired_tls_required");
     }
 }

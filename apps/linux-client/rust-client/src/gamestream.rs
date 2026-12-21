@@ -102,12 +102,14 @@ impl ClientIdentity {
 
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let algorithms = provider.signature_verification_algorithms;
         let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .context("configure rustls protocol versions")?;
 
         let verifier = Arc::new(FingerprintOrSelfSignedVerifier {
             expected_sha256: pinned_host_sha256,
+            algorithms,
         });
         let config = builder
             .dangerous()
@@ -121,6 +123,42 @@ impl ClientIdentity {
 #[derive(Debug)]
 struct FingerprintOrSelfSignedVerifier {
     expected_sha256: Option<[u8; 32]>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl FingerprintOrSelfSignedVerifier {
+    fn verify_spki_fallback(
+        &self,
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+        payload: &[u8],
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
+            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+        let key_bytes = parsed
+            .tbs_certificate
+            .subject_pki
+            .subject_public_key
+            .data
+            .as_ref();
+        let candidates = self
+            .algorithms
+            .mapping
+            .iter()
+            .find(|(scheme, _)| *scheme == dss.scheme)
+            .map(|(_, list)| *list)
+            .ok_or(rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::NoSignatureSchemesInCommon,
+            ))?;
+        for alg in candidates {
+            if alg.verify_signature(key_bytes, payload, dss.signature()).is_ok() {
+                return Ok(rustls::client::danger::HandshakeSignatureValid::assertion());
+            }
+        }
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::BadSignature,
+        ))
+    }
 }
 
 impl rustls::client::danger::ServerCertVerifier for FingerprintOrSelfSignedVerifier {
@@ -132,9 +170,17 @@ impl rustls::client::danger::ServerCertVerifier for FingerprintOrSelfSignedVerif
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        use subtle::ConstantTimeEq;
         if let Some(expected) = self.expected_sha256 {
-            let actual = Sha256::digest(end_entity.as_ref());
-            if actual.as_slice() != expected.as_slice() {
+            let cert_digest = Sha256::digest(end_entity.as_ref());
+            let cert_match = bool::from(cert_digest.as_slice().ct_eq(&expected));
+            let spki_match = x509_parser::parse_x509_certificate(end_entity.as_ref())
+                .ok()
+                .is_some_and(|(_, parsed)| {
+                    let spki_digest = Sha256::digest(parsed.tbs_certificate.subject_pki.raw);
+                    bool::from(spki_digest.as_slice().ct_eq(&expected))
+                });
+            if !cert_match && !spki_match {
                 return Err(rustls::Error::InvalidCertificate(
                     rustls::CertificateError::UnknownIssuer,
                 ));
@@ -145,28 +191,65 @@ impl rustls::client::danger::ServerCertVerifier for FingerprintOrSelfSignedVerif
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        match rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms) {
+            Ok(ok) => Ok(ok),
+            Err(
+                err @ (rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)
+                | rustls::Error::PeerMisbehaved(_)
+                | rustls::Error::PeerIncompatible(_)),
+            ) => Err(err),
+            Err(_) => self.verify_spki_fallback(cert, dss, message),
+        }
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        if !matches!(
+            dss.scheme,
+            rustls::SignatureScheme::RSA_PSS_SHA256
+                | rustls::SignatureScheme::RSA_PSS_SHA384
+                | rustls::SignatureScheme::RSA_PSS_SHA512
+                | rustls::SignatureScheme::ECDSA_NISTP256_SHA256
+                | rustls::SignatureScheme::ECDSA_NISTP384_SHA384
+                | rustls::SignatureScheme::ECDSA_NISTP521_SHA512
+                | rustls::SignatureScheme::ED25519
+                | rustls::SignatureScheme::ED448
+        ) {
+            return Err(rustls::Error::PeerMisbehaved(
+                rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme,
+            ));
+        }
+        match rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms) {
+            Ok(ok) => Ok(ok),
+            Err(
+                err @ (rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)
+                | rustls::Error::PeerMisbehaved(_)
+                | rustls::Error::PeerIncompatible(_)),
+            ) => Err(err),
+            Err(_) => self.verify_spki_fallback(cert, dss, message),
+        }
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        #[allow(deprecated)]
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.algorithms.supported_schemes()
     }
+}
+
+pub fn cert_pem_fingerprint_bytes(pem: &str) -> Option<[u8; 32]> {
+    let certs = certificates_from_pem(pem.as_bytes()).ok()?;
+    let der = certs.first()?;
+    let digest = Sha256::digest(der.as_ref());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Some(out)
 }
 
 fn cert_fingerprint_hex(pem: &[u8]) -> Result<String> {
@@ -524,4 +607,147 @@ pub fn quit_remote_app(
 pub fn parse_endpoint_host_port(address: &str) -> Result<(String, u16)> {
     let ep = Endpoint::parse(address).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok((ep.host, ep.port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::client::danger::ServerCertVerifier;
+
+    fn run_handshake(
+        client_cfg: Arc<rustls::ClientConfig>,
+        server_cfg: Arc<rustls::ServerConfig>,
+    ) -> std::result::Result<(), rustls::Error> {
+        let mut client = rustls::ClientConnection::new(
+            client_cfg,
+            ServerName::try_from("localhost").unwrap(),
+        )?;
+        let mut server = rustls::ServerConnection::new(server_cfg)?;
+        let mut c2s = Vec::new();
+        let mut s2c = Vec::new();
+        for _ in 0..16 {
+            c2s.clear();
+            client.write_tls(&mut c2s).unwrap();
+            if !c2s.is_empty() {
+                server.read_tls(&mut c2s.as_slice()).unwrap();
+                server.process_new_packets()?;
+            }
+            s2c.clear();
+            server.write_tls(&mut s2c).unwrap();
+            if !s2c.is_empty() {
+                client.read_tls(&mut s2c.as_slice()).unwrap();
+                client.process_new_packets()?;
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verifier_enforces_pin_and_real_tls_handshake_signatures() {
+        let server_id = generate_client_identity(None, None).expect("generate server cert");
+        let other_id = generate_client_identity(None, None).expect("generate other key");
+        let client_gen = generate_client_identity(None, None).expect("generate client cert");
+
+        let client_identity = ClientIdentity {
+            cert_pem: client_gen.cert_pem,
+            key_pem: client_gen.pkcs8_pem.to_vec(),
+            fingerprint: "0".repeat(64),
+        };
+
+        let server_certs = certificates_from_pem(&server_id.cert_pem).expect("parse server cert");
+        let server_cert = &server_certs[0];
+        let mut expected_cert_fp = [0u8; 32];
+        expected_cert_fp.copy_from_slice(&Sha256::digest(server_cert.as_ref()));
+
+        // Verify both cert-DER SHA-256 and SPKI SHA-256 pins are accepted, and wrong pin rejected.
+        let (_, parsed) = x509_parser::parse_x509_certificate(server_cert.as_ref()).unwrap();
+        let mut expected_spki_fp = [0u8; 32];
+        expected_spki_fp.copy_from_slice(&Sha256::digest(parsed.tbs_certificate.subject_pki.raw));
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier_cert = FingerprintOrSelfSignedVerifier {
+            expected_sha256: Some(expected_cert_fp),
+            algorithms: provider.signature_verification_algorithms,
+        };
+        let verifier_spki = FingerprintOrSelfSignedVerifier {
+            expected_sha256: Some(expected_spki_fp),
+            algorithms: provider.signature_verification_algorithms,
+        };
+        let verifier_wrong = FingerprintOrSelfSignedVerifier {
+            expected_sha256: Some([0xAA; 32]),
+            algorithms: provider.signature_verification_algorithms,
+        };
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let now = rustls::pki_types::UnixTime::now();
+        assert!(verifier_cert
+            .verify_server_cert(server_cert, &[], &server_name, &[], now)
+            .is_ok());
+        assert!(verifier_spki
+            .verify_server_cert(server_cert, &[], &server_name, &[], now)
+            .is_ok());
+        assert!(verifier_wrong
+            .verify_server_cert(server_cert, &[], &server_name, &[], now)
+            .is_err());
+
+        // 1. Legitimate server (matching cert + private key) succeeds with matching pin.
+        let server_key = rustls_pemfile::private_key(&mut std::io::Cursor::new(
+            server_id.pkcs8_pem.as_slice(),
+        ))
+        .unwrap()
+        .unwrap();
+        let valid_server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(server_certs.clone(), server_key)
+                .unwrap(),
+        );
+        let client_cfg = client_identity.rustls_config(Some(expected_cert_fp)).unwrap();
+        assert!(run_handshake(client_cfg.clone(), valid_server_cfg.clone()).is_ok());
+
+        // 2. Wrong pin fails the TLS handshake.
+        let wrong_pin_client_cfg = client_identity.rustls_config(Some([0xBB; 32])).unwrap();
+        assert!(run_handshake(wrong_pin_client_cfg, valid_server_cfg).is_err());
+
+        // 3. MITM presenting the pinned server_cert but signing with a DIFFERENT private key must fail!
+        let attacker_key = rustls_pemfile::private_key(&mut std::io::Cursor::new(
+            other_id.pkcs8_pem.as_slice(),
+        ))
+        .unwrap()
+        .unwrap();
+        let attacker_signing_key = provider
+            .key_provider
+            .load_private_key(attacker_key)
+            .unwrap();
+        let forged_certified = Arc::new(rustls::sign::CertifiedKey::new(
+            server_certs,
+            attacker_signing_key,
+        ));
+        #[derive(Debug)]
+        struct FixedResolver(Arc<rustls::sign::CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for FixedResolver {
+            fn resolve(
+                &self,
+                _client_hello: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(self.0.clone())
+            }
+        }
+        let forged_server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(FixedResolver(forged_certified))),
+        );
+        assert!(
+            run_handshake(client_cfg, forged_server_cfg).is_err(),
+            "MITM replaying pinned cert with mismatched private key must be rejected"
+        );
+    }
 }

@@ -23,9 +23,11 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Security::{
-        Authorization::*, DuplicateTokenEx, SecurityImpersonation, SetTokenInformation,
-        TokenPrimary, TokenSessionId, TokenUIAccess, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
+        Authorization::*, DuplicateTokenEx, ImpersonateLoggedOnUser, RevertToSelf,
+        SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId, TokenUIAccess,
+        SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
     },
+    Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES},
     System::{
         Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS},
         Environment::*,
@@ -333,24 +335,94 @@ fn launch_in_session(
 const STREAM_HOST_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 #[cfg(windows)]
-fn open_stream_host_log(local_app_data: &OsStr) -> Option<std::fs::File> {
-    let dir = std::path::PathBuf::from(local_app_data)
+struct ImpersonationGuard;
+
+#[cfg(windows)]
+impl ImpersonationGuard {
+    fn impersonate(token: &OwnedHandle) -> io::Result<Self> {
+        checked(unsafe { ImpersonateLoggedOnUser(token.as_raw_handle()) })?;
+        Ok(Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ImpersonationGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RevertToSelf();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse_point(path: &Path) -> bool {
+    let w = wide(path.as_os_str());
+    let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(windows)]
+fn any_reparse_point_in_chain(base: &Path, leaf: &Path) -> bool {
+    let mut cur = base.to_path_buf();
+    if is_reparse_point(&cur) {
+        return true;
+    }
+    if let Ok(rel) = leaf.strip_prefix(base) {
+        for comp in rel.components() {
+            cur.push(comp.as_os_str());
+            if is_reparse_point(&cur) {
+                return true;
+            }
+        }
+    } else if is_reparse_point(leaf) {
+        return true;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn open_stream_host_log(local_app_data: &OsStr, token: &OwnedHandle) -> Option<std::fs::File> {
+    // Impersonate the target user token before touching user-writable %LOCALAPPDATA%
+    // so SYSTEM never performs privileged file operations on user-controlled paths.
+    let _impersonation = match ImpersonationGuard::impersonate(token) {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("Service: failed to impersonate user token for log open: {err}");
+            return None;
+        }
+    };
+    let base = std::path::PathBuf::from(local_app_data);
+    let dir = base
         .join("ATIPiu Labs")
         .join("PiuLink Host")
         .join("logs");
+    if any_reparse_point_in_chain(&base, &dir) {
+        eprintln!("Service: refusing to use reparse point in stream-host log dir {}", dir.display());
+        return None;
+    }
     if let Err(err) = std::fs::create_dir_all(&dir) {
         eprintln!("Service: failed to create stream-host log dir {}: {err}", dir.display());
         return None;
     }
     let path = dir.join("stream-host.log");
     let backup = dir.join("stream-host.log.1");
+    if any_reparse_point_in_chain(&base, &path) || any_reparse_point_in_chain(&base, &backup) {
+        eprintln!("Service: refusing to rotate/open reparse point in {}", dir.display());
+        return None;
+    }
     let retention = std::time::Duration::from_secs(7 * 24 * 60 * 60);
-    if let Ok(meta) = std::fs::metadata(&backup) {
-        if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > retention) {
+    if let Ok(meta) = std::fs::symlink_metadata(&backup) {
+        if !meta.file_type().is_symlink()
+            && meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > retention)
+        {
             let _ = std::fs::remove_file(&backup);
         }
     }
-    if let Ok(meta) = std::fs::metadata(&path) {
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            eprintln!("Service: refusing to open symlink stream-host.log");
+            return None;
+        }
         let expired = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > retention);
         if expired {
             let _ = std::fs::remove_file(&path);
@@ -408,13 +480,17 @@ fn launch_in_session_ex(
             .as_mut()
             .map(|buf| buf.as_mut_ptr().cast())
             .unwrap_or(environment.0);
-        let log_file = if redirect_stream_host {
+        let is_prelogin_override = extra_env
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("PIULINK_PROFILE_LOCALAPPDATA"));
+        // Never open/rotate logs inside user-writable %LOCALAPPDATA% when running as pre-login SYSTEM.
+        let log_file = if redirect_stream_host && !is_prelogin_override {
             extra_env
                 .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("PIULINK_PROFILE_LOCALAPPDATA") || k.eq_ignore_ascii_case("LOCALAPPDATA"))
+                .find(|(k, _)| k.eq_ignore_ascii_case("LOCALAPPDATA"))
                 .map(|(_, v)| v.to_os_string())
                 .or_else(|| extract_env_var(environment.0.cast(), "LOCALAPPDATA"))
-                .and_then(|dir| open_stream_host_log(&dir))
+                .and_then(|dir| open_stream_host_log(&dir, token))
         } else {
             None
         };

@@ -54,7 +54,20 @@ pub fn authorize_http_route(
     path: &str,
     snapshot: &CompanionServerConfig,
 ) -> std::result::Result<(), (u16, &'static str, &'static str)> {
-    authorize_http_route_with_transport(peer, false, authenticated_tls, method, path, snapshot)
+    authorize_http_route_with_transport(peer, false, authenticated_tls, method, path, None, snapshot)
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub(super) fn authorize_http_route_with_transport(
@@ -63,6 +76,7 @@ pub(super) fn authorize_http_route_with_transport(
     authenticated_tls: bool,
     method: &str,
     path: &str,
+    local_approval_token: Option<&str>,
     snapshot: &CompanionServerConfig,
 ) -> std::result::Result<(), (u16, &'static str, &'static str)> {
     if path.starts_with("/v1/terminal") {
@@ -81,10 +95,25 @@ pub(super) fn authorize_http_route_with_transport(
             }
         }
         ("GET", "/v1/approvals/pending") | ("POST", "/v1/approvals/decide") => {
-            if !is_tls && canonical_peer_ip(peer.ip()).is_loopback() {
-                Ok(())
-            } else {
-                Err((403, "Forbidden", "loopback_only"))
+            if is_tls || !canonical_peer_ip(peer.ip()).is_loopback() {
+                return Err((403, "Forbidden", "loopback_only"));
+            }
+            // P2P direct-invite tunnels forward remote TCP 48011 streams to 127.0.0.1:48011,
+            // so loopback peer IP alone cannot authenticate approval endpoints. Require the
+            // host's local 0600 approval token (unless dev --allow-insecure-loopback is set
+            // with no token configured).
+            match snapshot.local_approval_token.as_deref() {
+                Some(expected) if !expected.is_empty() => {
+                    if local_approval_token
+                        .is_some_and(|got| constant_time_str_eq(got.trim(), expected))
+                    {
+                        Ok(())
+                    } else {
+                        Err((403, "Forbidden", "local_approval_token_required"))
+                    }
+                }
+                _ if snapshot.allow_insecure_loopback => Ok(()),
+                _ => Err((403, "Forbidden", "local_approval_token_required")),
             }
         }
         ("GET", "/v1/displays")

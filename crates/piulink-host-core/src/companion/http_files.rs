@@ -119,16 +119,47 @@ fn collect_roots(ctx: &CompanionContext) -> Vec<RemoteRootEntry> {
     roots
 }
 
+fn is_forbidden_sensitive_path(canonical: &std::path::Path) -> bool {
+    let lower = strip_windows_verbatim_prefix(canonical)
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    // Never allow remote file browsing/download of PiuLink's own private keys/state or SSH keys.
+    lower.contains("/piulink/rusthost")
+        || lower.ends_with("/piulink/rusthost")
+        || lower.contains("/atipiu labs/piulink host")
+        || lower.contains("/.ssh/")
+        || lower.ends_with("/.ssh")
+}
+
 fn resolve_validated_path(raw: &str) -> Result<PathBuf, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.contains('\0') {
         return Err("invalid_path");
     }
+    // Reject Windows UNC (\\host\share) and Win32 device paths (\\.\, \\?\) BEFORE canonicalize
+    // so remote peers cannot trigger outbound SMB connections (Net-NTLMv2 leak) or open devices.
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err("invalid_path");
+    }
     let candidate = PathBuf::from(trimmed);
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = candidate.components().next() {
+            match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                _ => return Err("invalid_path"),
+            }
+        }
+    }
     if !candidate.is_absolute() {
         return Err("invalid_path");
     }
-    fs::canonicalize(&candidate).map_err(|_| "not_found")
+    let canonical = fs::canonicalize(&candidate).map_err(|_| "not_found")?;
+    if is_forbidden_sensitive_path(&canonical) {
+        return Err("access_denied");
+    }
+    Ok(canonical)
 }
 
 pub(super) fn handle_transfer_roots_route<S: TerminalHttpStream>(
@@ -183,9 +214,14 @@ pub(super) fn handle_transfer_list_route<S: TerminalHttpStream>(
     let canonical = match resolve_validated_path(&req.path) {
         Ok(p) => p,
         Err(code) => {
+            let status = match code {
+                "not_found" => 404,
+                "access_denied" => 403,
+                _ => 400,
+            };
             return write_json_response(
                 reader.into_inner(),
-                if code == "not_found" { 404 } else { 400 },
+                status,
                 &serde_json::json!({"error": code}),
             );
         }
@@ -296,9 +332,14 @@ pub(super) fn handle_transfer_download_route<S: TerminalHttpStream>(
     let canonical = match resolve_validated_path(&req.path) {
         Ok(p) => p,
         Err(code) => {
+            let status = match code {
+                "not_found" => 404,
+                "access_denied" => 403,
+                _ => 400,
+            };
             return write_json_response(
                 reader.into_inner(),
-                if code == "not_found" { 404 } else { 400 },
+                status,
                 &serde_json::json!({"error": code}),
             );
         }

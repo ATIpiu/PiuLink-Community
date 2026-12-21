@@ -81,6 +81,7 @@ pub struct CompanionServerConfig {
     pub microphone_state_path: Option<PathBuf>,
     pub host_state_path: Option<PathBuf>,
     pub sunshine_state_path: Option<PathBuf>,
+    pub local_approval_token: Option<String>,
 }
 
 type LeaseCell = Arc<Mutex<Option<ActiveDisplayLease>>>;

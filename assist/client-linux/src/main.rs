@@ -1,12 +1,11 @@
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 static MESHAGENT_BYTES: &[u8] = include_bytes!("../assets/meshagent-linux-x64");
 static MSH_BYTES: &[u8] = include_bytes!("../assets/piulink-agent.msh");
@@ -55,33 +54,56 @@ struct TempSession {
     temp_dir: PathBuf,
 }
 
+fn random_hex_16() -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    let mut f = fs::File::open("/dev/urandom")
+        .map_err(|e| format!("无法打开 /dev/urandom：{e}"))?;
+    f.read_exact(&mut bytes)
+        .map_err(|e| format!("无法生成随机目录名：{e}"))?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
 impl TempSession {
     fn start() -> Result<Self, String> {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let pid = std::process::id();
-        let temp_dir = env::temp_dir().join(format!("PiuLinkAssist-{pid}-{stamp:x}"));
-        fs::create_dir_all(&temp_dir).map_err(|e| format!("无法创建临时目录：{e}"))?;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        let nonce = random_hex_16()?;
+        let temp_dir = env::temp_dir().join(format!("PiuLinkAssist-{nonce}"));
+        // Atomic exclusive mkdir with 0o700 prevents /tmp pre-creation and symlink races.
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&temp_dir)
+            .map_err(|e| format!("无法创建受保护的临时目录：{e}"))?;
 
         let agent_path = temp_dir.join("piulink-agent");
         let msh_path = temp_dir.join("piulink-agent.msh");
 
-        if let Err(e) = fs::write(&agent_path, MESHAGENT_BYTES) {
+        let write_agent = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&agent_path)
+            .and_then(|mut f| f.write_all(MESHAGENT_BYTES));
+        if let Err(e) = write_agent {
             let _ = fs::remove_dir_all(&temp_dir);
             return Err(format!("无法写入临时协助组件：{e}"));
         }
-        if let Err(e) = fs::write(&msh_path, MSH_BYTES) {
+        let write_msh = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&msh_path)
+            .and_then(|mut f| f.write_all(MSH_BYTES));
+        if let Err(e) = write_msh {
             let _ = fs::remove_dir_all(&temp_dir);
             return Err(format!("无法写入临时通道配置：{e}"));
         }
-
-        if let Err(e) = fs::set_permissions(&agent_path, fs::Permissions::from_mode(0o755)) {
-            let _ = fs::remove_dir_all(&temp_dir);
-            return Err(format!("无法设置可执行权限：{e}"));
-        }
-        let _ = fs::set_permissions(&msh_path, fs::Permissions::from_mode(0o600));
 
         let child = Command::new(&agent_path)
             .arg("connect")

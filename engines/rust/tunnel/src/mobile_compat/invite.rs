@@ -168,17 +168,30 @@ pub fn parse_access_invite(link: &str) -> Result<AccessInvite, String> {
     })
 }
 
-fn candidate_bases(primary: &str) -> Vec<String> {
-    let mut bases = vec![primary.to_owned()];
-    for fallback in [
+fn is_official_rendezvous_base(url: &str) -> bool {
+    const OFFICIAL: [&str; 3] = [
         "https://47.93.41.226:8443/piulink/",
         "https://atipiu.org:8443/piulink/",
-    ] {
-        if !bases
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(fallback))
-        {
-            bases.push(fallback.to_owned());
+        "https://piulink.atipiu.org:8443/piulink/",
+    ];
+    OFFICIAL.iter().any(|o| url.eq_ignore_ascii_case(o))
+}
+
+fn candidate_bases(primary: &str) -> Vec<String> {
+    let mut bases = vec![primary.to_owned()];
+    // Only fall back between built-in official servers when `primary` is itself official.
+    // Never forward a custom self-hosted rendezvous server's room bearer token to official hosts.
+    if is_official_rendezvous_base(primary) {
+        for fallback in [
+            "https://47.93.41.226:8443/piulink/",
+            "https://atipiu.org:8443/piulink/",
+        ] {
+            if !bases
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(fallback))
+            {
+                bases.push(fallback.to_owned());
+            }
         }
     }
     bases
@@ -615,11 +628,7 @@ mod tests {
         let custom = candidate_bases("https://example.org:8443/piulink/");
         assert_eq!(
             custom,
-            vec![
-                "https://example.org:8443/piulink/".to_string(),
-                "https://47.93.41.226:8443/piulink/".to_string(),
-                "https://atipiu.org:8443/piulink/".to_string(),
-            ]
+            vec!["https://example.org:8443/piulink/".to_string()]
         );
     }
 
