@@ -4,10 +4,12 @@
 //! GameStream HTTP/mTLS, pairing / device access, app list, WOL, and unified
 //! JSON-RPC dispatch for the thin Android shell.
 
+pub mod device_access;
 pub mod discovery;
 pub mod gamestream;
 pub mod identity;
 pub mod policies;
+pub mod ssh;
 pub mod storage;
 
 use std::path::PathBuf;
@@ -51,6 +53,129 @@ impl AndroidAppEngine {
 
     fn invoke_inner(&self, method: &str, params: &Value) -> anyhow::Result<Value> {
         match method {
+            "sshGenerateKeypair" => {
+                let comment = params
+                    .get("comment")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("PiuLink-Android");
+                let pair = ssh::generate_ed25519_keypair(comment)?;
+                Ok(serde_json::to_value(pair)?)
+            }
+
+            "sshPublicKeyFromPrivate" => {
+                let pem = req_str(params, "privatePem")?;
+                let comment = params
+                    .get("comment")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("PiuLink-Android");
+                let pub_key = ssh::public_key_from_private_pem(pem, comment)?;
+                Ok(json!({ "publicOpenssh": pub_key }))
+            }
+
+            "sshConnect" => {
+                let host = req_str(params, "host")?;
+                let port = params.get("port").and_then(|v| v.as_u64()).unwrap_or(22) as u16;
+                let user = req_str(params, "user")?;
+                let private_pem = req_str(params, "privatePem")?;
+                let expected_host_key_b64 = params
+                    .get("expectedHostKeyB64")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let cols = params.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u32;
+                let rows = params.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u32;
+                let (session_id, host_key, fp) = ssh::connect_shell(
+                    host,
+                    port,
+                    user,
+                    private_pem,
+                    expected_host_key_b64,
+                    cols,
+                    rows,
+                )?;
+                Ok(json!({
+                    "sessionId": session_id,
+                    "hostKeyB64": host_key,
+                    "fingerprint": fp,
+                }))
+            }
+
+            "sshSend" => {
+                let session_id = req_str(params, "sessionId")?;
+                let data_b64 = req_str(params, "dataB64")?;
+                let bytes = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    data_b64,
+                )?;
+                ssh::send_input(session_id, &bytes)?;
+                Ok(json!({ "ok": true }))
+            }
+
+            "sshResize" => {
+                let session_id = req_str(params, "sessionId")?;
+                let cols = params.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u32;
+                let rows = params.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u32;
+                ssh::resize_pty(session_id, cols, rows)?;
+                Ok(json!({ "ok": true }))
+            }
+
+            "sshPoll" => {
+                let session_id = req_str(params, "sessionId")?;
+                let (bytes, closed) = ssh::poll_output(session_id)?;
+                Ok(json!({
+                    "dataB64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
+                    "closed": closed,
+                }))
+            }
+
+            "sshClose" => {
+                let session_id = req_str(params, "sessionId")?;
+                ssh::close_session(session_id);
+                Ok(json!({ "ok": true }))
+            }
+
+            "deviceAccessAuthorize" => {
+                let host = req_str(params, "host")?;
+                let port = params
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(48011) as u16;
+                let host_key = req_str(params, "hostKey")?;
+                let pub_key = req_str(params, "devicePubKeyB64")?;
+                let sig = req_str(params, "signatureB64")?;
+                let device_name = params
+                    .get("deviceName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("PiuLink Android");
+                let password = params
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let invitation = params.get("invitationB64").and_then(|v| v.as_str());
+                let ask_owner = params
+                    .get("askOwner")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let direct = params
+                    .get("directAddress")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let reply = device_access::authorize(
+                    host,
+                    port,
+                    host_key,
+                    &self.identity,
+                    pub_key,
+                    sig,
+                    device_name,
+                    password,
+                    invitation,
+                    ask_owner,
+                    direct,
+                )?;
+                Ok(serde_json::to_value(reply)?)
+            }
+
             "getMatteThemeCss" => Ok(json!({
                 "css": piulink_matte_ui::full_theme_css(),
             })),
@@ -407,19 +532,27 @@ impl AndroidAppEngine {
                     .build();
                 let agent = ureq::Agent::new_with_config(cfg);
 
+                let auth_header = params.get("authorization").and_then(|v| v.as_str());
+
                 let mut resp = if http_method.eq_ignore_ascii_case("POST") {
-                    agent
+                    let mut req = agent
                         .post(url)
                         .header("Content-Type", content_type)
-                        .header("User-Agent", "PiuLink-Android-Rust")
-                        .send(body_str.unwrap_or(""))
+                        .header("User-Agent", "PiuLink-Android-Rust");
+                    if let Some(auth) = auth_header.filter(|s| !s.is_empty()) {
+                        req = req.header("Authorization", auth);
+                    }
+                    req.send(body_str.unwrap_or(""))
                         .map_err(|e| anyhow::anyhow!("public POST failed: {e}"))?
                 } else {
-                    agent
+                    let mut req = agent
                         .get(url)
                         .header("Cache-Control", "no-cache")
-                        .header("User-Agent", "PiuLink-Android-Rust")
-                        .call()
+                        .header("User-Agent", "PiuLink-Android-Rust");
+                    if let Some(auth) = auth_header.filter(|s| !s.is_empty()) {
+                        req = req.header("Authorization", auth);
+                    }
+                    req.call()
                         .map_err(|e| anyhow::anyhow!("public GET failed: {e}"))?
                 };
                 let status = resp.status().as_u16();
