@@ -773,7 +773,7 @@ impl HostPlatformBackend for LinuxHostBackend {
                 let enc = if !preferred_enc.is_empty() && preferred_enc != "auto" {
                     preferred_enc.clone()
                 } else {
-                    detect_ffmpeg_hw_encoder(&ffmpeg, VideoCodec::Hevc)
+                    detect_ffmpeg_hw_encoder(Path::new(&ffmpeg), VideoCodec::Hevc)
                 };
                 (enc, "hevc")
             }
@@ -781,7 +781,7 @@ impl HostPlatformBackend for LinuxHostBackend {
                 let enc = if !preferred_enc.is_empty() && preferred_enc != "auto" {
                     preferred_enc.clone()
                 } else {
-                    detect_ffmpeg_hw_encoder(&ffmpeg, VideoCodec::H264)
+                    detect_ffmpeg_hw_encoder(Path::new(&ffmpeg), VideoCodec::H264)
                 };
                 (enc, "h264")
             }
