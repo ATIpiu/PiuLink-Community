@@ -25,6 +25,7 @@ mod imp {
 
     const AAUDIO_OK: i32 = 0;
     const AAUDIO_ERROR_DISCONNECTED: i32 = -899;
+    const AAUDIO_CALLBACK_RESULT_CONTINUE: i32 = 0;
     const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
     const AAUDIO_DIRECTION_INPUT: i32 = 1;
     const AAUDIO_INPUT_PRESET_GENERIC: i32 = 1;
@@ -40,6 +41,14 @@ mod imp {
     type AAudioStreamBuilder = c_void;
     type AAudioStream = c_void;
 
+    type AAudioDataCallback = unsafe extern "C" fn(
+        *mut AAudioStream,
+        *mut c_void,
+        *mut c_void,
+        i32,
+    ) -> i32;
+    type FnSetDataCallback =
+        unsafe extern "C" fn(*mut AAudioStreamBuilder, AAudioDataCallback, *mut c_void);
     type FnCreateStreamBuilder = unsafe extern "C" fn(*mut *mut AAudioStreamBuilder) -> i32;
     type FnSetInt = unsafe extern "C" fn(*mut AAudioStreamBuilder, i32);
     type FnOpenStream =
@@ -61,6 +70,7 @@ mod imp {
         set_channel_count: FnSetInt,
         set_input_preset: Option<FnSetInt>,
         set_buffer_capacity_in_frames: Option<FnSetInt>,
+        set_data_callback: Option<FnSetDataCallback>,
         open_stream: FnOpenStream,
         delete_builder: FnDeleteBuilder,
         request_start: FnStreamControl,
@@ -143,6 +153,10 @@ mod imp {
                         handle,
                         b"AAudioStreamBuilder_setBufferCapacityInFrames\0",
                     ),
+                    set_data_callback: load_optional_sym(
+                        handle,
+                        b"AAudioStreamBuilder_setDataCallback\0",
+                    ),
                     open_stream: load_sym(handle, b"AAudioStreamBuilder_openStream\0", &mut loaded)?,
                     delete_builder: load_sym(handle, b"AAudioStreamBuilder_delete\0", &mut loaded)?,
                     request_start: load_sym(handle, b"AAudioStream_requestStart\0", &mut loaded)?,
@@ -180,6 +194,93 @@ mod imp {
         init_api().1.clone()
     }
 
+    struct AudioJitterRing {
+        buf: std::collections::VecDeque<i16>,
+        channels: usize,
+        primed: bool,
+        prime_samples: usize,
+        max_samples: usize,
+        trim_target_samples: usize,
+    }
+
+    impl AudioJitterRing {
+        fn new(sample_rate: i32, channels: usize) -> Self {
+            let sr = sample_rate.max(8000) as usize;
+            let ch = channels.max(1);
+            // Pre-buffer 25 ms before draining, trim to 35 ms if backlog exceeds 95 ms.
+            let prime_samples = (sr * 25 / 1000) * ch;
+            let trim_target_samples = (sr * 35 / 1000) * ch;
+            let max_samples = (sr * 95 / 1000) * ch;
+            Self {
+                buf: std::collections::VecDeque::with_capacity(max_samples + 2048),
+                channels: ch,
+                primed: false,
+                prime_samples,
+                max_samples,
+                trim_target_samples,
+            }
+        }
+
+        fn push(&mut self, pcm: &[i16]) {
+            self.buf.extend(pcm.iter().copied());
+            if self.buf.len() > self.max_samples {
+                let drop_count = (self.buf.len() - self.trim_target_samples) / self.channels * self.channels;
+                self.buf.drain(..drop_count);
+            }
+            if !self.primed && self.buf.len() >= self.prime_samples {
+                self.primed = true;
+            }
+        }
+
+        fn pop_into(&mut self, out: &mut [i16]) {
+            if !self.primed {
+                out.fill(0);
+                return;
+            }
+            if self.buf.len() < out.len() {
+                // Underrun: drain remaining samples cleanly, zero-fill remainder, and re-prime
+                // to avoid choppy stutter bursts.
+                let avail = self.buf.len();
+                for slot in out.iter_mut().take(avail) {
+                    *slot = self.buf.pop_front().unwrap_or(0);
+                }
+                for slot in out.iter_mut().skip(avail) {
+                    *slot = 0;
+                }
+                self.primed = false;
+                return;
+            }
+            for slot in out.iter_mut() {
+                *slot = self.buf.pop_front().unwrap_or(0);
+            }
+        }
+    }
+
+    struct CallbackContext {
+        ring: std::sync::Mutex<AudioJitterRing>,
+        channels: usize,
+    }
+
+    unsafe extern "C" fn aaudio_output_callback(
+        _stream: *mut AAudioStream,
+        user_data: *mut c_void,
+        audio_data: *mut c_void,
+        num_frames: i32,
+    ) -> i32 {
+        if user_data.is_null() || audio_data.is_null() || num_frames <= 0 {
+            return AAUDIO_CALLBACK_RESULT_CONTINUE;
+        }
+        let ctx = &*(user_data as *const CallbackContext);
+        let sample_count = (num_frames as usize) * ctx.channels;
+        let out = std::slice::from_raw_parts_mut(audio_data as *mut i16, sample_count);
+        if let Ok(mut ring) = ctx.ring.try_lock() {
+            ring.pop_into(out);
+        } else {
+            out.fill(0);
+        }
+        AAUDIO_CALLBACK_RESULT_CONTINUE
+    }
+
     pub struct AAudioSink {
         api: &'static AAudioApi,
         stream: *mut AAudioStream,
@@ -189,6 +290,7 @@ mod imp {
         started: bool,
         next_reopen_at: Option<Instant>,
         reopen_backoff_ms: u64,
+        callback_ctx: Option<Box<CallbackContext>>,
     }
 
     unsafe impl Send for AAudioSink {}
@@ -198,7 +300,7 @@ mod imp {
             api: &'static AAudioApi,
             sample_rate: i32,
             channel_count: i32,
-        ) -> Result<(*mut AAudioStream, i32, usize, i32), String> {
+        ) -> Result<(*mut AAudioStream, i32, usize, i32, Option<Box<CallbackContext>>), String> {
             if sample_rate <= 0 || channel_count <= 0 || channel_count > 2 {
                 return Err(format!(
                     "AAudio unsupported format: rate={sample_rate}, channels={channel_count}"
@@ -212,22 +314,30 @@ mod imp {
                 }
 
                 (api.set_direction)(builder, AAUDIO_DIRECTION_OUTPUT);
-                // Prefer SHARED mode when driving AAudio with blocking/polled write() from
-                // the audio receive worker; EXCLUSIVE MMAP without a data callback frequently
-                // causes sustained xruns and harsh crackling on Android phones/tablets.
                 (api.set_sharing_mode)(builder, AAUDIO_SHARING_MODE_SHARED);
-                // Use NONE (standard shared mixer) when driving AAudio with blocking write()
-                // from the receive thread instead of a data callback; LOW_LATENCY triggers
-                // MMAP/FastMixer xruns and harsh crackling on tablets with Dolby/FX processing.
-                (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_NONE);
                 (api.set_format)(builder, AAUDIO_FORMAT_PCM_I16);
                 (api.set_sample_rate)(builder, sample_rate);
                 (api.set_channel_count)(builder, channel_count);
-                if let Some(set_capacity) = api.set_buffer_capacity_in_frames {
-                    // Request >= 9600 frames (~200 ms at 48 kHz) so Opus packets and Wi-Fi
-                    // jitter bursts never truncate in the ring buffer.
-                    let requested_capacity = (sample_rate / 5).max(9600);
-                    (set_capacity)(builder, requested_capacity);
+
+                let mut callback_ctx: Option<Box<CallbackContext>> = None;
+                if let Some(set_cb) = api.set_data_callback {
+                    (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+                    let mut boxed = Box::new(CallbackContext {
+                        ring: std::sync::Mutex::new(AudioJitterRing::new(
+                            sample_rate,
+                            channel_count as usize,
+                        )),
+                        channels: channel_count as usize,
+                    });
+                    let ptr = &mut *boxed as *mut CallbackContext as *mut c_void;
+                    set_cb(builder, aaudio_output_callback, ptr);
+                    callback_ctx = Some(boxed);
+                } else {
+                    (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_NONE);
+                    if let Some(set_capacity) = api.set_buffer_capacity_in_frames {
+                        let requested_capacity = (sample_rate / 5).max(9600);
+                        (set_capacity)(builder, requested_capacity);
+                    }
                 }
 
                 let mut stream: *mut AAudioStream = ptr::null_mut();
@@ -253,14 +363,19 @@ mod imp {
                 }
 
                 let burst = (api.get_frames_per_burst)(stream);
-                let target_buffer_frames = if burst > 0 {
-                    burst.saturating_mul(8).max(sample_rate / 20)
-                } else {
-                    (sample_rate / 20).max(2400)
-                };
-                let _ = (api.set_buffer_size_in_frames)(stream, target_buffer_frames);
+                if callback_ctx.is_none() {
+                    let target_buffer_frames = if burst > 0 {
+                        burst.saturating_mul(8).max(sample_rate / 20)
+                    } else {
+                        (sample_rate / 20).max(2400)
+                    };
+                    let _ = (api.set_buffer_size_in_frames)(stream, target_buffer_frames);
+                } else if burst > 0 {
+                    // Low-latency callback mode: 2x burst is optimal for zero-xrun smooth playback.
+                    let _ = (api.set_buffer_size_in_frames)(stream, burst.saturating_mul(2));
+                }
 
-                Ok((stream, actual_rate, actual_channels, burst))
+                Ok((stream, actual_rate, actual_channels, burst, callback_ctx))
             }
         }
 
@@ -272,7 +387,7 @@ mod imp {
                     .clone()
                     .unwrap_or_else(|| "AAudio unavailable".into()));
             };
-            let (stream, actual_rate, actual_channels, burst) =
+            let (stream, actual_rate, actual_channels, burst, callback_ctx) =
                 Self::open_raw_stream(api, sample_rate, channel_count)?;
             Ok(Self {
                 api,
@@ -283,6 +398,7 @@ mod imp {
                 started: false,
                 next_reopen_at: None,
                 reopen_backoff_ms: 200,
+                callback_ctx,
             })
         }
 
@@ -321,6 +437,8 @@ mod imp {
                 self.stream = ptr::null_mut();
                 self.started = false;
             }
+            // Drop callback_ctx ONLY AFTER AAudioStream_close() guarantees no callback is running.
+            self.callback_ctx = None;
         }
 
         fn try_reopen_if_due(&mut self) -> bool {
@@ -331,11 +449,12 @@ mod imp {
                 }
             }
             match Self::open_raw_stream(self.api, self.sample_rate, self.channel_count as i32) {
-                Ok((stream, actual_rate, actual_channels, burst)) => {
+                Ok((stream, actual_rate, actual_channels, burst, callback_ctx)) => {
                     self.stream = stream;
                     self.sample_rate = actual_rate;
                     self.channel_count = actual_channels;
                     self.frames_per_burst = burst;
+                    self.callback_ctx = callback_ctx;
                     self.started = false;
                     if self.start().is_ok() {
                         self.next_reopen_at = None;
@@ -390,6 +509,13 @@ mod imp {
     impl AudioSink for AAudioSink {
         fn play_sample(&mut self, pcm: &[i16]) {
             if self.stream.is_null() && !self.try_reopen_if_due() {
+                return;
+            }
+            // Fast non-blocking jitter ring push when AAudio callback mode is active.
+            if let Some(ref ctx) = self.callback_ctx {
+                if let Ok(mut ring) = ctx.ring.lock() {
+                    ring.push(pcm);
+                }
                 return;
             }
             let channels = self.channel_count.max(1);
