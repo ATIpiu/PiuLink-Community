@@ -320,6 +320,16 @@ impl Host {
                                 .flatten()
                         })
                         .context("unknown application")?;
+                    if env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_some()
+                        && (!app.desktop_only
+                            || !app.plan.command.trim().is_empty()
+                            || !app.plan.prep.is_empty()
+                            || !app.plan.detached.is_empty())
+                    {
+                        anyhow::bail!(
+                            "External application commands are disabled in pre-login system mode"
+                        );
+                    }
                     self.sessions.launch(
                         client,
                         Some(app),
@@ -383,12 +393,14 @@ impl Host {
                     Ok(Err(error)) => {
                         let detail = format!("{error:#}");
                         eprintln!("Host {path} failed with 400: {detail}");
-                        if let Some(dir) = env::var_os("LOCALAPPDATA") {
-                            let log_path = std::path::PathBuf::from(dir)
-                                .join("PiuLink")
-                                .join("RustHost")
-                                .join("last-launch-error.log");
-                            let _ = std::fs::write(&log_path, format!("{path} 400: {detail}\n"));
+                        if env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_none() {
+                            if let Some(dir) = env::var_os("LOCALAPPDATA") {
+                                let log_path = std::path::PathBuf::from(dir)
+                                    .join("PiuLink")
+                                    .join("RustHost")
+                                    .join("last-launch-error.log");
+                                let _ = std::fs::write(&log_path, format!("{path} 400: {detail}\n"));
+                            }
                         }
                         status_message = Some(detail);
                         (400, format!("<{field}>0</{field}>"))

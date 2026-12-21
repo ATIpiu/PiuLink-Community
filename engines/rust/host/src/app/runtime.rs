@@ -474,7 +474,9 @@ pub(crate) fn run() -> Result<()> {
     host.sessions.diagnostics().record(diagnostics::Event::ListenersReady);
     if let Some(management) = management {
         let prelogin = env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_some();
-        let credentials = if managed && !prelogin {
+        let credentials = if prelogin {
+            admin::CredentialMode::PreloginOnly
+        } else if managed {
             admin::CredentialMode::Managed {
                 vault: windows_credentials::WindowsVault::canonical(),
                 installed,

@@ -61,20 +61,41 @@ impl SshStore {
         username: String,
         identity_file: Option<String>,
     ) -> Result<SshProfile> {
-        if host.trim().is_empty() || username.trim().is_empty() {
+        let trimmed_host = host.trim();
+        let trimmed_user = username.trim();
+        if trimmed_host.is_empty() || trimmed_user.is_empty() {
             bail!("SSH host and username are required");
+        }
+        if trimmed_host.starts_with('-')
+            || trimmed_host.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            bail!("Invalid SSH host");
+        }
+        if trimmed_user.starts_with('-')
+            || trimmed_user.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            bail!("Invalid SSH username");
+        }
+        let cleaned_identity = identity_file.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        });
+        if let Some(ref key_path) = cleaned_identity {
+            if key_path.starts_with('-') || key_path.chars().any(char::is_control) {
+                bail!("Invalid SSH identity file path");
+            }
         }
         let profile = SshProfile {
             id: id.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| Uuid::new_v4().to_string()),
             name: if name.trim().is_empty() {
-                format!("{username}@{host}")
+                format!("{trimmed_user}@{trimmed_host}")
             } else {
                 name
             },
-            host: host.trim().to_string(),
+            host: trimmed_host.to_string(),
             port: if port == 0 { 22 } else { port },
-            username: username.trim().to_string(),
-            identity_file: identity_file.filter(|s| !s.trim().is_empty()),
+            username: trimmed_user.to_string(),
+            identity_file: cleaned_identity,
         };
         if let Some(slot) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
             *slot = profile.clone();
@@ -97,6 +118,13 @@ impl SshStore {
 
 /// Runs a non-interactive SSH command against `profile` using the system OpenSSH client.
 pub fn run_ssh_command(profile: &SshProfile, command: &str) -> Result<SshExecResult> {
+    if profile.username.starts_with('-')
+        || profile.host.starts_with('-')
+        || profile.username.chars().any(|c| c.is_whitespace() || c.is_control())
+        || profile.host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        bail!("Invalid SSH target in profile");
+    }
     let mut cmd = Command::new("ssh");
     cmd.args([
         "-o",
@@ -109,8 +137,12 @@ pub fn run_ssh_command(profile: &SshProfile, command: &str) -> Result<SshExecRes
         &profile.port.to_string(),
     ]);
     if let Some(key) = &profile.identity_file {
+        if key.starts_with('-') || key.chars().any(char::is_control) {
+            bail!("Invalid SSH identity file path in profile");
+        }
         cmd.args(["-i", key]);
     }
+    cmd.arg("--");
     cmd.arg(format!("{}@{}", profile.username, profile.host));
     cmd.arg(command);
 

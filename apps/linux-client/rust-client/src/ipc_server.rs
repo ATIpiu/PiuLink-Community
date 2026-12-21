@@ -663,12 +663,16 @@ fn dispatch_api(
                 anyhow::bail!("不能连接本机作为远程主机。");
             }
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
+            let pinned_fp = rec
+                .server_cert_pem
+                .as_deref()
+                .and_then(gamestream::cert_pem_fingerprint_bytes);
             let apps = gamestream::fetch_app_list(
                 host,
                 rec.http_port,
                 rec.https_port,
                 &identity,
-                None,
+                pinned_fp,
                 Duration::from_secs(5),
             )?;
             Ok(json!({ "apps": apps }))
@@ -733,6 +737,10 @@ fn dispatch_api(
                         .ok()
                         .flatten()
                     });
+            let pinned_fp = rec
+                .server_cert_pem
+                .as_deref()
+                .and_then(gamestream::cert_pem_fingerprint_bytes);
             let cfg = gamestream::negotiate_stream_launch(
                 host,
                 rec.http_port,
@@ -741,7 +749,7 @@ fn dispatch_api(
                 app_title,
                 &prefs,
                 &identity,
-                None,
+                pinned_fp,
                 prepared_id.as_deref(),
                 Duration::from_secs(8),
             )?;

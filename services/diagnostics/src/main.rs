@@ -978,7 +978,18 @@ impl Collector {
         if self.read_tokens.is_empty() {
             return HttpResponse::empty(if path_only == ROUTE_PATH { 405 } else { 404 });
         }
+        let Some(_slot) = self.slots.try_acquire() else {
+            return HttpResponse::empty(503);
+        };
         if !self.authorize_read(req.header("authorization")) {
+            if let Some(peer) = req
+                .header("x-piulink-peer")
+                .and_then(|v| v.trim().parse::<IpAddr>().ok())
+            {
+                if !self.admit(peer, SystemTime::now()) {
+                    return HttpResponse::empty(429).with_header("Retry-After", "60");
+                }
+            }
             return HttpResponse::empty(401)
                 .with_header("WWW-Authenticate", r#"Bearer realm="piulink-diagnostics""#);
         }
@@ -1096,6 +1107,8 @@ impl Collector {
             files.push((name_str.trim_end_matches(".json").to_owned(), mtime));
         }
         files.sort_by(|a, b| b.1.cmp(&a.1));
+        const MAX_LIST_SCAN: usize = 200;
+        files.truncate(MAX_LIST_SCAN);
 
         let mut resp = QueryBatchResponse {
             reports: Vec::with_capacity(limit),
@@ -1253,13 +1266,41 @@ impl HttpResponse {
     }
 }
 
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte)? {
+            0 => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            _ => {
+                buf.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if buf.len() > max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "http line too long",
+                    ));
+                }
+            }
+        }
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 in header"))
+}
+
 fn read_http_request<R: Read>(stream: R) -> io::Result<Option<HttpRequest>> {
     let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
-    if n == 0 {
+    let Some(request_line) = read_bounded_line(&mut reader, 4096)? else {
         return Ok(None);
-    }
+    };
     let mut parts = request_line.trim_end_matches(['\r', '\n']).split_whitespace();
     let Some(method) = parts.next() else {
         return Ok(None);
@@ -1271,12 +1312,13 @@ fn read_http_request<R: Read>(stream: R) -> io::Result<Option<HttpRequest>> {
     let mut headers = HashMap::new();
     let mut total_hdr_bytes = request_line.len();
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+        let Some(line) = read_bounded_line(&mut reader, 4096)? else {
+            break;
+        };
+        if line == "\r\n" || line == "\n" {
             break;
         }
-        total_hdr_bytes += read;
+        total_hdr_bytes += line.len();
         if total_hdr_bytes > 4096 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "headers too large"));
         }
@@ -1292,16 +1334,14 @@ fn read_http_request<R: Read>(stream: R) -> io::Result<Option<HttpRequest>> {
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     if is_chunked {
         loop {
-            let mut size_line = String::new();
-            if reader.read_line(&mut size_line)? == 0 {
+            let Some(size_line) = read_bounded_line(&mut reader, 128)? else {
                 break;
-            }
+            };
             let size_hex = size_line.split(';').next().unwrap_or("").trim();
             let chunk_len = usize::from_str_radix(size_hex, 16)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
             if chunk_len == 0 {
-                let mut trailer = String::new();
-                let _ = reader.read_line(&mut trailer);
+                let _ = read_bounded_line(&mut reader, 256);
                 break;
             }
             if body.len().saturating_add(chunk_len) > MAX_BODY {
@@ -1371,14 +1411,31 @@ fn run_unix_daemon() {
         }
     });
 
+    let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for incoming in listener.incoming() {
-        let Ok(stream) = incoming else {
+        let Ok(mut stream) = incoming else {
             continue;
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(12)));
+        // Bound spawned worker threads to stay well below systemd TasksMax=32
+        // and never panic on thread creation failure.
+        let prev = active_workers.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if prev >= MAX_CONCURRENCY * 2 {
+            active_workers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            let _ = HttpResponse::empty(503).write_to(&mut stream);
+            continue;
+        }
         let svc = Arc::clone(&collector);
-        std::thread::spawn(move || {
+        let workers = Arc::clone(&active_workers);
+        let spawn_res = std::thread::Builder::new().spawn(move || {
+            struct WorkerGuard(Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for WorkerGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }
+            }
+            let _guard = WorkerGuard(workers);
             let Ok(mut write_half) = stream.try_clone() else {
                 return;
             };
@@ -1393,6 +1450,9 @@ fn run_unix_daemon() {
                 }
             }
         });
+        if spawn_res.is_err() {
+            active_workers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 

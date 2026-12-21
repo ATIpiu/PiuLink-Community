@@ -331,21 +331,25 @@ fn handle_tls_transfer(
         return Ok(());
     };
     let peer_fp = compute_cert_sha256_upper(peer_cert);
-    let is_trusted_in_authority = {
+    let (is_trusted_in_authority, is_known_in_authority) = {
         let mut guard = authority.lock().unwrap_or_else(|e| e.into_inner());
         guard.reload_from_disk();
-        guard
+        let dev = guard
             .devices()
             .iter()
-            .any(|d| d.trusted && d.fingerprint.eq_ignore_ascii_case(&peer_fp))
+            .find(|d| d.fingerprint.eq_ignore_ascii_case(&peer_fp));
+        (dev.is_some_and(|d| d.trusted), dev.is_some())
     };
     let cfg = manager.load_or_create()?;
-    let is_paired_in_transfer_mgr = cfg.peers.iter().any(|p| {
-        !p.certificate_fingerprint.is_empty()
-            && p.certificate_fingerprint.eq_ignore_ascii_case(&peer_fp)
-            && !p.token.is_empty()
-            && p.token.as_bytes().ct_eq(cfg.token.as_bytes()).unwrap_u8() == 1
-    });
+    // A peer removed from DeviceAccessAuthority must not retain file-transfer access
+    // solely through a stale entry in file-transfer.json.
+    let is_paired_in_transfer_mgr = is_known_in_authority
+        && cfg.peers.iter().any(|p| {
+            !p.certificate_fingerprint.is_empty()
+                && p.certificate_fingerprint.eq_ignore_ascii_case(&peer_fp)
+                && !p.token.is_empty()
+                && p.token.as_bytes().ct_eq(cfg.token.as_bytes()).unwrap_u8() == 1
+        });
     if !is_trusted_in_authority && !is_paired_in_transfer_mgr {
         let _ = tls.write_all(&[0u8]);
         return Ok(());

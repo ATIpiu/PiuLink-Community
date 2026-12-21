@@ -38,6 +38,29 @@ use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn generate_local_approval_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn read_local_approval_token(paths: &XdgPaths) -> Result<String> {
+    let path = paths.state_dir.join("approval-token");
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("read local approval token {}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        bail!("local approval token file {} is empty", path.display());
+    }
+    Ok(trimmed)
+}
+
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
@@ -335,6 +358,10 @@ fn serve_loop(
         .authorized_keys
         .clone()
         .or_else(|| SshApprovalManager::default_authorized_keys_path().ok());
+    let local_approval_token = generate_local_approval_token();
+    let approval_token_path = paths.state_dir.join("approval-token");
+    write_atomic_private(&approval_token_path, local_approval_token.as_bytes())
+        .with_context(|| format!("write local approval token {}", approval_token_path.display()))?;
     let mut server = match run_startup_retry_loop(
         &SHUTDOWN_REQUESTED,
         5,
@@ -358,6 +385,7 @@ fn serve_loop(
                     microphone_state_path: Some(paths.microphone_state_file()),
                     host_state_path: Some(paths.host_state_file()),
                     sunshine_state_path: Some(paths.sunshine_dir.join("state.json")),
+                    local_approval_token: Some(local_approval_token.clone()),
                 },
             )
         },
@@ -835,14 +863,17 @@ fn run() -> Result<()> {
             }
         }
         ["approval", "pending"] => {
+            let token = read_local_approval_token(&paths)?;
             let url = format!("http://127.0.0.1:{companion_port}/v1/approvals/pending");
             let mut resp = ureq::get(&url)
+                .header("X-PiuLink-Local-Token", &token)
                 .call()
                 .with_context(|| format!("query pending approvals at {url}"))?;
             let val: serde_json::Value = resp.body_mut().read_json()?;
             print_value(&val)?;
         }
         ["approval", decision @ ("allow" | "allowOnce" | "deny"), id] => {
+            let token = read_local_approval_token(&paths)?;
             let wire_dec = if *decision == "deny" {
                 "deny"
             } else {
@@ -850,6 +881,7 @@ fn run() -> Result<()> {
             };
             let url = format!("http://127.0.0.1:{companion_port}/v1/approvals/decide");
             let mut resp = ureq::post(&url)
+                .header("X-PiuLink-Local-Token", &token)
                 .send_json(serde_json::json!({ "id": id, "decision": wire_dec }))
                 .with_context(|| format!("send approval decision to {url}"))?;
             let val: serde_json::Value = resp.body_mut().read_json()?;

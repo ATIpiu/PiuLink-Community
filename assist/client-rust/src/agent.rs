@@ -1,26 +1,27 @@
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+use rand::RngCore;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, HWND, LPARAM, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    GetTokenInformation, TokenElevation, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
-    CreateProcessW, GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, OpenProcessToken,
+    CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
     TerminateProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, INFINITE, PROCESS_INFORMATION,
     STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
@@ -61,6 +62,87 @@ fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
+#[link(name = "advapi32")]
+extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: u32,
+        security_descriptor: *mut *mut std::ffi::c_void,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateDirectoryW(
+        lp_path_name: *const u16,
+        lp_security_attributes: *const SECURITY_ATTRIBUTES,
+    ) -> i32;
+    fn LocalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+}
+
+/// Creates a new directory with a protected DACL granting access exclusively to
+/// SYSTEM and BUILTIN\Administrators so non-elevated processes cannot read
+/// `p2p.json` or replace `piulink-agent.exe`.
+fn create_admin_only_dir(path: &Path) -> Result<(), String> {
+    const SDDL_REVISION_1: u32 = 1;
+    let sddl = to_wide_null(OsStr::new("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+    let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(format!(
+            "无法构造管理员独占安全描述符：{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: windows::Win32::Foundation::FALSE,
+    };
+    let path_w = to_wide_null(path.as_os_str());
+    let created = unsafe { CreateDirectoryW(path_w.as_ptr(), &sa) };
+    let last_err = std::io::Error::last_os_error();
+    unsafe {
+        let _ = LocalFree(sd);
+    }
+    if created == 0 {
+        return Err(format!(
+            "无法创建受保护的临时目录 {}：{last_err}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn create_protected_session_dir() -> Result<PathBuf, String> {
+    let program_data = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let root = program_data.join("PiuLinkAssist");
+    if !root.exists() {
+        // Ignore AlreadyExists race; leaf directory creation below is strictly exclusive.
+        let _ = create_admin_only_dir(&root);
+    }
+    let mut rnd = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut rnd);
+    let mut hex = String::with_capacity(32);
+    for b in rnd {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    let session_dir = root.join(format!("session-{hex}"));
+    create_admin_only_dir(&session_dir)?;
+    Ok(session_dir)
+}
+
 pub struct AgentController {
     temp_dir: Option<PathBuf>,
     child_process: Option<HANDLE>,
@@ -95,13 +177,15 @@ impl AgentController {
         self.generation = self.generation.wrapping_add(1);
         let gen = self.generation;
 
-        let unique = unsafe { (GetTickCount64() ^ ((GetCurrentProcessId() as u64) << 16)) as u32 };
-        let temp_dir = std::env::temp_dir().join(format!("PiuLinkAssist-{unique:08x}"));
-        fs::create_dir_all(&temp_dir)
-            .map_err(|e| format!("无法创建临时目录：{e}"))?;
+        let temp_dir = create_protected_session_dir()?;
 
         let agent_path = temp_dir.join("piulink-agent.exe");
-        if let Err(e) = fs::write(&agent_path, MESHAGENT_BYTES) {
+        let write_res = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&agent_path)
+            .and_then(|mut f| f.write_all(MESHAGENT_BYTES));
+        if let Err(e) = write_res {
             let _ = fs::remove_dir_all(&temp_dir);
             return Err(format!("无法写入临时协助组件：{e}"));
         }

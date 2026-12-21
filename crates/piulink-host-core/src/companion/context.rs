@@ -461,8 +461,9 @@ impl CompanionContext {
             }
         }
         // Devices that just passed password auth or AllowOnce approval in this Host process
-        // (trusted = false) are authorized for companion display/session APIs until removed
-        // from DeviceAccessAuthority or expired.
+        // (trusted = false) are authorized for companion display/session APIs only while their
+        // ephemeral 2-hour grant is active. Once expired or after a host restart, do NOT fall
+        // through to state.json, which would silently turn AllowOnce into permanent access.
         if present_in_authority {
             let key = fingerprint.to_ascii_uppercase();
             let mut grants = self
@@ -475,10 +476,8 @@ impl CompanionContext {
                 }
                 grants.remove(&key);
             }
+            return false;
         }
-        // Devices approved once (trusted = false) are still enrolled in state.json for the
-        // active pairing; fall through so companion display/session APIs do not reject them
-        // with 403 paired_tls_required while the stream host considers them paired.
         self.is_paired_in_state_json(fingerprint)
     }
 }
