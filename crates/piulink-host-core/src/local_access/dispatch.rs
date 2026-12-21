@@ -712,11 +712,73 @@ impl HostRuntimeState {
                     }
                     "wingetVdd" => {
                         if self.allow_shell_launch {
-                            if let Err(err) = crate::virtual_devices::install_vdd_from_winget() {
+                            let has_display_package = self.virtual_devices.has_display_package();
+                            let mut direct_err: Option<String> = None;
+                            if has_display_package {
+                                if let Err(err) = self
+                                    .virtual_devices
+                                    .dispatch_flag_with_os("--msi-install-display", true)
+                                {
+                                    direct_err = Some(err.to_string());
+                                }
                                 self.cached_vdev = self.virtual_devices.probe();
-                                return WireReply::err(format!(
-                                    "WinGet virtual display install failed: {err}"
-                                ));
+                            }
+                            if !self.cached_vdev.vdd_installed {
+                                if has_display_package {
+                                    let elevated = match std::env::current_exe() {
+                                        Ok(exe) => crate::virtual_devices::run_elevated_executable(
+                                            &exe,
+                                            "--msi-install-display",
+                                            exe.parent(),
+                                            true,
+                                        ),
+                                        Err(err) => Err(anyhow::anyhow!(
+                                            "resolve current executable failed: {err}"
+                                        )),
+                                    };
+                                    self.cached_vdev = self.virtual_devices.probe();
+                                    match elevated {
+                                        Ok(0) => {}
+                                        Ok(code) => {
+                                            let detail = direct_err
+                                                .map(|first| {
+                                                    format!(" (direct attempt: {first})")
+                                                })
+                                                .unwrap_or_default();
+                                            return WireReply::err(format!(
+                                                "Virtual display driver installation failed with elevation exit {code}{detail}."
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            let detail = direct_err
+                                                .map(|first| {
+                                                    format!(" (direct attempt: {first})")
+                                                })
+                                                .unwrap_or_default();
+                                            return WireReply::err(format!(
+                                                "Virtual display driver installation failed: {err}{detail}"
+                                            ));
+                                        }
+                                    }
+                                    if !self.cached_vdev.vdd_installed {
+                                        let detail = direct_err
+                                            .map(|first| {
+                                                format!(" (direct attempt: {first})")
+                                            })
+                                            .unwrap_or_default();
+                                        return WireReply::err(format!(
+                                            "Virtual display driver installation did not register a compatible device (live status: {}){detail}.",
+                                            self.cached_vdev.vdd_status
+                                        ));
+                                    }
+                                } else if let Err(err) =
+                                    crate::virtual_devices::install_vdd_from_winget()
+                                {
+                                    self.cached_vdev = self.virtual_devices.probe();
+                                    return WireReply::err(format!(
+                                        "WinGet virtual display install failed: {err}"
+                                    ));
+                                }
                             }
                             self.cached_vdev = self.virtual_devices.probe();
                             WireReply::ok_with_message(
