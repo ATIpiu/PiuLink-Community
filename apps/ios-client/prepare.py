@@ -915,11 +915,11 @@ def main():
                 "            leftHandleSwitch.on = [self isLeftHandleHidden];\n"
                 "            leftHandleSwitch.accessibilityIdentifier = @\"piulink.stream.left-handle-hidden\";\n"
                 "            [leftHandleSwitch addTarget:self action:@selector(changeLeftHandleHidden:) forControlEvents:UIControlEventValueChanged];\n"
-                "            UIStackView *leftHandleRow = [[UIStackView alloc] initWithArrangedSubviews:@[[self streamMenuLabel:PLClientText(@\"Hide Left Handle\", @\"闅愯棌宸︿晶鎮诞鐞僜")], leftHandleSwitch]];\n"
+                "            UIStackView *leftHandleRow = [[UIStackView alloc] initWithArrangedSubviews:@[[self streamMenuLabel:PLClientText(@\"Hide Left Handle\", @\"隐藏左侧悬浮球\")], leftHandleSwitch]];\n"
                 "            leftHandleRow.alignment = UIStackViewAlignmentCenter;\n"
                 "            leftHandleRow.spacing = 8;\n"
                 "            [leftCol addArrangedSubview:leftHandleRow];\n"
-                "            UIButton *dockEditorBtn = [self streamMenuButton:PLClientText(@\"Right Dock Buttons\", @\"鍙充晶鎸夐挳鑷畾涔塡") symbol:@\"slider.horizontal.3\" action:@selector(openRightDockEditor)];\n"
+                "            UIButton *dockEditorBtn = [self streamMenuButton:PLClientText(@\"Right Dock Buttons\", @\"右侧按钮自定义\") symbol:@\"slider.horizontal.3\" action:@selector(openRightDockEditor)];\n"
                 "            dockEditorBtn.accessibilityIdentifier = @\"piulink.stream.right-dock-editor\";\n"
                 "            [rightCol addArrangedSubview:dockEditorBtn];",
                 1,
@@ -928,7 +928,7 @@ def main():
             vc_text = vc_text.replace(
                 "        case 3: {\n",
                 "        case 3: {\n"
-                "            UIButton *fileTransferBtn = [self streamMenuButton:PLClientText(@\"File Transfer\", @\"鏂囦欢浼犺緭\") symbol:@\"folder.fill\" action:@selector(openStreamFileTransfer)];\n"
+                "            UIButton *fileTransferBtn = [self streamMenuButton:PLClientText(@\"File Transfer\", @\"文件传输\") symbol:@\"folder.fill\" action:@selector(openStreamFileTransfer)];\n"
                 "            fileTransferBtn.accessibilityIdentifier = @\"piulink.stream.file-transfer\";\n"
                 "            [_streamMenuContent addArrangedSubview:fileTransferBtn];\n",
                 1,
