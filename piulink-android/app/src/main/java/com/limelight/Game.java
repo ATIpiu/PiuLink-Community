@@ -1287,9 +1287,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         // We can't guarantee the state of modifiers keys which may have
         // lifted while focus was not on us. Clear the modifier state.
         if (!hasFocus) {
-            if (remoteMic != null) {
-                stopRemoteMicrophone();
-            }
+            // Keep remoteMic running across in-app dialogs / system volume HUD;
+            // onPause() / onStop() / onPictureInPictureModeChanged(true) still stop it when leaving Game.
             releaseForwardedKeys();
             if (virtualKeyOverlay != null) {
                 virtualKeyOverlay.releaseAllInputs();
