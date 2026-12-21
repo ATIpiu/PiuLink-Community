@@ -871,10 +871,30 @@ fn post_displays_lease_and_aux_routes_work_over_mtls() {
         &client_id,
         "POST",
         "/v1/displays/input-status",
+        Some(&serde_json::json!({ "sessionId": req_id, "action": "textFocus" })),
+    );
+    assert_eq!(st, 200);
+    assert!(j.get("active").and_then(|v| v.as_bool()).is_some(), "expected active bool: {j}");
+
+    let (st, j) = send_mtls_http(
+        addr,
+        &client_id,
+        "POST",
+        "/v1/displays/input-status",
         Some(&serde_json::json!({ "sessionId": req_id, "action": "viewportPointer" })),
     );
     assert_eq!(st, 200);
-    assert_eq!(j["status"], "accepted");
+    assert!(j.get("pointer").is_some() && j.get("caret").is_some(), "expected pointer/caret keys: {j}");
+
+    let (st, j) = send_mtls_http(
+        addr,
+        &client_id,
+        "POST",
+        "/v1/displays/input-status",
+        Some(&serde_json::json!({ "sessionId": req_id, "action": "viewportCaret" })),
+    );
+    assert_eq!(st, 200);
+    assert!(j.get("pointer").is_some() && j.get("caret").is_some(), "expected pointer/caret keys: {j}");
 
     let (st, j) = send_mtls_http(
         addr,

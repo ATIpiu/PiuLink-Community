@@ -3019,6 +3019,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 parent.getWidth() + left, bottom, nowVisible || pcKeyboardVisible());
         applyViewport();
         if (!changed) return;
+        updatePointerTracking();
         if (!nowVisible) {
             streamView.setTextInputEnabled(false);
             if (grabbedInput) {

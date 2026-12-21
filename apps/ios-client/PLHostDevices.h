@@ -10,5 +10,6 @@ void PLChooseGamepad(UIViewController *presenter, UIView *source, NSData *hostCe
 @property (nonatomic, readonly) BOOL busy;
 @property (nonatomic, readonly) NSString *detail;
 - (void)chooseFrom:(UIViewController *)presenter source:(UIView *)source refresh:(void (^)(void))refresh;
+- (void)queryViewportCaret:(void (^)(BOOL hasCaret, CGPoint normalizedCaret))completion;
 - (void)stop;
 @end

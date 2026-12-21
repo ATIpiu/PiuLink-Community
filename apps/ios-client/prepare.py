@@ -785,7 +785,11 @@ def apply_ios_parity_wiring(checkout: Path) -> None:
     BOOL _floatingAutoDim;
     BOOL _hideLeftHandle;
     BOOL _hideRightDock;
-    NSInteger _orientationPreference;""",
+    NSInteger _orientationPreference;
+    BOOL _plKeyboardCaretZoomActive;
+    NSUInteger _plKeyboardCaretGeneration;
+    id<NSObject> _plKeyboardShowObserver;
+    id<NSObject> _plKeyboardHideObserver;""",
         1,
     )
 
@@ -839,9 +843,79 @@ def apply_ios_parity_wiring(checkout: Path) -> None:
         if (!strongL) return;
         strongL->_gamepadLayoutOverlay.bottomReservedHeight = strongL->_shortcutBarView.occupiedBottomHeight;
         [strongL->_gamepadLayoutOverlay reapplyLayout];
-    };""",
+    };
+    [self plInstallKeyboardCaretObservers];""",
         1,
     )
+
+    keyboard_caret_methods = """- (void)plInstallKeyboardCaretObservers {
+    if (_plKeyboardShowObserver || _plKeyboardHideObserver) return;
+    __weak typeof(self) weakSelf = self;
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    _plKeyboardShowObserver = [nc addObserverForName:UIKeyboardWillShowNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+        [weakSelf plHandleKeyboardWillShow:note];
+    }];
+    _plKeyboardHideObserver = [nc addObserverForName:UIKeyboardWillHideNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+        [weakSelf plHandleKeyboardWillHide:note];
+    }];
+}
+
+- (void)plApplyStreamCaretTransformForKeyboardHeight:(CGFloat)keyboardHeight duration:(NSTimeInterval)duration hasCaret:(BOOL)hasCaret caret:(CGPoint)caret {
+    CGRect bounds = self.view.bounds;
+    if (bounds.size.width <= 0 || bounds.size.height <= 0 || keyboardHeight <= 0) return;
+    CGFloat visibleHeight = MAX(1.0, bounds.size.height - keyboardHeight);
+    CGFloat scale = hasCaret ? 1.35 : 1.0;
+    CGFloat focusX = hasCaret ? caret.x : 0.5;
+    CGFloat focusY = hasCaret ? caret.y : 0.65;
+    CGFloat targetCenterX = bounds.size.width * 0.5;
+    CGFloat targetCenterY = visibleHeight * 0.5;
+    CGFloat dx = targetCenterX - (bounds.size.width * focusX - bounds.size.width * 0.5) * scale - bounds.size.width * 0.5;
+    CGFloat dy = targetCenterY - (bounds.size.height * focusY - bounds.size.height * 0.5) * scale - bounds.size.height * 0.5;
+    CGFloat maxDx = MAX(0.0, (bounds.size.width * scale - bounds.size.width) * 0.5);
+    CGFloat maxUpShift = MAX(keyboardHeight, (bounds.size.height * scale - visibleHeight) * 0.5);
+    dx = MAX(-maxDx, MIN(maxDx, dx));
+    dy = MAX(-maxUpShift, MIN(0.0, dy));
+    CGAffineTransform transform = CGAffineTransformConcat(
+        CGAffineTransformMakeScale(scale, scale),
+        CGAffineTransformMakeTranslation(dx, dy)
+    );
+    _plKeyboardCaretZoomActive = YES;
+    [UIView animateWithDuration:MAX(0.18, duration) delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut animations:^{
+        self->_streamView.transform = transform;
+    } completion:nil];
+}
+
+- (void)plHandleKeyboardWillShow:(NSNotification *)note {
+    CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGRect localFrame = [self.view convertRect:endFrame fromView:nil];
+    CGFloat keyboardHeight = MAX(0.0, CGRectGetMaxY(self.view.bounds) - CGRectGetMinY(localFrame));
+    NSTimeInterval duration = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    if (keyboardHeight <= 0 || !_streamView) return;
+    NSUInteger gen = ++_plKeyboardCaretGeneration;
+    [self plApplyStreamCaretTransformForKeyboardHeight:keyboardHeight duration:duration hasCaret:NO caret:CGPointZero];
+    if (!_streamMan.sessionMicrophone) return;
+    __weak typeof(self) weakSelf = self;
+    [_streamMan.sessionMicrophone queryViewportCaret:^(BOOL hasCaret, CGPoint normalizedCaret) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_plKeyboardCaretGeneration != gen || !strongSelf->_plKeyboardCaretZoomActive) return;
+        if (hasCaret) {
+            [strongSelf plApplyStreamCaretTransformForKeyboardHeight:keyboardHeight duration:0.2 hasCaret:YES caret:normalizedCaret];
+        }
+    }];
+}
+
+- (void)plHandleKeyboardWillHide:(NSNotification *)note {
+    _plKeyboardCaretGeneration++;
+    if (!_plKeyboardCaretZoomActive) return;
+    _plKeyboardCaretZoomActive = NO;
+    NSTimeInterval duration = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    [UIView animateWithDuration:MAX(0.18, duration) delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut animations:^{
+        self->_streamView.transform = CGAffineTransformIdentity;
+    } completion:nil];
+}
+
+"""
+    vc_text = vc_text.replace("- (void)openStreamMenu {", keyboard_caret_methods + "- (void)openStreamMenu {", 1)
 
     # Sync visibility & idle auto-dim
     vc_text = vc_text.replace(

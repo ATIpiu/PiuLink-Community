@@ -411,6 +411,48 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ [self stop]; }); return; }
     if (_current) [self finish:_current message:@"共享本机麦克风"];
 }
+- (void)queryViewportCaret:(void (^)(BOOL hasCaret, CGPoint normalizedCaret))completion {
+    if (!completion) return;
+    if (!_lease.length || !_address.length || !_port || !_certificate.length) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, CGPointZero); });
+        return;
+    }
+    NSString *address = _address;
+    uint16_t port = _port;
+    NSData *certificate = _certificate;
+    NSString *lease = _lease;
+    NSString *hostHeader = [self hostHeader];
+    dispatch_async(_worker, ^{
+        BOOL hasCaret = NO;
+        CGPoint caret = CGPointZero;
+        PLMicWire *wire = [PLMicWire new];
+        if ([wire open:address port:port certificate:certificate]) {
+            NSData *body = [NSJSONSerialization dataWithJSONObject:@{@"sessionId":lease, @"action":@"viewportCaret"} options:0 error:nil];
+            NSString *head = [NSString stringWithFormat:@"POST /v1/displays/input-status HTTP/1.1\r\nHost: %@\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: %lu\r\n\r\n", hostHeader, (unsigned long)body.length];
+            NSMutableData *request = [[head dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+            [request appendData:body];
+            if ([wire write:request]) {
+                NSDictionary *headers = [wire headers:200];
+                NSInteger size = [headers[@"content-length"] integerValue];
+                if (size > 0 && size <= 8192) {
+                    NSData *data = [wire read:size];
+                    NSDictionary *resp = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+                    NSDictionary *pt = [resp isKindOfClass:NSDictionary.class] ? resp[@"caret"] : nil;
+                    if ([pt isKindOfClass:NSDictionary.class] && [pt[@"x"] isKindOfClass:NSNumber.class] && [pt[@"y"] isKindOfClass:NSNumber.class]) {
+                        double cx = [pt[@"x"] doubleValue];
+                        double cy = [pt[@"y"] doubleValue];
+                        if (isfinite(cx) && isfinite(cy)) {
+                            hasCaret = YES;
+                            caret = CGPointMake(MAX(0.0, MIN(1.0, cx)), MAX(0.0, MIN(1.0, cy)));
+                        }
+                    }
+                }
+            }
+        }
+        [wire cancel];
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(hasCaret, caret); });
+    });
+}
 - (NSString *)hostHeader {
     if ([_address containsString:@":"]) {
         NSString *safe = [_address stringByReplacingOccurrencesOfString:@"%" withString:@"%25"];

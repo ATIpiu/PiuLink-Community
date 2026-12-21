@@ -40,10 +40,11 @@ pub(super) fn handle_input_status_route<S: TerminalHttpStream>(
             None
         };
 
-        let is_mic_probe = parsed_val
+        let action = parsed_val
             .as_ref()
             .and_then(|v| v.get("action").and_then(|a| a.as_str()))
-            == Some("virtualMicrophoneUse");
+            .unwrap_or("")
+            .to_string();
         let capabilities_only = parsed_val
             .as_ref()
             .and_then(|v| v.get("capabilitiesOnly").and_then(|c| c.as_bool()))
@@ -54,19 +55,130 @@ pub(super) fn handle_input_status_route<S: TerminalHttpStream>(
                 .unwrap_or_else(|e| e.into_inner()) = Some(val);
         }
 
-        if is_mic_probe {
-            write_json_response(
+        match action.as_str() {
+            "virtualMicrophoneUse" => write_json_response(
                 reader.into_inner(),
                 200,
                 &ctx.microphone_input_status_json(capabilities_only),
-            )
-        } else {
-            write_json_response(
+            ),
+            "textFocus" => write_json_response(
+                reader.into_inner(),
+                200,
+                &serde_json::json!({ "active": query_text_focus_active() }),
+            ),
+            "viewportCaret" | "viewportPointer" => {
+                let (pointer, caret) = query_viewport_geometry();
+                let point_json = |pt: Option<(f64, f64)>| match pt {
+                    Some((x, y)) => serde_json::json!({ "x": x, "y": y }),
+                    None => serde_json::Value::Null,
+                };
+                write_json_response(
+                    reader.into_inner(),
+                    200,
+                    &serde_json::json!({
+                        "pointer": point_json(pointer),
+                        "caret": point_json(caret),
+                    }),
+                )
+            }
+            _ => write_json_response(
                 reader.into_inner(),
                 200,
                 &serde_json::json!({"status": "accepted"}),
-            )
+            ),
         }
+}
+
+fn normalize_screen_point(
+    px: i32,
+    py: i32,
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+) -> Option<(f64, f64)> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let nx = ((px - origin_x) as f64 / width as f64).clamp(0.0, 1.0);
+    let ny = ((py - origin_y) as f64 / height as f64).clamp(0.0, 1.0);
+    Some((nx, ny))
+}
+
+#[cfg(windows)]
+fn query_text_focus_active() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    let ok = unsafe { GetGUIThreadInfo(0, &mut info) };
+    if ok == 0 {
+        return false;
+    }
+    !info.hwndCaret.is_null()
+}
+
+#[cfg(not(windows))]
+fn query_text_focus_active() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn query_viewport_geometry() -> (Option<(f64, f64)>, Option<(f64, f64)>) {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetGUIThreadInfo, GetSystemMetrics, GUITHREADINFO, SM_CXSCREEN,
+        SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+
+    let (origin_x, origin_y, width, height) = unsafe {
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw > 0 && vh > 0 {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                vw,
+                vh,
+            )
+        } else {
+            (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+        }
+    };
+
+    let pointer = unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) != 0 {
+            normalize_screen_point(pt.x, pt.y, origin_x, origin_y, width, height)
+        } else {
+            None
+        }
+    };
+
+    let caret = unsafe {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(0, &mut info) != 0 && !info.hwndCaret.is_null() {
+            let mut pt = POINT {
+                x: (info.rcCaret.left + info.rcCaret.right) / 2,
+                y: (info.rcCaret.top + info.rcCaret.bottom) / 2,
+            };
+            if ClientToScreen(info.hwndCaret, &mut pt) != 0 {
+                normalize_screen_point(pt.x, pt.y, origin_x, origin_y, width, height)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    (pointer, caret)
+}
+
+#[cfg(not(windows))]
+fn query_viewport_geometry() -> (Option<(f64, f64)>, Option<(f64, f64)>) {
+    (None, None)
 }
 
 pub(super) fn handle_displays_microphone_route<S: TerminalHttpStream>(
@@ -937,5 +1049,13 @@ mod tests {
         let (status2, json2) = stream2.parse_response();
         assert_eq!(status2, 400);
         assert_eq!(json2["error"], "invalid_microphone_request");
+    }
+
+    #[test]
+    fn normalize_screen_point_clamps_and_handles_virtual_origin() {
+        assert_eq!(normalize_screen_point(960, 540, 0, 0, 1920, 1080), Some((0.5, 0.5)));
+        assert_eq!(normalize_screen_point(-960, 540, -1920, 0, 3840, 1080), Some((0.25, 0.5)));
+        assert_eq!(normalize_screen_point(-50, 2000, 0, 0, 1920, 1080), Some((0.0, 1.0)));
+        assert_eq!(normalize_screen_point(10, 10, 0, 0, 0, 1080), None);
     }
 }

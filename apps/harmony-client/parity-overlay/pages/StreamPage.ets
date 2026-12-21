@@ -712,6 +712,7 @@ struct StreamPage {
     this.imeManager.initialize(this.viewModel, {
       onKeyboardVisibilityChanged: (visible: boolean) => {
         this.showKeyboardPanel = visible;
+        this.updateKeyboardViewportOffset();
         // IME 真正关闭时同步释放锁定状态
         if (!visible) {
           this.imePanelLocked = false;
@@ -721,6 +722,7 @@ struct StreamPage {
       },
       onKeyboardHeightChanged: (height: number) => {
         this.keyboardHeight = height;
+        this.updateKeyboardViewportOffset();
       }
     });
     
@@ -2637,7 +2639,22 @@ struct StreamPage {
     const baseWidth = this.getXComponentWidthVp();
     const baseHeight = this.getXComponentHeightVp();
     this.xComponentOffsetX = baseWidth * this.viewModel.displayInfo.screenOffsetX / 100;
-    this.xComponentOffsetY = baseHeight * this.viewModel.displayInfo.screenOffsetY / 100;
+    const configuredOffsetY = baseHeight * this.viewModel.displayInfo.screenOffsetY / 100;
+    this.xComponentOffsetY = this.computeKeyboardAdjustedOffsetY(configuredOffsetY, baseHeight);
+  }
+
+  private computeKeyboardAdjustedOffsetY(configuredOffsetY: number, baseHeight: number): number {
+    if (!this.showKeyboardPanel || this.keyboardHeight <= 0 || baseHeight <= 0) {
+      return configuredOffsetY;
+    }
+    const maxShift = Math.min(this.keyboardHeight * 0.5, baseHeight * 0.45);
+    return configuredOffsetY - Math.max(0, maxShift);
+  }
+
+  private updateKeyboardViewportOffset(): void {
+    const baseHeight = this.getXComponentHeightVp();
+    const configuredOffsetY = baseHeight * this.viewModel.displayInfo.screenOffsetY / 100;
+    this.xComponentOffsetY = this.computeKeyboardAdjustedOffsetY(configuredOffsetY, baseHeight);
   }
 
   /**
