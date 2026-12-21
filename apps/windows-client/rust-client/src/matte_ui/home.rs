@@ -192,6 +192,10 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                             let dev_name_menu = d.name.clone();
                             let route_badge = if d.address.trim().is_empty() {
                                 "已配对"
+                            } else if d.address.trim().starts_with("127.")
+                                && !d.address.trim().starts_with("127.0.0.1")
+                            {
+                                "P2P 直连"
                             } else if is_lan_address(&d.address) {
                                 "局域网"
                             } else {
@@ -433,10 +437,15 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
         .first()
         .cloned()
         .unwrap_or_default();
+    let host_port_display = if host.host_port == 0 {
+        crate::devices::DEFAULT_PORT
+    } else {
+        host.host_port
+    };
+    let svc_not_installed = host.stream_service_state.as_deref() == Some("NotInstalled");
+    let svc_running_port_down = host.stream_service_running && !host.stream_port_listening;
     let status_dot_class = if !host.installed {
         "p-dot"
-    } else if host.ready && invite_on {
-        "p-dot online"
     } else if host.ready {
         "p-dot online"
     } else {
@@ -444,6 +453,18 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
     };
     let status_text = if !host.installed {
         "未检测到本机被控组件".to_string()
+    } else if !host.ready {
+        if svc_not_installed {
+            "串流服务未注册 (PiuLinkRustStream)".to_string()
+        } else if host.service_stopped {
+            format!("串流服务已停止 · :{host_port_display}")
+        } else if svc_running_port_down {
+            format!("服务运行中但端口 :{host_port_display} 未监听")
+        } else if !host.display_ready {
+            "无物理屏且未装虚拟屏幕".to_string()
+        } else {
+            format!("串流服务未就绪 · :{host_port_display}")
+        }
     } else if host.link.is_some() {
         if primary_ip.is_empty() {
             "邀请已开启".to_string()
@@ -452,14 +473,12 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
         }
     } else if host.enabled {
         "正在生成邀请链接…".to_string()
-    } else if host.ready {
+    } else {
         if primary_ip.is_empty() {
             "被控服务就绪 · 邀请未开启".to_string()
         } else {
             format!("服务就绪 · {primary_ip}")
         }
-    } else {
-        "开启右上角开关接收远程连接".to_string()
     };
 
     rsx! {
@@ -572,6 +591,66 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
 
             if !err.is_empty() {
                 p { class: "p-form-error", style: "margin: 0 0 8px;", "{err}" }
+            }
+
+            if host.installed && !host.ready {
+                div {
+                    class: "p-banner is-warning",
+                    role: "status",
+                    style: "margin: 0 0 10px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;",
+                    span {
+                        if svc_not_installed {
+                            "未检测到 PiuLinkRustStream 服务，请修复安装"
+                        } else if host.service_stopped {
+                            "本机串流服务已停止，暂不可被连接"
+                        } else if svc_running_port_down {
+                            "服务运行中但引擎未监听，建议重启服务"
+                        } else if !host.display_ready {
+                            "未检测到可用显示器或虚拟屏幕"
+                        } else {
+                            "本机串流服务未就绪"
+                        }
+                    }
+                    div { style: "display: inline-flex; gap: 6px; margin-left: auto;",
+                        if !svc_not_installed && host.display_ready {
+                            if svc_running_port_down {
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-primary v6-sm",
+                                    disabled: busy,
+                                    onclick: move |_| {
+                                        spawn_restart_host_engine(state, "已重启本机串流服务");
+                                    },
+                                    "重启服务"
+                                }
+                            } else {
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-primary v6-sm",
+                                    disabled: busy,
+                                    onclick: move |_| {
+                                        spawn_host_action(state, "start", "已启动本机串流服务");
+                                    },
+                                    "启动服务"
+                                }
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-ghost v6-sm",
+                            onclick: move |_| {
+                                {
+                                    let mut st = state.write();
+                                    st.set_settings_scope(SettingsScope::Client);
+                                    st.set_settings_tab(SettingsTab::Diagnostics);
+                                    st.navigate_to_modal(ModalKind::Settings);
+                                }
+                                spawn_refresh_host_all(state);
+                            },
+                            "排查"
+                        }
+                    }
+                }
             }
 
             if host.active_stream_count > 0 {
@@ -713,26 +792,44 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
 #[component]
 pub(super) fn HomeFooterBar(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
-    let status_text = if s.connecting && !s.connection_text.is_empty() {
-        s.connection_text.clone()
+    let (status_text, dot_cls) = if s.connecting && !s.connection_text.is_empty() {
+        (s.connection_text.clone(), "p-dot online")
     } else if !s.error.is_empty() {
-        format!("连接异常：{}", s.error)
+        (format!("连接异常：{}", s.error), "p-dot warn")
+    } else if s.local_host.installed && !s.local_host.ready {
+        (
+            format!(
+                "被控端串流服务已停止或未就绪（端口 {}）· 请点击右上角「设备自查」排查",
+                if s.local_host.host_port == 0 {
+                    crate::devices::DEFAULT_PORT
+                } else {
+                    s.local_host.host_port
+                }
+            ),
+            "p-dot warn",
+        )
     } else if s.local_host.ready {
-        format!(
-            "客户端与被控端已就绪 · 默认端口 {}",
-            crate::devices::DEFAULT_PORT
+        (
+            format!(
+                "客户端与被控端已就绪 · 默认端口 {}",
+                crate::devices::DEFAULT_PORT
+            ),
+            "p-dot online",
         )
     } else {
-        format!(
-            "客户端与被控端一体化工作台 · 默认端口 {}",
-            crate::devices::DEFAULT_PORT
+        (
+            format!(
+                "客户端与被控端一体化工作台 · 默认端口 {}",
+                crate::devices::DEFAULT_PORT
+            ),
+            "p-dot online",
         )
     };
     drop(s);
     rsx! {
         footer { class: "p-footer-bar",
             div { class: "p-footer-status",
-                span { class: "p-dot online" }
+                span { class: "{dot_cls}" }
                 span { "{status_text}" }
             }
             div { class: "p-community-strip",

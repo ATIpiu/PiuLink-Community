@@ -14,35 +14,6 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
-fn start_stream_service() -> anyhow::Result<()> {
-    crate::service_control::start_service(crate::service_control::RUST_STREAM_SERVICE_NAME).map(|_| ())
-}
-
-fn stop_stream_service() -> anyhow::Result<()> {
-    crate::service_control::stop_service(crate::service_control::RUST_STREAM_SERVICE_NAME).map(|_| ())
-}
-
-fn restart_stream_service() -> anyhow::Result<()> {
-    use crate::service_control::{
-        query_service_status, start_service, stop_service, ServiceRunState,
-        RUST_STREAM_SERVICE_NAME,
-    };
-    use std::time::{Duration, Instant};
-
-    stop_service(RUST_STREAM_SERVICE_NAME)?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match query_service_status(RUST_STREAM_SERVICE_NAME).state {
-            ServiceRunState::Stopped | ServiceRunState::NotInstalled => break,
-            _ if Instant::now() >= deadline => {
-                anyhow::bail!("Timed out waiting for the streaming service to stop.");
-            }
-            _ => std::thread::sleep(Duration::from_millis(150)),
-        }
-    }
-    start_service(RUST_STREAM_SERVICE_NAME).map(|_| ())
-}
-
 impl HostRuntimeState {
     pub fn handle_request(&mut self, req: WireRequest) -> WireReply {
         if req.version != 1 {
@@ -556,18 +527,62 @@ impl HostRuntimeState {
                             "Host status refreshed.",
                         )
                     }
-                    "start" => match start_stream_service() {
-                        Ok(()) => WireReply::ok(self.snapshot_state(false, false, None, false)),
-                        Err(err) => WireReply::err(err.to_string()),
-                    },
-                    "stop" => match stop_stream_service() {
-                        Ok(()) => WireReply::ok(self.snapshot_state(false, false, None, false)),
-                        Err(err) => WireReply::err(err.to_string()),
-                    },
-                    "restart" | "restartEngine" => match restart_stream_service() {
-                        Ok(()) => WireReply::ok(self.snapshot_state(false, false, None, false)),
-                        Err(err) => WireReply::err(err.to_string()),
-                    },
+                    "start" => {
+                        if self.allow_shell_launch {
+                            let port = self.config.get_configured_http_port();
+                            if let Err(err) = crate::service_control::start_service_with_fallback(
+                                crate::service_control::RUST_STREAM_SERVICE_NAME,
+                                Some(port),
+                            ) {
+                                return WireReply::err(format!(
+                                    "Failed to start streaming service: {err}"
+                                ));
+                            }
+                            self.refresh_active_stream_count();
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            "Streaming service started.",
+                        )
+                    }
+                    "stop" => {
+                        if self.allow_shell_launch {
+                            if let Err(err) = crate::service_control::stop_service_with_fallback(
+                                crate::service_control::RUST_STREAM_SERVICE_NAME,
+                            ) {
+                                return WireReply::err(format!(
+                                    "Failed to stop streaming service: {err}"
+                                ));
+                            }
+                            self.active_stream_count = 0;
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            "Streaming service stopped.",
+                        )
+                    }
+                    "restart" | "restartEngine" => {
+                        if self.allow_shell_launch {
+                            let port = self.config.get_configured_http_port();
+                            if let Err(err) = crate::service_control::restart_service_with_fallback(
+                                crate::service_control::RUST_STREAM_SERVICE_NAME,
+                                Some(port),
+                            ) {
+                                return WireReply::err(format!(
+                                    "Failed to restart streaming service: {err}"
+                                ));
+                            }
+                            self.refresh_active_stream_count();
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            "Streaming service restarted.",
+                        )
+                    }
+                    "startHostDaemon" => WireReply::ok_with_message(
+                        self.snapshot_state(false, false, None, false),
+                        "Host daemon is already running.",
+                    ),
                     "repairDesktop" => match self.recovery.repair_desktop() {
                         Ok(report) if report.succeeded => WireReply::ok_with_message(
                             self.snapshot_state(false, false, None, false),
@@ -793,7 +808,7 @@ impl HostRuntimeState {
                             WireReply::ok_with_message(
                                 self.snapshot_state(false, false, None, false),
                                 format!(
-                                    "winget install MikeTheTech.VirtualDisplayDriver (live status: {})",
+                                    "winget install VirtualDrivers.Virtual-Display-Driver (live status: {})",
                                     self.cached_vdev.vdd_status
                                 ),
                             )

@@ -153,6 +153,14 @@ pub struct WireState {
     pub ssh_status: String,
     pub ssh_username: String,
     pub ssh_port: u16,
+    #[serde(default = "default_true")]
+    pub stream_service_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_service_state: Option<String>,
+    #[serde(default = "default_true")]
+    pub stream_port_listening: bool,
+    #[serde(default)]
+    pub service_stopped: bool,
     pub active_stream_count: u32,
     pub companion_listening: bool,
     pub file_transfer_listening: bool,

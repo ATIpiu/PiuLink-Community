@@ -67,13 +67,25 @@ impl Target {
             return super::local_direct::handle(&command);
         }
         let budget = match &command {
-            Command::Status | Command::Language => Duration::from_secs(6),
+            Command::Status | Command::Language => {
+                if self.engine_exe.is_file()
+                    && self.check_pipe_state() == ConnectFailure::NotRunning
+                {
+                    return super::local_direct::handle(&command);
+                }
+                Duration::from_secs(6)
+            }
             Command::ChangeDevice { .. } | Command::HostAction { .. } | Command::RevealPassword => Duration::from_secs(105),
             Command::Enable | Command::Rotate => Duration::from_secs(22),
             _ => Duration::from_secs(12),
         };
         let deadline = Instant::now() + budget;
-        let mut pipe = match connect(deadline, stop) {
+        let connect_deadline = if self.engine_exe.is_file() {
+            (Instant::now() + Duration::from_millis(800)).min(deadline)
+        } else {
+            deadline
+        };
+        let mut pipe = match connect(connect_deadline, stop) {
             Ok(pipe) => pipe,
             Err(_) if self.engine_exe.is_file() && !stop.load(Ordering::Relaxed) => {
                 return super::local_direct::handle(&command);
@@ -232,6 +244,10 @@ fn default_auto_unlock_enabled() -> bool {
 pub(super) struct State {
     pub ready: bool,
     pub service_stopped: bool,
+    pub stream_service_running: bool,
+    pub stream_service_state: Option<String>,
+    pub stream_port_listening: bool,
+    pub host_daemon_connected: bool,
     pub enabled: bool,
     pub link: Option<Zeroizing<String>>,
     pub approval: Option<Approval>,
@@ -379,6 +395,12 @@ struct WireState {
     ssh_username: String,
     #[serde(default, rename = "sshPort")]
     ssh_port: u16,
+    #[serde(default, rename = "streamServiceRunning")]
+    stream_service_running: Option<bool>,
+    #[serde(default, rename = "streamServiceState")]
+    stream_service_state: Option<String>,
+    #[serde(default, rename = "streamPortListening")]
+    stream_port_listening: Option<bool>,
     #[serde(default, rename = "activeStreamCount")]
     active_stream_count: u32,
     #[serde(default, rename = "companionListening")]
@@ -449,9 +471,22 @@ fn decode(response: &[u8]) -> Result<State, String> {
     if state.host_port != 0 && !(1024..=65514).contains(&state.host_port) {
         return Err("本机接收组件返回的端口无效。".into());
     }
+    let stream_service_running = state.stream_service_running.unwrap_or(state.ready);
+    let stream_port_listening = state.stream_port_listening.unwrap_or(state.ready);
+    let service_stopped = state.service_stopped
+        || matches!(state.stream_service_state.as_deref(), Some("Stopped"))
+        || (!stream_service_running
+            && !matches!(
+                state.stream_service_state.as_deref(),
+                Some("StartPending" | "NotInstalled")
+            ));
     Ok(State {
         ready: state.ready,
-        service_stopped: state.service_stopped,
+        service_stopped,
+        stream_service_running,
+        stream_service_state: state.stream_service_state,
+        stream_port_listening,
+        host_daemon_connected: true,
         enabled: state.enabled,
         link: state.link.map(Zeroizing::new),
         approval,
@@ -1125,5 +1160,42 @@ mod tests {
             assert_eq!(v["command"], "setLanguage");
             assert_eq!(v["languageCode"], spec.code);
         }
+    }
+
+    #[test]
+    fn decodes_stream_service_stopped_and_port_not_listening_states() {
+        let stopped = decode(
+            br#"{"version":1,"state":{"ready":false,"enabled":true,"streamServiceRunning":false,"streamServiceState":"Stopped","streamPortListening":false}}"#,
+        )
+        .unwrap();
+        assert!(!stopped.ready);
+        assert!(stopped.service_stopped);
+        assert!(!stopped.stream_service_running);
+        assert_eq!(stopped.stream_service_state.as_deref(), Some("Stopped"));
+        assert!(!stopped.stream_port_listening);
+        assert!(stopped.host_daemon_connected);
+
+        let port_down = decode(
+            br#"{"version":1,"state":{"ready":false,"enabled":true,"streamServiceRunning":true,"streamServiceState":"Running","streamPortListening":false}}"#,
+        )
+        .unwrap();
+        assert!(!port_down.ready);
+        assert!(!port_down.service_stopped);
+        assert!(port_down.stream_service_running);
+        assert_eq!(port_down.stream_service_state.as_deref(), Some("Running"));
+        assert!(!port_down.stream_port_listening);
+        assert!(port_down.host_daemon_connected);
+
+        let not_installed = decode(
+            br#"{"version":1,"state":{"ready":false,"enabled":false,"streamServiceRunning":false,"streamServiceState":"NotInstalled","streamPortListening":false}}"#,
+        )
+        .unwrap();
+        assert!(!not_installed.ready);
+        assert!(!not_installed.service_stopped);
+        assert!(!not_installed.stream_service_running);
+        assert_eq!(
+            not_installed.stream_service_state.as_deref(),
+            Some("NotInstalled")
+        );
     }
 }

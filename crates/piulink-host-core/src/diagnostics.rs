@@ -60,19 +60,46 @@ impl HostDiagnosticsService {
             Duration::from_millis(250),
         )
         .is_ok();
+        let svc_snap = crate::service_control::guardian_check();
+        let svc_running =
+            svc_snap.installed && svc_snap.state == crate::service_control::ServiceRunState::Running;
+        let engine_ready = endpoint_ready && svc_running;
+        let engine_summary = if engine_ready {
+            format!(
+                "Service {} running and listening on port {}",
+                svc_snap.service_name, ports.http
+            )
+        } else if !svc_snap.installed {
+            format!(
+                "Windows service {} is not installed (port {} {})",
+                svc_snap.service_name,
+                ports.http,
+                if endpoint_ready {
+                    "listening"
+                } else {
+                    "not listening"
+                }
+            )
+        } else if !svc_running {
+            format!(
+                "Windows service {} is {:?} (port {} not ready)",
+                svc_snap.service_name, svc_snap.state, ports.http
+            )
+        } else {
+            format!(
+                "Windows service {} is Running, but loopback port {} is not listening",
+                svc_snap.service_name, ports.http
+            )
+        };
 
         let sunshine = ComponentHealth::new(
             "Streaming Engine",
-            if endpoint_ready {
+            if engine_ready {
                 ComponentState::Ready
             } else {
                 ComponentState::Stopped
             },
-            if endpoint_ready {
-                format!("Listening on port {}", ports.http)
-            } else {
-                format!("Not listening on loopback port {}", ports.http)
-            },
+            engine_summary,
             Some(format!("Config: {}", self.config.host_conf_path().display())),
         );
 

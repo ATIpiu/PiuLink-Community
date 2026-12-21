@@ -320,27 +320,45 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                 span { "被控服务运行中 · {primary_ip}:{port_now}" }
                             } else if !host.installed {
                                 span { "未检测到本机被控组件 · :{port_now}" }
+                            } else if host.stream_service_state.as_deref() == Some("NotInstalled") {
+                                span { "系统服务 PiuLinkRustStream 未注册 · :{port_now}" }
+                            } else if host.service_stopped {
+                                span { "串流服务已停止 (PiuLinkRustStream) · :{port_now}" }
+                            } else if host.stream_service_running && !host.stream_port_listening {
+                                span { "服务运行中但引擎未监听 :{port_now}" }
                             } else if !host.display_ready {
                                 span { "未就绪（无物理屏且未装虚拟屏幕） · :{port_now}" }
-                            } else if host.service_stopped {
-                                span { "被控服务已停止 · :{port_now}" }
                             } else {
                                 span { "正在启动被控服务 · :{port_now}" }
                             }
                         }
                     }
                     div { class: "p-host-status-right",
-                        if !host.ready && host.installed && host.service_stopped {
-                            button {
-                                r#type: "button",
-                                class: "p-host-pill-primary",
-                                "data-act": "bento-start-service",
-                                disabled: busy,
-                                onclick: move |_| {
-                                    spawn_host_action(state, "start", "已启动被控服务");
-                                },
-                                Icon { kind: IconKind::Power, size: 14 }
-                                span { "启动服务" }
+                        if !host.ready && host.installed && host.display_ready && host.stream_service_state.as_deref() != Some("NotInstalled") {
+                            if host.stream_service_running && !host.stream_port_listening {
+                                button {
+                                    r#type: "button",
+                                    class: "p-host-pill-primary",
+                                    "data-act": "bento-restart-service",
+                                    disabled: busy,
+                                    onclick: move |_| {
+                                        spawn_restart_host_engine(state, "已重启本机串流服务");
+                                    },
+                                    Icon { kind: IconKind::RefreshCw, size: 14 }
+                                    span { "重启服务" }
+                                }
+                            } else {
+                                button {
+                                    r#type: "button",
+                                    class: "p-host-pill-primary",
+                                    "data-act": "bento-start-service",
+                                    disabled: busy,
+                                    onclick: move |_| {
+                                        spawn_host_action(state, "start", "已启动被控服务");
+                                    },
+                                    Icon { kind: IconKind::Power, size: 14 }
+                                    span { "启动服务" }
+                                }
                             }
                         }
                         button {
@@ -580,6 +598,7 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                 div { class: "p-super-topology", dangerous_inner_html: "{topology_svg}" }
                 div { class: "p-bento-toggle-pair",
                     label { class: "p-bento-toggle-item",
+                        title: "与「设置 → 虚拟显示器与恢复 → 独占虚拟屏（超级屏）策略」同步",
                         span { "超级屏隔离" }
                         input {
                             class: "p-switch",

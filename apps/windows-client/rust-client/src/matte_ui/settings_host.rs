@@ -550,10 +550,7 @@ pub(super) fn spawn_restart_host_engine(mut state: Signal<MatteUiState>, notice:
     std::thread::spawn(move || {
         let stop = AtomicBool::new(false);
         let pwd_opt = (!pwd.is_empty()).then_some(pwd.as_str());
-        let result = match settings::run_local_host_action(&exe, "restartEngine", pwd_opt, &stop) {
-            Ok(summary) => Ok(summary),
-            Err(_) => settings::run_local_host_action(&exe, "refreshStatus", None, &stop),
-        };
+        let result = settings::run_local_host_action(&exe, "restartEngine", pwd_opt, &stop);
         let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
             kind: HostUpdateKind::General,
             result,

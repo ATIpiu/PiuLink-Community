@@ -8,6 +8,7 @@ use crate::settings::{self};
 
 use super::actions::*;
 use super::modals_info::*;
+use super::settings_host::{spawn_host_action, spawn_refresh_host_all, spawn_restart_host_engine};
 use super::settings_host_tabs;
 use super::state::*;
 use super::types::*;
@@ -61,12 +62,94 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let upd_status = s.update_status.clone();
     let upd_rel = s.update_release.clone();
     let prepared_update = s.prepared_update.clone();
-    let _host_port_display = if s.local_host.host_port == 0 {
+    let host_installed = s.local_host.installed;
+    let host_ready = s.local_host.ready;
+    let host_enabled = s.local_host.enabled;
+    let host_service_stopped = s.local_host.service_stopped;
+    let host_svc_running = s.local_host.stream_service_running;
+    let host_svc_state = s.local_host.stream_service_state.clone();
+    let host_port_listening = s.local_host.stream_port_listening;
+    let host_daemon_connected = s.local_host.host_daemon_connected;
+    let host_companion_listening = s.local_host.companion_listening;
+    let host_display_ready = s.local_host.display_ready;
+    let host_error = s.local_host_error.clone();
+    let client_error = s.error.clone();
+    let host_port_display = if s.local_host.host_port == 0 {
         crate::devices::DEFAULT_PORT
     } else {
         s.local_host.host_port
     };
     let busy = s.busy;
+    let host_busy = s.local_host_busy;
+    let svc_not_installed = host_svc_state.as_deref() == Some("NotInstalled");
+    let svc_running_port_down = host_svc_running && !host_port_listening;
+    let diag_has_issue = (host_installed && (!host_ready || !host_daemon_connected))
+        || !client_error.is_empty()
+        || !host_error.is_empty();
+    let diag_banner_cls = if diag_has_issue { "p-banner is-warning" } else { "p-banner is-success" };
+    let diag_banner_icon = if diag_has_issue { IconKind::Shield } else { IconKind::CircleCheck };
+    let diag_banner_text = if host_installed && svc_not_installed {
+        format!("异常：未检测到 Windows 串流服务 PiuLinkRustStream（可能未注册或更新中断），请重新运行安装包修复（端口 {host_port_display}）。")
+    } else if host_installed && host_service_stopped {
+        format!("异常：Windows 串流服务 PiuLinkRustStream 当前为「已停止」状态（常见于系统重启或版本更新后未自动拉起），请点击下方「一键启动服务」。")
+    } else if host_installed && svc_running_port_down {
+        format!("异常：PiuLinkRustStream 服务虽在运行，但串流引擎未监听本机端口 {host_port_display}（可能启动异常或端口被占用），请点击「重启串流服务」或查看被控端日志。")
+    } else if host_installed && !host_display_ready {
+        "异常：未检测到物理显示器且未安装虚拟屏幕驱动（MttVDD），无法采集桌面画面。".to_string()
+    } else if host_installed && !host_ready {
+        format!(
+            "异常：本机被控端串流服务未就绪（SCM 状态：{}，端口 {host_port_display}），请重启服务或查看被控端日志。",
+            host_svc_state.as_deref().unwrap_or("Unknown")
+        )
+    } else if host_installed && !host_daemon_connected {
+        "提示：串流服务已运行，但宿主守护进程 PiuLink.Host 未连接（伴随通道/托盘功能受限），可点击下方「启动宿主守护」。".to_string()
+    } else if !host_error.is_empty() {
+        format!("被控端状态异常：{host_error}")
+    } else if !client_error.is_empty() {
+        format!("最近连接异常：{client_error}")
+    } else if host_ready {
+        format!("自查正常：PiuLinkRustStream 服务运行中，端口 {host_port_display} 监听正常，宿主守护已连接。")
+    } else {
+        "客户端状态正常；未检测到本机已安装被控端服务。".to_string()
+    };
+    let diag_installed_text = if host_installed { "已安装" } else { "未安装" };
+    let diag_scm_text = if !host_installed {
+        "不适用"
+    } else {
+        match host_svc_state.as_deref() {
+            Some("Running") => "运行中 (Running)",
+            Some("Stopped") => "已停止 (Stopped)",
+            Some("StartPending") => "正在启动 (StartPending)",
+            Some("StopPending") => "正在停止 (StopPending)",
+            Some("NotInstalled") => "未注册 (NotInstalled)",
+            _ if host_svc_running => "运行中",
+            _ => "未就绪 / 未知",
+        }
+    };
+    let diag_port_text = if !host_installed {
+        "不适用".to_string()
+    } else if host_port_listening {
+        format!("127.0.0.1:{host_port_display} 监听正常")
+    } else {
+        format!("127.0.0.1:{host_port_display} 未监听")
+    };
+    let diag_daemon_text = if !host_installed {
+        "不适用"
+    } else if host_daemon_connected && host_companion_listening {
+        "已连接（伴随 48011 正常）"
+    } else if host_daemon_connected {
+        "已连接（伴随通道待机）"
+    } else {
+        "未运行（直连回退模式）"
+    };
+    let diag_display_text = if !host_installed {
+        "不适用"
+    } else if host_display_ready {
+        "就绪"
+    } else {
+        "无可用物理屏/虚拟屏"
+    };
+    let diag_enabled_text = if host_enabled { "已开启" } else { "未开启" };
     drop(s);
 
     let ver_label = settings::installed_version_label(&exe_path);
@@ -127,7 +210,9 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                             class: "p-switch",
                                             r#type: "checkbox",
                                             checked: transparent,
-                                            onchange: move |e| { state.write().transparent = e.checked(); },
+                                            onchange: move |e| {
+                                                state.write().transparent = e.checked();
+                                            },
                                         }
                                     }
                                     label { class: "p-setting-row",
@@ -139,7 +224,9 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                             class: "p-switch",
                                             r#type: "checkbox",
                                             checked: reduced,
-                                            onchange: move |e| { state.write().reduced_motion = e.checked(); },
+                                            onchange: move |e| {
+                                                state.write().reduced_motion = e.checked();
+                                            },
                                         }
                                     }
                                 }
@@ -151,6 +238,99 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                 },
                 SettingsTab::Diagnostics => rsx! {
                     div { class: "sec-list",
+                        section { class: "sec-row",
+                            div { class: "sec-meta",
+                                h2 { "设备自查" }
+                                p { "先核对本机串流服务、端口与最近连接状态；如需深度排查再展开下方运行日志。" }
+                            }
+                            div { class: "sec-card",
+                                div { class: "v6-card-pad",
+                                    div { class: "{diag_banner_cls}",
+                                        Icon { kind: diag_banner_icon, size: 16 }
+                                        span { "{diag_banner_text}" }
+                                    }
+                                    div { class: "p-kv-grid", style: "margin-top: 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px;",
+                                        div { class: "p-note", "被控端安装：{diag_installed_text}" }
+                                        div { class: "p-note", "系统服务 (PiuLinkRustStream)：{diag_scm_text}" }
+                                        div { class: "p-note", "引擎端口监听：{diag_port_text}" }
+                                        div { class: "p-note", "宿主守护 (PiuLink.Host)：{diag_daemon_text}" }
+                                        div { class: "p-note", "显示采集：{diag_display_text}" }
+                                        div { class: "p-note", "远程邀请开关：{diag_enabled_text}" }
+                                    }
+                                    div { class: "p-inline-actions", style: "margin-top: 12px; flex-wrap: wrap;",
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-primary v6-sm",
+                                            disabled: host_busy,
+                                            onclick: move |_| {
+                                                spawn_refresh_host_all(state);
+                                                state.write().logs_loading = true;
+                                                let tx = state.read().tx.clone();
+                                                std::thread::spawn(move || {
+                                                    let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                                });
+                                            },
+                                            "重新自查"
+                                        }
+                                        if host_installed && !host_ready && !svc_not_installed {
+                                            if svc_running_port_down {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "p-btn p-primary v6-sm",
+                                                    disabled: host_busy,
+                                                    onclick: move |_| {
+                                                        spawn_restart_host_engine(state, "已重启本机串流服务");
+                                                    },
+                                                    "重启串流服务"
+                                                }
+                                            } else {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "p-btn p-primary v6-sm",
+                                                    disabled: host_busy,
+                                                    onclick: move |_| {
+                                                        spawn_host_action(state, "start", "已启动本机串流服务");
+                                                    },
+                                                    "一键启动服务"
+                                                }
+                                            }
+                                        }
+                                        if host_installed && !host_daemon_connected {
+                                            button {
+                                                r#type: "button",
+                                                class: "p-btn p-secondary v6-sm",
+                                                disabled: host_busy,
+                                                onclick: move |_| {
+                                                    spawn_host_action(state, "startHostDaemon", "已尝试启动宿主守护进程");
+                                                },
+                                                "启动宿主守护"
+                                            }
+                                        }
+                                        if host_installed {
+                                            button {
+                                                r#type: "button",
+                                                class: "p-btn p-secondary v6-sm",
+                                                disabled: host_busy,
+                                                onclick: move |_| {
+                                                    spawn_host_action(state, "openHostLogs", "已打开被控端日志目录");
+                                                },
+                                                "打开被控端日志"
+                                            }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-secondary v6-sm",
+                                            onclick: move |_| {
+                                                let mut st = state.write();
+                                                st.set_settings_scope(SettingsScope::Host);
+                                                st.set_host_tab(HostSettingsTab::FilesService);
+                                            },
+                                            "前往服务管理"
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         section { class: "sec-row",
                             div { class: "sec-meta",
                                 h2 { "客户端运行日志" }

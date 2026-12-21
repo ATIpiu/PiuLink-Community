@@ -122,16 +122,48 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
         Command::HostAction { action, .. } => {
             match action.as_str() {
                 "refreshStatus" => {}
-                "start" => run_sc(&["start", "PiuLinkRustStream"])?,
-                "stop" => run_sc(&["stop", "PiuLinkRustStream"])?,
-                "restart" | "restartEngine" => {
-                    let _ = run_sc(&["stop", "PiuLinkRustStream"]);
-                    wait_for_service_stopped(
+                "start" => {
+                    let port = HostConfig::default().get_configured_http_port();
+                    piulink_host_core::service_control::start_service_with_fallback(
                         "PiuLinkRustStream",
-                        Duration::from_secs(10),
-                        Duration::from_millis(150),
-                    )?;
-                    run_sc(&["start", "PiuLinkRustStream"])?;
+                        Some(port),
+                    )
+                    .map_err(|e| format!("启动串流服务失败：{e}"))?;
+                }
+                "stop" => {
+                    piulink_host_core::service_control::stop_service_with_fallback(
+                        "PiuLinkRustStream",
+                    )
+                    .map_err(|e| format!("停止串流服务失败：{e}"))?;
+                }
+                "restart" | "restartEngine" => {
+                    let port = HostConfig::default().get_configured_http_port();
+                    piulink_host_core::service_control::restart_service_with_fallback(
+                        "PiuLinkRustStream",
+                        Some(port),
+                    )
+                    .map_err(|e| format!("重启串流服务失败：{e}"))?;
+                }
+                "startHostDaemon" => {
+                    let host_exe = std::env::current_exe()
+                        .ok()
+                        .and_then(|exe| {
+                            exe.parent()?
+                                .parent()
+                                .map(|r| r.join("PiuLink Host").join("PiuLink.Host.exe"))
+                        })
+                        .filter(|p| p.is_file());
+                    let Some(host_exe) = host_exe else {
+                        return Err("未找到 PiuLink.Host.exe，请检查本机被控端安装。".to_string());
+                    };
+                    let mut cmd = ProcessCommand::new(&host_exe);
+                    if let Some(parent) = host_exe.parent() {
+                        cmd.current_dir(parent);
+                    }
+                    cmd.arg("--silent")
+                        .spawn()
+                        .map_err(|e| format!("启动 PiuLink.Host 守护进程失败：{e}"))?;
+                    std::thread::sleep(Duration::from_millis(450));
                 }
                 "wingetVdd" => {
                     let status = std::process::Command::new("cmd")
@@ -142,7 +174,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                             "powershell",
                             "-NoExit",
                             "-Command",
-                            "winget install --id VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements",
+                            "if (Get-Command winget -ErrorAction SilentlyContinue) { winget install --id VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements } else { Write-Host 'winget not found; opening Virtual Display Driver GitHub Releases...'; Start-Process 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases' }",
                         ])
                         .spawn()
                         .map_err(|e| format!("启动 WinGet 安装虚拟屏驱动失败：{e}"))?;
@@ -309,12 +341,17 @@ fn build_state() -> State {
     let cfg = HostConfig::default();
     let host_port = cfg.get_configured_http_port();
     let host_prefs = cfg.load_preferences();
-    let ready = is_stream_host_listening(host_port);
-    let service_stopped = !ready
-        && matches!(
-            piulink_host_core::service_control::query_service_status("PiuLinkRustStream").state,
-            piulink_host_core::service_control::ServiceRunState::Stopped
-        );
+    let stream_port_listening = is_stream_host_listening(host_port);
+    let svc_snap = piulink_host_core::service_control::guardian_check();
+    let stream_service_running = svc_snap.installed
+        && svc_snap.state == piulink_host_core::service_control::ServiceRunState::Running;
+    let stream_service_state = Some(if svc_snap.installed {
+        format!("{:?}", svc_snap.state)
+    } else {
+        "NotInstalled".to_string()
+    });
+    let service_stopped = svc_snap.installed
+        && svc_snap.state == piulink_host_core::service_control::ServiceRunState::Stopped;
     let selected_lang = if host_prefs.language.trim().is_empty() {
         load_tray_prefs().language
     } else {
@@ -325,12 +362,26 @@ fn build_state() -> State {
         vec![cfg.root_dir.join("drivers")],
     )
     .probe();
+    let has_physical_display = piulink_host_core::companion::has_active_physical_display();
+    let display_ready =
+        piulink_host_core::companion::is_host_display_ready(has_physical_display, vdev.vdd_installed);
+    let ready = display_ready && stream_service_running && stream_port_listening;
+    let companion_listening = is_stream_host_listening(piulink_host_core::config::COMPANION_PORT);
+    let file_transfer_listening =
+        is_stream_host_listening(piulink_host_core::config::FILE_TRANSFER_PORT);
     let mut state = State {
         ready,
         service_stopped,
+        stream_service_running,
+        stream_service_state,
+        stream_port_listening,
+        host_daemon_connected: false,
         host_port,
         addresses: piulink_host_core::diagnostics::detect_lan_ipv4(),
-        companion_listening: ready,
+        companion_listening,
+        file_transfer_listening,
+        has_physical_display,
+        display_ready,
         auto_start: host_prefs.auto_start || is_registry_autostart_enabled(),
         silent_start: load_tray_prefs().silent_start,
         recover_windows: host_prefs.recover_windows,
@@ -469,7 +520,7 @@ fn update_devices_json(f: impl FnOnce(&mut Value) -> Result<(), String>) -> Resu
     f(&mut root)?;
     let encoded =
         serde_json::to_string_pretty(&root).map_err(|e| format!("序列化设备配置失败：{e}"))?;
-    fs::write(&path, encoded).map_err(|e| format!("保存设备配置失败：{e}"))
+    crate::devices::write_text_atomic(&path, &encoded).map_err(|e| format!("保存设备配置失败：{e}"))
 }
 
 static AUTHORITY: OnceLock<Arc<Mutex<DeviceAccessAuthority>>> = OnceLock::new();
@@ -582,9 +633,10 @@ fn save_tray_prefs(prefs: &TrayPrefs) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
     }
     let body = serde_json::to_string_pretty(prefs).map_err(|e| format!("序列化失败：{e}"))?;
-    fs::write(path, body).map_err(|e| format!("写入托盘配置失败：{e}"))
+    crate::devices::write_text_atomic(&path, &body).map_err(|e| format!("写入托盘配置失败：{e}"))
 }
 
+#[cfg(test)]
 fn wait_for_service_stopped_with(
     mut poll_state: impl FnMut() -> piulink_host_core::service_control::ServiceRunState,
     timeout: Duration,
@@ -602,50 +654,6 @@ fn wait_for_service_stopped_with(
         }
         std::thread::sleep(interval);
     }
-}
-
-fn wait_for_service_stopped(
-    service_name: &str,
-    timeout: Duration,
-    interval: Duration,
-) -> Result<(), String> {
-    wait_for_service_stopped_with(
-        || piulink_host_core::service_control::query_service_status(service_name).state,
-        timeout,
-        interval,
-    )
-}
-
-fn run_sc(args: &[&str]) -> Result<(), String> {
-    let output = ProcessCommand::new("sc.exe")
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("无法执行服务控制命令：{e}"))?;
-    if !output.status.success() {
-        if output.status.code() == Some(5) {
-            let arg_list = args
-                .iter()
-                .map(|arg| format!("'{}'", arg.replace('\'', "''")))
-                .collect::<Vec<_>>()
-                .join(",");
-            let ps_cmd = format!(
-                "$p = Start-Process -FilePath 'sc.exe' -ArgumentList @({arg_list}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode"
-            );
-            let elevated = ProcessCommand::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .map_err(|e| format!("无法提权执行服务控制命令：{e}"))?;
-            if elevated.status.success() {
-                return Ok(());
-            }
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(format!("服务操作失败：{} {}", stdout.trim(), stderr.trim()));
-    }
-    Ok(())
 }
 
 fn is_registry_autostart_enabled() -> bool {

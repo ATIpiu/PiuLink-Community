@@ -272,8 +272,26 @@ impl HostRuntimeState {
             self.cached_vdev.vdd_installed,
         );
 
+        let host_port = self.config.get_configured_http_port();
+        let (stream_service_running, stream_service_state, stream_port_listening) =
+            if self.allow_shell_launch {
+                let snap = crate::service_control::guardian_check();
+                let port_listening = crate::service_control::is_loopback_port_listening(host_port);
+                if snap.installed {
+                    let running = snap.state == crate::service_control::ServiceRunState::Running;
+                    let label = format!("{:?}", snap.state);
+                    (running, Some(label), port_listening)
+                } else {
+                    (false, Some("NotInstalled".to_string()), port_listening)
+                }
+            } else {
+                (true, None, true)
+            };
+        let service_stopped = !stream_service_running
+            && stream_service_state.as_deref() == Some("Stopped");
+
         WireState {
-            ready: display_ready,
+            ready: display_ready && stream_service_running && stream_port_listening,
             enabled,
             link,
             approval,
@@ -284,7 +302,7 @@ impl HostRuntimeState {
             has_password,
             current_password,
             public_enabled: self.preferences.public_enabled,
-            host_port: self.config.get_configured_http_port(),
+            host_port,
             addresses: detect_lan_ipv4(),
             host_fingerprint,
             authorized_device_count,
@@ -310,6 +328,10 @@ impl HostRuntimeState {
             ssh_status,
             ssh_username: self.cached_ssh.username.clone(),
             ssh_port: self.cached_ssh.port,
+            stream_service_running,
+            stream_service_state,
+            stream_port_listening,
+            service_stopped,
             active_stream_count: self.active_stream_count,
             companion_listening: self.companion_listening,
             file_transfer_listening: self.file_transfer_listening,
