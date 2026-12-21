@@ -226,8 +226,9 @@
         else if ([stringValue isEqualToString:@"7.1"]) prefs.audioConfig = @8;
         else return;
     } else if ([key isEqualToString:@"list_fps"]) {
-        if (![@[@"30", @"60", @"90", @"120"] containsObject:stringValue]) return;
-        prefs.framerate = @(MIN(stringValue.integerValue, UIScreen.mainScreen.maximumFramesPerSecond));
+        NSInteger fpsVal = stringValue.integerValue;
+        if (fpsVal < 24 || fpsVal > 240) return;
+        prefs.framerate = @(MIN(fpsVal, MAX(60, UIScreen.mainScreen.maximumFramesPerSecond)));
     } else if ([key isEqualToString:@"seekbar_bitrate_kbps"]) {
         prefs.bitrate = @(MAX(2000, MIN(150000, stringValue.integerValue)));
     } else if ([key isEqualToString:@"video_format"]) {

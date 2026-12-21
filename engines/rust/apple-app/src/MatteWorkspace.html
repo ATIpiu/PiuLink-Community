@@ -1364,14 +1364,17 @@ function settings() {
 
   let body = '';
   if (activeTab === 'stream') {
+    const isCustomRes = !followHostRes && !['1920x1080','2560x1440','3840x2160'].includes(curRes);
+    const curFpsStr = String(s.fps || '60');
+    const isCustomFps = !['30','60','90','120','144','165'].includes(curFpsStr);
     const resQuickPills = '<div class="v6-row-block">' +
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
         '<span style="font-size:13.5px;font-weight:560;color:var(--v6-text)">分辨率</span>' +
         '<small style="color:var(--v6-sub);font-size:12px">' + (followHostRes ? '跟随主机当前分辨率' : esc(curRes)) + '</small>' +
       '</div>' +
       '<div class="v6-res-pills">' +
-        [['host','跟随主机 · 默认'],['1920x1080','1080p'],['2560x1440','2K'],['3840x2160','4K']].map(([val, lbl]) => {
-          const isOn = val === 'host' ? followHostRes : (!followHostRes && curRes === val);
+        [['host','跟随主机 · 默认'],['1920x1080','1080p'],['2560x1440','2K'],['3840x2160','4K'],['__custom__','自定义']].map(([val, lbl]) => {
+          const isOn = val === 'host' ? followHostRes : (val === '__custom__' ? isCustomRes : (!followHostRes && curRes === val));
           return '<button type="button" class="v6-res-pill' + (isOn ? ' is-on' : '') + '" data-action="set-res-pill" data-val="' + val + '">' + lbl + '</button>';
         }).join('') +
       '</div></div>';
@@ -1388,7 +1391,8 @@ function settings() {
         resQuickPills +
         choice('resolution','更多预设分辨率',curRes,resOptions) +
         '<div class="p-setting-row"><span>自定义分辨率<small>输入偶数宽高（320–8192 × 240–8192）</small></span><div class="p-inline-actions" style="gap:6px"><input class="p-field" id="p-custom-res-w" type="number" min="320" max="8192" step="2" placeholder="宽" value="' + esc((curRes.split('x')[0] || '1920')) + '" style="width:82px"><span>×</span><input class="p-field" id="p-custom-res-h" type="number" min="240" max="8192" step="2" placeholder="高" value="' + esc((curRes.split('x')[1] || '1080')) + '" style="width:82px"><button type="button" class="p-btn p-secondary p-compact-pill" data-action="apply-custom-res">应用</button></div></div>' +
-        segChoice('fps','目标帧率',s.fps || '60',[[30,'30'],[60,'60'],[90,'90'],[120,'120'],[144,'144'],[165,'165']]) +
+        segChoice('fps','目标帧率',isCustomFps ? '__custom__' : curFpsStr,[[30,'30'],[60,'60'],[90,'90'],[120,'120'],[144,'144'],[165,'165'],['__custom__', isCustomFps ? ('自定义 ' + curFpsStr) : '自定义']]) +
+        '<div class="p-setting-row"><span>自定义帧率<small>输入目标刷新率（24–360 FPS），例如 75 / 120 / 240</small></span><div class="p-inline-actions" style="gap:6px"><input class="p-field" id="p-custom-fps" type="number" min="24" max="360" step="1" placeholder="FPS" value="' + esc(curFpsStr) + '" style="width:88px"><span>FPS</span><button type="button" class="p-btn p-secondary p-compact-pill" data-action="apply-custom-fps">应用</button></div></div>' +
         segChoice('bitrateMode','自动码率策略',curBitrateMode,[['quality','画质优先'],['balanced','均衡'],['stable','稳定优先'],['fixed','固定码率']]) +
         manualBitrateRow +
         segChoice('codec','视频编码',s.codec || 'auto',[['auto','自动'],['AV1','AV1'],['HEVC','HEVC'],['H.264','H.264']])) +
@@ -1781,13 +1785,20 @@ function liveStreamModal() {
     '</div>' +
     '<div class="p-inline-actions" style="flex-wrap:wrap;margin-bottom:8px">' +
       '<div class="v6-seg" role="group" aria-label="快捷帧率">' +
-        [60, 90, 120].map(f => '<button type="button" class="v6-seg-btn' + (selFps === f ? ' is-on' : '') + '" data-action="live-fps-pill" data-val="' + f + '" ' + liveDisabled + '>' + f + ' FPS</button>').join('') +
+        [60, 90, 120, 144].map(f => '<button type="button" class="v6-seg-btn' + (selFps === f ? ' is-on' : '') + '" data-action="live-fps-pill" data-val="' + f + '" ' + liveDisabled + '>' + f + ' FPS</button>').join('') +
       '</div>' +
       '<select class="p-field" id="p-live-res" style="width:auto" ' + liveDisabled + '>' + resList.map(r => '<option value="' + esc(r) + '"' + (r === selRes ? ' selected' : '') + '>' + esc(r) + '</option>').join('') + '</select>' +
-      '<input class="p-field" id="p-live-custom-res" type="text" placeholder="自定义如 2880x1800@120" style="width:166px" ' + liveDisabled + '>' +
       '<select class="p-field" id="p-live-fps" style="width:auto" ' + liveDisabled + '>' + fpsList.map(f => '<option value="' + f + '"' + (f === selFps ? ' selected' : '') + '>' + f + ' FPS</option>').join('') + '</select>' +
       '<button type="button" class="p-btn p-primary p-compact-pill" data-action="live-apply-mode" ' + liveDisabled + '>应用画面</button>' +
     '</div>' +
+    '<div class="p-setting-row"><span>自定义分辨率与帧率<small>实时切换任意偶数宽高与刷新率（24–360 FPS）</small></span><div class="p-inline-actions" style="gap:6px;flex-wrap:wrap">' +
+      '<input class="p-field" id="p-live-custom-w" type="number" min="320" max="8192" step="2" placeholder="宽" value="' + esc((selRes.split('x')[0] || '1920')) + '" style="width:78px" ' + liveDisabled + '>' +
+      '<span>×</span>' +
+      '<input class="p-field" id="p-live-custom-h" type="number" min="240" max="8192" step="2" placeholder="高" value="' + esc((selRes.split('x')[1] || '1080')) + '" style="width:78px" ' + liveDisabled + '>' +
+      '<span>@</span>' +
+      '<input class="p-field" id="p-live-custom-fps" type="number" min="24" max="360" step="1" placeholder="FPS" value="' + esc(String(selFps)) + '" style="width:70px" ' + liveDisabled + '>' +
+      '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-apply-custom-mode" ' + liveDisabled + '>应用自定义</button>' +
+    '</div></div>' +
     outputs.map(o => '<div class="p-setting-row"><span><strong>' + esc(o.name) + '</strong><small>' + (o.virtual ? '虚拟屏幕' : '物理屏幕') + (o.capture ? ' · 串流中' : '') + '</small></span><div class="p-inline-actions">' +
       (!o.capture && o.active && o.captureAllowed ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="capture-output" data-val="' + esc(o.key) + '" ' + liveDisabled + '>切换到此屏</button>' : '') +
       (!o.capture && o.virtual && o.removeAllowed ? '<button type="button" class="p-btn p-danger p-compact-pill" data-action="live-cmd" data-cmd="remove-virtual" data-val="' + esc(o.key) + '" ' + liveDisabled + '>移除虚拟屏</button>' : '') +
@@ -2355,6 +2366,11 @@ document.addEventListener('click', event => {
   if(action==='set-stream-pill') {
     const key = button.dataset.setting;
     const val = button.dataset.val;
+    if (key === 'fps' && val === '__custom__') {
+      const el = $('#p-custom-fps');
+      if (el) { el.focus(); el.select(); }
+      return;
+    }
     if (key) {
       if (!streamDraft) streamDraft = { ...(state.stream || {}) };
       streamDraft[key] = val;
@@ -2366,6 +2382,12 @@ document.addEventListener('click', event => {
   }
   if(action==='set-res-pill') {
     const val = button.dataset.val || 'host';
+    if (val === '__custom__') {
+      followHostRes = false;
+      const el = $('#p-custom-res-w');
+      if (el) { el.focus(); el.select(); }
+      return;
+    }
     if (!streamDraft) streamDraft = { ...(state.stream || {}) };
     if (val === 'host') {
       followHostRes = true;
@@ -2610,6 +2632,7 @@ document.addEventListener('click', event => {
       return;
     }
     const val = w + 'x' + h;
+    followHostRes = false;
     if (!streamDraft) streamDraft = { ...(state.stream || {}) };
     streamDraft.resolution = val;
     streamSettingsDirty = true;
@@ -2617,6 +2640,42 @@ document.addEventListener('click', event => {
     toast('已应用自定义分辨率 ' + val);
     seen.delete($('#p-home-content'));
     paintWorkspace();
+    return;
+  }
+  if(action==='apply-custom-fps') {
+    const fps = Number(($('#p-custom-fps')?.value || '').trim());
+    if (!Number.isInteger(fps) || fps < 24 || fps > 360) {
+      toast('请输入有效帧率（24–360 FPS），例如 75 或 120');
+      return;
+    }
+    if (!streamDraft) streamDraft = { ...(state.stream || {}) };
+    streamDraft.fps = String(fps);
+    streamSettingsDirty = true;
+    msg('save-settings', { draft: streamDraft });
+    toast('已应用自定义帧率 ' + fps + ' FPS');
+    seen.delete($('#p-home-content'));
+    paintWorkspace();
+    return;
+  }
+  if(action==='live-apply-custom-mode') {
+    const rw = Number(($('#p-live-custom-w')?.value || '').trim());
+    const rh = Number(($('#p-live-custom-h')?.value || '').trim());
+    const fpsNum = Number(($('#p-live-custom-fps')?.value || '').trim());
+    if (!Number.isInteger(rw) || !Number.isInteger(rh) || rw < 320 || rw > 8192 || rh < 240 || rh > 8192 || rw % 2 !== 0 || rh % 2 !== 0) {
+      toast('请输入偶数宽高（320–8192 × 240–8192）');
+      return;
+    }
+    if (!Number.isInteger(fpsNum) || fpsNum < 24 || fpsNum > 360) {
+      toast('请输入有效帧率（24–360 FPS）');
+      return;
+    }
+    const spec = rw + 'x' + rh + '@' + fpsNum;
+    liveResDraft = rw + 'x' + rh;
+    liveFpsDraft = String(fpsNum);
+    msg('live-apply-mode', { width: rw, height: rh, fps: fpsNum, mode: spec });
+    msg('set-mode', { width: rw, height: rh, fps: fpsNum, mode: spec });
+    toast('已请求切换自定义画面 ' + spec);
+    modal();
     return;
   }
   if(action==='live-apply-mode') {

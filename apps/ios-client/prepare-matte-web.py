@@ -189,7 +189,9 @@ function openModal(kind) {''', 1)
     const curRes = String(s.resolution || 'auto');
     const presetRes = ['auto', '1920x1080', '2560x1440', '3840x2160'];
     const isCustomRes = !presetRes.includes(curRes);
-    const curFps = ['30', '60', '90', '120'].includes(String(s.fps)) ? String(s.fps) : '60';
+    const curFpsRaw = String(s.fps || '60');
+    const isCustomFps = !['30', '60', '90', '120'].includes(curFpsRaw);
+    const curFps = curFpsRaw;
     const curChan = String(s.audioChannel || '2.0');
     const curBitrateMode = ['smooth', 'balanced', 'quality'].includes(s.autoBitrateMode) ? s.autoBitrateMode : 'balanced';
     const curCodec = ['auto', 'forceav1', 'forceh265', 'neverh265'].includes(s.videoFormat) ? s.videoFormat : 'auto';
@@ -236,8 +238,14 @@ function openModal(kind) {''', 1)
           <div id="ios-custom-res-err" class="p-form-error" style="display:none;font-size:12px;margin-top:6px;"></div>
         </div>
         <div class="p-flat-card">
-          <div class="p-flat-card-label">${maxFps >= 120 ? 'ProMotion 帧率 (最高 120 FPS)' : '目标帧率 (FPS)'}</div>
-          ${pillRow([['30','30'],['60','60'],['90','90'],['120','120']], curFps, 'setIosFps')}
+          <div class="p-flat-card-label">${maxFps >= 120 ? 'ProMotion 帧率 (最高 120 FPS)' : '目标帧率 (FPS)'} · ${esc(curFps)} FPS</div>
+          ${pillRow([['30','30'],['60','60'],['90','90'],['120','120'],['__custom__','自定义']], isCustomFps ? '__custom__' : curFps, 'setIosFps')}
+          <div id="ios-custom-fps-row" class="p-custom-res-row" style="display:${isCustomFps?'flex':'none'};">
+            <input id="ios-custom-fps-val" class="p-custom-res-input" type="number" min="24" max="240" step="1" value="${esc(curFps)}" placeholder="FPS (24–240)" />
+            <span class="p-custom-res-sep">FPS</span>
+            <button type="button" class="p-btn p-primary p-custom-res-apply" onclick="applyIosCustomFps()">应用</button>
+          </div>
+          <div id="ios-custom-fps-err" class="p-form-error" style="display:none;font-size:12px;margin-top:6px;"></div>
         </div>
         <div class="p-flat-card">
           <div class="p-setting-row">
@@ -611,8 +619,28 @@ function applyIosCustomResolution() {
   renderModal();
 }
 function setIosFps(val) {
+  if (val === '__custom__') {
+    const row = document.getElementById('ios-custom-fps-row');
+    if (row) row.style.display = 'flex';
+    const inp = document.getElementById('ios-custom-fps-val');
+    if (inp) { inp.focus(); inp.select(); }
+    return;
+  }
   state.settings.fps = val;
   setPref('list_fps', val);
+  renderModal();
+}
+function applyIosCustomFps() {
+  const inp = document.getElementById('ios-custom-fps-val');
+  const err = document.getElementById('ios-custom-fps-err');
+  const v = Number((inp?.value || '').trim());
+  if (!Number.isInteger(v) || v < 24 || v > 240) {
+    if (err) { err.textContent = '请输入 24–240 之间的整数帧率'; err.style.display = 'block'; }
+    return;
+  }
+  if (err) { err.style.display = 'none'; err.textContent = ''; }
+  state.settings.fps = String(v);
+  setPref('list_fps', String(v));
   renderModal();
 }
 function setIosAutoBitrateMode(val) {
