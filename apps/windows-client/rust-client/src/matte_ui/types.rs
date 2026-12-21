@@ -278,6 +278,9 @@ pub(super) enum RouteOpResult {
     Added {
         routes: Vec<RouteInfo>,
     },
+    Renamed {
+        routes: Vec<RouteInfo>,
+    },
     FixedChanged {
         fixed: bool,
     },

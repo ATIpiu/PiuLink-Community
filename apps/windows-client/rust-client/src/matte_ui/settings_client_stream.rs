@@ -238,6 +238,7 @@ pub(super) fn render_client_stream_tab(mut state: Signal<MatteUiState>) -> Eleme
                                         persist_draft_settings(state);
                                     }
                                 },
+                                option { value: "match_client", selected: !*custom_res_open.read() && stgs.resolution == "match_client", "跟随主控端（填满屏幕）" }
                                 for res_opt in display_caps.resolutions.iter() {
                                     option { value: "{res_opt}", selected: !*custom_res_open.read() && stgs.resolution == *res_opt, "{res_opt}" }
                                 }

@@ -311,7 +311,11 @@ impl AppleAppController {
                     }
                     if let Some(v) = read_str("resolution") {
                         let trimmed = v.trim();
-                        if let Some((w_s, h_s)) = trimmed.split_once('x') {
+                        if trimmed.eq_ignore_ascii_case("match_client")
+                            || trimmed.eq_ignore_ascii_case("match_host")
+                        {
+                            self.state.stream.resolution = trimmed.to_ascii_lowercase();
+                        } else if let Some((w_s, h_s)) = trimmed.split_once('x') {
                             if let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>()) {
                                 if (320..=8192).contains(&w)
                                     && (240..=8192).contains(&h)

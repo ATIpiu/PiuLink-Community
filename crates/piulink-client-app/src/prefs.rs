@@ -31,11 +31,22 @@ pub enum FramePacingPref {
     SmoothestVideo,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionMode {
+    #[default]
+    Fixed,
+    MatchHost,
+    MatchClient,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamPrefs {
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub resolution_mode: ResolutionMode,
     pub fps: u32,
     pub bitrate_kbps: u32,
     #[serde(default)]
@@ -67,6 +78,7 @@ impl Default for StreamPrefs {
         Self {
             width: 1920,
             height: 1080,
+            resolution_mode: ResolutionMode::Fixed,
             fps: 60,
             bitrate_kbps: 20_000,
             codec: VideoCodecPref::Auto,
@@ -91,28 +103,30 @@ impl StreamPrefs {
     pub const MAX_BITRATE_KBPS: u32 = 500_000;
 
     pub fn validate(&self) -> Result<()> {
-        if self.width < Self::MIN_DIMENSION || self.width > Self::MAX_DIMENSION {
-            bail!(
-                "width {} out of range [{}..={}]",
-                self.width,
-                Self::MIN_DIMENSION,
-                Self::MAX_DIMENSION
-            );
-        }
-        if self.height < Self::MIN_DIMENSION || self.height > Self::MAX_DIMENSION {
-            bail!(
-                "height {} out of range [{}..={}]",
-                self.height,
-                Self::MIN_DIMENSION,
-                Self::MAX_DIMENSION
-            );
-        }
-        if self.width % 2 != 0 || self.height % 2 != 0 {
-            bail!(
-                "resolution {}x{} must have even width and height",
-                self.width,
-                self.height
-            );
+        if self.resolution_mode == ResolutionMode::Fixed {
+            if self.width < Self::MIN_DIMENSION || self.width > Self::MAX_DIMENSION {
+                bail!(
+                    "width {} out of range [{}..={}]",
+                    self.width,
+                    Self::MIN_DIMENSION,
+                    Self::MAX_DIMENSION
+                );
+            }
+            if self.height < Self::MIN_DIMENSION || self.height > Self::MAX_DIMENSION {
+                bail!(
+                    "height {} out of range [{}..={}]",
+                    self.height,
+                    Self::MIN_DIMENSION,
+                    Self::MAX_DIMENSION
+                );
+            }
+            if self.width % 2 != 0 || self.height % 2 != 0 {
+                bail!(
+                    "resolution {}x{} must have even width and height",
+                    self.width,
+                    self.height
+                );
+            }
         }
         if self.fps < Self::MIN_FPS || self.fps > Self::MAX_FPS {
             bail!(

@@ -380,6 +380,25 @@ pub(super) fn start_stream_inner(
             }
         }
     }
+    if settings.resolution.eq_ignore_ascii_case("match_client") {
+        let (cw, ch) = unsafe {
+            (
+                windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                    windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
+                ),
+                windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                    windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSCREEN,
+                ),
+            )
+        };
+        if cw >= 320 && ch >= 240 {
+            let even_w = (cw as u32).clamp(320, 8192) & !1;
+            let even_h = (ch as u32).clamp(240, 8192) & !1;
+            settings.resolution = format!("{even_w}x{even_h}");
+        } else {
+            settings.resolution = "1920x1080".into();
+        }
+    }
     if !has_settings_override {
         if let Some(player_mode) = newer_player_display_mode() {
             settings.display_mode = player_mode.clone();

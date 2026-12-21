@@ -41,6 +41,7 @@ pub(super) struct MatteUiState {
     pub(super) route_add_addr: String,
     pub(super) route_add_label: String,
     pub(super) route_rename_id: Option<Uuid>,
+    pub(super) route_rename_label: String,
 
     // Connection & Stream
     pub(super) busy: bool,
@@ -229,6 +230,7 @@ impl MatteUiState {
             route_add_addr: String::new(),
             route_add_label: String::new(),
             route_rename_id: None,
+            route_rename_label: String::new(),
             busy: false,
             connect_serial: 0,
             connecting: false,
