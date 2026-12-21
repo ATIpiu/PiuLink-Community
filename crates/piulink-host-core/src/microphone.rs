@@ -360,9 +360,14 @@ mod win {
             if owns_piulink_mic_endpoint(&id) {
                 owned_renders.push(dev);
             } else if is_vb_cable_render_name(&name) {
-                if !name.to_ascii_lowercase().contains("16 ch") {
+                let lower = name.to_ascii_lowercase();
+                let is_16ch = lower.contains("16ch") || lower.contains("16 ch");
+                if lower.contains("cable input") && !is_16ch {
                     vb_renders.insert(0, dev);
+                } else if !is_16ch {
+                    vb_renders.push(dev);
                 } else {
+                    // Always keep 16-channel endpoints last; 2-ch CABLE Input is far more reliable for 16kHz mono PCM.
                     vb_renders.push(dev);
                 }
             } else if is_steam_mic_name(&name) && steam_render.is_none() {
@@ -976,5 +981,30 @@ mod tests {
         assert!(is_steam_mic_name("麦克风 (Steam Streaming Microphone)"));
         assert!(is_steam_mic_name("扬声器 (Steam Streaming Microphone)"));
         assert!(!is_steam_mic_name("扬声器 (Steam Streaming Speakers)"));
+    }
+
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn live_wasapi_virtual_microphone_open_and_write_smoke() {
+        assert!(
+            has_wasapi_virtual_microphone(),
+            "expected a WASAPI virtual microphone on this Windows machine"
+        );
+        let backends = available_microphone_backends();
+        eprintln!("[live-test] available backends: {:?}", backends);
+        let mut out = MicrophoneOutput::open(Some("wasapi"))
+            .expect("MicrophoneOutput::open(wasapi) should succeed");
+        eprintln!(
+            "[live-test] opened backend={} recording_device={}",
+            out.backend(),
+            out.recording_device_name()
+        );
+        let frame = [0u8; FRAME_BYTES];
+        for _ in 0..10 {
+            out.write_frame(&frame).expect("write_frame should succeed");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        eprintln!("[live-test] wrote 10 PCM frames cleanly");
     }
 }
