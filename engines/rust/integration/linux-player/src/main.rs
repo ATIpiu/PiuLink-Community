@@ -275,7 +275,15 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
 
     let started = Instant::now();
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
-    let mut show_stats = cfg.show_performance_overlay;
+    let mut hud_mode = if cfg.show_performance_overlay {
+        piulink_client_app::HudMode::Simple
+    } else {
+        piulink_client_app::HudMode::Off
+    };
+    let mut last_hud_log = Instant::now() - Duration::from_secs(2);
+    let linux_hud_log_path = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".local/share/piulink/logs/stream-hud.jsonl"))
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/piulink-stream-hud.jsonl"));
     let mut view_only = false;
     let mut scaled_buf: Vec<u8> = Vec::new();
     let mut last_fps_tick = Instant::now();
@@ -331,7 +339,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         view_only = !view_only;
                     }
                     IpcCommand::ToggleStats => {
-                        show_stats = !show_stats;
+                        hud_mode = hud_mode.next();
                     }
                     IpcCommand::ToggleFullscreen => {
                         if let Some(ref mut win) = window {
@@ -378,7 +386,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     WindowEvent::Resized { .. } => {}
                     WindowEvent::Hotkey(hk) => match hk {
                         PlayerHotkey::Quit => quit = true,
-                        PlayerHotkey::ToggleStats => show_stats = !show_stats,
+                        PlayerHotkey::ToggleStats => hud_mode = hud_mode.next(),
                         PlayerHotkey::ToggleFullscreen => win.toggle_fullscreen(),
                         PlayerHotkey::ToggleMouseCapture => win.toggle_mouse_capture(),
                     },
@@ -434,14 +442,42 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                 presented = true;
                 let (win_w, win_h) = win.size();
                 if frame.width == win_w && frame.height == win_h {
-                    if show_stats {
-                        let hud = format!(
-                            "FPS:{:.0} RTT:{}MS {}X{}",
-                            measured_fps,
-                            current_rtt_ms(),
-                            frame.width,
-                            frame.height
-                        );
+                    if hud_mode.is_visible() {
+                        let rtt = current_rtt_ms();
+                        let hud = if hud_mode.should_log_detailed() {
+                            if last_hud_log.elapsed() >= Duration::from_secs(1) {
+                                last_hud_log = Instant::now();
+                                let snap = piulink_client_app::HudSnapshot {
+                                    width: frame.width,
+                                    height: frame.height,
+                                    codec: cfg.codec.clone(),
+                                    decoder_backend: "Linux Native".to_string(),
+                                    audio_backend: "PulseAudio/ALSA".to_string(),
+                                    received_fps: measured_fps as f32,
+                                    decoded_fps: measured_fps as f32,
+                                    rendered_fps: measured_fps as f32,
+                                    bitrate_mbps: cfg.bitrate_kbps as f32 / 1000.0,
+                                    target_bitrate_mbps: cfg.bitrate_kbps as f32 / 1000.0,
+                                    rtt_ms: rtt.max(0) as u32,
+                                    ..Default::default()
+                                };
+                                let line = snap.format_detailed_log_jsonl("linux");
+                                let _ = piulink_client_app::append_bounded_log_line(
+                                    &linux_hud_log_path,
+                                    &line,
+                                    piulink_client_app::DEFAULT_GLOBAL_LOG_MAX_BYTES,
+                                );
+                            }
+                            format!(
+                                "DETAIL FPS:{:.1} RTT:{}MS {}X{} {}KBPS LOG:ON",
+                                measured_fps, rtt, frame.width, frame.height, cfg.bitrate_kbps
+                            )
+                        } else {
+                            format!(
+                                "FPS:{:.0} RTT:{}MS {}X{}",
+                                measured_fps, rtt, frame.width, frame.height
+                            )
+                        };
                         draw_stats_banner(&mut frame.bgrx, frame.width, frame.height, &hud);
                     }
                     win.present_bgrx(&frame.bgrx, frame.width, frame.height);
@@ -454,14 +490,42 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         win_h,
                         &mut scaled_buf,
                     );
-                    if show_stats {
-                        let hud = format!(
-                            "FPS:{:.0} RTT:{}MS {}X{}",
-                            measured_fps,
-                            current_rtt_ms(),
-                            frame.width,
-                            frame.height
-                        );
+                    if hud_mode.is_visible() {
+                        let rtt = current_rtt_ms();
+                        let hud = if hud_mode.should_log_detailed() {
+                            if last_hud_log.elapsed() >= Duration::from_secs(1) {
+                                last_hud_log = Instant::now();
+                                let snap = piulink_client_app::HudSnapshot {
+                                    width: frame.width,
+                                    height: frame.height,
+                                    codec: cfg.codec.clone(),
+                                    decoder_backend: "Linux Native".to_string(),
+                                    audio_backend: "PulseAudio/ALSA".to_string(),
+                                    received_fps: measured_fps as f32,
+                                    decoded_fps: measured_fps as f32,
+                                    rendered_fps: measured_fps as f32,
+                                    bitrate_mbps: cfg.bitrate_kbps as f32 / 1000.0,
+                                    target_bitrate_mbps: cfg.bitrate_kbps as f32 / 1000.0,
+                                    rtt_ms: rtt.max(0) as u32,
+                                    ..Default::default()
+                                };
+                                let line = snap.format_detailed_log_jsonl("linux");
+                                let _ = piulink_client_app::append_bounded_log_line(
+                                    &linux_hud_log_path,
+                                    &line,
+                                    piulink_client_app::DEFAULT_GLOBAL_LOG_MAX_BYTES,
+                                );
+                            }
+                            format!(
+                                "DETAIL FPS:{:.1} RTT:{}MS {}X{} {}KBPS LOG:ON",
+                                measured_fps, rtt, frame.width, frame.height, cfg.bitrate_kbps
+                            )
+                        } else {
+                            format!(
+                                "FPS:{:.0} RTT:{}MS {}X{}",
+                                measured_fps, rtt, frame.width, frame.height
+                            )
+                        };
                         draw_stats_banner(&mut scaled_buf, win_w, win_h, &hud);
                     }
                     win.present_bgrx(&scaled_buf, win_w, win_h);

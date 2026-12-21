@@ -152,7 +152,7 @@ impl State {
                 super::state::save_display_mode_preference(self.windowed.get().is_some());
             }
             2 => {
-                controls.stats.fetch_xor(true, Ordering::Relaxed);
+                controls.cycle_hud_mode();
             }
             3 => {
                 controls.muted.fetch_xor(true, Ordering::Relaxed);

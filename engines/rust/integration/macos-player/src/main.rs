@@ -102,7 +102,17 @@ fn send_vk_chord(vk: u16, mods: i8) {
     }
 }
 
-fn format_hud_text(
+fn format_hud_simple(
+    bridge: &MacPlatformBridge,
+    fps: f64,
+    mbps: f64,
+    rtt_ms: i32,
+) -> String {
+    let (w, h) = bridge.dimensions();
+    format!("{w}×{h} @ {fps:.0} FPS · {mbps:.1} Mbps · RTT {rtt_ms} ms")
+}
+
+fn format_hud_detailed(
     bridge: &MacPlatformBridge,
     cfg: &PlayerConfig,
     fps: f64,
@@ -120,11 +130,76 @@ fn format_hud_text(
     let target_mbps = cfg.bitrate_kbps as f64 / 1000.0;
     let mouse_label = if mouse_captured { "锁定鼠标" } else { "桌面鼠标" };
     format!(
-        "视频  {} · {}×{} · {:.1}/{} FPS\n网络  {:.1} Mbps (目标 {:.0}M) · RTT {} ms · 音频 {}\n延迟  编码 {:.1}ms · 解码 {:.2}ms · 帧 {} (丢 {}) · {}",
+        "视频  {} · {}×{} · {:.1}/{} FPS\n网络  {:.1} Mbps (目标 {:.0}M) · RTT {} ms · 音频 {}\n延迟  编码 {:.1}ms · 解码 {:.2}ms · 帧 {} (丢 {}) · {} · 日志记录中",
         codec, w, h, fps, cfg.fps,
         mbps, target_mbps, rtt_ms, audio,
         host_ms, dec_ms, frames, errs, mouse_label
     )
+}
+
+fn append_mac_bounded_hud_log(
+    bridge: &MacPlatformBridge,
+    cfg: &PlayerConfig,
+    fps: f64,
+    mbps: f64,
+    rtt_ms: i32,
+) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(home)
+        .join("Library/Logs/PiuLink/stream-hud.jsonl");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let (w, h) = bridge.dimensions();
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let line = serde_json::json!({
+        "ts_ms": ts_ms,
+        "level": "INFO",
+        "event": "stream.hud.detailed_stats",
+        "platform": "macos",
+        "width": w,
+        "height": h,
+        "codec": bridge.codec_short(),
+        "fps": (fps * 10.0).round() / 10.0,
+        "bitrate_mbps": (mbps * 100.0).round() / 100.0,
+        "target_bitrate_mbps": cfg.bitrate_kbps as f64 / 1000.0,
+        "rtt_ms": rtt_ms,
+        "host_ms": bridge.host_latency_ms(),
+        "decode_ms": bridge.decode_time_ms(),
+        "frames": bridge.frames_decoded(),
+        "errors": bridge.decode_errors(),
+    })
+    .to_string();
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+    let mut payload = line.into_bytes();
+    payload.push(b'\n');
+    let cur = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
+    if cur + payload.len() <= MAX_BYTES {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write;
+            let _ = f.write_all(&payload);
+        }
+    } else if let Ok(existing) = std::fs::read(&path) {
+        let keep = ((MAX_BYTES * 3) / 4).saturating_sub(payload.len());
+        let tail = if existing.len() <= keep {
+            &existing[..]
+        } else {
+            let start = existing.len() - keep;
+            match existing[start..].iter().position(|&b| b == b'\n') {
+                Some(off) => &existing[start + off + 1..],
+                None => &[],
+            }
+        };
+        let mut out = Vec::with_capacity(tail.len() + payload.len());
+        out.extend_from_slice(tail);
+        out.extend_from_slice(&payload);
+        let _ = std::fs::write(&path, &out);
+    }
 }
 
 fn current_rtt_ms() -> i32 {
@@ -283,7 +358,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
 
     let started = Instant::now();
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
-    let mut show_stats = cfg.show_performance_overlay;
+    // 0 = Off, 1 = Simple, 2 = Detailed (auto-logs detailed stats to bounded 4 MiB log)
+    let mut hud_mode: u8 = if cfg.show_performance_overlay { 1 } else { 0 };
     let mut last_fps_tick = Instant::now();
     let mut last_fps_frames = 0u64;
     let mut last_video_bytes = 0u64;
@@ -368,19 +444,29 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                 match hk {
                                     PlayerHotkey::Quit => quit = true,
                                     PlayerHotkey::ToggleStats => {
-                                        show_stats = !show_stats;
-                                        if show_stats {
-                                            let hud = format_hud_text(
-                                                &bridge,
-                                                &cfg,
-                                                measured_fps,
-                                                measured_mbps,
-                                                current_rtt_ms(),
-                                                win.is_mouse_captured(),
-                                            );
-                                            win.set_hud(Some(&hud));
-                                        } else {
-                                            win.set_hud(None);
+                                        hud_mode = (hud_mode + 1) % 3;
+                                        match hud_mode {
+                                            1 => {
+                                                let hud = format_hud_simple(
+                                                    &bridge,
+                                                    measured_fps,
+                                                    measured_mbps,
+                                                    current_rtt_ms(),
+                                                );
+                                                win.set_hud(Some(&hud));
+                                            }
+                                            2 => {
+                                                let hud = format_hud_detailed(
+                                                    &bridge,
+                                                    &cfg,
+                                                    measured_fps,
+                                                    measured_mbps,
+                                                    current_rtt_ms(),
+                                                    win.is_mouse_captured(),
+                                                );
+                                                win.set_hud(Some(&hud));
+                                            }
+                                            _ => win.set_hud(None),
                                         }
                                     }
                                     PlayerHotkey::ToggleFullscreen => win.toggle_fullscreen(),
@@ -432,19 +518,29 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             host_cursor_hidden_sent = hide;
                         }
                         TOOLBAR_HUD => {
-                            show_stats = !show_stats;
-                            if show_stats {
-                                let hud = format_hud_text(
-                                    &bridge,
-                                    &cfg,
-                                    measured_fps,
-                                    measured_mbps,
-                                    current_rtt_ms(),
-                                    win.is_mouse_captured(),
-                                );
-                                win.set_hud(Some(&hud));
-                            } else {
-                                win.set_hud(None);
+                            hud_mode = (hud_mode + 1) % 3;
+                            match hud_mode {
+                                1 => {
+                                    let hud = format_hud_simple(
+                                        &bridge,
+                                        measured_fps,
+                                        measured_mbps,
+                                        current_rtt_ms(),
+                                    );
+                                    win.set_hud(Some(&hud));
+                                }
+                                2 => {
+                                    let hud = format_hud_detailed(
+                                        &bridge,
+                                        &cfg,
+                                        measured_fps,
+                                        measured_mbps,
+                                        current_rtt_ms(),
+                                        win.is_mouse_captured(),
+                                    );
+                                    win.set_hud(Some(&hud));
+                                }
+                                _ => win.set_hud(None),
                             }
                         }
                         TOOLBAR_IDR => {
@@ -527,16 +623,22 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
             last_video_bytes = cur_bytes;
             last_fps_tick = now;
 
-            if show_stats {
+            if hud_mode != 0 {
+                let rtt = current_rtt_ms();
                 if let Some(ref win) = window {
-                    let hud = format_hud_text(
-                        &bridge,
-                        &cfg,
-                        measured_fps,
-                        measured_mbps,
-                        current_rtt_ms(),
-                        win.is_mouse_captured(),
-                    );
+                    let hud = if hud_mode == 2 {
+                        append_mac_bounded_hud_log(&bridge, &cfg, measured_fps, measured_mbps, rtt);
+                        format_hud_detailed(
+                            &bridge,
+                            &cfg,
+                            measured_fps,
+                            measured_mbps,
+                            rtt,
+                            win.is_mouse_captured(),
+                        )
+                    } else {
+                        format_hud_simple(&bridge, measured_fps, measured_mbps, rtt)
+                    };
                     win.set_hud(Some(&hud));
                 }
             }

@@ -115,8 +115,13 @@ fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
     assert!(!state.controls.stats.load(Ordering::Relaxed));
     chord(window.0, b'S');
     assert!(state.controls.stats.load(Ordering::Relaxed));
+    assert_eq!(state.controls.hud_mode_value(), piulink_client_app::HudMode::Simple);
+    chord(window.0, b'S');
+    assert!(state.controls.stats.load(Ordering::Relaxed));
+    assert_eq!(state.controls.hud_mode_value(), piulink_client_app::HudMode::Detailed);
     chord(window.0, b'S');
     assert!(!state.controls.stats.load(Ordering::Relaxed));
+    assert_eq!(state.controls.hud_mode_value(), piulink_client_app::HudMode::Off);
 
     received.try_iter().for_each(drop);
     assert!(!state.pointer_lock_requested());

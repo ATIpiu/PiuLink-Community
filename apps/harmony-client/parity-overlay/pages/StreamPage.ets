@@ -1018,7 +1018,39 @@ struct StreamPage {
     }
   }
   
+  private hudLogTimer: number = -1;
+
+  private startDetailedHudLogging(): void {
+    this.stopDetailedHudLogging();
+    Logger.info('StreamHud', '高级 HUD 已开启，自动开始记录串流详细日志');
+    this.hudLogTimer = setInterval(() => {
+      if (this.pageDisposed || AppStorage.get<string>('piulink_hud_mode') !== 'detailed' || !this.viewModel.isConnected) {
+        this.stopDetailedHudLogging();
+        return;
+      }
+      const s = this.viewModel.overlayState;
+      Logger.info('StreamHud', JSON.stringify({
+        event: 'stream.hud.detailed_stats',
+        platform: 'harmonyos',
+        ts_ms: Date.now(),
+        fps: s?.fps ?? 0,
+        rtt_ms: s?.rttMs ?? 0,
+        bitrate_kbps: s?.bitrateKbps ?? 0,
+        packet_loss_pct: s?.packetLossPercent ?? 0,
+      }));
+    }, 1000);
+  }
+
+  private stopDetailedHudLogging(): void {
+    if (this.hudLogTimer !== -1) {
+      clearInterval(this.hudLogTimer);
+      this.hudLogTimer = -1;
+      Logger.info('StreamHud', '高级 HUD 已关闭，停止记录串流详细日志');
+    }
+  }
+
   aboutToDisappear(): void {
+    this.stopDetailedHudLogging();
     Logger.info('StreamPage', 'StreamPage aboutToDisappear - cleaning up');
 
     // 标记销毁：阻止异步启动链路在销毁后重新启用帧率保活
@@ -2094,9 +2126,24 @@ struct StreamPage {
       case 'task_manager':
         session?.sendKeys([VirtualKey.VK_CONTROL, 0x10, VirtualKey.VK_ESCAPE]);
         break;
-      case 'stats':
-        this.viewModel.showOverlay = !this.viewModel.showOverlay;
+      case 'stats': {
+        const cur = (AppStorage.get<string>('piulink_hud_mode') ?? (this.viewModel.showOverlay ? 'simple' : 'off'));
+        const next = cur === 'off' ? 'simple' : (cur === 'simple' ? 'detailed' : 'off');
+        AppStorage.setOrCreate('piulink_hud_mode', next);
+        this.viewModel.showOverlay = next !== 'off';
+        if (this.viewModel.overlayState?.config) {
+          this.viewModel.overlayState.config.compact = next === 'simple';
+          this.viewModel.overlayState.configVersion++;
+        }
+        if (next === 'detailed') {
+          this.startDetailedHudLogging();
+          ToastQueue.show({ message: '性能浮层 · 高级（自动记录日志）', duration: 1500 });
+        } else {
+          this.stopDetailedHudLogging();
+          ToastQueue.show({ message: next === 'simple' ? '性能浮层 · 简单' : '性能浮层 · 已关闭', duration: 1200 });
+        }
         break;
+      }
       case 'mouse_mode':
         if (this.gameLookMode) {
           this.setGameLookMode(false, false);

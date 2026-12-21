@@ -69,9 +69,12 @@ impl VideoSink for SharedNdkVideoSink {
             0
         };
         let pts_us = self.start_instant.elapsed().as_micros() as u64;
+        let t0 = std::time::Instant::now();
+        let is_video_frame = unit_type == 0;
         match dec.queue_nalu(data, pts_us, flags, 8_000) {
             Ok(true) => {
                 let rendered = dec.drain_output(true, 0);
+                note_ndk_unit_stats(data.len(), is_video_frame, rendered as u64, false, t0.elapsed().as_micros() as u64);
                 if rendered > 0 {
                     note_ndk_frames_rendered(rendered as u64);
                 }
@@ -86,15 +89,22 @@ impl VideoSink for SharedNdkVideoSink {
                 match dec.queue_nalu(data, pts_us, flags, 8_000) {
                     Ok(true) => {
                         let r2 = dec.drain_output(true, 0);
+                        note_ndk_unit_stats(data.len(), is_video_frame, (r1 + r2) as u64, false, t0.elapsed().as_micros() as u64);
                         if r2 > 0 {
                             note_ndk_frames_rendered(r2 as u64);
                         }
                         0
                     }
-                    _ => -1,
+                    _ => {
+                        note_ndk_unit_stats(data.len(), is_video_frame, r1 as u64, true, t0.elapsed().as_micros() as u64);
+                        -1
+                    }
                 }
             }
-            Err(_) => -1,
+            Err(_) => {
+                note_ndk_unit_stats(data.len(), is_video_frame, 0, true, t0.elapsed().as_micros() as u64);
+                -1
+            }
         }
     }
 }
@@ -124,6 +134,152 @@ pub fn register_rust_bridge_class(env: &mut JNIEnv<'_>, clazz: &JClass<'_>) {
 
 pub fn get_ndk_decoded_frames() -> u64 {
     NDK_DECODED_FRAMES.load(Ordering::Relaxed)
+}
+
+struct NdkTelemetryState {
+    width: u32,
+    height: u32,
+    codec: &'static str,
+    window_start: std::time::Instant,
+    win_recv_frames: u64,
+    win_rendered_frames: u64,
+    win_bytes: u64,
+    win_decode_us: u64,
+    win_decode_samples: u64,
+    total_frames: u64,
+    dropped_frames: u64,
+    last_recv_fps: f32,
+    last_rendered_fps: f32,
+    last_bitrate_mbps: f32,
+    last_avg_decode_ms: f32,
+}
+
+impl NdkTelemetryState {
+    fn new() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            codec: "Auto",
+            window_start: std::time::Instant::now(),
+            win_recv_frames: 0,
+            win_rendered_frames: 0,
+            win_bytes: 0,
+            win_decode_us: 0,
+            win_decode_samples: 0,
+            total_frames: 0,
+            dropped_frames: 0,
+            last_recv_fps: 0.0,
+            last_rendered_fps: 0.0,
+            last_bitrate_mbps: 0.0,
+            last_avg_decode_ms: 0.0,
+        }
+    }
+
+    fn reset(&mut self, width: u32, height: u32, codec: &'static str) {
+        *self = Self::new();
+        self.width = width;
+        self.height = height;
+        self.codec = codec;
+    }
+
+    fn maybe_roll(&mut self) {
+        let elapsed = self.window_start.elapsed().as_secs_f32();
+        if elapsed >= 0.5 {
+            self.last_recv_fps = self.win_recv_frames as f32 / elapsed;
+            self.last_rendered_fps = self.win_rendered_frames as f32 / elapsed;
+            self.last_bitrate_mbps = (self.win_bytes as f32 * 8.0) / (elapsed * 1_000_000.0);
+            self.last_avg_decode_ms = if self.win_decode_samples > 0 {
+                (self.win_decode_us as f32 / self.win_decode_samples as f32) / 1000.0
+            } else {
+                0.0
+            };
+            self.window_start = std::time::Instant::now();
+            self.win_recv_frames = 0;
+            self.win_rendered_frames = 0;
+            self.win_bytes = 0;
+            self.win_decode_us = 0;
+            self.win_decode_samples = 0;
+        }
+    }
+}
+
+static NDK_TELEMETRY: OnceLock<Mutex<NdkTelemetryState>> = OnceLock::new();
+
+fn ndk_telemetry() -> &'static Mutex<NdkTelemetryState> {
+    NDK_TELEMETRY.get_or_init(|| Mutex::new(NdkTelemetryState::new()))
+}
+
+fn codec_label_from_video_format(video_format: i32) -> &'static str {
+    if (video_format & 0xF000) != 0 {
+        "AV1"
+    } else if (video_format & 0x0F00) != 0 {
+        "HEVC"
+    } else {
+        "H.264"
+    }
+}
+
+#[allow(dead_code)]
+fn note_ndk_unit_stats(
+    bytes: usize,
+    is_frame: bool,
+    rendered: u64,
+    dropped: bool,
+    decode_us: u64,
+) {
+    let mut st = ndk_telemetry().lock().unwrap_or_else(|e| e.into_inner());
+    st.win_bytes = st.win_bytes.saturating_add(bytes as u64);
+    if is_frame {
+        st.win_recv_frames += 1;
+        st.total_frames += 1;
+    }
+    if dropped {
+        st.dropped_frames += 1;
+    }
+    if rendered > 0 {
+        st.win_rendered_frames += rendered;
+        st.win_decode_us = st.win_decode_us.saturating_add(decode_us);
+        st.win_decode_samples += 1;
+    }
+    st.maybe_roll();
+}
+
+pub fn build_hud_snapshot(
+    rtt_ms: u32,
+    rtt_variance_ms: u32,
+    target_bitrate_kbps: u32,
+    route: String,
+    extra: String,
+) -> piulink_client_app::HudSnapshot {
+    let mut st = ndk_telemetry().lock().unwrap_or_else(|e| e.into_inner());
+    st.maybe_roll();
+    piulink_client_app::HudSnapshot {
+        width: st.width,
+        height: st.height,
+        codec: st.codec.to_string(),
+        decoder_backend: if is_ndk_video_active() {
+            "Rust NDK AMediaCodec".to_string()
+        } else {
+            "MediaCodec".to_string()
+        },
+        audio_backend: if is_aaudio_active() {
+            "Rust AAudio".to_string()
+        } else {
+            "AudioTrack".to_string()
+        },
+        received_fps: st.last_recv_fps,
+        decoded_fps: st.last_rendered_fps,
+        rendered_fps: st.last_rendered_fps,
+        bitrate_mbps: st.last_bitrate_mbps,
+        target_bitrate_mbps: target_bitrate_kbps as f32 / 1000.0,
+        rtt_ms,
+        rtt_variance_ms,
+        avg_decode_ms: st.last_avg_decode_ms,
+        dropped_frames: st.dropped_frames,
+        total_frames: st.total_frames,
+        route,
+        extra,
+    }
 }
 
 fn note_ndk_frames_rendered(count: u64) {
@@ -398,6 +554,11 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
                         }
                     }
                     NDK_DECODED_FRAMES.store(0, Ordering::SeqCst);
+                    ndk_telemetry().lock().unwrap_or_else(|e| e.into_inner()).reset(
+                        width.max(0) as u32,
+                        height.max(0) as u32,
+                        codec_label_from_video_format(video_format),
+                    );
                     NDK_VIDEO_ACTIVE.store(true, Ordering::SeqCst);
                     return 0;
                 }

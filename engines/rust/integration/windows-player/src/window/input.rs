@@ -68,7 +68,7 @@ impl State {
                 b'P' => self.toggle_compact(window),
                 b'W' => self.toggle_view_only(window),
                 b'S' => {
-                    self.controls.stats.fetch_xor(true, Ordering::Relaxed);
+                    self.controls.cycle_hud_mode();
                 }
                 b'C' if self.absolute.get() => self.toggle_cursor(),
                 b'L' if self.compact.get().is_none() => {

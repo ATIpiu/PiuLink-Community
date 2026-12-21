@@ -749,3 +749,55 @@ pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeHeldKe
         .unwrap_or_else(|e| e.into_inner())
         .clear();
 }
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeFormatHud<'local>(
+    mut env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+    mode: JString<'local>,
+    rtt_ms: jint,
+    rtt_var_ms: jint,
+    target_kbps: jint,
+    route: JString<'local>,
+    extra: JString<'local>,
+) -> jstring {
+    let mode_str = jstr(&mut env, &mode).unwrap_or_default();
+    let route_str = jstr(&mut env, &route).unwrap_or_default();
+    let extra_str = jstr(&mut env, &extra).unwrap_or_default();
+    let hud_mode = piulink_client_app::HudMode::from_str_loose(&mode_str);
+    let snap = bridge::build_hud_snapshot(
+        rtt_ms.max(0) as u32,
+        rtt_var_ms.max(0) as u32,
+        target_kbps.max(0) as u32,
+        route_str,
+        extra_str,
+    );
+    let text = match hud_mode {
+        piulink_client_app::HudMode::Off => String::new(),
+        piulink_client_app::HudMode::Simple => snap.format_simple(),
+        piulink_client_app::HudMode::Detailed => snap.format_detailed(),
+    };
+    return_jstring(&mut env, &text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeFormatHudLogLine<'local>(
+    mut env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+    rtt_ms: jint,
+    rtt_var_ms: jint,
+    target_kbps: jint,
+    route: JString<'local>,
+) -> jstring {
+    let route_str = jstr(&mut env, &route).unwrap_or_default();
+    let snap = bridge::build_hud_snapshot(
+        rtt_ms.max(0) as u32,
+        rtt_var_ms.max(0) as u32,
+        target_kbps.max(0) as u32,
+        route_str,
+        String::new(),
+    );
+    let line = snap.format_detailed_log_jsonl("android");
+    return_jstring(&mut env, &line)
+}
