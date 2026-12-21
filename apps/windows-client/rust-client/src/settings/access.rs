@@ -224,6 +224,10 @@ fn default_display_ready() -> bool {
     true
 }
 
+fn default_auto_unlock_enabled() -> bool {
+    true
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub ready: bool,
@@ -245,8 +249,11 @@ pub(super) struct State {
     pub auto_start: bool,
     pub silent_start: bool,
     pub recover_windows: bool,
+    pub exclusive_display: bool,
+    pub smart_display: bool,
+    pub static_low_hz: bool,
     pub session_guardian: bool,
-    pub auto_unlock_agent: bool,
+    pub auto_unlock_enabled: bool,
     pub vdd_installed: bool,
     pub vdd_enabled: bool,
     pub vdd_status: String,
@@ -334,10 +341,16 @@ struct WireState {
     silent_start: bool,
     #[serde(default, rename = "recoverWindows")]
     recover_windows: bool,
+    #[serde(default, rename = "exclusiveDisplay")]
+    exclusive_display: bool,
+    #[serde(default = "default_display_ready", rename = "smartDisplay")]
+    smart_display: bool,
+    #[serde(default, rename = "staticLowHz")]
+    static_low_hz: bool,
     #[serde(default, rename = "sessionGuardian")]
     session_guardian: bool,
-    #[serde(default = "default_display_ready", rename = "autoUnlockAgent")]
-    auto_unlock_agent: bool,
+    #[serde(default = "default_auto_unlock_enabled", rename = "autoUnlockEnabled")]
+    auto_unlock_enabled: bool,
     #[serde(default, rename = "vddInstalled")]
     vdd_installed: bool,
     #[serde(default, rename = "vddEnabled")]
@@ -459,8 +472,11 @@ fn decode(response: &[u8]) -> Result<State, String> {
         auto_start: state.auto_start,
         silent_start: state.silent_start,
         recover_windows: state.recover_windows,
+        exclusive_display: state.exclusive_display,
+        smart_display: state.smart_display,
+        static_low_hz: state.static_low_hz,
         session_guardian: state.session_guardian,
-        auto_unlock_agent: state.auto_unlock_agent,
+        auto_unlock_enabled: state.auto_unlock_enabled,
         vdd_installed: state.vdd_installed,
         vdd_enabled: state.vdd_enabled,
         vdd_status: state.vdd_status,
@@ -1014,7 +1030,7 @@ mod tests {
             "silentStart",
             "recoverWindows",
             "sessionGuardian",
-            "autoUnlockAgent",
+            "autoUnlockEnabled",
             "exclusiveDisplay",
             "smartDisplay",
         ] {

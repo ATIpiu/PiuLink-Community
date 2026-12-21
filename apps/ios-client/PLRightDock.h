@@ -26,6 +26,8 @@ typedef NS_ENUM(NSInteger, PLRightDockItemType) {
 @end
 
 @interface PLRightDockConfig : NSObject
++ (BOOL)isRightDockVisible;
++ (void)setRightDockVisible:(BOOL)visible;
 + (NSArray<PLRightDockItem *> *)defaultItems;
 + (NSArray<PLRightDockItem *> *)loadItems;
 + (void)saveItems:(NSArray<PLRightDockItem *> *)items;

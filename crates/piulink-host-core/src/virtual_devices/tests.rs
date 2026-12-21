@@ -35,6 +35,7 @@ fn msi_and_setup_audio_actions_persist_state() {
 
     let mgr = VirtualDeviceManager::new(dir.join("vdev.json"), vec![pkg_dir]);
     assert!(mgr.has_mic_package());
+    assert!(!mgr.has_display_package());
 
     let s1 = mgr.dispatch_flag("--msi-install-display").unwrap();
     assert_eq!(s1.display_phase.as_deref(), Some("installed"));
@@ -65,6 +66,13 @@ fn msi_and_setup_audio_actions_persist_state() {
     let status = mgr.probe();
     assert!(status.mic_has_package);
     assert!(!status.vdd_status.is_empty());
+
+    let display_dir = dir.join("drivers").join("display");
+    fs::create_dir_all(&display_dir).unwrap();
+    fs::write(display_dir.join("MttVDD.inf"), b"; test inf").unwrap();
+    let mgr_with_display =
+        VirtualDeviceManager::new(dir.join("vdev.json"), vec![dir.join("drivers")]);
+    assert!(mgr_with_display.has_display_package());
 
     let _ = fs::remove_dir_all(&dir);
 }

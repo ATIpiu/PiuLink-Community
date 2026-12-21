@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,9 +17,9 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanionDisplayItem {
-    #[serde(default)]
+    #[serde(default, alias = "deviceId")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, alias = "friendlyName")]
     pub name: String,
     #[serde(default)]
     pub width: u32,
@@ -27,11 +27,18 @@ pub struct CompanionDisplayItem {
     pub height: u32,
     #[serde(default)]
     pub refresh_rate: u32,
+    #[serde(default, alias = "virtual")]
+    pub is_virtual: bool,
+    #[serde(default, alias = "primary")]
+    pub is_primary: bool,
+    #[serde(default, alias = "selected")]
+    pub is_selected: bool,
 }
 
 pub struct LiveStreamIpc {
     socket_path: PathBuf,
     stop: Arc<AtomicBool>,
+    writer: Arc<Mutex<Option<UnixStream>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -48,54 +55,46 @@ impl LiveStreamIpc {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let writer: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
+        let writer_bg = Arc::clone(&writer);
         let sock_clone = sock_path.clone();
         let handle = thread::spawn(move || {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if let Ok(cloned) = stream.try_clone() {
+                            let _ = cloned.set_write_timeout(Some(Duration::from_secs(2)));
+                            if let Ok(mut w) = writer_bg.lock() {
+                                *w = Some(cloned);
+                            }
+                        }
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                        let mut reader = BufReader::new(stream);
-                        let mut line = String::new();
-                        while !stop_bg.load(Ordering::Relaxed) {
-                            line.clear();
-                            match reader.read_line(&mut line) {
-                                Ok(0) => break,
-                                Ok(_) => {
-                                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                                    if !trimmed.trim().is_empty() {
-                                        on_telemetry(trimmed.to_owned());
+                        let reader = BufReader::new(stream);
+                        for line in reader.lines() {
+                            if stop_bg.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            match line {
+                                Ok(text) => {
+                                    if !text.trim().is_empty() {
+                                        on_telemetry(text);
                                     }
                                 }
                                 Err(ref e)
-                                    if matches!(
-                                        e.kind(),
-                                        std::io::ErrorKind::WouldBlock
-                                            | std::io::ErrorKind::TimedOut
-                                            | std::io::ErrorKind::Interrupted
-                                    ) =>
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut =>
                                 {
                                     continue;
                                 }
                                 Err(_) => break,
                             }
                         }
+                        if let Ok(mut w) = writer_bg.lock() {
+                            *w = None;
+                        }
                     }
-                    Err(ref e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(ref e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::Interrupted
-                                | std::io::ErrorKind::ConnectionAborted
-                        ) =>
-                    {
-                        continue;
                     }
                     Err(_) => break,
                 }
@@ -108,6 +107,7 @@ impl LiveStreamIpc {
         Some(Self {
             socket_path: sock_path,
             stop,
+            writer,
             handle: Some(handle),
         })
     }
@@ -116,8 +116,25 @@ impl LiveStreamIpc {
         &self.socket_path
     }
 
+    pub fn send_command(&self, payload: &Value) -> Result<(), String> {
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref mut stream) = *guard else {
+            return Err("实时串流 IPC 尚未连接。".into());
+        };
+        let mut bytes = serde_json::to_vec(payload)
+            .map_err(|e| format!("序列化 IPC 指令失败：{e}"))?;
+        bytes.push(b'\n');
+        stream
+            .write_all(&bytes)
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("发送 IPC 指令失败：{e}"))
+    }
+
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut w) = self.writer.lock() {
+            *w = None;
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -1223,17 +1240,19 @@ fn validate_host_cert_and_extract_pubkey(
     fs::write(&cert_der_path, &cert_der)
         .map_err(|_| "写入临时主机证书失败。".to_owned())?;
 
-    let ok_extract = Command::new("/usr/bin/openssl")
+    // macOS ships LibreSSL, whose `x509 -pubkey` ignores `-out` and always writes the
+    // PEM to stdout. Capture stdout instead of relying on the output file.
+    let extracted = Command::new("/usr/bin/openssl")
         .args(["x509", "-inform", "DER", "-in"])
         .arg(&cert_der_path)
-        .args(["-pubkey", "-noout", "-out"])
-        .arg(&pub_pem_path)
+        .args(["-pubkey", "-noout"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok_extract || !pub_pem_path.is_file() {
+        .output()
+        .map_err(|_| "邀请服务返回的主机证书无法解析。".to_owned())?;
+    if !extracted.status.success()
+        || !extracted.stdout.starts_with(b"-----BEGIN PUBLIC KEY-----")
+        || fs::write(&pub_pem_path, &extracted.stdout).is_err()
+    {
         return Err("邀请服务返回的主机证书无法解析。".into());
     }
 
@@ -1677,57 +1696,365 @@ pub fn redeem_invite_endpoint(
     Ok(target_endpoint)
 }
 
-pub fn fetch_companion_displays(host: &str, companion_port: u16) -> Result<Vec<CompanionDisplayItem>, String> {
-    let authority = format_authority_host_port(host, companion_port);
-    let url = format!("https://{authority}/v1/displays");
-    let out = Command::new("/usr/bin/curl")
-        .args(["-skg", "--max-time", "3", &url])
-        .output()
-        .map_err(|e| format!("查询远端显示器列表失败：{e}"))?;
-    if !out.status.success() {
-        return Err("无法访问远端伴随服务 /v1/displays。".into());
+fn client_identity_cert_paths() -> Option<(PathBuf, PathBuf)> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let dir = home.join("Library/Application Support/PiuLink/client-identity");
+    let cert = dir.join("client.crt");
+    let key = dir.join("client.key");
+    if cert.is_file() && key.is_file() {
+        Some((cert, key))
+    } else {
+        None
     }
-    let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    let items = val
+}
+
+fn companion_mtls_json(
+    method: &str,
+    host: &str,
+    companion_port: u16,
+    path: &str,
+    json_body: Option<&Value>,
+    max_time_secs: u64,
+) -> Result<Value, String> {
+    let authority = format_authority_host_port(host, companion_port);
+    let url = format!("https://{authority}{path}");
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-sS",
+        "-k",
+        "-g",
+        "--http1.1",
+        "--connect-timeout",
+        "3",
+        "--max-time",
+        &max_time_secs.to_string(),
+        "-X",
+        method,
+    ]);
+    if let Some((cert, key)) = client_identity_cert_paths() {
+        cmd.arg("--cert").arg(cert).arg("--key").arg(key);
+    }
+    let body_str;
+    if let Some(body) = json_body {
+        body_str = body.to_string();
+        cmd.args(["-H", "Content-Type: application/json", "-d", &body_str]);
+    }
+    cmd.args(["-w", "\n__STATUS:%{http_code}", &url]);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("请求伴随服务 {path} 失败：{e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            format!("无法访问远端伴随服务 {path}。")
+        } else {
+            format!("伴随服务 {path} 请求失败：{err}")
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (body_part, status_part) = text
+        .rsplit_once("\n__STATUS:")
+        .ok_or_else(|| format!("解析伴随服务 {path} 响应状态失败。"))?;
+    let status = status_part
+        .trim()
+        .parse::<u16>()
+        .unwrap_or(0);
+    let parsed: Value = serde_json::from_str(body_part.trim()).unwrap_or(Value::Null);
+    if !(200..300).contains(&status) {
+        let err_msg = parsed
+            .get("error")
+            .or_else(|| parsed.get("message"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("伴随服务 {path} 返回 HTTP {status}"));
+        return Err(err_msg);
+    }
+    Ok(parsed)
+}
+
+pub fn fetch_companion_displays(
+    host: &str,
+    companion_port: u16,
+) -> Result<Vec<CompanionDisplayItem>, String> {
+    let val = companion_mtls_json("GET", host, companion_port, "/v1/displays", None, 4)?;
+    let arr_opt = val
         .get("displays")
+        .or_else(|| val.get("outputs"))
         .and_then(Value::as_array)
+        .or_else(|| val.as_array());
+    let items = arr_opt
         .map(|arr| {
             arr.iter()
                 .filter_map(|v| serde_json::from_value::<CompanionDisplayItem>(v.clone()).ok())
+                .filter(|d| !d.id.is_empty())
                 .collect()
         })
         .unwrap_or_default();
     Ok(items)
 }
 
+fn pick_companion_display_id(
+    items: &[CompanionDisplayItem],
+    preferred: Option<&str>,
+) -> Option<String> {
+    let preferred = preferred.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(id) = preferred {
+        if items.is_empty() || items.iter().any(|d| d.id.eq_ignore_ascii_case(id)) {
+            return Some(id.to_owned());
+        }
+    }
+    items
+        .iter()
+        .find(|d| d.is_selected && !d.is_virtual)
+        .or_else(|| items.iter().find(|d| d.is_primary && !d.is_virtual))
+        .or_else(|| items.iter().find(|d| !d.is_virtual))
+        .or_else(|| items.first())
+        .map(|d| d.id.clone())
+}
+
+fn build_companion_lease_payload(
+    request_id: &str,
+    display_id: Option<&str>,
+    scale_percent: u32,
+    gather_windows: bool,
+    access_permit: Option<&str>,
+) -> Value {
+    // Non-exclusive display selection must not carry width/height/fps: Windows Host
+    // rejects that combination with 400 invalid_resolution, which leaves the launch
+    // gate unarmed.
+    let mut payload = json!({
+        "requestId": request_id,
+        "exclusive": false,
+    });
+    if let Some(disp) = display_id.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["deviceId"] = json!(disp);
+        if gather_windows {
+            payload["gatherWindows"] = json!(true);
+        }
+        if scale_percent > 0 {
+            payload["scalePercent"] = json!(scale_percent);
+        }
+    }
+    if let Some(permit) = access_permit.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["accessPermit"] = json!(permit);
+    }
+    payload
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn request_companion_lease(
     host: &str,
     companion_port: u16,
     display_id: Option<&str>,
+    _width: u32,
+    _height: u32,
+    _fps: u32,
+    scale_percent: u32,
+    gather_windows: bool,
+    access_permit: Option<&str>,
 ) -> Option<String> {
-    let authority = format_authority_host_port(host, companion_port);
-    let url = format!("https://{authority}/v1/displays/select");
-    let body = json!({ "deviceId": display_id }).to_string();
-    let out = Command::new("/usr/bin/curl")
-        .args([
-            "-skg",
-            "--max-time",
-            "3",
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "-d",
-            &body,
-            &url,
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    let request_id = Uuid::new_v4().to_string();
+    let displays = fetch_companion_displays(host, companion_port).unwrap_or_default();
+    let resolved = pick_companion_display_id(&displays, display_id);
+    let payload = build_companion_lease_payload(
+        &request_id,
+        resolved.as_deref(),
+        scale_percent,
+        gather_windows,
+        access_permit,
+    );
+    let val = match companion_mtls_json(
+        "POST",
+        host,
+        companion_port,
+        "/v1/displays/select",
+        Some(&payload),
+        4,
+    ) {
+        Ok(val) => val,
+        Err(err) => {
+            eprintln!("PiuLinkStream: companion display lease failed: {err}");
+            return None;
+        }
+    };
+    let session_id = val
+        .get("lease")
+        .or_else(|| val.get("sessionId"))
+        .or_else(|| val.get("requestId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or(request_id);
+    Some(session_id)
+}
+
+pub fn call_companion_session_display(
+    host: &str,
+    companion_port: u16,
+    session_id: &str,
+    mut action_payload: Value,
+) -> Result<Value, String> {
+    if session_id.trim().is_empty() {
+        return Err("当前串流会话尚未获得 sessionId，无法控制远端显示器。".into());
     }
-    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
-    val.get("lease").and_then(Value::as_str).map(ToOwned::to_owned)
+    if let Some(obj) = action_payload.as_object_mut() {
+        obj.insert("sessionId".into(), json!(session_id.trim()));
+    } else {
+        return Err("无效的显示器会话指令载荷。".into());
+    }
+    companion_mtls_json(
+        "POST",
+        host,
+        companion_port,
+        "/v1/displays/session",
+        Some(&action_payload),
+        6,
+    )
+}
+
+pub fn companion_transfer_roots(host: &str, companion_port: u16) -> Result<Value, String> {
+    companion_mtls_json("GET", host, companion_port, "/v1/transfer/roots", None, 6)
+}
+
+pub fn companion_transfer_list(
+    host: &str,
+    companion_port: u16,
+    path: &str,
+) -> Result<Value, String> {
+    companion_mtls_json(
+        "POST",
+        host,
+        companion_port,
+        "/v1/transfer/list",
+        Some(&json!({ "path": path })),
+        8,
+    )
+}
+
+pub fn companion_transfer_download(
+    host: &str,
+    companion_port: u16,
+    remote_path: &str,
+    local_dest_path: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(parent) = local_dest_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建下载目录 {} 失败：{e}", parent.display()))?;
+    }
+    let authority = format_authority_host_port(host, companion_port);
+    let url = format!("https://{authority}/v1/transfer/download");
+    let body = json!({ "path": remote_path }).to_string();
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-sS",
+        "-k",
+        "-g",
+        "--http1.1",
+        "--connect-timeout",
+        "4",
+        "--max-time",
+        "300",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "-d",
+        &body,
+        "-o",
+    ]);
+    cmd.arg(local_dest_path);
+    if let Some((cert, key)) = client_identity_cert_paths() {
+        cmd.arg("--cert").arg(cert).arg("--key").arg(key);
+    }
+    cmd.args(["-w", "%{http_code}", &url]);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("下载远端文件失败：{e}"))?;
+    let status = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u16>()
+        .unwrap_or(0);
+    if !out.status.success() || !(200..300).contains(&status) {
+        let _ = fs::remove_file(local_dest_path);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if !stderr.is_empty() {
+            format!("下载远端文件失败：{stderr}")
+        } else {
+            format!("下载远端文件失败（HTTP {status}）。")
+        });
+    }
+    Ok(local_dest_path.to_path_buf())
+}
+
+pub fn companion_transfer_upload(
+    host: &str,
+    companion_port: u16,
+    local_path: &Path,
+    remote_dir: &str,
+) -> Result<Value, String> {
+    if !local_path.is_file() {
+        return Err(format!("本地文件不存在：{}", local_path.display()));
+    }
+    let file_name = local_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "无效的本地文件名。".to_owned())?;
+    let target_path = if remote_dir.trim().is_empty() {
+        file_name.to_owned()
+    } else {
+        let sep = if remote_dir.contains('\\') { '\\' } else { '/' };
+        format!("{}{sep}{file_name}", remote_dir.trim_end_matches(['/', '\\']))
+    };
+    let authority = format_authority_host_port(host, companion_port);
+    let url = format!("https://{authority}/v1/transfer/upload");
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-sS",
+        "-k",
+        "-g",
+        "--http1.1",
+        "--connect-timeout",
+        "4",
+        "--max-time",
+        "300",
+        "-X",
+        "POST",
+        "-H",
+        &format!("X-PiuLink-Path: {target_path}"),
+        "-H",
+        "Content-Type: application/octet-stream",
+        "--data-binary",
+    ]);
+    cmd.arg(format!("@{}", local_path.display()));
+    if let Some((cert, key)) = client_identity_cert_paths() {
+        cmd.arg("--cert").arg(cert).arg("--key").arg(key);
+    }
+    cmd.args(["-w", "\n__STATUS:%{http_code}", &url]);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("上传文件到主机失败：{e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(format!("上传文件到主机失败：{err}"));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (body_part, status_part) = text
+        .rsplit_once("\n__STATUS:")
+        .ok_or_else(|| "解析文件上传响应失败。".to_owned())?;
+    let status = status_part.trim().parse::<u16>().unwrap_or(0);
+    let parsed: Value = serde_json::from_str(body_part.trim()).unwrap_or(Value::Null);
+    if !(200..300).contains(&status) {
+        let err_msg = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("上传文件失败（HTTP {status}）。"));
+        return Err(err_msg);
+    }
+    Ok(parsed)
 }
 
 pub fn sync_companion_clipboard(
@@ -1740,29 +2067,16 @@ pub fn sync_companion_clipboard(
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    let authority = format_authority_host_port(host, companion_port);
-    let url = format!("https://{authority}/v1/displays/clipboard");
     let post_clipboard = |payload: &Value| -> Option<(u64, String)> {
-        let body = payload.to_string();
-        let out = Command::new("/usr/bin/curl")
-            .args([
-                "-skg",
-                "--max-time",
-                "3",
-                "-X",
-                "POST",
-                "-H",
-                "Content-Type: application/json",
-                "-d",
-                &body,
-                &url,
-            ])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let val: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let val = companion_mtls_json(
+            "POST",
+            host,
+            companion_port,
+            "/v1/displays/clipboard",
+            Some(payload),
+            3,
+        )
+        .ok()?;
         let seq = val.get("sequence").and_then(Value::as_u64)?;
         let text = val
             .get("text")
@@ -1824,224 +2138,6 @@ pub fn sync_companion_clipboard(
             }
             last_remote_seq = Some(seq);
         }
-    }
-}
-
-fn find_client_mtls_pem() -> Option<(PathBuf, PathBuf)> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let candidates = [
-        (
-            home.join("Library/Application Support/PiuLink/client.pem"),
-            home.join("Library/Application Support/PiuLink/client-key.pem"),
-        ),
-        (
-            home.join("Library/Application Support/PiuLink/client.pem"),
-            home.join("Library/Application Support/PiuLink/key.pem"),
-        ),
-        (
-            home.join("Library/Application Support/PiuLink/host/client.pem"),
-            home.join("Library/Application Support/PiuLink/host/key.pem"),
-        ),
-    ];
-    candidates
-        .into_iter()
-        .find(|(c, k)| c.is_file() && k.is_file())
-}
-
-fn companion_curl_base(url: &str, timeout_secs: u64) -> Command {
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.args(["-skg", "--max-time", &timeout_secs.to_string()]);
-    if let Some((cert, key)) = find_client_mtls_pem() {
-        cmd.arg("--cert").arg(cert).arg("--key").arg(key);
-    }
-    cmd.arg(url);
-    cmd
-}
-
-/// Fetches remote root directories from the paired host (`GET /v1/transfer/roots`).
-pub fn transfer_roots(host: &str, companion_port: u16) -> Result<Value, String> {
-    let authority = format_authority_host_port(host, companion_port);
-    let url = format!("https://{authority}/v1/transfer/roots");
-    let out = companion_curl_base(&url, 10)
-        .output()
-        .map_err(|e| format!("查询远端目录失败：{e}"))?;
-    if !out.status.success() {
-        return Err("无法访问远端伴随文件服务（请确认已完成设备配对）。".into());
-    }
-    let val: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|_| "远端返回的目录列表格式无效。".to_owned())?;
-    if let Some(err) = val.get("error").and_then(Value::as_str) {
-        return Err(format!("远端文件服务拒绝访问：{err}"));
-    }
-    Ok(val)
-}
-
-/// Lists entries inside a remote directory (`POST /v1/transfer/list`).
-pub fn transfer_list(host: &str, companion_port: u16, remote_path: &str) -> Result<Value, String> {
-    let authority = format_authority_host_port(host, companion_port);
-    let url = format!("https://{authority}/v1/transfer/list");
-    let body = json!({ "path": remote_path }).to_string();
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.args(["-skg", "--max-time", "12", "-X", "POST", "-H", "Content-Type: application/json", "-d", &body]);
-    if let Some((cert, key)) = find_client_mtls_pem() {
-        cmd.arg("--cert").arg(cert).arg("--key").arg(key);
-    }
-    cmd.arg(&url);
-    let out = cmd.output().map_err(|e| format!("读取远端目录失败：{e}"))?;
-    if !out.status.success() {
-        return Err("读取远端目录失败。".into());
-    }
-    let val: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|_| "远端目录数据格式无效。".to_owned())?;
-    if let Some(err) = val.get("error").and_then(Value::as_str) {
-        return Err(format!("无法打开目录：{err}"));
-    }
-    Ok(val)
-}
-
-/// Downloads a remote file from the paired host (`POST /v1/transfer/download`) into `dest_path`.
-pub fn transfer_download(
-    host: &str,
-    companion_port: u16,
-    remote_path: &str,
-    dest_path: &Path,
-) -> Result<u64, String> {
-    if let Some(parent) = dest_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let authority = format_authority_host_port(host, companion_port);
-    let url = format!("https://{authority}/v1/transfer/download");
-    let body = json!({ "path": remote_path }).to_string();
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.args([
-        "-skgf",
-        "--max-time",
-        "600",
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "-d",
-        &body,
-        "-o",
-    ]);
-    cmd.arg(dest_path);
-    if let Some((cert, key)) = find_client_mtls_pem() {
-        cmd.arg("--cert").arg(cert).arg("--key").arg(key);
-    }
-    cmd.arg(&url);
-    let out = cmd.output().map_err(|e| format!("启动下载失败：{e}"))?;
-    if !out.status.success() {
-        let _ = fs::remove_file(dest_path);
-        return Err("从电脑下载文件失败，请确认文件存在且已完成配对。".into());
-    }
-    let bytes = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
-    Ok(bytes)
-}
-
-/// Streams 16kHz 16-bit mono PCM captured by `PiuLinkMicrophoneCapture` to the
-/// paired host's `/v1/microphone` companion endpoint.
-pub struct MacMicrophoneSession {
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl MacMicrophoneSession {
-    pub fn start(host: String, companion_port: u16, capture_bin: PathBuf) -> Result<Self, String> {
-        if !capture_bin.exists() {
-            return Err(format!(
-                "未找到麦克风采集助手：{}",
-                capture_bin.display()
-            ));
-        }
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            let mut capture = match Command::new(&capture_bin)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(_) => return,
-            };
-            let Some(mut pcm_out) = capture.stdout.take() else {
-                let _ = capture.kill();
-                return;
-            };
-            let authority = format_authority_host_port(&host, companion_port);
-            let url = format!("https://{authority}/v1/microphone");
-            let mut curl = Command::new("/usr/bin/curl");
-            curl.args([
-                "-skg",
-                "--no-buffer",
-                "-X",
-                "POST",
-                "-H",
-                "Content-Type: application/octet-stream",
-                "-H",
-                "X-PiuLink-Microphone-Backend: auto",
-                "-H",
-                "X-PiuLink-Microphone-Rate: 16000",
-                "-H",
-                "X-PiuLink-Microphone-Channels: 1",
-                "--data-binary",
-                "@-",
-            ]);
-            if let Some((cert, key)) = find_client_mtls_pem() {
-                curl.arg("--cert").arg(cert).arg("--key").arg(key);
-            }
-            curl.arg(&url)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let mut uploader = match curl.spawn() {
-                Ok(u) => u,
-                Err(_) => {
-                    let _ = capture.kill();
-                    let _ = capture.wait();
-                    return;
-                }
-            };
-            if let Some(mut sink) = uploader.stdin.take() {
-                let mut frame = [0u8; 640];
-                while !stop_bg.load(Ordering::Acquire) {
-                    match pcm_out.read(&mut frame) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if sink.write_all(&frame[..n]).is_err() {
-                                break;
-                            }
-                            let _ = sink.flush();
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-            }
-            let _ = capture.kill();
-            let _ = capture.wait();
-            let _ = uploader.kill();
-            let _ = uploader.wait();
-        });
-        Ok(Self {
-            stop,
-            handle: Some(handle),
-        })
-    }
-
-    pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-impl Drop for MacMicrophoneSession {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 
@@ -2115,5 +2211,113 @@ mod tests {
         assert!(!is_usable_resolved_ip("fe80::1".parse().unwrap()));
         assert!(is_usable_resolved_ip("192.168.1.50".parse().unwrap()));
         assert!(is_usable_resolved_ip("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn validate_host_cert_extracts_pubkey_on_libressl() {
+        let generated = piulink_client_core::generate_client_identity(None, None).unwrap();
+        let certs = piulink_client_core::certificates_from_pem(&generated.cert_pem).unwrap();
+        let cert_b64 = b64_encode_std(certs[0].as_ref());
+
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-host-cert-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pub_path = validate_host_cert_and_extract_pubkey(&dir, &cert_b64, None).unwrap();
+        assert!(pub_path.is_file());
+        assert!(fs::read(&pub_path)
+            .unwrap()
+            .starts_with(b"-----BEGIN PUBLIC KEY-----"));
+
+        let mismatch_dir = std::env::temp_dir().join(format!(
+            "piulink-host-cert-mismatch-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&mismatch_dir).unwrap();
+        let wrong = "0".repeat(64);
+        assert!(validate_host_cert_and_extract_pubkey(&mismatch_dir, &cert_b64, Some(&wrong)).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&mismatch_dir);
+    }
+
+    #[test]
+    fn companion_lease_payload_matches_host_contract() {
+        let payload = build_companion_lease_payload(
+            "11111111-1111-4111-8111-111111111111",
+            Some("\\\\.\\DISPLAY1"),
+            150,
+            true,
+            Some("ABCD"),
+        );
+        assert_eq!(payload["requestId"], "11111111-1111-4111-8111-111111111111");
+        assert_eq!(payload["exclusive"], false);
+        assert_eq!(payload["deviceId"], "\\\\.\\DISPLAY1");
+        assert_eq!(payload["gatherWindows"], true);
+        assert_eq!(payload["scalePercent"], 150);
+        assert_eq!(payload["accessPermit"], "ABCD");
+        // Windows Host rejects a non-exclusive request that also carries dimensions.
+        assert!(payload.get("width").is_none());
+        assert!(payload.get("height").is_none());
+        assert!(payload.get("fps").is_none());
+
+        let untargeted = build_companion_lease_payload(
+            "11111111-1111-4111-8111-111111111111",
+            None,
+            150,
+            true,
+            Some("ABCD"),
+        );
+        assert!(untargeted.get("deviceId").is_none());
+        assert!(untargeted.get("gatherWindows").is_none());
+        assert!(untargeted.get("scalePercent").is_none());
+    }
+
+    #[test]
+    fn companion_display_picker_prefers_selected_physical_display() {
+        let items = vec![
+            CompanionDisplayItem {
+                id: "vdd".into(),
+                name: "Virtual".into(),
+                width: 1920,
+                height: 1080,
+                refresh_rate: 60,
+                is_virtual: true,
+                is_primary: false,
+                is_selected: true,
+            },
+            CompanionDisplayItem {
+                id: "phys-2".into(),
+                name: "Monitor 2".into(),
+                width: 2560,
+                height: 1440,
+                refresh_rate: 144,
+                is_virtual: false,
+                is_primary: false,
+                is_selected: false,
+            },
+            CompanionDisplayItem {
+                id: "phys-1".into(),
+                name: "Monitor 1".into(),
+                width: 1920,
+                height: 1080,
+                refresh_rate: 60,
+                is_virtual: false,
+                is_primary: true,
+                is_selected: false,
+            },
+        ];
+        assert_eq!(pick_companion_display_id(&items, None).as_deref(), Some("phys-1"));
+        assert_eq!(
+            pick_companion_display_id(&items, Some("phys-2")).as_deref(),
+            Some("phys-2")
+        );
+        // A stale preferred ID not in the inventory falls back to the picker.
+        assert_eq!(
+            pick_companion_display_id(&items, Some("gone")).as_deref(),
+            Some("phys-1")
+        );
+        assert_eq!(pick_companion_display_id(&[], Some("phys-2")).as_deref(), Some("phys-2"));
     }
 }

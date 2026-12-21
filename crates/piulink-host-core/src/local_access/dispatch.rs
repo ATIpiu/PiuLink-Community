@@ -14,6 +14,35 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
+fn start_stream_service() -> anyhow::Result<()> {
+    crate::service_control::start_service(crate::service_control::RUST_STREAM_SERVICE_NAME).map(|_| ())
+}
+
+fn stop_stream_service() -> anyhow::Result<()> {
+    crate::service_control::stop_service(crate::service_control::RUST_STREAM_SERVICE_NAME).map(|_| ())
+}
+
+fn restart_stream_service() -> anyhow::Result<()> {
+    use crate::service_control::{
+        query_service_status, start_service, stop_service, ServiceRunState,
+        RUST_STREAM_SERVICE_NAME,
+    };
+    use std::time::{Duration, Instant};
+
+    stop_service(RUST_STREAM_SERVICE_NAME)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match query_service_status(RUST_STREAM_SERVICE_NAME).state {
+            ServiceRunState::Stopped | ServiceRunState::NotInstalled => break,
+            _ if Instant::now() >= deadline => {
+                anyhow::bail!("Timed out waiting for the streaming service to stop.");
+            }
+            _ => std::thread::sleep(Duration::from_millis(150)),
+        }
+    }
+    start_service(RUST_STREAM_SERVICE_NAME).map(|_| ())
+}
+
 impl HostRuntimeState {
     pub fn handle_request(&mut self, req: WireRequest) -> WireReply {
         if req.version != 1 {
@@ -213,7 +242,7 @@ impl HostRuntimeState {
                     "silentStart" => self.preferences.silent_start = value,
                     "recoverWindows" => self.preferences.recover_windows = value,
                     "sessionGuardian" => self.preferences.session_guardian = value,
-                    "autoUnlockAgent" => self.preferences.auto_unlock_agent = value,
+                    "autoUnlockEnabled" => self.preferences.auto_unlock_enabled = value,
                     "exclusiveDisplay" => {
                         self.preferences.exclusive_display = value;
                     }
@@ -388,13 +417,7 @@ impl HostRuntimeState {
             }
             "fileTransferConfig" => match self.file_transfer.load_or_create() {
                 Ok(cfg) => {
-                    let staged = match self.file_transfer.list_staged_files() {
-            Ok(files) => files,
-            Err(err) => {
-                eprintln!("[piulink-host] failed to list staged files: {err:#}");
-                Vec::new()
-            }
-        };
+                    let staged = self.file_transfer.list_staged_files().unwrap_or_default();
                     let mut reply = WireReply::ok(self.snapshot_state(false, false, None, false));
                     reply.file_transfer = Some(RedactedFileTransferConfig::from(&cfg));
                     reply.staged_files = Some(staged);
@@ -533,6 +556,18 @@ impl HostRuntimeState {
                             "Host status refreshed.",
                         )
                     }
+                    "start" => match start_stream_service() {
+                        Ok(()) => WireReply::ok(self.snapshot_state(false, false, None, false)),
+                        Err(err) => WireReply::err(err.to_string()),
+                    },
+                    "stop" => match stop_stream_service() {
+                        Ok(()) => WireReply::ok(self.snapshot_state(false, false, None, false)),
+                        Err(err) => WireReply::err(err.to_string()),
+                    },
+                    "restart" | "restartEngine" => match restart_stream_service() {
+                        Ok(()) => WireReply::ok(self.snapshot_state(false, false, None, false)),
+                        Err(err) => WireReply::err(err.to_string()),
+                    },
                     "repairDesktop" => match self.recovery.repair_desktop() {
                         Ok(report) if report.succeeded => WireReply::ok_with_message(
                             self.snapshot_state(false, false, None, false),
@@ -677,11 +712,73 @@ impl HostRuntimeState {
                     }
                     "wingetVdd" => {
                         if self.allow_shell_launch {
-                            if let Err(err) = crate::virtual_devices::install_vdd_from_winget() {
+                            let has_display_package = self.virtual_devices.has_display_package();
+                            let mut direct_err: Option<String> = None;
+                            if has_display_package {
+                                if let Err(err) = self
+                                    .virtual_devices
+                                    .dispatch_flag_with_os("--msi-install-display", true)
+                                {
+                                    direct_err = Some(err.to_string());
+                                }
                                 self.cached_vdev = self.virtual_devices.probe();
-                                return WireReply::err(format!(
-                                    "WinGet virtual display install failed: {err}"
-                                ));
+                            }
+                            if !self.cached_vdev.vdd_installed {
+                                if has_display_package {
+                                    let elevated = match std::env::current_exe() {
+                                        Ok(exe) => crate::virtual_devices::run_elevated_executable(
+                                            &exe,
+                                            "--msi-install-display",
+                                            exe.parent(),
+                                            true,
+                                        ),
+                                        Err(err) => Err(anyhow::anyhow!(
+                                            "resolve current executable failed: {err}"
+                                        )),
+                                    };
+                                    self.cached_vdev = self.virtual_devices.probe();
+                                    match elevated {
+                                        Ok(0) => {}
+                                        Ok(code) => {
+                                            let detail = direct_err
+                                                .map(|first| {
+                                                    format!(" (direct attempt: {first})")
+                                                })
+                                                .unwrap_or_default();
+                                            return WireReply::err(format!(
+                                                "Virtual display driver installation failed with elevation exit {code}{detail}."
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            let detail = direct_err
+                                                .map(|first| {
+                                                    format!(" (direct attempt: {first})")
+                                                })
+                                                .unwrap_or_default();
+                                            return WireReply::err(format!(
+                                                "Virtual display driver installation failed: {err}{detail}"
+                                            ));
+                                        }
+                                    }
+                                    if !self.cached_vdev.vdd_installed {
+                                        let detail = direct_err
+                                            .map(|first| {
+                                                format!(" (direct attempt: {first})")
+                                            })
+                                            .unwrap_or_default();
+                                        return WireReply::err(format!(
+                                            "Virtual display driver installation did not register a compatible device (live status: {}){detail}.",
+                                            self.cached_vdev.vdd_status
+                                        ));
+                                    }
+                                } else if let Err(err) =
+                                    crate::virtual_devices::install_vdd_from_winget()
+                                {
+                                    self.cached_vdev = self.virtual_devices.probe();
+                                    return WireReply::err(format!(
+                                        "WinGet virtual display install failed: {err}"
+                                    ));
+                                }
                             }
                             self.cached_vdev = self.virtual_devices.probe();
                             WireReply::ok_with_message(
@@ -696,7 +793,7 @@ impl HostRuntimeState {
                             WireReply::ok_with_message(
                                 self.snapshot_state(false, false, None, false),
                                 format!(
-                                    "winget install VirtualDrivers.Virtual-Display-Driver (live status: {})",
+                                    "winget install MikeTheTech.VirtualDisplayDriver (live status: {})",
                                     self.cached_vdev.vdd_status
                                 ),
                             )
@@ -860,12 +957,7 @@ impl HostRuntimeState {
                                             let (sent, _errs) =
                                                 send_file_to_paired_peers(&ft, &root_dir, &path);
                                             if sent == 0 {
-                                                if let Err(err) = ft.stage_file(&path) {
-                                                    eprintln!(
-                                                        "[piulink-host] failed to stage file {}: {err:#}",
-                                                        path.display()
-                                                    );
-                                                }
+                                                let _ = ft.stage_file(&path);
                                             }
                                         }
                                     }

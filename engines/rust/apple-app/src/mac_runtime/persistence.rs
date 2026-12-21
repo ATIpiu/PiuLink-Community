@@ -153,6 +153,59 @@ pub fn write_host_port(profile: &Path, port: Option<u16>) -> Result<(), String> 
     })
 }
 
+pub fn read_host_audio_sink(profile: &Path) -> String {
+    let path = profile.join("host.conf");
+    let Ok(contents) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    for line in contents.lines() {
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("audio_sink") {
+                let sink = v.trim();
+                if !sink.is_empty() && !sink.eq_ignore_ascii_case("default") {
+                    return sink.to_owned();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn write_host_audio_sink(profile: &Path, sink: Option<&str>) -> Result<(), String> {
+    let normalized = sink
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
+    let path = profile.join("host.conf");
+    let mut lines: Vec<String> = if path.exists() {
+        fs::read_to_string(&path)
+            .map_err(|e| format!("read host.conf failed: {e}"))?
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start_matches('\u{feff}').trim();
+                !t.split_once('=')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("audio_sink"))
+            })
+            .map(str::to_owned)
+            .collect()
+    } else {
+        if normalized.is_none() {
+            return Ok(());
+        }
+        Vec::new()
+    };
+    if let Some(val) = normalized {
+        lines.push(format!("audio_sink = {val}"));
+    }
+    fs::create_dir_all(profile).map_err(|e| format!("create profile dir failed: {e}"))?;
+    let tmp = profile.join(format!(".sunshine.{}.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, lines.join("\n") + "\n").map_err(|e| format!("write temp conf failed: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename conf failed: {e}")
+    })
+}
+
 // --- hosts.json Persistence ---
 
 pub fn load_hosts_json(state: &mut AppleAppState) {
@@ -336,7 +389,10 @@ pub(crate) fn deduplicate_loaded_devices(devices: Vec<DeviceEntry>) -> Vec<Devic
             } else {
                 dev.remark.clone()
             };
-            let merged_invite = existing.invite_link.clone().or(dev.invite_link.clone());
+            let merged_invite = dev
+                .invite_link
+                .clone()
+                .or_else(|| existing.invite_link.clone());
             let merged_mac = existing.mac_address.clone().or(dev.mac_address.clone());
             let mut merged_routes = existing.routes.clone();
             for r in &dev.routes {
@@ -449,12 +505,14 @@ pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
                 "enableHdr": stream.hdr,
                 "desktopMouseMode": stream.desktop_mouse,
                 "gatherWindows": stream.gather_windows,
-                "autoBitrate": stream.bitrate_mode != "manual",
+                "autoBitrate": stream.bitrate_mode != "manual" && stream.bitrate_mode != "fixed",
                 "contentAdaptive": stream.content_adaptive,
-                "showPerformanceOverlay": false,
+                "showPerformanceOverlay": stream.show_perf_overlay,
+                "showVirtualGamepad": stream.show_virtual_gamepad,
                 "enableVsync": stream.vsync,
                 "framePacing": stream.frame_pacing,
                 "audioConfiguration": stream.audio_mode,
+                "audioSink": stream.audio_sink,
                 "multiController": stream.multiple_gamepads,
                 "playAudioOnHost": stream.audio_on_host,
                 "muteOnFocusLoss": stream.mute_on_blur,
@@ -466,10 +524,17 @@ pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
                 "gamepadDeadzonePercent": stream.gamepad_deadzone_percent,
                 "displayScalePercent": stream.display_scale_percent,
                 "shareClipboard": stream.share_clipboard,
+                "clipboardPrivacyFilter": stream.clipboard_privacy_filter,
+                "virtualFileDrag": stream.virtual_file_drag,
+                "privacyScreen": stream.privacy_screen,
+                "portraitSuperScreen": stream.portrait_super_screen,
+                "smartDisplay": stream.smart_display,
                 "autoBitratePreference": stream.bitrate_mode,
                 "holdQualityOnLoss": stream.hold_quality_on_loss,
                 "hostGamepad": stream.host_gamepad,
                 "hostMicrophone": stream.host_microphone,
+                "autoMicrophoneOnDemand": stream.auto_microphone_on_demand,
+                "customRendezvousServers": stream.custom_rendezvous_servers,
                 "macSharedRustReceiver": stream.shared_rust,
             }),
         );
@@ -561,6 +626,8 @@ fn apply_stream_settings_json(stream: &mut StreamSettingsState, ss: &Map<String,
         if !v.is_empty() {
             stream.capture_system_keys = v.to_owned();
         }
+    } else if let Some(v) = ss.get("captureSystemKeys").and_then(Value::as_bool) {
+        stream.capture_system_keys = if v { "fullscreen".into() } else { "never".into() };
     }
     if let Some(v) = ss.get("colorRange").and_then(Value::as_str) {
         if !v.is_empty() {
@@ -593,6 +660,42 @@ fn apply_stream_settings_json(stream: &mut StreamSettingsState, ss: &Map<String,
         if !v.is_empty() {
             stream.host_microphone = v.to_owned();
         }
+    }
+    if let Some(v) = ss.get("autoMicrophoneOnDemand").and_then(Value::as_bool) {
+        stream.auto_microphone_on_demand = v;
+    }
+    if let Some(v) = ss.get("clipboardPrivacyFilter").and_then(Value::as_bool) {
+        stream.clipboard_privacy_filter = v;
+    }
+    if let Some(v) = ss.get("virtualFileDrag").and_then(Value::as_bool) {
+        stream.virtual_file_drag = v;
+    }
+    if let Some(v) = ss.get("privacyScreen").and_then(Value::as_bool) {
+        stream.privacy_screen = v;
+    }
+    if let Some(v) = ss.get("showPerformanceOverlay").or_else(|| ss.get("showPerfOverlay")).and_then(Value::as_bool) {
+        stream.show_perf_overlay = v;
+    }
+    if let Some(v) = ss.get("showVirtualGamepad").and_then(Value::as_bool) {
+        stream.show_virtual_gamepad = v;
+    }
+    if let Some(v) = ss.get("audioSink").and_then(Value::as_str) {
+        if !v.is_empty() {
+            stream.audio_sink = v.to_owned();
+        }
+    }
+    if let Some(v) = ss.get("portraitSuperScreen").and_then(Value::as_bool) {
+        stream.portrait_super_screen = v;
+    }
+    if let Some(v) = ss.get("smartDisplay").and_then(Value::as_bool) {
+        stream.smart_display = v;
+    }
+    if let Some(arr) = ss.get("customRendezvousServers").and_then(Value::as_array) {
+        stream.custom_rendezvous_servers = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
     }
     if let Some(v) = ss.get("macSharedRustReceiver").and_then(Value::as_bool) {
         stream.shared_rust = v;
@@ -655,5 +758,19 @@ mod tests {
         let second = deduplicate_loaded_devices(first.clone());
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].routes.len(), 2);
+    }
+
+    #[test]
+    fn deduplicate_loaded_devices_prefers_newly_added_invite_link() {
+        let mut old = sample_device("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "Workstation", "192.168.1.10", true);
+        old.invite_link = Some("https://47.93.41.226:8443/piulink/join#expired".into());
+        let mut newer = sample_device("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "Workstation", "192.168.1.10", false);
+        newer.invite_link = Some("https://47.93.41.226:8443/piulink/join#fresh".into());
+        let merged = deduplicate_loaded_devices(vec![old, newer]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0].invite_link.as_deref(),
+            Some("https://47.93.41.226:8443/piulink/join#fresh")
+        );
     }
 }

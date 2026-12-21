@@ -2,6 +2,7 @@
 #import "PLAndroidTheme.h"
 
 static NSString *const kPLRightDockPrefKey = @"piulink.rightDock.items";
+static NSString *const kPLRightDockVisibleKey = @"PiuLink.RightDockVisible";
 static const NSInteger kPLRightDockMaxItems = 12;
 
 static BOOL PLRightDockIsChinese(void) {
@@ -35,6 +36,8 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
             @"game_look": @[@"3D", @"3D视角"],
             @"virtual_wasd": @[@"WASD", @"WASD"],
             @"edit_wasd": @[@"Edit", @"编辑"],
+            @"file_transfer": @[@"Files", @"传文件"],
+            @"gestures": @[@"Help", @"手势"],
             @"menu": @[@"Menu", @"菜单"],
         };
     });
@@ -156,6 +159,16 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
 
 @implementation PLRightDockConfig
 
++ (BOOL)isRightDockVisible {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    return [defaults objectForKey:kPLRightDockVisibleKey] == nil ||
+        [defaults boolForKey:kPLRightDockVisibleKey];
+}
+
++ (void)setRightDockVisible:(BOOL)visible {
+    [NSUserDefaults.standardUserDefaults setBool:visible forKey:kPLRightDockVisibleKey];
+}
+
 + (NSArray<PLRightDockItem *> *)defaultItems {
     return @[[PLRightDockItem functionItem:@"keyboard"]];
 }
@@ -205,6 +218,8 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
             @{@"id": @"game_look", @"icon": @"scope", @"zh": @"游戏视角", @"en": @"Game Look", @"subZh": @"拖动旋转3D视角", @"subEn": @"Drag to turn 3D camera"},
             @{@"id": @"virtual_wasd", @"icon": @"dpad", @"zh": @"虚拟WASD", @"en": @"Virtual WASD", @"subZh": @"开关虚拟方向盘", @"subEn": @"Toggle virtual WASD pad"},
             @{@"id": @"edit_wasd", @"icon": @"slider.horizontal.3", @"zh": @"编辑WASD", @"en": @"Edit WASD", @"subZh": @"调整位置大小与透明度", @"subEn": @"Drag position, size & opacity"},
+            @{@"id": @"file_transfer", @"icon": @"folder.fill", @"zh": @"文件传输", @"en": @"File Transfer", @"subZh": @"上传或下载电脑文件", @"subEn": @"Upload & download files"},
+            @{@"id": @"gestures", @"icon": @"hand.tap", @"zh": @"手势说明", @"en": @"Touch Gestures", @"subZh": @"查看触控与滚轮手势", @"subEn": @"View touch gesture guide"},
             @{@"id": @"menu", @"icon": @"line.3.horizontal", @"zh": @"串流菜单", @"en": @"Stream menu", @"subZh": @"打开左侧菜单", @"subEn": @"Open menu"},
         ];
     });
@@ -217,7 +232,8 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
         @"arrow.left.arrow.right", @"arrow.uturn.backward", @"xmark", @"list.bullet", @"waveform.path.ecg",
         @"scope", @"dpad", @"slider.horizontal.3", @"gamecontroller.fill",
         @"mic.fill", @"cursorarrow", @"line.3.horizontal", @"pip.enter", @"bolt.fill",
-        @"doc.on.doc", @"doc.on.clipboard", @"square.and.arrow.down", @"magnifyingglass", @"lock.fill"
+        @"doc.on.doc", @"doc.on.clipboard", @"square.and.arrow.down", @"magnifyingglass", @"lock.fill",
+        @"folder.fill", @"hand.tap"
     ];
 }
 
@@ -255,6 +271,15 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
         @{@"label": @"Space", @"vk": @(0x20)},
         @{@"label": @"Backspace", @"vk": @(0x08)},
         @{@"label": @"Delete", @"vk": @(0x2E)},
+        @{@"label": @"Insert", @"vk": @(0x2D)},
+        @{@"label": @"Home", @"vk": @(0x24)},
+        @{@"label": @"End", @"vk": @(0x23)},
+        @{@"label": @"PgUp", @"vk": @(0x21)},
+        @{@"label": @"PgDn", @"vk": @(0x22)},
+        @{@"label": @"Up", @"vk": @(0x26)},
+        @{@"label": @"Down", @"vk": @(0x28)},
+        @{@"label": @"Left", @"vk": @(0x25)},
+        @{@"label": @"Right", @"vk": @(0x27)},
         @{@"label": @"PrtSc", @"vk": @(0x2C)},
         @{@"label": @"F1", @"vk": @(0x70)}, @{@"label": @"F2", @"vk": @(0x71)},
         @{@"label": @"F3", @"vk": @(0x72)}, @{@"label": @"F4", @"vk": @(0x73)},
@@ -483,7 +508,7 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
         case 1: return self.draft.type == PLRightDockItemTypeFunction
             ? (NSInteger)[PLRightDockConfig availableFunctions].count
             : (NSInteger)[PLRightDockConfig shortcutPresets].count;
-        case 2: return self.draft.type == PLRightDockItemTypeShortcut ? 5 : 1;
+        case 2: return self.draft.type == PLRightDockItemTypeShortcut ? 6 : 1;
         default: return (NSInteger)[PLRightDockConfig availableIcons].count;
     }
 }
@@ -524,9 +549,13 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
             cell.textLabel.text = names[(NSUInteger)indexPath.row];
             cell.accessoryType = (self.draft.modifiers & masks[indexPath.row])
                 ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
-        } else {
+        } else if (indexPath.row == 4) {
             cell.textLabel.text = PLDockText(@"Target Key", @"目标按键");
             cell.detailTextLabel.text = [PLRightDockConfig formatChordWithKeyCode:self.draft.keyCode modifiers:0];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else {
+            cell.textLabel.text = PLDockText(@"Custom Label", @"自定义名称");
+            cell.detailTextLabel.text = self.draft.label.length > 0 ? self.draft.label : PLDockText(@"Auto", @"自动");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
     } else if (indexPath.section == 2) {
@@ -571,7 +600,7 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
             NSInteger masks[4] = {2, 4, 1, 8};
             self.draft.modifiers ^= masks[indexPath.row];
             [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
-        } else {
+        } else if (indexPath.row == 4) {
             UIAlertController *sheet = [UIAlertController alertControllerWithTitle:PLDockText(@"Target Key", @"选择按键")
                                                                            message:nil
                                                                     preferredStyle:UIAlertControllerStyleActionSheet];
@@ -587,6 +616,19 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
             sheet.popoverPresentationController.sourceView = tableView;
             sheet.popoverPresentationController.sourceRect = [tableView rectForRowAtIndexPath:indexPath];
             [self presentViewController:sheet animated:YES completion:nil];
+        } else {
+            UIAlertController *prompt = [UIAlertController alertControllerWithTitle:PLDockText(@"Custom Label", @"自定义名称")
+                                                                            message:nil
+                                                                     preferredStyle:UIAlertControllerStyleAlert];
+            [prompt addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+                tf.text = self.draft.label;
+            }];
+            [prompt addAction:[UIAlertAction actionWithTitle:PLDockText(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
+            [prompt addAction:[UIAlertAction actionWithTitle:PLDockText(@"OK", @"确定") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                self.draft.label = prompt.textFields.firstObject.text ?: @"";
+                [tableView reloadData];
+            }]];
+            [self presentViewController:prompt animated:YES completion:nil];
         }
     } else if (indexPath.section == 2) {
         UIAlertController *prompt = [UIAlertController alertControllerWithTitle:PLDockText(@"Custom Label", @"自定义名称")
@@ -611,6 +653,7 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
 
 @interface PLRightDockEditorViewController ()
 @property (nonatomic, strong) NSMutableArray<PLRightDockItem *> *working;
+@property (nonatomic, assign) BOOL dockVisibleDraft;
 @end
 
 @implementation PLRightDockEditorViewController
@@ -621,6 +664,7 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
     self.view.tintColor = PLClientAccent();
     self.tableView.backgroundColor = PLClientCanvas();
     self.tableView.separatorColor = PLClientBorder();
+    self.dockVisibleDraft = [PLRightDockConfig isRightDockVisible];
     self.working = [NSMutableArray array];
     for (PLRightDockItem *it in [PLRightDockConfig loadItems]) {
         [self.working addObject:[it copyItem]];
@@ -639,31 +683,57 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
 }
 
 - (void)saveTapped {
+    [PLRightDockConfig setRightDockVisible:self.dockVisibleDraft];
     [PLRightDockConfig saveItems:self.working];
     if (self.onSaved) self.onSaved();
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
+- (void)dockVisibleSwitchChanged:(UISwitch *)sender {
+    self.dockVisibleDraft = sender.isOn;
+}
+
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 2;
+    return 3;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? (NSInteger)self.working.count : 3;
+    if (section == 0) return 1;
+    if (section == 1) return (NSInteger)self.working.count;
+    return 3;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"dockToggleCell"];
+        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"dockToggleCell"];
+        cell.backgroundColor = PLClientSurface();
+        cell.textLabel.textColor = PLClientInk();
+        cell.textLabel.numberOfLines = 0;
+        cell.textLabel.text = PLDockText(@"Show right-side buttons (incl. keyboard)", @"显示右侧悬浮按钮（含屏幕键盘）");
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        UISwitch *sw = [UISwitch new];
+        sw.onTintColor = PLClientAccent();
+        sw.on = self.dockVisibleDraft;
+        sw.accessibilityIdentifier = @"piulink.right-dock.visible-switch";
+        [sw addTarget:self action:@selector(dockVisibleSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = sw;
+        cell.editingAccessoryView = sw;
+        return cell;
+    }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"dockCell"];
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"dockCell"];
     cell.backgroundColor = PLClientSurface();
-    cell.textLabel.textColor = indexPath.section == 1 && indexPath.row < 2 ? PLClientAccent() : PLClientInk();
+    cell.textLabel.textColor = indexPath.section == 2 && indexPath.row < 2 ? PLClientAccent() : PLClientInk();
     cell.detailTextLabel.textColor = PLClientMuted();
     cell.imageView.tintColor = PLClientAccent();
     cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.accessoryView = nil;
+    cell.editingAccessoryView = nil;
     cell.detailTextLabel.text = nil;
     cell.imageView.image = nil;
 
-    if (indexPath.section == 0) {
+    if (indexPath.section == 1) {
         PLRightDockItem *item = self.working[(NSUInteger)indexPath.row];
         cell.textLabel.text = [item displayLabel];
         cell.detailTextLabel.text = [item subtitle];
@@ -680,22 +750,29 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
 }
 
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
-    return indexPath.section == 0 && self.working.count > 1;
+    return indexPath.section == 1 && self.working.count > 1;
 }
 
 - (BOOL)tableView:(UITableView *)tableView canMoveRowAtIndexPath:(NSIndexPath *)indexPath {
-    return indexPath.section == 0;
+    return indexPath.section == 1;
+}
+
+- (NSIndexPath *)tableView:(UITableView *)tableView targetIndexPathForMoveFromRowAtIndexPath:(NSIndexPath *)sourceIndexPath toProposedIndexPath:(NSIndexPath *)proposedDestinationIndexPath {
+    if (proposedDestinationIndexPath.section != 1) {
+        return [NSIndexPath indexPathForRow:(proposedDestinationIndexPath.section < 1 ? 0 : MAX(0, (NSInteger)self.working.count - 1)) inSection:1];
+    }
+    return proposedDestinationIndexPath;
 }
 
 - (void)tableView:(UITableView *)tableView moveRowAtIndexPath:(NSIndexPath *)src toIndexPath:(NSIndexPath *)dst {
-    if (src.section != 0 || dst.section != 0) return;
+    if (src.section != 1 || dst.section != 1) return;
     PLRightDockItem *item = self.working[(NSUInteger)src.row];
     [self.working removeObjectAtIndex:(NSUInteger)src.row];
     [self.working insertObject:item atIndex:(NSUInteger)dst.row];
 }
 
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (style == UITableViewCellEditingStyleDelete && indexPath.section == 0 && self.working.count > 1) {
+    if (style == UITableViewCellEditingStyleDelete && indexPath.section == 1 && self.working.count > 1) {
         [self.working removeObjectAtIndex:(NSUInteger)indexPath.row];
         [tableView reloadData];
     }
@@ -704,6 +781,9 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 0) {
+        self.dockVisibleDraft = !self.dockVisibleDraft;
+        [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+    } else if (indexPath.section == 1) {
         NSUInteger idx = (NSUInteger)indexPath.row;
         PLRightDockItemEditorController *editor = [[PLRightDockItemEditorController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         editor.draft = [self.working[idx] copyItem];
@@ -729,6 +809,7 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
         };
         [self.navigationController pushViewController:editor animated:YES];
     } else if (indexPath.row == 2) {
+        self.dockVisibleDraft = YES;
         self.working = [NSMutableArray arrayWithArray:[PLRightDockConfig defaultItems]];
         [tableView reloadData];
     }

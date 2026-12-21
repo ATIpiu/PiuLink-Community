@@ -1,5 +1,5 @@
 use super::{AppleAppController, DispatchResult};
-use crate::state::{default_rendezvous_servers, HistoryItem, PromptState};
+use crate::state::{default_rendezvous_servers, DisplayOption, HistoryItem, PromptState};
 use serde_json::Value;
 
 impl AppleAppController {
@@ -245,9 +245,9 @@ impl AppleAppController {
                 self.state.status = "已完成局域网扫描。".into();
                 DispatchResult::ok(action, "已完成局域网扫描。")
             }
-            "refresh-apps" | "refresh-displays" => {
+            "refresh-apps" => {
                 #[cfg(target_os = "macos")]
-                if action == "refresh-apps" {
+                {
                     let selected = self.selected_device_mut().cloned();
                     if let (Some(ref rt), Some(dev)) = (self.mac_rt.as_ref(), selected) {
                         if let Ok(apps) = rt.refresh_apps(&dev) {
@@ -257,8 +257,58 @@ impl AppleAppController {
                         }
                     }
                 }
-                self.state.status = format!("已完成 {action}。");
-                DispatchResult::ok(action, format!("已完成 {action}。"))
+                self.state.status = "已刷新应用列表。".into();
+                DispatchResult::ok(action, "已刷新应用列表。")
+            }
+            "refresh-displays" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let Some(dev) = self.selected_device().cloned() else {
+                        return Some(DispatchResult::err(action, "请先选择要查询的主机。"));
+                    };
+                    match rt.refresh_companion_displays(&dev) {
+                        Ok(items) => {
+                            let selected_id = self.state.selected_display_id.clone();
+                            self.state.displays = items
+                                .into_iter()
+                                .map(|d| {
+                                    let is_sel = selected_id
+                                        .as_deref()
+                                        .is_some_and(|sid| sid == d.id)
+                                        || (selected_id.is_none() && d.is_selected);
+                                    let mut label = if d.name.is_empty() {
+                                        d.id.clone()
+                                    } else {
+                                        d.name.clone()
+                                    };
+                                    if d.width > 0 && d.height > 0 {
+                                        if d.refresh_rate > 0 {
+                                            label = format!("{label} · {}×{}@{}Hz", d.width, d.height, d.refresh_rate);
+                                        } else {
+                                            label = format!("{label} · {}×{}", d.width, d.height);
+                                        }
+                                    }
+                                    DisplayOption {
+                                        id: d.id,
+                                        label,
+                                        selected: is_sel,
+                                    }
+                                })
+                                .collect();
+                            let count = self.state.displays.len();
+                            let msg = format!("已刷新显示器列表（共 {count} 个）。");
+                            self.state.status = msg.clone();
+                            return Some(DispatchResult::ok(action, msg));
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            self.state.status = err.clone();
+                            return Some(DispatchResult::err(action, err));
+                        }
+                    }
+                }
+                self.state.status = "已完成显示器列表刷新。".into();
+                DispatchResult::ok(action, "已完成显示器列表刷新。")
             }
             "select-display" => {
                 let selected_id = payload
@@ -422,6 +472,31 @@ impl AppleAppController {
                     if let Some(v) = read_bool("virtualFileDrag") {
                         self.state.stream.virtual_file_drag = v;
                     }
+                    if let Some(v) = read_bool("privacyScreen") {
+                        self.state.stream.privacy_screen = v;
+                    }
+                    if let Some(v) = read_bool("showPerfOverlay").or_else(|| read_bool("showPerformanceOverlay")) {
+                        self.state.stream.show_perf_overlay = v;
+                    }
+                    if let Some(v) = read_bool("showVirtualGamepad") {
+                        self.state.stream.show_virtual_gamepad = v;
+                    }
+                    if let Some(v) = read_str("audioSink") {
+                        self.state.stream.audio_sink = v;
+                    }
+                    if let Some(v) = read_bool("portraitSuperScreen") {
+                        self.state.stream.portrait_super_screen = v;
+                    }
+                    if let Some(v) = read_bool("smartDisplay") {
+                        self.state.stream.smart_display = v;
+                    }
+                    if let Some(arr) = draft.get("customRendezvousServers").and_then(Value::as_array) {
+                        self.state.stream.custom_rendezvous_servers = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect();
+                    }
                     if let Some(v) = read_bool("sharedRust") {
                         self.state.stream.shared_rust = v;
                     }
@@ -432,6 +507,53 @@ impl AppleAppController {
                 }
                 self.state.status = "设置已保存。".into();
                 DispatchResult::ok(action, "设置已保存。")
+            }
+            "apply-live-reconfigure" => {
+                if payload.get("draft").is_some() {
+                    let _ = self.try_dispatch_mac_session("save-settings", payload);
+                }
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    crate::mac_runtime::save_hosts_json(&self.state.devices, &self.state.stream);
+                }
+                if self.state.live_stream.active {
+                    let Some(dev_clone) = self.selected_device().cloned() else {
+                        return Some(DispatchResult::err(action, "未选中活跃串流主机。"));
+                    };
+                    #[cfg(target_os = "macos")]
+                    if let Some(ref mut rt) = self.mac_rt {
+                        let app_name = rt
+                            .active_stream_app()
+                            .unwrap_or_else(|| "Desktop".into());
+                        let permit = rt
+                            .authorize_stream_host(&dev_clone, None, false)
+                            .ok()
+                            .and_then(|a| {
+                                (a.status == "Authorized")
+                                    .then_some(a.launch_permit)
+                                    .flatten()
+                            });
+                        if let Err(err) = rt.launch_stream(
+                            &dev_clone,
+                            &app_name,
+                            &self.state.stream,
+                            &self.state.rendezvous_servers,
+                            permit.as_deref(),
+                        ) {
+                            self.state.form_error = Some(err.clone());
+                            self.state.status = err.clone();
+                            return Some(DispatchResult::err(action, err));
+                        }
+                    }
+                    let msg = "已应用新设置并重新连接串流。".to_owned();
+                    self.state.status = msg.clone();
+                    self.state.toast = Some(msg.clone());
+                    return Some(DispatchResult::ok(action, msg));
+                }
+                let msg = "设置已保存，将在下次串流生效。".to_owned();
+                self.state.status = msg.clone();
+                self.state.toast = Some(msg.clone());
+                DispatchResult::ok(action, msg)
             }
             "saveRendezvousServers" | "save-rendezvous-servers" => {
                 self.handle_save_rendezvous_servers(action, payload)
@@ -549,7 +671,7 @@ impl AppleAppController {
                 res.ssh_url = Some(url);
                 res
             }
-            "transfer" | "transfer-folder" | "host-send-files" => {
+            "transfer" | "transfer-folder" | "host-send-files" | "send-file" => {
                 self.state.menu = None;
                 let _path = payload.get("path").and_then(Value::as_str).unwrap_or("");
                 let _is_dir = action == "transfer-folder"
@@ -772,21 +894,167 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已清空日志。")
             }
 
+            "transfer-roots" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let Some(dev) = self.device_by_id_or_selected(payload).cloned() else {
+                        return Some(DispatchResult::err(action, "请先选择目标主机。"));
+                    };
+                    match rt.transfer_roots(&dev) {
+                        Ok(val) => {
+                            let roots = val
+                                .get("roots")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .or_else(|| val.as_array().cloned())
+                                .unwrap_or_default();
+                            self.state.transfer_roots = roots;
+                            return Some(DispatchResult::ok(action, "已获取远程文件根目录。"));
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return Some(DispatchResult::err(action, err));
+                        }
+                    }
+                }
+                DispatchResult::ok(action, "已获取远程文件根目录。")
+            }
+            "transfer-list" => {
+                let path = payload
+                    .get("path")
+                    .or_else(|| payload.get("val"))
+                    .or_else(|| payload.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let Some(dev) = self.device_by_id_or_selected(payload).cloned() else {
+                        return Some(DispatchResult::err(action, "请先选择目标主机。"));
+                    };
+                    match rt.transfer_list(&dev, path) {
+                        Ok(val) => {
+                            let entries = val
+                                .get("entries")
+                                .or_else(|| val.get("items"))
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .or_else(|| val.as_array().cloned())
+                                .unwrap_or_default();
+                            self.state.transfer_path = val
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .unwrap_or(path)
+                                .to_owned();
+                            self.state.transfer_entries = entries;
+                            return Some(DispatchResult::ok(action, "已获取远程目录列表。"));
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return Some(DispatchResult::err(action, err));
+                        }
+                    }
+                }
+                self.state.transfer_path = path.to_owned();
+                DispatchResult::ok(action, "已获取远程目录列表。")
+            }
+            "transfer-download" => {
+                let remote_path = payload
+                    .get("remotePath")
+                    .or_else(|| payload.get("path"))
+                    .or_else(|| payload.get("val"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if remote_path.is_empty() {
+                    return Some(DispatchResult::err(action, "缺少远程文件路径。"));
+                }
+                let local_dest = payload.get("localDest").and_then(Value::as_str);
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let Some(dev) = self.device_by_id_or_selected(payload).cloned() else {
+                        return Some(DispatchResult::err(action, "请先选择目标主机。"));
+                    };
+                    match rt.transfer_download(&dev, remote_path, local_dest) {
+                        Ok(saved_path) => {
+                            let msg = format!("已下载到：{}", saved_path.display());
+                            self.state.status = msg.clone();
+                            self.state.toast = Some(msg.clone());
+                            let mut res = DispatchResult::ok(action, msg);
+                            if let Some(parent) = saved_path.parent() {
+                                res.external_url = Some(format!("file://{}", parent.display()));
+                            }
+                            return Some(res);
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return Some(DispatchResult::err(action, err));
+                        }
+                    }
+                }
+                DispatchResult::ok(action, "已下载远程文件。")
+            }
+            "transfer-upload" => {
+                let local_path = payload
+                    .get("localPath")
+                    .or_else(|| payload.get("path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if local_path.is_empty() {
+                    return Some(DispatchResult::err(action, "缺少本地文件路径。"));
+                }
+                let remote_dir = payload
+                    .get("remoteDir")
+                    .or_else(|| payload.get("dir"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&self.state.transfer_path)
+                    .to_owned();
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let Some(dev) = self.device_by_id_or_selected(payload).cloned() else {
+                        return Some(DispatchResult::err(action, "请先选择目标主机。"));
+                    };
+                    match rt.transfer_upload(&dev, local_path, &remote_dir) {
+                        Ok(_) => {
+                            let msg = "文件已上传到远程主机。".to_owned();
+                            self.state.status = msg.clone();
+                            self.state.toast = Some(msg.clone());
+                            return Some(DispatchResult::ok(action, msg));
+                        }
+                        Err(err) => {
+                            self.state.form_error = Some(err.clone());
+                            return Some(DispatchResult::err(action, err));
+                        }
+                    }
+                }
+                DispatchResult::ok(action, "已上传文件到远程主机。")
+            }
             // --- Live Stream Commands (`live-cmd` / `live-command` / `live-apply-mode`) ---
-            "live-apply-mode" => {
+            "live-apply-mode" | "set-mode" | "select-mode" => {
                 let spec = payload.get("mode").and_then(Value::as_str).unwrap_or("");
-                let Some((w, h, fps)) = Self::parse_live_mode(spec) else {
+                let parsed = Self::parse_live_mode(spec).or_else(|| {
+                    let w = payload.get("width").and_then(Value::as_u64)? as u32;
+                    let h = payload.get("height").and_then(Value::as_u64)? as u32;
+                    let fps = payload.get("fps").and_then(Value::as_u64).unwrap_or(60) as u32;
+                    Self::parse_live_mode(&format!("{w}x{h}@{fps}"))
+                });
+                let Some((w, h, fps)) = parsed else {
                     self.state.form_error = Some("画面分辨率或帧率格式无效。".into());
                     return Some(DispatchResult::err(action, "画面分辨率或帧率格式无效。"));
                 };
-                self.state.live_stream.current_width = w;
-                self.state.live_stream.current_height = h;
-                if let Some(f) = fps {
-                    self.state.live_stream.current_fps = f;
+                let res = self.apply_live_mode_change(action, w, h, fps);
+                if res.ok && !res.message.is_empty() {
+                    self.state.toast = Some(res.message.clone());
                 }
-                let msg = format!("已热切换画面 {w}x{h}@{} FPS", self.state.live_stream.current_fps);
-                self.state.toast = Some(msg.clone());
-                DispatchResult::ok(action, msg)
+                res
+            }
+            "toggle-view-only" | "send-shortcut" | "extend-virtual"
+            | "close-virtual-extension" | "refresh-vdd" | "refresh-session-displays" => {
+                let res = self.dispatch_live_or_host_cmd(action, payload);
+                if res.ok && !res.message.is_empty() {
+                    self.state.toast = Some(res.message.clone());
+                }
+                res
             }
             "live-cmd" | "live-command" => {
                 let cmd = payload.get("cmd").and_then(Value::as_str).unwrap_or("");

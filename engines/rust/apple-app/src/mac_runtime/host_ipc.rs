@@ -137,6 +137,10 @@ pub(super) struct HostShared {
     pub(super) last_invite_renew: Instant,
     pub(super) approval_auth_result: Option<Result<super::stream::AccessAuthOutcome, String>>,
     pub(super) stream_last_error: Option<String>,
+    pub(super) live_session_id: Option<String>,
+    pub(super) live_telemetry: Option<crate::state::LiveTelemetry>,
+    pub(super) active_stream_host: Option<String>,
+    pub(super) active_stream_app: Option<String>,
 }
 
 impl Default for HostShared {
@@ -160,6 +164,10 @@ impl Default for HostShared {
             last_invite_renew: Instant::now(),
             approval_auth_result: None,
             stream_last_error: None,
+            live_session_id: None,
+            live_telemetry: None,
+            active_stream_host: None,
+            active_stream_app: None,
         }
     }
 }
@@ -228,10 +236,12 @@ pub(super) fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &st
         g.dirty = true;
         return;
     }
-    if let Some(peer) = line
-        .strip_prefix("Client session active: ")
-        .or_else(|| line.strip_prefix("Client paired: "))
-    {
+    if line.starts_with("Client paired: ") {
+        g.needs_device_refresh = true;
+        g.dirty = true;
+        return;
+    }
+    if let Some(peer) = line.strip_prefix("Client session active: ") {
         g.active_session_peer = Some(peer.trim().to_owned());
         g.needs_device_refresh = true;
         if g.awdl_suppress_enabled && !g.awdl_paused {
@@ -253,7 +263,7 @@ pub(super) fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &st
         g.dirty = true;
         return;
     }
-    if line.starts_with("Client session ended") {
+    if line.starts_with("Client session ended") || line.starts_with("Session guardian released ") {
         g.active_session_peer = None;
         if g.awdl_paused {
             g.awdl_paused = false;
@@ -305,4 +315,27 @@ pub(super) fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &st
         g.logs.remove(0);
     }
     g.logs.push(line.to_owned());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_ended_clears_pending_and_flags_device_refresh() {
+        let shared = Arc::new(Mutex::new(HostShared::default()));
+        {
+            let mut g = shared.lock().unwrap();
+            g.pending_approval = Some(PendingApproval {
+                id: "req-123".into(),
+                device_name: "Test Mac".into(),
+            });
+            g.needs_device_refresh = false;
+        }
+        handle_host_stdout_line(&shared, "Device access approval ended req-123");
+        let g = shared.lock().unwrap();
+        assert!(g.pending_approval.is_none());
+        assert!(g.needs_device_refresh);
+        assert!(g.dirty);
+    }
 }

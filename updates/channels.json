@@ -40,20 +40,20 @@
     "mapSha256": "1629636ab435ffd7a58a3e39deeecfd3a1389dd448c4808cc88da002ee2c0c1e"
   },
   "mac-arm64": {
-    "version": "0.1.48",
-    "tag": "macos-0.1.48",
-    "name": "PiuLink-Mac-0.1.48-osx-arm64-unsigned.zip",
-    "bytes": 8091117,
-    "sha256": "a3fabce155ae37f260b4624be876ed3a1ff48e1920003eb72f24eba776e26ca7",
-    "mapSha256": "0d3439fc97bdb2d12df99dbac99d1766bf6a56ee8e5f69048e1c0e0163cc774d"
+    "version": "0.1.49",
+    "tag": "macos-0.1.49",
+    "name": "PiuLink-Mac-0.1.49-osx-arm64-unsigned.zip",
+    "bytes": 8239471,
+    "sha256": "5e82b3dccf3270210d842a7108101f9b28b3fa53093892b3420f2c0eb1369d44",
+    "mapSha256": "dcb8cfb334c2ea39ff41c3b0b5d0ece0a51a67ca721bbaa504b15d988c99c60b"
   },
   "mac-x64": {
-    "version": "0.1.48",
-    "tag": "macos-0.1.48",
-    "name": "PiuLink-Mac-0.1.48-osx-x64-unsigned.zip",
-    "bytes": 9925376,
-    "sha256": "a773e97215e300abd85118488e12e9d4b323ab9643cc514eea46934c0cdd7349",
-    "mapSha256": "9108f156b2a1295d5c18aa0e1e1e6e0bd847d01857eed3f9eaaeddb03dec9b77"
+    "version": "0.1.49",
+    "tag": "macos-0.1.49",
+    "name": "PiuLink-Mac-0.1.49-osx-x64-unsigned.zip",
+    "bytes": 10088259,
+    "sha256": "747abef08e1453189fbd797a2296c4b36ab0e740b73c7f2beaa44fdab1cb1157",
+    "mapSha256": "9c88ba509bbcb1a87f36486408ba751dce7ad53300b6b6967704e345ce04aee3"
   },
   "mac-universal": {
     "version": "0.1.19",
@@ -64,12 +64,12 @@
     "mapSha256": "11a927cdc1736d9bc96bf2264ce5037d059695f369f8cf45b1202aaf92ae0088"
   },
   "ios-client": {
-    "version": "0.1.27",
-    "tag": "ios-0.1.27",
-    "name": "PiuLink-iOS-0.1.27-arm64-unsigned.ipa",
-    "bytes": 6738512,
-    "sha256": "cf84124423142cd76b0cb35b19229bb00b975ba259317015d1024338360b79b3",
-    "mapSha256": "db01dfe95e83e42627080c8696089b833f25bb2b7414d4253d4cd2c834a9e0c7"
+    "version": "0.1.28",
+    "tag": "ios-0.1.28",
+    "name": "PiuLink-iOS-0.1.28-arm64-unsigned.ipa",
+    "bytes": 6809287,
+    "sha256": "3ce71f35616c8ebbf63ae14a0e29072fe811a119e76d0f3a82ed1828f7015d18",
+    "mapSha256": "5ee9c39aef3c9ec83fac7d287bdb8f1b76db5beb9257deee16a3f3fab3791594"
   },
   "linux-x64": {
     "version": "0.1.19",

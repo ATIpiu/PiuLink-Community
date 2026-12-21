@@ -55,11 +55,7 @@ impl Host {
             if inventory.is_physical(display) {
                 Some(DisplayKind::Physical)
             } else if inventory.contains(display)
-                && self
-                    .virtual_displays
-                    .lock()
-                    .unwrap()
-                    .session_supports_resize(display, &session)
+                && self.virtual_displays.lock().unwrap().contains(display)
             {
                 Some(DisplayKind::Virtual)
             } else {
@@ -71,10 +67,10 @@ impl Host {
         let describe = |inventory: &Inventory, state: SessionDisplay| {
             let kind = desktop_kind(inventory, state.display)?;
             read_desktop(state.display).and_then(|modes| {
-                let mode = modes.describe(hex::encode(displays::output_key(
-                    &self.identity.id,
-                    state.display,
-                )))?;
+                let mode = modes.describe_for_kind(
+                    hex::encode(displays::output_key(&self.identity.id, state.display)),
+                    kind,
+                )?;
                 Some((kind, mode))
             })
         };
@@ -110,11 +106,7 @@ impl Host {
                     .prepared_session_token(certificate, channel, id)
                     .is_some_and(|current| Arc::ptr_eq(&session, &current)))
         };
-        let resizing_desktop = match action {
-            SessionAction::PhysicalMode { .. } => Some(DisplayKind::Physical),
-            SessionAction::VirtualMode { .. } => Some(DisplayKind::Virtual),
-            _ => None,
-        };
+        let mut used_desktop_mode = false;
         let (target, changing_mode, update) = match action {
             SessionAction::List => {
                 let desktop = describe(&inventory, current);
@@ -137,6 +129,177 @@ impl Host {
                     }
                     Err((status, code)) => error(status, code),
                 });
+            }
+            SessionAction::ExtendVirtual => {
+                let (after, virtual_id) = match self.ensure_session_virtual_display(
+                    &inventory,
+                    current.width,
+                    current.height,
+                    current.fps,
+                    &session,
+                ) {
+                    Ok(res) => res,
+                    Err((status, code)) => return Ok(error(status, code)),
+                };
+                let switched = match self
+                    .sessions
+                    .display_session(certificate, channel, id, Some(virtual_id))
+                {
+                    Some(Ok(update)) => match update.wait() {
+                        Ok(updated) => updated,
+                        Err(failure) => return Ok(error(409, failure.code())),
+                    },
+                    Some(Err(failure)) => return Ok(error(409, failure.code())),
+                    None => return Ok(error(403, "session_required")),
+                };
+                if !verify_session()? {
+                    return Ok(error(403, "session_required"));
+                }
+                let desktop = describe(&after, switched);
+                return Ok(render(&after, switched, desktop));
+            }
+            SessionAction::EnterSuperScreen { width, height, fps } => {
+                let req_width = width.unwrap_or(current.width);
+                let req_height = height.unwrap_or(current.height);
+                let req_fps = fps.unwrap_or(current.fps);
+                let (after, virtual_id) = match self.ensure_session_virtual_display(
+                    &inventory,
+                    req_width,
+                    req_height,
+                    req_fps,
+                    &session,
+                ) {
+                    Ok(res) => res,
+                    Err((status, code)) => return Ok(error(status, code)),
+                };
+                let switched = if current.display != virtual_id {
+                    match self
+                        .sessions
+                        .display_session(certificate, channel, id, Some(virtual_id))
+                    {
+                        Some(Ok(update)) => match update.wait() {
+                            Ok(updated) => updated,
+                            Err(failure) => return Ok(error(409, failure.code())),
+                        },
+                        Some(Err(failure)) => return Ok(error(409, failure.code())),
+                        None => return Ok(error(403, "session_required")),
+                    }
+                } else {
+                    current
+                };
+                let desired = SessionDisplay {
+                    display: virtual_id,
+                    width: req_width,
+                    height: req_height,
+                    fps: req_fps,
+                };
+                let final_state = if switched != desired {
+                    let desktop_change = self
+                        .virtual_displays
+                        .lock()
+                        .unwrap()
+                        .supports_resize(virtual_id)
+                        .then(|| {
+                            read_desktop(virtual_id).and_then(|modes| {
+                                modes.select_with_fps(
+                                    req_width,
+                                    req_height,
+                                    Some(req_fps),
+                                    DisplayKind::Virtual,
+                                )
+                            })
+                        })
+                        .flatten();
+                    let applied = if let Some(change) = desktop_change {
+                        match self.sessions.desktop_mode(
+                            certificate,
+                            channel,
+                            id,
+                            change,
+                            req_width,
+                            req_height,
+                            Some(req_fps),
+                        ) {
+                            Some(Ok(update)) => match update.wait() {
+                                Ok(updated) => {
+                                    self.virtual_displays.lock().unwrap().record_size(
+                                        virtual_id,
+                                        req_width,
+                                        req_height,
+                                        Some(req_fps),
+                                    );
+                                    Some(updated)
+                                }
+                                Err(_) => None,
+                            },
+                            Some(Err(_)) => None,
+                            None => return Ok(error(403, "session_required")),
+                        }
+                    } else {
+                        None
+                    };
+                    match applied {
+                        Some(updated) => updated,
+                        None => match self.sessions.stream_mode(certificate, channel, id, desired) {
+                            Some(Ok(update)) => match update.wait() {
+                                Ok(updated) => updated,
+                                Err(_) => switched,
+                            },
+                            Some(Err(_)) => switched,
+                            None => return Ok(error(403, "session_required")),
+                        },
+                    }
+                } else {
+                    switched
+                };
+                if !verify_session()? {
+                    return Ok(error(403, "session_required"));
+                }
+                let desktop = describe(&after, final_state);
+                return Ok(render(&after, final_state, desktop));
+            }
+            SessionAction::CloseVirtualExtension | SessionAction::ExitSuperScreen => {
+                let updated = if !inventory.is_physical(current.display) {
+                    if let Some(physical_id) = inventory.primary_physical_id() {
+                        match self
+                            .sessions
+                            .display_session(certificate, channel, id, Some(physical_id))
+                        {
+                            Some(Ok(update)) => match update.wait() {
+                                Ok(switched) => switched,
+                                Err(failure) => return Ok(error(409, failure.code())),
+                            },
+                            Some(Err(failure)) => return Ok(error(409, failure.code())),
+                            None => return Ok(error(403, "session_required")),
+                        }
+                    } else {
+                        current
+                    }
+                } else {
+                    current
+                };
+                let removable: Vec<u32> = self
+                    .virtual_displays
+                    .lock()
+                    .unwrap()
+                    .session_ids(&session)
+                    .into_iter()
+                    .filter(|&vid| vid != updated.display)
+                    .collect();
+                for vid in removable {
+                    let detached = self.sessions.remove_virtual_if_unused(
+                        &self.virtual_displays,
+                        vid,
+                        Some(&session),
+                    );
+                    drop(detached);
+                }
+                let after = self.capture_inventory().unwrap_or(inventory);
+                if !verify_session()? {
+                    return Ok(error(403, "session_required"));
+                }
+                let desktop = describe(&after, updated);
+                return Ok(render(&after, updated, desktop));
             }
             SessionAction::Capture(target) => {
                 let Some(display) = inventory.capture_target(&self.identity.id, target) else {
@@ -189,29 +352,49 @@ impl Host {
                 if !inventory.contains(current.display) {
                     return Ok(error(409, "outputs_changed"));
                 }
-                let Some(kind) = desktop_kind(&inventory, current.display)
-                    .filter(|kind| Some(*kind) == resizing_desktop)
-                else {
-                    return Ok(error(409, "output_protected"));
-                };
-                let Some(modes) = read_desktop(current.display) else {
-                    return Ok(error(409, "output_protected"));
-                };
-                let Some(change) = modes.select(width, height, kind)
-                    .filter(|change| fps.is_none_or(|fps| fps == change.target_fps())) else {
-                    return Ok(error(409, "display_mode_unavailable"));
-                };
                 let target = SessionDisplay {
                     width,
                     height,
+                    fps: fps.unwrap_or(current.fps),
                     ..current
                 };
-                (
-                    target,
-                    true,
-                    self.sessions
-                        .desktop_mode(certificate, channel, id, change, width, height),
-                )
+                let virtual_change = (desktop_kind(&inventory, current.display)
+                    == Some(DisplayKind::Virtual)
+                    && self
+                        .virtual_displays
+                        .lock()
+                        .unwrap()
+                        .supports_resize(current.display))
+                .then(|| {
+                    read_desktop(current.display).and_then(|modes| {
+                        modes.select_with_fps(width, height, fps, DisplayKind::Virtual)
+                    })
+                })
+                .flatten();
+                if let Some(change) = virtual_change {
+                    used_desktop_mode = true;
+                    (
+                        target,
+                        true,
+                        self.sessions.desktop_mode(
+                            certificate,
+                            channel,
+                            id,
+                            change,
+                            width,
+                            height,
+                            fps,
+                        ),
+                    )
+                } else {
+                    // Fall back cleanly to stream-mode (updating SCStreamConfiguration
+                    // capture resolution & FPS) instead of returning 409.
+                    (
+                        target,
+                        true,
+                        self.sessions.stream_mode(certificate, channel, id, target),
+                    )
+                }
             }
             SessionAction::Unsupported(code) => return Ok(error(409, code)),
         };
@@ -230,7 +413,17 @@ impl Host {
             Some(Err(failure)) => return Ok(conflict(failure)),
             None => return Ok(error(403, "session_required")),
         };
-        let result = update.wait();
+        let mut result = update.wait();
+        if used_desktop_mode && matches!(result, Err(DisplaySwitchError::DesktopMode(_))) {
+            // Quartz rejected the virtual desktop mode change; fall back to stream-mode
+            // so the client still receives the requested resolution & FPS cleanly.
+            used_desktop_mode = false;
+            match self.sessions.stream_mode(certificate, channel, id, target) {
+                Some(Ok(fallback_update)) => result = fallback_update.wait(),
+                Some(Err(failure)) => result = Err(failure),
+                None => return Ok(error(403, "session_required")),
+            }
+        }
         if !verify_session()? {
             return Ok(error(403, "session_required"));
         }
@@ -251,7 +444,7 @@ impl Host {
                 if !verify_session()? {
                     return Ok(error(403, "session_required"));
                 }
-                if resizing_desktop == Some(DisplayKind::Virtual)
+                if used_desktop_mode
                     && !desktop.as_ref().is_some_and(|(kind, desktop)| {
                         *kind == DisplayKind::Virtual
                             && desktop.current.width == target.width
@@ -260,12 +453,12 @@ impl Host {
                 {
                     return Ok(error(409, "outputs_changed"));
                 }
-                if resizing_desktop == Some(DisplayKind::Virtual) {
-                    self.virtual_displays.lock().unwrap().record_session_size(
+                if used_desktop_mode {
+                    self.virtual_displays.lock().unwrap().record_size(
                         current.display,
-                        &session,
                         target.width,
                         target.height,
+                        Some(target.fps),
                     );
                 }
                 Ok(render(&inventory, current, desktop))
@@ -391,6 +584,49 @@ impl Host {
             (409, "creation_unconfirmed")
         } else {
             STALE
+        })
+    }
+
+    fn ensure_session_virtual_display(
+        &self,
+        before: &Inventory,
+        width: u32,
+        height: u32,
+        fps: u32,
+        session: &Arc<AtomicBool>,
+    ) -> std::result::Result<(Inventory, u32), (u16, &'static str)> {
+        if session.load(Ordering::Acquire) {
+            return Err((403, "session_required"));
+        }
+        if let Some(existing) = before.virtual_ids().next() {
+            return self
+                .capture_inventory()
+                .map(|inv| (inv, existing))
+                .map_err(|_| (503, "output_unavailable"));
+        }
+        let id = {
+            let mut virtuals = self.virtual_displays.lock().unwrap();
+            if virtuals.unavailable_reason().is_some() {
+                return Err((409, "output_unavailable"));
+            }
+            virtuals
+                .create_session(width, height, fps, session.clone())
+                .map_err(|_| (409, "creation_unconfirmed"))?
+        };
+        let until = Instant::now() + Duration::from_millis(1500);
+        while !session.load(Ordering::Acquire) && Instant::now() < until {
+            if let Ok(after) = self.capture_inventory() {
+                if after.virtual_ids().any(|vid| vid == id) {
+                    return Ok((after, id));
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.virtual_displays.lock().unwrap().remove(id);
+        Err(if session.load(Ordering::Acquire) {
+            (403, "session_required")
+        } else {
+            (409, "creation_unconfirmed")
         })
     }
 }

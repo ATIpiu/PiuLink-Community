@@ -30,7 +30,7 @@ fn local_access_password_policy_only_blocks_public_invite_and_trusted_devices_wi
     let mut rt = HostRuntimeState::new(config, authority, recovery, stop);
 
     // Without password: local settings & actions MUST succeed.
-    for pref in ["autoStart", "exclusiveDisplay", "staticLowHz", "sessionGuardian", "autoUnlockAgent"] {
+    for pref in ["autoStart", "exclusiveDisplay", "staticLowHz", "sessionGuardian", "autoUnlockEnabled"] {
         let mut req = WireRequest::simple("setHostPref");
         req.pref_name = Some(pref.into());
         req.pref_value = Some(true);

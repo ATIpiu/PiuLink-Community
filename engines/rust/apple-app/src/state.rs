@@ -288,6 +288,16 @@ pub struct LiveStreamState {
     pub can_create_virtual_display: bool,
     pub outputs: Vec<LiveOutput>,
     pub telemetry: Option<LiveTelemetry>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub view_only: bool,
+    #[serde(default)]
+    pub virtual_desktop_resizable: bool,
+    #[serde(default)]
+    pub virtual_desktop_key: Option<String>,
+    #[serde(default)]
+    pub virtual_extension_active: bool,
 }
 
 impl Default for LiveStreamState {
@@ -325,6 +335,11 @@ impl Default for LiveStreamState {
             can_create_virtual_display: true,
             outputs: Vec::new(),
             telemetry: None,
+            session_id: None,
+            view_only: false,
+            virtual_desktop_resizable: false,
+            virtual_desktop_key: None,
+            virtual_extension_active: false,
         }
     }
 }
@@ -494,6 +509,8 @@ pub struct HostSettingsState {
     #[serde(default)]
     pub audio_route: String,
     #[serde(default)]
+    pub audio_sink: String,
+    #[serde(default)]
     pub virtual_gamepad_status: String,
 }
 
@@ -551,6 +568,7 @@ impl Default for HostSettingsState {
             unlock_agent_enabled: true,
             awdl_suppress_enabled: false,
             audio_route: "auto-surround".into(),
+            audio_sink: String::new(),
             virtual_gamepad_status: "ViGEm 已就绪".into(),
         }
     }
@@ -582,17 +600,38 @@ pub struct StreamSettingsState {
     pub mute_on_blur: bool,
     pub multiple_gamepads: bool,
     pub capture_system_keys: String,
+    #[serde(default)]
     pub auto_microphone_on_demand: bool,
     pub background_gamepad: bool,
     pub swap_gamepad_face_buttons: bool,
     pub gamepad_deadzone_percent: u32,
     pub mac_clipboard: bool,
     pub share_clipboard: bool,
+    #[serde(default = "default_true")]
     pub clipboard_privacy_filter: bool,
+    #[serde(default = "default_true")]
     pub virtual_file_drag: bool,
+    #[serde(default)]
+    pub privacy_screen: bool,
+    #[serde(default)]
+    pub show_perf_overlay: bool,
+    #[serde(default)]
+    pub show_virtual_gamepad: bool,
+    #[serde(default)]
+    pub custom_rendezvous_servers: Vec<String>,
+    #[serde(default = "default_audio_sink")]
+    pub audio_sink: String,
+    #[serde(default)]
+    pub portrait_super_screen: bool,
+    #[serde(default = "default_true")]
+    pub smart_display: bool,
     pub shared_rust: bool,
     pub display_id: String,
     pub engine_path: String,
+}
+
+fn default_audio_sink() -> String {
+    "default".into()
 }
 
 impl Default for StreamSettingsState {
@@ -629,6 +668,13 @@ impl Default for StreamSettingsState {
             share_clipboard: true,
             clipboard_privacy_filter: true,
             virtual_file_drag: true,
+            privacy_screen: false,
+            show_perf_overlay: false,
+            show_virtual_gamepad: false,
+            custom_rendezvous_servers: Vec::new(),
+            audio_sink: default_audio_sink(),
+            portrait_super_screen: false,
+            smart_display: true,
             shared_rust: true,
             display_id: String::new(),
             engine_path: String::new(),
@@ -704,6 +750,12 @@ pub struct AppleAppState {
     pub rendezvous_servers: Vec<String>,
     #[serde(default)]
     pub host_onboarding_allow_skip: bool,
+    #[serde(default)]
+    pub transfer_roots: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub transfer_path: String,
+    #[serde(default)]
+    pub transfer_entries: Vec<serde_json::Value>,
 }
 
 impl AppleAppState {
@@ -771,6 +823,9 @@ impl AppleAppState {
             stream: StreamSettingsState::default(),
             rendezvous_servers: default_rendezvous_servers(),
             host_onboarding_allow_skip: true,
+            transfer_roots: Vec::new(),
+            transfer_path: String::new(),
+            transfer_entries: Vec::new(),
         }
     }
 

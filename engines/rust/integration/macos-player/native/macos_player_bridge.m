@@ -77,10 +77,10 @@ typedef struct PLWindowHandle PLWindowHandle;
 @property (nonatomic, strong) NSStackView *actionsStack;
 @property (nonatomic, strong) NSButton *fullscreenBtn;
 @property (nonatomic, strong) NSButton *mouseBtn;
+@property (nonatomic, strong) NSButton *viewOnlyBtn;
+@property (nonatomic, strong) NSButton *shortcutBtn;
 @property (nonatomic, strong) NSButton *hudBtn;
-@property (nonatomic, strong) NSButton *moreBtn;
-@property (nonatomic, assign) BOOL privacyScreen;
-@property (nonatomic, assign) BOOL lockOnDisconnect;
+@property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, assign) BOOL expanded;
 @property (nonatomic, assign) BOOL pinned;
 @property (nonatomic, assign) BOOL showingHint;
@@ -93,6 +93,7 @@ typedef struct PLWindowHandle PLWindowHandle;
 - (void)showCaptureHint:(NSString *)text duration:(NSTimeInterval)seconds;
 - (void)updateForMousePoint:(NSPoint)loc inBounds:(NSRect)bounds;
 - (void)syncLabels;
+- (void)setStatusText:(NSString *)text;
 @end
 
 @interface PLPlayerView : NSView
@@ -126,6 +127,7 @@ struct PLWindowHandle {
     int32_t cursor_shape;
     bool mouse_captured;
     bool fullscreen;
+    bool view_only;
     bool ungrab_chord_armed;
     bool ungrab_chord_tainted;
     uint32_t last_flags;
@@ -419,25 +421,38 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     actions.translatesAutoresizingMaskIntoConstraints = NO;
     _actionsStack = actions;
 
+    _statusLabel = [NSTextField labelWithString:@""];
+    _statusLabel.textColor = [NSColor colorWithWhite:0.84 alpha:1.0];
+    _statusLabel.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+    _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh
+                                           forOrientation:NSLayoutConstraintOrientationHorizontal];
+
     _fullscreenBtn = pl_make_pill_button(@"全屏", self, @selector(onFullscreen:), NO);
     _mouseBtn = pl_make_pill_button(@"桌面鼠标", self, @selector(onMouseMode:), NO);
-    _hudBtn = pl_make_pill_button(@"性能HUD", self, @selector(onHud:), NO);
-    NSButton *idrBtn = pl_make_pill_button(@"刷新画面", self, @selector(onIdr:), NO);
-    _moreBtn = pl_make_pill_button(@"更多 ▾", self, @selector(onMoreMenu:), NO);
+    _viewOnlyBtn = pl_make_pill_button(@"只看", self, @selector(onViewOnly:), NO);
+    _shortcutBtn = pl_make_pill_button(@"快捷键 ▾", self, @selector(onShortcutsMenu:), NO);
+    _hudBtn = pl_make_pill_button(@"HUD", self, @selector(onHud:), NO);
+    NSButton *idrBtn = pl_make_pill_button(@"刷新", self, @selector(onIdr:), NO);
     NSButton *discBtn = pl_make_pill_button(@"断开", self, @selector(onDisconnect:), YES);
 
-    _privacyScreen = [[NSUserDefaults standardUserDefaults] boolForKey:@"PiuLinkHostScreenOff"];
-    _lockOnDisconnect = [[NSUserDefaults standardUserDefaults] boolForKey:@"PiuLinkLockOnDisconnect"];
-
+    [actions addArrangedSubview:_statusLabel];
     [actions addArrangedSubview:_fullscreenBtn];
     [actions addArrangedSubview:_mouseBtn];
+    [actions addArrangedSubview:_viewOnlyBtn];
+    [actions addArrangedSubview:_shortcutBtn];
     [actions addArrangedSubview:_hudBtn];
     [actions addArrangedSubview:idrBtn];
-    [actions addArrangedSubview:_moreBtn];
     [actions addArrangedSubview:discBtn];
     [root addArrangedSubview:actions];
     [self syncLabels];
     return self;
+}
+
+- (void)setStatusText:(NSString *)text {
+    if (_statusLabel) {
+        _statusLabel.stringValue = text ?: @"";
+    }
 }
 
 - (void)syncLabels {
@@ -452,6 +467,14 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         NSForegroundColorAttributeName: [NSColor whiteColor],
         NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
     }];
+    NSString *vTitle = _owner->view_only ? @"只看中" : @"只看";
+    _viewOnlyBtn.attributedTitle = [[NSAttributedString alloc] initWithString:vTitle attributes:@{
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+    }];
+    _viewOnlyBtn.layer.backgroundColor = _owner->view_only
+        ? [[NSColor colorWithRed:0.16 green:0.52 blue:0.96 alpha:0.92] CGColor]
+        : [[NSColor colorWithWhite:1.0 alpha:0.13] CGColor];
     NSString *tTitle = _pinned ? @" PiuLink ·" : @" PiuLink";
     _toggleBtn.attributedTitle = [[NSAttributedString alloc] initWithString:tTitle attributes:@{
         NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -466,7 +489,9 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 - (void)layoutInBounds:(NSRect)bounds animated:(BOOL)animated {
     BOOL showFull = _expanded || _pinned;
     BOOL showHint = !showFull && _showingHint;
-    CGFloat barW = showFull ? 514.0 : (showHint ? 256.0 : 56.0);
+    CGFloat maxFullW = bounds.size.width > 40.0 ? bounds.size.width - 16.0 : 680.0;
+    CGFloat fullW = fmin(680.0, maxFullW);
+    CGFloat barW = showFull ? fullW : (showHint ? 256.0 : 56.0);
     CGFloat barH = showFull ? 34.0 : (showHint ? 26.0 : 12.0);
     CGFloat topMargin = (showFull || showHint) ? 10.0 : 4.0;
     CGFloat x = floor((bounds.size.width - barW) * 0.5);
@@ -572,17 +597,13 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     }
 }
 
-- (void)emitAction:(int32_t)code b:(int32_t)b c:(int32_t)c {
+- (void)emitAction:(int32_t)code {
     if (!_owner) return;
-    PLWindowEvent ev = { PL_EV_TOOLBAR, code, b, c, 0 };
+    PLWindowEvent ev = { PL_EV_TOOLBAR, code, 0, 0, 0 };
     pl_push_event(_owner, ev);
     if (_owner->window && _owner->view) {
         [_owner->window makeFirstResponder:_owner->view];
     }
-}
-
-- (void)emitAction:(int32_t)code {
-    [self emitAction:code b:0 c:0];
 }
 
 - (void)onFullscreen:(id)sender { (void)sender; [self emitAction:1]; }
@@ -590,195 +611,29 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 - (void)onHud:(id)sender { (void)sender; [self emitAction:3]; }
 - (void)onIdr:(id)sender { (void)sender; [self emitAction:4]; }
 - (void)onDisconnect:(id)sender { (void)sender; [self emitAction:5]; }
+- (void)onViewOnly:(id)sender { (void)sender; [self emitAction:6]; }
+- (void)onShortcutCad:(id)sender { (void)sender; [self emitAction:7]; }
+- (void)onShortcutWinD:(id)sender { (void)sender; [self emitAction:8]; }
+- (void)onShortcutAltTab:(id)sender { (void)sender; [self emitAction:9]; }
+- (void)onShortcutTaskMgr:(id)sender { (void)sender; [self emitAction:10]; }
 
-- (void)onTogglePrivacyScreen:(id)sender {
-    (void)sender;
-    _privacyScreen = !_privacyScreen;
-    [[NSUserDefaults standardUserDefaults] setBool:_privacyScreen forKey:@"PiuLinkHostScreenOff"];
-    [self emitAction:6 b:(_privacyScreen ? 1 : 0) c:0];
-}
-
-- (void)onToggleLockOnDisconnect:(id)sender {
-    (void)sender;
-    _lockOnDisconnect = !_lockOnDisconnect;
-    [[NSUserDefaults standardUserDefaults] setBool:_lockOnDisconnect forKey:@"PiuLinkLockOnDisconnect"];
-    [self emitAction:7 b:(_lockOnDisconnect ? 1 : 0) c:0];
-}
-
-- (void)onSendCtrlAltDel:(id)sender {
-    (void)sender;
-    [self emitAction:8];
-}
-
-- (void)onSendShortcutItem:(NSMenuItem *)item {
-    NSDictionary *info = item.representedObject;
-    if (![info isKindOfClass:[NSDictionary class]]) return;
-    int32_t vk = [info[@"vk"] intValue];
-    int32_t mods = [info[@"mods"] intValue];
-    if (vk > 0) [self emitAction:9 b:vk c:mods];
-}
-
-- (void)onDeleteCustomShortcutItem:(NSMenuItem *)item {
-    NSNumber *idxNum = item.representedObject;
-    if (![idxNum isKindOfClass:[NSNumber class]]) return;
-    NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:@"PiuLinkMacCustomShortcuts.v1"];
-    NSMutableArray *list = [saved isKindOfClass:[NSArray class]] ? [saved mutableCopy] : [NSMutableArray array];
-    NSInteger idx = idxNum.integerValue;
-    if (idx >= 0 && idx < (NSInteger)list.count) {
-        [list removeObjectAtIndex:(NSUInteger)idx];
-        [[NSUserDefaults standardUserDefaults] setObject:list forKey:@"PiuLinkMacCustomShortcuts.v1"];
-    }
-}
-
-- (void)onAddCustomShortcut:(id)sender {
-    (void)sender;
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = @"添加自定义快捷组合键";
-    alert.informativeText = @"选择修饰键、主按键和显示名称，保存后可在「快捷组合键」菜单中一键发送。";
-    [alert addButtonWithTitle:@"添加"];
-    [alert addButtonWithTitle:@"取消"];
-
-    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 108)];
-    NSTextField *labelField = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 78, 320, 24)];
-    labelField.placeholderString = @"显示名称（例如：截屏 / 任务视图）";
-    [box addSubview:labelField];
-
-    NSButton *ctrlChk = [NSButton checkboxWithTitle:@"Ctrl" target:nil action:nil];
-    ctrlChk.frame = NSMakeRect(0, 44, 65, 22);
-    ctrlChk.state = NSControlStateValueOn;
-    NSButton *altChk = [NSButton checkboxWithTitle:@"Alt" target:nil action:nil];
-    altChk.frame = NSMakeRect(70, 44, 60, 22);
-    NSButton *shiftChk = [NSButton checkboxWithTitle:@"Shift" target:nil action:nil];
-    shiftChk.frame = NSMakeRect(135, 44, 68, 22);
-    NSButton *winChk = [NSButton checkboxWithTitle:@"Win" target:nil action:nil];
-    winChk.frame = NSMakeRect(208, 44, 65, 22);
-    [box addSubview:ctrlChk];
-    [box addSubview:altChk];
-    [box addSubview:shiftChk];
-    [box addSubview:winChk];
-
-    NSPopUpButton *keyPop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 6, 320, 26) pullsDown:NO];
-    NSArray<NSDictionary *> *keyChoices = @[
-        @{@"label": @"Esc", @"vk": @(0x1B)},
-        @{@"label": @"Tab", @"vk": @(0x09)},
-        @{@"label": @"Delete", @"vk": @(0x2E)},
-        @{@"label": @"Enter", @"vk": @(0x0D)},
-        @{@"label": @"Space", @"vk": @(0x20)},
-        @{@"label": @"F4", @"vk": @(0x73)},
-        @{@"label": @"F5", @"vk": @(0x74)},
-        @{@"label": @"F11", @"vk": @(0x7A)},
-        @{@"label": @"F12", @"vk": @(0x7B)},
-        @{@"label": @"A", @"vk": @(0x41)},
-        @{@"label": @"C", @"vk": @(0x43)},
-        @{@"label": @"D", @"vk": @(0x44)},
-        @{@"label": @"E", @"vk": @(0x45)},
-        @{@"label": @"L", @"vk": @(0x4C)},
-        @{@"label": @"R", @"vk": @(0x52)},
-        @{@"label": @"S", @"vk": @(0x53)},
-        @{@"label": @"V", @"vk": @(0x56)},
-        @{@"label": @"W", @"vk": @(0x57)},
-        @{@"label": @"X", @"vk": @(0x58)},
-        @{@"label": @"Z", @"vk": @(0x5A)},
-    ];
-    for (NSDictionary *k in keyChoices) [keyPop addItemWithTitle:k[@"label"]];
-    [box addSubview:keyPop];
-    alert.accessoryView = box;
-
-    if ([alert runModal] == NSAlertFirstButtonReturn) {
-        NSInteger idx = keyPop.indexOfSelectedItem;
-        if (idx < 0 || idx >= (NSInteger)keyChoices.count) idx = 0;
-        NSDictionary *chosen = keyChoices[idx];
-        int mods = 0;
-        NSMutableArray<NSString *> *parts = [NSMutableArray array];
-        if (ctrlChk.state == NSControlStateValueOn)  { mods |= 0x02; [parts addObject:@"Ctrl"]; }
-        if (altChk.state == NSControlStateValueOn)   { mods |= 0x04; [parts addObject:@"Alt"]; }
-        if (shiftChk.state == NSControlStateValueOn) { mods |= 0x01; [parts addObject:@"Shift"]; }
-        if (winChk.state == NSControlStateValueOn)   { mods |= 0x08; [parts addObject:@"Win"]; }
-        [parts addObject:chosen[@"label"]];
-        NSString *lbl = [labelField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (!lbl.length) lbl = [parts componentsJoinedByString:@"+"];
-        NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:@"PiuLinkMacCustomShortcuts.v1"];
-        NSMutableArray *list = [saved isKindOfClass:[NSArray class]] ? [saved mutableCopy] : [NSMutableArray array];
-        [list addObject:@{@"label": lbl, @"vk": chosen[@"vk"], @"mods": @(mods)}];
-        [[NSUserDefaults standardUserDefaults] setObject:list forKey:@"PiuLinkMacCustomShortcuts.v1"];
-    }
-}
-
-- (void)onOpenFileTransfer:(id)sender {
-    (void)sender;
-    [self emitAction:10];
-}
-
-- (void)onMoreMenu:(id)sender {
-    (void)sender;
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"更多"];
-
-    NSMenuItem *privItem = [[NSMenuItem alloc] initWithTitle:@"隐私屏（隐藏被控端）" action:@selector(onTogglePrivacyScreen:) keyEquivalent:@""];
-    privItem.target = self;
-    privItem.state = _privacyScreen ? NSControlStateValueOn : NSControlStateValueOff;
-    [menu addItem:privItem];
-
-    NSMenuItem *lockItem = [[NSMenuItem alloc] initWithTitle:@"断开后锁定主机" action:@selector(onToggleLockOnDisconnect:) keyEquivalent:@""];
-    lockItem.target = self;
-    lockItem.state = _lockOnDisconnect ? NSControlStateValueOn : NSControlStateValueOff;
-    [menu addItem:lockItem];
-
-    NSMenuItem *cadItem = [[NSMenuItem alloc] initWithTitle:@"发送 Ctrl+Alt+Del" action:@selector(onSendCtrlAltDel:) keyEquivalent:@""];
-    cadItem.target = self;
-    [menu addItem:cadItem];
-
-    NSMenu *chordMenu = [[NSMenu alloc] initWithTitle:@"快捷组合键"];
-    NSArray<NSDictionary *> *builtIns = @[
-        @{@"label": @"Ctrl+Alt+Del", @"vk": @(0x2E), @"mods": @(0x06)},
-        @{@"label": @"Win+L（锁定电脑）", @"vk": @(0x4C), @"mods": @(0x08)},
-        @{@"label": @"Alt+Tab（切换窗口）", @"vk": @(0x09), @"mods": @(0x04)},
-        @{@"label": @"Ctrl+Shift+Esc（任务管理器）", @"vk": @(0x1B), @"mods": @(0x03)},
-        @{@"label": @"Win+D（显示桌面）", @"vk": @(0x44), @"mods": @(0x08)},
-    ];
-    for (NSDictionary *b in builtIns) {
-        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:b[@"label"] action:@selector(onSendShortcutItem:) keyEquivalent:@""];
-        it.target = self;
-        it.representedObject = b;
-        [chordMenu addItem:it];
-    }
-    NSArray *customs = [[NSUserDefaults standardUserDefaults] arrayForKey:@"PiuLinkMacCustomShortcuts.v1"];
-    if ([customs isKindOfClass:[NSArray class]] && customs.count > 0) {
-        [chordMenu addItem:[NSMenuItem separatorItem]];
-        for (NSDictionary *c in customs) {
-            NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:(c[@"label"] ?: @"自定义快捷键") action:@selector(onSendShortcutItem:) keyEquivalent:@""];
-            it.target = self;
-            it.representedObject = c;
-            [chordMenu addItem:it];
-        }
-        NSMenu *delMenu = [[NSMenu alloc] initWithTitle:@"删除自定义组合键"];
-        for (NSUInteger i = 0; i < customs.count; i++) {
-            NSDictionary *c = customs[i];
-            NSMenuItem *di = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"删除「%@」", c[@"label"] ?: @""] action:@selector(onDeleteCustomShortcutItem:) keyEquivalent:@""];
-            di.target = self;
-            di.representedObject = @(i);
-            [delMenu addItem:di];
-        }
-        NSMenuItem *delParent = [[NSMenuItem alloc] initWithTitle:@"管理 / 删除自定义组合键" action:nil keyEquivalent:@""];
-        [chordMenu addItem:delParent];
-        [chordMenu setSubmenu:delMenu forItem:delParent];
-    }
-    [chordMenu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *addItem = [[NSMenuItem alloc] initWithTitle:@"＋ 添加自定义组合键…" action:@selector(onAddCustomShortcut:) keyEquivalent:@""];
-    addItem.target = self;
-    [chordMenu addItem:addItem];
-
-    NSMenuItem *chordParent = [[NSMenuItem alloc] initWithTitle:@"快捷组合键" action:nil keyEquivalent:@""];
-    [menu addItem:chordParent];
-    [menu setSubmenu:chordMenu forItem:chordParent];
-
-    [menu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *ftItem = [[NSMenuItem alloc] initWithTitle:@"文件传输（上传 / 从电脑下载）" action:@selector(onOpenFileTransfer:) keyEquivalent:@""];
-    ftItem.target = self;
-    [menu addItem:ftItem];
-
-    if (_moreBtn) {
-        [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, -4) inView:_moreBtn];
-    }
+- (void)onShortcutsMenu:(id)sender {
+    NSButton *btn = (NSButton *)sender;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"快捷键"];
+    NSMenuItem *i1 = [[NSMenuItem alloc] initWithTitle:@"Ctrl + Alt + Del" action:@selector(onShortcutCad:) keyEquivalent:@""];
+    i1.target = self;
+    [menu addItem:i1];
+    NSMenuItem *i2 = [[NSMenuItem alloc] initWithTitle:@"Win + D（显示桌面）" action:@selector(onShortcutWinD:) keyEquivalent:@""];
+    i2.target = self;
+    [menu addItem:i2];
+    NSMenuItem *i3 = [[NSMenuItem alloc] initWithTitle:@"Alt + Tab（切换窗口）" action:@selector(onShortcutAltTab:) keyEquivalent:@""];
+    i3.target = self;
+    [menu addItem:i3];
+    NSMenuItem *i4 = [[NSMenuItem alloc] initWithTitle:@"Ctrl + Shift + Esc（任务管理器）" action:@selector(onShortcutTaskMgr:) keyEquivalent:@""];
+    i4.target = self;
+    [menu addItem:i4];
+    NSPoint pt = NSMakePoint(0, btn.bounds.size.height + 4.0);
+    [menu popUpMenuPositioningItem:nil atLocation:pt inView:btn];
 }
 @end
 
@@ -1240,6 +1095,26 @@ static void pl_release_mouse_capture(PLWindowHandle *h, bool openToolbar) {
             [h->view.barController expandTemporarily:3.5];
         }
     }
+}
+
+void pl_window_set_view_only(PLWindowHandle *h, bool view_only) {
+    if (!h) return;
+    h->view_only = view_only;
+    if (h->view && h->view.barController) {
+        PLStreamBarController *bar = h->view.barController;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [bar syncLabels];
+        });
+    }
+}
+
+void pl_window_set_status(PLWindowHandle *h, const char *text_utf8) {
+    if (!h || !h->view || !h->view.barController) return;
+    NSString *str = text_utf8 ? [NSString stringWithUTF8String:text_utf8] : @"";
+    PLStreamBarController *bar = h->view.barController;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [bar setStatusText:str];
+    });
 }
 
 void pl_window_toggle_mouse_capture(PLWindowHandle *h) {

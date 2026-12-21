@@ -423,6 +423,22 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
 
 #pragma mark - Pass-through hit testing
 
+- (BOOL)containsTouchPoint:(CGPoint)point {
+    if (self.hidden || self.alpha <= 0.01 || !self.userInteractionEnabled) {
+        return NO;
+    }
+    if (self.editing && !_editToolbar.hidden) {
+        CGPoint toolbarPt = [self convertPoint:point toView:_editToolbar];
+        if ([_editToolbar pointInside:toolbarPt withEvent:nil]) {
+            return YES;
+        }
+    }
+    CGFloat padRadius = (kPLWasdBaseSize * self.config.scale) * 0.5 + 14.0;
+    CGFloat dx = point.x - _padContainer.center.x;
+    CGFloat dy = point.y - _padContainer.center.y;
+    return (dx * dx + dy * dy <= padRadius * padRadius);
+}
+
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hidden || self.alpha <= 0.01 || !self.userInteractionEnabled) {
         return nil;
@@ -446,7 +462,13 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (self.activeTouch != nil) return;
-    UITouch *touch = touches.anyObject;
+    UITouch *touch = nil;
+    for (UITouch *candidate in touches) {
+        if ([self containsTouchPoint:[candidate locationInView:self]]) {
+            touch = candidate;
+            break;
+        }
+    }
     if (!touch) return;
     CGPoint pt = [touch locationInView:self];
     self.activeTouch = touch;

@@ -13,10 +13,13 @@ jobs:
           persist-credentials: false
       - name: Prepare Rust targets
         run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup target add x86_64-apple-darwin aarch64-apple-darwin
       - name: Build both app bundles with the Rust Host and Client
-        shell: pwsh
-        run: ./apps/macos-client/installers/Build-Mac.ps1 -OutputDirectory "$env:RUNNER_TEMP/piulink-mac"
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          python3 apps/macos-client/installers/build-bundle.py "$RUNNER_TEMP/piulink-mac" --pure-rust
       - name: Verify directory archive compatibility and atomic save
         run: cargo test --locked --manifest-path apps/windows-client/file-transfer/Cargo.toml
       - name: Check packaged Host and Client helpers

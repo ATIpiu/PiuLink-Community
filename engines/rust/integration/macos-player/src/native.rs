@@ -22,11 +22,11 @@ pub const TOOLBAR_MOUSE_CAPTURE: i32 = 2;
 pub const TOOLBAR_HUD: i32 = 3;
 pub const TOOLBAR_IDR: i32 = 4;
 pub const TOOLBAR_DISCONNECT: i32 = 5;
-pub const TOOLBAR_PRIVACY_SCREEN: i32 = 6;
-pub const TOOLBAR_LOCK_ON_DISCONNECT: i32 = 7;
-pub const TOOLBAR_CTRL_ALT_DEL: i32 = 8;
-pub const TOOLBAR_SEND_CHORD: i32 = 9;
-pub const TOOLBAR_FILE_TRANSFER: i32 = 10;
+pub const TOOLBAR_VIEW_ONLY: i32 = 6;
+pub const TOOLBAR_SHORTCUT_CAD: i32 = 7;
+pub const TOOLBAR_SHORTCUT_WIN_D: i32 = 8;
+pub const TOOLBAR_SHORTCUT_ALT_TAB: i32 = 9;
+pub const TOOLBAR_SHORTCUT_TASKMGR: i32 = 10;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -119,6 +119,8 @@ mod ffi {
         pub fn pl_window_is_mouse_captured(win: *mut c_void) -> bool;
         pub fn pl_window_toggle_fullscreen(win: *mut c_void);
         pub fn pl_window_toggle_mouse_capture(win: *mut c_void);
+        pub fn pl_window_set_view_only(win: *mut c_void, view_only: bool);
+        pub fn pl_window_set_status(win: *mut c_void, text_utf8: *const c_char);
         pub fn pl_window_destroy(win: *mut c_void);
 
         pub fn pl_gamepads_poll(
@@ -273,6 +275,32 @@ impl NativeWindow {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = shape;
+        }
+    }
+
+    pub fn set_view_only(&self, view_only: bool) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::pl_window_set_view_only(self.raw as *mut std::ffi::c_void, view_only);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = view_only;
+        }
+    }
+
+    pub fn set_toolbar_status(&self, text: &str) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(c) = CString::new(text) {
+                unsafe {
+                    ffi::pl_window_set_status(self.raw as *mut std::ffi::c_void, c.as_ptr());
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = text;
         }
     }
 }

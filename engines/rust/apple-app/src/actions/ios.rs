@@ -258,8 +258,8 @@ impl AppleAppController {
             "resetRendezvousServers" => {
                 self.apply_rendezvous_servers_action(command, default_rendezvous_servers(), true)
             }
-            "openAssistant" | "openDeviceRoutes" | "openFullSettings" | "openHistory"
-            | "openLogs" | "openSetupWizard" | "openTailscale" | "openUpdates" => {
+            "openAssistant" | "openDeviceRoutes" | "openFullSettings" | "openGestureGuide"
+            | "openHistory" | "openLogs" | "openSetupWizard" | "openTailscale" | "openUpdates" => {
                 self.state.modal = Some(command.to_owned());
                 DispatchResult::ok(command, format!("已打开 {command}。"))
             }

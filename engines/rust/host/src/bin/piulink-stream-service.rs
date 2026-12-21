@@ -781,6 +781,8 @@ struct Worker {
     child: Option<Child>,
     display_broker: Option<OwnedDisplayBroker>,
     secure_input_helper: Option<Child>,
+    secure_input_id: uuid::Uuid,
+    pending_broker_reanchor: bool,
     prelogin_bridge: Option<Child>,
     prelogin_handoff_event: Option<OwnedHandle>,
     prelogin_token: Option<String>,
@@ -807,7 +809,16 @@ impl Child {
         executable: &Path,
         arguments: &str,
     ) -> io::Result<Self> {
-        Self::start_ex(token, executable, arguments, "winsta0\\default", &[])
+        Self::start_executable_on_desktop(token, executable, arguments, "winsta0\\default")
+    }
+
+    fn start_executable_on_desktop(
+        token: &OwnedHandle,
+        executable: &Path,
+        arguments: &str,
+        desktop_name: &str,
+    ) -> io::Result<Self> {
+        Self::start_ex(token, executable, arguments, desktop_name, &[])
     }
 
     fn start_ex(
@@ -947,6 +958,8 @@ impl Worker {
             child: Some(child),
             display_broker,
             secure_input_helper,
+            secure_input_id: id,
+            pending_broker_reanchor: false,
             prelogin_bridge: None,
             prelogin_handoff_event: None,
             prelogin_token: None,
@@ -1010,6 +1023,8 @@ impl Worker {
             child: Some(child),
             display_broker,
             secure_input_helper,
+            secure_input_id: id,
+            pending_broker_reanchor: true,
             prelogin_bridge,
             prelogin_handoff_event,
             prelogin_token: Some(prelogin_token),
@@ -1084,13 +1099,30 @@ impl Worker {
             }
         };
         let args = format!("--secure-input-broker {id} {worker_pid} {sid}");
-        match Child::start_executable(&sys_token, &service_exe, &args) {
+        // Windows rejects SendInput from a process that was created on winsta0\default
+        // and later switched to Winlogon, even with a SYSTEM + TokenUIAccess token.
+        // Launch the broker directly on the secure desktop so lock-screen input works.
+        let winlogon = Child::start_executable_on_desktop(
+            &sys_token,
+            &service_exe,
+            &args,
+            "winsta0\\Winlogon",
+        );
+        match winlogon {
             Ok(helper) => Some(helper),
             Err(error) => {
                 eprintln!(
-                    "PiuLink service: could not start SYSTEM secure input broker ({error}); UAC/Winlogon prompts may block remote input"
+                    "PiuLink service: could not start secure input broker on Winlogon desktop ({error}); falling back to default desktop"
                 );
-                None
+                match Child::start_executable(&sys_token, &service_exe, &args) {
+                    Ok(helper) => Some(helper),
+                    Err(error) => {
+                        eprintln!(
+                            "PiuLink service: could not start SYSTEM secure input broker ({error}); UAC/Winlogon prompts may block remote input"
+                        );
+                        None
+                    }
+                }
             }
         }
     }
@@ -1129,6 +1161,22 @@ impl Worker {
         Self::launch_tray_with_token(&self.token)
     }
 
+    fn restart_secure_input_helper(&mut self) {
+        drop(self.secure_input_helper.take());
+        let explicit_sid = self.prelogin.then_some("S-1-5-18");
+        let helper = match self.child.as_ref() {
+            Some(child) => Self::start_secure_input_helper(
+                self.session,
+                &self.secure_input_id,
+                &self.token,
+                &child.process,
+                explicit_sid,
+            ),
+            None => None,
+        };
+        self.secure_input_helper = helper;
+    }
+
     fn check_prelogin_sign_in(&mut self) -> SignIn {
         if !self.prelogin {
             return SignIn::Unchanged;
@@ -1150,6 +1198,13 @@ impl Worker {
             return SignIn::Unchanged;
         }
         save_prelogin_local_app_data(&user_token);
+        // The pre-login broker was created on the logon screen's Winlogon desktop.
+        // Re-create it after the session has actually signed in so it attaches to
+        // the current Winlogon desktop instance before the next lock.
+        if self.pending_broker_reanchor {
+            self.pending_broker_reanchor = false;
+            self.restart_secure_input_helper();
+        }
         // Signal the pre-login WAN invite bridge to release TCP 48011 and stop polling
         // rendezvous for new offers, while keeping any active P2P tunnel alive across
         // the Winlogon -> user desktop sign-in transition so live streams do not freeze.
@@ -1354,7 +1409,14 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
         0,
     );
-    owned_vdd_broker::heal_failed_mttvdd_on_startup();
+    // Keep the slow PnP/VDD startup self-check off the worker startup path: the
+    // pre-login worker/broker must be ready immediately after reboot so the
+    // lock screen is reachable even when a driver repair is needed.
+    let _ = thread::Builder::new()
+        .name("vdd-startup-heal".into())
+        .spawn(|| {
+            owned_vdd_broker::heal_failed_mttvdd_on_startup();
+        });
     let mut worker: Option<Worker> = None;
     let mut worker_started_at: Option<std::time::Instant> = None;
     let mut start_failures: u32 = 0;

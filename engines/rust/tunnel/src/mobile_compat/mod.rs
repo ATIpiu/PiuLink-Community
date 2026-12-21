@@ -3,6 +3,7 @@
 mod access;
 mod desktop;
 mod display;
+mod file_browser;
 mod file_send;
 mod invite;
 mod net;
@@ -22,6 +23,11 @@ pub use display::{
     mac_session_displays, query_text_input_focus, read_display_inventory,
     read_display_inventory_at, read_pinned_server_info, windows_super_screen, DisplayInventory,
     HostDisplay, MacLiveOutput, WindowsDesktopMode, WindowsDisplayChange, WindowsSuperScreenState,
+    WindowsVirtualExtension,
+};
+pub use file_browser::{
+    download_remote_file, list_remote_dir, list_remote_roots, RemoteDirListing, RemoteFileEntry,
+    RemoteFileRoot,
 };
 pub(crate) use file_send::{send as send_file, FileSend, FileSendError};
 pub use invite::{

@@ -970,7 +970,7 @@ pub(crate) fn send_secure_text(text: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn send_secure_vk(vk: u8) -> Result<()> {
+fn secure_vk_events(vk: u8) -> [INPUT; 2] {
         let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 };
         let mut flags = KEYBD_EVENT_FLAGS::default();
         if key_scan::extended(vk) {
@@ -986,10 +986,24 @@ pub(crate) fn send_secure_vk(vk: u8) -> Result<()> {
         } else {
             keyboard_input(u16::from(vk), 0, flags | KEYEVENTF_KEYUP)
         };
-        if crate::secure_input_client::inject_winlogon(&[down, up])? == 2 {
+        [down, up]
+}
+
+pub(crate) fn send_secure_vk(vk: u8) -> Result<()> {
+        if crate::secure_input_client::inject_winlogon(&secure_vk_events(vk))? == 2 {
             Ok(())
         } else {
             Err(InputRejected.into())
+        }
+}
+
+/// Press a key on whichever input desktop is currently active (the lock-screen
+/// curtain lives on the Default desktop, the credential prompt on Winlogon).
+/// Used only for the initial curtain-dismiss key, never for credential input.
+pub(crate) fn send_desktop_vk(vk: u8) -> Result<()> {
+        match crate::secure_input_client::inject_events(&secure_vk_events(vk))? {
+            Some(2) => Ok(()),
+            _ => Err(InputRejected.into()),
         }
 }
 

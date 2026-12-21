@@ -30,8 +30,8 @@ pub use paths::{
     local_rfc1918_ipv4s, rendezvous_servers_json_path, HelperPaths,
 };
 pub use persistence::{
-    load_hosts_json, load_rendezvous_servers, read_host_port, save_hosts_json,
-    save_rendezvous_servers, write_host_port,
+    load_hosts_json, load_rendezvous_servers, read_host_audio_sink, read_host_port,
+    save_hosts_json, save_rendezvous_servers, write_host_audio_sink, write_host_port,
 };
 pub use stream::AccessAuthOutcome;
 
@@ -116,6 +116,12 @@ impl MacRuntime {
             if !g.logs.is_empty() {
                 state.logs_text = g.logs.join("\n") + "\n";
             }
+            if let Some(ref sid) = g.live_session_id {
+                state.live_stream.session_id = Some(sid.clone());
+            }
+            if let Some(ref telem) = g.live_telemetry {
+                state.live_stream.telemetry = Some(telem.clone());
+            }
             let refresh = g.ready && g.needs_device_refresh;
             g.needs_device_refresh = false;
             refresh
@@ -144,6 +150,7 @@ impl MacRuntime {
         if state.host_settings.running {
             let _ = self.refresh_device_access(state);
             let _ = self.refresh_invite_state(state);
+            let _ = self.list_host_virtual_displays(state);
         }
     }
 }

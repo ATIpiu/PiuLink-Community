@@ -1,17 +1,19 @@
 use super::discovery::{extract_host_from_target, format_host_port, is_self_host_address};
 use super::host_ipc::append_disk_log;
-use super::paths::app_support_dir;
+use super::paths::{app_support_dir, file_inbox_dir};
 use super::MacRuntime;
 use crate::client_companion::{
-    self, fetch_applist_via_stream, request_companion_lease, sync_companion_clipboard,
-    LiveStreamIpc,
+    self, call_companion_session_display, companion_transfer_download, companion_transfer_list,
+    companion_transfer_roots, companion_transfer_upload, fetch_applist_via_stream,
+    fetch_companion_displays, request_companion_lease, sync_companion_clipboard,
+    CompanionDisplayItem, LiveStreamIpc,
 };
-use crate::state::{DeviceEntry, StreamSettingsState};
+use crate::state::{DeviceEntry, LiveTelemetry, StreamSettingsState};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -45,6 +47,9 @@ fn selected_raw_target(device: &DeviceEntry) -> &str {
 impl MacRuntime {
     fn stop_stream_processes_only(&mut self) {
         self.clipboard_cancel.store(true, Ordering::Release);
+        if let Some(ref ipc) = self.live_ipc {
+            let _ = ipc.send_command(&json!({ "protocolVersion": 1, "command": "stop" }));
+        }
         if let Some(mut ipc) = self.live_ipc.take() {
             ipc.stop();
         }
@@ -56,6 +61,11 @@ impl MacRuntime {
             let _ = child.kill();
             let _ = child.wait();
         }
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.live_session_id = None;
+        g.live_telemetry = None;
+        g.active_stream_host = None;
+        g.active_stream_app = None;
     }
 
     fn resolve_device_endpoint(
@@ -309,6 +319,13 @@ impl MacRuntime {
                     let _ = p2p.wait();
                 }
                 client_companion::stop_active_p2p_client_tunnel();
+                {
+                    let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    g.live_session_id = None;
+                    g.live_telemetry = None;
+                    g.active_stream_host = None;
+                    g.active_stream_app = None;
+                }
                 let err = if status.success() {
                     None
                 } else {
@@ -449,42 +466,71 @@ impl MacRuntime {
         let target = self.resolve_device_endpoint(device, Some(configured_servers))?;
 
         let host_only = extract_host_from_target(&target).to_owned();
+        let (req_w, req_h) = stream
+            .resolution
+            .split_once('x')
+            .or_else(|| stream.resolution.split_once('X'))
+            .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
+            .unwrap_or((1920, 1080));
+        let req_fps = stream.fps.trim().parse::<u32>().unwrap_or(60);
         let req_disp = (!stream.display_id.is_empty()).then_some(stream.display_id.as_str());
-        let lease = request_companion_lease(&host_only, 48011, req_disp);
+        let lease = request_companion_lease(
+            &host_only,
+            48011,
+            req_disp,
+            req_w,
+            req_h,
+            req_fps,
+            stream.display_scale_percent,
+            stream.gather_windows,
+            launch_permit,
+        );
 
-        let mic_session: Arc<std::sync::Mutex<Option<crate::client_companion::MacMicrophoneSession>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let mic_host = host_only.clone();
-        let mic_bin = self.paths.host_dir.join("../../PiuLinkMicrophoneCapture");
-        let mic_bin_resolved = if mic_bin.exists() {
-            mic_bin
-        } else {
-            self.paths.microphone_bin.clone()
-        };
-        let mic_session_ipc = Arc::clone(&mic_session);
+        let shared_ipc = Arc::clone(&self.shared);
         let ipc = LiveStreamIpc::start(move |line| {
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
-                return;
-            };
-            if val.get("type").and_then(|v| v.as_str()) != Some("action") {
-                return;
-            }
-            let cmd = val.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-            if cmd == "toggle-mic" {
-                let mut guard = mic_session_ipc.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.is_some() {
-                    *guard = None;
-                } else if let Ok(sess) = crate::client_companion::MacMicrophoneSession::start(
-                    mic_host.clone(),
-                    48011,
-                    mic_bin_resolved.clone(),
-                ) {
-                    *guard = Some(sess);
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                let mut g = shared_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(sid) = val
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    g.live_session_id = Some(sid.trim().to_owned());
+                    g.dirty = true;
+                }
+                if let Some(fps) = val.get("fps").and_then(Value::as_f64) {
+                    let rendered_fps = val
+                        .get("renderedFps")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(fps);
+                    let received_mbps = val
+                        .get("receivedMbps")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let loss_percent = val
+                        .get("lossPercent")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let rtt_ms = val
+                        .get("rttMs")
+                        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
+                        .unwrap_or(0.0);
+                    g.live_telemetry = Some(LiveTelemetry {
+                        fps,
+                        rendered_fps,
+                        received_mbps,
+                        loss_percent,
+                        rtt_ms,
+                    });
+                    g.dirty = true;
                 }
             }
         });
         let ipc_path = ipc.as_ref().map(|i| i.socket_path().display().to_string());
         self.live_ipc = ipc;
+
+        let is_fixed_bitrate =
+            stream.bitrate_mode == "fixed" || stream.bitrate_mode == "manual";
 
         let args: Vec<String> = vec![
             "stream".into(),
@@ -512,7 +558,12 @@ impl MacRuntime {
             if stream.yuv444 { "--yuv444" } else { "--no-yuv444" }.into(),
             "--capture-system-keys".into(),
             stream.capture_system_keys.clone(),
-            "--no-performance-overlay".into(),
+            if stream.show_perf_overlay {
+                "--performance-overlay"
+            } else {
+                "--no-performance-overlay"
+            }
+            .into(),
             if stream.hdr { "--hdr" } else { "--no-hdr" }.into(),
             if stream.desktop_mouse { "--absolute-mouse" } else { "--no-absolute-mouse" }.into(),
             target,
@@ -524,15 +575,46 @@ impl MacRuntime {
             .env("PIULINK_QT_HEADLESS", "1")
             .env("PIULINK_MAC_RUST_CLIENT", "1")
             .env("PIULINK_REPORT_LIVE_STREAM_MODE", "1")
-            .env("PIULINK_AUTO_BITRATE", if stream.bitrate_mode == "manual" { "0" } else { "1" })
-            .env("PIULINK_AUTO_BITRATE_HOLD_QUALITY_ON_LOSS", if stream.hold_quality_on_loss { "1" } else { "0" });
+            .env("PIULINK_AUTO_BITRATE", if is_fixed_bitrate { "0" } else { "1" })
+            .env(
+                "PIULINK_AUTO_BITRATE_HOLD_QUALITY_ON_LOSS",
+                if stream.hold_quality_on_loss { "1" } else { "0" },
+            )
+            .env("PIULINK_COLOR_RANGE", &stream.color_range)
+            .env("PIULINK_DISPLAY_SCALE", stream.display_scale_percent.to_string())
+            .env("PIULINK_CONTENT_ADAPTIVE", if stream.content_adaptive { "1" } else { "0" })
+            .env("PIULINK_GATHER_WINDOWS", if stream.gather_windows { "1" } else { "0" })
+            .env("PIULINK_HOST_MIC", &stream.host_microphone)
+            .env(
+                "PIULINK_AUTO_MIC_ON_DEMAND",
+                if stream.auto_microphone_on_demand { "1" } else { "0" },
+            )
+            .env(
+                "PIULINK_GAMEPAD_DEADZONE",
+                stream.gamepad_deadzone_percent.to_string(),
+            )
+            .env(
+                "PIULINK_CLIPBOARD_PRIVACY",
+                if stream.clipboard_privacy_filter { "1" } else { "0" },
+            )
+            .env(
+                "PIULINK_VIRTUAL_FILE_DRAG",
+                if stream.virtual_file_drag { "1" } else { "0" },
+            )
+            .env("PIULINK_PRIVACY_SCREEN", if stream.privacy_screen { "1" } else { "0" })
+            .env("PIULINK_PERF_OVERLAY", if stream.show_perf_overlay { "1" } else { "0" })
+            .env("PIULINK_AUDIO_SINK", &stream.audio_sink)
+            .env(
+                "PIULINK_PORTRAIT_SUPER_SCREEN",
+                if stream.portrait_super_screen { "1" } else { "0" },
+            )
+            .env("PIULINK_SMART_DISPLAY", if stream.smart_display { "1" } else { "0" })
+            .env(
+                "PIULINK_SHOW_VIRTUAL_GAMEPAD",
+                if stream.show_virtual_gamepad { "1" } else { "0" },
+            );
         if let Some(ref sock) = ipc_path {
             cmd.env("PIULINK_STREAM_IPC", sock);
-        }
-        cmd.env("PIULINK_COMPANION_HOST", &host_only);
-        cmd.env("PIULINK_COMPANION_PORT", "48011");
-        if self.paths.microphone_bin.exists() {
-            cmd.env("PIULINK_MIC_CAPTURE_BIN", &self.paths.microphone_bin);
         }
         if let Some(ref l) = lease {
             cmd.env("PIULINK_DISPLAY_LEASE", l);
@@ -549,13 +631,33 @@ impl MacRuntime {
         {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             g.stream_last_error = None;
+            g.live_session_id = lease.clone();
+            g.live_telemetry = None;
+            g.active_stream_host = Some(host_only.clone());
+            g.active_stream_app = Some(app.to_owned());
         }
         let mut child = cmd
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("启动 PiuLinkStream 失败：{e}"))?;
+        if let Some(stdout) = child.stdout.take() {
+            let shared = Arc::clone(&self.shared);
+            thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if let Some(sid) = trimmed.strip_prefix("PIULINK_SESSION_ID=") {
+                        let sid = sid.trim();
+                        if !sid.is_empty() {
+                            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            g.live_session_id = Some(sid.to_owned());
+                            g.dirty = true;
+                        }
+                    }
+                }
+            });
+        }
         if let Some(stderr) = child.stderr.take() {
             let shared = Arc::clone(&self.shared);
             thread::spawn(move || {
@@ -579,5 +681,103 @@ impl MacRuntime {
             });
         }
         Ok(())
+    }
+
+    pub fn send_live_ipc_command(&self, payload: Value) -> Result<(), String> {
+        let Some(ref ipc) = self.live_ipc else {
+            return Err("当前没有活跃的串流 IPC 通道。".into());
+        };
+        ipc.send_command(&payload)
+    }
+
+    pub fn active_stream_host(&self) -> Option<String> {
+        let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.active_stream_host.clone()
+    }
+
+    pub fn active_session_id(&self) -> Option<String> {
+        let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.live_session_id.clone()
+    }
+
+    pub fn active_stream_app(&self) -> Option<String> {
+        let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.active_stream_app.clone()
+    }
+
+    pub fn resolve_companion_host(&self, device: &DeviceEntry) -> Result<String, String> {
+        let resolved = self.resolve_device_endpoint(device, None)?;
+        Ok(extract_host_from_target(&resolved).to_owned())
+    }
+
+    pub fn refresh_companion_displays(
+        &self,
+        device: &DeviceEntry,
+    ) -> Result<Vec<CompanionDisplayItem>, String> {
+        let host = self.resolve_companion_host(device)?;
+        fetch_companion_displays(&host, 48011)
+    }
+
+    pub fn call_session_display(
+        &self,
+        device: Option<&DeviceEntry>,
+        session_id_override: Option<&str>,
+        action_payload: Value,
+    ) -> Result<Value, String> {
+        let host = match self.active_stream_host() {
+            Some(h) => h,
+            None => {
+                let dev = device.ok_or_else(|| "当前未连接任何主机。".to_owned())?;
+                self.resolve_companion_host(dev)?
+            }
+        };
+        let session_id = session_id_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| self.active_session_id())
+            .ok_or_else(|| "当前串流尚未建立伴随会话 sessionId。".to_owned())?;
+        call_companion_session_display(&host, 48011, &session_id, action_payload)
+    }
+
+    pub fn transfer_roots(&self, device: &DeviceEntry) -> Result<Value, String> {
+        let host = self.resolve_companion_host(device)?;
+        companion_transfer_roots(&host, 48011)
+    }
+
+    pub fn transfer_list(&self, device: &DeviceEntry, path: &str) -> Result<Value, String> {
+        let host = self.resolve_companion_host(device)?;
+        companion_transfer_list(&host, 48011, path)
+    }
+
+    pub fn transfer_download(
+        &self,
+        device: &DeviceEntry,
+        remote_path: &str,
+        local_dest: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let host = self.resolve_companion_host(device)?;
+        let dest = match local_dest.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => PathBuf::from(p),
+            None => {
+                let file_name = remote_path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("downloaded_file");
+                file_inbox_dir().join(file_name)
+            }
+        };
+        companion_transfer_download(&host, 48011, remote_path, &dest)
+    }
+
+    pub fn transfer_upload(
+        &self,
+        device: &DeviceEntry,
+        local_path: &str,
+        remote_dir: &str,
+    ) -> Result<Value, String> {
+        let host = self.resolve_companion_host(device)?;
+        companion_transfer_upload(&host, 48011, Path::new(local_path), remote_dir)
     }
 }

@@ -207,6 +207,15 @@ impl VirtualDeviceManager {
         })
     }
 
+    pub fn has_display_package(&self) -> bool {
+        self.driver_search_dirs.iter().any(|dir| {
+            dir.join("display").join("MttVDD.inf").is_file()
+                || dir.join("MttVDD.inf").is_file()
+                || dir.join("display").join("PiuLinkDisplay.inf").is_file()
+                || dir.join("PiuLinkDisplay.inf").is_file()
+        })
+    }
+
     /// Probes Windows registry (PowerShell-free) for installed virtual displays, mics, and speakers.
     pub fn probe(&self) -> VirtualDeviceStatus {
         let probed = probe_virtual_devices_registry();

@@ -108,7 +108,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                 }
                 "recoverWindows" => update_host_prefs(|hp| hp.recover_windows = *value)?,
                 "sessionGuardian" => update_host_prefs(|hp| hp.session_guardian = *value)?,
-                "autoUnlockAgent" => update_host_prefs(|hp| hp.auto_unlock_agent = *value)?,
+                "autoUnlockEnabled" => update_host_prefs(|hp| hp.auto_unlock_enabled = *value)?,
                 "exclusiveDisplay" => update_host_prefs(|hp| hp.exclusive_display = *value)?,
                 "smartDisplay" => update_host_prefs(|hp| {
                     hp.smart_display = *value;
@@ -142,7 +142,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                             "powershell",
                             "-NoExit",
                             "-Command",
-                            "if (Get-Command winget -ErrorAction SilentlyContinue) { winget install --id VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements } else { Write-Host 'winget not found; opening Virtual Display Driver GitHub Releases...'; Start-Process 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases' }",
+                            "winget install --id VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements",
                         ])
                         .spawn()
                         .map_err(|e| format!("启动 WinGet 安装虚拟屏驱动失败：{e}"))?;
@@ -334,8 +334,11 @@ fn build_state() -> State {
         auto_start: host_prefs.auto_start || is_registry_autostart_enabled(),
         silent_start: load_tray_prefs().silent_start,
         recover_windows: host_prefs.recover_windows,
+        exclusive_display: host_prefs.exclusive_display,
+        smart_display: host_prefs.smart_display,
+        static_low_hz: host_prefs.static_low_hz,
         session_guardian: host_prefs.session_guardian,
-        auto_unlock_agent: host_prefs.auto_unlock_agent,
+        auto_unlock_enabled: host_prefs.auto_unlock_enabled,
         vdd_installed: vdev.vdd_installed,
         vdd_enabled: vdev.vdd_enabled,
         vdd_status: vdev.vdd_status,
@@ -466,7 +469,7 @@ fn update_devices_json(f: impl FnOnce(&mut Value) -> Result<(), String>) -> Resu
     f(&mut root)?;
     let encoded =
         serde_json::to_string_pretty(&root).map_err(|e| format!("序列化设备配置失败：{e}"))?;
-    crate::devices::write_text_atomic(&path, &encoded).map_err(|e| format!("保存设备配置失败：{e}"))
+    fs::write(&path, encoded).map_err(|e| format!("保存设备配置失败：{e}"))
 }
 
 static AUTHORITY: OnceLock<Arc<Mutex<DeviceAccessAuthority>>> = OnceLock::new();
@@ -579,7 +582,7 @@ fn save_tray_prefs(prefs: &TrayPrefs) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
     }
     let body = serde_json::to_string_pretty(prefs).map_err(|e| format!("序列化失败：{e}"))?;
-    crate::devices::write_text_atomic(&path, &body).map_err(|e| format!("写入托盘配置失败：{e}"))
+    fs::write(path, body).map_err(|e| format!("写入托盘配置失败：{e}"))
 }
 
 fn wait_for_service_stopped_with(

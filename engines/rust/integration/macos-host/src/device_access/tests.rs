@@ -382,6 +382,7 @@ fn revoking_remembered_trust_clears_grants_without_erasing_the_certificate_bindi
         reloaded.trusted_devices(),
         [TrustedDevice {
             fingerprint: other_fingerprint,
+            cert_fingerprint: hex::encode(other.owner),
             name: "Mac 客户端".into(),
         }]
     );

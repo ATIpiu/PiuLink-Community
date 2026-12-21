@@ -153,21 +153,31 @@ impl AppleAppController {
                         .get("password")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty());
+                    let pre_verified = payload
+                        .get("passwordVerified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     #[cfg(target_os = "macos")]
-                    if let (Some(ref rt), Some(pwd)) = (&self.mac_rt, supplied_pwd) {
-                        if let Err(err) = rt.verify_password(pwd) {
-                            self.state.form_error = Some(err.clone());
-                            return Some(DispatchResult::err(action, err));
+                    if let Some(ref rt) = self.mac_rt {
+                        if let Some(pwd) = supplied_pwd {
+                            if let Err(err) = rt.verify_password(pwd) {
+                                self.state.form_error = Some(err.clone());
+                                return Some(DispatchResult::err(action, err));
+                            }
+                        } else {
+                            let mut res = DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
+                            res.requires_password_verification = true;
+                            self.state.form_error = Some(res.message.clone());
+                            return Some(res);
                         }
-                    } else {
+                    } else if !pre_verified && supplied_pwd.is_none() {
                         let mut res = DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
                         res.requires_password_verification = true;
                         self.state.form_error = Some(res.message.clone());
                         return Some(res);
                     }
                     #[cfg(not(target_os = "macos"))]
-                    {
-                        let _ = supplied_pwd;
+                    if !pre_verified && supplied_pwd.is_none() {
                         let mut res = DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
                         res.requires_password_verification = true;
                         self.state.form_error = Some(res.message.clone());

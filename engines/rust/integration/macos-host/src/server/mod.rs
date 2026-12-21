@@ -326,6 +326,7 @@ pub(crate) fn run() -> Result<()> {
     let command_host = host.clone();
     thread::spawn(move || command_host.commands(diagnostics));
     let mut next_guardian_poll = Instant::now();
+    let mut had_active_session = false;
     let mut next_bonjour_check = Instant::now() + Duration::from_secs(5);
     while !host.stopped.load(Ordering::Acquire) && !SIGNAL_STOP.load(Ordering::Acquire) {
         for (listener, protocol) in [
@@ -360,6 +361,11 @@ pub(crate) fn run() -> Result<()> {
         host.reap_file_tunnels();
         let now = Instant::now();
         if now >= next_guardian_poll {
+            let active_now = host.sessions.current_application().is_some();
+            if had_active_session && !active_now {
+                println!("Client session ended");
+            }
+            had_active_session = active_now;
             if let Some(id) = host.sessions.poll_guardian(now) {
                 println!("Session guardian released {id}");
             }
