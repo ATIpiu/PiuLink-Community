@@ -62,7 +62,9 @@ final class GameHudController {
                 .putBoolean("checkbox_enable_perf_overlay", visible)
                 .putString("hud_mode", modeKey(game.hudMode))
                 .apply();
-        game.performanceOverlayView.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (!visible) {
+            game.performanceOverlayView.setVisibility(View.GONE);
+        }
         if (prevMode != Game.HUD_MODE_DETAILED && game.hudMode == Game.HUD_MODE_DETAILED) {
             LimeLog.infoEvent("stream.hud.detailed_log_started", "stream-hud",
                     "高级 HUD 已开启，自动开始记录串流详细日志", null, null);
@@ -73,6 +75,10 @@ final class GameHudController {
         if (visible) {
             refreshRustHudNow(false);
             startTicker();
+            if (game.performanceOverlayView.hasRows()) {
+                game.performanceOverlayView.setVisibility(View.VISIBLE);
+                game.updatePerformanceOverlayGeometry();
+            }
         } else {
             stopTicker();
         }
@@ -115,8 +121,13 @@ final class GameHudController {
         }
         String formatted = PiuLinkRustBridge.nativeFormatHud(
                 modeKey(game.hudMode), rttMs, rttVarMs, targetKbps, route, extra);
-        if (formatted != null && !formatted.isEmpty()) {
+        if (formatted != null && !formatted.isEmpty()
+                && !game.performanceOverlayView.hasStructuredRows()) {
             game.performanceOverlayView.setText(formatted);
+            if (!game.isHidingOverlays && game.performanceOverlayView.hasRows()) {
+                game.performanceOverlayView.setVisibility(View.VISIBLE);
+                game.updatePerformanceOverlayGeometry();
+            }
         }
         if (allowLog && game.hudMode == Game.HUD_MODE_DETAILED && game.connected && !game.streamPageStopped) {
             String logLine = PiuLinkRustBridge.nativeFormatHudLogLine(

@@ -655,5 +655,20 @@
     <string name="toast_rendezvous_servers_reset">Restored default rendezvous servers.</string>
     <string name="toast_rendezvous_servers_invalid">No valid HTTPS server URLs found. Use https://host[:port]/piulink/</string>
     <string name="stream_osc_reset_done">On-screen controller layout reset to default.</string>
+    <string name="stream_gesture_drag_hint">Drag</string>
+    <string name="stream_gesture_scroll_hint">Scroll</string>
+    <string name="perf_row_video">Video</string>
+    <string name="perf_row_transport">Link</string>
+    <string name="perf_row_decode">Decode</string>
+    <string name="perf_row_rate">Bitrate</string>
+    <string name="perf_row_mode">Mode</string>
+    <string name="perf_video_detail">req %1$d · rx %2$.0f · render %3$.0f FPS</string>
+    <string name="perf_transport_value">%1$.1f Mbps</string>
+    <string name="perf_transport_detail">loss %1$.1f%% · RTT %2$d±%3$d ms</string>
+    <string name="perf_rate_value">P25 %1$s</string>
+    <string name="perf_rate_detail">budget %1$.1f Mbps · target %2$s</string>
+    <string name="perf_rate_unsupported_value">budget %1$.1f Mbps</string>
+    <string name="perf_rate_unsupported_detail">Host target unavailable</string>
+    <string name="perf_mode_detail">content adaptive %1$s</string>
 </resources>
 

@@ -1065,17 +1065,14 @@ public final class SessionDisplayControls {
         if (video == null || key.length() != 64) return null;
         int width = video.optInt("width"), height = video.optInt("height"), current = video.optInt("fps");
         if (width <= 0 || height <= 0 || current <= 0) return null;
-        int[] modes = MoonBridge.rustStreamModeChoices(width, height, current, true);
-        List<Integer> rates = new ArrayList<>();
+        List<Integer> rates = StreamFrameRateChoices.supported(width, height, current,
+                (w, h, fps) -> streamMode.supports(w, h, fps));
         List<String> labels = new ArrayList<>();
-        for (int offset = 2; offset < modes.length; offset += 3) {
-            int fps = modes[offset];
-            if (fps == current || streamMode.supports(width, height, fps)) {
-                rates.add(fps);
-                labels.add(activity.getString(R.string.stream_mode_fps, fps));
-            }
+        for (int fps : rates) {
+            labels.add(activity.getString(R.string.stream_mode_fps, fps));
         }
         if (rates.isEmpty()) return null;
+        StreamFrameRateChoices.rememberStreamChoices(activity, width, height, rates);
         return buildBentoModeTile(R.string.session_fps, current + " FPS",
                 R.string.stream_device_frame_rate_explained, R.drawable.ic_stream_clock, labels, rates.indexOf(current),
                 which -> request("stream-mode", key, -1, activity.getString(R.string.stream_device_frame_rate_changing),

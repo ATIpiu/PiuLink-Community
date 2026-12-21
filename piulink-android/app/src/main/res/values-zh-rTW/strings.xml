@@ -320,4 +320,19 @@
     <string name="settings_auto_unlock_status_saved">已配置</string>
     <string name="settings_auto_unlock_status_unset">未設置</string>
     <string name="update_open_website">前往官網下載</string>
+<string name="stream_gesture_drag_hint">拖動</string>
+    <string name="stream_gesture_scroll_hint">捲動</string>
+    <string name="perf_row_video">畫面</string>
+    <string name="perf_row_transport">傳輸</string>
+    <string name="perf_row_decode">解碼</string>
+    <string name="perf_row_rate">碼率</string>
+    <string name="perf_row_mode">策略</string>
+    <string name="perf_video_detail">請求 %1$d · 接收 %2$.0f · 渲染 %3$.0f FPS</string>
+    <string name="perf_transport_value">%1$.1f Mbps</string>
+    <string name="perf_transport_detail">丟幀 %1$.1f%% · RTT %2$d±%3$d ms</string>
+    <string name="perf_rate_value">P25 %1$s</string>
+    <string name="perf_rate_detail">預算 %1$.1f Mbps · 目標 %2$s</string>
+    <string name="perf_rate_unsupported_value">預算 %1$.1f Mbps</string>
+    <string name="perf_rate_unsupported_detail">Host 目標不可用</string>
+    <string name="perf_mode_detail">內容調碼 %1$s</string>
 </resources>

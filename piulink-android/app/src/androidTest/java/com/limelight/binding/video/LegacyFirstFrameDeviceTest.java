@@ -59,7 +59,7 @@ public class LegacyFirstFrameDeviceTest {
             MediaCodecDecoderRenderer decoder = new MediaCodecDecoderRenderer(activity, prefs,
                     error -> { throw new AssertionError(error); }, 0, false, false, "",
                     new PerfOverlayListener() {
-                        public void onPerfUpdate(String text) {}
+                        public void onPerfUpdate(PerformanceOverlayData data) {}
                         public void onVideoSizeRendered(int width, int height) {}
                         public void onVideoThroughputSample(int kbps, int lost, int frames, int rtt, long time) {}
                         public void onFirstVideoFrameRendered() {

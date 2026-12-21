@@ -8,6 +8,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntPredicate;
 
 
 import com.limelight.BuildConfig;
@@ -16,6 +17,7 @@ import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.preferences.GlPreferences;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import android.annotation.TargetApi;
@@ -24,6 +26,7 @@ import android.content.Context;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
+import android.net.ConnectivityManager;
 import android.media.MediaCodec.BufferInfo;
 import android.media.MediaCodec.CodecException;
 import android.os.Build;
@@ -76,6 +79,77 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         if (caps == null && width == initialWidth && height == initialHeight) caps = frameRateCaps;
         return caps != null && width <= maxDecodeWidth && height <= maxDecodeHeight &&
                 width % 2 == 0 && height % 2 == 0 && caps.areSizeAndRateSupported(width, height, fps);
+    }
+
+    /** Decoder capability check used before a stream exists, matching the live-mode gate. */
+    public static IntPredicate settingsLiveFrameRateSupport(Activity activity,
+                                                            PreferenceConfiguration prefs,
+                                                            int width, int height) {
+        if (activity == null || prefs == null || width <= 0 || height <= 0 ||
+                (width & 1) != 0 || (height & 1) != 0) {
+            return fps -> false;
+        }
+        try {
+            MediaCodecHelper.initialize(activity, GlPreferences.readPreferences(activity).glRenderer);
+            DecoderChoice choice = findSettingsLiveDecoder(activity, prefs, width, height);
+            if (choice == null || choice.decoder == null) {
+                return fps -> false;
+            }
+            MediaCodecInfo.VideoCapabilities caps =
+                    choice.decoder.getCapabilitiesForType(choice.mimeType).getVideoCapabilities();
+            return fps -> fps > 0 && caps.areSizeAndRateSupported(width, height, fps);
+        } catch (RuntimeException | LinkageError ignored) {
+            return fps -> false;
+        }
+    }
+
+    private static final class DecoderChoice {
+        final MediaCodecInfo decoder;
+        final String mimeType;
+
+        DecoderChoice(MediaCodecInfo decoder, String mimeType) {
+            this.decoder = decoder;
+            this.mimeType = mimeType;
+        }
+    }
+
+    private static DecoderChoice findSettingsLiveDecoder(Activity activity, PreferenceConfiguration prefs,
+                                                         int width, int height) {
+        boolean metered = false;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) activity.getSystemService(Context.CONNECTIVITY_SERVICE);
+            metered = cm != null && cm.isActiveNetworkMetered();
+        } catch (RuntimeException ignored) {
+        }
+        PreferenceConfiguration.FormatOption format = prefs.videoFormat;
+        boolean preferAv1 = format == PreferenceConfiguration.FormatOption.FORCE_AV1 ||
+                (format == PreferenceConfiguration.FormatOption.AUTO &&
+                        (metered || (long) width * height > 1920L * 1080L));
+
+        if (format == PreferenceConfiguration.FormatOption.FORCE_AV1) {
+            MediaCodecInfo av1 = MediaCodecHelper.findProbableSafeDecoder("video/av01", -1);
+            if (av1 != null) return new DecoderChoice(av1, "video/av01");
+        }
+        if (preferAv1 && format == PreferenceConfiguration.FormatOption.AUTO) {
+            MediaCodecInfo av1 = MediaCodecHelper.findProbableSafeDecoder("video/av01", -1);
+            if (av1 != null && MediaCodecHelper.isDecoderWhitelistedForAv1(av1)) {
+                return new DecoderChoice(av1, "video/av01");
+            }
+        }
+        if (format != PreferenceConfiguration.FormatOption.FORCE_H264 &&
+                format != PreferenceConfiguration.FormatOption.FORCE_AV1) {
+            MediaCodecInfo hevc = MediaCodecHelper.findProbableSafeDecoder("video/hevc", -1);
+            if (hevc != null && (format == PreferenceConfiguration.FormatOption.FORCE_HEVC ||
+                    MediaCodecHelper.decoderIsWhitelistedForHevc(hevc))) {
+                return new DecoderChoice(hevc, "video/hevc");
+            }
+        }
+        MediaCodecInfo avc = MediaCodecHelper.findProbableSafeDecoder(
+                "video/avc", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
+        if (avc == null) {
+            avc = MediaCodecHelper.findFirstDecoder("video/avc");
+        }
+        return avc == null ? null : new DecoderChoice(avc, "video/avc");
     }
 
     private void readOutputSize() {
@@ -1571,35 +1645,45 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 }
 
                 float decodeTimeMs = (float)lastTwo.decoderTimeMs / lastTwo.totalFramesReceived;
-                StringBuilder sb = new StringBuilder();
                 float lossPercent = lastTwo.totalFrames > 0
                         ? (float) lastTwo.framesLost / lastTwo.totalFrames * 100 : 0;
-                sb.append(context.getString(R.string.perf_compact_video,
-                        decodedSize == null ? initialWidth : decodedSize.getWidth(), decodedSize == null ? initialHeight : decodedSize.getHeight(),
-                        fps.receivedFps, fps.renderedFps, refreshRate)).append('\n');
-                sb.append(context.getString(R.string.perf_compact_network,
-                        receivedVideoMbps, lossPercent, (int)(rttInfo >> 32), (int)rttInfo)).append('\n');
-                sb.append(context.getString(R.string.perf_overlay_decoder, decoder));
+                List<PerformanceOverlayData.Row> perfRows = new ArrayList<>();
+                perfRows.add(new PerformanceOverlayData.Row(
+                        context.getString(R.string.perf_row_video),
+                        (decodedSize == null ? initialWidth : decodedSize.getWidth())
+                                + "×" + (decodedSize == null ? initialHeight : decodedSize.getHeight()),
+                        context.getString(R.string.perf_video_detail,
+                                refreshRate, fps.receivedFps, fps.renderedFps)));
+                perfRows.add(new PerformanceOverlayData.Row(
+                        context.getString(R.string.perf_row_transport),
+                        context.getString(R.string.perf_transport_value, receivedVideoMbps),
+                        context.getString(R.string.perf_transport_detail,
+                                lossPercent, (int)(rttInfo >> 32), (int)rttInfo)));
+
+                List<String> decodeParts = new ArrayList<>();
                 if ((videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0) {
-                    sb.append(" (10-bit)");
+                    decodeParts.add("10-bit");
                 }
                 int transfer = outputTransfer;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     if (transfer == MediaFormat.COLOR_TRANSFER_ST2084) {
-                        sb.append(" | HDR PQ");
+                        decodeParts.add("HDR PQ");
                     } else if (transfer == MediaFormat.COLOR_TRANSFER_HLG) {
-                        sb.append(" | HDR HLG");
+                        decodeParts.add("HDR HLG");
                     } else if (transfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO) {
-                        sb.append(" | SDR");
+                        decodeParts.add("SDR");
                     }
                 }
+                decodeParts.add(context.getString(R.string.perf_compact_decode, decodeTimeMs));
                 if (lastTwo.framesWithHostProcessingLatency > 0) {
-                    sb.append(" | ").append(context.getString(R.string.perf_compact_host_latency,
+                    decodeParts.add(context.getString(R.string.perf_compact_host_latency,
                             (float)lastTwo.totalHostProcessingLatency / 10 /
                                     lastTwo.framesWithHostProcessingLatency));
                 }
-                sb.append(" | ").append(context.getString(R.string.perf_compact_decode, decodeTimeMs));
-                perfListener.onPerfUpdate(sb.toString());
+                perfRows.add(new PerformanceOverlayData.Row(
+                        context.getString(R.string.perf_row_decode), decoder,
+                        String.join(" · ", decodeParts)));
+                perfListener.onPerfUpdate(new PerformanceOverlayData(perfRows));
             }
 
             globalVideoStats.add(activeWindowVideoStats);

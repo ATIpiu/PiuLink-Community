@@ -315,7 +315,7 @@ public final class LocalCursorEmulatorDeviceTest {
         String appId = stream.getPackageName();
         var handle = device.wait(Until.findObject(By.res(appId, "streamMenuHandle")), 3_000);
         assertNotNull("The left shortcut handle should be visible", handle);
-        android.widget.TextView overlay = stream.findViewById(R.id.performanceOverlay);
+        com.limelight.ui.PerformanceOverlayView overlay = stream.findViewById(R.id.performanceOverlay);
         assertEquals(View.GONE, (int) onMain(instrumentation, overlay::getVisibility));
 
         handle.click();
@@ -328,7 +328,7 @@ public final class LocalCursorEmulatorDeviceTest {
         performance.click();
         assertTrue("The live overlay should display nonempty statistics",
                 await(() -> onMain(instrumentation, () -> overlay.isShown()
-                        && overlay.getText().length() > 0), 6_000));
+                        && overlay.hasRows()), 6_000));
         assertTrue(device.findObject(label).isChecked());
         assertTrue(prefs.getBoolean(key, false));
 

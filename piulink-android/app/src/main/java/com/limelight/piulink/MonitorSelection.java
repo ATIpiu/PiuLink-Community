@@ -8,6 +8,7 @@ import com.limelight.utils.TouchDialog;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.SystemClock;
 import android.view.KeyEvent;
@@ -42,10 +43,11 @@ public final class MonitorSelection {
     private static final String EXCLUSIVE_SUFFIX = ":exclusive";
     private static final String SUPER_SCREEN_SUFFIX = ":super_screen";
     private static final String PREFER_SUPER_SCREEN_SUFFIX = ":prefer_super_screen";
-    private static final String DISPLAY_MODE_SUFFIX = ":prefer_display_mode";
+private static final String DISPLAY_MODE_SUFFIX = ":prefer_display_mode";
     public static final String DISPLAY_MODE_PHYSICAL = "physical";
     public static final String DISPLAY_MODE_SUPER = "super";
     public static final String DISPLAY_MODE_VIRTUAL_EXT = "virtual_extension";
+    public static final String PREF_GLOBAL_DEFAULT_VIRTUAL_SCREEN = "checkbox_global_default_virtual_screen";
     static final String PORTRAIT_SUPER_SCREEN = "prefer_portrait_super_screen";
     private static final int CAPTURE_LIVE = 1, PREPARE_TOPOLOGY = 2, TOGGLE_EXCLUSIVE = 3;
     private static final String SCALE_SUFFIX = ":windows_scale:";
@@ -146,6 +148,29 @@ public final class MonitorSelection {
         return draft == null ? gathersWindows(activity, host) : draft;
     }
 
+public static boolean isGlobalDefaultVirtualScreen(android.content.Context context) {
+        if (context == null) return false;
+        return android.preference.PreferenceManager.getDefaultSharedPreferences(context)
+                .getBoolean(PREF_GLOBAL_DEFAULT_VIRTUAL_SCREEN, false);
+    }
+
+    public static void setGlobalDefaultVirtualScreen(android.content.Context context, boolean enabled) {
+        if (context == null) return;
+        android.preference.PreferenceManager.getDefaultSharedPreferences(context).edit()
+                .putBoolean(PREF_GLOBAL_DEFAULT_VIRTUAL_SCREEN, enabled)
+                .apply();
+        // Make the new global default take effect for all hosts; explicit per-host choices
+        // made later inside the stream still override it until this switch changes again.
+        SharedPreferences saved = context.getSharedPreferences(PREFERENCES, 0);
+        SharedPreferences.Editor editor = saved.edit();
+        for (String savedKey : new ArrayList<>(saved.getAll().keySet())) {
+            if (savedKey.endsWith(DISPLAY_MODE_SUFFIX) || savedKey.endsWith(PREFER_SUPER_SCREEN_SUFFIX)) {
+                editor.remove(savedKey);
+            }
+        }
+        editor.apply();
+    }
+
     public static String getPreferredDisplayMode(android.content.Context context, String host) {
         if (context == null || host == null || host.isEmpty()) return DISPLAY_MODE_PHYSICAL;
         SharedPreferences prefs = context.getSharedPreferences(PREFERENCES, 0);
@@ -154,8 +179,11 @@ public final class MonitorSelection {
         if (DISPLAY_MODE_SUPER.equals(mode) || DISPLAY_MODE_VIRTUAL_EXT.equals(mode) || DISPLAY_MODE_PHYSICAL.equals(mode)) {
             return mode;
         }
-        return prefs.getBoolean(base + PREFER_SUPER_SCREEN_SUFFIX, false)
-                ? DISPLAY_MODE_SUPER : DISPLAY_MODE_PHYSICAL;
+        if (prefs.contains(base + PREFER_SUPER_SCREEN_SUFFIX)) {
+            return prefs.getBoolean(base + PREFER_SUPER_SCREEN_SUFFIX, false)
+                    ? DISPLAY_MODE_SUPER : DISPLAY_MODE_PHYSICAL;
+        }
+        return isGlobalDefaultVirtualScreen(context) ? DISPLAY_MODE_SUPER : DISPLAY_MODE_PHYSICAL;
     }
 
     public static void setPreferredDisplayMode(android.content.Context context, String host, String mode) {
@@ -230,8 +258,13 @@ public final class MonitorSelection {
                 return;
             }
             String saved = preferences(activity).getString(key(host) + DEVICE_SUFFIX, "");
+            if (!virtualApp && preferences(activity).getBoolean(key(host) + ":virtual", false)) {
+                // Physical default must not reuse a previously remembered virtual display.
+                saved = "";
+            }
+            final String savedDisplay = saved;
             boolean effectiveVirtualApp = virtualApp;
-            DisplayInventoryClient.Display target = DisplayInventoryClient.defaultDisplay(inventory, saved, effectiveVirtualApp);
+            DisplayInventoryClient.Display target = DisplayInventoryClient.defaultDisplay(inventory, savedDisplay, effectiveVirtualApp);
             if (target != null && !activity.isFinishing() && !activity.isDestroyed() && isCurrent(activity, selected)) {
                 int width = 0, height = 0, fps = 0;
                 boolean needVirtualPicker = false;
@@ -272,7 +305,7 @@ public final class MonitorSelection {
                 if (target == null) {
                     loading.dismiss();
                     DisplayInventoryClient.Display current = DisplayInventoryClient.activeDesktop(inventory);
-                    if (!saved.isEmpty() && current != null && !current.virtual) {
+                    if (!savedDisplay.isEmpty() && current != null && !current.virtual) {
                         Runnable useDesktop = () -> {
                             ((GuardedSelection) selected).gatherDraft = false;
                             DisplayInventoryClient.Mode mode = physicalMode(activity, host, address, current);
@@ -376,6 +409,10 @@ public final class MonitorSelection {
 
     static void rememberStreamFps(Activity activity, String host, boolean virtual, int fps, String revision) {
         if (fps <= 0) return;
+        // Keep the global settings row in sync with the rate just selected inside the stream,
+        // and drop older per-host FPS memories so every host follows the single global choice.
+        rememberGlobalStreamFps(activity, fps);
+        clearPerHostFpsOverrides(activity);
         if (virtual) {
             String superProfile = displayProfile(baseDisplayProfile(host), true);
             SharedPreferences.Editor editor = preferences(activity).edit()
@@ -391,6 +428,37 @@ public final class MonitorSelection {
         String key = key(baseDisplayProfile(host)) + STREAM_RESOLUTION_SUFFIX;
         preferences(activity).edit().putInt(key + "fps", fps)
                 .putString(key + "fps_revision", effectiveRevision).apply();
+    }
+
+    private static void rememberGlobalStreamFps(Context context, int fps) {
+        if (context == null || fps <= 0) return;
+        android.preference.PreferenceManager.getDefaultSharedPreferences(context).edit()
+                .putString("list_fps", String.valueOf(fps)).apply();
+    }
+
+    /**
+     * Apply a rate chosen on the global settings page. Clear older per-host FPS memories so a
+     * previous in-stream selection cannot override the value the user just picked.
+     */
+    public static void applyGlobalStreamFps(Context context, int fps) {
+        if (context == null || fps <= 0) return;
+        rememberGlobalStreamFps(context, fps);
+        clearPerHostFpsOverrides(context);
+    }
+
+    private static void clearPerHostFpsOverrides(Context context) {
+        SharedPreferences saved = context.getSharedPreferences(PREFERENCES, 0);
+        SharedPreferences.Editor editor = saved.edit();
+        boolean changed = false;
+        for (String savedKey : new ArrayList<>(saved.getAll().keySet())) {
+            if (savedKey.endsWith(STREAM_RESOLUTION_SUFFIX + "fps") ||
+                    savedKey.endsWith(STREAM_RESOLUTION_SUFFIX + "fps_revision") ||
+                    savedKey.endsWith(REFRESH_RATE_SUFFIX)) {
+                editor.remove(savedKey);
+                changed = true;
+            }
+        }
+        if (changed) editor.apply();
     }
 
     public static void syncSavedSessionDisplay(Activity activity, String hostUuid, String address,
@@ -818,6 +886,9 @@ public final class MonitorSelection {
                 if (!isCurrent(activity, selection)) return;
                 selection.captureChanged.move(desktop.width, desktop.height);
                 if (virtual) {
+                    if (desktop.fps > 0) {
+                        rememberStreamFps(activity, host, true, desktop.fps, revision);
+                    }
                     SharedPreferences.Editor editor = preferences(activity).edit()
                             .putString(key(superProfile) + RESOLUTION_SUFFIX, desktop.resolution())
                             .putInt(key(superProfile) + REFRESH_RATE_SUFFIX, desktop.fps);
@@ -834,6 +905,10 @@ public final class MonitorSelection {
                 if (!isCurrent(activity, selection)) return;
                 liveSuperScreen[0] = superScreen;
                 setSuperScreenPreferred(activity, physicalProfile, superScreen);
+                if (fps > 0) {
+                    rememberStreamFps(activity, host, superScreen, fps,
+                            PreferenceConfiguration.displaySettingsRevision(activity));
+                }
                 selection.streamMode.superScreenSwitched(superScreen, width, height, fps);
             }
         };
@@ -987,7 +1062,7 @@ public final class MonitorSelection {
                 try {
                     int w = Integer.parseInt(parts[0].trim());
                     int h = Integer.parseInt(parts[1].trim());
-                    int fps = savedFps > 0 ? savedFps : 60;
+                    int fps = savedFps > 0 ? savedFps : PreferenceConfiguration.readPreferences(activity).fps;
                     if (w >= 640 && h >= 360 && (streamMode == null || streamMode.supports(w, h, fps))) {
                         return new DisplayInventoryClient.Mode(w, h, fps);
                     }
@@ -1345,7 +1420,8 @@ public final class MonitorSelection {
         String resolution = saved.getString(key(host) + RESOLUTION_SUFFIX,
                 saved.getString(key(superProfile) + RESOLUTION_SUFFIX, "1920x1080"));
         int fps = saved.getInt(key(host) + REFRESH_RATE_SUFFIX,
-                saved.getInt(key(superProfile) + REFRESH_RATE_SUFFIX, 60));
+                saved.getInt(key(superProfile) + REFRESH_RATE_SUFFIX,
+                        PreferenceConfiguration.readPreferences(activity).fps));
         return selectPreferredVirtualMode(resolution, fps, modes, preferPortrait(activity));
     }
 
@@ -2113,7 +2189,7 @@ public final class MonitorSelection {
             boolean routeChanged = !matchesSavedRoute(activity, host, display.deviceId, exclusive);
             boolean sameMode = !display.virtual ||
                     ((width + "x" + height).equals(preferences(activity).getString(key(host) + RESOLUTION_SUFFIX, "")) &&
-                     fps == preferences(activity).getInt(key(host) + REFRESH_RATE_SUFFIX, 60));
+                     fps == preferences(activity).getInt(key(host) + REFRESH_RATE_SUFFIX, PreferenceConfiguration.readPreferences(activity).fps));
             boolean sameGather = display.virtual || exclusive || desiredGather(activity, host, selected) == gathersWindows(activity, host);
             boolean wasExclusive = preferences(activity).getBoolean(key(host) + EXCLUSIVE_SUFFIX, false);
             if (routeChanged && !wasExclusive && display.isActive() && !display.isSuperScreenTarget() && !exclusive &&

@@ -21,6 +21,7 @@ import com.limelight.binding.video.CrashListener;
 import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.binding.video.PerfOverlayListener;
+import com.limelight.binding.video.PerformanceOverlayData;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.NvConnectionListener;
 import com.limelight.nvstream.StreamConfiguration;
@@ -44,6 +45,7 @@ import com.limelight.piulink.ShortcutRailConfiguration;
 import com.limelight.piulink.ShortcutChord;
 import com.limelight.ui.GameGestures;
 import com.limelight.ui.StreamView;
+import com.limelight.ui.PerformanceOverlayView;
 import com.limelight.utils.Dialog;
 import com.limelight.utils.NetHelper;
 import com.limelight.utils.ServerHelper;
@@ -90,6 +92,7 @@ import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.View.OnGenericMotionListener;
 import android.view.View.OnSystemUiVisibilityChangeListener;
@@ -245,11 +248,28 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private int requestedNotificationOverlayVisibility = View.GONE;
     private int lastConnectionStatus = MoonBridge.CONN_STATUS_OKAY;
     private TextView touchModeMenuButton, touchpadSpeedMenuButton;
-    TextView performanceOverlayView;
+PerformanceOverlayView performanceOverlayView;
     static final int HUD_MODE_OFF = 0;
     static final int HUD_MODE_SIMPLE = 1;
     static final int HUD_MODE_DETAILED = 2;
     int hudMode = HUD_MODE_OFF;
+    private TextView gestureHintView;
+    private final Handler gestureHintHandler = new Handler(Looper.getMainLooper());
+    private final Runnable gestureHintHideRunnable = this::hideGestureHint;
+    private final Runnable gestureLongPressRunnable = this::onGestureLongPress;
+    private static final int GESTURE_HINT_NONE = 0;
+    private static final int GESTURE_HINT_DRAG = 1;
+    private static final int GESTURE_HINT_SCROLL = 2;
+    private static final int TRACKPAD_DRAG_HINT_DELAY_MS = 650;
+    private static final int DIRECT_LONG_PRESS_HINT_DELAY_MS = 520;
+    private int gestureHintMode = GESTURE_HINT_NONE;
+    private boolean gestureFingerDown;
+    private boolean gestureLongPressTriggered;
+    private boolean gestureMultiTouchActive;
+    private float gestureDownX, gestureDownY;
+    private boolean twoFingerScrollTracking;
+    private boolean twoFingerScrollShown;
+    private float twoFingerStartX, twoFingerStartY, twoFingerStartSpan;
     ScrollView shortcutRail;
     GridLayout shortcutRailItems;
     View shortcutRailHandle;
@@ -589,7 +609,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         touchCursor = findViewById(R.id.touchpadLocalCursor);
         layoutPrefs = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
         applyCursorSize(StreamLayout.CURSOR_SIZE.read(layoutPrefs));
-        streamView.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,oright,ob) -> drawTouchPointer());
+        streamView.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,oright,ob) -> {
+            drawTouchPointer();
+            updatePerformanceOverlayGeometry();
+        });
         streamView.setOnGenericMotionListener(this);
         streamView.setOnKeyListener(this);
         streamView.setInputCallbacks(this);
@@ -662,6 +685,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         notificationOverlayView = findViewById(R.id.notificationOverlay);
 
         performanceOverlayView = findViewById(R.id.performanceOverlay);
+        gestureHintView = findViewById(R.id.streamGestureHint);
 
         inputCaptureProvider = InputCaptureManager.getInputCaptureProvider(this, this);
 
@@ -708,7 +732,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         spinner.setMessage(getString(R.string.connection_progress_detail,
                 getString(connectionRouteLabel), getString(R.string.conn_establishing_msg)));
         if (com.limelight.computers.DirectInviteTunnel.isEndpoint(host) && NetHelper.isActiveNetworkVpn(this)) {
-            inviteRouteStatus = "\n" + getString(com.limelight.computers.DirectInviteTunnel.routeLabel(host));
+            inviteRouteStatus = getString(com.limelight.computers.DirectInviteTunnel.routeLabel(host));
         }
         prefConfig.preferAv1ForAuto = AutoCodecPolicy.preferAv1(host, prefConfig.width, prefConfig.height,
                 connMgr.isActiveNetworkMetered());
@@ -787,7 +811,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             }
         }
 
-        // Restore 3-state HUD mode (off / simple / detailed)
+// Restore 3-state HUD mode (off / simple / detailed)
         String savedHudMode = android.preference.PreferenceManager.getDefaultSharedPreferences(this)
                 .getString("hud_mode", null);
         if ("detailed".equals(savedHudMode)) {
@@ -804,7 +828,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         performanceOverlayView.setOnClickListener(v -> cyclePerformanceOverlayMode());
         if (hudMode != HUD_MODE_OFF) {
             performanceOverlayView.setVisibility(View.VISIBLE);
+            updatePerformanceOverlayGeometry();
             startHudTicker();
+            refreshRustHudNow(false);
         }
 
         decoderRenderer = new MediaCodecDecoderRenderer(
@@ -1149,8 +1175,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     virtualKeyOverlay.setHiddenForSystem(false);
                 }
 
-                if (prefConfig.enablePerfOverlay) {
+                if (prefConfig.enablePerfOverlay && performanceOverlayView.hasRows()) {
                     performanceOverlayView.setVisibility(View.VISIBLE);
+                    updatePerformanceOverlayGeometry();
                 }
 
                 notificationOverlayView.setVisibility(requestedNotificationOverlayVisibility);
@@ -1631,6 +1658,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
         dismissTvReconnect();
         cancelActiveTouches();
+        gestureHintHandler.removeCallbacksAndMessages(null);
         if (streamView != null) streamView.removeCallbacks(panFrame);
         panFrameTime = 0;
         if (inputHints != null) { inputHints.close(); inputHints = null; }
@@ -3204,16 +3232,16 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         updateStreamGestureExclusionRects();
 
         if (performanceOverlayView != null) {
-            // Anchor to the window, not the video frame. A wide, content-height
-            // panel keeps the compact rows readable on phones and tablets.
+            // Anchor the card to the visible video frame instead of the window so it never
+            // starts inside a letterboxed black bar.
             FrameLayout.LayoutParams statsParams = (FrameLayout.LayoutParams)
                     performanceOverlayView.getLayoutParams();
             statsParams.gravity = android.view.Gravity.TOP | android.view.Gravity.LEFT;
-            statsParams.leftMargin = dpToPixels(12);
-            statsParams.topMargin = dpToPixels(12);
-            statsParams.width = Math.max(dpToPixels(240), windowWidth - dpToPixels(24));
+            statsParams.leftMargin = 0;
+            statsParams.topMargin = 0;
             statsParams.height = FrameLayout.LayoutParams.WRAP_CONTENT;
             performanceOverlayView.setLayoutParams(statsParams);
+            updatePerformanceOverlayGeometry();
         }
 
         boolean isTablet = getResources().getConfiguration().smallestScreenWidthDp >= 600;
@@ -3708,6 +3736,166 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         };
     }
 
+    private void updateGestureHint(MotionEvent event) {
+        if (gestureHintView == null || prefConfig == null) return;
+        int action = event.getActionMasked();
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+                gestureHintHandler.removeCallbacks(gestureLongPressRunnable);
+                gestureHintHandler.removeCallbacks(gestureHintHideRunnable);
+                hideGestureHint();
+                gestureFingerDown = true;
+                gestureLongPressTriggered = false;
+                gestureMultiTouchActive = false;
+                twoFingerScrollTracking = false;
+                twoFingerScrollShown = false;
+                if (event.getPointerCount() == 1 && isFingerPointer(event, 0)) {
+                    gestureDownX = event.getX(0);
+                    gestureDownY = event.getY(0);
+                    gestureHintHandler.postDelayed(gestureLongPressRunnable,
+                            prefConfig.touchscreenTrackpad
+                                    ? TRACKPAD_DRAG_HINT_DELAY_MS
+                                    : DIRECT_LONG_PRESS_HINT_DELAY_MS);
+                }
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                if (gestureFingerDown) {
+                    gestureMultiTouchActive = true;
+                    gestureLongPressTriggered = false;
+                    gestureHintHandler.removeCallbacks(gestureLongPressRunnable);
+                    if (gestureHintMode == GESTURE_HINT_DRAG) hideGestureHint();
+                    if (event.getPointerCount() == 2 && isFingerPointer(event, 0)
+                            && isFingerPointer(event, 1)) {
+                        startTwoFingerScrollTracking(event);
+                    }
+                }
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (gestureFingerDown && !gestureMultiTouchActive && !gestureLongPressTriggered) {
+                    float dx = event.getX(0) - gestureDownX;
+                    float dy = event.getY(0) - gestureDownY;
+                    int slop = ViewConfiguration.get(this).getScaledTouchSlop();
+                    if (Math.hypot(dx, dy) > Math.max(20f, slop * 2f)) {
+                        gestureHintHandler.removeCallbacks(gestureLongPressRunnable);
+                    }
+                }
+                if (twoFingerScrollTracking) updateTwoFingerScrollTracking(event);
+                break;
+            case MotionEvent.ACTION_POINTER_UP:
+                if (twoFingerScrollTracking) {
+                    twoFingerScrollTracking = false;
+                    if (twoFingerScrollShown) scheduleGestureHintHide(320);
+                }
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                gestureHintHandler.removeCallbacks(gestureLongPressRunnable);
+                boolean hadDragHint = gestureLongPressTriggered || gestureHintMode == GESTURE_HINT_DRAG;
+                boolean hadScrollHint = twoFingerScrollShown || gestureHintMode == GESTURE_HINT_SCROLL;
+                gestureFingerDown = false;
+                gestureLongPressTriggered = false;
+                gestureMultiTouchActive = false;
+                twoFingerScrollTracking = false;
+                twoFingerScrollShown = false;
+                if (hadDragHint || hadScrollHint) scheduleGestureHintHide(360);
+                break;
+        }
+    }
+
+    private static boolean isFingerPointer(MotionEvent event, int index) {
+        return index < event.getPointerCount()
+                && event.getToolType(index) == MotionEvent.TOOL_TYPE_FINGER;
+    }
+
+    private void onGestureLongPress() {
+        if (!gestureFingerDown || gestureMultiTouchActive || isHidingOverlays
+                || streamMenuOpen || shortcutRailOpen) return;
+        gestureLongPressTriggered = true;
+        showGestureHint(GESTURE_HINT_DRAG);
+    }
+
+    private void startTwoFingerScrollTracking(MotionEvent event) {
+        twoFingerScrollTracking = true;
+        twoFingerScrollShown = false;
+        twoFingerStartX = (event.getX(0) + event.getX(1)) * 0.5f;
+        twoFingerStartY = (event.getY(0) + event.getY(1)) * 0.5f;
+        twoFingerStartSpan = (float) Math.hypot(event.getX(1) - event.getX(0),
+                event.getY(1) - event.getY(0));
+    }
+
+    private void updateTwoFingerScrollTracking(MotionEvent event) {
+        if (event.getPointerCount() < 2) return;
+        float midX = (event.getX(0) + event.getX(1)) * 0.5f;
+        float midY = (event.getY(0) + event.getY(1)) * 0.5f;
+        float span = (float) Math.hypot(event.getX(1) - event.getX(0),
+                event.getY(1) - event.getY(0));
+        if (twoFingerScrollShown) return;
+        float dx = midX - twoFingerStartX;
+        float dy = midY - twoFingerStartY;
+        float travel = (float) Math.hypot(dx, dy);
+        float spanChange = Math.abs(span - twoFingerStartSpan);
+        int slop = ViewConfiguration.get(this).getScaledTouchSlop();
+        if (travel < slop && spanChange < slop) return;
+        int kind = MoonBridge.rustPinchClassify(spanChange, travel, slop);
+        if (kind != 1) return;
+        if (!prefConfig.touchscreenTrackpad && viewport.isZoomed()) return;
+        if (Math.abs(dy) < slop * 0.6f || Math.abs(dy) <= Math.abs(dx)) return;
+        twoFingerScrollShown = true;
+        showGestureHint(GESTURE_HINT_SCROLL);
+    }
+
+    private void showGestureHint(int mode) {
+        if (gestureHintView == null || isHidingOverlays || streamMenuOpen || shortcutRailOpen) return;
+        gestureHintHandler.removeCallbacks(gestureHintHideRunnable);
+        gestureHintMode = mode;
+        gestureHintView.animate().cancel();
+        gestureHintView.setText(mode == GESTURE_HINT_DRAG
+                ? R.string.stream_gesture_drag_hint
+                : R.string.stream_gesture_scroll_hint);
+        gestureHintView.setVisibility(View.VISIBLE);
+        gestureHintView.setAlpha(0f);
+        gestureHintView.bringToFront();
+        positionGestureHint();
+        gestureHintView.animate().alpha(1f).setDuration(90).start();
+    }
+
+    private void positionGestureHint() {
+        if (gestureHintView == null || streamView == null) return;
+        int margin = dpToPixels(10);
+        float x = streamView.getLeft() + margin;
+        float y = streamView.getTop() + margin;
+        if (performanceOverlayView != null && performanceOverlayView.getVisibility() == View.VISIBLE
+                && performanceOverlayView.getHeight() > 0) {
+            y += performanceOverlayView.getHeight() + dpToPixels(4);
+        }
+        gestureHintView.setX(Math.max(0f, x));
+        gestureHintView.setY(Math.max(0f, y));
+    }
+
+    private void scheduleGestureHintHide(long delayMs) {
+        gestureHintHandler.removeCallbacks(gestureHintHideRunnable);
+        gestureHintHandler.postDelayed(gestureHintHideRunnable, delayMs);
+    }
+
+    private void hideGestureHint() {
+        gestureHintHandler.removeCallbacks(gestureHintHideRunnable);
+        gestureHintMode = GESTURE_HINT_NONE;
+        if (gestureHintView != null) {
+            gestureHintView.animate().cancel();
+            gestureHintView.setVisibility(View.GONE);
+        }
+    }
+
+    private void cancelGestureHint() {
+        gestureHintHandler.removeCallbacks(gestureLongPressRunnable);
+        gestureFingerDown = false;
+        gestureLongPressTriggered = false;
+        gestureMultiTouchActive = false;
+        twoFingerScrollTracking = false;
+        twoFingerScrollShown = false;
+        hideGestureHint();
+    }
+
     void hideTouchPointer() {
         touchCursorActive = false;
         touchPointerKnown = false;
@@ -3782,6 +3970,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void cancelActiveTouches() {
+        cancelGestureHint();
         resetGameLookTouch();
         for (TouchContext context : touchContextMap) {
             if (context == null) continue;
@@ -5442,12 +5631,32 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         showStreamToast(getString(enabled ? R.string.stream_toast_cursor_on : R.string.stream_toast_cursor_off));
     }
 
-    private String hudModeKey(int mode) {
+private String hudModeKey(int mode) {
         return GameHudController.modeKey(mode);
     }
 
     private String hudModeLabel(int mode) {
         return GameHudController.modeLabel(mode);
+    }
+
+    void updatePerformanceOverlayGeometry() {
+        if (performanceOverlayView == null || streamView == null) return;
+        int margin = dpToPixels(10);
+        int videoWidth = streamView.getWidth() > 0 ? streamView.getWidth() : streamView.getMeasuredWidth();
+        int available = videoWidth > 0 ? Math.max(dpToPixels(180), videoWidth - margin * 2) : dpToPixels(420);
+        int width = Math.min(dpToPixels(460), available);
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) performanceOverlayView.getLayoutParams();
+        if (lp.width != width) {
+            lp.width = width;
+            performanceOverlayView.setLayoutParams(lp);
+        }
+        float x = streamView.getLeft() + margin;
+        float y = streamView.getTop() + margin;
+        performanceOverlayView.setX(Math.max(0f, x));
+        performanceOverlayView.setY(Math.max(0f, y));
+        if (gestureHintView != null && gestureHintView.getVisibility() == View.VISIBLE) {
+            positionGestureHint();
+        }
     }
 
     void cyclePerformanceOverlayMode() {
@@ -6205,6 +6414,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     @SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouch(View view, MotionEvent event) {
+        updateGestureHint(event);
         if (event.getAction() == MotionEvent.ACTION_DOWN) {
             // Tell the OS not to buffer input events for us
             //
@@ -7146,25 +7356,27 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     @Override
-    public void onPerfUpdate(final String text) {
+public void onPerfUpdate(final PerformanceOverlayData data) {
         if (com.limelight.piulink.PiuLinkRustBridge.nativeIsNdkVideoActive()) {
             return;
         }
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                if (hudMode == HUD_MODE_OFF) return;
-                if (hudMode == HUD_MODE_SIMPLE) {
-                    refreshRustHudNow(false);
-                    return;
-                }
+        runOnUiThread(() -> {
+            if (hudMode == HUD_MODE_OFF) return;
+            List<PerformanceOverlayData.Row> rows = new ArrayList<>(data.rows);
+            rows.addAll(buildEnginePerformanceRows());
+            List<String> footers = new ArrayList<>();
+            if (!inviteRouteStatus.isEmpty()) footers.add(inviteRouteStatus);
+            if (hudMode == HUD_MODE_DETAILED) {
                 String mouseStats = mouseInputStats.takeSummary(android.os.SystemClock.uptimeMillis());
                 String touchStats = touchInputStats.takeSummary(android.os.SystemClock.uptimeMillis())
                         .replace("Mouse input:", "Touch input:");
-                String engineStats = buildEnginePerformanceStatus();
-                performanceOverlayView.setText(text + engineStats + inviteRouteStatus +
-                        (mouseStats.isEmpty() ? "" : "\n" + mouseStats) +
-                        (touchStats.isEmpty() ? "" : "\n" + touchStats));
+                if (!mouseStats.isEmpty()) footers.add(mouseStats);
+                if (!touchStats.isEmpty()) footers.add(touchStats);
+            }
+            performanceOverlayView.setRows(rows, footers);
+            if (prefConfig.enablePerfOverlay && !isHidingOverlays) {
+                performanceOverlayView.setVisibility(View.VISIBLE);
+                updatePerformanceOverlayGeometry();
             }
         });
     }
@@ -7191,13 +7403,18 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
     }
 
-    private String buildEnginePerformanceStatus() {
+    private List<PerformanceOverlayData.Row> buildEnginePerformanceRows() {
+        List<PerformanceOverlayData.Row> rows = new ArrayList<>();
         NvConnection connection = conn;
         int ceilingKbps = autoBitrateSession != null
                 ? autoBitrateSession.getSelectedKbps() : prefConfig.bitrate;
+        String rateLabel = getString(R.string.perf_row_rate);
         if (connection == null || !connection.supportsPiuLinkControl()) {
-            return "\n" + getString(R.string.perf_compact_rate_unsupported,
-                    ceilingKbps / 1000f);
+            rows.add(new PerformanceOverlayData.Row(
+                    rateLabel,
+                    getString(R.string.perf_rate_unsupported_value, ceilingKbps / 1000f),
+                    getString(R.string.perf_rate_unsupported_detail)));
+            return rows;
         }
 
         int appliedKbps = connection.getAppliedLiveBitrate();
@@ -7221,10 +7438,15 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 : getString(R.string.perf_compact_collecting);
         String networkMode = getString(autoBitrateSession == null || manualStreamBitrateKbps > 0 ? R.string.perf_rate_manual :
                 appliedKbps > 0 ? R.string.perf_rate_auto : R.string.perf_rate_startup_only);
-        return "\n" + getString(R.string.perf_compact_rate,
-                historyMbps, ceilingKbps / 1000f, hostTarget) +
-                "\n" + getString(R.string.perf_compact_ceiling,
-                networkMode, adaptive);
+        rows.add(new PerformanceOverlayData.Row(
+                rateLabel,
+                getString(R.string.perf_rate_value, historyMbps),
+                getString(R.string.perf_rate_detail, ceilingKbps / 1000f, hostTarget)));
+        rows.add(new PerformanceOverlayData.Row(
+                getString(R.string.perf_row_mode),
+                networkMode,
+                getString(R.string.perf_mode_detail, adaptive)));
+        return rows;
     }
 
     @Override
